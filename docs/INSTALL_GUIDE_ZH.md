@@ -16,7 +16,7 @@
 - **三条安全红线**：
   1. **严禁擦写原厂 `/dev/mtd1` 的 `0x000000 ~ 0x2fffff` 区域**（该区域为 U-Boot 本体；U-Boot 环境变量位于 `0x300000`，大小 `0x20000`，占单个 `0x40000` 擦除块）。
   2. **全程使用网线直连 LAN 口**，刷写与重启期间**严禁断电**。
-  3. 刷入 464 MiB 单系统会合并原厂双系统与插件分区，**务必先将原厂关键分区备份并保存到电脑**。
+  3. 刷入 464 MiB 单系统会 `ubiformat` 覆盖 `0x2c00000 – 0x1fbfffff` 整段，原厂 `kernel2`、`rootfs2`、`framework`、`framework1` 与 **`plugin_data` 288 MiB** 会**永久丢失**且不可恢复。其中 `plugin_data` 是厂商闭源 Wi-Fi 驱动（MT7993/MT7996）与 NPU 卸载代码的唯一存放处，**务必先完整备份并保存到电脑**（见下方「刷机前必须备份的原厂分区」）。
 
 ### 464 MiB 单系统闪存分区表
 
@@ -26,6 +26,48 @@
 | `mtd7` (`kernel`) | `0x1c00000` | `16 MiB` | Linux `7.3.6` 内核 FIT 槽（限制 `≤ 15 MiB`，留 1 MiB 坏块冗余） |
 | `mtd8` (`ubi`) | `0x2c00000` | **`464 MiB`** | 动态 UBI 卷（`rootfs` + 约 **385 MiB** 可写 UBIFS `rootfs_data`） |
 | 末尾保留区 | `0x1fc00000` | `4 MiB` | SPI-NAND 原厂坏块表（BBT），全程不触碰 |
+
+### ⚠️ 刷机前必须备份的原厂分区（不可再生）
+
+原厂是 14 分区布局（原厂 Telnet 下 `cat /proc/mtd` 可见 `mtd0`–`mtd13`，与刷机后 9 分区的编号**不是一套**，务必按物理偏移操作）。464 MiB 单系统会把 `0x2c00000` 以上的所有原厂分区合并覆盖：
+
+| 原厂分区 | 物理偏移 | 大小 | 内容 | 刷机后 |
+| --- | --- | --- | --- | --- |
+| `plugin_data` | `0xdc00000` | **288 MiB** | 厂商闭源 Wi-Fi 驱动、应用、NPU/WOE 卸载代码 | **永久丢失** |
+| `kernel2` | `0x5c00000` | 64 MiB | 原厂内核 | **永久丢失** |
+| `rootfs2` | `0x5700000` | 58 MiB | 原厂根文件系统 | **永久丢失** |
+| `framework` / `framework1` | `0x9c00000` / `0xbc00000` | 32 MiB × 2 | 原厂 Web 框架容器 | **永久丢失** |
+| `kernel1` | `0x1c00000` | 64 MiB | 原厂备用内核（`0x2c00000` 以上部分） | 部分丢失 |
+| `rootfs1` | `0x1700000` | 58 MiB | 原厂备用根文件系统 | 部分丢失 |
+
+> **真实事故**：2026-12 有一台 G100P-17N3 的"原厂备份"只抓了 `mtd0.bin`–`mtd8.bin`（framework 段），漏掉 `plugin_data`，导致该机型原厂 Wi-Fi 驱动**永久失传**，后续无法做任何原厂卸载相关的逆向或比对。请勿重复。
+
+**最稳的做法：刷机前把整片 512 MiB 流式拉回电脑**（设备 `/tmp` 是 tmpfs，只有约 200 MB，装不下大分区，必须流式传输、不在设备落盘）：
+
+```sh
+# 设备端（原厂 Telnet）：整片流式打包，直接写到电脑
+dd if=/dev/mtd0 bs=1M 2>/dev/null | ssh 电脑用户名@电脑IP 'cat > G100S-stock-whole-512M.bin'
+# 电脑端核对
+shasum -a 256 G100S-stock-whole-512M.bin   # 或 sha256sum
+```
+
+**至少也要按物理偏移备份这五个分区**（`dd` 按字节偏移，不依赖 MTD 编号）：
+
+```sh
+# 设备端：逐个分区流式传回电脑（示例，先建好电脑上的 ~/G100S-stock 目录）
+dump() {  # $1=偏移 $2=长度 $3=名字
+  dd if=/dev/mtd0 bs=4096 skip=$(( $1 / 4096 )) count=$(( $2 / 4096 )) 2>/dev/null \
+    | ssh 电脑用户名@电脑IP "cat > ~/G100S-stock/$3.bin"
+  ssh 电脑用户名@电脑IP "shasum -a 256 ~/G100S-stock/$3.bin"
+}
+dump $((0xdc00000)) $((0x12000000)) plugin_data   # 288 MiB，最关键
+dump $((0x5c00000)) $((0x4000000))  kernel2       # 64 MiB
+dump $((0x5700000)) $((0x3a00000))  rootfs2       # 58 MiB
+dump $((0x9c00000)) $((0x2000000))  framework     # 32 MiB
+dump $((0xbc00000)) $((0x2000000))  framework1    # 32 MiB
+```
+
+> 若设备上 `nanddump` 可用，也可以把上面的 `dd` 换成 `nanddump --bb skipbad -s 偏移 -l 长度 -f - /dev/mtd0`（流式输出到 ssh）；两者备份效果一致，`dd` 更通用。
 
 ---
 
@@ -68,6 +110,8 @@ nanddump --bb skipbad -f /tmp/param_tags.bin /dev/mtd3
 nanddump --bb skipbad -f /tmp/wlan.bin /dev/mtd4
 nanddump --bb skipbad -f /tmp/usercfg.bin /dev/mtd5
 ```
+
+> ⚠️ **以上只是"配置类"分区，备份完还必须备份"不可再生"的固件分区**：`plugin_data`（`0xdc00000`，288 MiB）、`kernel2`（`0x5c00000`，64 MiB）、`rootfs2`（`0x5700000`，58 MiB）、`framework`/`framework1`（`0x9c00000`/`0xbc00000`，各 32 MiB）。这些分区一旦被 464 MiB 单系统覆盖就**永久丢失**，`plugin_data` 里就是厂商闭源 Wi-Fi 驱动。具体命令见上文「刷机前必须备份的原厂分区」。
 
 将 `/tmp/env_stock.bin` 等备份文件拷贝回电脑固件目录，并用以下命令核对原厂 Env CRC32 是否合法：
 ```bash
