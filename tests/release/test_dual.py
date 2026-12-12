@@ -161,6 +161,19 @@ class ReleaseTests(unittest.TestCase):
                 files, packages = self.companion_fixture(suffix, compress)
                 VERIFY["check_companion"](files.__getitem__, packages)
 
+    def test_recovery_lan1(self):
+        system, _ = self.companion_fixture()
+        ram = dict(system)
+        ram[VERIFY["BOOT"]] = b"../modules.d/29-zte-zx279201"
+        check = VERIFY["check_rescue_lan1"]
+        check(ram, system.__getitem__, "7.3.8")
+        for path in (VERIFY["BOOT"], VERIFY["AUTOLOAD"], "lib/modules/7.3.8/zx279201.ko",
+                     "lib/modules/7.3.8/spi-zx279133-ssp.ko"):
+            with self.subTest(missing=path), self.assertRaises(ValueError):
+                check({k: v for k, v in ram.items() if k != path}, system.__getitem__, "7.3.8")
+            with self.subTest(mismatch=path), self.assertRaises(ValueError):
+                check({**ram, path: ram[path] + b"extra"}, system.__getitem__, "7.3.8")
+
     def test_lan1_missing_or_invalid(self):
         files, packages = self.companion_fixture()
         for name in files:

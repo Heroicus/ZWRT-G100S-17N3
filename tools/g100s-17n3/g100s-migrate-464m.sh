@@ -659,8 +659,9 @@ ENVEOF
 ====================================================================
 STAGE 2 LAUNCHED (ssh exit=${rc})!
 1. Wait ~60-90 seconds for G100S-17N3 to finish flashing and reboot.
-2. Open the router Web UI -> http://${HOST}/ (or your restored LAN IP
-   if your backup changed lan.ipaddr from 192.168.1.1).
+2. Renew the wired DHCP lease and open its gateway in your browser.
+   G100S clean-install default: http://192.168.100.1/
+   If you restored a configuration, check the restored LAN address.
 3. Verify via SSH after reboot:
    - df -h /rom /overlay /      (expect /overlay ~385 MiB free)
    - cat /proc/mtd              (expect mtd8: 1d000000 "ubi")

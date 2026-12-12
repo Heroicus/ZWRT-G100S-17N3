@@ -321,6 +321,17 @@ def check_companion(read, packages):
                 f"Wrong module identity or kernel release: {path}")
 
 
+def check_rescue_lan1(files, read, release):
+    require(files.get(BOOT) == b"../modules.d/29-zte-zx279201",
+            "Recovery image is missing the LAN1 boot link")
+    require(files.get(AUTOLOAD) == read(AUTOLOAD),
+            "Recovery LAN1 autoload differs from sysupgrade")
+    for name in COMPANION_MODULES:
+        path = module_path(files, release, name)
+        require(module_data(path, files[path]) == module_data(path, read(path)),
+                f"Recovery LAN1 module differs from sysupgrade: {name}")
+
+
 def check_board(directory, board):
     base = PREFIX + board
     sysfile = directory / (base + "-squashfs-sysupgrade.bin")
@@ -334,6 +345,7 @@ def check_board(directory, board):
     # The small wired-only recovery system intentionally omits wireless.
     # Validate the installed Wi-Fi stack in the normal squashfs.
     release = packages["kernel"].split("~")[0]
+    check_rescue_lan1(files, read, release)
     for name, pkg in (("mt76", "mt76-core"), ("mt76-connac-lib", "mt76-connac"),
                       ("mt7996e", "mt7996e")):
         listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}

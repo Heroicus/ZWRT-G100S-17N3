@@ -513,9 +513,9 @@ ENVEOF
 	cat <<EOF
 
 ====================================================================
-STAGE 2 LAUNCHED. Wait 60-90 s, then:
-  http://192.168.100.1/  (password: password)
-  ssh root@192.168.100.1 and check:
+STAGE 2 LAUNCHED. Wait for a new wired DHCP lease and use its gateway.
+  G100P clean-install default: http://192.168.1.1/
+  ssh root@192.168.1.1 and check:
     cat /proc/mtd                 -> mtd8: 0d500000 ... "ubi"
     df -h /overlay                -> ~170 MiB
     uci get system.@system[0].compat_version   -> 1.0

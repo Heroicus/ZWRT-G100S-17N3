@@ -83,6 +83,7 @@ RESCUE_PKGS=(
 	uboot-envtools
 	kmod-zte-npu
 	kmod-zte-direct-ge
+	kmod-zte-zx279201
 )
 
 echo "[INFO] Installing ${#RESCUE_PKGS[@]} minimal rescue packages into $ROOT..."
@@ -135,6 +136,9 @@ for req in \
 	usr/sbin/ubiformat usr/sbin/fw_setenv usr/sbin/fw_printenv \
 	usr/sbin/zwrt-env-init-cfg usr/sbin/zwrt-boot-main usr/sbin/zwrt-boot-rescue \
 	etc/board.d/02_network \
+	etc/modules.d/29-zte-zx279201 etc/modules-boot.d/29-zte-zx279201 \
+	"lib/modules/${LINUX_VER}/spi-zx279133-ssp.ko" \
+	"lib/modules/${LINUX_VER}/zx279201.ko" \
 	"lib/modules/${LINUX_VER}/npu.ko"; do
 	[ -e "$ROOT/$req" ] || { echo "[ERROR] Missing required rescue file: /$req" >&2; exit 1; }
 done
@@ -142,7 +146,7 @@ ls "$ROOT/etc/rc.d"/S*dropbear* "$ROOT/etc/rc.d"/S*network* "$ROOT/etc/rc.d"/S*d
 
 echo "[INFO] Rescue rootfs uncompressed size: $(du -sh "$ROOT" | awk "{print \$1}")"
 
-# Pack reproducible cpio + xz initrd (Linux 7.3.6 ZX279133 kernel compiles CONFIG_RD_XZ=y only)
+# Pack reproducible cpio + xz initrd for the ZX279133 kernel.
 (cd "$ROOT" && find . | LC_ALL=C sort | "${HOST_BIN}/cpio" --reproducible -o -H newc -R 0:0 > "$WORK/initrd.cpio")
 "${HOST_BIN}/xz" --check=crc32 --lzma2=dict=1MiB -T0 -f -c "$WORK/initrd.cpio" > "$WORK/initrd.cpio.xz"
 
