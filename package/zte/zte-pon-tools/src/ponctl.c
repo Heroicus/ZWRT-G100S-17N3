@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "zte_pond.h"
+#include "zte_epon_fec.h"
 #include "ux3326s_fttr.h"
 
 #include <ctype.h>
@@ -752,6 +753,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	struct pon_netdev_stat pon_nd, vlans[16];
 	struct zte_strbuf sb, pond_sb, dp_sb;
 	bool have_drv = false, have_l2br = false, have_pond, have_dp;
+	uint8_t fec = 0;
 	char onu_id_buf[32], tag_hex[20];
 	size_t nvlan, i;
 	int fd;
@@ -764,6 +766,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	fd = open_pon_rdonly(dev_path, &info);
 	if (fd >= 0) {
 		have_drv = true;
+		fec = zte_read_epon_fec(fd, &info);
 		have_l2br = (ioctl(fd, ZTE_PON_IOC_GET_L2BR, &l2st) == 0);
 		close(fd);
 	} else {
@@ -799,6 +802,10 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_puts(&sb, "{\"schema_version\":2,\"driver\":{");
 	sb_puts(&sb, "\"present\":");
 	sb_puts(&sb, have_drv ? "true" : "false");
+	if (fec & ZTE_EPON_FEC_VALID)
+		sb_appendf(&sb, ",\"fec_rx_en\":%s,\"fec_tx_en\":%s",
+			   (fec & ZTE_EPON_FEC_RX) ? "true" : "false",
+			   (fec & ZTE_EPON_FEC_TX) ? "true" : "false");
 	sb_puts(&sb, ",\"mode\":");
 	sb_put_json_str(&sb, zte_mode_to_str(info.pon_mode));
 	sb_appendf(&sb, ",\"mode_id\":%u", (unsigned int)info.pon_mode);

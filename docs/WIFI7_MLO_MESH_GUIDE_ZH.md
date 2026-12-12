@@ -1,4 +1,6 @@
-# ZTE ZXEN G100S-17N3 Wi-Fi 7 MLO、802.11r/k/v 漫游与原生 Mesh 配置指南（`v1.0.0`）
+# ZTE ZXEN G100S-17N3 Wi-Fi 7 MLO、802.11r/k/v 漫游与原生 Mesh 配置指南
+
+> v1.3.0 可在「光猫模块 → 硬件加速」使用[独立的 MRU 和 MLO 开关](WIFI7_SWITCHES_ZH.md)。下面的命令保留给手工配置用户。已有自建 MLD 时管理页不会覆盖它。
 
 > **安全与默认策略说明**
 > - 本固件内置的 `/etc/uci-defaults/96-g100s-wifi-mesh` **不会修改已有的 `/etc/config/wireless` 配置**（保留配置升级时 0 改动）；仅在新刷未配置设备上补齐 `country='CN'`、`ieee80211k='1'`、`bss_transition='1'`，并默认启用被动安全模式 `usteer`（无强制踢人）。

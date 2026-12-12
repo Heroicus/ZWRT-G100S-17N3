@@ -1,0 +1,41 @@
+From: Shenghao Xu <198861993+Allen-1002@users.noreply.github.com>
+Subject: [PATCH] net: zx279133: put the D-15 Wi-Fi uplink tag in IDM TX metadata[4]
+
+zx279133_idm_wifi_xmit_ppu() put ZX279133_IDM_TX_META1_WIFI_UP | vport
+into descriptor metadata[1] and left metadata[4] at 0x08000000.  The PPU
+copies metadata[4] (meta[0x18d8]) into SPR[9]; the D-15b trampoline at
+PC 7196 tests SPR[9][31:28] == 0x5 and PC 7203 reads the vport from
+SPR[9][21:16].  It therefore never matched, the frame continued down the
+OEM CPU-TX path (PC 1937 -> 2008) and vanished: up_ppu_pkts grew while
+up_punt_pkts, dn_xmit_pkts and q16_23 stayed 0, and Wi-Fi clients had no
+connectivity with wifi_d15_en=Y.
+
+Verified with ppudbg traps and injected frames: metadata[4]=0x5011xxxx
+reaches PC 7200 and every frame comes back as a punt (up_punt +20/20);
+metadata[1]=0x5011xxxx with metadata[4]=0x08000000 punts 0/20.  The USB
+WAN vport already uses metadata[4] the same way.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -3183,12 +3183,20 @@
+ 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
+ 	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
+ 					((u32)(vport & 0x3fU) << 16));
++	/*
++	 * The PPU loads descriptor metadata[4] (meta[0x18d8]) into SPR[9]; the
++	 * D-15b gate at PC 7196 tests SPR[9][31:28] == 0x5 and PC 7203 takes the
++	 * vport from SPR[9][21:16].  metadata[1] is never consulted, so with only
++	 * 0x08000000 here every injected Wi-Fi frame fell through to the OEM CPU
++	 * TX path and was silently dropped (no punt, no forward).
++	 */
+ 	if (vport == ZX279133_USB_WAN_VPORT &&
+ 	    READ_ONCE(eth->usb.smac0_active))
+ 		desc->metadata[4] = cpu_to_le32(ZX279133_IDM_TX_META4_USB_DN |
+ 						((u32)vport << 16));
+ 	else
+-		desc->metadata[4] = cpu_to_le32(0x08000000U);
++		desc->metadata[4] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
++						((u32)(vport & 0x3fU) << 16));
+ 
+ 	slot->skb = skb;
+ 	slot->ndev = NULL;

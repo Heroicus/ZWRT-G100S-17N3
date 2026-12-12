@@ -25,6 +25,20 @@
 #define ZTE_PON_SHM_MAX_L2BR		4U
 #define ZTE_PON_SHM_DBM_INVALID		((int16_t)-32768)
 
+/* The former pad_drv byte is zero for existing v4 producers. */
+#define ZTE_EPON_FEC_VALID 0x80U
+#define ZTE_EPON_FEC_RX    0x01U
+#define ZTE_EPON_FEC_TX    0x02U
+
+/* pad_tail in v4. Only publish link states that the driver supplied. */
+#define ZTE_ZX201_READY_VALID  0x01U
+#define ZTE_ZX201_CPU_VALID    0x02U
+#define ZTE_ZX201_PHY_VALID    0x04U
+#define ZTE_ZX201_XMAC3_VALID  0x08U
+#define ZTE_ZX201_XMAC3_UP     0x10U
+#define ZTE_ZX201_SPI_LINKS    0x20U
+#define ZTE_ZX201_LAN1_INDEX   1U
+
 struct zte_pon_shm_port {
 	char     name[8];
 	char     cap[12];
@@ -113,7 +127,7 @@ struct zte_pon_shm {
 	uint8_t  loid_auth_status;
 	uint8_t  omci_tx_mode;
 	uint8_t  omci_ik_mode;
-	uint8_t  pad_drv;
+	uint8_t  epon_fec_flags;
 	uint16_t onu_id;
 	uint32_t eqd;
 	uint32_t drv_flow_count;
@@ -272,7 +286,7 @@ struct zte_pon_shm {
 	uint8_t  l2br_slot_count;
 	uint16_t l2br_fdb_hw;
 	uint16_t l2br_fdb_used;
-	uint16_t pad_tail;
+	uint16_t npu_zx201_flags;
 	uint32_t l2br_pon_rx_pkts;
 	uint32_t l2br_pon_tx_pkts;
 	struct zte_pon_shm_port      ports[ZTE_PON_SHM_MAX_PORTS];

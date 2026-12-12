@@ -1,0 +1,48 @@
+From: Shenghao Xu <198861993+Allen-1002@users.noreply.github.com>
+Subject: [PATCH] net: zx279133: do not transmit D-15 Wi-Fi egress skbs twice
+
+zx279133_wifi_idm_egress_xmit() did
+
+	if (likely(!net_xmit_eval(dev_queue_xmit(skb))))
+
+but net_xmit_eval() is a macro, ((e) == NET_XMIT_CN ? 0 : (e)), so
+dev_queue_xmit() ran a second time on the same, already consumed skb
+whenever the first call returned anything but NET_XMIT_CN.  Every
+downlink frame was therefore queued/freed twice, corrupting the
+skbuff_head_cache slab.  The symptom is a list_add corruption in
+gro_receive_skb on the IDM NAPI a few milliseconds later, then an Oops
+in an unrelated task and a reboot.
+
+This only became reachable for real traffic once patch 739 steered all
+D-15a frames into this function; with D-15 enabled the ONU rebooted as
+soon as a phone associated and its flows were offloaded.
+
+Reproduced without a client by calling the function 20..100 times on
+phy0.1-ap0 from a debug module (pstore/ramoops capture), while the same
+skbs sent with a single dev_queue_xmit() did not crash.
+
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -684,6 +684,7 @@
+ 	struct net_device *wifi_ndev;
+ 	unsigned int idx;
+ 	unsigned int pkt_len;
++	int xmit_rc;
+ 
+ 	if (unlikely(!eth || vport < ZX279133_WIFI_VPORT_BASE ||
+ 		     vport > ZX279133_WIFI_VPORT_MAX)) {
+@@ -744,7 +745,13 @@
+ 		skb->protocol = proto;
+ 	}
+ 
+-	if (likely(!net_xmit_eval(dev_queue_xmit(skb)))) {
++	/*
++	 * net_xmit_eval() is a macro that expands its argument twice; passing
++	 * dev_queue_xmit(skb) to it transmitted (and so freed) every skb a
++	 * second time whenever the first call did not return NET_XMIT_CN.
++	 */
++	xmit_rc = dev_queue_xmit(skb);
++	if (likely(!net_xmit_eval(xmit_rc))) {
+ 		atomic64_inc(&slot->dn_xmit_packets);
+ 		atomic64_add(pkt_len, &slot->dn_xmit_bytes);
+ 	} else {

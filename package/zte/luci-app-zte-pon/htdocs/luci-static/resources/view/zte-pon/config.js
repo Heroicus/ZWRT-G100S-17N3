@@ -1,11 +1,55 @@
 'use strict';
 'require view';
-'require dom';
 'require form';
 'require fs';
+'require rpc';
 'require uci';
 'require ui';
 'require zte-pon.api as api';
+
+var callChanges = rpc.declare({
+	object: 'uci',
+	method: 'changes',
+	reject: true
+});
+
+function readPending() {
+	return callChanges().then(function(reply) {
+		var changes = reply && reply.changes;
+		if (!changes || typeof changes !== 'object' || Array.isArray(changes) ||
+		    !Object.keys(changes).every(function(pkg) { return Array.isArray(changes[pkg]); }))
+			throw new Error('无法核对 LuCI 暂存区，已停止应用。');
+		return changes;
+	});
+}
+
+function isFormChange(pkg, change, map) {
+	if (!Array.isArray(change))
+		return false;
+	var action = change[0], sid = change[1], key = change[2];
+	var create = (action === 'add' || action === 'set') && change.length === 3;
+	if (!create && !((action === 'set' && change.length === 4) ||
+			    (action === 'remove' && change.length === 3)))
+		return false;
+	if (pkg === 'pon' && sid === 'main')
+		return create ? key === 'pon' : (typeof key === 'string' && /^[a-z][a-z0-9_]*$/.test(key) &&
+			!!map.lookupOption(key, sid));
+	if (pkg === 'network' && sid === 'wan')
+		return create ? key === 'interface' :
+			['device', 'proto', 'username', 'password', 'ipv6', 'keepalive'].indexOf(key) >= 0;
+	if (pkg !== 'firewall' || !sid)
+		return false;
+	if (sid === getFirewallDefaultsSid())
+		return create ? key === 'defaults' :
+			['fullcone', 'flow_offloading', 'flow_offloading_hw', 'synflood_protect', 'syn_flood'].indexOf(key) >= 0;
+	return !create && sid === getFirewallWanZoneSid() && key === 'mtu_fix';
+}
+
+function byteLimit(limit) {
+	return function(section, value) {
+		return !value || new TextEncoder().encode(value).length <= limit || '最多允许 ' + limit + ' 字节。';
+	};
+}
 
 function validSn(section_id, value) {
 	if (!value)
@@ -16,20 +60,6 @@ function validSn(section_id, value) {
 	if (/^[A-Za-z0-9]{4}[0-9A-Fa-f]{8}$/.test(s) || /^[0-9A-Fa-f]{16}$/.test(s))
 		return true;
 	return '请输入 12 位光猫 SN（例如 ZTEG12345678）或 16 位十六进制 SN。';
-}
-
-function validGemport(section_id, value) {
-	if (!value)
-		return true;
-	var s = String(value).trim();
-	if (!s || s.toLowerCase() === 'auto')
-		return true;
-	if (/^\d+$/.test(s)) {
-		var n = parseInt(s, 10);
-		if (n >= 0 && n <= 65534)
-			return true;
-	}
-	return '请输入 "auto"（自动协商）或 0–65534 之间的整数 GEM Port ID。';
 }
 
 function validMac(section_id, value) {
@@ -102,9 +132,9 @@ function validOmcc(section_id, value) {
 function validRegId(section_id, value) {
 	if (!value)
 		return true;
-	if (value.length <= 36 || (/^[0-9A-Fa-f]{2,72}$/.test(value) && value.length % 2 === 0))
+	if (byteLimit(36)(section_id, value) === true || (/^[0-9A-Fa-f]{2,72}$/.test(value) && value.length % 2 === 0))
 		return true;
-	return '注册密码最多 36 位字符，或偶数位十六进制（最长 72 位）。';
+	return '注册密码最多 36 字节，或偶数位十六进制（最长 72 位）。';
 }
 
 function shortEquipId(model) {
@@ -166,9 +196,9 @@ return view.extend({
 
 		return [
 			api.badge(hs.tone, hs.title),
-			api.badge(fcOn ? 'ok' : 'muted', fcOn ? '全锥型 NAT' : '对称 NAT'),
+			api.badge(fcOn ? 'ok' : 'muted', fcOn ? '已配置全锥型 NAT' : '未配置全锥型 NAT'),
 			api.badge((swOn && hwOn) ? 'ok' : (swOn ? 'info' : 'muted'),
-				(swOn && hwOn) ? 'NPU 硬件卸载' : (swOn ? '软件卸载' : '卸载关闭'))
+				(swOn && hwOn) ? '已配置硬件卸载' : (swOn ? '已配置软件卸载' : '卸载关闭'))
 		];
 	},
 
@@ -176,7 +206,7 @@ return view.extend({
 		var self = this;
 		api.ensureCss();
 		return Promise.all([
-			api.pollTelemetry(api.loadCachedSnapshot(), true).then(function(st) {
+			api.pollTelemetry(null, true).then(function(st) {
 				self.loadError = null;
 				return st || {};
 			}).catch(function(err) {
@@ -184,11 +214,15 @@ return view.extend({
 				return {};
 			}),
 			uci.load('pon'),
-			uci.load('firewall').catch(function() { return null; }),
-			uci.load('network').catch(function() { return null; })
+			uci.load('firewall'),
+			uci.load('network'),
+			api.execMgrJson('capabilities', null),
+			fs.read('/var/run/zte-pon-apply.state').catch(function() { return ''; })
 		]).then(function(res) {
 			if (!uci.get('pon', 'main'))
 				uci.add('pon', 'pon', 'main');
+			self.applyState = String(res[5] || '').trim();
+			self.supportedModes = (res[4] && Array.isArray(res[4].supported_modes)) ? res[4].supported_modes : [];
 			return res[0] || {};
 		});
 	},
@@ -207,6 +241,8 @@ return view.extend({
 
 		var m = new form.Map('pon', '光猫配置', '');
 		this.formMap = m;
+		m.chain('network');
+		m.chain('firewall');
 
 		var s = m.section(form.NamedSection, 'main', 'pon');
 		s.anonymous = true;
@@ -221,7 +257,7 @@ return view.extend({
 
 		/* Tab 1: 基础接入与认证 */
 		o = s.taboption('auth', form.Flag, 'enabled', '启用内置光猫',
-			'正常光纤上网保持开启；取消勾选将停止 zte-pond 并关闭激光发射器。');
+			'取消勾选并应用后将请求停用光口，可能中断宽带。物理发光状态需另行核实。');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -230,12 +266,17 @@ return view.extend({
 
 		o = s.taboption('auth', form.ListValue, 'mode', '光猫工作制式',
 			'选择与入户光纤局端一致的 PON 制式（千兆/万兆宽带通常为 XG-PON，存量线路多为 GPON）。');
-		o.value('xgpon', 'XG-PON 万兆光口（下行 10G / 上行 2.5G）');
-		o.value('gpon', 'GPON 千兆光口（下行 2.5G / 上行 1.25G）');
-		o.value('xgspon', 'XGS-PON 对称万兆（10G / 10G）');
-		o.value('epon', '1G-EPON（1.25G 对称）');
-		o.value('10gepon_asym', '10G-EPON 非对称（10G / 1G）');
-		o.value('10gepon_sym', '10G-EPON 对称（10G / 10G）');
+		var available = this.supportedModes || [];
+		var current = uci.get('pon', 'main', 'mode') || 'xgpon';
+		if (current === '10gepon') current = '10gepon_asym';
+		available.forEach(function(mode) { o.value(mode, api.modeLabel(mode)); });
+		if (available.indexOf(current) < 0) {
+			o.value(current, api.modeLabel(current) + (available.length ? '（当前配置，硬件不支持）' : '（当前配置，能力未知）'));
+			o.readonly = !available.length;
+		}
+		o.validate = function(section, mode) {
+			return !available.length || available.indexOf(mode) >= 0 || '请选择当前光模块支持的工作制式。';
+		};
 		o.default = 'xgpon';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -244,11 +285,11 @@ return view.extend({
 		};
 
 		o = s.taboption('auth', form.Value, 'gemport', 'GEM 通道绑定 (GEM Port)',
-			'推荐保持 "auto" 自动协商局端下发的 GEM Port；特殊诊断时可指定 0–65534 整数。');
+			'保留配置项，当前由局端下发，手动值不会覆盖实际通道。');
 		o.value('auto', 'auto — 自动协商（推荐）');
 		o.default = 'auto';
 		o.placeholder = 'auto';
-		o.validate = validGemport;
+		o.readonly = true;
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
 			var v = uci.get('pon', section_id, 'gemport');
@@ -262,19 +303,19 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'loid', '宽带逻辑标识 (LOID)',
-			'中国电信 / 联通常用的光猫逻辑注册账号（最多 24 位），印于原光猫底标或装维工单。');
-		o.datatype = 'maxlength(24)';
+			'中国电信 / 联通常用的光猫逻辑注册账号（最多 24 字节），印于原光猫底标或装维工单。');
+		o.validate = byteLimit(24);
 		o.placeholder = fac.loid || '';
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'loid_password', 'LOID 认证密码',
-			'部分省份需配合 LOID 填写密码（最多 12 位），运营商未要求时留空即可。');
+			'部分省份需配合 LOID 填写密码（最多 12 字节），运营商未要求时留空即可。');
 		o.password = true;
-		o.datatype = 'maxlength(12)';
+		o.validate = byteLimit(12);
 		o.rmempty = true;
 
 		o = s.taboption('auth', form.Value, 'registration_id', 'Registration ID / Password',
-			'中国移动或 XG-PON/GPON Password 认证地区使用（最多 36 位字符或 72 位 Hex）。');
+			'中国移动或 XG-PON/GPON Password 认证地区使用（最多 36 字节或 72 位 Hex）。');
 		o.password = true;
 		o.validate = validRegId;
 		o.rmempty = true;
@@ -287,8 +328,8 @@ return view.extend({
 
 		/* Tab 2: 宽带拨号与全锥型 NAT */
 		o = s.taboption('wan_nat', form.ListValue, '_fw_fullcone', '全锥型 NAT (FullCone NAT)',
-			'修改仅增量重载防火墙，不中断光纤且不触发 90 秒回滚等待。显著改善主机/PC 联机 NAT 类型。');
-		o.value('0', '关闭（标准对称 NAT）');
+			'应用后重载防火墙，实际状态请在硬件加速页核对。');
+		o.value('0', '关闭全锥型 NAT');
 		o.value('2', '高性能全锥型 NAT（推荐）');
 		o.default = '0';
 		o.rmempty = false;
@@ -307,7 +348,7 @@ return view.extend({
 		};
 
 		o = s.taboption('wan_nat', form.ListValue, '_fw_offload', 'NPU 硬件流表卸载',
-			'开启 ZX279133 NPU ZCAM 硬件卸载可实现万兆光口至 2.5G LAN1 线速接近零 CPU 转发。');
+			'指定流卸载策略，实际加速情况请在硬件加速页核对。');
 		o.value('0', '关闭（纯 CPU 转发）');
 		o.value('1', '软件流卸载');
 		o.value('2', 'NPU 硬件流卸载（推荐）');
@@ -393,11 +434,11 @@ return view.extend({
 
 		var curWanProto = uci.get('network', 'wan', 'proto') || 'pppoe';
 		o = s.taboption('wan_nat', form.ListValue, '_net_wan_proto', 'WAN 接入协议',
-			'路由拨号选 PPPoE；IPoE/动态专线选 DHCP；纯二层桥接给下游软路由可设「不拨号（纯桥接）」。');
+			'路由拨号选 PPPoE；IPoE/动态专线选 DHCP；选择不拨号不会自动创建二层网桥。');
 		o.value('pppoe', 'PPPoE 宽带拨号');
 		o.value('dhcp', 'DHCP 自动获取');
 		o.value('static', '静态 IP');
-		o.value('none', '不拨号（纯光猫桥接模式）');
+		o.value('none', '不拨号（不创建网桥）');
 		if (['pppoe', 'dhcp', 'static', 'none'].indexOf(curWanProto) === -1)
 			o.value(curWanProto, curWanProto + '（当前）');
 		o.default = 'pppoe';
@@ -517,26 +558,43 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('identity', form.Value, 'ge_ports', '上报虚拟 UNI 千兆口数 (1–8)');
-		o.datatype = 'range(1,8)';
+		o.datatype = 'and(uinteger,range(1,8))';
 		o.placeholder = '4';
 		o.rmempty = true;
 
-		o = s.taboption('identity', form.Button, '_sync_factory', '一键回填本机 mtd3 出厂标识',
-			'本机出厂型号：' + (fac.model || '-') + ' · 出厂 SN：' + (fac.sn || '-') + ' · 出厂 MAC：' + (fac.mac || '-') + '（仅填充空白项，不覆盖已填的克隆值）。');
-		o.inputtitle = '从出厂分区补全空白字段';
+		o = s.taboption('identity', form.Button, '_sync_factory', '补全出厂标识',
+			'仅在当前表单补全空白的 SN、厂商代码、型号和硬件版本。不会保存、重载或更改认证口令。');
+		o.inputtitle = '补全表单空白项';
 		o.inputstyle = 'neutral';
-		o.onclick = function() {
-			return api.execMgrJson('sync-factory').then(function(res) {
-				api.notify('info', '已从出厂分区补全空白字段（SN：' + ((res && res.sn) || '-') + '）。');
-				window.location.reload();
-			}).catch(function(err) {
-				api.notify('error', '读取出厂信息失败：' + (err && err.message ? err.message : String(err)));
-			});
+		o.onclick = function(ev, sid) {
+			var count = 0;
+			function fill(name, value) {
+				var field = m.lookupOption(name, sid);
+				var widget = field && field[0].getUIElement(sid);
+				if (!widget) return '';
+				var current = widget.getValue();
+				if (current != null && current !== '') return current;
+				if (!value) return '';
+				widget.setValue(value);
+				widget.triggerValidation();
+				count++;
+				return value;
+			}
+			var sn = String(fill('serial_number', fac.sn) || '');
+			var prefix = sn.slice(0, 4);
+			if (/^[0-9a-f]{16}$/i.test(sn))
+				prefix = sn.slice(0, 8).replace(/../g, function(hex) {
+					return String.fromCharCode(parseInt(hex, 16));
+				});
+			fill('vendor_id', /^[A-Za-z0-9]{4}$/.test(prefix) ? prefix : fac.vendor_id);
+			fill('equipment_id', shortEquipId(fac.model));
+			fill('hardware_version', String(fac.hw_ver || '').slice(0, 14));
+			api.notify('info', count ? '已补全 ' + count + ' 个表单项，请核对后保存。' : '没有可补全的空白项。');
 		};
 
 		/* Tab 4: 光模块与协议微调 */
 		o = s.taboption('advanced', form.Flag, 'auto_calibrate', '开机自动加载 BOSA 校准表',
-			'开机时自动将原厂光模块功率校准表写入 GN28L95，请保持开启。');
+			'开机时自动将原厂光模块功率校准表写入光模块，请保持开启。');
 		o.default = '1';
 		o.rmempty = false;
 		o.cfgvalue = function(section_id) {
@@ -549,7 +607,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.Value, 'i2c_bus', 'BOSA I2C 总线号（留空自动探测）');
-		o.datatype = 'uinteger';
+		o.datatype = 'and(uinteger,range(0,15))';
 		o.placeholder = '自动探测';
 		o.rmempty = true;
 
@@ -617,15 +675,27 @@ return view.extend({
 		o.validate = validHex6;
 		o.rmempty = true;
 
+		// Preserve inactive protocol settings when changing the access mode.
+		s.children.forEach(function(field) {
+			var epon = ['oam_operator', 'ctc_oui'].indexOf(field.option) >= 0;
+			if (!epon && ['gemport', 'registration_id', 'omcc_version', 'ge_ports', 'omci_tx_mode',
+				'omci_ik_mode', 'disable_enhanced_security', 'enh_sec_mode', 'enh_sec_psk'].indexOf(field.option) < 0)
+				return;
+			field.retain = true;
+			(epon ? ['epon', '10gepon_asym', '10gepon_sym'] : ['gpon', 'xgpon', 'xgspon']).forEach(function(mode) {
+				field.depends('mode', mode);
+			});
+		});
+
 		this.headerRightEl = E('div', { 'class': 'zont-header-right' }, this.buildHeaderBadges());
 		var headerEl = E('div', { 'class': 'zont-header' }, [
 			E('div', { 'class': 'zont-header-left' }, [
 				E('div', { 'class': 'zont-header-icon' }, [ api.svgIcon('sliders', 19) ]),
 				E('div', {}, [
-					E('div', { 'class': 'zont-kicker' }, 'ONT CONFIGURATION · ZERO-ROLLBACK INCREMENTAL APPLY'),
+					E('div', { 'class': 'zont-kicker' }, 'ONT CONFIGURATION'),
 					E('h2', { 'class': 'zont-header-title' }, '光猫配置'),
 					E('div', { 'class': 'zont-header-sub' },
-						'按场景快速切换路由拨号、硬件桥接或设备克隆；采用定向 UCI 提交，告别 90 秒回滚等待，修改 NAT/防火墙零断纤。')
+						'保存仅暂存编辑。保存并应用使用 LuCI 回滚保护，应用后请在概览核对运行状态。')
 				])
 			]),
 			this.headerRightEl
@@ -639,8 +709,8 @@ return view.extend({
 
 			var modeCards = [
 				{ id: 'router', tab: 'wan_nat', title: '1. 宽带路由拨号', tag: 'PPPoE / FullCone', desc: '由 G100S 直接完成光猫注册、PPPoE 拨号、全锥型 NAT 与 NPU 硬件流表卸载。' },
-				{ id: 'bridge', tab: 'auth', title: '2. 纯光猫硬件桥接', tag: 'D-13 L2BR', desc: '本机仅负责 PON 注册并将 pon.<VLAN> 桥接至 2.5G LAN1，由下游主路由拨号。' },
-				{ id: 'clone', tab: 'identity', title: '3. 运营商设备克隆', tag: 'SN / MAC / Vendor', desc: '替代原厂光猫时克隆旧猫 SN、MAC、厂商 ID 与型号，或一键回填 mtd3 出厂参数。' }
+				{ id: 'bridge', tab: 'wan_nat', title: '2. 桥接前的 WAN 设置', tag: 'D-13 L2BR', desc: '停止本机拨号后还需单独配置网桥、VLAN 和下行端口。' },
+				{ id: 'clone', tab: 'identity', title: '3. 运营商设备克隆', tag: 'SN / MAC / Vendor', desc: '替代原厂光猫时克隆旧猫 SN、MAC、厂商 ID 与型号，或用出厂标识补全表单。' }
 			];
 
 			var cardEls = [];
@@ -670,6 +740,9 @@ return view.extend({
 
 			return E('div', { 'class': 'zont-page' }, [
 				headerEl,
+				self.applyState === 'failed' ? E('div', { 'class': 'alert-message error' },
+					'上次光猫配置应用失败。请核对运行状态和系统日志，配置保存不代表驱动已生效。') :
+					self.applyState === 'pending' ? E('div', { 'class': 'alert-message warning' }, '光猫配置尚未收到应用结果。') : '',
 				self.loadError ? E('div', { 'class': 'alert-message error' }, '状态读取异常：' + self.loadError) : '',
 				E('div', { 'class': 'zont-modes' }, cardEls),
 				mapNode
@@ -677,79 +750,42 @@ return view.extend({
 		});
 	},
 
-	/* Direct incremental commit + surgical reload (zero 90s uci.apply rollback stall) */
-	handleSaveApply: function(ev) {
+	// A checked LuCI apply covers the whole session. Never silently include
+	// another page's staged edits or bypass rollback with direct commits.
+	handleSaveApply: function(ev, mode) {
 		var self = this;
-		var doApply = function() {
-			var changedPon = false;
-			var changedFirewall = false;
-			var changedNetwork = false;
-
-			return self.handleSave(ev).then(function() {
-				return uci.changes();
-			}).then(function(changes) {
-				var ch = changes || {};
-				changedPon = Array.isArray(ch.pon) && ch.pon.length > 0;
-				changedFirewall = Array.isArray(ch.firewall) && ch.firewall.length > 0;
-				changedNetwork = Array.isArray(ch.network) && ch.network.length > 0;
-
-				var commits = [];
-				if (changedPon) commits.push(uci.commit('pon'));
-				if (changedFirewall) commits.push(uci.commit('firewall'));
-				if (changedNetwork) commits.push(uci.commit('network'));
-				return Promise.all(commits);
-			}).then(function() {
-				if (ui.changes && typeof ui.changes.init === 'function')
-					return ui.changes.init();
-			}).then(function() {
-				var postTasks = [];
-				if (changedPon)
-					postTasks.push(api.execMgr('apply'));
-				if (changedNetwork)
-					postTasks.push(api.reloadNetworkIncremental());
-				if (changedFirewall)
-					postTasks.push(fs.exec('/etc/init.d/firewall', ['reload']).catch(function() {}));
-				return Promise.all(postTasks);
-			}).then(function() {
-				return Promise.all([
-					api.pollTelemetry(self.statusData, true).catch(function() { return self.statusData || {}; }),
-					uci.load('firewall').catch(function() { return null; })
-				]).then(function(res) {
-					self.statusData = res[0] || self.statusData || {};
-					if (self.headerRightEl)
-						dom.content(self.headerRightEl, self.buildHeaderBadges());
-				});
-			}).then(function() {
-				var applied = [];
-				if (changedPon) applied.push('光猫 PON 参数（已下发驱动与 zte-pond）');
-				if (changedFirewall) applied.push('全锥型 NAT / NPU 卸载（已无感重载防火墙，光纤未中断）');
-				if (changedNetwork) applied.push('WAN 拨号接口配置（已增量重载 network）');
-				api.notify('info', applied.length
-					? ('已立即生效：' + applied.join('；') + '。')
-					: '配置未发生变更，无需重载服务。');
-			}).catch(function(err) {
-				api.notify('error', '保存或应用失败：' + (err && err.message ? err.message : String(err)));
-			});
-		};
-
-		var prevEnabled = uci.get('pon', 'main', 'enabled');
-		var enWidget = document.getElementById('widget.cbid.pon.main.enabled') ||
-			document.querySelector('[name="cbid.pon.main.enabled"]');
-		if (enWidget && enWidget.type === 'checkbox' && !enWidget.checked && prevEnabled !== '0') {
-			ui.showModal('确认停用内置光猫', [
-				E('p', {}, '取消勾选「启用内置光猫」将立即关闭激光发射器并断开光纤连接，确认继续？'),
-				E('div', { 'class': 'right' }, [
-					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
-					' ',
-					E('button', {
-						'class': 'cbi-button cbi-button-negative',
-						'click': function() { ui.hideModal(); doApply(); }
-					}, '确认停用并应用')
-				])
-			]);
+		if (mode === '1') {
+			api.notify('warning', '此页仅支持带回滚保护的保存并应用。');
 			return Promise.resolve();
 		}
+		var enabled = self.formMap.lookupOption('enabled', 'main');
+		if (enabled && enabled[0].formvalue('main') === '0' &&
+		    uci.get('pon', 'main', 'enabled') !== '0' &&
+		    !window.confirm('应用后将请求停用光口，可能中断宽带。配置不能证明激光器已停止发光。确认继续？'))
+			return Promise.resolve();
 
-		return doApply();
+		return readPending().then(function(before) {
+			if (Object.keys(before).length)
+				throw new Error('当前会话已有待应用的更改。请先通过 LuCI 的更改列表核对并处理，本页未提交。');
+			return self.handleSave(ev);
+		}).then(readPending).then(function(after) {
+			var packages = Object.keys(after);
+			if (!packages.length) {
+				api.notify('info', '配置未发生变更。');
+				return;
+			}
+			ui.changes.renderChangeIndicator(after);
+			if (!packages.every(function(pkg) {
+				return after[pkg].every(function(change) {
+					return isFormChange(pkg, change, self.formMap);
+				});
+			}))
+				throw new Error('暂存区包含本页范围外的更改，已停止应用。请从 LuCI 更改列表核对。');
+			// LuCI owns connectivity checks, confirmation and rollback. Its
+			// result is a configuration outcome, not physical PON readback.
+			return ui.changes.apply(true);
+		}).catch(function(err) {
+			api.notify('error', err.message || '无法安全应用配置，请检查待处理的更改。');
+		});
 	}
 });

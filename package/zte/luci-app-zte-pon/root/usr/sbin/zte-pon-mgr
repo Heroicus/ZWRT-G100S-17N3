@@ -116,7 +116,20 @@ release_mgr_lock() {
 		LOCK_HELD=0
 	fi
 }
-trap release_mgr_lock EXIT
+finish_manager() {
+	local rc="$1"
+	# No command output, configuration values or credentials in this marker.
+	if [ "${cmd:-}" = apply ]; then
+		if [ "$rc" -ne 0 ]; then
+			printf 'failed\n' > /var/run/zte-pon-apply.state || true
+			logger -t zte-pon -p daemon.err "PON configuration apply failed (exit $rc)" || true
+		else
+			rm -f /var/run/zte-pon-apply.state
+		fi
+	fi
+	release_mgr_lock
+}
+trap 'finish_manager $?' EXIT
 trap 'release_mgr_lock; exit 130' INT
 trap 'release_mgr_lock; exit 143' TERM
 
@@ -558,12 +571,40 @@ driver_current_pon_mode() {
 	[ -n "$raw" ] && normalize_pon_mode_name "$raw"
 }
 
+# Delete only the daemon instance. Removing the whole procd service would
+# unregister its config.change trigger and prevent re-enable or rollback.
+stop_pon_instance() {
+	[ -x /etc/init.d/zte-pond ] || return 1
+	if /etc/init.d/zte-pond running >/dev/null 2>&1; then
+		/etc/init.d/zte-pond stop instance1 >/dev/null 2>&1 || return 1
+		if /etc/init.d/zte-pond running >/dev/null 2>&1; then
+			return 1
+		fi
+	fi
+	return 0
+}
+
+stop_pon() {
+	local pon_dev="$1" errors=""
+	stop_pon_instance || errors=" zte-pond"
+	if [ -n "$pon_dev" ]; then
+		ip link set dev "$pon_dev" down >/dev/null 2>&1 || errors="$errors netdev"
+	fi
+	if [ ! -c /dev/zte-pon ] || ! /usr/sbin/zte-ponctl stop >/dev/null 2>&1; then
+		errors="$errors driver"
+	fi
+	[ -z "$errors" ] || fail "光口停用未完成，失败项：$errors"
+}
+
 apply_pon() {
 	local action="$1" force_reinit="$2" enabled auto_cal pon_dev=""
 	local old_mac="" new_mac="" net_migrated=0
 	local raw_mode="" want_mode="" drv_mode="" mode_switch=0
 
-	has_pon_hardware || return 0
+	if ! has_pon_hardware; then
+		[ "$action" = boot ] && return 0
+		fail "未检测到 PON 硬件"
+	fi
 	acquire_mgr_lock
 	sync 2>/dev/null || true
 
@@ -580,9 +621,7 @@ apply_pon() {
 	fi
 
 	if [ "$enabled" = "0" ]; then
-		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
-		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
-		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		stop_pon "$pon_dev"
 		return 0
 	fi
 
@@ -614,8 +653,10 @@ apply_pon() {
 	drv_mode="$(driver_current_pon_mode || true)"
 	if [ "$force_reinit" = "1" ] || { [ -n "$drv_mode" ] && [ "$drv_mode" != "$want_mode" ]; }; then
 		mode_switch=1
-		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
-		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		stop_pon_instance || fail "切换制式时未能停止 zte-pond"
+		if [ -n "$pon_dev" ]; then
+			ip link set dev "$pon_dev" down 2>/dev/null || fail "切换制式时未能停用光口接口"
+		fi
 	fi
 
 	if [ "$force_reinit" = "1" ]; then
@@ -661,9 +702,9 @@ apply_pon() {
 		if [ "$mode_switch" = "0" ] && pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
 			# Calibration and zte-ponctl apply already ran above; only signal HUP
 			# so zte-pond reloads runtime config without re-running apply/calibrate.
-			killall -HUP zte-pond 2>/dev/null || /etc/init.d/zte-pond reload >/dev/null 2>&1 || true
+			killall -HUP zte-pond 2>/dev/null || fail "zte-pond 未接受重载信号"
 		else
-			/etc/init.d/zte-pond start >/dev/null 2>&1 || true
+			ZTE_PON_ALREADY_APPLIED=1 /etc/init.d/zte-pond start >/dev/null 2>&1 || fail "zte-pond 启动失败"
 		fi
 	fi
 	logger -t zte-pon "Applied native PON settings ($action)"
@@ -695,8 +736,12 @@ dump_mtd_partition() {
 		fi
 	fi
 	[ -n "$dev" ] && [ -r "$dev" ] || fail "MTD partition ($kind) not found"
+	umask 077
 	rm -f "$out"
-	dd if="$dev" of="$out" bs=65536 2>/dev/null || fail "Failed reading $dev"
+	if ! dd if="$dev" of="$out" bs=65536 2>/dev/null || [ ! -s "$out" ]; then
+		rm -f "$out"
+		fail "Failed reading $dev"
+	fi
 	chmod 0600 "$out"
 	printf '{"ok":true,"path":"%s","device":"%s","partition":"%s"}\n' \
 		"$(json_escape "$out")" "$(json_escape "$dev")" "$(json_escape "$part_name")"
@@ -3049,6 +3094,7 @@ case "$cmd" in
 		apply_pon boot 0
 		;;
 	apply)
+		printf 'pending\n' > /var/run/zte-pon-apply.state || true
 		apply_pon apply 0
 		printf '{"ok":true}\n'
 		;;
@@ -3059,9 +3105,7 @@ case "$cmd" in
 	stop)
 		acquire_mgr_lock
 		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
-		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
-		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
-		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		stop_pon "$pon_dev"
 		printf '{"ok":true}\n'
 		;;
 	register)
@@ -3127,7 +3171,7 @@ case "$cmd" in
 		if [ -S /var/run/zte-pond.sock ] && [ -x /usr/bin/zte-pondctl ]; then
 			exec /usr/bin/zte-pondctl events --after 0
 		fi
-		printf '[]\n'
+		fail 'zte-pond 事件服务不可用'
 		;;
 	status-json)
 		cmd_status_json

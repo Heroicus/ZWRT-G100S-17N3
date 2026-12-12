@@ -34,16 +34,20 @@ if [ -f /etc/config/cpufreq ]; then
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].maxfreq)" ] && \
 		uci -q set cpufreq.@cpufreq[0].maxfreq='1000000'
 	uci -q commit cpufreq
-	[ -x /etc/init.d/cpufreq ] && /etc/init.d/cpufreq enable 2>/dev/null || true
-fi
-if [ -w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ]; then
-	echo 1000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+	if [ -x /etc/init.d/cpufreq ]; then
+		/etc/init.d/cpufreq enable 2>/dev/null || true
+		/etc/init.d/cpufreq start 2>/dev/null ||
+			logger -t g100-defaults 'Saved CPU policy could not be applied'
+	fi
 fi
 
-# Keep ZX279133 NPU hardware flow offloading enabled and avoid blocking IPv6 AAAA queries
-uci -q set firewall.@defaults[0].flow_offloading='1'
-uci -q set firewall.@defaults[0].flow_offloading_hw='1'
-uci -q commit firewall
+# Never undo an explicit offload choice on a configuration-preserving upgrade.
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ] &&
+   [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
+	uci -q set firewall.@defaults[0].flow_offloading='1'
+	uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+	uci -q commit firewall
+fi
 if [ "$(uci -q get dhcp.@dnsmasq[0].filter_aaaa)" = "1" ]; then
 	uci -q set dhcp.@dnsmasq[0].filter_aaaa='0'
 	uci -q commit dhcp
@@ -176,13 +180,14 @@ if [ "$(uci -q get system.led_wlan.sysfs)" = "green:wlan" ] && \
 	uci -q commit system
 fi
 
-# Optional signed GitHub Pages kmod feed (commented by default in source-only builds;
-# automatically uncommented & rewritten by the CI release workflow when publishing gh-pages)
-if [ -d /etc/apk/repositories.d ] && [ ! -f /etc/apk/repositories.d/g100s-kmods.list ]; then
-	cat <<'KMOD_EOF' > /etc/apk/repositories.d/g100s-kmods.list
-# ZTE ZXEN G100S-17N3 / G100P-17N3 signed kernel modules (kmods) feed (enable after publishing gh-pages)
-https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.2.3/packages.adb
-KMOD_EOF
+# Update only the published G100 package URL. Preserve custom and disabled feeds.
+feed=/etc/apk/repositories.d/g100s-kmods.list
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb
+if [ -d /etc/apk/repositories.d ] && [ ! -e "$feed" ]; then
+	printf '%s\n' '# G100S / G100P signed kernel modules' "$url" > "$feed"
+elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
+     grep -qE '^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
 fi
 
 # Pin MT7993 PCIe Wi-Fi 7 IRQ to CPU1 on boot (keeping Ethernet/PON on CPU0)

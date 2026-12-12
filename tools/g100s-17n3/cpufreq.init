@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# The native luci-app-cpufreq service in G100 images owns the policy.
+START=20
+
+get_config() {
+	config_get governor "$1" governor
+	config_get speed "$1" speed
+	config_get maxfreq "$1" maxfreq
+}
+
+apply_policy() {
+	local policy="$1" available minimum
+	[ -d "$policy" ] || return 1
+	available="$(cat "$policy/scaling_available_governors")" || return 1
+	case "$governor" in ''|*[!a-zA-Z0-9_-]*) return 1;; esac
+	case " $available " in *" $governor "*) ;; *) return 1;; esac
+	if [ -n "$maxfreq" ]; then
+		case "$maxfreq" in *[!0-9]*) return 1;; esac
+		minimum="$(cat "$policy/scaling_min_freq")" || return 1
+		[ "$maxfreq" -ge "$minimum" ] && [ "$maxfreq" -le 1000000 ] || return 1
+		available="$(cat "$policy/scaling_available_frequencies")" || return 1
+		case " $available " in *" $maxfreq "*) ;; *) return 1;; esac
+	fi
+	if [ "$governor" = userspace ] && [ -n "$speed" ]; then
+		case "$speed" in *[!0-9]*) return 1;; esac
+		available="$(cat "$policy/scaling_available_frequencies")" || return 1
+		case " $available " in *" $speed "*) ;; *) return 1;; esac
+	fi
+
+	if [ -n "$maxfreq" ]; then
+		printf '%s\n' "$maxfreq" > "$policy/scaling_max_freq" || return 1
+		[ "$(cat "$policy/scaling_max_freq")" = "$maxfreq" ] || return 1
+	fi
+	printf '%s\n' "$governor" > "$policy/scaling_governor" || return 1
+	[ "$(cat "$policy/scaling_governor")" = "$governor" ] || return 1
+	if [ "$governor" = userspace ] && [ -n "$speed" ]; then
+		printf '%s\n' "$speed" > "$policy/scaling_setspeed" || return 1
+	fi
+	return 0
+}
+
+start() {
+	local governor speed maxfreq policy
+	config_load cpufreq || return 1
+	config_foreach get_config cpufreq
+	for policy in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+		apply_policy "$policy" || return 1
+	done
+}

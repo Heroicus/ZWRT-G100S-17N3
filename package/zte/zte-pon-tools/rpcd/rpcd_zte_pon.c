@@ -99,6 +99,14 @@ static void rpc_add_null(struct blob_buf *b, const char *name)
 	blobmsg_add_field(b, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
 }
 
+static void rpc_link_flag(const char *name, bool valid, bool up)
+{
+	if (valid)
+		blobmsg_add_u8(&g_rbuf, name, up);
+	else
+		rpc_add_null(&g_rbuf, name);
+}
+
 static const char *rpc_vlan_act_str(uint8_t act)
 {
 	switch (act) {
@@ -127,7 +135,9 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 
 	blob_buf_init(&g_rbuf, 0);
 
-	if (!shm || !zte_pon_shm_read_snapshot(shm, &snap)) {
+	/* Reject abandoned snapshots after a crash. Allow two idle periods. */
+	if (!shm || !zte_pon_shm_read_snapshot(shm, &snap) ||
+	    !snap.mono_ms || rpc_mono_ms() > snap.mono_ms + 60000ULL) {
 		blobmsg_add_u8(&g_rbuf, "ok", 0);
 		blobmsg_add_string(&g_rbuf, "error", "shm_unavailable");
 		return ubus_send_reply(ctx, req, g_rbuf.head);
@@ -150,6 +160,10 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 	/* 1. Driver live status */
 	tbl = blobmsg_open_table(&g_rbuf, "driver");
 	blobmsg_add_u8(&g_rbuf, "present", snap.drv_present != 0U);
+	if (snap.epon_fec_flags & ZTE_EPON_FEC_VALID) {
+		blobmsg_add_u8(&g_rbuf, "fec_rx_en", !!(snap.epon_fec_flags & ZTE_EPON_FEC_RX));
+		blobmsg_add_u8(&g_rbuf, "fec_tx_en", !!(snap.epon_fec_flags & ZTE_EPON_FEC_TX));
+	}
 	blobmsg_add_string(&g_rbuf, "mode", snap.mode_str);
 	blobmsg_add_u32(&g_rbuf, "mode_id", snap.pon_mode_id);
 	blobmsg_add_string(&g_rbuf, "onu_state", snap.onu_state_str);
@@ -265,22 +279,35 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 	blobmsg_add_u8(&g_rbuf, "flow_offloading", snap.npu_flow_offload != 0U);
 	blobmsg_add_u8(&g_rbuf, "flow_offloading_hw", snap.npu_flow_offload_hw != 0U);
 	blobmsg_add_u32(&g_rbuf, "fullcone", snap.npu_fullcone);
-	blobmsg_add_u8(&g_rbuf, "fullcone_active", snap.npu_fullcone_active != 0U);
 	blobmsg_add_u8(&g_rbuf, "ready", snap.npu_ready != 0U);
 	blobmsg_add_u32(&g_rbuf, "api", snap.npu_api);
 	blobmsg_add_u32(&g_rbuf, "ddr_mb", snap.npu_ddr_mb);
 	blobmsg_add_u32(&g_rbuf, "seddr_mb", snap.npu_seddr_mb);
 	blobmsg_add_u32(&g_rbuf, "zcam_used", snap.npu_zcam_used);
-	blobmsg_add_u32(&g_rbuf, "conntrack_total", snap.npu_conntrack_total);
-	blobmsg_add_u32(&g_rbuf, "conntrack_offload", snap.npu_conntrack_offload);
+	if (snap.npu_conntrack_total != UINT32_MAX)
+		blobmsg_add_u32(&g_rbuf, "conntrack_total", snap.npu_conntrack_total);
+	if (snap.npu_conntrack_offload != UINT32_MAX)
+		blobmsg_add_u32(&g_rbuf, "conntrack_offload", snap.npu_conntrack_offload);
 	blobmsg_add_u8(&g_rbuf, "qos_enabled", snap.npu_qos_enabled != 0U);
 	blobmsg_add_u8(&g_rbuf, "l2br_armed", snap.npu_l2br_armed != 0U);
 	blobmsg_add_string(&g_rbuf, "tcp_cc", snap.npu_tcp_cc);
 	blobmsg_add_string(&g_rbuf, "wan_ports", snap.npu_wan_ports);
-	blobmsg_add_u8(&g_rbuf, "zx279201_ready", snap.npu_zx201_ready != 0U);
+	const uint16_t links = snap.npu_zx201_flags;
+	const struct zte_pon_shm_port *lan1 = &snap.ports[ZTE_ZX201_LAN1_INDEX];
+
+	rpc_link_flag("zx279201_ready", links & ZTE_ZX201_READY_VALID, snap.npu_zx201_ready);
 	blobmsg_add_string(&g_rbuf, "zx279201_chip_id", snap.npu_zx201_id);
-	blobmsg_add_u8(&g_rbuf, "zx279201_10g_link", snap.npu_zx201_10g_link != 0U);
-	blobmsg_add_u8(&g_rbuf, "zx279201_phy_link", snap.npu_zx201_phy_link != 0U);
+	rpc_link_flag("zx279201_10g_link", links & ZTE_ZX201_CPU_VALID, snap.npu_zx201_10g_link);
+	rpc_link_flag("zx279201_2500basex_link", links & ZTE_ZX201_XMAC3_VALID, links & ZTE_ZX201_XMAC3_UP);
+	rpc_link_flag("zx279201_phy_link", links & ZTE_ZX201_PHY_VALID, snap.npu_zx201_phy_link);
+	if ((links & ZTE_ZX201_SPI_LINKS) && lan1->speed_mbps > 0)
+		blobmsg_add_u32(&g_rbuf, "zx279201_speed_mbps", (uint32_t)lan1->speed_mbps);
+	else
+		rpc_add_null(&g_rbuf, "zx279201_speed_mbps");
+	if ((links & ZTE_ZX201_SPI_LINKS) && lan1->duplex[0])
+		blobmsg_add_string(&g_rbuf, "zx279201_duplex", lan1->duplex);
+	else
+		rpc_add_null(&g_rbuf, "zx279201_duplex");
 	blobmsg_close_table(&g_rbuf, sub);
 
 	sub = blobmsg_open_table(&g_rbuf, "system");
@@ -317,7 +344,8 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 		sub = blobmsg_open_table(&g_rbuf, NULL);
 		blobmsg_add_string(&g_rbuf, "name", pt->name);
 		blobmsg_add_string(&g_rbuf, "cap", pt->cap);
-		blobmsg_add_u8(&g_rbuf, "up", pt->up != 0U);
+		rpc_link_flag("up", k != ZTE_ZX201_LAN1_INDEX ||
+			      !(links & ZTE_ZX201_SPI_LINKS) || (links & ZTE_ZX201_PHY_VALID), pt->up);
 		blobmsg_add_u32(&g_rbuf, "speed", pt->speed_mbps > 0 ? (uint32_t)pt->speed_mbps : 0U);
 		blobmsg_add_string(&g_rbuf, "duplex", pt->duplex);
 		blobmsg_add_string(&g_rbuf, "operstate", pt->operstate);
@@ -350,7 +378,10 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 
 		sub = blobmsg_open_table(&g_rbuf, "zx279201");
 		blobmsg_add_u8(&g_rbuf, "ready", snap.fttr_zx201_ready != 0U);
-		blobmsg_add_string(&g_rbuf, "chip_id", chip_hex);
+		if (snap.fttr_zx201_chip_id)
+			blobmsg_add_string(&g_rbuf, "chip_id", chip_hex);
+		else
+			rpc_add_null(&g_rbuf, "chip_id");
 		blobmsg_add_u8(&g_rbuf, "pon_abs", snap.fttr_pon_abs != 0U);
 		blobmsg_add_u8(&g_rbuf, "bob_reset_n", snap.fttr_bob_rst_n != 0U);
 		blobmsg_add_u8(&g_rbuf, "tx_disable", snap.fttr_tx_disable != 0U);

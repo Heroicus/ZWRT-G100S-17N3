@@ -1,464 +1,185 @@
-name: Build iStoreOS 25.12.6 for ZTE G100S-17N3 (464M Single-System)
+name: Build signed G100S 464M and G100P 256M test artifacts
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag (e.g. v1.0.0); leave empty for artifact-only build"
-        required: false
-        default: ""
+        description: Version baked into the APK feed URL (no tag will be created)
+        type: choice
+        required: true
+        default: v1.3.0
+        options:
+          - v1.3.0
       publish_kmods:
-        description: "Publish signed kmod feed to gh-pages/kmods/<release_tag>/ when release_tag is set"
+        description: Reserved for compatibility. This build accepts false only.
         type: boolean
         required: false
-        default: true
-# Note: Intentionally workflow_dispatch-only so pushing locally-built/signed release tags
-# never triggers an ephemeral-key CI build that overwrites gh-pages/kmods/<tag>/ or Release assets.
-# Configure repository secret APK_SIGNING_KEY_PEM before running CI release builds.
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: build-istoreos-g100s-${{ github.ref }}
+  group: g100-dual-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 350
+    env:
+      EXPECTED_DER_SHA256: 56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      PUBLISH_KMODS: ${{ inputs.publish_kmods }}
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Maximize runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          sudo apt-get clean
-          df -h
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release metadata and kmod feed URL
-        id: meta
+      - name: Validate build-only request
         run: |
           set -euo pipefail
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if [ -n "$TAG" ]; then
-            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
-              echo "::error::Invalid release_tag format: $TAG (expected vX.Y.Z)"
-              exit 1
-            fi
-          fi
+          [[ "$RELEASE_TAG" == v1.3.0 && "$PUBLISH_KMODS" == false ]] || {
+            echo "::error::Only v1.3.0 builds with publish_kmods=false are supported."
+            exit 1
+          }
 
-          OWNER="${GITHUB_REPOSITORY%%/*}"
-          REPO="${GITHUB_REPOSITORY#*/}"
-          OWNER_LOWER="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
-          GH_PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO}"
-          KMOD_FEED_URL=""
-          SHOULD_PUBLISH_KMODS="false"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-          if [ -n "$TAG" ]; then
-            KMOD_FEED_URL="${GH_PAGES_URL}/kmods/${TAG}/packages.adb"
-            if [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${{ inputs.publish_kmods }}" = "true" ]; then
-              SHOULD_PUBLISH_KMODS="true"
-            fi
-          fi
-
-          {
-            echo "release_tag=${TAG}"
-            echo "gh_pages_url=${GH_PAGES_URL}"
-            echo "kmod_feed_url=${KMOD_FEED_URL}"
-            echo "should_publish_kmods=${SHOULD_PUBLISH_KMODS}"
-          } >> "$GITHUB_OUTPUT"
-          echo "Resolved: tag='${TAG}' publish_kmods='${SHOULD_PUBLISH_KMODS}' feed='${KMOD_FEED_URL}'"
-
-      - name: Install OpenWrt / iStoreOS build dependencies
+      - name: Check release configuration and runner capacity
         run: |
+          set -euo pipefail
+          cmp .github/workflows/build-istoreos-g100s.yml tools/g100s-17n3/github-workflow-build-istoreos-g100s.yml
+          defaults=target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults
+          sh -n "$defaults"
+          grep -Fq "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/$RELEASE_TAG/packages.adb" "$defaults"
+          python3 -B -m unittest discover -s tests/release -v
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h .
+          free -h
+
+      - name: Install toolchain and image verification prerequisites
+        run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gettext \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
             git gnutls-dev gperf haveged help2man intltool kmod libelf-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm mkisofs \
-            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            ninja-build openssl p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
             python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
-            subversion swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd zlib1g-dev zstd
+            subversion swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd xz-utils zlib1g-dev zstd
 
-      - name: Install Go bootstrap (>= 1.24.6 for golang1.26)
+      - name: Install the Go bootstrap SDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+          cache: false
+
+      - name: Configure both boards in a single kernel build
         run: |
-          GO_VER=1.24.6
-          ARCH=$(dpkg --print-architecture)
-          curl -fsSL "https://go.dev/dl/go${GO_VER}.linux-${ARCH}.tar.gz" -o /tmp/go.tar.gz
-          sudo rm -rf /opt/go-bootstrap
-          sudo mkdir -p /opt/go-bootstrap
-          sudo tar -C /opt/go-bootstrap --strip-components=1 -xzf /tmp/go.tar.gz
-          rm -f /tmp/go.tar.gz
-          /opt/go-bootstrap/bin/go version
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          tools/g100s-17n3/prepare-cpufreq.sh
+          go_root=$(go env GOROOT)
+          test -x "$go_root/bin/go"
+          printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
+          tools/g100s-17n3/prepare-dual-profile.sh "$RUNNER_TEMP/g100.config" "$RUNNER_TEMP/go.config"
+          cp "$RUNNER_TEMP/g100.config" .config
+          make defconfig
+          for option in SIGNED_PACKAGES SIGNATURE_CHECK USE_APK TARGET_MULTI_PROFILE \
+                        TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_INITRAMFS_SEPARATE \
+                        TARGET_INITRAMFS_COMPRESSION_XZ PACKAGE_kmod-zte-zx279201 \
+                        PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
+                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3 \
+                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m; do
+            grep -Fxq "CONFIG_$option=y" .config || { echo "::error::Missing CONFIG_$option"; exit 1; }
+          done
+          grep -Fxq "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$go_root\"" .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config)" -eq 2
+          if grep -Eq '^CONFIG_(ALL_KMODS|BUILDBOT|TARGET_ALL_PROFILES|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config; then
+            echo "::error::Incompatible release configuration"
+            exit 1
+          fi
+          make -j4 download
 
-      - name: Provision ECDSA P-256 APK signing keypair
+      - name: Check G100 radio lifecycle, defaults, configuration and LuCI
+        run: |
+          set -euo pipefail
+          export MT76_ARCHIVE="$PWD/dl/mt76-2026.03.19~39c960c3.tar.zst"
+          python3 -B -m unittest discover -s tests/woe -v
+          python3 -B -m unittest discover -s tests/accel -v
+          python3 -B tests/wifi7/mlo.py --build-uci
+          python3 -B tests/wifi7/mru.py
+          python3 -B tests/pon/verify.py
+          node tests/wifi7/ui.js
+          node tests/accel/test_view.js
+          node tests/accel/pon_runtime.js
+
+      - name: Require the pinned official APK signing identity
         env:
           APK_SIGNING_KEY_PEM: ${{ secrets.APK_SIGNING_KEY_PEM }}
         run: |
+          set +x
           set -euo pipefail
+          [[ -n "$APK_SIGNING_KEY_PEM" ]] || { echo "::error::APK signing secret is missing"; exit 1; }
           umask 077
-          if [ -n "${APK_SIGNING_KEY_PEM}" ]; then
-            printf '%s\n' "${APK_SIGNING_KEY_PEM}" > private-key.pem
-            chmod 600 private-key.pem
-            openssl ec -in private-key.pem -check -noout >/dev/null 2>&1
-            openssl ec -in private-key.pem -pubout -out public-key.pem 2>/dev/null
-            echo "Loaded persistent APK signing key from secrets.APK_SIGNING_KEY_PEM"
-          else
-            openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem
-            chmod 600 private-key.pem
-            openssl ec -in private-key.pem -pubout -out public-key.pem 2>/dev/null
-            echo "::notice::secrets.APK_SIGNING_KEY_PEM is unset; generated an ephemeral prime256v1 keypair for this release (baked into firmware /etc/apk/keys/public-key.pem and used to sign this release's packages.adb). Configure APK_SIGNING_KEY_PEM for a persistent signing identity across builds."
-          fi
+          mkdir "$RUNNER_TEMP/g100-signer"
+          key="$RUNNER_TEMP/g100-signer/private-key.pem"
+          printf '%s\n' "$APK_SIGNING_KEY_PEM" > "$key"
+          unset APK_SIGNING_KEY_PEM
+          [[ ! -e private-key.pem && ! -L private-key.pem && ! -e public-key.pem && ! -L public-key.pem ]]
+          openssl ec -check -noout -in "$key" </dev/null >/dev/null 2>&1
+          openssl pkey -in "$key" -pubout -out public-key.pem </dev/null 2>/dev/null
+          fp=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
+          [[ "$fp" == "$EXPECTED_DER_SHA256" ]] || { echo "::error::Unexpected APK public key"; exit 1; }
           chmod 644 public-key.pem
-          PUB_FP="$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | awk '{print $1}')"
-          echo "APK public key SHA-256 fingerprint: ${PUB_FP}"
+          echo "Verified APK public key SHA-256: $fp"
 
-      - name: Synchronize and activate versioned kmod feed URL in uci-defaults
-        if: steps.meta.outputs.should_publish_kmods == 'true'
-        env:
-          KMOD_FEED_URL: ${{ steps.meta.outputs.kmod_feed_url }}
+      - name: Build, sign and verify both firmware sets
         run: |
           set -euo pipefail
-          DEFAULTS="target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
-          test -f "$DEFAULTS"
-          python3 - "$DEFAULTS" "$KMOD_FEED_URL" << 'PYEOF'
-          import re, sys
-          path, feed_url = sys.argv[1], sys.argv[2]
-          txt = open(path, "r", encoding="utf-8").read()
-          # Match either active or commented placeholder URL inside g100s-kmods.list / zwrt-g100s-kmods.list
-          line_pat = re.compile(r"^[ \t]*#?[ \t]*https://[^\s'\"]+/kmods/[^/\s'\"]+/packages\.adb[ \t]*$", re.M)
-          if line_pat.search(txt):
-              new_txt = line_pat.sub(feed_url, txt, count=1)
-          elif "rm -f /etc/apk/repositories.d/zwrt-g100s-kmods.list" in txt:
-              replacement = (
-                  "rm -f /etc/apk/repositories.d/zwrt-g100s-kmods.list\n"
-                  "mkdir -p /etc/apk/repositories.d\n"
-                  "cat <<'KMOD_EOF' > /etc/apk/repositories.d/g100s-kmods.list\n"
-                  f"{feed_url}\n"
-                  "KMOD_EOF"
-              )
-              new_txt = txt.replace(
-                  "rm -f /etc/apk/repositories.d/zwrt-g100s-kmods.list",
-                  replacement,
-                  1,
-              )
-          else:
-              raise SystemExit(f"Could not locate kmod feed hook in {path}")
-          open(path, "w", encoding="utf-8").write(new_txt)
-          PYEOF
-          sh -n "$DEFAULTS"
-          grep -nE "g100s-kmods\.list|^https://.*/kmods/.*/packages\.adb$" "$DEFAULTS"
+          export BUILD_KEY_APK_SEC="$RUNNER_TEMP/g100-signer/private-key.pem"
+          trap 'rm -f -- "$BUILD_KEY_APK_SEC"' EXIT
+          test -s "$BUILD_KEY_APK_SEC"
+          jobs=$(nproc)
+          if (( jobs > 4 )); then jobs=4; fi
+          # Reserve memory for the kernel linker and firmware compressors.
+          ram_jobs=$(awk '/^MemTotal:/ {print int($2 / 2200000)}' /proc/meminfo)
+          if (( jobs > ram_jobs )); then jobs=$ram_jobs; fi
+          if (( jobs < 1 )); then jobs=1; fi
+          make -j"$jobs" BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC" ||
+            make -j1 BUILD_KEY_APK_SEC="$BUILD_KEY_APK_SEC"
+          [[ ! -e private-key.pem && ! -L private-key.pem ]]
+          tools/g100s-17n3/stage-dual-release.sh "$RUNNER_TEMP/g100-out"
 
-      - name: Update and install feeds
-        run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Configure and build 464M single-system firmware (single-pass zero-ABI-drift)
-        run: |
-          set -euo pipefail
-          cp configs/g100s-17n3-istoreos-25.12.defconfig .config
-          {
-            echo 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="/opt/go-bootstrap"'
-            echo 'CONFIG_SIGNED_PACKAGES=y'
-            echo '# CONFIG_BUILDBOT is not set'
-            echo '# CONFIG_PACKAGE_kmod-tun is not set'
-          } >> .config
-          make defconfig
-
-          # Guardrails before compilation: enforce APK signing, public-key baking, and kmod-npu-tun exclusivity
-          grep -q '^CONFIG_USE_APK=y$' .config
-          grep -q '^CONFIG_SIGNED_PACKAGES=y$' .config
-          ! grep -q '^CONFIG_BUILDBOT=y$' .config
-          ! grep -q '^CONFIG_PACKAGE_kmod-tun=[ym]$' .config
-          grep -q '^CONFIG_PACKAGE_kmod-npu-tun=y$' .config
-
-          make download -j$(nproc)
-          make -j$(nproc) || make -j1 V=s
-
-      - name: Build slim XZ 464M transit & recovery initramfs ITB
-        run: |
-          mkdir -p /tmp/release-out
-          cp -a bin/targets/zte/zx279133/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin /tmp/release-out/
-          cp -a bin/targets/zte/zx279133/istoreos-zte-zx279133-zte_g100s-17n3.manifest /tmp/release-out/
-          ./tools/g100s-17n3/build-rescue-itb.sh /tmp/release-out/istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb
-
-      - name: Stage signed kmod feed and run Zero-ABI-Drift verification gate
-        run: |
-          set -euo pipefail
-          TOPDIR="$PWD"
-          APK="$TOPDIR/staging_dir/host/bin/apk"
-          PKGDIR="$TOPDIR/bin/targets/zte/zx279133/packages"
-          KBUILD="$TOPDIR/build_dir/target-aarch64_cortex-a53_musl/linux-zte_zx279133"
-          LDIR="$(ls -d "$KBUILD"/linux-* | head -n 1)"
-          LINUX_VER="$(basename "$LDIR" | sed 's/^linux-//')"
-          VERMAGIC="$(tr -d '[:space:]' < "$LDIR/.vermagic")"
-          KMOD_OUT="/tmp/kmod-feed-out"
-
-          rm -rf "$KMOD_OUT"
-          mkdir -p "$KMOD_OUT"
-
-          # Stage strictly kernel-*.apk + kmod-*.apk into dedicated kmod feed
-          cp -a "$PKGDIR"/kernel-*.apk "$PKGDIR"/kmod-*.apk "$KMOD_OUT/"
-
-          # Guard: kmod-npu-tun MUST exist and conflicting kmod-tun MUST NOT exist
-          ls "$KMOD_OUT"/kmod-npu-tun-*.apk >/dev/null
-          if ls "$KMOD_OUT"/kmod-tun-*.apk >/dev/null 2>&1; then
-            echo "::error::Conflicting kmod-tun-*.apk found alongside kmod-npu-tun!"
-            exit 1
-          fi
-
-          # Generate signed APK v3 repository index (packages.adb) and OpenWrt v2 index.json
-          (
-            cd "$KMOD_OUT"
-            "$APK" mkndx \
-              --root "$TOPDIR" \
-              --keys-dir "$TOPDIR" \
-              --allow-untrusted \
-              --sign "$TOPDIR/private-key.pem" \
-              --output packages.adb \
-              kernel-*.apk kmod-*.apk
-            "$APK" adbdump --format json packages.adb | \
-              "$TOPDIR/scripts/make-index-json.py" -f apk -a aarch64_cortex-a53 - > index.json
-          )
-
-          cp -a "$TOPDIR/public-key.pem" "$KMOD_OUT/public-key.pem"
-          chmod 644 "$KMOD_OUT/public-key.pem"
-
-          WORK="$(mktemp -d)"
-          trap 'rm -rf "$WORK"' EXIT
-
-          # Gate 1: Verify kernel vermagic == 100% of kmod-*.apk kernel dependencies + file-size integrity
-          "$APK" adbdump --format json "$KMOD_OUT/packages.adb" > "$WORK/index.json"
-          KERNEL_PKG_VER="$(python3 - "$WORK/index.json" "$KMOD_OUT" "$LINUX_VER" "$VERMAGIC" << 'PYEOF'
-          import json, os, sys
-          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-          kmod_dir, linux_ver, vermagic = sys.argv[2], sys.argv[3], sys.argv[4]
-          pkgs = data.get("packages", [])
-          kernels = [p for p in pkgs if p.get("name") == "kernel"]
-          assert len(kernels) == 1, f"Expected 1 kernel pkg, got {len(kernels)}"
-          kver = kernels[0]["version"]
-          expected_prefix = f"{linux_ver}~{vermagic}-"
-          assert kver.startswith(expected_prefix), f"kernel version {kver} != {expected_prefix}*"
-          kmods = [p for p in pkgs if p.get("name", "").startswith("kmod-")]
-          assert len(kmods) > 0, "No kmod-* packages indexed"
-          bad_dep = [p["name"] for p in kmods if f"kernel={kver}" not in p.get("depends", [])]
-          assert not bad_dep, f"ABI/vermagic dependency mismatch in: {bad_dep}"
-          for p in pkgs:
-              fn = f"{p['name']}-{p['version']}.apk"
-              fp = os.path.join(kmod_dir, fn)
-              assert os.path.isfile(fp), f"Indexed apk missing on disk: {fn}"
-              assert os.path.getsize(fp) == p.get("file-size"), f"Size mismatch for {fn}"
-          print(kver)
-          PYEOF
-          )"
-          echo "Gate 1 PASS: kernel=${KERNEL_PKG_VER} verified across all indexed kmod-*.apk packages"
-          printf '%s %s %s\n' "$LINUX_VER" "$VERMAGIC" "$KERNEL_PKG_VER" > "$KMOD_OUT/vermagic.txt"
-
-          # Gate 2: Verify ELF .modinfo vermagic of critical in-tree & out-of-tree .ko modules
-          EXPECTED_MOD_VERMAGIC="${LINUX_VER} SMP preempt mod_unload aarch64"
-          for pkg_glob in \
-            'kmod-zte-npu-7*.apk' \
-            'kmod-zte-npu-pon-*.apk' \
-            'kmod-zte-fnoffload-*.apk' \
-            'kmod-npu-tun-*.apk' \
-            'kmod-cfg80211-*.apk' \
-            'kmod-mac80211-*.apk' \
-            'kmod-mt76-core-*.apk' \
-            'kmod-mt7996e-*.apk'; do
-            APK_FILE="$(ls "$KMOD_OUT"/$pkg_glob | head -n 1)"
-            EX_DIR="$WORK/ex_$(basename "$APK_FILE" .apk)"
-            mkdir -p "$EX_DIR"
-            "$APK" extract --allow-untrusted --destination "$EX_DIR" "$APK_FILE" >/dev/null
-            KO_FOUND=0
-            while IFS= read -r ko; do
-              KO_FOUND=1
-              ACTUAL_VM="$(modinfo -F vermagic "$ko" | sed 's/[[:space:]]*$//')"
-              if [ "$ACTUAL_VM" != "$EXPECTED_MOD_VERMAGIC" ]; then
-                echo "::error::vermagic mismatch in $(basename "$ko"): got '${ACTUAL_VM}', expected '${EXPECTED_MOD_VERMAGIC}'"
-                exit 1
-              fi
-              echo "  [vermagic OK] $(basename "$ko"): ${ACTUAL_VM}"
-            done < <(find "$EX_DIR" -name '*.ko' | sort)
-            test "$KO_FOUND" -eq 1
-          done
-          echo "Gate 2 PASS: All critical in-tree (npu/pon/fnoffload/tun) and out-of-tree (cfg80211/mac80211/mt7996e) .ko vermagics match vmlinux"
-
-          # Gate 3: Binary machine-instruction ABI verification (struct net_device.ieee80211_ptr offset in cfg80211.ko == linux headers)
-          CC_BIN="$(ls "$TOPDIR"/staging_dir/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-gcc | head -n 1)"
-          OBJDUMP_BIN="$(ls "$TOPDIR"/staging_dir/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-objdump | head -n 1)"
-          cat << 'CEOF' > "$WORK/abi_probe.c"
-          #include <linux/stddef.h>
-          #include <linux/netdevice.h>
-          void _abi_probe(void) {
-              asm volatile("/* NETDEV_IEEE80211_PTR=%c0 */" :: "i"(offsetof(struct net_device, ieee80211_ptr)));
-          }
-          CEOF
-          STAGING_DIR="$TOPDIR/staging_dir" "$CC_BIN" -std=gnu11 -fms-extensions -Wno-address-of-packed-member -D__KERNEL__ \
-            -nostdinc -isystem "$("$CC_BIN" -print-file-name=include)" \
-            -I"$LDIR/arch/arm64/include" -I"$LDIR/arch/arm64/include/generated" \
-            -I"$LDIR/include" -I"$LDIR/arch/arm64/include/uapi" -I"$LDIR/arch/arm64/include/generated/uapi" \
-            -I"$LDIR/include/uapi" -I"$LDIR/include/generated/uapi" \
-            -include "$LDIR/include/linux/compiler-version.h" \
-            -include "$LDIR/include/linux/kconfig.h" \
-            -S -O2 "$WORK/abi_probe.c" -o "$WORK/abi_probe.s"
-          EXPECTED_OFF="$(sed -n 's|.*/\* NETDEV_IEEE80211_PTR=\([0-9]*\) \*/.*|\1|p' "$WORK/abi_probe.s")"
-          test -n "$EXPECTED_OFF"
-          CFG_KO="$(find "$WORK"/ex_kmod-cfg80211-* -name 'cfg80211.ko' | head -n 1)"
-          "$OBJDUMP_BIN" -d --disassemble=cfg80211_get_drvinfo "$CFG_KO" > "$WORK/cfg80211_get_drvinfo.asm"
-          grep -qE "ldr[[:space:]]+x[0-9]+,[[:space:]]*\[x0,[[:space:]]*#${EXPECTED_OFF}\]" "$WORK/cfg80211_get_drvinfo.asm"
-          echo "Gate 3 PASS: cfg80211.ko cfg80211_get_drvinfo loads dev->ieee80211_ptr at exact kernel offset #${EXPECTED_OFF}"
-
-          # Gate 4: End-to-end cryptographic verification using ONLY public-key.pem extracted from built base-files-*.apk
-          mkdir -p "$WORK/bf" "$WORK/keys" "$WORK/simroot/etc/apk"
-          "$APK" extract --allow-untrusted --destination "$WORK/bf" "$PKGDIR"/base-files-*.apk >/dev/null
-          test -s "$WORK/bf/etc/apk/keys/public-key.pem"
-          cmp -s "$WORK/bf/etc/apk/keys/public-key.pem" "$KMOD_OUT/public-key.pem"
-          cp "$WORK/bf/etc/apk/keys/public-key.pem" "$WORK/keys/public-key.pem"
-          "$APK" verify --keys-dir "$WORK/keys" "$KMOD_OUT/packages.adb"
-          "$APK" --root "$WORK/simroot" --keys-dir "$WORK/keys" --arch aarch64_cortex-a53 \
-            --repositories-file /dev/null --repository "file://${KMOD_OUT}/packages.adb" \
-            search -e kmod-zte-npu kmod-mt7996e kmod-npu-tun
-          echo "Gate 4 PASS: packages.adb verified cryptographically against firmware-baked /etc/apk/keys/public-key.pem without --allow-untrusted"
-
-          # Gate 5: Generate SHA256SUMS.txt and verify no private key leaked into publish directories
-          (
-            cd "$KMOD_OUT"
-            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt >/dev/null
-          )
-          if grep -rqa "PRIVATE KEY" "$KMOD_OUT" /tmp/release-out; then
-            echo "::error::Private key material detected in staged outputs!"
-            exit 1
-          fi
-          echo "Gate 5 PASS: Staged $(ls "$KMOD_OUT"/kmod-*.apk | wc -l) kmod APKs ($(du -sh "$KMOD_OUT" | awk '{print $1}'))"
-
-      - name: Verify image ceilings, fwtool metadata, and SHA256SUMS
-        run: |
-          set -e
-          OUT=/tmp/release-out
-          cp -a tools/g100s-17n3/g100s-migrate-464m.sh "$OUT/"
-          cp -a tools/g100s-17n3/g100s_mk_env.py "$OUT/"
-          chmod +x "$OUT/g100s-migrate-464m.sh" "$OUT/g100s_mk_env.py"
-          CC_BIN=$(ls staging_dir/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-gcc | head -n 1)
-          STAGING_DIR="$PWD/staging_dir" "$CC_BIN" -O2 -static -s tools/g100s-17n3/mtd_erase_strict.c -o "$OUT/mtd_erase_strict"
-
-          TRANSIT_SZ=$(stat -c%s "$OUT/istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb")
-          echo "Transit initramfs size: ${TRANSIT_SZ} B (limit 15728640)"
-          test "$TRANSIT_SZ" -le 15728640
-
-          ./staging_dir/host/bin/fwtool -i /tmp/fw.meta "$OUT/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
-          cat /tmp/fw.meta
-          grep -q '"compat_version": "2.0"' /tmp/fw.meta
-
-          (cd "$OUT" && sha256sum \
-            istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin \
-            istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb \
-            istoreos-zte-zx279133-zte_g100s-17n3.manifest \
-            g100s-migrate-464m.sh \
-            mtd_erase_strict \
-            g100s_mk_env.py > SHA256SUMS.txt)
-          cat "$OUT/SHA256SUMS.txt"
-          "$OUT/g100s-migrate-464m.sh" --check --dir "$OUT"
-
-      - name: Upload firmware build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: istoreos-g100s-17n3-464m
-          path: /tmp/release-out/
-          retention-days: 30
-
-      - name: Upload signed kmod feed artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: istoreos-g100s-17n3-464m-kmods
-          path: /tmp/kmod-feed-out/
-          retention-days: 30
-
-      - name: Publish signed kmod feed to gh-pages/kmods/<release_tag>/
-        if: steps.meta.outputs.should_publish_kmods == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-          GH_PAGES_URL: ${{ steps.meta.outputs.gh_pages_url }}
-        run: |
-          set -euo pipefail
-          GHP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$GHP_DIR"' EXIT
-          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-
-          git init -q "$GHP_DIR"
-          cd "$GHP_DIR"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add origin "$REMOTE_URL"
-
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git fetch --depth=1 origin gh-pages
-            git checkout -q -B gh-pages FETCH_HEAD
-          else
-            git checkout -q --orphan gh-pages
-          fi
-
-          touch .nojekyll
-          mkdir -p kmods
-          rm -rf "kmods/${RELEASE_TAG}"
-          mkdir -p "kmods/${RELEASE_TAG}"
-          cp -a /tmp/kmod-feed-out/. "kmods/${RELEASE_TAG}/"
-
-          # Generate minimal browsable index preserving all prior release feeds
-          {
-            echo '<!doctype html><meta charset="utf-8"><title>ZWRT G100S-17N3 Signed Kmod Feeds</title>'
-            echo '<h1>ZTE G100S-17N3 Signed Linux 7.3.6 APK Kmod Feeds</h1><ul>'
-            for d in kmods/v*; do
-              [ -d "$d" ] || continue
-              t="$(basename "$d")"
-              vm="$(cat "$d/vermagic.txt" 2>/dev/null || true)"
-              echo "<li><a href=\"${t}/packages.adb\">${t}/packages.adb</a> — <code>${vm}</code></li>"
-            done
-            echo '</ul>'
-          } > kmods/index.html
-
-          git add .nojekyll "kmods/${RELEASE_TAG}" kmods/index.html
-          if git diff --cached --quiet; then
-            echo "gh-pages/kmods/${RELEASE_TAG}/ is already up to date"
-          else
-            VERMAGIC_INFO="$(cat "kmods/${RELEASE_TAG}/vermagic.txt")"
-            git commit -q -m "kmods(${RELEASE_TAG}): publish signed Linux 7.3.6 kmod feed (${VERMAGIC_INFO})"
-            for attempt in 1 2 3; do
-              if git push origin HEAD:gh-pages; then
-                break
-              fi
-              if [ "$attempt" -eq 3 ]; then
-                echo "::error::Failed to push gh-pages after 3 attempts"
-                exit 1
-              fi
-              git fetch --depth=1 origin gh-pages
-              git rebase FETCH_HEAD
-            done
-          fi
-          echo "Published signed kmod feed: ${GH_PAGES_URL}/kmods/${RELEASE_TAG}/packages.adb"
-
-      - name: Publish GitHub Release
-        if: steps.meta.outputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
-        run: |
-          gh release create "$RELEASE_TAG" /tmp/release-out/* \
-            --title "$RELEASE_TAG — iStoreOS 25.12.6 for ZTE G100S-17N3 / G100P-17N3 (464M)" \
-            --generate-notes || \
-          gh release upload "$RELEASE_TAG" /tmp/release-out/* --clobber
-
-      - name: Wipe signing private key from runner
+      - name: Remove the signing file before artifact upload
         if: always()
         run: |
-          rm -f private-key.pem
+          set -euo pipefail
+          rm -f -- "$RUNNER_TEMP/g100-signer/private-key.pem"
+          test ! -e "$RUNNER_TEMP/g100-signer/private-key.pem"
+
+      - name: Upload verified firmware and migration tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-g100-dual-v1.3.0
+          path: ${{ runner.temp }}/g100-out/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload the signed kernel repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-g100-kmods-v1.3.0
+          path: ${{ runner.temp }}/g100-out/kmods/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

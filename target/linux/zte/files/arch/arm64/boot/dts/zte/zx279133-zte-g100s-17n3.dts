@@ -37,6 +37,12 @@
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
 		};
+
+		/* Wi-Fi WOE 直写 DDR 区（32 MiB，no-map） */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
 	};
 
 	/*
@@ -402,8 +408,8 @@
 /*
  * 2.5G lan1 (RTL8221B @ MDIO0 PHY1) hangs off ZX279201 XMAC3; SoC
  * XMAC0/XPCS0/uni_serdes runs 10GBASE-R with hardware 0x0703 tagging
- * (UNI57, PPU D-19/D-20 NPU offload) to companion XMAC0. MT7993 uses mt76
- * (no WOE), so zte,woe-ext-desc-32b is not set.
+ * (UNI57, PPU D-19/D-20 NPU offload) to companion XMAC0. MT7993 uses the standard
+ * 16-byte DMAD with mt76 in both D-15 and D-16.
  */
 &nppt {
 	label = "eth0";
@@ -534,3 +540,8 @@
 	};
 };
 #endif /* G100_FLASH_256M */
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};

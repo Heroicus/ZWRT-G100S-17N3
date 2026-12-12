@@ -81,7 +81,7 @@ function actionRow(title, desc, btnEl) {
 function matchOmciFilter(frame, filterKey) {
 	var cid = Number(frame.class_id);
 	if (filterKey === 'err')
-		return !frame.mic_ok || Number(frame.result) > 0;
+		return frame.mic_ok === false || Number(frame.result) > 0;
 	if (filterKey === 'sec')
 		return cid === 332 || cid === 131;
 	if (filterKey === 'flow')
@@ -102,21 +102,21 @@ return view.extend({
 		var self = this;
 		api.ensureCss();
 		return Promise.all([
-			api.pollTelemetry(api.loadCachedSnapshot(), true).then(function(st) {
+			api.pollTelemetry(null, true).then(function(st) {
 				self.loadError = null;
 				return st || {};
 			}).catch(function(err) {
 				self.loadError = err && err.message ? err.message : String(err);
 				return {};
 			}),
-			api.execMgr('events').catch(function() { return '[]'; })
+			api.execMgr('events').catch(function() { return '运行事件读取失败，服务可能未启动。'; })
 		]);
 	},
 
 	runAction: function(btn, cmd, label) {
 		btn.disabled = true;
-		api.execMgr(cmd).then(function() {
-			api.notify('info', label + ' 已执行完成。');
+		return api.runAction(cmd).then(function() {
+			api.notify('info', cmd === 'stop' ? '驱动已接受停用请求，物理发光状态未确认。' : label + ' 请求已处理，请刷新概览核对运行状态。');
 		}).catch(function(err) {
 			api.notify('error', label + ' 失败：' + (err && err.message ? err.message : String(err)));
 		}).then(function() {
@@ -126,9 +126,9 @@ return view.extend({
 
 	runBackupDownload: function(btn, cmd, filename, label) {
 		btn.disabled = true;
-		api.execMgrJson(cmd).then(function(res) {
-			if (!res || !res.path)
-				throw new Error('后端未返回备份文件路径');
+		return api.execMgrJson(cmd).then(function(res) {
+			if (!res || res.ok !== true || res.path !== '/tmp/' + filename)
+				throw new Error('备份回执或文件路径异常');
 			var dlName = (res.filename && String(res.filename).trim()) ? String(res.filename).trim() : filename;
 			return api.downloadTmpFile(res.path, dlName).then(function() {
 				api.notify('info', label + ' 已生成并开始下载。');
@@ -167,7 +167,7 @@ return view.extend({
 				E('td', {}, String(idx + 1)),
 				E('td', {}, ts),
 				E('td', {}, api.badge(dir === 'RX' ? 'info' : 'muted', dir, false)),
-				E('td', {}, api.badge(f.mic_ok ? 'ok' : 'err', f.mic_ok ? 'OK' : 'FAIL', false)),
+				E('td', {}, api.badge(f.mic_ok === false ? 'err' : 'muted', f.mic_ok === false ? 'FAIL' : (dir === 'RX' && f.mic_ok === true ? '未报错' : '-'), false)),
 				E('td', {}, tci),
 				E('td', {}, act),
 				E('td', {}, me + ' : ' + eid),
@@ -201,6 +201,7 @@ return view.extend({
 		var opt = status.optical || {};
 		var eventsList = parseEvents(res && res[1]);
 		var hs = api.humanState(drv, pond);
+		var epon = api.isEpon(drv);
 
 		var headerEl = E('div', { 'class': 'zont-header' }, [
 			E('div', { 'class': 'zont-header-left' }, [
@@ -209,7 +210,7 @@ return view.extend({
 					E('div', { 'class': 'zont-kicker' }, 'DIAGNOSTICS · OMCI PACKET ANALYZER & MTD BACKUP'),
 					E('h2', { 'class': 'zont-header-title' }, '诊断与维护'),
 					E('div', { 'class': 'zont-header-sub' },
-						'执行光路重注册与 BOSA 校准，备份 mtd3/校准分区，以及结构化筛选分析内核 32 帧 OMCI 握手报文。')
+						'执行光路重注册与 BOSA 校准，备份参数和校准分区，以及结构化筛选分析内核 32 帧 OMCI 握手报文。')
 				])
 			]),
 			E('div', { 'class': 'zont-header-right' }, [
@@ -229,7 +230,7 @@ return view.extend({
 				]),
 				api.badge('info', '即时执行', false)
 			]),
-			actionRow('重新注册光猫', '触发与局端 OLT 重新测距并完成 O5 认证上线（中断约 5–10 秒）。',
+			actionRow('重新注册光猫', '请求重新注册，期间会中断光纤业务。',
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'register', '重新注册光猫'); }
@@ -239,18 +240,18 @@ return view.extend({
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'apply', '重载光猫配置'); }
 				}, '重载配置')),
-			actionRow('重新校准 BOSA 光模块', '从原厂校准分区重新向 GN28L95 写入温度/功率补偿表。',
+			actionRow('重新校准 BOSA 光模块', '从原厂校准分区读取校准数据并写入光模块。',
 				E('button', {
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'calibrate', '光模块校准'); }
 				}, '执行校准')),
-			actionRow('停用光口激光发射器', '关闭激光器并停止 zte-pond（会导致断网，仅排障使用）。',
+			actionRow('临时停用光口', '请求停止光口和 zte-pond，可能断网。此操作不修改开机配置。',
 				E('button', {
 					'class': 'cbi-button cbi-button-negative',
 					'click': function(ev) {
 						var btn = ev.currentTarget;
 						ui.showModal('确认停用光口', [
-							E('p', {}, '停用后将关闭激光发射器并中断光纤宽带，确定继续？'),
+							E('p', {}, '请求停用光口可能中断宽带。驱动回执不能证明激光器已停止发光，确定继续？'),
 							E('div', { 'class': 'right' }, [
 								E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
 								' ',
@@ -273,7 +274,7 @@ return view.extend({
 						E('span', {}, '原厂分区身份与二进制备份')
 					])
 				]),
-				api.badge('muted', fac.param_partition || 'mtd3', false)
+				api.badge('muted', fac.param_partition || '分区未上报', false)
 			]),
 			E('div', { 'class': 'zont-kv-list', 'style': 'margin-bottom: 10px;' }, [
 				kvRow('设备型号', fac.model || '-'),
@@ -292,10 +293,10 @@ return view.extend({
 						'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', '校准分区备份'); }
 					}, '校准分区 (.bin)')
 				])),
-			actionRow('导出脱敏诊断压缩包', '打包光路快照、运行日志与硬件寄存器（自动脱敏宽带密码）。',
+			actionRow('导出诊断压缩包', '含光路快照、事件和报文，可能包含身份与认证信息，请妥善保管。',
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
-					'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', '脱敏诊断包'); }
+					'click': function(ev) { self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', '诊断包'); }
 				}, '导出 .tar.gz'))
 		]);
 
@@ -350,21 +351,23 @@ return view.extend({
 					E('div', { 'class': 'zont-kicker' }, 'STRUCTURED PACKET & EVENT INSPECTOR'),
 					E('h3', { 'class': 'zont-card-title' }, [
 						api.svgIcon('terminal', 16),
-						E('span', {}, '结构化 OMCI 抓包分析与底层运行控制台')
+						E('span', {}, epon ? 'EPON 运行控制台' : '结构化 OMCI 抓包分析与底层运行控制台')
 					])
 				]),
 				api.badge('muted', '只读快照', false)
 			]),
 			E('div', { 'class': 'zont-toolbar' }, [
-				E('button', {
+				epon ? '' : E('button', {
 					'class': 'cbi-button cbi-button-action',
 					'click': function(ev) {
 						var b = ev.currentTarget;
 						b.disabled = true;
+						self.omciData = null;
 						showConsoleMode(true);
 						dom.content(self.omciWrapEl, E('div', { 'style': 'padding:16px;', 'class': 'zont-muted' }, '正在读取内核 OMCI 环形抓包缓冲区...'));
 						api.execMgrJson('capture-omci-json').then(function(d) {
-							self.omciData = d || {};
+							if (!d || !Array.isArray(d.frames)) throw new Error('OMCI 报文格式异常');
+							self.omciData = d;
 							self.renderOmciTable();
 						}).catch(function(err) {
 							dom.content(self.omciWrapEl, E('div', { 'style': 'padding:16px;', 'class': 'zont-err' },
@@ -407,7 +410,7 @@ return view.extend({
 					'class': 'zont-btn-outline',
 					'click': function() {
 						var txt = self.omciWrapEl.style.display !== 'none'
-							? JSON.stringify(self.omciData || {}, null, 2)
+							? self.omciWrapEl.innerText
 							: (self.outputEl.value || '');
 						copyText(txt).then(function() {
 							api.notify('info', '诊断内容已复制到剪贴板。');

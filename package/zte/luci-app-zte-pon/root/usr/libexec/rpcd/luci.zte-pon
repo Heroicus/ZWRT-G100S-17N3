@@ -104,7 +104,6 @@ list)
 	"register": {},
 	"stop": {},
 	"calibrate": {},
-	"sync_factory": {},
 	"backup_param": {},
 	"backup_calib": {},
 	"collect_debug": {},
@@ -132,7 +131,6 @@ call)
 	register)          run_mgr register ;;
 	stop)              run_mgr stop ;;
 	calibrate)         run_mgr calibrate ;;
-	sync_factory)      run_mgr sync-factory ;;
 	backup_param)      run_mgr backup-param ;;
 	backup_calib)      run_mgr backup-calib ;;
 	collect_debug)     run_mgr collect-debug ;;

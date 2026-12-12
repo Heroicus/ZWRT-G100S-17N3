@@ -6,7 +6,7 @@
 
 var CSS_ID = 'zont-stylesheet-v40';
 var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=40';
-var SNAP_STORAGE_KEY = 'zte_pon_v4_snap';
+
 
 var callPonTick = rpc.declare({
 	object: 'zte.pon',
@@ -18,12 +18,6 @@ var callPonTick = rpc.declare({
 var callPonSnapshot = rpc.declare({
 	object: 'zte.pon',
 	method: 'snapshot',
-	expect: { '': {} }
-});
-
-var callNetReload = rpc.declare({
-	object: 'network',
-	method: 'reload',
 	expect: { '': {} }
 });
 
@@ -52,27 +46,9 @@ function parseJsonSafe(raw, fallback) {
 	}
 }
 
-function loadCachedSnapshot() {
-	try {
-		if (typeof sessionStorage === 'undefined')
-			return null;
-		return parseJsonSafe(sessionStorage.getItem(SNAP_STORAGE_KEY), null);
-	} catch (e) {
-		return null;
-	}
-}
-
-function saveCachedSnapshot(data) {
-	try {
-		if (typeof sessionStorage === 'undefined' || !data)
-			return;
-		sessionStorage.setItem(SNAP_STORAGE_KEY, JSON.stringify(data));
-	} catch (e) {}
-}
-
 function execMgr(cmd) {
 	return fs.exec('/usr/sbin/zte-pon-mgr', [cmd]).then(function(res) {
-		var code = (res && typeof res.code === 'number') ? res.code : 0;
+		var code = (res && typeof res.code === 'number') ? res.code : -1;
 		var stdout = (res && typeof res.stdout === 'string') ? res.stdout : '';
 		var stderr = (res && typeof res.stderr === 'string') ? res.stderr.trim() : '';
 
@@ -108,94 +84,60 @@ function execNpuStatus() {
 }
 
 function mergeTelemetryState(prev, incoming) {
-	var base = prev ? Object.assign({}, prev) : {};
-	if (!incoming || typeof incoming !== 'object')
-		return base;
+	// The daemon omits identity and topology on steady ticks only.
+	var delta = prev && incoming.static_gen && incoming.static_gen === prev.static_gen &&
+		incoming.engine === prev.engine && flagOn(incoming.delta);
+	var base = Object.assign({}, delta ? prev : {}, incoming);
+	base.driver = Object.assign({}, delta ? prev.driver : {}, incoming.driver);
+	// A failed optional ioctl omits both fields, including on delta ticks.
+	base.driver.fec_rx_en = incoming.driver.fec_rx_en;
+	base.driver.fec_tx_en = incoming.driver.fec_tx_en;
+	base.optical = Object.assign({}, incoming.optical);
+	base.fttr = incoming.fttr || null;
 
-	base.engine = incoming.engine || base.engine || 'legacy';
-	base.rpc_us = incoming.rpc_us !== undefined ? incoming.rpc_us : base.rpc_us;
-	base.static_gen = incoming.static_gen || base.static_gen || 0;
-	base.seq = incoming.seq || base.seq || 0;
-	base.sample_interval_ms = incoming.sample_interval_ms || base.sample_interval_ms || 2000;
-
-	base.driver = Object.assign({}, base.driver || {}, incoming.driver || {});
-	base.pond = Object.assign({}, base.pond || {}, incoming.pond || {});
-	base.optical = Object.assign({}, base.optical || {}, incoming.optical || {});
-	if (incoming.npu)
-		base.npu = incoming.npu;
-	if (incoming.fttr)
-		base.fttr = incoming.fttr;
-	if (incoming.factory)
-		base.factory = incoming.factory;
-	if (incoming.netdevs)
-		base.netdevs = incoming.netdevs;
-	if (incoming.datapath)
-		base.datapath = incoming.datapath;
-	if (incoming.l2br)
-		base.l2br = incoming.l2br;
-
-	var hist = Array.isArray(base.rx_history_dbm) ? base.rx_history_dbm.slice() : [];
-	if (incoming.optical && Array.isArray(incoming.optical.rx_history_dbm) &&
-	    incoming.optical.rx_history_dbm.length) {
-		hist = incoming.optical.rx_history_dbm.slice(-60);
-	} else if (base.optical && isFinite(Number(base.optical.rx_power_dbm)) &&
-		   base.optical.rx_power_dbm !== null) {
-		hist.push(Number(base.optical.rx_power_dbm));
-		if (hist.length > 60)
-			hist = hist.slice(-60);
+	var opt = base.optical;
+	var hist = prev && prev.engine === incoming.engine ? (prev.rx_history_dbm || []).slice() : [];
+	if (!flagOn(base.driver.present) || flagOn(base.driver.rx_los) || flagOn(opt.calib_busy)) {
+		opt.rx_power_dbm = opt.tx_power_dbm = null;
+		hist = [];
+	} else if (opt.rx_power_dbm == null || opt.rx_power_dbm === '' || !isFinite(Number(opt.rx_power_dbm))) {
+		hist = [];
+	} else if (Array.isArray(opt.rx_history_dbm)) {
+		hist = opt.rx_history_dbm.filter(function(v) { return typeof v === 'number' && isFinite(v); });
+	} else if (!prev || incoming.seq == null || incoming.seq !== prev.seq) {
+		hist.push(Number(opt.rx_power_dbm));
 	}
-	base.rx_history_dbm = hist;
+	base.rx_history_dbm = hist.slice(-60);
 	return base;
 }
 
 function pollTelemetry(prevState, forceFull) {
 	var gen = (!forceFull && prevState && prevState.static_gen) ? Number(prevState.static_gen) : 0;
 	var rpcPromise = forceFull ? callPonSnapshot() : callPonTick(gen);
-
 	return rpcPromise.then(function(res) {
-		if (!res || res.ok !== true)
-			throw new Error((res && res.error) || 'shm_unavailable');
-		var merged = mergeTelemetryState(prevState, res);
-		saveCachedSnapshot(merged);
-		return merged;
+		if (!res || res.ok !== true || !res.driver || res.driver.present == null)
+			throw new Error('shm_unavailable');
+		return mergeTelemetryState(forceFull ? null : prevState, res);
 	}).catch(function() {
-		/* Seamless fallback when rpcd plugin or zte-pond shm is warming up */
-		return Promise.all([
-			execMgrJson('status-json', {}),
-			execNpuStatus(),
-			L.resolveDefault(fs.read_direct('/var/run/zte-pon-calib.state', 'text'), '')
-		]).then(function(arr) {
-			var st = arr[0] || {};
-			var npu = arr[1] || null;
-			var fb = parseCalibA260(arr[2] || '') || {};
-			var opt = Object.assign({}, fb, st.optical || {});
-			if (opt.rx_power_dbm == null && fb.rx_power_dbm != null)
-				opt.rx_power_dbm = fb.rx_power_dbm;
-			if (opt.tx_power_dbm == null && fb.tx_power_dbm != null)
-				opt.tx_power_dbm = fb.tx_power_dbm;
-
-			var compat = {
-				ok: true,
-				engine: 'compat-cli',
-				driver: st.driver || {},
-				pond: st.pond || {},
-				optical: opt,
-				factory: st.factory || {},
-				netdevs: st.netdevs || {},
-				datapath: st.datapath || {},
-				fttr: st.fttr || null,
-				npu: npu
-			};
-			var merged = mergeTelemetryState(prevState, compat);
-			saveCachedSnapshot(merged);
-			return merged;
+		// Calibration state is a boot-time snapshot, never a live DDM source.
+		return Promise.all([execMgrJson('status-json'), execNpuStatus()]).then(function(arr) {
+			var st = arr[0];
+			if (!st.driver || st.driver.present == null)
+				throw new Error('未收到光猫驱动状态');
+			return mergeTelemetryState(prevState, Object.assign({}, st, {
+				engine: 'compat-cli', npu: arr[1]
+			}));
 		});
 	});
 }
 
-function reloadNetworkIncremental() {
-	return callNetReload().catch(function() {
-		return fs.exec('/etc/init.d/network', ['reload']).catch(function() {});
+function runAction(cmd) {
+	return execMgr(cmd).then(function(out) {
+		// Some CLI operations print progress before the manager's final acknowledgement.
+		var ack = parseJsonSafe(out.trim().split(/\r?\n/).pop(), null);
+		if (!ack || ack.ok !== true)
+			throw new Error('未收到操作成功回执');
+		return ack;
 	});
 }
 
@@ -225,9 +167,9 @@ function flagOn(v) {
 }
 
 function fmtBytes(n) {
-	var num = Number(n);
+	var num = n == null ? NaN : Number(n);
 	if (!isFinite(num) || num < 0)
-		return '0 B';
+		return '-';
 	var units = ['B', 'KB', 'MB', 'GB', 'TB'];
 	var idx = 0;
 	while (num >= 1024 && idx < units.length - 1) {
@@ -238,8 +180,10 @@ function fmtBytes(n) {
 }
 
 function fmtBps(bps) {
-	var num = Number(bps);
-	if (!isFinite(num) || num <= 0)
+	var num = bps == null ? NaN : Number(bps);
+	if (!isFinite(num) || num < 0)
+		return '-';
+	if (num === 0)
 		return '0 bps';
 	if (num >= 1e9)
 		return (num / 1e9).toFixed(2) + ' Gbps';
@@ -251,7 +195,7 @@ function fmtBps(bps) {
 }
 
 function fmtNum(n) {
-	var num = Number(n);
+	var num = n == null ? NaN : Number(n);
 	if (!isFinite(num))
 		return '-';
 	return num.toLocaleString();
@@ -299,14 +243,28 @@ function oltVendorLabel(vendorId) {
 	return map[v] || (v + ' OLT');
 }
 
+function isEpon(drv) {
+	return /epon/i.test(drv.mode || '') || /^EPON_/.test(drv.onu_state || '');
+}
+
+function authStatus(drv, pond) {
+	var v = pond && pond.authentication_status != null ? pond.authentication_status : drv.loid_auth_status;
+	return /^[0-4]$/.test(String(v)) ? Number(v) : -1;
+}
+
+function linkUp(drv, pond) {
+	if (!flagOn(drv.present) || flagOn(drv.rx_los) || !flagOn(drv.tx_enabled))
+		return false;
+	if (isEpon(drv))
+		return drv.onu_state === 'EPON_LINK_UP' && authStatus(drv, pond) === 1;
+	return drv.onu_state_num != null ? Number(drv.onu_state_num) === 5 : /^O5\b/i.test(drv.onu_state || '');
+}
+
 function humanState(drv, pond) {
-	if (!drv || !drv.present) {
-		return {
-			tone: 'err',
-			title: '光猫驱动未就绪',
-			subtitle: '未检测到 /dev/zte-pon，请检查配置或重载驱动'
-		};
-	}
+	if (!drv || drv.present == null)
+		return { tone: 'muted', title: '状态暂不可用', subtitle: '等待光猫驱动遥测' };
+	if (!flagOn(drv.present))
+		return { tone: 'err', title: '光猫驱动未就绪', subtitle: '未检测到 /dev/zte-pon' };
 	if (flagOn(drv.rx_los)) {
 		return {
 			tone: 'err',
@@ -317,26 +275,19 @@ function humanState(drv, pond) {
 	if (!flagOn(drv.tx_enabled)) {
 		return {
 			tone: 'warn',
-			title: '激光器已关闭',
+			title: drv.tx_enabled == null ? '发射状态未知' : '驱动未启用发射',
 			subtitle: '光口处于停用状态，可在配置页启用或触发重新注册'
 		};
 	}
 	var s = String(drv.onu_state || '');
 	var ready = flagOn(drv.service_ready) || (pond && pond.backend_state === 'ready');
-	if (/^O5\b/i.test(s) || /EPON_LINK_UP|REGISTERED|OPERATION/i.test(s)) {
-		if (ready) {
-			return {
-				tone: 'ok',
-				title: 'O5 正常在线',
-				subtitle: '已完成局端注册并下发业务通道'
-			};
-		}
-		return {
-			tone: 'info',
-			title: 'O5 物理就绪 · 等待业务下发',
-			subtitle: '测距成功，等待局端 OLT 下发 OMCI 通道与 VLAN'
-		};
+	if (isEpon(drv)) {
+		if (!linkUp(drv, pond))
+			return { tone: 'warn', title: drv.onu_state === 'EPON_LINK_UP' ? 'EPON 链路已建立 · 认证未通过或未上报' : 'EPON 等待链路', subtitle: '请查看 OAM 认证状态' };
+		return { tone: 'ok', title: 'EPON 认证通过', subtitle: ready ? '业务已就绪' : '等待业务下发' };
 	}
+	if (linkUp(drv, pond))
+		return { tone: 'ok', title: ready ? 'O5 正常在线' : 'O5 已注册 · 等待业务下发', subtitle: ready ? '业务已就绪' : '等待局端下发业务' };
 	if (/^O[2346]\b/i.test(s) || /WAIT_LINK|RANGING|STANDBY|SERIAL|DISCOVERY/i.test(s)) {
 		return {
 			tone: 'warn',
@@ -347,8 +298,8 @@ function humanState(drv, pond) {
 	if (/^O7\b/i.test(s)) {
 		return {
 			tone: 'err',
-			title: 'O7 局端静默拒绝',
-			subtitle: '局端拒绝了当前 SN / LOID，请核对认证参数'
+			title: 'O7 紧急停止',
+			subtitle: '请核对局端状态及注册日志'
 		};
 	}
 	return {
@@ -358,37 +309,8 @@ function humanState(drv, pond) {
 	};
 }
 
-function mwToDbm(mw) {
-	if (!isFinite(mw) || mw <= 0)
-		return null;
-	return 10 * (Math.log(mw) / Math.LN10);
-}
-
-function parseCalibA260(rawText) {
-	if (typeof rawText !== 'string' || !rawText)
-		return null;
-	var m = rawText.match(/^calib_a2_60=(.+)$/m);
-	if (!m)
-		return null;
-	var parts = m[1].trim().split(/\s+/).map(function(tok) {
-		return parseInt(tok, 16);
-	}).filter(function(v) { return isFinite(v); });
-	if (parts.length < 10 || parts.every(function(b) { return b === 0; }))
-		return null;
-	var tempRaw = (parts[0] << 8) | parts[1];
-	if (tempRaw >= 0x8000)
-		tempRaw -= 0x10000;
-	return {
-		temp_c: tempRaw / 256.0,
-		vcc_v: ((parts[2] << 8) | parts[3]) * 0.0001,
-		tx_bias_ma: ((parts[4] << 8) | parts[5]) * 0.002,
-		tx_power_dbm: mwToDbm(((parts[6] << 8) | parts[7]) * 0.0001),
-		rx_power_dbm: mwToDbm(((parts[8] << 8) | parts[9]) * 0.0001)
-	};
-}
-
 function rxScalePct(dbm) {
-	var n = Number(dbm);
+	var n = dbm == null ? NaN : Number(dbm);
 	if (!isFinite(n))
 		return 0;
 	var pct = ((n - (-32)) / ((-5) - (-32))) * 100;
@@ -399,11 +321,11 @@ function rxScalePct(dbm) {
 
 function ddmSpec(kind) {
 	var specs = {
-		rx: { title: '接收光功率 (RX)', unit: 'dBm', digits: 2, safeMin: -27, safeMax: -8, warnMin: -30, warnMax: -6, scaleMin: -32, scaleMax: -5, rangeText: '-27.0 ~ -8.0 dBm (ITU-T G.987.2)' },
-		tx: { title: '发射光功率 (TX)', unit: 'dBm', digits: 2, safeMin: 0.5, safeMax: 5.5, warnMin: -2.5, warnMax: 6.5, scaleMin: -3, scaleMax: 7, rangeText: '+0.5 ~ +5.5 dBm' },
+		rx: { title: '接收光功率 (RX)', unit: 'dBm', digits: 1, safeMin: -27, safeMax: -8, warnMin: -30, warnMax: -6, scaleMin: -32, scaleMax: -5, rangeText: '-27.0 ~ -8.0 dBm (ITU-T G.987.2)' },
+		tx: { title: '发射光功率 (TX)', unit: 'dBm', digits: 1, safeMin: 0.5, safeMax: 5.5, warnMin: -2.5, warnMax: 6.5, scaleMin: -3, scaleMax: 7, rangeText: '+0.5 ~ +5.5 dBm' },
 		temp: { title: 'BOSA 模块温度', unit: '°C', digits: 1, safeMin: 5, safeMax: 65, warnMin: 0, warnMax: 75, scaleMin: 0, scaleMax: 85, rangeText: '5 ~ 65 °C' },
 		bias: { title: '激光偏置电流', unit: 'mA', digits: 2, safeMin: 0, safeMax: 65, warnMin: 0, warnMax: 75, scaleMin: 0, scaleMax: 75, rangeText: '0 ~ 65 mA' },
-		vcc: { title: '模块供电电压', unit: 'V', digits: 3, safeMin: 3.13, safeMax: 3.47, warnMin: 3.05, warnMax: 3.55, scaleMin: 2.95, scaleMax: 3.65, rangeText: '3.13 ~ 3.47 V' }
+		vcc: { title: '模块供电电压', unit: 'mV', digits: 0, safeMin: 3.13, safeMax: 3.47, warnMin: 3.05, warnMax: 3.55, scaleMin: 2.95, scaleMax: 3.65, rangeText: '3130 ~ 3470 mV' }
 	};
 	return specs[kind];
 }
@@ -428,7 +350,7 @@ function evalDdm(kind, rawVal) {
 			label = (kind === 'rx' && num < spec.safeMin) ? '临界弱光' : '接近阈值';
 		} else {
 			tone = 'err';
-			label = (kind === 'rx' && num <= -35) ? '无光 LOS' : '超出阈值';
+			label = '超出参考范围';
 		}
 	}
 
@@ -437,7 +359,7 @@ function evalDdm(kind, rawVal) {
 		num: hasVal ? num : null,
 		hasVal: hasVal,
 		pct: pct,
-		valueText: hasVal ? (num.toFixed(spec.digits) + ' ' + spec.unit) : '-- ' + spec.unit,
+		valueText: hasVal ? ((kind === 'vcc' ? num * 1000 : num).toFixed(spec.digits) + ' ' + spec.unit) : '-- ' + spec.unit,
 		tone: tone,
 		assessment: label,
 		rangeText: spec.rangeText
@@ -455,18 +377,15 @@ function fttrModeLabel(mode) {
 }
 
 function fttrState(fttr) {
-	if (!fttr || !fttr.present)
-		return { tone: 'muted', title: '未配置 FTTR' };
-	var zx = fttr.zx279201 || {};
-	var bosa = fttr.bosa || {};
-	var txOff = (zx.tx_disable === undefined) ? true : flagOn(zx.tx_disable);
-	if (!flagOn(zx.ready))
-		return { tone: 'err', title: 'ZX279201 未就绪' };
-	if (!flagOn(bosa.present))
-		return { tone: 'warn', title: 'UX3326S 未响应' };
-	if (txOff)
-		return { tone: 'info', title: flagOn(bosa.calibrated) ? '已校准 · 激光安全锁定' : '仅监测 · 激光安全关闭' };
-	return { tone: 'ok', title: 'Mini-OLT 下行激活' };
+	if (!fttr || !flagOn(fttr.present))
+		return { tone: 'muted', title: '未检测到' };
+	var optic = fttr.zx279201 || {};
+	if (!flagOn(optic.ready) || optic.tx_disable == null)
+		return { tone: 'muted', title: '光口状态未知' };
+	if (flagOn(optic.tx_disable))
+		return { tone: 'info', title: 'TX 禁用' };
+	return Number(fttr.onu_online) > 0 ? { tone: 'ok', title: '从光猫在线' }
+		: { tone: 'muted', title: '未确认在线' };
 }
 
 function badge(tone, text, showDot) {
@@ -557,10 +476,9 @@ function pillCta(label, href, variant) {
 return baseclass.extend({
 	ensureCss: ensureCss,
 	parseJsonSafe: parseJsonSafe,
-	loadCachedSnapshot: loadCachedSnapshot,
 	pollTelemetry: pollTelemetry,
-	reloadNetworkIncremental: reloadNetworkIncremental,
 	execMgr: execMgr,
+	runAction: runAction,
 	execMgrJson: execMgrJson,
 	execNpuStatus: execNpuStatus,
 	downloadTmpFile: downloadTmpFile,
@@ -573,7 +491,9 @@ return baseclass.extend({
 	modeLabel: modeLabel,
 	oltVendorLabel: oltVendorLabel,
 	humanState: humanState,
-	parseCalibA260: parseCalibA260,
+	authStatus: authStatus,
+	isEpon: isEpon,
+	linkUp: linkUp,
 	rxScalePct: rxScalePct,
 	evalDdm: evalDdm,
 	fttrModeLabel: fttrModeLabel,

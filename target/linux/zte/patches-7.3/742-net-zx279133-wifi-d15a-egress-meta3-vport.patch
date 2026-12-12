@@ -1,0 +1,45 @@
+From: Shenghao Xu <198861993+Allen-1002@users.noreply.github.com>
+Subject: [PATCH] net: zx279133: steer D-15a Wi-Fi egress on the meta3 vport
+
+The D-15a trampoline (PC 7176..7192) marks frames for a Wi-Fi vport with
+metadata[3] = 0x57468000 | da_port and hands them to IDM Q11/Q15.  The
+RX path only treated them as Wi-Fi egress when (meta3 & 0x3f) equalled
+the descriptor source port, but word1[21:16] carries the ingress port:
+0 for PON/WAN, 57 for the companion UNI, another vport for Wi-Fi to
+Wi-Fi.  Only same-VAP hairpins matched, so the return traffic of every
+routed hardware flow towards a Wi-Fi client was delivered to the PON
+netdev as PACKET_OTHERHOST and dropped (dn_xmit_pkts stayed 0, phones
+had no connectivity once flows reached [HW_OFFLOAD]).
+
+Reproduced without a client by injecting an L2 frame on vport 16
+addressed to a station on vport 17: the PPU reaches PC 7176, then the
+frame came back as an up_punt on vport 16 instead of dn_xmit on 17.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1511,11 +1511,23 @@
+ 				bool reorder_flag = !!(word1 & BIT(29));
+ 				u32 meta3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+ 
++				/*
++				 * D-15a (PC 7176) stamps meta3 = 'WF' magic |
++				 * da_port and leaves word1[21:16] at the
++				 * *ingress* port (0 for PON/WAN, 57 for the
++				 * companion UNI, 16..47 for another VAP).
++				 * Requiring da_port == source_port only ever
++				 * matched Wi-Fi->same-VAP hairpins; every routed
++				 * WAN->Wi-Fi hardware flow fell through to the
++				 * PON netdev as PACKET_OTHERHOST and was lost.
++				 * Steer on the egress vport carried in meta3.
++				 */
+ 				if ((meta3_wifi & ZX279133_PPU_META3_WIFI_MASK) ==
+ 				    ZX279133_PPU_META3_WIFI_MAGIC &&
+-				    (meta3_wifi & 0x3fU) == source_port) {
++				    (meta3_wifi & 0x3fU) >= ZX279133_WIFI_VPORT_BASE &&
++				    (meta3_wifi & 0x3fU) <= ZX279133_WIFI_VPORT_MAX) {
+ 					zx279133_wifi_idm_egress_xmit(
+-						eth, skb, source_port);
++						eth, skb, meta3_wifi & 0x3fU);
+ 					goto release_desc;
+ 				}
+ 

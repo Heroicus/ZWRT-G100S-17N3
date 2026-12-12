@@ -1,15 +1,13 @@
 {
 	"luci-app-zte-sqm": {
-		"description": "Control ZX279133/ZX279132 NPU DPU SQM v5, low-wear daily MAC behavior telemetry, Chinese OAF rule override, and scheduled MAC policies",
+		"description": "Read hardware status and configure hardware offload, Wi-Fi 7 and SQM",
 		"read": {
 			"cgi-io": [
 				"exec"
 			],
 			"ubus": {
 				"file": [
-					"exec",
-					"read",
-					"stat"
+					"exec"
 				],
 				"network.device": [
 					"status"
@@ -23,92 +21,68 @@
 				"/usr/sbin/sqm-npu-ctl status": [
 					"exec"
 				],
-				"/usr/sbin/sqm-npu-ctl mac-snap": [
-					"exec"
-				],
-				"/usr/sbin/sqm-npu-ctl mac-snap *": [
-					"exec"
-				],
-				"/usr/sbin/sqm-npu-ctl connections": [
-					"exec"
-				],
-				"/etc/sqm-npu/custom_oaf.cfg": [
-					"read",
-					"stat"
-				],
-				"/tmp/run/sqm-npu-apps.json": [
-					"read",
-					"stat"
-				],
-				"/tmp/dhcp.leases": [
-					"read",
-					"stat"
-				],
-				"/usr/sbin/sqm-npu-ctl app-limit list": [
-					"exec"
-				],
 				"/usr/sbin/zte-npu-status status": [
+					"exec"
+				],
+				"/usr/sbin/zte-wifi7 status": [
+					"exec"
+				],
+				"/usr/sbin/zte-mru status": [
 					"exec"
 				]
 			},
 			"uci": [
 				"sqm-npu",
-				"network",
-				"firewall"
+				"network"
 			]
 		},
 		"write": {
-			"cgi-io": [
-				"exec"
-			],
 			"ubus": {
 				"file": [
-					"exec",
-					"write",
-					"remove"
+					"exec"
 				],
 				"uci": [
 					"commit"
 				]
 			},
 			"file": {
-				"/usr/sbin/sqm-npu-ctl": [
+				"/usr/sbin/sqm-npu-ctl apply": [
 					"exec"
 				],
-				"/usr/sbin/sqm-npu-ctl *": [
+				"/usr/sbin/sqm-npu-ctl flow-limit clear": [
 					"exec"
 				],
-				"/usr/sbin/zte-npu-status": [
+				"/usr/sbin/sqm-npu-ctl app-limit clear": [
 					"exec"
 				],
-				"/usr/sbin/zte-npu-status *": [
+				"/usr/sbin/zte-npu-status set-offload 0": [
 					"exec"
 				],
-				"/etc/sqm-npu/custom_oaf.cfg": [
-					"write"
-				],
-				"/etc/init.d/sqm-npu": [
+				"/usr/sbin/zte-npu-status set-offload 1": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu *": [
+				"/usr/sbin/zte-npu-status set-fullcone 0": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu enable": [
+				"/usr/sbin/zte-npu-status set-fullcone 2": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu reload": [
+				"/usr/sbin/zte-npu-status set-tcp-cc *": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu disable": [
+				"/usr/sbin/zte-npu-status set-cpufreq *": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu stop": [
+				"/usr/sbin/zte-wifi7 set-mlo 0": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu start": [
+				"/usr/sbin/zte-wifi7 set-mlo 1": [
 					"exec"
 				],
-				"/etc/init.d/sqm-npu restart": [
+				"/usr/sbin/zte-mru set 0": [
+					"exec"
+				],
+				"/usr/sbin/zte-mru set 1": [
 					"exec"
 				]
 			},

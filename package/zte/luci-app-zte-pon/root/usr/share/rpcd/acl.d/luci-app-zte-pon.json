@@ -3,8 +3,7 @@
 		"description": "ZTE ZX279133 Native PON v4 zero-copy SHM telemetry, optical horizon dashboard, incremental UCI config, and OMCI packet analyzer",
 		"read": {
 			"cgi-io": [
-				"exec",
-				"download"
+				"exec"
 			],
 			"uci": [
 				"pon",
@@ -23,9 +22,15 @@
 				],
 				"network.interface": [
 					"dump"
+				],
+				"uci": [
+					"changes"
 				]
 			},
 			"file": {
+				"/usr/sbin/zte-pon-mgr capabilities": [
+					"exec"
+				],
 				"/usr/sbin/zte-pon-mgr status-json": [
 					"exec"
 				],
@@ -56,18 +61,6 @@
 				"/usr/sbin/zte-npu-status status": [
 					"exec"
 				],
-				"/tmp/zte-pon-debug.tar.gz": [
-					"read",
-					"stat"
-				],
-				"/tmp/zte-pon-mtd-param.bin": [
-					"read",
-					"stat"
-				],
-				"/tmp/zte-pon-mtd-calib.bin": [
-					"read",
-					"stat"
-				],
 				"/var/run/zte-pon-calib.state": [
 					"read",
 					"stat"
@@ -75,6 +68,9 @@
 				"/var/run/zte-fttr-calib.state": [
 					"read",
 					"stat"
+				],
+				"/var/run/zte-pon-apply.state": [
+					"read"
 				]
 			}
 		},
@@ -88,12 +84,6 @@
 				"file": [
 					"exec",
 					"remove"
-				],
-				"uci": [
-					"commit"
-				],
-				"network": [
-					"reload"
 				]
 			},
 			"file": {
@@ -112,9 +102,6 @@
 				"/usr/sbin/zte-pon-mgr calibrate": [
 					"exec"
 				],
-				"/usr/sbin/zte-pon-mgr sync-factory": [
-					"exec"
-				],
 				"/usr/sbin/zte-pon-mgr backup-param": [
 					"exec"
 				],
@@ -124,34 +111,25 @@
 				"/usr/sbin/zte-pon-mgr collect-debug": [
 					"exec"
 				],
-				"/usr/sbin/zte-npu-status": [
-					"exec"
-				],
-				"/usr/sbin/zte-npu-status *": [
-					"exec"
-				],
-				"/etc/init.d/firewall": [
-					"exec"
-				],
-				"/etc/init.d/firewall reload": [
-					"exec"
-				],
-				"/etc/init.d/network": [
-					"exec"
-				],
-				"/etc/init.d/network reload": [
-					"exec"
-				],
 				"/tmp/zte-pon-debug.tar.gz": [
+					"read",
+					"stat",
 					"remove"
 				],
 				"/tmp/zte-pon-mtd-param.bin": [
+					"read",
+					"stat",
 					"remove"
 				],
 				"/tmp/zte-pon-mtd-calib.bin": [
+					"read",
+					"stat",
 					"remove"
 				]
-			}
+			},
+			"cgi-io": [
+				"download"
+			]
 		}
 	}
 }

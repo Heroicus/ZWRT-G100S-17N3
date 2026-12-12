@@ -688,7 +688,7 @@ static void format_ddm_double_or_null(bool valid, double val, int precision,
 int zte_fttr_format_json(const struct zte_fttr_status *st,
 			 char *out, size_t out_sz)
 {
-	char num_buf[1024];
+	char num_buf[1024], chip_id[16] = "null";
 	char hex_ddm[UX3326S_REG_DDM_LEN * 2U + 1U];
 	char s_temp[32], s_vcc[32], s_bias[32], s_tx[32], s_rx[32];
 	size_t pos = 0U;
@@ -725,13 +725,15 @@ int zte_fttr_format_json(const struct zte_fttr_status *st,
 	    append_json_escaped(out, out_sz, &pos, st->miniolt_phase) < 0)
 		return -ENOSPC;
 
+	if (st->zx201.chip_id)
+		snprintf(chip_id, sizeof(chip_id), "\"0x%08x\"", st->zx201.chip_id);
 	w = snprintf(num_buf, sizeof(num_buf),
 		     "\",\"onu_online\":%u,\"onu_total\":%u,\"zx279201\":{"
-		     "\"present\":%s,\"ready\":%s,\"chip_id\":\"0x%08x\",\"uid\":\"",
+		     "\"present\":%s,\"ready\":%s,\"chip_id\":%s,\"uid\":\"",
 		     st->onu_online, st->onu_total,
 		     st->zx201.present ? "true" : "false",
 		     st->zx201.ready ? "true" : "false",
-		     st->zx201.chip_id);
+		     chip_id);
 	if (w < 0 || (size_t)w >= sizeof(num_buf) ||
 	    append_raw(out, out_sz, &pos, num_buf) < 0 ||
 	    append_json_escaped(out, out_sz, &pos, st->zx201.uid) < 0)

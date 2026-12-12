@@ -3,11 +3,13 @@
 # ZTE ZX279133 NPU Hardware Acceleration, FullCone NAT & System Telemetry Helper
 
 set -eu
+export LC_ALL=C
 
 ETH_SYS="/sys/devices/platform/soc/19000000.ethernet"
 FLOW_DBG="/sys/kernel/debug/zx279133-flows-19000000.ethernet"
 L2BR_DBG="/sys/kernel/debug/zx279133-l2br"
 CPU_POL="/sys/devices/system/cpu/cpufreq/policy0"
+TCP_CFG="/etc/sysctl.d/95-g100s-opt.conf"
 
 json_escape() {
 	printf '%s' "${1:-}" | awk '
@@ -55,15 +57,263 @@ fullcone_nft_active() {
 	nft list chain inet fw4 srcnat_wan 2>/dev/null | grep -q 'masquerade fullcone'
 }
 
+# BusyBox on this target has no timeout applet. Bound each read and only
+# accept complete command output. No identifiers leave the parsing pipeline.
+radio_read() {
+	local child guard ok=0
+	"$@" </dev/null 2>/dev/null &
+	child=$!
+	(
+		sleep 1 &
+		timer=$!
+		trap 'kill "$timer" 2>/dev/null || :; exit 0' TERM
+		wait "$timer" && kill -KILL "$child"
+	) </dev/null >/dev/null 2>&1 &
+	guard=$!
+	wait "$child" 2>/dev/null && ok=1
+	kill "$guard" 2>/dev/null || :
+	wait "$guard" 2>/dev/null || :
+	[ "$ok" = 1 ] && printf '__complete__\n'
+}
+
+# One inventory per sample. Refuse ambiguous bands instead of pairing the
+# channel of one AP with the state or station records of another.
+radio_inventory() {
+	radio_read iw dev | awk '
+		NR > 1024 { exit }
+		/^__complete__$/ { done=1 }
+		$1 ~ /^phy#/ { dev=""; ap=0 }
+		$1=="Interface" { dev=$2; ap=0; mld=0; id="-"; next }
+		$1=="type" { ap=($2=="AP"); next }
+		$1=="MLD" && $2=="with" { mld=1; id=""; next }
+		$1=="-" && $2=="link" {
+			mld=1; id=($3=="ID" && $4~/^[0-9]+$/ ? $4 : ""); next
+		}
+		ap && $1=="channel" && $3~/^\([0-9]+$/ {
+			f=substr($3,2)+0
+			if (f>=2400 && f<2500) b=0
+			else if (f>=4900 && f<5925) b=1
+			else next
+			count[b]++
+			if (dev !~ /^[a-zA-Z0-9_.-]+$/ || $2 !~ /^[1-9][0-9]*$/ || (mld && !length(id))) next
+			width=($5=="width:" && $6~/^(5|10|20|40|80|160|320)$/ && $7~/^MHz/ ? $6 : "null")
+			record[b]=b " " dev " " id " " $2 " " f " " width
+		}
+		END {
+			if (done) for (b=0; b<2; b++)
+				if (count[b]==1 && length(record[b])) print record[b]
+		}'
+}
+
+radio_state() {
+	local dev="$1" id="$2" channel="$3" freq="$4"
+	set -- hostapd_cli -i "$dev"
+	[ "$id" = "-" ] || set -- "$@" -l "$id"
+	radio_read "$@" status | awk -F= -v dev="$dev" -v id="$id" -v ch="$channel" -v freq="$freq" '
+		NR > 512 { exit }
+		/^__complete__$/ { done=1 }
+		$1=="state" && $2~/^(ENABLED|DISABLED|DFS|ACS|HT_SCAN|COUNTRY_UPDATE|UNINITIALIZED|NO_IR)$/ { state=$2 }
+		$1=="freq" { f=$2 }
+		$1=="channel" { c=$2 }
+		$1=="link_id" { link=$2 }
+		$1~/^bss\[[0-9]+\]$/ && $2==dev { matched=1 }
+		END {
+			if (done && f==freq && c==ch && (id=="-" ? matched : length(link) && link==id)) print state
+		}'
+}
+
+radio_stations() {
+	radio_read iw dev "$1" station dump | awk -v dev="$1" '
+		function finish() {
+			if (!station) return
+			if (auth=="") invalid=1
+			if (auth=="yes") {
+				n++
+				if (rx>up) up=rx
+				if (tx>down) down=tx
+			}
+		}
+		NR > 8192 { exit }
+		/^__complete__$/ { done=1; next }
+		$1=="Station" {
+			finish()
+			station=1; auth=""; rx=tx=0
+			if ($3!="(on" || $4!=dev ")") invalid=1
+			next
+		}
+		$1=="authorized:" && $2~/^(yes|no)$/ { auth=$2 }
+		$2=="bitrate:" && $3~/^[0-9]+([.][0-9]+)?$/ && $4=="MBit/s" {
+			if ($1=="rx") rx=$3+0
+			if ($1=="tx") tx=$3+0
+		}
+		END {
+			finish()
+			if (done && !invalid) printf "%d %s %s\n", n, (up>0 ? up : "null"), (down>0 ? down : "null")
+		}'
+}
+
+radio_rows() {
+	local band dev id channel freq width state mld rates
+	command -v iw >/dev/null 2>&1 || return 0
+	radio_inventory | while read -r band dev id channel freq width; do
+		state="$(radio_state "$dev" "$id" "$channel" "$freq")"
+		mld=false
+		rates=""
+		if [ "$id" != "-" ]; then
+			mld=true
+		elif [ "$state" = ENABLED ]; then
+			rates="$(radio_stations "$dev")"
+		fi
+		printf 'radio %s %s %s %s %s %s\n' "$band" "$channel" "$width" "${state:-null}" "$mld" "${rates:-null null null}"
+	done
+}
+
+# Export only mode and aggregate per-radio counters. Never return station rows.
+wifi_json() {
+	local wifi=/sys/kernel/debug/zx279133_wifi woe=/sys/kernel/debug/zx279133_woe
+	local qidx=/sys/module/mt7996e/parameters/zte_qidx
+	{
+		radio_rows
+		head -n 1 "$wifi" 2>/dev/null || :
+		grep -E '^woe[01]:' "$woe" 2>/dev/null || :
+		grep -E '^woe[01]:' "$qidx" 2>/dev/null || :
+	} | awk '
+		function counter(v) { return v ~ /^(0|[1-9][0-9]*)$/ ? v : "null" }
+		function flag(v) { return v == "1" ? "true" : (v == "0" ? "false" : "null") }
+		$1=="radio" && NF==9 {
+			radio[$2]=sprintf(",\"channel\":%s,\"width_mhz\":%s,\"ap_state\":%s,\"mld\":%s,\"authorized\":%s,\"up_mbps\":%s,\"down_mbps\":%s", $3,$4,($5=="null" ? "null" : "\"" $5 "\""),$6,$7,$8,$9)
+			next
+		}
+		{
+			band = substr($1,4,1)
+			for (i=1; i<=NF; i++) {
+				if ($i ~ /^stas=[0-9]+\(zcam=[0-9]+,/) {
+					split($i, station, /[=(,]/)
+					stas=station[2]; zcam=station[4]
+				}
+				split($i, kv, "=")
+				if ($1 ~ /^woe[01]:$/) {
+					if (kv[1] == "en") en[band]=kv[2]
+					if (kv[1] == "batches") batches[band]=kv[2]
+					if (kv[1] == "hw_free") free_count[band]=kv[2]
+				} else {
+					if (kv[1] == "mode" && kv[2] ~ /^(idm-direct-d15|woe-hw-d16|linux-sw-only)$/) mode=kv[2]
+					if (kv[1] == "woe_enabled") enabled=kv[2]
+				}
+			}
+		}
+		END {
+			printf "{\"mode\":%s,\"woe_enabled\":%s,\"stas\":%s,\"zcam\":%s,\"bands\":[", mode ? "\"" mode "\"" : "null", flag(enabled), counter(stas), counter(zcam)
+			for (b=0; b<2; b++)
+				printf "%s{\"en\":%s,\"batches\":%s,\"hw_free\":%s%s}", b ? "," : "", flag(en[b]), counter(batches[b]), counter(free_count[b]), radio[b]
+			print "]}"
+		}'
+}
+
+# The SPI driver's ethernet_links is a register snapshot. A readable chip
+# can have an unlocked CPU uplink or a disconnected RJ45 PHY.
+bridge_json() {
+	local dev spi=false snapshot="" legacy="$ETH_SYS/zx279201_status" chip_id=""
+	local ready cpu phy mac speed duplex
+	for dev in /sys/bus/spi/devices/spi*; do
+		[ -r "$dev/ethernet_links" ] && [ -r "$dev/of_node/compatible" ] || continue
+		tr '\000' '\n' < "$dev/of_node/compatible" | grep -qx 'zte,zx279201' || continue
+		snapshot="$(cat "$dev/ethernet_links" 2>/dev/null)" || continue
+		if [ -n "$snapshot" ]; then spi=true; break; fi
+	done
+	if [ -z "$snapshot" ] && [ -r "$legacy" ]; then
+		snapshot="$(cat "$legacy" 2>/dev/null || true)"
+		chip_id="$(read_kv "$legacy" chip_id)"
+	fi
+	printf '"zx279201_chip_id":"%s",' "$(json_escape "$chip_id")"
+	read -r ready cpu phy mac speed duplex <<EOF
+$(printf '%s\n' "$snapshot" | awk '
+		function bit(v) { return v ~ /^[01]$/ ? (v == "1" ? "true" : "false") : "null" }
+		function link(v, n) { return length(v) != n || v !~ /^[01]+$/ ? "null" : (v ~ /0/ ? "false" : "true") }
+		{
+			for (i=1; i<=NF; i++) {
+				split($i, kv, "=")
+				val[kv[1]]=kv[2]
+			}
+		}
+		END {
+			ready=bit(val["ready"])
+			cpu=bit(val["xmac2_10g_link"])
+			phy=bit(val["xmac3_phy_link"])
+			mac="null"; speed="null"; duplex="null"
+			if ("cpu_10g_pll_locked" in val) {
+				pll=val["cpu_10g_pll_locked"]; cdr=val["cpu_10g_cdr_locked"]
+				rj=val["rj45_2500basex_pll_locked"]; inner=val["innerport_xmac0_link"]
+				xmac=val["rj45_xmac3_link"]
+				cpu=link(pll cdr inner, 3)
+				if (cpu != "null") ready="true"
+				mac=link(rj xmac, 2)
+				phy=bit(val["rj45_link"])
+				if (phy == "true") {
+					if (val["rj45_speed_mbps"] ~ /^[1-9][0-9]*$/) speed=val["rj45_speed_mbps"]
+					if (val["rj45_duplex"] ~ /^(full|half)$/) duplex=val["rj45_duplex"]
+				}
+			}
+			print ready, cpu, phy, mac, speed, duplex
+		}')
+EOF
+	printf '"zx279201_ready":%s,"zx279201_10g_link":%s,"zx279201_phy_link":%s,' "$ready" "$cpu" "$phy"
+	printf '"zx279201_2500basex_link":%s,"zx279201_speed_mbps":%s,' "$mac" "$speed"
+	if [ "$duplex" = null ]; then
+		printf '"zx279201_duplex":null'
+	else
+		printf '"zx279201_duplex":"%s"' "$duplex"
+	fi
+	# LAN1's netdev may report the internal link instead of the copper PHY.
+	if [ "$spi" = true ] && [ "$cpu" != null ]; then
+		lan1_phy="$phy"
+		[ "$speed" = null ] || lan1_speed="$speed"
+		[ "$duplex" = null ] || lan1_duplex="$duplex"
+	fi
+}
+
+# Use the device's native cpufreq package. Never install startup hooks.
+cpu_config() {
+	if uci -q get cpufreq.global >/dev/null 2>&1; then
+		gov_key=cpufreq.global.governor0
+		max_key=cpufreq.global.maxfreq0
+	elif uci -q get 'cpufreq.@cpufreq[0]' >/dev/null 2>&1; then
+		gov_key='cpufreq.@cpufreq[0].governor'
+		max_key='cpufreq.@cpufreq[0].maxfreq'
+	else
+		return 1
+	fi
+}
+
+require_clean_config() {
+	local changes
+	changes="$(uci -q changes "$1")" || exit 1
+	[ -z "$changes" ] || { echo "pending changes in $1" >&2; exit 1; }
+}
+
 cmd_status() {
-	local fw_sw fw_hw fw_fc fc_act
+	local fw_sw fw_hw fw_fc fc_act fw_valid=true
+	uci -q get 'firewall.@defaults[0]' >/dev/null 2>&1 || fw_valid=false
 	fw_sw="$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)"
 	fw_hw="$(uci -q get firewall.@defaults[0].flow_offloading_hw || echo 0)"
 	fw_fc="$(uci -q get firewall.@defaults[0].fullcone || echo 0)"
-	if fullcone_nft_active; then
-		fc_act=true
-	else
+	case "$fw_sw" in 1|on|true|yes) fw_sw=1 ;; 0|off|false|no) fw_sw=0 ;; *) fw_valid=false ;; esac
+	case "$fw_hw" in 1|on|true|yes) fw_hw=1 ;; 0|off|false|no) fw_hw=0 ;; *) fw_valid=false ;; esac
+	case "$fw_fc" in 0|1|2) ;; *) fw_valid=false ;; esac
+	local chain flowtable hw_rule=null
+	fc_act=null
+	if chain=$(nft list chain inet fw4 srcnat_wan 2>/dev/null); then
 		fc_act=false
+		if printf '%s\n' "$chain" | grep -Eq 'masquerade[[:space:]]+fullcone'; then fc_act=true; fi
+	fi
+	if flowtable=$(nft list flowtable inet fw4 ft 2>/dev/null); then
+		hw_rule=false
+		if printf '%s\n' "$flowtable" | grep -Eq 'flags[[:space:]]+offload'; then hw_rule=true; fi
+	elif flowtable=$(nft list flowtables inet 2>/dev/null); then
+		# fw4 removes ft when offload is disabled. A failed listing stays unknown.
+		if ! printf '%s\n' "$flowtable" | grep -Eq 'flowtable[[:space:]]+(inet[[:space:]]+fw4[[:space:]]+)?ft([[:space:]]|$)'; then
+			hw_rule=false
+		fi
 	fi
 
 	local of_ready of_api of_ikey of_stat of_age of_ddr_b of_ddr_mb
@@ -87,14 +337,6 @@ cmd_status() {
 	local wan_ports=""
 	[ -r "$ETH_SYS/wan_ports" ] && wan_ports="$(tr -s ' \n' ' ' < "$ETH_SYS/wan_ports" | sed 's/^ //;s/ $//')"
 
-	local z201_ready="0" z201_id="" z201_link2="0" z201_link3="0"
-	if [ -r "$ETH_SYS/zx279201_status" ]; then
-		z201_ready="$(read_kv "$ETH_SYS/zx279201_status" ready)"
-		z201_id="$(read_kv "$ETH_SYS/zx279201_status" chip_id)"
-		z201_link2="$(read_kv "$ETH_SYS/zx279201_status" xmac2_10g_link)"
-		z201_link3="$(read_kv "$ETH_SYS/zx279201_status" xmac3_phy_link)"
-	fi
-
 	local zcam_used="0" fl_pend="0" fl_err="0"
 	if [ -r "$FLOW_DBG" ]; then
 		local fl_line
@@ -107,23 +349,32 @@ cmd_status() {
 	local l2_armed="0"
 	[ -r "$L2BR_DBG" ] && l2_armed="$(read_kv "$L2BR_DBG" ppu_armed)"
 
-	local ct_total="0" ct_off="0"
-	if [ -r /proc/net/nf_conntrack ]; then
-		eval "$(awk '
-			BEGIN { t=0; o=0 }
-			{ t++; if ($0 ~ /\[OFFLOAD\]/) o++ }
-			END { printf "ct_total=%d; ct_off=%d\n", t, o }
-		' /proc/net/nf_conntrack 2>/dev/null || true)"
+	local ct_total=null ct_off=null ct_hw=null totals
+	if [ -r /proc/net/nf_conntrack ] && totals=$(awk '
+		/\[HW_OFFLOAD\]/ { h++; next }
+		/\[OFFLOAD\]/ { sw++ }
+		END { print NR, sw+h, h+0 }
+	' /proc/net/nf_conntrack 2>/dev/null); then
+		read -r ct_total ct_off ct_hw <<EOF
+$totals
+EOF
 	fi
 
-	local tcp_cc
-	tcp_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+	local tcp_cc tcp_avail="" gov_key="" max_key="" saved_gov="" saved_max=""
+	if [ -f "$TCP_CFG" ] && [ -w "$TCP_CFG" ]; then
+		tcp_avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
+	fi
+	if cpu_config; then
+		saved_gov="$(uci -q get "$gov_key" || true)"
+		saved_max="$(uci -q get "$max_key" || true)"
+	fi
+	tcp_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
 
 	local cpu_cur cpu_min cpu_max cpu_gov cpu_govs cpu_freqs
 	cpu_cur="$(cat "$CPU_POL/scaling_cur_freq" 2>/dev/null || echo 0)"
 	cpu_min="$(cat "$CPU_POL/scaling_min_freq" 2>/dev/null || echo 0)"
 	cpu_max="$(cat "$CPU_POL/scaling_max_freq" 2>/dev/null || echo 0)"
-	cpu_gov="$(cat "$CPU_POL/scaling_governor" 2>/dev/null || echo unknown)"
+	cpu_gov="$(cat "$CPU_POL/scaling_governor" 2>/dev/null || true)"
 	cpu_govs="$(tr -s ' \n' ' ' < "$CPU_POL/scaling_available_governors" 2>/dev/null | sed 's/^ //;s/ $//' || true)"
 	cpu_freqs="$(tr -s ' \n' ' ' < "$CPU_POL/scaling_available_frequencies" 2>/dev/null | sed 's/^ //;s/ $//' || true)"
 
@@ -154,12 +405,22 @@ cmd_status() {
 	uptime_s="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
 
 	printf '{'
-	printf '"offload":{'
-	printf '"flow_offloading":%s,' "$([ "$fw_sw" = "1" ] && echo true || echo false)"
-	printf '"flow_offloading_hw":%s,' "$([ "$fw_hw" = "1" ] && echo true || echo false)"
-	printf '"fullcone":%d,' "${fw_fc:-0}"
+	printf '"wifi":'
+	wifi_json
+	printf ',"offload":{'
+	if [ "$fw_valid" = true ]; then
+		printf '"flow_offloading":%s,' "$([ "$fw_sw" = "1" ] && echo true || echo false)"
+		printf '"flow_offloading_hw":%s,' "$([ "$fw_hw" = "1" ] && echo true || echo false)"
+		printf '"fullcone":%d,' "${fw_fc:-0}"
+	else
+		printf '"flow_offloading":null,"flow_offloading_hw":null,"fullcone":null,'
+	fi
 	printf '"fullcone_active":%s,' "$fc_act"
-	printf '"ready":%s,' "$([ "${of_ready:-0}" = "1" ] && echo true || echo false)"
+	case "$of_ready" in
+		1) printf '"ready":true,' ;;
+		0) printf '"ready":false,' ;;
+		*) printf '"ready":null,' ;;
+	esac
 	printf '"api":%d,' "${of_api:-0}"
 	printf '"ikey_depth":%d,' "${of_ikey:-0}"
 	printf '"stat_depth":%d,' "${of_stat:-0}"
@@ -168,8 +429,10 @@ cmd_status() {
 	printf '"zcam_used":%d,' "${zcam_used:-0}"
 	printf '"pending":%d,' "${fl_pend:-0}"
 	printf '"error":%d,' "${fl_err:-0}"
-	printf '"conntrack_total":%d,' "${ct_total:-0}"
-	printf '"conntrack_offload":%d,' "${ct_off:-0}"
+	printf '"flowtable_hw":%s,' "$hw_rule"
+	printf '"conntrack_total":%s,' "${ct_total:-null}"
+	printf '"conntrack_offload":%s,' "${ct_off:-null}"
+	printf '"conntrack_hw":%s,' "${ct_hw:-null}"
 	printf '"wan_ports":"%s",' "$(json_escape "$wan_ports")"
 	printf '"qos_enabled":%s,' "$([ "${qos_en:-0}" = "1" ] && echo true || echo false)"
 	printf '"seddr_mb":%d,' "${seddr_mb:-0}"
@@ -178,13 +441,14 @@ cmd_status() {
 	printf '"esp_ipv6":%s,' "$([ "${esp_v6:-0}" = "1" ] && echo true || echo false)"
 	printf '"l2br_armed":%s,' "$([ "${l2_armed:-0}" = "1" ] && echo true || echo false)"
 	printf '"tcp_cc":"%s",' "$(json_escape "$tcp_cc")"
-	printf '"zx279201_ready":%s,' "$([ "${z201_ready:-0}" = "1" ] && echo true || echo false)"
-	printf '"zx279201_chip_id":"%s",' "$(json_escape "$z201_id")"
-	printf '"zx279201_10g_link":%s,' "$([ "${z201_link2:-0}" = "1" ] && echo true || echo false)"
-	printf '"zx279201_phy_link":%s' "$([ "${z201_link3:-0}" = "1" ] && echo true || echo false)"
+	local lan1_phy="" lan1_speed=-1 lan1_duplex=unknown
+	printf '"tcp_available":"%s",' "$(json_escape "$tcp_avail")"
+	bridge_json
 	printf '},'
 
 	printf '"system":{'
+	printf '"cpu_configurable":%s,' "$([ -n "$gov_key" ] && echo true || echo false)"
+	printf '"cpu_saved_gov":"%s","cpu_saved_max":"%s",' "$(json_escape "$saved_gov")" "$(json_escape "$saved_max")"
 	printf '"cpu_cur_khz":%d,' "${cpu_cur:-0}"
 	printf '"cpu_min_khz":%d,' "${cpu_min:-0}"
 	printf '"cpu_max_khz":%d,' "${cpu_max:-0}"
@@ -221,10 +485,17 @@ cmd_status() {
 		oper="$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || echo down)"
 		rx="$(cat "/sys/class/net/$dev/statistics/rx_bytes" 2>/dev/null || echo 0)"
 		tx="$(cat "/sys/class/net/$dev/statistics/tx_bytes" 2>/dev/null || echo 0)"
+		if [ "$dev" = lan1 ] && [ -n "$lan1_phy" ]; then
+			car="$lan1_phy"
+			spd="$lan1_speed"
+			dup="$lan1_duplex"
+		else
+			[ "$car" = 1 ] && car=true || car=false
+		fi
 		[ "$first" -eq 1 ] && first=0 || printf ','
 		printf '{"name":"%s","role":"%s","cap":"%s","up":%s,"speed":%d,"duplex":"%s","operstate":"%s","rx_bytes":%s,"tx_bytes":%s}' \
 			"$dev" "$role" "$cap" \
-			"$([ "$car" = "1" ] && echo true || echo false)" \
+			"$car" \
 			"${spd:--1}" "$(json_escape "$dup")" "$(json_escape "$oper")" \
 			"${rx:-0}" "${tx:-0}"
 	done
@@ -232,34 +503,36 @@ cmd_status() {
 }
 
 cmd_set_offload() {
-	local val="${1:-1}"
+	local val="${1:-}"
 	case "$val" in
 		0|1) ;;
 		*) echo '{"ok":false,"error":"invalid value"}' >&2; exit 1 ;;
 	esac
+	require_clean_config firewall
 	uci set "firewall.@defaults[0].flow_offloading=$val"
 	uci set "firewall.@defaults[0].flow_offloading_hw=$val"
 	uci commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	/etc/init.d/firewall reload >/dev/null
 	printf '{"ok":true,"flow_offloading":%s,"flow_offloading_hw":%s}\n' \
 		"$([ "$val" = "1" ] && echo true || echo false)" \
 		"$([ "$val" = "1" ] && echo true || echo false)"
 }
 
 cmd_set_fullcone() {
-	local val="${1:-2}" active=false
+	local val="${1:-}" active=false
 	case "$val" in
 		0|2) ;;
 		1) val=2 ;;
 		*) echo '{"ok":false,"error":"invalid fullcone mode"}' >&2; exit 1 ;;
 	esac
+	require_clean_config firewall
 	if [ "$val" = "0" ]; then
 		uci -q delete firewall.@defaults[0].fullcone || uci set firewall.@defaults[0].fullcone=0
 	else
 		uci set "firewall.@defaults[0].fullcone=$val"
 	fi
 	uci commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	/etc/init.d/firewall reload >/dev/null
 	if fullcone_nft_active; then
 		active=true
 	fi
@@ -267,18 +540,21 @@ cmd_set_fullcone() {
 }
 
 cmd_set_tcp_cc() {
-	local cc="${1:-bbr}" avail
-	avail=" $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo cubic) "
+	local cc="${1:-}" avail
+	case "$cc" in ""|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
+	avail=" $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true) "
 	case "$avail" in
 		*" $cc "*)
+			[ -f "$TCP_CFG" ] && [ -w "$TCP_CFG" ] || exit 1
 			sysctl -w "net.ipv4.tcp_congestion_control=$cc" >/dev/null 2>&1
-			if [ -f /etc/sysctl.d/95-g100s-opt.conf ]; then
-				if grep -q '^net.ipv4.tcp_congestion_control=' /etc/sysctl.d/95-g100s-opt.conf; then
-					sed -i "s/^net.ipv4.tcp_congestion_control=.*/net.ipv4.tcp_congestion_control=$cc/" /etc/sysctl.d/95-g100s-opt.conf
-				else
-					printf 'net.ipv4.tcp_congestion_control=%s\n' "$cc" >> /etc/sysctl.d/95-g100s-opt.conf
-				fi
+			[ "$(sysctl -n net.ipv4.tcp_congestion_control)" = "$cc" ] || exit 1
+			local pattern='^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*='
+			if grep -q "$pattern" "$TCP_CFG"; then
+				sed -i "s/$pattern.*/net.ipv4.tcp_congestion_control=$cc/" "$TCP_CFG"
+			else
+				printf '\nnet.ipv4.tcp_congestion_control=%s\n' "$cc" >> "$TCP_CFG"
 			fi
+			grep -Fqx "net.ipv4.tcp_congestion_control=$cc" "$TCP_CFG" || exit 1
 			printf '{"ok":true,"tcp_cc":"%s"}\n' "$(json_escape "$cc")"
 			;;
 		*)
@@ -289,43 +565,41 @@ cmd_set_tcp_cc() {
 }
 
 cmd_set_cpufreq() {
-	local gov="${1:-}" max_khz="${2:-}" avail_g avail_f
-	if [ -n "$gov" ] && [ -r "$CPU_POL/scaling_available_governors" ]; then
-		avail_g=" $(cat "$CPU_POL/scaling_available_governors" 2>/dev/null || true) "
-		case "$avail_g" in
-			*" $gov "*)
-				printf '%s\n' "$gov" > "$CPU_POL/scaling_governor"
-				if uci -q get cpufreq.@cpufreq[0] >/dev/null 2>&1; then
-					uci set "cpufreq.@cpufreq[0].governor=$gov"
-					uci commit cpufreq
-				elif uci -q get cpufreq.global >/dev/null 2>&1; then
-					uci set "cpufreq.global.governor0=$gov"
-					uci commit cpufreq
-				fi
-				;;
-			*)
-				echo '{"ok":false,"error":"unsupported governor"}' >&2
-				exit 1
-				;;
+	local gov="${1:-}" max_khz="${2:-}" gov_key="" max_key=""
+	# Validate both arguments before changing either setting.
+	cpu_config || exit 1
+	require_clean_config cpufreq
+	# A max-only change must not persist a transient runtime governor.
+	if [ "$gov" = "-" ]; then
+		[ -n "$max_khz" ] || exit 1
+	else
+		case "$gov" in ""|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
+		case " $(cat "$CPU_POL/scaling_available_governors") " in
+			*" $gov "*) ;;
+			*) echo "unsupported governor" >&2; exit 1 ;;
 		esac
 	fi
-	if [ -n "$max_khz" ] && [ -r "$CPU_POL/scaling_available_frequencies" ]; then
-		avail_f=" $(cat "$CPU_POL/scaling_available_frequencies" 2>/dev/null || true) "
-		case "$avail_f" in
-			*" $max_khz "*)
-				if [ "$max_khz" -le 1000000 ] 2>/dev/null; then
-					printf '%s\n' "$max_khz" > "$CPU_POL/scaling_max_freq"
-					if uci -q get cpufreq.@cpufreq[0] >/dev/null 2>&1; then
-						uci set "cpufreq.@cpufreq[0].maxfreq=$max_khz"
-						uci commit cpufreq
-					elif uci -q get cpufreq.global >/dev/null 2>&1; then
-						uci set "cpufreq.global.maxfreq0=$max_khz"
-						uci commit cpufreq
-					fi
-				fi
-				;;
+	if [ -n "$max_khz" ]; then
+		case "$max_khz" in *[!0-9]*) exit 1 ;; esac
+		[ "$max_khz" -le 1000000 ] && [ "$max_khz" -ge "$(cat "$CPU_POL/scaling_min_freq")" ] || exit 1
+		case " $(cat "$CPU_POL/scaling_available_frequencies") " in
+			*" $max_khz "*) ;;
+			*) echo "unsupported frequency" >&2; exit 1 ;;
 		esac
 	fi
+	if [ "$gov" != "-" ]; then
+		printf '%s\n' "$gov" > "$CPU_POL/scaling_governor"
+		[ "$(cat "$CPU_POL/scaling_governor")" = "$gov" ] || exit 1
+	fi
+	if [ -n "$max_khz" ]; then
+		printf '%s\n' "$max_khz" > "$CPU_POL/scaling_max_freq"
+		[ "$(cat "$CPU_POL/scaling_max_freq")" = "$max_khz" ] || exit 1
+	fi
+	[ "$gov" = "-" ] || uci set "$gov_key=$gov"
+	[ -z "$max_khz" ] || uci set "$max_key=$max_khz"
+	uci commit cpufreq
+	[ "$gov" = "-" ] || [ "$(uci -q get "$gov_key")" = "$gov" ] || exit 1
+	[ -z "$max_khz" ] || [ "$(uci -q get "$max_key")" = "$max_khz" ] || exit 1
 	printf '{"ok":true,"governor":"%s","max_khz":%s}\n' \
 		"$(json_escape "$(cat "$CPU_POL/scaling_governor" 2>/dev/null || echo unknown)")" \
 		"$(cat "$CPU_POL/scaling_max_freq" 2>/dev/null || echo 0)"
@@ -333,12 +607,12 @@ cmd_set_cpufreq() {
 
 case "${1:-status}" in
 	status)       cmd_status ;;
-	set-offload)  cmd_set_offload "${2:-1}" ;;
-	set-fullcone) cmd_set_fullcone "${2:-2}" ;;
-	set-tcp-cc)   cmd_set_tcp_cc "${2:-bbr}" ;;
+	set-offload)  cmd_set_offload "${2:-}" ;;
+	set-fullcone) cmd_set_fullcone "${2:-}" ;;
+	set-tcp-cc)   cmd_set_tcp_cc "${2:-}" ;;
 	set-cpufreq)  cmd_set_cpufreq "${2:-}" "${3:-}" ;;
 	*)
-		echo "Usage: zte-npu-status {status|set-offload <0|1>|set-fullcone <0|2>|set-tcp-cc <bbr|cubic>|set-cpufreq <gov> [max_khz]}" >&2
+		echo "Usage: zte-npu-status {status|set-offload <0|1>|set-fullcone <0|2>|set-tcp-cc <algorithm>|set-cpufreq <gov|-> [max_khz]}" >&2
 		exit 1
 		;;
 esac
