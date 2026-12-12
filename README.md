@@ -1,178 +1,154 @@
-# iStoreOS 25.12.6 for ZTE ZXEN G100S-17N3 / G100P-17N3（`v1.3.0`）
+# ZWRT · 中兴 G100S-17N3 / G100P-17N3
 
-> 基于官方 **[istoreos/istoreos](https://github.com/istoreos/istoreos)**（`25.12.6`）源码构建，平台层随上游 **[fxfall/ZWRT](https://github.com/fxfall/ZWRT)** 演进到 **Linux 7.3.8**，覆盖 **464 MiB（G100S-17N3）** 与 **256 MiB（G100P-17N3）** 两套 NAND 布局。
->
-> 关键能力：**ZX279201 伴生 2.5G 口 NPU 硬件卸载**、**Wi-Fi D-16 下行硬件转发和 D-15 回退**、**0x0703 tag 帧 IDM 硬件校验和**、**PON v4 零锁共享内存遥测**、一机一码 **MT7993/MT7996 射频校准**、**802.11r/k/v + `usteer` 漫游**、**FTTR 下行光口遥测**、**按内核版本校验的签名 `kmod` 源**、`ss` 可用的 **INET_DIAG**。
+基于 iStoreOS 25.12.6 和 Linux 7.3.8 的社区固件，面向采用 ZX279133 平台和 MT7993 无线芯片的两款中兴光猫。可以在 LuCI 中管理光纤接入、宽带拨号、Wi-Fi 7、硬件加速和流控。
 
-### 快速入口
+**[下载 v1.3.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.3.0)** · [文件校验清单][sums] · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [问题反馈](https://github.com/Heroicus/ZWRT-G100S-17N3/issues)
 
-- 📦 **最新固件**：👉 **[Releases](https://github.com/Heroicus/ZWRT-G100S-17N3/releases)**
-- 🧩 **签名 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb`
-- 📖 **刷机 / 上网配置 / 救砖**：[docs/INSTALL_GUIDE_ZH.md](docs/INSTALL_GUIDE_ZH.md)
-- 💾 **256M 缩水版专用移植与刷机**：[docs/G100P_256M_PORT_ZH.md](docs/G100P_256M_PORT_ZH.md)
-- 📡 **Wi-Fi 7 MLO / 802.11r/k/v / 802.11s Mesh**：[docs/WIFI7_MLO_MESH_GUIDE_ZH.md](docs/WIFI7_MLO_MESH_GUIDE_ZH.md)
-- 🔬 **硬件逆向档案与路线图**：[docs/HARDWARE_ROADMAP_ZH.md](docs/HARDWARE_ROADMAP_ZH.md)
-- 🛠️ **刷机工具源码**：[`tools/g100s-17n3/`](tools/g100s-17n3/)
-- ⚙️ **编译配置**：[464M](configs/g100s-17n3-istoreos-25.12.defconfig) · [256M](configs/g100p-17n3-256m-istoreos-25.12.defconfig)
+> [!WARNING]
+> **先核对型号和分区。** G100S 的 464M 指 UBI 分区容量，G100P 的 256M 指整片闪存容量。两款设备的内核位置和启动环境不同，不能互刷。其他 ZX279133 机型也不适用。
 
----
+## 选对固件
 
-## 机型与布局（**两套固件互不通用，严禁跨布局互刷**）
-
-| 板型 | 设备标识 | 闪存 / 布局 | 关键偏移 | compat |
+| 机身型号 | 闪存 / UBI | 已迁移设备的板型标识 | 兼容版本 | 升级镜像与指南 |
 | --- | --- | --- | --- | --- |
-| **G100S-17N3**（HW V3.0 / `vid=14`） | `zte,g100s-17n3` | 512 MiB NAND，464 MiB 单系统 UBI（`/overlay` ≈385 MiB） | 保留前 28 MiB；kernel 16 MiB @ `0x1c00000`；ubi @ `0x2c00000` | `2.0` |
-| **G100P-17N3**（`vid=10`） | `zte,g100p-17n3-256m` | 256 MiB SPI-NAND（W25N02GV），213 MiB UBI（`/overlay` ≈170 MiB） | 保留前 23 MiB；kernel 16 MiB @ `0x1700000`；ubi @ `0x2700000`；env @ `0x280000` | `1.0` |
+| **G100S-17N3** | 512 / 464 MiB | `zte,g100s-17n3` | `2.0` | [下载 G100S .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
+| **G100P-17N3** | 256 / 213 MiB | `zte,g100p-17n3-256m` | `1.0` | [下载 G100P .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
 
-**严禁跨板直刷其它 ZX279133 机型**（`F7715TV3` / `G7615` / `F7005MV3` 等分区表不同）。
+G100P 已通过双板构建和离线检查，本次没有使用 G100P 实机刷写。
 
-## 版本沿革
-
-| 版本 | 要点 |
-| --- | --- |
-| `v1.3.0` | 双版补齐 ZX279201 驱动，支持 D-16 下行、MRU 与 MLO 两个独立开关。光猫模块分开显示加载配置、运行状态和可用性 |
-| `v1.2.3` | **修正 Wi-Fi D-15 STA glue 挂点**：mt7996 用自己的 `mt7996_sta_state()`，原先挂 `mt76_sta_state()` 是死代码；现按 `mt7996_sta_state()` 的 AUTHORIZE / NOTEXIST 写入 deflink wcid |
-| `v1.2.2` | 开启 `CONFIG_INET_DIAG`（`=m`）并内置 `kmod-inet-diag`；首次引入 Wi-Fi D-15 STA glue（挂点有误，已由 v1.2.3 修正）；`kmod` 源指向 v1.2.2 |
-| `v1.2.0` | 平台升级 **Linux 7.3.8**（并入 fxfall/ZWRT 平台层与 PR #2）：修复 2.5G 伴生口 NPU 卸载被 PPU 微码丢弃（SDT0 行缺 UNI57 → drop reason 31）；带 0x0703 tag 帧改走 IDM 硬件校验和；新增 256M 板型 |
-
-[发布页](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/latest) 仅提供当前版本。旧设备继续使用原版本的签名内核软件源。
-
-## 数据面加速
-
-### 2.5G 伴生口（ZX279201 / UNI57）
-
-- **根因**：SDT0 VLAN 行的 VID 0 与 CPU 准入行未列 port 57，PPU 微码 PC 864 对下行帧走 mode-0 丢弃（drop reason 31），硬件流被静默黑洞；上行不经过该检查，所以只有下载被砍。
-- **修复**：`736` 补丁把 UNI57 作为 egress 成员写入，`735` 提供 `companion_hw_offload` 开关。
-- **实测**（上游 G100P-17N3，2000M PPPoE，2.5G lan1）：软件 flowtable 0.5–1.2 Gbit/s（softirq 78–90%）→ 硬件卸载 **1.9–2.1 Gbit/s**（CPU ≥90% idle）。
-- **开关**：`/sys/module/npu/parameters/companion_hw_offload`（默认 `1`，写 `0` 回软件 flowtable）。
-
-### Wi-Fi 硬件转发
-
-G100S 464M 和 G100P 256M 的目标配置加载 `mt7996e zte_woe_en=1`。D-16 让符合条件的下行流量直接进入 Wi-Fi 发送环，主机维护完成事件。单链路 AP 仅在终端授权成功后登记硬件表。MLD 及多链路终端保留常规协议栈，避免把多链路映射到单个 WCID。
-
-新装时，只有板卡报告支持 EHT160、使用兼容主信道且无线配置仍为出厂禁用状态，才为 5 GHz 预设 160 MHz。升级时保留原来的带宽选择。使用 DFS 信道需等待雷达检测。MLO 默认关闭，手动开启时合并原双频热点，沿用同名同口令，要求 WPA3-SAE。仅支持 WPA2 的终端将断开。
-
-- 进入 **光猫模块 → 硬件加速** 查看防火墙流表、硬件连接数、LAN1 实际速率、D-15 / D-16 和两个频段的回收计数。读取失败时页面提示不可用。启用状态、发送完成和客户端收包是不同指标。
-- 需要回退时，通过有线连接将 `/etc/modules.d/mt7996e` 中的 `zte_woe_en=1` 改为 `zte_woe_en=0`，保留其他参数并重启。不要混装不同构建的 mt76 模块。
-- [Wi-Fi 7 开关说明](docs/WIFI7_SWITCHES_ZH.md) · [实机转发测试](docs/G100_WIFI_VALIDATION_ZH.md) · [光猫模块对照](docs/PON_VALIDATION_ZH.md)
-
-### 其它数据面
-
-- **FullCone NAT + NPU 流表卸载**（nft flowtable offload），8 级硬件队列 SQM；
-- **0x0703 tag 帧 IDM 硬件校验和**：先插 tag 再交 IDM，`skb_network_offset()` 自动 +4 指向 tag 后的 IP 头，不再逐包 `skb_checksum_help`；
-- **INET_DIAG**：`ss -tanp` / `ss -uanp` 可用（`CONFIG_INET_DIAG=m` + `kmod-inet-diag`）。
-
-## 核心特性
-
-| 模块 | 说明 |
-| --- | --- |
-| **系统底座** | iStoreOS `25.12.6` + Linux `7.3.8`，简体中文，Argon + QuickStart + iStore 应用商店 |
-| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥。正式构建检查公钥指纹 `56b9ce03…b680f12f2c`，对发布的内核与模块 APK 逐包签名验签，并单独签署和验证 `docs/kmods/<版本>/packages.adb` |
-| **一机一码射频校准** | 开机用 `11-mt76-caldata` 只读挂载原厂 `/dev/mtd4`（JFFS2），提取每台独有的 `/caldata` 与 `/paramtag` 出厂 Wi-Fi MAC，失败自动回退内置 ROM 表 |
-| **指示灯与按键** | `PCA9535 @ 0x21` 全量映射（`green:wlan` 经 `phy0radio` 联控 2.4G+5G；暴露 `olt`/`vpn`/`usb`/`lan1/2/3/5`），`Reset`/`WLAN` 加 60 ms 防抖；锁死 `PCA9535 @ 0x22`（保护供电轨） |
-| **内存固化优化** | `nf_conntrack_max=32768`、`vm.vfs_cache_pressure=120`、`quickstart` `GOGC=35 GOMEMLIMIT=18MiB`、192 MiB `zstd` ZRAM、`schedutil`（500–1000 MHz）；新装未配置时可选停用空闲 NAS/WebTTY |
-| **Wi-Fi 7 MLO / 漫游 / Mesh** | 修复 `wifi-scripts` 两处上游缺陷（MLO 建口错误返回 + 扩展特性掩码）；`usteer` + `luci-app-usteer`（中文，默认被动模式）+ `hostapd-utils`；`wpad-openssl` 原生支持 802.11s / Multi-AP / 802.11r/k/v |
-| **PON v4 遥测** | C11 SeqLock 零锁共享内存（`/var/run/zte-pon.shm`）、原生 rpcd `zte.pon` 插件、零闪烁 LuCI 状态页、OMCI 分析器；`zte-ponctl` 提供 l2br/diag/fttr 查询 |
-| **FTTR 下行光口遥测** | 识别板载 `ZX279201` Mini-OLT 与 `UX3326S @ i2c-1 0x60`；默认锁死 1490 nm 下行激光（`npu.zx279201_fttr_ctrl_en=0`），支持读取 `mtd3/bob_ux3326s.bin` 校准 |
-| **分区写入与回读校验** | `zte_g100s_do_upgrade()`：先写 UBI 根文件系统，确认成功后按坏块安全方式擦 `mtd7`，并逐字节 SHA-256 回读校验 |
-
-### 历史版本真机验收（G100S-17N3）
-
-| 项目 | 结果 |
-| --- | --- |
-| 光路 | XG-PON `O5` 稳态，RX ≈−11 dBm；PPPoE 双栈，`223.5.5.5` 平均 ≈6 ms、0 丢包 |
-| 2.5G / 桥卸载 | `ppu_armed=1`，`fdb_hw=1`；`companion_hw_offload=1` |
-| Wi-Fi NPU | `mode=idm-direct-d15`，vport 16/17 绑定，`stas≥1`，`up_ppu` / `dn_xmit` 增长 |
-| 射频校准 | `/caldata` 提取成功，`phy0` MAC 为出厂值；2.4G `EHT40` / 5G `EHT160` 正常 |
-| 指示灯 | 13 路 LED 注册；`green:wlan` 绑定 `phy0radio`；旧 `system.led_wlan` 自动清理 |
-| 内存 | 可用 ≈243 MiB；`nf_conntrack_max`、`vfs_cache_pressure` 生效 |
-| 稳定性 | 内核日志无 Oops / Panic / Call Trace |
-
-> 升级提示：从通用 MAC 旧固件保留配置升级后 BSSID 变化，终端重连一次即可；若 `/etc/sysupgrade.conf` 手动保留过 `mt7990_eeprom*.bin`，请删除该行再升级，避免覆盖本机校准。
-
-## `v1.3.0` 发布文件清单
-
-**G100S-17N3（464M，compat 2.0）**
-
-| 文件 | 用途 |
-| --- | --- |
-| `istoreos-…-zte_g100s-17n3-squashfs-sysupgrade.bin` | 正式固件，Web 升级或首次刷机阶段二 |
-| `istoreos-…-zte_g100s-17n3-transit-464m-initramfs.itb` | 内存过渡 / 救砖镜像（≈9.2 MiB） |
-| `g100s-migrate-464m.sh` | 阶段一 & 阶段二引导刷机 |
-| `istoreos-…-zte_g100s-17n3.manifest` | 内置软件包清单 |
-| `SHA256SUMS-464m.txt` | 本组校验值 |
-
-**G100P-17N3（256M，compat 1.0）**
-
-| 文件 | 用途 |
-| --- | --- |
-| `istoreos-…-zte_g100p-17n3-256m-squashfs-sysupgrade.bin` | 正式固件（213 MiB UBI） |
-| `istoreos-…-zte_g100p-17n3-256m-transit-initramfs.itb` | 内存过渡镜像（原厂 Telnet 阶段一） |
-| `g100p-migrate-256m.sh` | 256M 专用刷机（整片备份 / 阶段一 / 阶段二 / 校验） |
-| `istoreos-…-zte_g100p-17n3-256m.manifest` | 内置软件包清单 |
-| `SHA256SUMS-256m.txt` | 本组校验值 |
-
-**共用工具**
-
-| 文件 | 用途 |
-| --- | --- |
-| `mtd_write_strict` / `mtd_erase_strict` | 静态 ARM64 严格偏移擦写（原厂阶段一，仅允许 env 块） |
-| `g100s_mk_env.py` | 生成带 CRC32 校验的单次自撤防 U-Boot 过渡环境 |
-| `tftp_recv.py` | 只写 TFTP 服务器（接收原厂整片备份） |
-| `SHA256SUMS.tools.txt` | 工具校验值 |
-
-## 刷机后快速上手
-
-1. Web 管理：464M 版 `http://192.168.100.1/`（默认密码 `password`）；256M 版按 [G100P_256M_PORT_ZH.md](docs/G100P_256M_PORT_ZH.md) 流程。
-2. `kmod` 源已默认启用：`apk update && apk add kmod-<name>`。
-3. 状态速查：
+已经运行 OpenWrt 或 iStoreOS 的用户，可以在设备上只读核对下列信息。
 
 ```sh
-cat /sys/kernel/debug/zx279133-l2br      # 桥卸载：ppu_armed / active_count / 拒绝原因
-cat /sys/kernel/debug/zx279133_wifi      # Wi-Fi：mode / d15 / stas / up_ppu / dn_xmit
-cat /sys/module/npu/parameters/companion_hw_offload   # 2.5G 伴生口卸载（默认 1）
-cat /sys/module/npu/parameters/wifi_d15_en            # Wi-Fi D-15（默认 1）
-ss -tanp                                              # socket 诊断（INET_DIAG）
+cat /tmp/sysinfo/board_name
+cat /proc/mtd
+uci -q get 'system.@system[0].compat_version'
 ```
 
-## 从源码复现编译（Ubuntu 24.04 / Debian Linux）
+两个目标的 `kernel` 分区大小均为 `01000000`。G100S 的 `ubi` 应为 `1d000000`，G100P 应为 `0d500000`。若有额外的 `rescue` 分区、仍在使用原厂双系统，或型号、容量和兼容版本对不上，请先阅读对应迁移指南，停止常规升级。
+
+### 怎么用发布页里的文件
+
+- **同布局升级**用本机型号的 `*-squashfs-sysupgrade.bin`。下载后对照 [SHA256SUMS.txt][sums] 中的完整文件名和 SHA-256。Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows 使用 `Get-FileHash 文件名 -Algorithm SHA256`。
+- **首次迁移或恢复**按对应型号的指南选择 `*-transit-*-initramfs.itb` 或 `*-transit-initramfs.itb` 和迁移工具。`.itb` 用来启动内存过渡系统，不能上传到日常升级页面。首次迁移会覆盖原厂分区，请先把完整备份保存到电脑并验证可读性。
+- **核对软件包**可查看 [G100S 清单][s-packages] 或 [G100P 清单][p-packages]。`SHA256SUMS-464m.txt`、`SHA256SUMS-256m.txt` 和 `SHA256SUMS.tools.txt` 分别对应两组板型文件和共用工具。
+
+## 同布局升级
+
+1. 使用网线直连 LAN 口，先在 **系统 → 备份与升级** 导出配置。电脑同时连接光猫 Wi-Fi 和网线时，确认管理流量走网线。
+2. 核对下载文件的校验值。在 **系统 → 备份与升级** 上传 `.bin`，按页面提示核对兼容性。系统拒绝镜像时不要强制刷写。
+3. 同布局升级可选择保留配置。开始写入后保持供电。重启会暂时中断有线、无线和宽带连接。
+4. 重新获取 DHCP 地址，优先访问实际网关。保留配置时通常沿用原 LAN 地址。全新安装的默认地址由[首次启动配置](package/zte/zte-pon-tools/files/99-zte-onu-network)决定，G100S 为 `192.168.100.1`，G100P 为 `192.168.1.1`。若管理地址与现有路由器冲突，可先单独直连光猫。首次登录后请设置自己的管理密码。
+
+熟悉 SSH 的用户可以将已核对的镜像上传到设备的 `/tmp/sysupgrade.bin`，再**在光猫上**执行下列命令。第一条命令只做预检，成功后第二条才会写入并重启。默认保留配置，`-k` 另存已安装软件包列表。
+
+```sh
+sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin
+```
+
+## 光猫模块
+
+| LuCI 页面 | 可以核对什么 |
+| --- | --- |
+| **概览状态** | PON 注册、业务就绪、光功率、温度、端口与流量。LOS 时隐藏无效光功率。LAN1 电口协商速率、内部 2500BASE-X 和 10G 主干分别显示。 |
+| **光猫配置** | 按设备能力选择接入制式，配置认证、WAN、VLAN、NAT 与设备标识。出厂标识可以先回填到表单，核对后再应用。 |
+| **硬件加速** | 对照已保存设置与当前流表、硬件连接数、WOE 站点、无线信道和带宽。可设置 MRU、MLO、TCP、CPU 调频及八级队列 SQM。 |
+| **诊断维护** | 查看运行事件、诊断数据和适用制式的 OMCI 记录，导出备份。重注册、校准和停用光口可能中断业务。 |
+
+接入制式要与运营商线路一致。XG-PON 显示 O5 时还需检查业务就绪和 WAN 地址。FTTR 状态来自驱动和模块遥测，仅凭开关或在线数无法判断实际发光状态。各字段的来源和限制见[光猫模块核对记录](docs/PON_VALIDATION_ZH.md)。
+
+## Wi-Fi 7 与硬件加速
+
+**追求单链路下行性能时，先用普通双频热点和 WOE。** 符合条件的流量由 NPU 直接送入无线发送队列，CPU 仍需处理回收、接收和管理帧。v1.3.0 对这两款机型默认请求启用 WOE。实际状态以运行时读数为准。
+
+| 功能 | 行为与限制 |
+| --- | --- |
+| **WOE** | `woe-hw-d16` 表示硬件发送路径已启用，`idm-direct-d15` 表示使用主机发送路径。检查单链路站点数和流量期间的回收计数增量。引擎开启、发送完成和终端实收是三个不同指标。 |
+| **160 MHz** | 全新未配置且硬件和主信道支持时，5 GHz 可预设 EHT160。已有无线配置保留原选择。DFS 检测期间 5 GHz 可能暂时不可见。终端也必须支持相应带宽。 |
+| **MRU** | 独立控制原厂 5 GHz 开关对应的自动前导码打孔策略。界面显示固件确认结果，单帧是否使用仍取决于空口条件。 |
+| **MLO** | 默认关闭。开启时原位合并同名、同口令的 2.4 GHz 和 5 GHz 主热点，沿用原名称，不新增 SSID。需要 WPA3-SAE 和强制 PMF，仅支持 WPA2 的设备会断开。多链路接口走常规无线协议栈，关闭后恢复原配置。 |
+
+切换 MLO 请使用有线管理，等待两个频段完成重载。两条接入点链路已启动，也需要终端支持并实际关联才能使用多链路。详见 [MRU 与 MLO 开关](docs/WIFI7_SWITCHES_ZH.md)和[漫游与 Mesh](docs/WIFI7_MLO_MESH_GUIDE_ZH.md)。
+
+### 实测与适用范围
+
+在 G100S 开发阶段，使用同一版驱动、5 GHz 普通热点、160 MHz 带宽和 `performance` 策略，分别关闭和开启 WOE。LAN1 向无线终端发送 400 Mbps UDP，每轮 250,000 包，每包 1,400 字节，每组 6 轮。
+
+| 指标 | WOE 关 | WOE 开 |
+| --- | ---: | ---: |
+| 应用层实收速率中位数 | 382.67 Mbps | 399.86 Mbps |
+| 整机 CPU 忙碌率中位数 | 40.76% | 6.72% |
+| 实收包数 / 发送包数 | 1,228,074 / 1,500,000 | 1,499,922 / 1,500,000 |
+
+测试中双流 HE 终端在 80 MHz 下显示 1200.9 Mbps，切换到 160 MHz 后双向显示 2401.9 Mbps。这些是链路速率。上表测量局域网下行，未测出宽带或 2.5G 电口的吞吐上限。各轮结果和丢包记录见[无线测试报告](docs/G100_WIFI_VALIDATION_ZH.md)。
+
+## 常见问题
+
+**LAN1 显示 1000 Mbps，是否代表 2.5G 没有工作？**
+
+先在光猫上运行 `ethtool lan1`，对照本机和对端的通告能力以及最终 `Speed`。内部 2500BASE-X 已连接时，外部电口仍可与千兆对端协商为 1000 Mbps。拿不到 DHCP 地址时，可从其他 LAN 口进入管理页核对 LAN1 链路状态。
+
+**怎样判断无线下行是否走硬件？**
+
+在有流量时和空闲时各读取一次。`stas` 是登记站点数，`hw_free` 是硬件发送缓冲区回收计数。最终收包情况要在终端测量。
+
+```sh
+head -n 1 /sys/kernel/debug/zx279133_wifi
+cat /sys/module/mt7996e/parameters/zte_qidx
+iw dev | grep -E 'Interface|channel'
+```
+
+**怎样退回普通发送路径？**
+
+通过有线登录，先备份 `/etc/modules.d/mt7996e`。把该行的 `zte_woe_en=1` 改为 `zte_woe_en=0`，保留 MRU 等其他参数，重启后核对运行模式。重新开启时改回 `1` 并重启。不要混装不同构建的 `mt76`、`mt7996e` 或 `npu` 模块。
+
+**更新软件包时提示签名或内核依赖不匹配怎么办？**
+
+核对 `/etc/apk/repositories.d/g100s-kmods.list` 与本机固件版本。旧版软件源继续保留，旧设备无需改指向最新版。请勿关闭签名检查或强装不匹配的内核模块。
+
+## 软件源与构建
+
+[软件源目录](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/) · [v1.3.0 签名索引](https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb) · [构建工作流](.github/workflows/build-istoreos-g100s.yml)
+
+发布流程为仓库内的 kernel 和 kmod APK 逐包签名，同时签署软件源索引。固件和过渡镜像用下载页的 SHA-256 清单核对。APK 公钥的 DER SHA-256 指纹为 `56b9ce0342b6c975d5223b160d7a9ec4b76953600908d3a165b1a2b680f12f2c`。
+
+<details>
+<summary>从源码构建两个板型</summary>
+
+使用独立的 Linux 构建目录。参考工作流安装依赖及 Go 工具链。[G100S 配置](configs/g100s-17n3-istoreos-25.12.defconfig)和 [G100P 配置](configs/g100p-17n3-256m-istoreos-25.12.defconfig)共用一次内核编译。调频准备脚本先核对上游文件指纹，再更新此构建目录里的原生调频服务。
 
 ```bash
 git clone https://github.com/Heroicus/ZWRT-G100S-17N3.git
 cd ZWRT-G100S-17N3
-# 只在没有已有密钥时生成自测用密钥。请勿提交私钥。
-if [ ! -e private-key.pem ] && [ ! -e public-key.pem ]; then
-  umask 077
-  openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem && chmod 600 private-key.pem
-  openssl ec -in private-key.pem -pubout -out public-key.pem
-  chmod 644 public-key.pem
-  umask 022
-fi
-
+set -euo pipefail
 ./scripts/feeds update -a
 ./scripts/feeds install -a
-# 仅在专用 G100 构建目录执行。校验上游文件后，给已有调频服务加入频率上限读取。
 tools/g100s-17n3/prepare-cpufreq.sh
-
-# 两个目标共用一次内核编译。请先安装与工作流一致的 Go 工具链。
 work=$(mktemp -d)
 printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$(go env GOROOT)" > "$work/go.config"
 tools/g100s-17n3/prepare-dual-profile.sh "$work/dual.config" "$work/go.config"
 cp "$work/dual.config" .config
-make defconfig && make download -j4 && make -j4
+make defconfig
+make -j4 download
+make -j4
 fingerprint=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
 tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
-# 本地自签包只供验证，不能替代 GitHub 正式签名源。
 ```
 
-> **零 ABI 漂移注意**：不要开启 `CONFIG_ALL_KMODS=y`（会改变 `struct net_device` 布局）。改动任何内核/`kmod` 选项后，先清理 `build_dir/target-aarch64_cortex-a53_musl/linux-zte_zx279133` 与旧 `kmod-*.apk`，再做单次完整编译。
->
-> **上游同步**：平台层随 `fxfall/ZWRT` 演进，但其历史常被重写，**不要直接 merge**；按 `git fetch fxfall` 后逐个补丁摘取（本项目即如此吸收 7.3.8 平台与后续修复）。
+首次本地构建会生成本地签名密钥。不要提交或分享私钥。自编译镜像应使用自己签名且与内核匹配的软件源。`$work/result/release` 包含镜像、工具及校验清单，`$work/result/kmods` 包含软件包和索引。
 
----
+- [无线驱动与补丁](package/kernel/mt76/woe/) · [平台内核补丁](target/linux/zte/patches-7.3/) · [光猫软件包](package/zte/)
+- [构建、迁移与验证工具](tools/g100s-17n3/) · [无线测试](tests/woe/) · [LuCI 测试](tests/accel/) · [发布检查](tests/release/)
 
-## 致谢与许可
+</details>
 
-- 基于 [iStoreOS](https://github.com/istoreos/istoreos)（`istoreos-25.12`）与 [OpenWrt](https://openwrt.org/) 构建。
-- ZX279133 平台适配源自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)；2.5G 伴生口 NPU 卸载、256M 移植和 D-15 修复由 [Allen-1002](https://github.com/Allen-1002)（PR #2 和 #3）贡献。
-- 遵循 `GPL-2.0-only` 及各上游组件许可。
+## 反馈与许可
+
+提交问题时请注明机型、固件版本、安装方式、复现步骤和对应的运行状态。请遮盖光猫序列号、LOID、拨号账户、无线口令及设备地址。不要公开上传整机备份或原始配置。
+
+基于 [iStoreOS](https://github.com/istoreos/istoreos)、[OpenWrt](https://openwrt.org/) 和 [ZWRT](https://github.com/fxfall/ZWRT) 的工作。感谢 [Allen-1002](https://github.com/Allen-1002) 对平台、G100P 和 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循其适用许可。
+
+[s-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.3.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+[p-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.3.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin
+[s-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.3.0/istoreos-zte-zx279133-zte_g100s-17n3.manifest
+[p-packages]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.3.0/istoreos-zte-zx279133-zte_g100p-17n3-256m.manifest
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v1.3.0/SHA256SUMS.txt

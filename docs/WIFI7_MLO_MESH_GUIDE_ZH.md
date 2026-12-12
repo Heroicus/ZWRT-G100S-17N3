@@ -3,7 +3,7 @@
 > v1.3.0 可在「光猫模块 → 硬件加速」使用[独立的 MRU 和 MLO 开关](WIFI7_SWITCHES_ZH.md)。下面的命令保留给手工配置用户。已有自建 MLD 时管理页不会覆盖它。
 
 > **安全与默认策略说明**
-> - 本固件内置的 `/etc/uci-defaults/96-g100s-wifi-mesh` **不会修改已有的 `/etc/config/wireless` 配置**（保留配置升级时 0 改动）；仅在新刷未配置设备上补齐 `country='CN'`、`ieee80211k='1'`、`bss_transition='1'`，并默认启用被动安全模式 `usteer`（无强制踢人）。
+> - 本固件内置的 `/etc/uci-defaults/96-g100s-wifi-mesh` 会检查首次初始化标记和无线配置，仅对仍为出厂默认且禁用的热点补齐地区及漫游参数。硬件能力和信道均满足时，5 GHz 预设为 EHT160。已有自定义热点、口令和带宽选择保留。
 > - 下文所有高级无线拓扑（Wi-Fi 7 MLO、802.11r、原生 802.11s Mesh、WFA Multi-AP）均为**按需手动启用**；文中的 SSID、密钥、移动域均为示例占位符，应用前请替换为自己的强口令。
 
 ---
@@ -12,9 +12,9 @@
 
 在 G100S-17N3（MediaTek **MT7993** `14c3:7993`，2.4 GHz `radio0` + 5 GHz `radio1`，无 6 GHz）+ iStoreOS `25.12.6` 实测确认：
 
-| 能力 | `v1.0.0` 状态 | 说明 |
+| 能力 | 使用方式 | 说明 |
 | --- | --- | --- |
-| **Wi-Fi 7 MLO（2.4G + 5G）** | **四层代码支持，按需 CLI 启用** | `mt7996e` + `backports-6.18.55` + `wpad-openssl`（`hostapd v2.12-devel`）+ 已修复 2 处 `wifi-scripts` 缺陷；因 LuCI 暂不支持 `list device` 数组且 MLO 强制 WPA3，不作为默认配置 |
+| **Wi-Fi 7 MLO（2.4G + 5G）** | **光猫模块开关或手工配置** | `mt7996e` + `backports-6.18.55` + `wpad-openssl`（`hostapd v2.12-devel`）+ 已修复 2 处 `wifi-scripts` 缺陷；因 LuCI 暂不支持 `list device` 数组且 MLO 强制 WPA3，不作为默认配置 |
 | **802.11k / 802.11v / 802.11r 漫游** | **原生支持 + `usteer` 协同** | 内置 `usteer` + `luci-app-usteer`（中文界面）+ `hostapd-utils`（`hostapd_cli`）；支持多 AP 有线回程无缝漫游 |
 | **原生二层 802.11s Mesh / Multi-AP** | **原生开箱支持（0 额外包）** | 内置 `wpad-openssl` 已编译 `-DCONFIG_MESH`（`hostapd -vmesh=YES`）及 SAE/Multi-AP/WDS，无需更换 `wpad-mesh-openssl` |
 | **为何不包含 `dawn` / `mesh11sd` / EasyMesh** | **明确排除** | `dawn` 依赖 `umdns` 与现有 `avahi` 冲突（UDP 5353）；`mesh11sd` 即使 `auto_config=0` 也会强停 `odhcpd` 破坏 LAN IPv6；`prplMesh` / EasyMesh 未在 25.12 源中提供且内存开销不适合 512 MiB 机型 |
@@ -28,7 +28,9 @@ cp /etc/config/wireless /etc/config/wireless.bak
 
 ---
 
-## 二、模板 1：按需启用 Wi-Fi 7 MLO（2.4G + 5G）+ 独立 2.4G IoT
+## 二、手工配置 MLO 和可选的独立 IoT 网络
+
+下文是手工配置额外网络的示例。只需要同名双频热点时请用[光猫模块中的 MLO 开关](WIFI7_SWITCHES_ZH.md)，无需复制下面的模板，开关不会新建任何带后缀的 SSID。
 
 ### 启用前必读 4 条规则（代码实测验证）
 1. **切勿在 MLO `wifi-iface` 中单独设置 `option macaddr`**：在 `wifi-scripts` 的 `wireless.uc` 中，单独设置 `option macaddr` 会导致 MLD 地址与 `radio0` 链路 BSSID 冲突。**正确做法**：完全省略 `option macaddr`，让 `hostapd` 自动分配 3 个独立 MAC（或同时提供 `option macaddr` 与 `list radio_macaddr`）。

@@ -18,6 +18,8 @@
 
 ## 编译（Linux 服务器）
 
+要构建本次发布的双板型固件，请使用 [README 中的双板型构建流程](../README.md#软件源与构建)，包括原生 CPU 频率策略和签名校验。以下是单独移植时使用的构建入口。
+
 ```bash
 ./tools/g100s-17n3/build-g100p-256m.sh --deps   # 首次运行：安装依赖和 Go bootstrap
 ./tools/g100s-17n3/build-g100p-256m.sh          # 之后
@@ -26,6 +28,8 @@
 产物在 `out-g100p-256m/`：`*-squashfs-sysupgrade.bin`、`*-transit-initramfs.itb`、`mtd_write_strict`、`mtd_erase_strict`、`g100p-migrate-256m.sh`、`g100s_mk_env.py`、`tftp_recv.py`、`SHA256SUMS.txt`。
 
 ## 刷机流程（电脑与光猫在同一网段，电脑 IP 记为 PC）
+
+以下流程只用于原厂系统首次迁移。已经使用 213 MiB UBI、兼容版本 `1.0` 的 G100P 请按[同布局升级](../README.md#同布局升级)操作。保留配置时使用原 LAN 地址。
 
 1. **离线校验**：`./g100p-migrate-256m.sh --check --dir .`
 2. **整片备份（只读）**：
@@ -41,12 +45,12 @@
 4. **阶段二（内存过渡系统，192.168.1.1，SSH root 无密码）**：
    - 运行 `./g100p-migrate-256m.sh --stage2 --dir .`
    - 它会 ubiformat mtd8、写入最终 env，然后执行 `sysupgrade -n`。
-5. 等待 60–90 秒，访问 `http://192.168.100.1/`（默认密码 `password`）。
+5. 重启后重新获取有线 DHCP 地址，按实际网关打开管理页。G100P 全新安装的[初始化脚本](../package/zte/zte-pon-tools/files/99-zte-onu-network)将 LAN 地址设为 `192.168.1.1`。请立即更改默认管理密码。
 
 ## 安全设计
 
 - 阶段一只写两处：kernel2 槽（原厂当前运行的是 kernel1）和 env 所在的那一个块。
-- env 是一次性的：U-Boot 先把 `bootcmd` 改回 `zxboot` 并保存，然后才尝试启动过渡镜像。所以无论 `nand read` / `bootm` 失败还是新内核卡死，断电重启都会回到原厂系统。
+- env 是一次性的：U-Boot 先把 `bootcmd` 改回 `zxboot` 并保存，然后才尝试启动过渡镜像。这只能降低阶段一的启动风险，无法保证写入过程中断电后一定能恢复。进入阶段二后原厂分区会被覆盖。
 - `mtd_write_strict` / `mtd_erase_strict` 在原厂 mtd1（u-boot，3 MiB）上，只允许操作 `0x280000` 这一个 env 块。
 - 阶段一运行前会检查：闪存 ID、分区表、当前运行槽，以及当前 env 与备份逐字节一致。
 
