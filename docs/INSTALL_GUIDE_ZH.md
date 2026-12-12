@@ -1,9 +1,11 @@
-# 中兴 ZXEN G100S-17N3 / G100P-17N3 刷入原版 iStoreOS 25.12.6（`v1.0.0`）完整教程
+# 中兴 ZXEN G100S-17N3 464 MiB 版安装与升级指南（`v1.3.0`）
+
+**G100P-17N3 的 256 MiB 版请使用[专门的迁移说明](G100P_256M_PORT_ZH.md)，禁止套用下方分区和镜像。** 已经是 G100S 464 MiB 单系统的用户可以直接看[日常版本升级](#四场景-b日常版本升级已是-464m-单系统)。
 
 本教程适用于 **Windows / macOS / Linux**，覆盖**原厂中兴系统免拆机直刷**、**日常 Web 一键升级**、**首次联网与全锥型 NAT / 2.5G 配置**、**签名在线 `kmod` 源安装**以及 **USB-TTL 串口救砖**全流程。
 
-- **正式版下载**：[Releases / v1.0.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.0.0)
-- **签名在线 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.0.0/packages.adb`
+- **正式版下载**：[Releases / v1.3.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.3.0)
+- **签名在线 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb`
 - **刷完默认后台**：`http://192.168.100.1/`（默认密码 `password`，默认简体中文）
 - **分区架构**：**464 MiB 单系统 UBI 布局**（`compat_version = 2.0`，可写 `/overlay` 约 **385 MiB**）
 
@@ -11,7 +13,7 @@
 
 ## 一、适用机型与安全红线（动手前必看）
 
-- **已验证支持机型**：**ZTE ZXEN G100S-17N3**（`vid=14`）及硬件分区一致的 **ZTE ZXEN G100P-17N3**（`vid=10`）。
+- 本页仅适用于 **ZTE ZXEN G100S-17N3**（`vid=14`、512 MiB 闪存、464 MiB UBI 目标布局）。
 - **严禁跨板刷机**：切勿刷入 `F7715TV3`、`G7615`、`F7005MV3` 等其他 ZX279133 光猫。
 - **三条安全红线**：
   1. **严禁擦写原厂 `/dev/mtd1` 的 `0x000000 ~ 0x2fffff` 区域**（该区域为 U-Boot 本体；U-Boot 环境变量位于 `0x300000`，大小 `0x20000`，占单个 `0x40000` 擦除块）。
@@ -23,15 +25,25 @@
 | 分区 | 偏移 | 大小 | 说明 |
 | --- | --- | --- | --- |
 | `mtd0` – `mtd6` | `0x0000000` – `0x1bfffff` | `28 MiB` | **完整保留原厂引导、Env、出厂参数/光模块校准（`mtd3`）与 Wi-Fi 校准（`mtd4`）** |
-| `mtd7` (`kernel`) | `0x1c00000` | `16 MiB` | Linux `7.3.6` 内核 FIT 槽（限制 `≤ 15 MiB`，留 1 MiB 坏块冗余） |
+| `mtd7` (`kernel`) | `0x1c00000` | `16 MiB` | Linux `7.3.8` 内核 FIT 槽（限制 `≤ 15 MiB`，留 1 MiB 坏块冗余） |
 | `mtd8` (`ubi`) | `0x2c00000` | **`464 MiB`** | 动态 UBI 卷（`rootfs` + 约 **385 MiB** 可写 UBIFS `rootfs_data`） |
 | 末尾保留区 | `0x1fc00000` | `4 MiB` | SPI-NAND 原厂坏块表（BBT），全程不触碰 |
+
+### 首次迁移前保留原厂备份
+
+原厂分区编号和新布局不同。迁移会写入新的内核，并将从 `0x2c00000` 到 `0x1fbfffff` 的区域用于 UBI。已有 iStoreOS 的配置导出包无法还原被覆盖的原厂系统。
+
+1. 保存本机型号、原厂 `/proc/mtd`、启动参数、分区偏移、擦除块大小及坏块信息。先确认本机实际布局，再选用对应的备份工具。
+2. 备份完整闪存或足以恢复本机所有分区的镜像。范围包括引导程序与环境、出厂参数、光学校准、无线校准、用户配置、两套内核和根文件系统、`framework`、`framework1`、`plugin_data`。部分设备把根文件系统列为内核槽的子区间。按实机偏移核对覆盖范围，避免漏掉第二个系统槽和插件数据。
+3. 大文件直接保存到电脑。记录读取方式、是否包含 OOB 和坏块处理方式，核对文件大小和 SHA-256 后另存一份。若有读取错误或文件不全，先停止迁移。备份可能含有设备凭据，切勿公开上传。
+
+下文提到的几个小分区备份只能用于核对配置，不能代替完整的原厂备份。
 
 ---
 
 ## 二、准备文件与校验 SHA-256
 
-从 **[v1.0.0 Release](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.0.0)** 下载以下文件到电脑同一目录（日常 Web 升级只需下载 `squashfs-sysupgrade.bin` 与 `SHA256SUMS.txt`）：
+从 **[v1.3.0 Release](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.3.0)** 下载下列文件到电脑同一目录。日常 Web 升级只需对应的 `squashfs-sysupgrade.bin` 与 `SHA256SUMS.txt`：
 
 - `istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin`（正式版 464M 固件）
 - `istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb`（轻量 XZ 内存过渡/救砖镜像，约 10 MiB）
@@ -41,8 +53,11 @@
 下载完成后务必先核对哈希值：
 - **macOS / Linux**：
   ```bash
-  shasum -a 256 -c SHA256SUMS.txt
-  # 或 sha256sum -c SHA256SUMS.txt
+  # 只核对日常升级镜像。匹配行必须恰好一条，校验结果必须为 OK。
+  image=istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin
+  awk -v name="$image" '$2==name {print; n++} END {if(n!=1) exit 1}' SHA256SUMS.txt > image.sha256 &&
+    shasum -a 256 -c image.sha256
+  # 首次迁移时还要逐项核对下载的 .itb 和工具。总清单含两种板型的文件。
   ```
 - **Windows PowerShell**：
   ```powershell
@@ -54,7 +69,7 @@
 
 ## 三、场景 A：原厂中兴系统免拆机直刷（Zero-TTL）
 
-本流程通过单次自撤防 U-Boot 过渡环境先启动到纯内存系统（不改写原厂系统槽，万一中断断电会自动回到原厂中兴系统），校验无误后再在内存系统内格式化 464 MiB UBI 并原子写入 `v1.0.0` 正式固件。
+本流程会改写空闲系统槽和启动环境，先进入内存过渡系统。确认备份齐全、机型及分区正确后，才可以在过渡系统中格式化 464 MiB UBI 并写入完整固件。任何写入阶段都不能保证断电后自动恢复。
 
 ### 步骤 1：开启原厂 Telnet 并备份原厂关键分区
 
@@ -129,7 +144,7 @@ cmp -s /tmp/env_stage1.bin /tmp/rb_env.bin && echo "ENV_VERIFY_OK"
 > ```
 > 等待约 **35–45 秒**，设备将启动至内存过渡系统（IP **`192.168.1.1`**，免密 SSH `root`）。
 
-### 步骤 4：在内存过渡系统写入 `v1.0.0` 正式固件
+### 步骤 4：在内存过渡系统写入 `v1.3.0` 正式固件
 
 #### 方式 1：macOS / Linux / Git Bash（一键脚本，推荐）
 ```bash
@@ -177,7 +192,7 @@ chmod +x g100s-migrate-464m.sh
    ENVEOF
    fw_printenv -c /tmp/fw_env.config bootcmd zwrt_load_k zwrt_boot
 
-   # 5) 原子刷入 v1.0.0 正式固件并自动重启（约 30~50 秒 SSH 断开属正常）
+   # 5) 原子刷入 v1.3.0 正式固件并自动重启（约 30~50 秒 SSH 断开属正常）
    sysupgrade -n /tmp/sysupgrade.bin
    ```
 
@@ -187,20 +202,20 @@ chmod +x g100s-migrate-464m.sh
 
 ## 四、场景 B：日常版本升级（已是 464M 单系统）
 
-若设备当前已经是 464 MiB 单系统布局（SSH 查看 `cat /proc/mtd` 显示 `mtd8: 1d000000 ... "ubi"`）：
+先在 SSH 核对 `cat /tmp/sysinfo/board_name` 为 `zte,g100s-17n3`，`cat /proc/mtd` 显示 `mtd8: 1d000000 ... "ubi"`，兼容版本为 `2.0`。下列示例按当前管理地址替换 IP。升级前导出配置，并使用有线管理。此场景无需迁移、格式化或改动引导环境。
 
 - **Web 一键升级（推荐）**：
   1. 登录后台 **系统 → 备份与升级 → 刷写新的固件**。
   2. 上传 `istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin`。
   3. 常规同系列升级可勾选「保留配置」，大跨度升级建议先导出配置备份后不保留配置干净刷入。
-  4. 点击刷写后耐心等待 **60–90 秒** 自动重启完成即可。
+  4. 等待重启和有线管理恢复。5 GHz 使用 DFS 信道时可能还要等待雷达检测，检查网页是否显示接入点已启用。
 - **命令行升级（可选）**：
   ```sh
   scp -O istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin root@192.168.100.1:/tmp/sysupgrade.bin
-  ssh root@192.168.100.1 'sysupgrade -T /tmp/sysupgrade.bin && sysupgrade /tmp/sysupgrade.bin'
+  ssh root@192.168.100.1 'sysupgrade -T /tmp/sysupgrade.bin && sysupgrade -k /tmp/sysupgrade.bin'
   ```
 
-> 内置原子防砖逻辑 `zte_g100s_do_upgrade()` 会先将新 `rootfs` 写入 UBI `mtd8`，确认成功后再擦写 `mtd7` 内核并做 SHA-256 逐字节回读校验，最大限度避免升级中断变砖。
+> 升级脚本 `zte_g100s_do_upgrade()` 会先将新 `rootfs` 写入 UBI `mtd8`，确认成功后再擦写 `mtd7` 内核并做 SHA-256 逐字节回读校验，校验失败请停止操作。保留配置升级仍会重启，期间有线和无线都将中断。
 
 ---
 
@@ -213,21 +228,21 @@ chmod +x g100s-migrate-464m.sh
 ### 1. 光猫配置（`光猫模块 → 光猫配置`）
 - **基础接入与认证**：
   - **启用内置光猫**：保持开启。
-  - **光猫工作制式**：千兆/万兆宽带通常选 `XG-PON`；旧线路选 `GPON` 或对应 `EPON`。
+  - **光猫工作制式**：按运营商线路和当前硬件支持列表选择。宽带套餐速率不能判断接入制式。
   - **光猫序列号（PON SN）**：留空会自动读取本机出厂 SN；若替换原运营商光猫，可填入原光猫 12 位 SN。
   - **宽带逻辑标识（LOID） / 密码 / 注册密码**：按运营商工单填写（电信/联通多为 LOID，移动多为 Password / SN）。
 - **宽带拨号与全锥型 NAT**：
   - **全锥型 NAT（FullCone NAT）**：推荐选择 **高性能全锥型 NAT**，改善主机/PC 联机游戏 NAT 类型与 P2P 连通性。
-  - **NPU 硬件流量卸载**：保持 **NPU 硬件卸载**，千兆/2.5G 跑满时 CPU 占用接近 0%。
+  - **NPU 硬件流量卸载**：在硬件加速页同时检查保存的设置、已加载的流表及实际硬件连接计数。
   - **WAN 拨号物理接口 / VLAN**：按当地宽带填写（如电信常见 `pon.41`，无 VLAN 标签则直接填 `pon`）。
   - **WAN 接入协议与账密**：选择 `PPPoE 拨号`（或 DHCP），填入宽带账号密码，开启 **WAN 口 MTU 钳制** 与 **IPv6 拨号**。
 - 点击底部 **保存并应用**。
-  > 仅修改「全锥型 NAT / 防火墙 / NPU 卸载」时，系统只会热重载防火墙，**不会重启光猫或中断光纤**。
+  > 配置应用可能重载网络或防火墙并中断已有连接。等待 LuCI 确认或回滚后，再核对运行状态。
 
 ### 2. 检查联网与 2.5G 网口（`光猫模块 → 概览状态`）
-- **光路与注册状态**：显示 **`正常在线 (O5)`**、`LOID 认证通过`，接收光功率 `RX` 处于 `-27.0 ~ -8.0 dBm` 正常区间。
-- **物理网口与 2.5G 桥接**：右上角显示 **`ZX279201 2.5G 桥接就绪 · 10G 骨干已锁定`**；将 2.5G 网卡/交换机接入 **`LAN1`** 即可自动协商 `2.5 Gbps`。
-- **NPU 硬件加速与系统**：确认 `NPU 硬件卸载已启用`、`全锥型已生效`、`TCP BBR`。
+- **光路与注册状态**：XG-PON 查看 O5 注册和业务就绪状态。LOID 认证结果取决于线路。LOS 时收发功率不可用。
+- **物理网口与 2.5G 桥接**：分别核对 ZX279201 的内部主干和 LAN1 电口。外部网口速度由对端、线缆与物理层协商结果决定。
+- **NPU 硬件加速与系统**：核对实际流表、NAT 规则和 TCP 拥塞控制。无线速率及 MRU、MLO 的限制见[开关说明](WIFI7_SWITCHES_ZH.md)。
 
 ### 3. 硬件流控与诊断维护
 - **`光猫模块 → 硬件加速`**：按需开启 8 级硬件队列 **智能流控（SQM）** 与负载自适应调速（Autorate），防止 BT/P2P 下载拖慢网页与游戏。
@@ -249,7 +264,7 @@ tftpboot 0x88000000 istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.
 bootm 0x88000000#config-1
 ```
 
-3. 等待约 **35 秒**，系统将从内存启动（IP `192.168.1.1`，SSH 免密 `root`），直接按上文 **[场景 A · 步骤 4](#步骤-4在内存过渡系统写入-v100-正式固件)** 上传并刷入 `squashfs-sysupgrade.bin` 即可完整恢复。
+3. 等待约 **35 秒**，系统将从内存启动（IP `192.168.1.1`，SSH 免密 `root`），直接按上文 **[场景 A · 步骤 4](#步骤-4在内存过渡系统写入-v130-正式固件)** 上传并刷入 `squashfs-sysupgrade.bin` 即可完整恢复。
 
 ---
 
@@ -260,8 +275,8 @@ bootm 0x88000000#config-1
 - **2. 一直停在 `O2 / O3 / O4` 或提示 `O7 静默`？**
   - 检查 **光猫配置 → 基础接入与认证** 中的工作制式（XG-PON vs GPON）、SN、LOID、Password 与运营商标识（`CTC` / `CMCC` / `CUCC`）是否与原厂光猫一致；部分地区需在「设备标识与伪装」同步原光猫 MAC 或将 OMCC 版本设为 `0xa0`。
 - **3. 如何在线安装 Docker / CAKE / USB 网卡等内核模块（`kmod-*`）？**
-  - `v1.0.0` 官方预编译固件已内置 ECDSA P-256 签名公钥并默认启用版本锁定的签名 `kmod` 源（`/etc/apk/repositories.d/g100s-kmods.list` → `https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.0.0/packages.adb`），与当前 `Linux 7.3.6` 内核和 `mt7996e` / `ZX279133 NPU` 零 ABI 漂移。直接执行 `apk update && apk add kmod-veth kmod-br-netfilter kmod-sched-cake` 等即可免编译安全安装。（若从源码自行编译，该文件默认注释以避免 ABI 漂移，可在 `make menuconfig` 中同构编译或通过仓库 Actions 模板自建签名源。）
+  - `v1.3.0` 使用 Linux 7.3.8。预编译固件通过 `/etc/apk/repositories.d/g100s-kmods.list` 指向对应版本的签名源。请使用与所装版本一致的内核包。自行构建时请使用自己的密钥和软件源。
 - **4. 需要使用 Samba4 文件共享或网页终端（ttyd）但未自动启动？**
-  - 为给 512 MiB 内存机型留足余量，`v1.0.0` 在全新未配置安装时默认关闭空闲的 `samba4`/`wsdd2`/`avahi-daemon`/`dbus`/`ttyd`（保留配置升级且已配置共享的用户不受影响）。如需使用，直接在后台 **系统 → 启动项** 开启 `samba4`（或 **服务 → 终端** 勾选启用 `ttyd`）即可。
+  - 为给 512 MiB 内存机型留足余量，`v1.3.0` 在全新未配置安装时默认关闭空闲的 `samba4`/`wsdd2`/`avahi-daemon`/`dbus`/`ttyd`（保留配置升级且已配置共享的用户不受影响）。如需使用，直接在后台 **系统 → 启动项** 开启 `samba4`（或 **服务 → 终端** 勾选启用 `ttyd`）即可。
 - **5. 忘记后台密码或改错网络配置进不去后台？**
   - 通电运行状态下长按机身后部 `Reset` 孔 **10 秒** 等待重启，或接串口进入命令行执行 `firstboot -y && reboot` 恢复出厂默认（`http://192.168.100.1/`，密码 `password`）。

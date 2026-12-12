@@ -35,7 +35,7 @@
 | `v1.2.2` | 开启 `CONFIG_INET_DIAG`（`=m`）并内置 `kmod-inet-diag`；首次引入 Wi-Fi D-15 STA glue（挂点有误，已由 v1.2.3 修正）；`kmod` 源指向 v1.2.2 |
 | `v1.2.0` | 平台升级 **Linux 7.3.8**（并入 fxfall/ZWRT 平台层与 PR #2）：修复 2.5G 伴生口 NPU 卸载被 PPU 微码丢弃（SDT0 行缺 UNI57 → drop reason 31）；带 0x0703 tag 帧改走 IDM 硬件校验和；新增 256M 板型 |
 
-更早版本（PON v4 遥测、首版 464M 布局）见 [Releases](https://github.com/Heroicus/ZWRT-G100S-17N3/releases)。
+[发布页](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/latest) 仅提供当前版本。旧设备继续使用原版本的签名内核软件源。
 
 ## 数据面加速
 
@@ -67,14 +67,14 @@ G100S 464M 和 G100P 256M 的目标配置加载 `mt7996e zte_woe_en=1`。D-16 �
 | 模块 | 说明 |
 | --- | --- |
 | **系统底座** | iStoreOS `25.12.6` + Linux `7.3.8`，简体中文，Argon + QuickStart + iStore 应用商店 |
-| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥。正式构建检查公钥指纹 `56b9ce03…b680f12f2c`，对发布的内核与模块 APK 逐包签名验签，并单独签署和验证 `gh-pages/kmods/<版本>/packages.adb` |
+| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥。正式构建检查公钥指纹 `56b9ce03…b680f12f2c`，对发布的内核与模块 APK 逐包签名验签，并单独签署和验证 `docs/kmods/<版本>/packages.adb` |
 | **一机一码射频校准** | 开机用 `11-mt76-caldata` 只读挂载原厂 `/dev/mtd4`（JFFS2），提取每台独有的 `/caldata` 与 `/paramtag` 出厂 Wi-Fi MAC，失败自动回退内置 ROM 表 |
 | **指示灯与按键** | `PCA9535 @ 0x21` 全量映射（`green:wlan` 经 `phy0radio` 联控 2.4G+5G；暴露 `olt`/`vpn`/`usb`/`lan1/2/3/5`），`Reset`/`WLAN` 加 60 ms 防抖；锁死 `PCA9535 @ 0x22`（保护供电轨） |
 | **内存固化优化** | `nf_conntrack_max=32768`、`vm.vfs_cache_pressure=120`、`quickstart` `GOGC=35 GOMEMLIMIT=18MiB`、192 MiB `zstd` ZRAM、`schedutil`（500–1000 MHz）；新装未配置时可选停用空闲 NAS/WebTTY |
 | **Wi-Fi 7 MLO / 漫游 / Mesh** | 修复 `wifi-scripts` 两处上游缺陷（MLO 建口错误返回 + 扩展特性掩码）；`usteer` + `luci-app-usteer`（中文，默认被动模式）+ `hostapd-utils`；`wpad-openssl` 原生支持 802.11s / Multi-AP / 802.11r/k/v |
 | **PON v4 遥测** | C11 SeqLock 零锁共享内存（`/var/run/zte-pon.shm`）、原生 rpcd `zte.pon` 插件、零闪烁 LuCI 状态页、OMCI 分析器；`zte-ponctl` 提供 l2br/diag/fttr 查询 |
 | **FTTR 下行光口遥测** | 识别板载 `ZX279201` Mini-OLT 与 `UX3326S @ i2c-1 0x60`；默认锁死 1490 nm 下行激光（`npu.zx279201_fttr_ctrl_en=0`），支持读取 `mtd3/bob_ux3326s.bin` 校准 |
-| **原子防砖升级** | `zte_g100s_do_upgrade()`：先写 UBI 根文件系统，确认成功后按坏块安全方式擦 `mtd7`，并逐字节 SHA-256 回读校验 |
+| **分区写入与回读校验** | `zte_g100s_do_upgrade()`：先写 UBI 根文件系统，确认成功后按坏块安全方式擦 `mtd7`，并逐字节 SHA-256 回读校验 |
 
 ### 历史版本真机验收（G100S-17N3）
 
