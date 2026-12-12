@@ -14,7 +14,9 @@ on:
 permissions:
   contents: read
 jobs:
-  sign:
+  fetch:
+    permissions:
+      contents: write
     if: github.repository == 'Heroicus/ZWRT-G100S-17N3' && github.ref == 'refs/heads/g100-woe-pon' && inputs.release_tag == 'v1.3.0' && !inputs.publish_kmods
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -29,6 +31,32 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/869200054 -H 'Accept: application/octet-stream' > input.tar
+          echo 'be15a408afeed2a7cf891a521d23724c71ac0d3a7113444ac51d4996d5b4d34e  input.tar'|sha256sum -c -
+      - name: Transfer the verified input without exposing a signing key to this job
+        uses: actions/upload-artifact@v4
+        with:
+          name: checked-package-input
+          path: ${{ runner.temp }}/input.tar
+          retention-days: 1
+          compression-level: 0
+  sign:
+    needs: fetch
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: checked-package-input
+          path: ${{ runner.temp }}
+      - name: Verify archive and pin source
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
           echo 'be15a408afeed2a7cf891a521d23724c71ac0d3a7113444ac51d4996d5b4d34e  input.tar'|sha256sum -c -
           mkdir feed apk-src
           tar --no-same-owner -xf input.tar -C feed
