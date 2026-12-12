@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import sys
 
+sys.dont_write_bytecode = True
+from manager import verify_manager
+
 ROOT = Path(__file__).resolve().parents[2]
 MGR = ROOT / "package/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr"
 TOOLS = ROOT / "package/zte/zte-pon-tools"
@@ -55,6 +58,7 @@ def verify():
             TOOLS / "tests/test_pon_shm.c", "-o", binary)
         run(binary)
         verify_driver_fields(work)
+        verify_manager(work, MGR, TOOLS / "files/zte-pond.init")
         env = dict(os.environ, ZTE_PON_DT_DIR=directory)
         modes = work / "zte,supported-pon-modes"
         for raw, expected in [

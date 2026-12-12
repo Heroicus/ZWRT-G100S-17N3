@@ -74,6 +74,39 @@ var WEIGHT_PRESETS = {
 	equal:   '16384 16384 16384 16384 16384 16384 16384 16384'
 };
 
+// sqm_ctl.c limits a scheduler to 8 nonzero 18-bit weights.
+function validWeights(section, value) {
+	if (!value) return true;
+	var weights = value.trim().split(/[ ,\t]+/);
+	return (value.length < 256 && weights.length === 8 && weights.every(function(w) {
+		return /^\d+$/.test(w) && Number(w) >= 1 && Number(w) <= 262143;
+	})) || '请按 Q0 到 Q7 输入 8 个 1 至 262143 的整数。';
+}
+
+function bandwidth(section, value) {
+	return !value || value === '0' || (/^\d+$/.test(value) && Number(value) >= 64 && Number(value) <= 10000000)
+		|| '带宽应为 0 或 64 至 10000000 kbit/s。';
+}
+
+// Normalise obsolete UI aliases for display without rewriting the UCI value on unrelated saves.
+function policyChoice(option, choices, fallback) {
+	Object.keys(choices).forEach(function(key) { option.value(key, choices[key]); });
+	option.default = fallback;
+	option.rmempty = false;
+	option.cfgvalue = function(sid) {
+		var key = String(uci.get('sqm-npu', sid, option.option) || fallback).toLowerCase();
+		return Object.prototype.hasOwnProperty.call(choices, key) ? key : fallback;
+	};
+}
+
+function checkSqm(sqm) {
+	var enabled = uci.get('sqm-npu', 'wan', 'enabled') === '1';
+	var smart = String(uci.get('sqm-npu', 'wan', 'profile') || '').toLowerCase() !== 'balanced';
+	if (!sqm.available || !sqm.config || sqm.experimental_sqm !== (enabled ? 'Y' : 'N') ||
+	    sqm.config.enabled !== (enabled && smart ? 1 : 0))
+		throw new Error('智能流控启用状态未能确认。');
+}
+
 function parseJsonSafe(raw, fallback) {
 	if (raw && typeof raw === 'object')
 		return raw;
@@ -135,7 +168,7 @@ var WIFI7 = {
 	},
 	mlo: {
 		title: 'MLO 多链路', path: '/usr/sbin/zte-wifi7', command: 'set-mlo',
-		hint: '需在同一无线设备的 2.4 GHz 和 5 GHz 上启用 802.11be。新建的 WPA3 热点在双频使用同一名称和现有 5 GHz 热点的口令，保留原有热点。'
+		hint: '同一设备的 2.4 GHz 和 5 GHz 热点须已启用 802.11be，名称和口令相同。开启后原位合并为一个双频 MLO 热点，沿用原名称，不新增 SSID。仅使用 WPA3-SAE 并强制启用 PMF，只支持 WPA2 的终端将无法连接。保留原配置，关闭后恢复。'
 	}
 };
 
@@ -174,12 +207,12 @@ function wifi7Label(key, state) {
 	if (key === 'mlo' && state.pending) return '无线重载中';
 	var active = state.active === true ? '已启用' : state.active === false ? '未启用' : '未知';
 	if (key === 'mlo') {
-		if (!state.managed) return '未创建本页管理的专用热点';
+		if (!state.managed) return state.supported === false ? '无法安全合并' : '本页未启用 MLO';
 		active = state.active === true ? '已运行' : state.active === false ? '未运行' : '未知';
 		if (Number.isInteger(state.links) && state.links >= 0) active += ' · ' + state.links + ' 条链路';
 	}
-	if (state.pending) return '当前策略' + active + ' · 待重启';
-	var label = (key === 'mru' ? '当前策略' : '专用热点') + active;
+	if (state.pending) return '当前策略' + active + ' · 配置尚未生效';
+	var label = (key === 'mru' ? '当前策略' : 'MLO 接入点') + active;
 	if (typeof state.active === 'boolean' && state.active !== state.configured) label += ' · 配置尚未生效';
 	return label;
 }
@@ -202,13 +235,36 @@ function bridgeLabel(off) {
 }
 
 function wifiLabel(wifi) {
-	if (wifi && wifi.mode === 'woe-hw-d16' && wifi.woe_enabled === true)
-		return 'D-16 · WOE 下行硬件转发已启用';
+	if (wifi && wifi.mode === 'woe-hw-d16' && wifi.woe_enabled === true) {
+		if (wifi.stas === 0) return 'D-16 · 当前没有单链路 WOE 站点';
+		if (!Number.isSafeInteger(wifi.stas) || wifi.stas < 0) return 'D-16 · WOE 已启用，站点数未知';
+		return 'D-16 · 单链路 WOE 站点 ' + wifi.stas + ' · ZCAM ' + counterText(wifi.zcam);
+	}
 	if (wifi && wifi.woe_enabled === false) {
 		if (wifi.mode === 'idm-direct-d15') return 'D-15 · IDM 直连，WOE 关闭';
 		if (wifi.mode === 'linux-sw-only') return '纯软件转发，WOE 关闭';
 	}
 	return '状态不可用';
+}
+
+function radioDetails(band) {
+	var states = { ENABLED: '运行中', DISABLED: '已停用', DFS: 'DFS 信道检查中', ACS: '自动选频中',
+		HT_SCAN: '扫描中', COUNTRY_UPDATE: '更新区域中', UNINITIALIZED: '未初始化', NO_IR: '禁止发射' };
+	function rate(value) {
+		return Number.isFinite(value) && value > 0 ? value + ' Mbps' : '未知';
+	}
+	var channel = Number.isInteger(band.channel) && band.channel > 0 ? band.channel : '未知';
+	var width = Number.isInteger(band.width_mhz) && band.width_mhz > 0 ? band.width_mhz + ' MHz' : '未知';
+	var status = '主信道 ' + channel + ' · 带宽 ' + width + ' · AP ' + (states[band.ap_state] || '状态未知');
+	var stationInfo = '授权站点与 PHY 速率未知';
+	if (band.mld === true) {
+		stationInfo = 'MLO / MLD 走软件转发，不按单频段统计终端速率';
+	} else if (band.mld === false && band.ap_state === 'ENABLED' && Number.isInteger(band.authorized) && band.authorized >= 0) {
+		stationInfo = '已授权 ' + band.authorized + ' 台';
+		if (band.authorized > 0)
+			stationInfo += ' · 上行最高 ' + rate(band.up_mbps) + ' · 下行最高 ' + rate(band.down_mbps);
+	}
+	return [E('p', {}, status), E('p', {}, stationInfo)];
 }
 
 function counterText(value) {
@@ -277,11 +333,13 @@ return view.extend({
 
 	canSwitchWifi7: function(key) {
 		var state = this.wifi7Data[key] || {};
-		if (this.wifi7Busy || this.formMap.readonly || !L.hasViewPermission() ||
+		if (this.wifi7Busy || this.applying || this.formMap.readonly || !L.hasViewPermission() ||
 		    typeof state.configured !== 'boolean') return false;
 		if (key === 'mlo') {
 			if (state.pending) return false;
-			if (state.configured) return state.managed === true;
+			// Older helpers created another SSID. Never send an enable request to one.
+			if (state.managed === true) return state.supported === true || state.legacy == null;
+			if (state.configured || state.legacy !== false) return false;
 		}
 		return state.supported === true;
 	},
@@ -295,6 +353,13 @@ return view.extend({
 			var label = known ? (on ? '已保存为开启' : '已保存为关闭') : '配置未知';
 			if (key === 'mru' && state.policy === 'default') label = '固件默认';
 			if (key === 'mru' && state.policy === 'invalid') label = '配置冲突';
+			var legacy = key === 'mlo' && state.legacy !== false;
+			var switchText = known ? (on ? '开' : '关') : '—';
+			if (key === 'mru' && state.policy === 'default' && !on) switchText = '默认';
+			if (key === 'mlo' && state.managed && !on) {
+				label = '存在未恢复的配置';
+				switchText = '恢复';
+			}
 			var parts = [
 				E('div', { 'class': 'zont-toolbar' }, [
 					E('strong', {}, spec.title),
@@ -310,7 +375,7 @@ return view.extend({
 							'background:' + (on ? '#266daf' : '#757e88') + ';justify-content:' + (on ? 'flex-end' : 'flex-start') }, [
 							E('span', { 'style': 'width:.9rem;height:.9rem;border-radius:50%;background:white' })
 						]),
-						E('span', {}, known ? (on ? '开' : (key === 'mru' && state.policy === 'default' ? '默认' : '关')) : '—')
+						E('span', {}, switchText)
 					])
 				]),
 				E('p', {}, label + ' · ' + wifi7Label(key, state)),
@@ -318,8 +383,15 @@ return view.extend({
 			];
 			if (key === 'mlo' && typeof state.last_error === 'string' && state.last_error)
 				parts.push(E('p', { 'class': 'alert-message warning' }, [document.createTextNode(state.last_error)]));
-			if (key === 'mlo' && state.managed && state.ssid)
-				parts.push(E('p', {}, [document.createTextNode('专用热点 ' + state.ssid)]));
+			if (key === 'mlo' && known) {
+				if (legacy)
+					parts.push(E('p', { 'class': 'alert-message warning' }, state.managed
+						? '检测到旧版配置，仅可关闭。' : '请先升级无线助手，当前版本不能原位合并。'));
+				else if (state.ssid)
+					parts.push(E('p', {}, [document.createTextNode('原热点名称 ' + state.ssid)]));
+				if (state.active === true)
+					parts.push(E('p', {}, '链路数来自接入点，尚未确认有终端同时接入两条链路。'));
+			}
 			if (typeof state.reason === 'string' && state.reason)
 				parts.push(E('p', {}, [document.createTextNode(state.reason)]));
 			else if (state.supported === false)
@@ -351,20 +423,24 @@ return view.extend({
 
 	changeWifi7: function(key) {
 		if (!this.canSwitchWifi7(key)) return Promise.resolve();
-		var self = this, spec = WIFI7[key], enable = !self.wifi7Data[key].configured;
+		var self = this, spec = WIFI7[key], current = self.wifi7Data[key];
+		var enable = key === 'mlo' ? !current.managed : !current.configured;
 		var impact = key === 'mru' ? '会立即向 5 GHz 固件下发策略，确认后保存，不会自动重启。'
-			: (enable ? spec.hint : '仅移除本页创建的专用热点，保留原有热点。') +
+			: (enable ? spec.hint : current.legacy !== false
+				? '只移除旧版本创建的额外热点，不改动原有热点。'
+				: '将恢复合并前的 2.4 GHz 和 5 GHz 两份热点配置。') +
 			  '无线将重载，连接可能短暂中断。建议通过网线操作。';
 		if (!window.confirm('确认' + (enable ? '开启' : '关闭') + spec.title + '？' + impact))
 			return Promise.resolve();
 		self.wifi7Seq = (self.wifi7Seq || 0) + 1;
-		self.wifi7Busy = key === 'mlo' ? '正在重载无线并等待专用热点状态…' : '正在保存 MRU 配置…';
+		self.wifi7Busy = key === 'mlo' ? '正在重载无线并检查接入点状态…' : '正在保存 MRU 配置…';
 		dom.content(self.wifi7Container, self.buildWifi7());
 
 		// A radio reload can disconnect the browser. Never replay a write.
-		var deadline = Date.now() + 65000;
+		// Allow a complete ACS/DFS cycle on both apply and rollback.
+		var deadline = Date.now() + 330000;
 		function pollAgain() {
-			if (Date.now() >= deadline) throw new Error('无线重载尚未确认，请稍后刷新状态。');
+			if (Date.now() >= deadline) throw new Error('无线重载尚未确认，DFS 信道检查可能需要更长时间，请稍后刷新状态。');
 			return new Promise(function(resolve) { window.setTimeout(resolve, 2000); }).then(readBack);
 		}
 		function readBack() {
@@ -373,8 +449,10 @@ return view.extend({
 				if (key === 'mlo' && state.last_error) throw new Error(state.last_error);
 				if (state.configured !== enable)
 					throw new Error('配置回读与请求不符，请刷新后检查。');
+				if (key === 'mlo' && enable && state.legacy !== false)
+					throw new Error('未能确认原位合并，请检查无线助手版本。');
 				if (key === 'mlo' && (state.active !== enable || state.managed !== enable))
-					throw new Error('专用热点运行状态尚未确认。');
+					throw new Error('MLO 接入点运行状态尚未确认。');
 				return state;
 			}, function(err) {
 				if (key === 'mlo') return pollAgain();
@@ -419,7 +497,8 @@ return view.extend({
 			var band = bands[index] || {};
 			var state = band.en === true ? '已启用' : band.en === false ? '关闭' : '未知';
 			return E('div', { 'class': 'zont-fact' }, [
-				E('div', { 'class': 'zont-fact-label' }, name + ' · WOE ' + state),
+				E('div', { 'class': 'zont-fact-label' }, name + ' · WOE 引擎' + state),
+				E('div', {}, radioDetails(band)),
 				E('div', { 'class': 'zont-fact-val' }, '回收批次 ' + counterText(band.batches) +
 					' · 硬件完成令牌 ' + counterText(band.hw_free))
 			]);
@@ -427,13 +506,13 @@ return view.extend({
 		return E('div', { 'class': 'cbi-section' }, [
 			E('div', { 'class': 'zont-toolbar' }, [
 				E('h3', {}, 'Wi-Fi 硬件加速'),
-				badge(wifiLabel(wifi) === '状态不可用' ? 'warn' : 'info', wifiLabel(wifi)),
+				badge(wifiLabel(wifi) === '状态不可用' || (wifi.woe_enabled && !wifi.stas) ? 'warn' : 'info', wifiLabel(wifi)),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action',
 					'click': ui.createHandlerFn(self, 'refreshStatus') }, '刷新状态')
 			]),
 			E('div', { 'class': 'zont-facts', 'style': 'grid-template-columns:repeat(auto-fit,minmax(210px,1fr))' }, facts),
 			E('p', { 'class': 'cbi-section-descr' },
-				'计数按频段累计，刷新后可比较增量。启用 WOE 不代表终端已收包。破折号表示驱动未提供有效计数。')
+				'上下行分别取普通 AP 已授权终端最近报告的最高 PHY 速率，可能来自不同终端，不代表实收吞吐。WOE 计数按频段累计，不能证明当前终端已收包。MLO / MLD 走软件转发。')
 		]);
 	},
 
@@ -463,7 +542,7 @@ return view.extend({
 		var qRows = [
 			E('tr', { 'class': 'tr table-titles' }, [
 				E('th', { 'class': 'th' }, '优先级队列'),
-				E('th', { 'class': 'th' }, 'DWRR 权重'),
+				E('th', { 'class': 'th' }, 'DWRR 权重（无调度快照时取配置）'),
 				E('th', { 'class': 'th' }, '活跃流'),
 				E('th', { 'class': 'th' }, '数据包'),
 				E('th', { 'class': 'th' }, '累计流量')
@@ -559,10 +638,11 @@ return view.extend({
 						var b = ev.currentTarget;
 						b.disabled = true;
 						runChecked(SQM, ['apply']).then(function() {
-							notify('info', '已重新下发 NPU 智能流控规则。');
 							return fetchSqmStatus();
 						}).then(function(s) {
 							self.sqmData = s || {};
+							checkSqm(self.sqmData);
+							notify('info', '已请求重载并核对流控启用状态。');
 							if (self.liveContainer)
 								dom.content(self.liveContainer, self.buildLiveStatusNode());
 						}).catch(function(err) {
@@ -592,7 +672,7 @@ return view.extend({
 					}
 				}, '清空临时限速')
 			]),
-			E('h4', {}, '8 级硬件优先级队列分布'),
+			E('h4', {}, '8 级队列分布'),
 			E('table', { 'class': 'table' }, qRows),
 			E('h4', { 'style': 'margin-top: 16px;' }, '实时识别应用与策略命中'),
 			E('table', { 'class': 'table' }, appRows)
@@ -637,9 +717,16 @@ return view.extend({
 			if (typeof curOff.flow_offloading !== 'boolean')
 				return '状态不可用。请检查助手执行权限和 RPC 权限后重新加载页面。';
 			var parts = [];
-			parts.push('NPU 卸载：' + (curOff.ready ? ('就绪 (API v' + (curOff.api || '-') + ', SE-DDR ' + (curOff.seddr_mb || 0) + ' MB)') : curOff.ready === false ? '未就绪' : '状态不可用'));
+			var details = [];
+			if (curOff.api > 0) details.push('API v' + curOff.api);
+			if (curOff.seddr_mb > 0) details.push('SE-DDR ' + curOff.seddr_mb + ' MB');
+			parts.push('NPU 卸载：' + (curOff.ready ? '就绪' + (details.length ? ' (' + details.join(', ') + ')' : '')
+				: curOff.ready === false ? '未就绪' : '状态不可用'));
 			parts.push('全锥型 NAT ' + (curOff.fullcone_active === true ? '规则已加载' :
 				curOff.fullcone_active === false ? '未检测到规则' : '状态未知'));
+			var currentSys = self.npuData.system || {};
+			if (!curOff.tcp_available) parts.push('TCP 算法列表或保存位置不可用');
+			if (!currentSys.cpu_configurable) parts.push('CPU 调频配置不可用');
 			parts.push(bridgeLabel(curOff));
 			return parts.join(' · ');
 		};
@@ -664,7 +751,7 @@ return view.extend({
 			o.remove = function() {};
 
 			o = s.taboption('accel', form.ListValue, '_npu_fullcone', '全锥型 NAT (FullCone NAT)',
-				'开启高性能全锥型 NAT（masquerade fullcone）可提升联机游戏 NAT 类型与 P2P 穿透率，修改仅重载防火墙不中断光猫。');
+				'开启高性能全锥型 NAT（masquerade fullcone）可提升联机游戏 NAT 类型与 P2P 穿透率，更改后会重载防火墙，现有连接可能受影响。');
 			o.value('0', '关闭');
 			o.value('2', '高性能全锥型 NAT（推荐）');
 			o.default = '2';
@@ -681,25 +768,18 @@ return view.extend({
 			};
 		}
 
-		if (off.tcp_cc) {
+		var algorithms = String(off.tcp_available || '').split(/\s+/).filter(Boolean);
+		if (off.tcp_cc && algorithms.indexOf(off.tcp_cc) !== -1) {
 			o = s.taboption('accel', form.ListValue, '_npu_tcp_cc', 'TCP 拥塞控制算法',
-				'BBR 在高丢包或跨网传输场景下可明显提升吞吐与响应速度（推荐 bbr）。');
-			o.value('bbr', 'BBR（推荐）');
-			o.value('cubic', 'Cubic（Linux 默认）');
-			var curCc = String(off.tcp_cc || 'bbr').trim();
-			if (curCc && curCc !== 'bbr' && curCc !== 'cubic')
-				o.value(curCc, curCc);
-			o.default = 'bbr';
+				'只列出内核当前支持的算法。影响光猫本机建立的 TCP 连接。');
+			algorithms.forEach(function(cc) { o.value(cc, cc.toUpperCase()); });
 			o.rmempty = false;
-			o.cfgvalue = function() {
-				var curOff = (self.formStatus && self.formStatus.offload) || {};
-				return String(curOff.tcp_cc || 'bbr').trim();
-			};
+			o.cfgvalue = function() { return self.formStatus.offload.tcp_cc; };
 			o.write = function(sid, value) { self.pendingSys.tcp_cc = value; };
 			o.remove = function() {};
 		}
 
-		if (sys.cpu_gov && sys.cpu_avail_govs) {
+		if (sys.cpu_configurable && sys.cpu_gov && sys.cpu_avail_govs) {
 			var availGovs = String(sys.cpu_avail_govs || '').trim().split(/\s+/).filter(Boolean);
 			var govLabels = {
 				schedutil: 'schedutil — 智能按需变频（推荐，低温节能）',
@@ -709,39 +789,38 @@ return view.extend({
 				userspace: 'userspace — 手动频率'
 			};
 			o = s.taboption('accel', form.ListValue, '_npu_cpu_gov', 'CPU 调频策略',
-				'当前 CPU 频率：' + (sys.cpu_cur_khz ? Math.round(sys.cpu_cur_khz / 1000) + ' MHz' : '-') +
-				'，SoC 温度：' + (sys.temp_cpu_c != null ? Number(sys.temp_cpu_c).toFixed(1) + ' °C' : '-') + '。');
+				'选择框优先显示已保存的策略，当前运行策略和频率见页首。');
 			availGovs.forEach(function(g) {
 				o.value(g, govLabels[g] || g);
 			});
-			var curGov = String(sys.cpu_gov || 'schedutil').trim();
+			var curGov = String(sys.cpu_saved_gov || sys.cpu_gov).trim();
 			if (curGov && availGovs.indexOf(curGov) === -1)
 				o.value(curGov, curGov);
 			o.rmempty = false;
 			o.cfgvalue = function() {
 				var curSys = (self.formStatus && self.formStatus.system) || {};
-				return String(curSys.cpu_gov || 'schedutil').trim();
+				return String(curSys.cpu_saved_gov || curSys.cpu_gov).trim();
 			};
 			o.write = function(sid, value) { self.pendingSys.cpu_gov = value; };
 			o.remove = function() {};
 		}
 
-		if (sys.cpu_gov && sys.cpu_avail_govs && sys.cpu_avail_freqs && sys.cpu_max_khz > 0 && sys.cpu_max_khz <= 1000000) {
+		if (sys.cpu_configurable && sys.cpu_gov && sys.cpu_avail_govs && sys.cpu_avail_freqs && sys.cpu_max_khz > 0 && sys.cpu_max_khz <= 1000000 && Number(sys.cpu_saved_max || 0) <= 1000000) {
 			var availFreqs = String(sys.cpu_avail_freqs || '').trim().split(/\s+/).filter(Boolean);
 			o = s.taboption('accel', form.ListValue, '_npu_cpu_max', 'CPU 最高频率上限',
-				'限制 CPU 允许达到的最高主频，日常推荐 1000 MHz。');
+				'显示保存的频率上限。只修改此项不会改变调频策略。');
 			availFreqs.forEach(function(f) {
 				if (Number(f) > 1000000 || Number(f) < Number(sys.cpu_min_khz)) return;
 				var mhz = Math.round(Number(f) / 1000);
 				o.value(f, mhz + ' MHz');
 			});
-			var curMaxFreq = String(sys.cpu_max_khz || '1000000');
+			var curMaxFreq = String(sys.cpu_saved_max || sys.cpu_max_khz);
 			if (curMaxFreq && availFreqs.indexOf(curMaxFreq) === -1)
 				o.value(curMaxFreq, Math.round(Number(curMaxFreq) / 1000) + ' MHz');
 			o.rmempty = false;
 			o.cfgvalue = function() {
 				var curSys = (self.formStatus && self.formStatus.system) || {};
-				return String(curSys.cpu_max_khz || '1000000');
+				return String(curSys.cpu_saved_max || curSys.cpu_max_khz);
 			};
 			o.write = function(sid, value) { self.pendingSys.cpu_max = value; };
 			o.remove = function() {};
@@ -751,8 +830,8 @@ return view.extend({
 		 * Tab 2: 智能流控 (SQM)
 		 * ===================================================================== */
 		o = s.taboption('basic', form.Flag, 'enabled', '启用 NPU 硬件智能流控 (SQM)',
-			'利用 ZX279133 8 级硬件队列自动区分游戏/通话/网页与 BT 大流量下载，消除满载卡顿。');
-		o.default = '1';
+			'使用 ZX279133 的八级队列管理带宽和优先级。');
+		o.default = '0';
 		o.rmempty = false;
 
 		o = s.taboption('basic', widgets.DeviceSelect, 'wan_ifname', 'WAN 物理接口',
@@ -762,36 +841,40 @@ return view.extend({
 
 		o = s.taboption('basic', form.Value, 'upload', '上行带宽上限 (kbit/s)',
 			'填写实际测速的 90–95%（例如 100M 上行填 95000）；填 0 表示不限制总上行仅按优先级调度。');
-		o.datatype = 'uinteger';
+		o.validate = bandwidth;
 		o.placeholder = '0';
 
 		o = s.taboption('basic', form.Value, 'download', '下行带宽上限 (kbit/s)',
-			'填 0 表示不限制总下行带宽（推荐），仅对 BT/P2P 与大流量下载实施队列降级保护。');
-		o.datatype = 'uinteger';
+			'填 0 不限制总下行带宽，也无法按带宽比例计算下行共享限额。');
+		o.validate = bandwidth;
 		o.placeholder = '0';
 
-		o = s.taboption('basic', form.ListValue, 'profile', '流量优先级场景预设',
-			'选择适合当前家庭网络环境的队列调度侧重点。');
-		o.value('smart', '智能均衡（推荐：通话/游戏优先，兼顾日常影音下载）');
-		o.value('esports', '电竞超低延迟（极致保障 Q0/Q1 游戏对战与语音）');
-		o.value('stream', '直播影音优先（提升直播推流与视频流媒体权重）');
-		o.value('equal', '八队列均分（所有队列平权转发）');
-		o.default = 'smart';
+		o = s.taboption('basic', form.ListValue, 'profile', '队列调度模式',
+			'均分模式固定每队列权重为 4096，暂停智能分类、动态调速和行为历史。已保存的自定义权重会保留。');
+		policyChoice(o, { smart: '智能调度', balanced: '八队列均分' }, 'smart');
+
+		o = s.taboption('basic', form.Value, 'wan_weights', '智能调度权重',
+			'选择场景或输入 Q0 至 Q7 的 8 个整数权重（1–262143），仅智能调度模式生效。');
+		o.value(WEIGHT_PRESETS.smart, '智能均衡');
+		o.value(WEIGHT_PRESETS.esports, '电竞与通话优先');
+		o.value(WEIGHT_PRESETS.stream, '直播与影音优先');
+		o.value(WEIGHT_PRESETS.equal, '等权重，保留智能分类');
+		o.placeholder = WEIGHT_PRESETS.smart;
+		o.validate = validWeights;
 
 		o = s.taboption('basic', form.ListValue, 'ds_bt_mode', '下行 BT / P2P 抑制模式',
-			'自动识别 BT/P2P 满速下载并将其降级到最低队列 Q7，防止拖慢网页和游戏。');
-		o.value('auto', '自动模式（推荐）');
-		o.value('strict', '严格压制（对高并发下载更积极限速）');
-		o.value('gentle', '温和让路（仅拥塞时降级）');
-		o.value('off', '关闭下行 BT 抑制');
-		o.default = 'auto';
+			'按比例限速需要设置下行带宽。软件模式会让 BT 下行流量退出硬件卸载。');
+		policyChoice(o, {
+			auto: '自动（依据前台流量调节）', police: '持续限制 Q7',
+			software: 'BT 下行使用软件转发', off: '关闭下行抑制'
+		}, 'auto');
 
 		/* =====================================================================
 		 * Tab 3: 动态调速 (Autorate)
 		 * ===================================================================== */
 		o = s.taboption('autorate', form.Flag, 'autorate', '启用负载自适应动态调速 (Autorate)',
-			'根据外网 Ping 延迟抖动实时微调流控速率，适合晚高峰波动较大的宽带线路。');
-		o.default = '1';
+			'仅智能调度模式可用，需启用流控且至少一个方向的带宽上限大于 0。');
+		o.default = '0';
 		o.rmempty = false;
 
 		o = s.taboption('autorate', form.Value, 'autorate_reflectors', '延迟探测目标节点',
@@ -810,13 +893,23 @@ return view.extend({
 
 		o = s.taboption('autorate', form.Value, 'autorate_min_pct', '最低限速比例 (%)',
 			'拥塞降速时允许压低的最低百分比。');
-		o.datatype = 'range(10,95)';
+		o.datatype = 'range(10,100)';
 		o.placeholder = '35';
+		var minPercent = o;
 
 		o = s.taboption('autorate', form.Value, 'autorate_max_pct', '最高限速比例 (%)',
 			'网络空闲时允许自动上浮的最高百分比。');
-		o.datatype = 'range(100,150)';
-		o.placeholder = '105';
+		o.datatype = 'range(10,100)';
+		o.placeholder = '100';
+		// Legacy builds ship 105; the daemon clamps it to 100. Preserve it until edited.
+		o.cfgvalue = function(sid) {
+			var value = uci.get('sqm-npu', sid, 'autorate_max_pct');
+			return Number(value) > 100 ? '100' : value;
+		};
+		o.validate = function(sid, value) {
+			var minimum = minPercent.formvalue(sid) || 35;
+			return !value || Number(value) >= Number(minimum) || '最高比例不得低于最低比例。';
+		};
 
 		/* =====================================================================
 		 * Tab 4: 高级流控参数 (完整保留全部 sqm-npu 参数)
@@ -828,10 +921,6 @@ return view.extend({
 		o = s.taboption('advanced', form.Value, 'q0_cap_percent', 'Q0 队列安全带宽上限 (%)');
 		o.datatype = 'range(5,90)';
 		o.placeholder = '25';
-
-		o = s.taboption('advanced', form.Value, 'wan_weights', 'WAN Q0–Q7 队列 DWRR 权重',
-			'8 个空格分隔整数权重，对应 Q0 到 Q7。');
-		o.placeholder = WEIGHT_PRESETS.smart;
 
 		o = s.taboption('advanced', form.Value, 'ds_bt_percent', '下行 Q7 (BT/P2P) 共享限额 (%)');
 		o.datatype = 'range(5,100)';
@@ -845,7 +934,7 @@ return view.extend({
 		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'enable_custom_oaf', '启用扩展自定义 OAF 规则文件 (/etc/sqm-npu/custom_oaf.cfg)');
-		o.default = '0';
+		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'enable_dns_sets', '启用 dnsmasq 动态 nftset 加速识别');
 		o.default = '1';
@@ -857,39 +946,36 @@ return view.extend({
 		o.default = '1';
 
 		o = s.taboption('advanced', form.ListValue, 'sensitivity', 'P2P / BT 自动学习敏感度');
-		o.value('low', '低（减少误判）');
-		o.value('medium', '中（推荐）');
-		o.value('high', '高（更激进识别）');
-		o.default = 'medium';
+		policyChoice(o, { conservative: '低（保守识别）', medium: '中', high: '高' }, 'medium');
 
 		o = s.taboption('advanced', form.Value, 'obs_pkts', '慢路径观测窗口 (数据包数)');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(3,63)';
 		o.placeholder = '12';
 
 		o = s.taboption('advanced', form.Value, 'udp_game_max_pps', 'UDP 游戏流 PPS 判定上限 (包/秒)');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(0,20000)';
 		o.placeholder = '450';
 
 		o = s.taboption('advanced', form.Value, 'ack_demote_ratio', '非对称下行纯 ACK 降级比例');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(0,500)';
 		o.placeholder = '20';
 
 		o = s.taboption('advanced', form.Value, 'elephant_mb', '未分类大象流降级阈值 (MiB)');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(2,1024)';
 		o.placeholder = '24';
 
 		o = s.taboption('advanced', form.Value, 'port_ttl', '已学习 BT 端口记忆时长 (秒)');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(30,86400)';
 		o.placeholder = '300';
 
 		o = s.taboption('advanced', form.Value, 'p2p_ttl', '客户端 P2P 惩罚记忆时长 (秒)');
-		o.datatype = 'uinteger';
+		o.datatype = 'range(30,86400)';
 		o.placeholder = '180';
 
 		o = s.taboption('advanced', form.ListValue, 'trust_dscp', '内网 DSCP 信任策略');
 		o.value('0', '忽略内网 DSCP');
-		o.value('1', '信任内网 DSCP（推荐）');
-		o.value('2', '仅信任白名单设备 DSCP');
+		o.value('1', '仅信任白名单设备 DSCP');
+		o.value('2', '信任所有内网设备 DSCP');
 		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'wash_dscp_up', 'WAN 上行出口清洗 DSCP (置为 CS0)');
@@ -969,6 +1055,10 @@ return view.extend({
 	},
 
 	handleSaveApply: function() {
+		if (this.applying || this.wifi7Busy) {
+			notify('warning', '另一项设置正在应用，请稍后再试。');
+			return Promise.resolve();
+		}
 		var self = this;
 		this.pendingSys = {};
 		self.applying = true;
@@ -987,6 +1077,10 @@ return view.extend({
 		return this.formMap.save().then(function() {
 			return uci.changes();
 		}).then(function(changes) {
+			var ps = self.pendingSys;
+			if (changes && changes.firewall && changes.firewall.length &&
+			    (ps.offload !== undefined || ps.fullcone !== undefined))
+				throw new Error('防火墙另有待应用的修改，请先应用或撤销后再更改卸载和 NAT。');
 			changedSqm = !!(changes && changes['sqm-npu'] && changes['sqm-npu'].length);
 			if (changedSqm)
 				return commitConfig('sqm-npu').then(function() {
@@ -999,7 +1093,8 @@ return view.extend({
 			var ps = self.pendingSys;
 			if (ps.offload !== undefined)
 				return submit('流卸载', ['set-offload', ps.offload], function(off) {
-					return off.flow_offloading === (ps.offload === '1') && off.flow_offloading_hw === (ps.offload === '1');
+					return off.flow_offloading === (ps.offload === '1') && off.flow_offloading_hw === (ps.offload === '1') &&
+						(ps.offload === '1' ? off.ready === true && off.flowtable_hw === true : off.flowtable_hw === false);
 				});
 		}).then(function() {
 			var ps = self.pendingSys;
@@ -1016,11 +1111,11 @@ return view.extend({
 		}).then(function() {
 			var ps = self.pendingSys;
 			if (ps.cpu_gov !== undefined || ps.cpu_max !== undefined) {
-				var args = ['set-cpufreq', ps.cpu_gov || (self.npuData.system || {}).cpu_gov];
-				if (!args[1]) throw new Error('无法读取 CPU 调频策略。');
+				var args = ['set-cpufreq', ps.cpu_gov || '-'];
 				if (ps.cpu_max !== undefined) args.push(ps.cpu_max);
 				return submit('CPU 调频', args, function(off, sys) {
-					return sys.cpu_gov === args[1] && (ps.cpu_max === undefined || String(sys.cpu_max_khz) === ps.cpu_max);
+					return (ps.cpu_gov === undefined || (sys.cpu_gov === ps.cpu_gov && sys.cpu_saved_gov === ps.cpu_gov)) &&
+						(ps.cpu_max === undefined || (String(sys.cpu_max_khz) === ps.cpu_max && sys.cpu_saved_max === ps.cpu_max));
 				});
 			}
 		}).then(function() {
@@ -1030,13 +1125,11 @@ return view.extend({
 				if (!check.matches(self.npuData.offload || {}, self.npuData.system || {}))
 					throw new Error(check.label + ' 回读与请求不符或状态不可用。');
 			});
-			if (changedSqm && (!self.sqmData.available ||
-			    Number(self.sqmData.config.enabled) !== Number(uci.get('sqm-npu', 'wan', 'enabled'))))
-				throw new Error('智能流控启用状态未能确认。');
-			if (self.npuData.offload) self.formStatus = self.npuData;
+			if (changedSqm) checkSqm(self.sqmData);
+			if (typeof (self.npuData.offload || {}).flow_offloading === 'boolean') self.formStatus = self.npuData;
 			return self.formMap.reset();
 		}).then(function() {
-			notify('info', applied.length ? '已提交并回读设置：' + applied.join('、') + '。' : '配置未发生变化。');
+			notify('info', applied.length ? '已提交并核对运行状态：' + applied.join('、') + '。' : '配置未发生变化。');
 		}).catch(function(err) {
 			notify('error', '保存或应用未完成，部分设置可能已写入。' + (err.message || String(err)));
 			return self.refreshStatus();

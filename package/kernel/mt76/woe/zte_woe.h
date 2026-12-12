@@ -12,15 +12,11 @@ struct rate_info;
 
 #ifdef CONFIG_MT7996_ZTE_WOE
 
-bool mt7996_zte_woe_is_active(struct mt7996_dev *dev);
 void mt7996_zte_woe_init(struct mt7996_dev *dev);
 void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 				  struct mt7996_phy *phy2);
-void mt7996_zte_woe_cfg_delay_int(struct mt7996_dev *dev, u32 hif1_ofs);
-void mt7996_zte_woe_enable(struct mt7996_dev *dev);
 void mt7996_zte_woe_quiesce(struct mt7996_dev *dev, bool probe_failed);
 void mt7996_zte_woe_exit(struct mt7996_dev *dev);
-void mt7996_zte_woe_watchdog(struct mt7996_phy *phy);
 
 bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id);
 void mt7996_zte_woe_check_tx_ba(struct mt7996_dev *dev,
@@ -37,7 +33,7 @@ void mt7996_zte_woe_vif_remove(struct mt7996_dev *dev,
 			       struct ieee80211_vif *vif, u8 band_idx);
 void mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 			       struct ieee80211_vif *vif,
-			       u16 wcid, const u8 *addr, bool valid);
+			       struct ieee80211_sta *sta, bool valid);
 void mt7996_zte_woe_ba_start(struct mt7996_dev *dev,
 			     struct ieee80211_vif *vif,
 			     u16 wcid, u8 tid, u16 buf_size, u16 ssn);
@@ -49,16 +45,9 @@ void mt7996_zte_woe_ba_bar(struct mt7996_dev *dev,
 			   u16 wcid, u8 tid, u16 ssn);
 
 void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev);
-void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev);
-void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev);
 
 #else
 
-static inline bool mt7996_zte_woe_is_active(struct mt7996_dev *dev)
-{
-	(void)dev;
-	return false;
-}
 static inline void mt7996_zte_woe_init(struct mt7996_dev *dev) { (void)dev; }
 static inline void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 						struct mt7996_phy *phy2)
@@ -66,19 +55,8 @@ static inline void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 	(void)dev;
 	(void)phy2;
 }
-static inline void mt7996_zte_woe_cfg_delay_int(struct mt7996_dev *dev,
-						u32 hif1_ofs)
-{
-	(void)dev;
-	(void)hif1_ofs;
-}
-static inline void mt7996_zte_woe_enable(struct mt7996_dev *dev) { (void)dev; }
 static inline void mt7996_zte_woe_quiesce(struct mt7996_dev *dev, bool probe_failed) { }
 static inline void mt7996_zte_woe_exit(struct mt7996_dev *dev) { (void)dev; }
-static inline void mt7996_zte_woe_watchdog(struct mt7996_phy *phy)
-{
-	(void)phy;
-}
 static inline bool
 mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id)
 {
@@ -133,14 +111,8 @@ static inline void mt7996_zte_woe_vif_remove(struct mt7996_dev *dev,
 }
 static inline void mt7996_zte_woe_sta_update(struct mt7996_dev *dev,
 					     struct ieee80211_vif *vif,
-					     u16 wcid, const u8 *addr,
-					     bool valid)
+					     struct ieee80211_sta *sta, bool valid)
 {
-	(void)dev;
-	(void)vif;
-	(void)wcid;
-	(void)addr;
-	(void)valid;
 }
 static inline void mt7996_zte_woe_ba_start(struct mt7996_dev *dev,
 					   struct ieee80211_vif *vif,
@@ -174,8 +146,6 @@ static inline void mt7996_zte_woe_ba_bar(struct mt7996_dev *dev,
 	(void)ssn;
 }
 static inline void mt7996_zte_woe_ser_enter(struct mt7996_dev *dev) { (void)dev; }
-static inline void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev) { (void)dev; }
-static inline void mt7996_zte_woe_ser_exit(struct mt7996_dev *dev) { (void)dev; }
 
 #endif /* CONFIG_MT7996_ZTE_WOE */
 #endif /* __MT7996_ZTE_WOE_H */

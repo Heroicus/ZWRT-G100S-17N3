@@ -45,17 +45,23 @@ FTTR 的 TX 禁用标志和从光猫在线数不能证明实际发光状态。
 
 ## 测试覆盖
 
-在仓库根目录执行 `python3 tests/pon/verify.py`。需要 Python 3、Node.js 18 或更新版本、C11 编译器及 POSIX shell。测试运行实际 LuCI JS，以模拟 DOM、表单与 RPC 代替浏览器和设备。管理脚本仅实际调用只读的 `capabilities`，其设备树来自临时目录。FEC 测试从本仓库内核补丁提取 UAPI，使用模拟 ioctl 验证四种收发组合和异常返回，同时对 ponctl.c、pon_shm.c 进行宿主机语法检查。macOS 上补充了类型和 ioctl 宏的兼容头，仅用于宿主机检查。
+在仓库根目录执行 `python3 tests/pon/verify.py`。需要 Python 3、Node.js 18 或更新版本、C11 编译器及 POSIX shell。测试运行实际 LuCI JS，以模拟 DOM、表单与 RPC 代替浏览器和设备。管理脚本的 `capabilities` 使用临时设备树。停用和配置应用在临时目录中运行，驱动、服务及网络命令由测试桩替代。FEC 测试从本仓库内核补丁提取 UAPI，使用模拟 ioctl 验证四种收发组合和异常返回，同时对 ponctl.c、pon_shm.c 进行宿主机语法检查。macOS 上补充了类型和 ioctl 宏的兼容头，仅用于宿主机检查。
 
 | 页面 | 离线验证 | 仍需在对应版本实机核对 |
 | --- | --- | --- |
 | 概览状态 | 光路状态和单位、EPON 双向 FEC 和旧值清除、FTTR 状态、端口名、重复采样去重、SHM 切换 CLI、无效结果拒绝、SeqLock 及环形缓冲区 | 实际光功率、EPON 驱动读数、链路切换、端口速率、硬件流表、温度和拓扑变化 |
 | 基础接入与认证 | 设备树三组制式、能力缺失时仅保留当前值、LOID 和注册密码边界、GEM 保留项只读 | 局端注册、制式切换及重启持久化 |
-| 宽带拨号和 NAT | WAN 协议写入、卸载开关组合、UCI 提交成功和失败、网络及防火墙重载失败提示 | PPPoE、IPv6、实际规则命中和端到端流量。选择不拨号不会自动创建网桥 |
-| 设备标识和高级设置 | 协议字段依赖、隐藏时保留配置、出厂同步命令回执 | 出厂分区读取、身份回填、OMCI 和 OAM 互通及校准 |
-| 诊断维护 | 事件格式、四种 OMCI 筛选、EPON 隐藏抓包、操作回执、三种导出路径和 ACL。文件下载由模拟函数接收 | 实际抓包、寄存器、剪贴板、文件内容与清理、重新注册、重载、校准及停用光口 |
+| 宽带拨号和 NAT | WAN 协议写入、卸载开关组合、现有暂存拦截、范围外并发变更拦截、LuCI 回滚保护入口 | PPPoE、IPv6、实际规则命中和端到端流量。选择不拨号不会自动创建网桥 |
+| 设备标识和高级设置 | 协议字段依赖、隐藏时保留配置、出厂字段只补全空白输入框、未保存编辑不被覆盖 | 出厂分区读取、身份回填、OMCI 和 OAM 互通及校准 |
+| 诊断维护 | 事件格式、四种 OMCI 筛选、EPON 隐藏抓包、操作回执、停用服务或驱动失败、三种导出路径和 ACL。文件下载由模拟函数接收 | 实际抓包、寄存器、剪贴板、文件内容与清理、重新注册、重载、校准及停用光口 |
 
-配置提交使用 [当前 LuCI 分支的 RPC 接口](https://github.com/jjm2473/luci/blob/istoreos-25.12/modules/luci-base/htdocs/luci-static/resources/rpc.js)，该分支的 [uci.js](https://github.com/jjm2473/luci/blob/istoreos-25.12/modules/luci-base/htdocs/luci-static/resources/uci.js) 没有导出 `uci.commit()`。直接提交的范围是当前会话里有待提交变更的 pon、network、firewall 配置文件。多文件提交不具备事务回滚，重载失败时配置可能已保存。收到成功回执仅表示管理命令已返回。
+## 保存、应用及权限
+
+- 出厂标识按钮只使用当前读到的出厂信息，在表单补全空白的 SN、厂商代码、型号和硬件版本。保持已编辑的值，不触发提交、服务重载或页面刷新。
+- “保存”仅暂存。“保存并应用”先用 [LuCI 的 RPC 接口](https://github.com/jjm2473/luci/blob/istoreos-25.12/modules/luci-base/htdocs/luci-static/resources/rpc.js) 核对整个会话的待应用项。已有暂存时需先通过 LuCI 更改列表处理。表单保存后复查配置文件、段名和字段范围，检查通过才调用 [ui.changes.apply(true)](https://github.com/jjm2473/luci/blob/istoreos-25.12/modules/luci-base/htdocs/luci-static/resources/ui.js) 进入带连接确认和回滚保护的原生流程。该流程依赖 LuCI 会话，应用期间应避免其他标签页同时修改配置。
+- [zte-pond 初始化脚本](../package/zte/zte-pon-tools/files/zte-pond.init) 仅在收到 pon 配置变更事件时通过 procd 调用 [管理脚本](../package/zte/luci-app-zte-pon/root/usr/sbin/zte-pon-mgr) 的 apply。普通启动不经此事件。当管理脚本已下发参数后需要启动守护进程时，跳过重复的校准与驱动应用。没有安装管理脚本时保留原来的服务重载触发器。
+- LuCI 连接确认只证明管理通道可用。光口参数是否正确、业务是否恢复，仍需核对实际遥测。管理脚本应用失败会写入系统日志并在配置页标明失败。停用请求会检查守护进程、接口操作和驱动回执，不能据回执推断物理发光状态。
+- PON 权限仅允许查询硬件加速状态，未授予通用 NPU 命令权限。备份下载、原始分区和诊断包文件的读取与删除均限写权限。测试检查权限清单和模拟命令回执，真实会话的权限边界还需在目标固件核对。
 
 ## 现机只读检查
 

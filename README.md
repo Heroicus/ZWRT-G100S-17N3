@@ -2,12 +2,12 @@
 
 > 基于官方 **[istoreos/istoreos](https://github.com/istoreos/istoreos)**（`25.12.6`）源码构建，平台层随上游 **[fxfall/ZWRT](https://github.com/fxfall/ZWRT)** 演进到 **Linux 7.3.8**，覆盖 **464 MiB（G100S-17N3）** 与 **256 MiB（G100P-17N3）** 两套 NAND 布局。
 >
-> 关键能力：**ZX279201 伴生 2.5G 口 NPU 硬件卸载**、**Wi-Fi D-16 下行硬件转发和 D-15 回退**、**0x0703 tag 帧 IDM 硬件校验和**、**PON v4 零锁共享内存遥测**、一机一码 **MT7993/MT7996 射频校准**、**802.11r/k/v + `usteer` 漫游**、**FTTR 下行光口遥测**、**零 ABI 漂移签名 `kmod` 源**、`ss` 可用的 **INET_DIAG**。
+> 关键能力：**ZX279201 伴生 2.5G 口 NPU 硬件卸载**、**Wi-Fi D-16 下行硬件转发和 D-15 回退**、**0x0703 tag 帧 IDM 硬件校验和**、**PON v4 零锁共享内存遥测**、一机一码 **MT7993/MT7996 射频校准**、**802.11r/k/v + `usteer` 漫游**、**FTTR 下行光口遥测**、**按内核版本校验的签名 `kmod` 源**、`ss` 可用的 **INET_DIAG**。
 
 ### 快速入口
 
 - 📦 **最新固件**：👉 **[Releases](https://github.com/Heroicus/ZWRT-G100S-17N3/releases)**
-- 🧩 **签名 `kmod` 源（零 ABI 漂移）**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb`
+- 🧩 **签名 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb`
 - 📖 **刷机 / 上网配置 / 救砖**：[docs/INSTALL_GUIDE_ZH.md](docs/INSTALL_GUIDE_ZH.md)
 - 💾 **256M 缩水版专用移植与刷机**：[docs/G100P_256M_PORT_ZH.md](docs/G100P_256M_PORT_ZH.md)
 - 📡 **Wi-Fi 7 MLO / 802.11r/k/v / 802.11s Mesh**：[docs/WIFI7_MLO_MESH_GUIDE_ZH.md](docs/WIFI7_MLO_MESH_GUIDE_ZH.md)
@@ -49,6 +49,8 @@
 ### Wi-Fi 硬件转发
 
 G100S 464M 和 G100P 256M 的目标配置加载 `mt7996e zte_woe_en=1`。D-16 让符合条件的下行流量直接进入 Wi-Fi 发送环，主机维护完成事件。单链路 AP 仅在终端授权成功后登记硬件表。MLD 及多链路终端保留常规协议栈，避免把多链路映射到单个 WCID。
+
+新装时，只有板卡报告支持 EHT160、使用兼容主信道且无线配置仍为出厂禁用状态，才为 5 GHz 预设 160 MHz。升级时保留原来的带宽选择。使用 DFS 信道需等待雷达检测。MLO 默认关闭，手动开启时合并原双频热点，沿用同名同口令，要求 WPA3-SAE。仅支持 WPA2 的终端将断开。
 
 - 进入 **光猫模块 → 硬件加速** 查看防火墙流表、硬件连接数、LAN1 实际速率、D-15 / D-16 和两个频段的回收计数。读取失败时页面提示不可用。启用状态、发送完成和客户端收包是不同指标。
 - 需要回退时，通过有线连接将 `/etc/modules.d/mt7996e` 中的 `zte_woe_en=1` 改为 `zte_woe_en=0`，保留其他参数并重启。不要混装不同构建的 mt76 模块。
@@ -138,12 +140,19 @@ ss -tanp                                              # socket 诊断（INET_DIA
 ```bash
 git clone https://github.com/Heroicus/ZWRT-G100S-17N3.git
 cd ZWRT-G100S-17N3
-# 持久化签名密钥（勿提交私钥）
-openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem && chmod 600 private-key.pem
-openssl ec -in private-key.pem -pubout -out public-key.pem
+# 只在没有已有密钥时生成自测用密钥。请勿提交私钥。
+if [ ! -e private-key.pem ] && [ ! -e public-key.pem ]; then
+  umask 077
+  openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem && chmod 600 private-key.pem
+  openssl ec -in private-key.pem -pubout -out public-key.pem
+  chmod 644 public-key.pem
+  umask 022
+fi
 
 ./scripts/feeds update -a
 ./scripts/feeds install -a
+# 仅在专用 G100 构建目录执行。校验上游文件后，给已有调频服务加入频率上限读取。
+tools/g100s-17n3/prepare-cpufreq.sh
 
 # 两个目标共用一次内核编译。请先安装与工作流一致的 Go 工具链。
 work=$(mktemp -d)

@@ -1,15 +1,13 @@
 {
 	"luci-app-zte-sqm": {
-		"description": "Control ZX279133/ZX279132 NPU DPU SQM v5, low-wear daily MAC behavior telemetry, Chinese OAF rule override, and scheduled MAC policies",
+		"description": "Read hardware status and configure hardware offload, Wi-Fi 7 and SQM",
 		"read": {
 			"cgi-io": [
 				"exec"
 			],
 			"ubus": {
 				"file": [
-					"exec",
-					"read",
-					"stat"
+					"exec"
 				],
 				"network.device": [
 					"status"
@@ -21,30 +19,6 @@
 			},
 			"file": {
 				"/usr/sbin/sqm-npu-ctl status": [
-					"exec"
-				],
-				"/usr/sbin/sqm-npu-ctl mac-snap": [
-					"exec"
-				],
-				"/usr/sbin/sqm-npu-ctl mac-snap *": [
-					"exec"
-				],
-				"/usr/sbin/sqm-npu-ctl connections": [
-					"exec"
-				],
-				"/etc/sqm-npu/custom_oaf.cfg": [
-					"read",
-					"stat"
-				],
-				"/tmp/run/sqm-npu-apps.json": [
-					"read",
-					"stat"
-				],
-				"/tmp/dhcp.leases": [
-					"read",
-					"stat"
-				],
-				"/usr/sbin/sqm-npu-ctl app-limit list": [
 					"exec"
 				],
 				"/usr/sbin/zte-npu-status status": [
@@ -59,52 +33,19 @@
 			},
 			"uci": [
 				"sqm-npu",
-				"network",
-				"firewall"
+				"network"
 			]
 		},
 		"write": {
-			"cgi-io": [
-				"exec"
-			],
 			"ubus": {
 				"file": [
-					"exec",
-					"write",
-					"remove"
+					"exec"
 				],
 				"uci": [
 					"commit"
 				]
 			},
 			"file": {
-				"/etc/sqm-npu/custom_oaf.cfg": [
-					"write"
-				],
-				"/etc/init.d/sqm-npu": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu *": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu enable": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu reload": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu disable": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu stop": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu start": [
-					"exec"
-				],
-				"/etc/init.d/sqm-npu restart": [
-					"exec"
-				],
 				"/usr/sbin/sqm-npu-ctl apply": [
 					"exec"
 				],

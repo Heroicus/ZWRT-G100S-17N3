@@ -21,13 +21,6 @@ var callPonSnapshot = rpc.declare({
 	expect: { '': {} }
 });
 
-var callNetReload = rpc.declare({
-	object: 'network',
-	method: 'reload',
-	reject: true,
-	expect: { '': {} }
-});
-
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
 		return;
@@ -146,17 +139,6 @@ function runAction(cmd) {
 			throw new Error('未收到操作成功回执');
 		return ack;
 	});
-}
-
-function reloadService(service) {
-	return fs.exec('/etc/init.d/' + service, ['reload']).then(function(res) {
-		if (!res || res.code !== 0)
-			throw new Error(service + ' 重载失败');
-	});
-}
-
-function reloadNetworkIncremental() {
-	return callNetReload().catch(function() { return reloadService('network'); });
 }
 
 function downloadTmpFile(tmpPath, filename) {
@@ -494,9 +476,7 @@ function pillCta(label, href, variant) {
 return baseclass.extend({
 	ensureCss: ensureCss,
 	parseJsonSafe: parseJsonSafe,
-	reloadService: reloadService,
 	pollTelemetry: pollTelemetry,
-	reloadNetworkIncremental: reloadNetworkIncremental,
 	execMgr: execMgr,
 	runAction: runAction,
 	execMgrJson: execMgrJson,

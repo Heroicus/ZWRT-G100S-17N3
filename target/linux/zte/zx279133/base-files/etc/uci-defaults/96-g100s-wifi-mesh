@@ -135,13 +135,38 @@ wireless_is_factory_untouched() {
 	return 0
 }
 
-if has_any_wifi_device; then
+# mac80211.uc caps generated 5 GHz radios at 80 MHz. Use the full width
+# only on a factory-disabled EHT AP and a driver-advertised EHT160 band.
+# Existing country/channel selections and non-default APs remain untouched.
+factory_eht160() {
+	[ "$(uci -q get "wireless.$1.type")" = mac80211 ] || return 1
+	[ "$(uci -q get "wireless.$1.band")" = 5g ] || return 1
+	[ "$(uci -q get "wireless.$1.htmode")" = EHT80 ] || return 1
+	[ "$(uci -q get "wireless.default_$1.device")" = "$1" ] || return 1
+	[ "$(uci -q get "wireless.default_$1.disabled")" = 1 ] || return 1
+	case "$(uci -q get "wireless.$1.channel")" in
+		36|40|44|48|52|56|60|64) ;;
+		*) return 1 ;;
+	esac
+	# A second PHY makes the wildcard capability query ambiguous.
+	[ -r /etc/board.json ] && command -v jsonfilter >/dev/null || return 1
+	local path="$(uci -q get "wireless.$1.path")"
+	[ -n "$path" ] &&
+		[ "$(jsonfilter -i /etc/board.json -e '@.wlan.*.path' 2>/dev/null)" = "$path" ] &&
+		jsonfilter -i /etc/board.json -e '@.wlan.*.info.bands["5G"].modes[*]' 2>/dev/null |
+		grep -qx EHT160
+}
+
+if has_committed_wifi_device; then
 	_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
 	_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
 
 	if wireless_is_factory_untouched "$_dev_secs" "$_iface_secs"; then
 		_w_changed=0
 		for _dev in $_dev_secs; do
+			if factory_eht160 "$_dev"; then
+				uci -q set "wireless.${_dev}.htmode=EHT160" && _w_changed=1
+			fi
 			if [ -z "$(uci -q get "wireless.${_dev}.country")" ]; then
 				uci -q set "wireless.${_dev}.country=CN"
 				_w_changed=1

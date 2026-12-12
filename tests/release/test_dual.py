@@ -84,11 +84,55 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VERIFY["check_layout"](nodes, board, False)
 
+    def test_datapath_dt(self):
+        phandle = struct.pack(">I", 49)
+        nodes = {"/soc": {}, "/soc/spi": {},
+                 "/soc/spi/lan1": {"compatible": b"zte,zx279201\0"},
+                 "/soc/woe": {"compatible": b"zte,zx279133-woe\0", "memory-region": phandle},
+                 "/reserved-memory/woe": {"phandle": phandle, "no-map": b"",
+                                           "reg": struct.pack(">QQ", 0x93000000, 0x02000000)}}
+        VERIFY["check_datapath"](nodes)
+        for path, key, bad in (("/soc/spi", "status", b"disabled\0"),
+                               ("/soc/woe", "status", b"disabled\0"),
+                               ("/soc/woe", "memory-region", b""),
+                               ("/soc/spi/lan1", "compatible", b"wrong\0"),
+                               ("/reserved-memory/woe", "phandle", b"other"),
+                               ("/reserved-memory/woe", "reg", struct.pack(">QQ", 0x91000000, 1)),
+                               ("/reserved-memory/woe", "no-map", None)):
+            with self.subTest(path=path, key=key), self.assertRaises(ValueError):
+                VERIFY["check_datapath"]({**nodes, path: {**nodes[path], key: bad}})
+
     def test_debug_npu(self):
         VERIFY["check_npu"](b"parmtype=woe_tx_desc_mode:int\0")
         for name in (b"woe_txd_len", b"woe_desc_mode", b"woe_ring_regs"):
             with self.assertRaises(ValueError):
                 VERIFY["check_npu"](b"parmtype="+name+b":uint\0")
+
+    def test_luci_runtime_dependencies(self):
+        helpers = VERIFY["HELPERS"]
+        listing = "\n".join(f"-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/{p}"
+                            for p in (*helpers, VERIFY["CORE"]))
+        for name in VERIFY["CORE_LINKS"]:
+            listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
+        files = {name: b"#!/bin/sh\n" for name in helpers}
+        files[VERIFY["CORE"]] = b"\x7fELF"
+        files["usr/sbin/zte-wifi7"] += b"zte-wifi7-v2 original_aps_ready"
+        files["etc/init.d/cpufreq"] += b"scaling_max_freq"
+        files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1\n"
+        files["etc/uci-defaults/96-g100s-wifi-mesh"] = b"factory_eht160"
+        check = VERIFY["check_ui_helpers"]
+        check(listing, files.__getitem__)
+        for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
+                         ("zte-npu-status", "wrong"), ("-rwxr-xr-x", "-rwxrwxrwx"),
+                         (" -> zte-core", " -> wrong")):
+            with self.subTest(case=new), self.assertRaises(ValueError):
+                check(listing.replace(old, new, 1), files.__getitem__)
+        for name in list(files):
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check(listing, {**files, name: b""}.__getitem__)
+        files["usr/sbin/zte-wifi7"] += b"\nssid=example-MLO"
+        with self.assertRaises(ValueError):
+            check(listing, files.__getitem__)
 
     def companion_fixture(self, suffix="", compress=bytes):
         pkg = "kmod-zte-zx279201"

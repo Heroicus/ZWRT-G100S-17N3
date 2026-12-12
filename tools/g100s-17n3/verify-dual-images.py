@@ -23,6 +23,11 @@ COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
+HELPERS = ("usr/sbin/zte-npu-status", "usr/sbin/zte-wifi7", "usr/sbin/zte-mru",
+           "usr/sbin/zte-pon-mgr", "usr/libexec/rpcd/luci.zte-pon", "etc/init.d/zte-pond",
+           "etc/init.d/cpufreq")
+CORE = "usr/sbin/zte-core"
+CORE_LINKS = ("usr/sbin/sqm-npu-ctl", "usr/sbin/zte-ponctl")
 # Device, fwtool compatibility, env offset, kernel offset, UBI size, transit suffix
 BOARDS = {
     "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000, "transit-464m"),
@@ -104,6 +109,29 @@ def check_layout(nodes, board, transit):
     require(attached == ([] if transit else [b"ubi\0"]), "Unexpected UBI auto-attach")
 
 
+def check_datapath(nodes):
+    def enabled(compatible):
+        matches = [(p, v) for p, v in nodes.items()
+                   if compatible in v.get("compatible", b"").split(b"\0")]
+        require(len(matches) == 1, f"Missing or duplicate {compatible!r}")
+        p, v = matches[0]
+        while p:
+            require(nodes[p].get("status", b"okay\0") in (b"okay\0", b"ok\0"),
+                    f"Disabled hardware node: {p}")
+            p = p.rsplit("/", 1)[0]
+        return v
+
+    enabled(b"zte,zx279201")
+    region = enabled(b"zte,zx279133-woe").get("memory-region", b"")
+    require(len(region) == 4 and int.from_bytes(region, "big") not in (0, 0xffffffff),
+            "Missing WOE memory reference")
+    pools = [v for p, v in nodes.items()
+             if p.startswith("/reserved-memory/") and v.get("phandle") == region]
+    require(len(pools) == 1 and pools[0].get("no-map") == b"" and
+            pools[0].get("reg") == struct.pack(">QQ", 0x93000000, 0x02000000),
+            "Invalid WOE reserved memory")
+
+
 def fit(data, board, transit):
     require(0 < len(data) <= LIMIT, "FIT exceeds 15 MiB or empty")
     nodes = tree(data)
@@ -126,7 +154,9 @@ def fit(data, board, transit):
                       else hashlib.new(algo, payload).digest())
             require(item["value"] == digest, f"Bad FIT hash: {role}/{algo}")
         parts[role] = payload
-    check_layout(tree(parts["fdt"]), board, transit)
+    board_nodes = tree(parts["fdt"])
+    check_layout(board_nodes, board, transit)
+    check_datapath(board_nodes)
     require(parts["kernel"].startswith(b"\x1f\x8b"), "Expected gzip kernel")
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     kernel = decoder.decompress(parts.pop("kernel"), 128 << 20)
@@ -176,6 +206,31 @@ def manifest(path):
     return packages
 
 
+def check_ui_helpers(listing, read):
+    """An intact script without the executable bit cannot serve LuCI."""
+    for name in (*HELPERS, CORE):
+        rows = [row.split() for row in listing.splitlines()
+                if row.endswith(" squashfs-root/" + name)]
+        require(len(rows) == 1 and rows[0][:2] == ["-rwxr-xr-x", "0/0"],
+                f"Missing or unsafe LuCI executable: {name}")
+    for name in CORE_LINKS:
+        rows = [row.split() for row in listing.splitlines()
+                if row.endswith(" squashfs-root/" + name + " -> zte-core")]
+        require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
+                f"Missing or incorrect zte-core symlink: {name}")
+    require(read(CORE).startswith(b"\x7fELF"), "Invalid zte-core binary")
+    for name in HELPERS:
+        require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
+    helper = read("usr/sbin/zte-wifi7")
+    require(b"zte-wifi7-v2" in helper and b"original_aps_ready" in helper and
+            b"-MLO" not in helper, "Legacy or incomplete MLO helper")
+    require(read("etc/modules.d/mt7996e").split() == [b"mt7996e", b"zte_woe_en=1"],
+            "Missing WOE module parameter or unexpected options")
+    require(b"factory_eht160" in read("etc/uci-defaults/96-g100s-wifi-mesh"),
+            "Missing initial 5 GHz channel width guard")
+    require(b"scaling_max_freq" in read("etc/init.d/cpufreq"), "CPU limit ignored at boot")
+
+
 def sysupgrade(path, board):
     data = path.read_bytes()
     magic, crc, kind, length = struct.unpack(">4I", data[-16:])
@@ -200,6 +255,10 @@ def sysupgrade(path, board):
     def read(name):
         return subprocess.check_output(["unsquashfs", "-processors", "1", "-offset",
                                         str(root.offset_data), "-cat", str(path), name])
+    listing = subprocess.check_output(["unsquashfs", "-processors", "1", "-offset",
+                                       str(root.offset_data), "-lln", str(path), *HELPERS,
+                                       CORE, *CORE_LINKS], text=True)
+    check_ui_helpers(listing, read)
     return version["revision"], read(KEY), read, parts["kernel_digest"]
 
 
@@ -272,6 +331,22 @@ def check_board(directory, board):
     transit_key, files, rescue_kernel = transit_info(transit.read_bytes(), board)
     require(system_kernel == rescue_kernel, "Transit kernel does not match sysupgrade")
     require(key == transit_key, "Transit key does not match sysupgrade")
+    # The small wired-only recovery system intentionally omits wireless.
+    # Validate the installed Wi-Fi stack in the normal squashfs.
+    release = packages["kernel"].split("~")[0]
+    for name, pkg in (("mt76", "mt76-core"), ("mt76-connac-lib", "mt76-connac"),
+                      ("mt7996e", "mt7996e")):
+        listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}
+        driver = module_path(listed, release, name)
+        data = module_data(driver, read(driver))
+        require(b"name=" + name.replace("-", "_").encode() + b"\0" in data and
+                b"vermagic=" + release.encode() + b" " in data, "Wrong Wi-Fi module: " + name)
+        if name == "mt7996e":
+            for diagnostic in (b"zte_woe_inject", b"zte_woe_dbg", b"zte_woe_rx_off", b"zte_prof"):
+                require(diagnostic not in data, "Experimental RX or profiling control in driver")
+            for marker in (b"zte_woe_en:", b"zte_mru:", b"zte,g100s-17n3", b"zte,g100p-17n3-256m",
+                           b"WOE disabled after reset, using native TX"):
+                require(marker in data, f"Missing G100 driver feature: {marker!r}")
     module = module_path(files, packages["kernel"].split("~")[0], "npu")
     npu = module_data(module, read(module))
     require(npu == module_data(module, files[module]), "Transit NPU mismatch")

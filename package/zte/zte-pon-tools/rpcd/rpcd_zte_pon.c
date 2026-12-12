@@ -279,14 +279,15 @@ static int rpc_emit_shm_payload(struct ubus_context *ctx,
 	blobmsg_add_u8(&g_rbuf, "flow_offloading", snap.npu_flow_offload != 0U);
 	blobmsg_add_u8(&g_rbuf, "flow_offloading_hw", snap.npu_flow_offload_hw != 0U);
 	blobmsg_add_u32(&g_rbuf, "fullcone", snap.npu_fullcone);
-	blobmsg_add_u8(&g_rbuf, "fullcone_active", snap.npu_fullcone_active != 0U);
 	blobmsg_add_u8(&g_rbuf, "ready", snap.npu_ready != 0U);
 	blobmsg_add_u32(&g_rbuf, "api", snap.npu_api);
 	blobmsg_add_u32(&g_rbuf, "ddr_mb", snap.npu_ddr_mb);
 	blobmsg_add_u32(&g_rbuf, "seddr_mb", snap.npu_seddr_mb);
 	blobmsg_add_u32(&g_rbuf, "zcam_used", snap.npu_zcam_used);
-	blobmsg_add_u32(&g_rbuf, "conntrack_total", snap.npu_conntrack_total);
-	blobmsg_add_u32(&g_rbuf, "conntrack_offload", snap.npu_conntrack_offload);
+	if (snap.npu_conntrack_total != UINT32_MAX)
+		blobmsg_add_u32(&g_rbuf, "conntrack_total", snap.npu_conntrack_total);
+	if (snap.npu_conntrack_offload != UINT32_MAX)
+		blobmsg_add_u32(&g_rbuf, "conntrack_offload", snap.npu_conntrack_offload);
 	blobmsg_add_u8(&g_rbuf, "qos_enabled", snap.npu_qos_enabled != 0U);
 	blobmsg_add_u8(&g_rbuf, "l2br_armed", snap.npu_l2br_armed != 0U);
 	blobmsg_add_string(&g_rbuf, "tcp_cc", snap.npu_tcp_cc);

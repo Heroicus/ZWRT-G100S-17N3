@@ -25,6 +25,34 @@ function fmtPortRate(p) {
 	return '已连接';
 }
 
+function runtimeSummary(live, shm) {
+	var label = '卸载状态未知', tone = 'muted';
+	if (live.flow_offloading === false) {
+		label = '流卸载配置关闭';
+	} else if (live.flow_offloading === true && live.flow_offloading_hw === false) {
+		label = '已配置软件流卸载';
+		tone = 'info';
+	} else if (live.flow_offloading === true && live.flow_offloading_hw === true) {
+		var ready = live.ready === true && live.flowtable_hw === true;
+		label = ready ? 'NPU 就绪 · 硬件流表已加载'
+			: '已配置硬件卸载 · ' + (live.ready === false ? 'NPU 未就绪' :
+				live.flowtable_hw === false ? '硬件流表未加载' : '运行状态未知');
+		tone = ready ? 'ok' : 'warn';
+	}
+	// Never mix counters from different scans. A bounded SHM scan may be incomplete.
+	function complete(data) {
+		return Number.isInteger(data.conntrack_total) && data.conntrack_total >= 0 &&
+			data.conntrack_total < 4294967295 && Number.isInteger(data.conntrack_offload) &&
+			data.conntrack_offload >= 0 && data.conntrack_offload <= data.conntrack_total;
+	}
+	var counts = complete(shm) ? shm : live;
+	return {
+		label: label, tone: tone,
+		nat: live.fullcone_active === true ? '已加载' : live.fullcone_active === false ? '未检测到' : '未知',
+		flows: complete(counts) ? api.fmtNum(counts.conntrack_offload) + ' / ' + api.fmtNum(counts.conntrack_total) : '未知'
+	};
+}
+
 function setText(el, txt) {
 	var s = (txt !== null && txt !== undefined && txt !== '') ? String(txt) : '-';
 	if (el && el.textContent !== s)
@@ -86,6 +114,24 @@ return view.extend({
 	hoverIdx: null,
 	inFlight: false,
 	visHandler: null,
+	runtimeOffload: null,
+	nextRuntimeRead: 0,
+
+	// Read nft rules only while the overview is visible. Compatibility mode
+	// already carries the very same helper output, so never start a second copy.
+	refreshRuntime: function(snapshot, force) {
+		var self = this;
+		if (snapshot.engine === 'compat-cli') {
+			this.nextRuntimeRead = 0;
+			this.runtimeOffload = (snapshot.npu && snapshot.npu.offload) || null;
+			return Promise.resolve();
+		}
+		if (!force && Date.now() < this.nextRuntimeRead) return Promise.resolve();
+		this.nextRuntimeRead = Date.now() + 15000;
+		return api.execNpuStatus().then(function(data) {
+			self.runtimeOffload = data && data.offload || null;
+		}).catch(function() { self.runtimeOffload = null; });
+	},
 
 	load: function() {
 		api.ensureCss();
@@ -103,10 +149,14 @@ return view.extend({
 		}
 		this.inFlight = true;
 		return api.pollTelemetry(this.state, !!forceFull).then(function(next) {
-			self.state = next || self.state || {};
+			self.state = next || {};
+			return self.refreshRuntime(self.state, forceFull);
+		}).then(function() {
 			self.patchDom();
 		}).catch(function(err) {
 			self.state = {};
+			self.runtimeOffload = null;
+			self.nextRuntimeRead = 0;
 			self.patchDom();
 			if (self.refs && self.refs.errBanner) {
 				self.refs.errBanner.style.display = '';
@@ -376,23 +426,20 @@ return view.extend({
 		setText(r.optFootRight, '校准：' + (opt.calib_status || '-') + ' (' + (opt.calib_partition || '-') + ')');
 
 		/* 3. Patch NPU & System Telemetry Card */
-		var hwOff = api.flagOn(off.flow_offloading) && api.flagOn(off.flow_offloading_hw) && api.flagOn(off.ready);
-		var swOff = api.flagOn(off.flow_offloading);
-		setBadge(r.npuBadge, hwOff ? 'ok' : (swOff ? 'info' : 'muted'),
-			hwOff ? 'NPU 硬件卸载已就绪' : (swOff ? '已配置软件流卸载' : (off.flow_offloading == null ? '卸载状态未知' : '流卸载关闭')));
-
-		setText(r.statFc, off.fullcone == null ? '-' : Number(off.fullcone) > 0 ? '已配置全锥型 NAT' : '全锥型 NAT 关闭');
-		r.statFc.className = 'zont-stat-v ' + (api.flagOn(off.fullcone_active) ? 'zont-ok' : 'zont-muted');
+		var summary = runtimeSummary(this.runtimeOffload || {}, off);
+		setBadge(r.npuBadge, summary.tone, summary.label);
+		setText(r.statFc, summary.nat);
+		r.statFc.className = 'zont-stat-v ' + (summary.nat === '已加载' ? 'zont-ok' : 'zont-muted');
 		setText(r.statCc, String(off.tcp_cc || '-').toUpperCase() + (api.flagOn(off.qos_enabled) ? ' · QoS' : ''));
-		setText(r.statFlows, api.fmtNum(off.conntrack_offload) + ' / ' + api.fmtNum(off.conntrack_total));
+		setText(r.statFlows, summary.flows);
 		setText(r.statUptime, api.fmtUptime(sys.uptime_sec));
 
 		var curMhz = sys.cpu_cur_khz ? Math.round(sys.cpu_cur_khz / 1000) : 0;
-		var maxMhz = sys.cpu_max_khz ? Math.round(sys.cpu_max_khz / 1000) : 1000;
+		var maxMhz = sys.cpu_max_khz ? Math.round(sys.cpu_max_khz / 1000) : 0;
 		var cpuPct = maxMhz > 0 ? Math.round((curMhz / maxMhz) * 100) : 0;
-		patchMeter(r.mCpu, curMhz ? (curMhz + ' / ' + maxMhz + ' MHz') : '-', cpuPct, 'blue',
+		patchMeter(r.mCpu, curMhz ? (curMhz + ' / ' + (maxMhz || '—') + ' MHz') : '-', cpuPct, 'blue',
 			'调频器：' + (sys.cpu_gov || '-') + (sys.load1 ? (' · 负载 ' + sys.load1) : ''),
-			'NPU API v' + (off.api || '-') + ' · SE-DDR ' + (off.seddr_mb || 0) + ' MB');
+			'NPU API v' + (off.api || '-') + ' · SE-DDR ' + (off.seddr_mb || '—') + ' MB');
 
 		var memTotMb = sys.mem_total_kb ? Math.round(sys.mem_total_kb / 1024) : 0;
 		var memUsedMb = sys.mem_used_kb ? Math.round(sys.mem_used_kb / 1024) : 0;
@@ -656,9 +703,9 @@ return view.extend({
 				r.npuBadge
 			]),
 			E('div', { 'class': 'zont-opt-hero' }, [
-				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, 'NAT 类型'), r.statFc ]),
+				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, '全锥型 NAT 规则'), r.statFc ]),
 				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, '拥塞算法 / QoS'), r.statCc ]),
-				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, '卸载计数 / 总连接'), r.statFlows ]),
+				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, '软硬卸载合计 / 总连接'), r.statFlows ]),
 				E('div', { 'class': 'zont-stat-box' }, [ E('div', { 'class': 'zont-stat-k' }, '运行时间'), r.statUptime ])
 			]),
 			E('div', { 'class': 'zont-meters', 'style': 'margin-top: 8px;' }, [

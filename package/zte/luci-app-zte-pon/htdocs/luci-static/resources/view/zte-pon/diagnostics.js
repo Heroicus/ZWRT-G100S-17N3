@@ -116,7 +116,7 @@ return view.extend({
 	runAction: function(btn, cmd, label) {
 		btn.disabled = true;
 		return api.runAction(cmd).then(function() {
-			api.notify('info', label + ' 请求已处理，请刷新概览核对运行状态。');
+			api.notify('info', cmd === 'stop' ? '驱动已接受停用请求，物理发光状态未确认。' : label + ' 请求已处理，请刷新概览核对运行状态。');
 		}).catch(function(err) {
 			api.notify('error', label + ' 失败：' + (err && err.message ? err.message : String(err)));
 		}).then(function() {
@@ -245,13 +245,13 @@ return view.extend({
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function(ev) { self.runAction(ev.currentTarget, 'calibrate', '光模块校准'); }
 				}, '执行校准')),
-			actionRow('停用光口激光发射器', '关闭激光器并停止 zte-pond（会导致断网，仅排障使用）。',
+			actionRow('临时停用光口', '请求停止光口和 zte-pond，可能断网。此操作不修改开机配置。',
 				E('button', {
 					'class': 'cbi-button cbi-button-negative',
 					'click': function(ev) {
 						var btn = ev.currentTarget;
 						ui.showModal('确认停用光口', [
-							E('p', {}, '停用后将关闭激光发射器并中断光纤宽带，确定继续？'),
+							E('p', {}, '请求停用光口可能中断宽带。驱动回执不能证明激光器已停止发光，确定继续？'),
 							E('div', { 'class': 'right' }, [
 								E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': ui.hideModal }, '取消'),
 								' ',

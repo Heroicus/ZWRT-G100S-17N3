@@ -116,14 +116,14 @@ start_service() {
 	fi
 
 	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
-	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; then
+	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; then
 		local cal_err
 		if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
 			logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
 		fi
 	fi
 
-	if [ -x /usr/sbin/zte-ponctl ]; then
+	if [ "${ZTE_PON_ALREADY_APPLIED:-0}" != 1 ] && [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
 	fi
 
@@ -160,5 +160,11 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "pon"
+	# The manager can stop/start this service during a mode switch. Run it
+	# directly on config changes, outside the rc.common reload lock.
+	if [ -x /usr/sbin/zte-pon-mgr ]; then
+		procd_add_config_trigger "config.change" "pon" /usr/sbin/zte-pon-mgr apply
+	else
+		procd_add_reload_trigger "pon"
+	fi
 }

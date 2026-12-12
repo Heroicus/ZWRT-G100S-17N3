@@ -86,6 +86,7 @@ jobs:
           set -euo pipefail
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          tools/g100s-17n3/prepare-cpufreq.sh
           go_root=$(go env GOROOT)
           test -x "$go_root/bin/go"
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
@@ -107,6 +108,19 @@ jobs:
             exit 1
           fi
           make -j4 download
+
+      - name: Check G100 radio lifecycle, defaults, configuration and LuCI
+        run: |
+          set -euo pipefail
+          export MT76_ARCHIVE="$PWD/dl/mt76-2026.03.19~39c960c3.tar.zst"
+          python3 -B -m unittest discover -s tests/woe -v
+          python3 -B -m unittest discover -s tests/accel -v
+          python3 -B tests/wifi7/mlo.py --build-uci
+          python3 -B tests/wifi7/mru.py
+          python3 -B tests/pon/verify.py
+          node tests/wifi7/ui.js
+          node tests/accel/test_view.js
+          node tests/accel/pon_runtime.js
 
       - name: Require the pinned official APK signing identity
         env:

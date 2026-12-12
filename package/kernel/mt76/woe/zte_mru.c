@@ -6,6 +6,7 @@
  */
 #include <linux/debugfs.h>
 #include <linux/moduleparam.h>
+#include <linux/of.h>
 #include "mt7996.h"
 #include "mcu.h"
 
@@ -15,7 +16,9 @@ MODULE_PARM_DESC(zte_mru, "5 GHz PP policy on MT7993: -1 firmware default, 0 off
 
 static bool zte_mru_supported(struct mt7996_dev *dev)
 {
-	return is_mt7990(&dev->mt76) && dev->has_eht;
+	return is_mt7990(&dev->mt76) && dev->has_eht &&
+	       (of_machine_is_compatible("zte,g100s-17n3") ||
+		of_machine_is_compatible("zte,g100p-17n3-256m"));
 }
 
 static int zte_mru_apply(struct mt7996_dev *dev, bool enable)

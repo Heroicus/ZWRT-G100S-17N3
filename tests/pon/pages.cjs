@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const app = require('node:path').resolve(__dirname, '../../package/zte/luci-app-zte-pon/');
 const read = path => require('node:fs').readFileSync(app + '/' + path, 'utf8');
 const acl = JSON.parse(read('root/usr/share/rpcd/acl.d/luci-app-zte-pon.json'))['luci-app-zte-pon'];
-const fields = {}, notices = [], commits = [], writes = [];
+const fields = {}, notices = [], applies = [], writes = [], values = {};
 let snapshot, command, changes = {}, fail = false;
 function E(tag, attr = {}, content = []) {
 	const el = {
@@ -22,9 +22,12 @@ function E(tag, attr = {}, content = []) {
 const all = el => [el].concat(...el.children.map(all));
 class MapStub {
 	chain() {}
+	lookupOption(k,sid) { return fields[k] ? [fields[k], sid] : null; }
 	section() {
 		return { tab() {}, children: [], taboption(tab, type, option) {
 			const f = {option, options: [], modes: [],
+				formvalue() { return values[option]; },
+				getUIElement() { return {getValue:()=>values[option], setValue:v=>{values[option]=v;}, triggerValidation() {}}; },
 				value(k) { this.options.push(k); },
 				depends(k,v) { if (k === 'mode') this.modes.push(v); } };
 			this.children.push(f);
@@ -39,22 +42,21 @@ const env = {
 	poll: { add() {} }, dom: { content(el, node) { el.children = [node]; } },
 	document: { hidden: true, createElement: E, head: E("head"), createElementNS: (_,tag) => E(tag), addEventListener() {},
 		getElementById: () => null, querySelector: () => null },
-	window: { setTimeout: f => f(), location: {hash: ''} },
+	window: { confirm: () => false, setTimeout: f => f(), location: {hash: ''} },
 	L: { resource: x => x, url: (...parts) => parts.join('/'), resolveDefault: (p,d) => p.catch(() => d) },
 	rpc: { declare: d => async arg => {
-		if (d.method === 'commit') {
+		if (d.method === 'changes') {
 			assert.equal(d.reject, true);
-			commits.push(arg);
-			if (fail) throw Error('commit failed');
-			return {};
+			if (fail) throw Error('changes failed');
+			return {changes};
 		}
-		if (d.method === 'reload') throw Error('reload failed');
+		assert(['tick','snapshot'].includes(d.method));
 		return snapshot;
 	} },
-	fs: { exec: async (path, args) => command(args[0]), exec_direct: async () => null },
+	fs: { read: async () => '', exec: async (path, args) => command(args[0]), exec_direct: async () => null },
 	uci: { sections: () => [], set: (...args) => writes.push(args), get: (c,s,k) => k === 'mode' ? 'xgpon' : null, add() {},
 		changes: async () => changes, load: async () => {} },
-	ui: { addNotification: (_,el,type) => notices.push([type,el.textContent]) }
+	ui: { changes: {renderChangeIndicator() {}, apply: checked => applies.push(checked)}, addNotification: (_,el,type) => notices.push([type,el.textContent]) }
 };
 function load(name) {
 	const code = read('htdocs/luci-static/resources/' + name + '.js');
@@ -70,7 +72,12 @@ const data = {ok:true, engine:'shm-seqlock-v4', seq:2, static_gen:1, driver,
 	factory:{model:'fixture'}, optical:{rx_power_dbm:-18.42, tx_power_dbm:2.46, vcc_v:3.31},
 	pond:{authentication_status:1, backend_state:'ready'}, npu:{ports:[{name:'pon', up:true}]}};
 async function test() {
-	assert(acl.write.ubus.uci.includes('commit'));
+	assert(!acl.write.ubus.uci?.includes('commit'));
+	assert(!acl.write.file['/usr/sbin/zte-pon-mgr sync-factory']);
+	assert(!acl.write.file['/usr/sbin/zte-npu-status']);
+	assert(!acl.write.file['/usr/sbin/zte-npu-status *']);
+	assert(!acl.read['cgi-io'].includes('download'));
+	assert(acl.write['cgi-io'].includes('download'));
 	assert(acl.read.file['/usr/sbin/zte-pon-mgr capabilities'].includes('exec'));
 	snapshot = data;
 	const initial = await api.pollTelemetry(null,true);
@@ -181,22 +188,53 @@ async function test() {
 	await config.render(await config.load());
 	assert(fields.mode.readonly);
 	assert.deepEqual(fields.mode.options,['xgpon']);
-	config.handleSave = async () => {};
-	changes = {pon:[[]]};
-	command = () => reply({ok:true});
-	await config.handleSaveApply();
-	assert.deepEqual(commits,['pon']);
-	assert.equal(notices.at(-1)[0],'info');
-	fail = true;
-	await config.handleSaveApply();
-	assert.match(notices.at(-1)[1],/commit failed/);
-	fail = false;
-	command = () => ({code:1});
-	for (const cfg of ['network','firewall']) {
-		changes = {[cfg]:[[]]};
+	const preFillWrites = writes.length;
+	values.serial_number = 'DEMO00000001';
+	values.hardware_version = 'edited';
+	values.loid = 'unsaved';
+	command = () => { throw Error('unexpected manager command'); };
+	fields._sync_factory.onclick({},'main');
+	assert.equal(values.vendor_id,'DEMO');
+	assert.equal(values.equipment_id,'fixture');
+	assert.equal(values.hardware_version,'edited');
+	assert.equal(values.loid,'unsaved');
+	assert.equal(writes.length,preFillWrites);
+	let saves = 0;
+	let pending = {pon:[['set','main','mode','xgpon']]};
+	config.handleSave = async () => { saves++; changes = pending; };
+	for (const name of ['network','firewall','pon','other']) {
+		changes = {[name]:[['set','other','option','1']]};
 		await config.handleSaveApply();
 		assert.equal(notices.at(-1)[0],'error');
 	}
+	assert.equal(saves,0);
+	changes = {};
+	fail = true;
+	await config.handleSaveApply();
+	assert.equal(saves,0);
+	assert.match(notices.at(-1)[1],/changes failed/);
+	fail = false;
+	values.enabled = '0';
+	await config.handleSaveApply();
+	assert.equal(saves,0); // cancelled
+	values.enabled = '1';
+	await config.handleSaveApply({},'1');
+	assert.equal(saves,0);
+	await config.handleSaveApply({},'0');
+	assert.equal(saves,1);
+	assert.deepEqual(applies,[true]);
+	changes = {};
+	pending = {network:[['set','lan','ipaddr','fixture']]};
+	await config.handleSaveApply();
+	assert.deepEqual(applies,[true]);
+	assert.equal(notices.at(-1)[0],'error');
+	changes = {};
+	pending = {network:[['set','wan','proto','dhcp']]};
+	await config.handleSaveApply();
+	assert.deepEqual(applies,[true,true]);
+	changes = null;
+	await config.handleSaveApply();
+	assert.deepEqual(applies,[true,true]);
 	const events = JSON.stringify([{sequence:4,timestamp_ms:1200,kind:'link',message:'sample'}]);
 	const page = diag.render([data,events]);
 	assert.match(diag.outputEl.textContent,/#4 1.2s .*sample/);
@@ -209,7 +247,7 @@ async function test() {
 		diag.renderOmciTable();
 		assert.equal(all(diag.omciWrapEl).filter(e=>e.tag==='tbody')[0].children.length,n);
 	}
-	for (const action of ['apply','register','calibrate','stop','sync-factory']) {
+	for (const action of ['apply','register','calibrate','stop']) {
 		assert(acl.write.file['/usr/sbin/zte-pon-mgr ' + action].includes('exec'));
 		command = cmd => {
 			assert.equal(cmd,action);
@@ -220,7 +258,8 @@ async function test() {
 	}
 	for (const [cmd,name] of [['backup-param','zte-pon-mtd-param.bin'], ['backup-calib','zte-pon-mtd-calib.bin'], ['collect-debug','zte-pon-debug.tar.gz']]) {
 		const path = '/tmp/' + name;
-		assert(acl.read.file[path].includes('read') && acl.write.file[path].includes('remove'));
+		assert(!acl.read.file[path]);
+		assert(acl.write.file[path].includes('read') && acl.write.file[path].includes('remove'));
 		let downloaded;
 		api.downloadTmpFile = async (p,n) => { downloaded = [p,n]; };
 		command = () => reply({ok:true,path});

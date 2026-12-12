@@ -46,19 +46,6 @@
  	spin_lock_bh(&q->cleanup_lock);
  	if (flush)
  		last = -1;
-@@ -664,9 +681,9 @@
- }
- 
- static int
--mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
--		      enum mt76_txq_id qid, struct sk_buff *skb,
--		      struct mt76_wcid *wcid, struct ieee80211_sta *sta)
-+__mt76_zte_dma_tx_orig(struct mt76_phy *phy, struct mt76_queue *q,
-+		       enum mt76_txq_id qid, struct sk_buff *skb,
-+		       struct mt76_wcid *wcid, struct ieee80211_sta *sta)
- {
- 	struct ieee80211_tx_status status = {
- 		.sta = sta,
 @@ -730,6 +747,15 @@
  		goto unmap;
  	}
@@ -91,80 +78,7 @@
  	return mt76_dma_add_buf(dev, q, tx_info.buf, tx_info.nbuf,
  				tx_info.info, tx_info.skb, t);
  
-@@ -772,6 +807,30 @@
- 	return ret;
- }
- 
-+
-+u64 mt76_zte_prof_dma_sum_ns;
-+EXPORT_SYMBOL_GPL(mt76_zte_prof_dma_sum_ns);
-+u64 mt76_zte_prof_dma_cnt;
-+EXPORT_SYMBOL_GPL(mt76_zte_prof_dma_cnt);
-+
-+static int
-+mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
-+		      enum mt76_txq_id qid, struct sk_buff *skb,
-+		      struct mt76_wcid *wcid, struct ieee80211_sta *sta)
-+{
-+	static u32 skip;
-+	ktime_t t0;
-+	int ret;
-+
-+	if (skip++ & 15U)
-+		return __mt76_zte_dma_tx_orig(phy, q, qid, skb, wcid, sta);
-+
-+	t0 = ktime_get();
-+	ret = __mt76_zte_dma_tx_orig(phy, q, qid, skb, wcid, sta);
-+	mt76_zte_prof_dma_sum_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
-+	mt76_zte_prof_dma_cnt++;
-+	return ret;
-+}
- static int
- mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
- 		     bool allow_direct)
-@@ -782,6 +841,12 @@
- 	if (!q->ndesc)
- 		return 0;
- 
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops &&
-+	    dev->woe_ops->rx_fill)
-+		return dev->woe_ops->rx_fill(dev, q);
-+#endif
-+
- 	while (q->queued < q->ndesc - 1) {
- 		struct mt76_queue_buf qbuf = {};
- 		void *buf = NULL;
-@@ -898,6 +963,13 @@
- 		return;
- 	}
- 
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops) {
-+		dev->woe_ops->rx_cleanup(dev, q);
-+		return;
-+	}
-+#endif
-+
- 	do {
- 		spin_lock_bh(&q->lock);
- 		buf = mt76_dma_dequeue(dev, q, true, NULL, NULL, &more, NULL);
-@@ -1008,6 +1080,14 @@
- 			    !mt76_queue_is_wed_rro_rxdmad_c(q);
- 	bool more;
- 
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	if (mt76_queue_is_zte_woe_rx(q) && dev->woe_ops) {
-+		done = dev->woe_ops->rx_process(dev, q, budget);
-+		mt76_dma_rx_fill(dev, q, true);
-+		return done;
-+	}
-+#endif
-+
- 	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
- 	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
- 	     mt76_queue_is_wed_tx_free(q))) {
-@@ -1116,6 +1196,11 @@
+@@ -1116,6 +1151,11 @@
  
  	rcu_read_unlock();
  
@@ -176,7 +90,7 @@
  	if (done < budget && napi_complete(napi))
  		dev->drv->rx_poll_complete(dev, qid);
  
-@@ -1159,7 +1244,10 @@
+@@ -1159,7 +1199,10 @@
  
  	snprintf(dev->napi_dev->name, sizeof(dev->napi_dev->name), "%s",
  		 wiphy_name(dev->hw->wiphy));
@@ -188,7 +102,7 @@
  	init_completion(&dev->mmio.wed_reset);
  	init_completion(&dev->mmio.wed_reset_complete);
  
-@@ -1197,7 +1285,9 @@
+@@ -1197,7 +1240,9 @@
  	int i;
  
  	mt76_worker_disable(&dev->tx_worker);
@@ -199,7 +113,7 @@
  	netif_napi_del(&dev->tx_napi);
  
  	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
-@@ -1217,7 +1307,8 @@
+@@ -1217,7 +1262,8 @@
  	mt76_for_each_q_rx(dev, i) {
  		struct mt76_queue *q = &dev->q_rx[i];
  
@@ -211,16 +125,15 @@
  		page_pool_destroy(q->page_pool);
 --- a/mt76.h
 +++ b/mt76.h
-@@ -48,6 +48,8 @@
+@@ -48,6 +48,7 @@
  #define MT_QFLAG_WED_RRO_EN	BIT(7)
  #define MT_QFLAG_EMI_EN		BIT(8)
  #define MT_QFLAG_NPU		BIT(9)
 +#define MT_QFLAG_ZTE_WOE_TX	BIT(10)
-+#define MT_QFLAG_ZTE_WOE_RX	BIT(11)
  
  #define __MT_WED_Q(_type, _n)	(MT_QFLAG_WED | \
  				 FIELD_PREP(MT_QFLAG_WED_TYPE, _type) | \
-@@ -929,6 +931,10 @@
+@@ -929,6 +930,10 @@
  	} leds;
  };
  
@@ -231,7 +144,7 @@
  struct mt76_dev {
  	struct mt76_phy phy; /* must be first */
  	struct mt76_phy *phys[__MT_MAX_BAND];
-@@ -967,6 +973,10 @@
+@@ -967,6 +972,10 @@
  	struct list_head rxwi_cache;
  	struct mt76_queue *q_mcu[__MT_MCUQ_MAX];
  	struct mt76_queue q_rx[__MT_RXQ_MAX];
@@ -242,7 +155,7 @@
  	const struct mt76_queue_ops *queue_ops;
  	int tx_dma_idx[4];
  	enum mt76_hwrro_mode hwrro_mode;
-@@ -2043,6 +2053,45 @@
+@@ -2043,6 +2052,35 @@
  	       FIELD_GET(MT_QFLAG_WED_TYPE, q->flags) == MT76_WED_Q_RX;
  }
  
@@ -256,10 +169,6 @@
 +	void (*tx_kick)(struct mt76_dev *dev, struct mt76_queue *q);
 +	void (*tx_cleanup)(struct mt76_dev *dev, struct mt76_queue *q,
 +			   bool flush);
-+	int (*rx_fill)(struct mt76_dev *dev, struct mt76_queue *q);
-+	int (*rx_process)(struct mt76_dev *dev, struct mt76_queue *q,
-+			  int budget);
-+	void (*rx_cleanup)(struct mt76_dev *dev, struct mt76_queue *q);
 +	void (*rx_poll_complete)(struct mt76_dev *dev, enum mt76_rxq_id qid);
 +};
 +#endif
@@ -279,12 +188,6 @@
 +	       (q->flags & MT_QFLAG_ZTE_WOE_TX);
 +}
 +
-+static inline bool mt76_queue_is_zte_woe_rx(struct mt76_queue *q)
-+{
-+	return IS_ENABLED(CONFIG_MT7996_ZTE_WOE) &&
-+	       (q->flags & MT_QFLAG_ZTE_WOE_RX);
-+}
-+
  static inline bool mt76_queue_is_npu_txfree(struct mt76_queue *q)
  {
  	if (q->flags & MT_QFLAG_WED)
@@ -300,45 +203,3 @@
  	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
  		stats->tx_bytes +=
  			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
---- a/tx.c
-+++ b/tx.c
-@@ -336,8 +336,8 @@
- 	return idx;
- }
- 
--void
--mt76_tx(struct mt76_phy *phy, struct ieee80211_sta *sta,
-+static void
-+__mt76_zte_tx_orig(struct mt76_phy *phy, struct ieee80211_sta *sta,
- 	struct mt76_wcid *wcid, struct sk_buff *skb)
- {
- 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-@@ -376,6 +376,28 @@
- 
- 	mt76_worker_schedule(&phy->dev->tx_worker);
- }
-+
-+u64 mt76_zte_prof_tx_sum_ns;
-+EXPORT_SYMBOL_GPL(mt76_zte_prof_tx_sum_ns);
-+u64 mt76_zte_prof_tx_cnt;
-+EXPORT_SYMBOL_GPL(mt76_zte_prof_tx_cnt);
-+
-+void
-+mt76_tx(struct mt76_phy *phy, struct ieee80211_sta *sta,
-+	struct mt76_wcid *wcid, struct sk_buff *skb)
-+{
-+	static u32 skip;
-+	ktime_t t0;
-+
-+	if (skip++ & 15U) {
-+		__mt76_zte_tx_orig(phy, sta, wcid, skb);
-+		return;
-+	}
-+	t0 = ktime_get();
-+	__mt76_zte_tx_orig(phy, sta, wcid, skb);
-+	mt76_zte_prof_tx_sum_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
-+	mt76_zte_prof_tx_cnt++;
-+}
- EXPORT_SYMBOL_GPL(mt76_tx);
- 
- static struct sk_buff *

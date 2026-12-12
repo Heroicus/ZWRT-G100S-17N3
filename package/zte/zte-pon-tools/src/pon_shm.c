@@ -266,6 +266,36 @@ static void shm_refresh_firewall_uci(struct zte_pond_shm_engine *eng)
 	fclose(fp);
 }
 
+/* Keep the existing bounded slow pass in the PON event loop. A partial
+ * scan cannot be compared with the total, so publish neither as a sample.
+ * Large tables are sampled by the separate LuCI helper outside this loop. */
+static void shm_sample_conntrack(struct zte_pon_shm *st, const char *path)
+{
+	FILE *fp = fopen(path, "r");
+	uint32_t total = 0, offload = 0;
+	char line[1024];
+
+	st->npu_conntrack_total = UINT32_MAX;
+	st->npu_conntrack_offload = UINT32_MAX;
+	if (!fp)
+		return;
+
+	while (fgets(line, sizeof(line), fp)) {
+		if (total >= 8192U || !strchr(line, '\n')) {
+			fclose(fp);
+			return;
+		}
+		total++;
+		if (strstr(line, "[HW_OFFLOAD]") || strstr(line, "[OFFLOAD]"))
+			offload++;
+	}
+	if (!ferror(fp)) {
+		st->npu_conntrack_total = total;
+		st->npu_conntrack_offload = offload;
+	}
+	fclose(fp);
+}
+
 static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 				      struct zte_pon_shm *st, bool do_slow)
 {
@@ -275,8 +305,8 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 	st->npu_flow_offload = eng->fw_flow_sw;
 	st->npu_flow_offload_hw = eng->fw_flow_hw;
 	st->npu_fullcone = eng->fw_fullcone;
-	st->npu_fullcone_active = (eng->fw_fullcone > 0U &&
-		shm_read_i32("/sys/module/nft_fullcone/refcnt", 0) > 0) ? 1U : 0U;
+	/* Reserved for ABI compatibility. Only an nft ruleset read can confirm it. */
+	st->npu_fullcone_active = 0U;
 
 	st->npu_ready = 0U;
 	if (shm_read_line(ETH_SYS_DIR "/offload_info", buf, sizeof(buf))) {
@@ -311,34 +341,18 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 			st->npu_l2br_armed = (uint8_t)(atoi(tok) != 0);
 	}
 
-	st->npu_conntrack_total = (uint32_t)shm_read_u64(
-		"/proc/sys/net/netfilter/nf_conntrack_count", 0ULL);
-	if (do_slow) {
-		FILE *cfp = fopen("/proc/net/nf_conntrack", "r");
-		st->npu_conntrack_offload = 0U;
-		if (cfp) {
-			uint32_t off_cnt = 0U, lines = 0U;
-			char cline[384];
-
-			while (lines < 8192U && fgets(cline, sizeof(cline), cfp)) {
-				lines++;
-				if (strstr(cline, "[OFFLOAD]") != NULL)
-					off_cnt++;
-			}
-			fclose(cfp);
-			st->npu_conntrack_offload = off_cnt;
-		}
-	}
+	if (do_slow)
+		shm_sample_conntrack(st, "/proc/net/nf_conntrack");
 
 	if (!shm_read_line("/proc/sys/net/ipv4/tcp_congestion_control",
 			   st->npu_tcp_cc, sizeof(st->npu_tcp_cc)))
-		snprintf(st->npu_tcp_cc, sizeof(st->npu_tcp_cc), "cubic");
+		st->npu_tcp_cc[0] = '\0';
 
 	st->sys_cpu_cur_khz = (uint32_t)shm_read_u64(CPU_POL_DIR "/scaling_cur_freq", 0ULL);
-	st->sys_cpu_max_khz = (uint32_t)shm_read_u64(CPU_POL_DIR "/scaling_max_freq", 1000000ULL);
+	st->sys_cpu_max_khz = (uint32_t)shm_read_u64(CPU_POL_DIR "/scaling_max_freq", 0ULL);
 	if (!shm_read_line(CPU_POL_DIR "/scaling_governor",
 			   st->sys_cpu_gov, sizeof(st->sys_cpu_gov)))
-		snprintf(st->sys_cpu_gov, sizeof(st->sys_cpu_gov), "schedutil");
+		st->sys_cpu_gov[0] = '\0';
 
 	shm_discover_hwmon_paths(eng);
 	st->sys_temp_cpu_x10 = shm_read_temp_x10(eng->hwmon_cpu);

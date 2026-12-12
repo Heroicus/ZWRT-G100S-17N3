@@ -34,16 +34,20 @@ if [ -f /etc/config/cpufreq ]; then
 	[ -z "$(uci -q get cpufreq.@cpufreq[0].maxfreq)" ] && \
 		uci -q set cpufreq.@cpufreq[0].maxfreq='1000000'
 	uci -q commit cpufreq
-	[ -x /etc/init.d/cpufreq ] && /etc/init.d/cpufreq enable 2>/dev/null || true
-fi
-if [ -w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ]; then
-	echo 1000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+	if [ -x /etc/init.d/cpufreq ]; then
+		/etc/init.d/cpufreq enable 2>/dev/null || true
+		/etc/init.d/cpufreq start 2>/dev/null ||
+			logger -t g100-defaults 'Saved CPU policy could not be applied'
+	fi
 fi
 
-# Keep ZX279133 NPU hardware flow offloading enabled and avoid blocking IPv6 AAAA queries
-uci -q set firewall.@defaults[0].flow_offloading='1'
-uci -q set firewall.@defaults[0].flow_offloading_hw='1'
-uci -q commit firewall
+# Never undo an explicit offload choice on a configuration-preserving upgrade.
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ] &&
+   [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
+	uci -q set firewall.@defaults[0].flow_offloading='1'
+	uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+	uci -q commit firewall
+fi
 if [ "$(uci -q get dhcp.@dnsmasq[0].filter_aaaa)" = "1" ]; then
 	uci -q set dhcp.@dnsmasq[0].filter_aaaa='0'
 	uci -q commit dhcp
