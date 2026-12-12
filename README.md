@@ -14,7 +14,19 @@
 | **G100S-17N3** | 512 / 464 MiB | `zte,g100s-17n3` | `2.0` | [下载 G100S .bin][s-bin] · [安装指南](docs/INSTALL_GUIDE_ZH.md) |
 | **G100P-17N3** | 256 / 213 MiB | `zte,g100p-17n3-256m` | `1.0` | [下载 G100P .bin][p-bin] · [安装指南](docs/G100P_256M_PORT_ZH.md) |
 
-G100P 已通过双板构建和离线检查，本次没有使用 G100P 实机刷写。
+**验证范围**　G100S 已保留配置升级，回读的内核和根文件系统与下载镜像逐项一致。G100P 已通过构建与离线检查，本次未在 G100P 上刷写。两款机型的过渡镜像均已核对分区、LAN1 驱动及加载顺序，未实机启动过渡环境。
+
+<details>
+<summary>查看 v1.3.0 两个升级镜像的 SHA-256</summary>
+
+| 文件 | SHA-256 |
+| --- | --- |
+| G100S 464M | `b43a82f191f0717096094c9cf763397ab595b5d3ea5035f9fa3b3bd91a75a53a` |
+| G100P 256M | `e183a8f59c832f6eeaeb5479a15f5718e90aef27d3da83f1768fb243d49471de` |
+
+镜像中的系统修订号为 `r0-2d4aebd4`。对应的[固件源码](https://github.com/Heroicus/ZWRT-G100S-17N3/commit/2d4aebd4b76e335cf79f1ac1a662dd7056d7dbdf)与发布分支的差异仅涉及文档和软件源。过渡镜像与工具的校验值见[完整清单][sums]。
+
+</details>
 
 已经运行 OpenWrt 或 iStoreOS 的用户，可以在设备上只读核对下列信息。
 
