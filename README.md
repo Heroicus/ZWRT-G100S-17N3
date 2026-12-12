@@ -1,13 +1,13 @@
-# iStoreOS 25.12.6 for ZTE ZXEN G100S-17N3 / G100P-17N3（`v1.2.3`）
+# iStoreOS 25.12.6 for ZTE ZXEN G100S-17N3 / G100P-17N3（`v1.3.0`）
 
 > 基于官方 **[istoreos/istoreos](https://github.com/istoreos/istoreos)**（`25.12.6`）源码构建，平台层随上游 **[fxfall/ZWRT](https://github.com/fxfall/ZWRT)** 演进到 **Linux 7.3.8**，覆盖 **464 MiB（G100S-17N3）** 与 **256 MiB（G100P-17N3）** 两套 NAND 布局。
 >
-> 关键能力：**ZX279201 伴生 2.5G 口 NPU 硬件卸载**、**Wi-Fi D-15 PPU 快速路径（含 STA 硬件表 glue）**、**0x0703 tag 帧 IDM 硬件校验和**、**PON v4 零锁共享内存遥测**、一机一码 **MT7993/MT7996 射频校准**、**802.11r/k/v + `usteer` 漫游**、**FTTR 下行光口遥测**、**零 ABI 漂移签名 `kmod` 源**、`ss` 可用的 **INET_DIAG**。
+> 关键能力：**ZX279201 伴生 2.5G 口 NPU 硬件卸载**、**Wi-Fi D-16 下行硬件转发和 D-15 回退**、**0x0703 tag 帧 IDM 硬件校验和**、**PON v4 零锁共享内存遥测**、一机一码 **MT7993/MT7996 射频校准**、**802.11r/k/v + `usteer` 漫游**、**FTTR 下行光口遥测**、**零 ABI 漂移签名 `kmod` 源**、`ss` 可用的 **INET_DIAG**。
 
 ### 快速入口
 
-- 📦 **最新固件**：👉 **[Releases / v1.2.3](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v1.2.3)**
-- 🧩 **签名 `kmod` 源（零 ABI 漂移）**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.2.3/packages.adb`
+- 📦 **最新固件**：👉 **[Releases](https://github.com/Heroicus/ZWRT-G100S-17N3/releases)**
+- 🧩 **签名 `kmod` 源（零 ABI 漂移）**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb`
 - 📖 **刷机 / 上网配置 / 救砖**：[docs/INSTALL_GUIDE_ZH.md](docs/INSTALL_GUIDE_ZH.md)
 - 💾 **256M 缩水版专用移植与刷机**：[docs/G100P_256M_PORT_ZH.md](docs/G100P_256M_PORT_ZH.md)
 - 📡 **Wi-Fi 7 MLO / 802.11r/k/v / 802.11s Mesh**：[docs/WIFI7_MLO_MESH_GUIDE_ZH.md](docs/WIFI7_MLO_MESH_GUIDE_ZH.md)
@@ -30,7 +30,8 @@
 
 | 版本 | 要点 |
 | --- | --- |
-| `v1.2.3`（当前） | **修正 Wi-Fi D-15 STA glue 挂点**：mt7996 用自己的 `mt7996_sta_state()`，原先挂 `mt76_sta_state()` 是死代码；现按 `mt7996_sta_state()` 的 AUTHORIZE / NOTEXIST 写入 deflink wcid |
+| `v1.3.0` | 双版补齐 ZX279201 驱动，支持 D-16 下行、MRU 与 MLO 两个独立开关。光猫模块分开显示加载配置、运行状态和可用性 |
+| `v1.2.3` | **修正 Wi-Fi D-15 STA glue 挂点**：mt7996 用自己的 `mt7996_sta_state()`，原先挂 `mt76_sta_state()` 是死代码；现按 `mt7996_sta_state()` 的 AUTHORIZE / NOTEXIST 写入 deflink wcid |
 | `v1.2.2` | 开启 `CONFIG_INET_DIAG`（`=m`）并内置 `kmod-inet-diag`；首次引入 Wi-Fi D-15 STA glue（挂点有误，已由 v1.2.3 修正）；`kmod` 源指向 v1.2.2 |
 | `v1.2.0` | 平台升级 **Linux 7.3.8**（并入 fxfall/ZWRT 平台层与 PR #2）：修复 2.5G 伴生口 NPU 卸载被 PPU 微码丢弃（SDT0 行缺 UNI57 → drop reason 31）；带 0x0703 tag 帧改走 IDM 硬件校验和；新增 256M 板型 |
 
@@ -45,17 +46,13 @@
 - **实测**（上游 G100P-17N3，2000M PPPoE，2.5G lan1）：软件 flowtable 0.5–1.2 Gbit/s（softirq 78–90%）→ 硬件卸载 **1.9–2.1 Gbit/s**（CPU ≥90% idle）。
 - **开关**：`/sys/module/npu/parameters/companion_hw_offload`（默认 `1`，写 `0` 回软件 flowtable）。
 
-### Wi-Fi D-15 快速路径
+### Wi-Fi 硬件转发
 
-本板无硬件 WOE ASIC（`woe_present=0`），Wi-Fi 走 PPU D-15 软件加速：
+G100S 464M 和 G100P 256M 的目标配置加载 `mt7996e zte_woe_en=1`。D-16 让符合条件的下行流量直接进入 Wi-Fi 发送环，主机维护完成事件。单链路 AP 仅在终端授权成功后登记硬件表。MLD 及多链路终端保留常规协议栈，避免把多链路映射到单个 WCID。
 
-- `wifi_d15_en`（默认 `1`）：绑定 WLAN 网口为 vport（`phy0.x-ap0` → vport 16/17）；
-- D-15a 下行 / D-15b 上行由 PPU 完成，**前提是 L2 桥卸载已 arm**（`/sys/kernel/debug/zx279133-l2br` 的 `ppu_armed=1`）；
-- **STA 硬件表 glue**（`0172` 补丁，挂 `mt7996_sta_state()`）：`zte_wltbl_sta_update()` 原先零调用者，导致 STA 表永远为空、帧被吞而不回吐（表现为「有信号连不上」）。现由 `mt7996_sta_state()` 在 AUTHORIZE 增加、NOTEXIST 移除（deflink wcid），`symbol_get` 弱耦合，非 ZTE 目标编译为空气。
-- **验证**：`cat /sys/kernel/debug/zx279133_wifi` → `mode=idm-direct-d15`、`stas≥1`、打流时 `up_ppu_pkts`/`dn_xmit_pkts` 增长、`up_punt_pkts≈0`。
-- **回滚**：`echo 0 > /sys/module/npu/parameters/wifi_d15_en`（立即回软件转发）。
-
-> 说明：无硬件 WOE 时 `wmm_qos` 字段恒为 0，属正常现象（`wmm_en = woe_hw && wmm_qos`）。
+- 进入 **光猫模块 → 硬件加速** 查看防火墙流表、硬件连接数、LAN1 实际速率、D-15 / D-16 和两个频段的回收计数。读取失败时页面提示不可用。启用状态、发送完成和客户端收包是不同指标。
+- 需要回退时，通过有线连接将 `/etc/modules.d/mt7996e` 中的 `zte_woe_en=1` 改为 `zte_woe_en=0`，保留其他参数并重启。不要混装不同构建的 mt76 模块。
+- [Wi-Fi 7 开关说明](docs/WIFI7_SWITCHES_ZH.md) · [实机转发测试](docs/G100_WIFI_VALIDATION_ZH.md) · [光猫模块对照](docs/PON_VALIDATION_ZH.md)
 
 ### 其它数据面
 
@@ -68,7 +65,7 @@
 | 模块 | 说明 |
 | --- | --- |
 | **系统底座** | iStoreOS `25.12.6` + Linux `7.3.8`，简体中文，Argon + QuickStart + iStore 应用商店 |
-| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥（签名身份 `56b9ce03…b680f12f2c`，全程未换），默认接入 `gh-pages/kmods/<版本>/packages.adb`；`apk update && apk add kmod-*` 直接可用，vermagic 与内核严格一致 |
+| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥（正式构建要求公钥指纹 `56b9ce03…b680f12f2c`），默认接入 `gh-pages/kmods/<版本>/packages.adb`；`apk update && apk add kmod-*` 直接可用，vermagic 与内核严格一致 |
 | **一机一码射频校准** | 开机用 `11-mt76-caldata` 只读挂载原厂 `/dev/mtd4`（JFFS2），提取每台独有的 `/caldata` 与 `/paramtag` 出厂 Wi-Fi MAC，失败自动回退内置 ROM 表 |
 | **指示灯与按键** | `PCA9535 @ 0x21` 全量映射（`green:wlan` 经 `phy0radio` 联控 2.4G+5G；暴露 `olt`/`vpn`/`usb`/`lan1/2/3/5`），`Reset`/`WLAN` 加 60 ms 防抖；锁死 `PCA9535 @ 0x22`（保护供电轨） |
 | **内存固化优化** | `nf_conntrack_max=32768`、`vm.vfs_cache_pressure=120`、`quickstart` `GOGC=35 GOMEMLIMIT=18MiB`、192 MiB `zstd` ZRAM、`schedutil`（500–1000 MHz）；新装未配置时可选停用空闲 NAS/WebTTY |
@@ -77,7 +74,7 @@
 | **FTTR 下行光口遥测** | 识别板载 `ZX279201` Mini-OLT 与 `UX3326S @ i2c-1 0x60`；默认锁死 1490 nm 下行激光（`npu.zx279201_fttr_ctrl_en=0`），支持读取 `mtd3/bob_ux3326s.bin` 校准 |
 | **原子防砖升级** | `zte_g100s_do_upgrade()`：先写 UBI 根文件系统，确认成功后按坏块安全方式擦 `mtd7`，并逐字节 SHA-256 回读校验 |
 
-### 真机验收（G100S-17N3）
+### 历史版本真机验收（G100S-17N3）
 
 | 项目 | 结果 |
 | --- | --- |
@@ -91,7 +88,7 @@
 
 > 升级提示：从通用 MAC 旧固件保留配置升级后 BSSID 变化，终端重连一次即可；若 `/etc/sysupgrade.conf` 手动保留过 `mt7990_eeprom*.bin`，请删除该行再升级，避免覆盖本机校准。
 
-## `v1.2.3` 发布文件清单
+## `v1.3.0` 发布文件清单
 
 **G100S-17N3（464M，compat 2.0）**
 
@@ -148,15 +145,15 @@ openssl ec -in private-key.pem -pubout -out public-key.pem
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 
-# 464M（G100S-17N3）
-cp configs/g100s-17n3-istoreos-25.12.defconfig .config
-make defconfig && make download -j$(nproc) && make -j$(nproc)
-./tools/g100s-17n3/build-rescue-itb.sh
-
-# 256M（G100P-17N3）
-cp configs/g100p-17n3-256m-istoreos-25.12.defconfig .config
-make defconfig && make -j$(nproc)
-G100_VARIANT=256m ./tools/g100s-17n3/build-rescue-itb.sh
+# 两个目标共用一次内核编译。请先安装与工作流一致的 Go 工具链。
+work=$(mktemp -d)
+printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$(go env GOROOT)" > "$work/go.config"
+tools/g100s-17n3/prepare-dual-profile.sh "$work/dual.config" "$work/go.config"
+cp "$work/dual.config" .config
+make defconfig && make download -j4 && make -j4
+fingerprint=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
+tools/g100s-17n3/stage-dual-release.sh "$work/result" "$fingerprint"
+# 本地自签包只供验证，不能替代 GitHub 正式签名源。
 ```
 
 > **零 ABI 漂移注意**：不要开启 `CONFIG_ALL_KMODS=y`（会改变 `struct net_device` 布局）。改动任何内核/`kmod` 选项后，先清理 `build_dir/target-aarch64_cortex-a53_musl/linux-zte_zx279133` 与旧 `kmod-*.apk`，再做单次完整编译。
@@ -168,5 +165,5 @@ G100_VARIANT=256m ./tools/g100s-17n3/build-rescue-itb.sh
 ## 致谢与许可
 
 - 基于 [iStoreOS](https://github.com/istoreos/istoreos)（`istoreos-25.12`）与 [OpenWrt](https://openwrt.org/) 构建。
-- ZX279133 平台适配源自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)；2.5G 伴生口 NPU 卸载与 256M 移植由 [Allen-1002](https://github.com/Allen-1002)（PR #2）贡献。
+- ZX279133 平台适配源自 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)；2.5G 伴生口 NPU 卸载、256M 移植和 D-15 修复由 [Allen-1002](https://github.com/Allen-1002)（PR #2 和 #3）贡献。
 - 遵循 `GPL-2.0-only` 及各上游组件许可。

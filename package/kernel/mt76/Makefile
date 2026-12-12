@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=3
+PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),4,3)
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -31,6 +31,16 @@ STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backpor
 
 include $(INCLUDE_DIR)/kernel.mk
 include $(INCLUDE_DIR)/package.mk
+
+# Keep the ZTE queue layout and npu imports local to ZX279133.
+ifeq ($(CONFIG_TARGET_zte_zx279133),y)
+  define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/woe/patches,woe/)
+	$(CP) $(CURDIR)/woe/zte_woe.[ch] $(CURDIR)/woe/zte_mru.c $(PKG_BUILD_DIR)/mt7996/
+  endef
+endif
+
 include $(INCLUDE_DIR)/cmake.mk
 
 CMAKE_SOURCE_DIR:=$(PKG_BUILD_DIR)/tools
@@ -320,9 +330,13 @@ define KernelPackage/mt7996e
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT7996E wireless driver
   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +@DRIVER_11AX_SUPPORT \
-  	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT
+	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT +TARGET_zte_zx279133:kmod-zte-npu
   FILES:= $(PKG_BUILD_DIR)/mt7996/mt7996e.ko
   AUTOLOAD:=$(call AutoProbe,mt7996e)
+  MODPARAMS.mt7996e:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) \
+	$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) \
+	$(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) \
+	$(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m)),zte_woe_en=1)
 endef
 
 define KernelPackage/mt7990-firmware

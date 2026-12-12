@@ -7,7 +7,7 @@ LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-zte-pon
 PKG_VERSION:=4.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 include $(TOPDIR)/feeds/luci/luci.mk

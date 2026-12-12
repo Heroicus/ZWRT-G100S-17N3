@@ -1,0 +1,408 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# shellcheck shell=busybox
+# One opt-in, separately named two-link AP. Never modify existing radios/BSSes.
+umask 077
+export LC_ALL=C
+exec 2>/dev/null
+cfg=/etc/config/wireless
+state=/var/run/zte-wifi7
+section=zte_wifi7_mlo
+ifname=zte-mld0
+owner=zte-wifi7-v1
+managed=false
+configured=false
+active=false
+pending=false
+supported=false
+links=0
+ssid=
+reason=
+last_error=
+work=
+changed=0
+
+escape() {
+	printf '%s' "$1" | awk '{
+		gsub(/[[:cntrl:]]/, "?")
+		for (i=1; i<=length($0); i++) {
+			c=substr($0,i,1)
+			if (c=="\"" || c=="\\") printf "\\"
+			printf "%s",c
+		}
+	}'
+}
+
+reply() {
+	local ok=true
+	[ -z "$1" ] || ok=false
+	printf '{"ok":%s,"error":"%s","mlo":{"supported":%s,"configured":%s,"managed":%s,"active":%s,"links":%s,"pending":%s,"ssid":"%s","reason":"%s","last_error":"%s"}}\n' \
+		"$ok" "$1" "$supported" "$configured" "$managed" "$active" "$links" "$pending" \
+		"$(escape "$ssid")" "$reason" "$last_error"
+}
+
+# A distinct package name keeps /tmp/.uci/wireless out of the private cursor.
+conf() {
+	uci -q -s -X -c "$work" -C "$work/overrides" -t "$work/delta" "$@"
+}
+get() { conf get "snapshot.$1"; }
+
+enabled() {
+	case "$(get "$1.disabled")" in ''|0|off|no|false) return 0;; esac
+	return 1
+}
+
+staged() {
+	local f
+	for f in /tmp/.uci/* /var/run/rpcd/uci-*/* /var/run/rpcd/snapshot-files/* /var/run/uci/wireless; do
+		[ ! -s "$f" ] || return 0
+	done
+	return 1
+}
+
+# iw 6.17: "MLD with links:", "- link ID 0 link addr ...", "channel ... (2412 MHz)".
+# A plain AP, two address records, or two links on the same band are insufficient.
+runtime() {
+	links=0
+	active=false
+	[ "$managed" = true ] || return 0
+	links=$(iw dev "$ifname" info | awk '
+		$1=="type" { ap=($2=="AP") }
+		$1=="MLD" && $2=="with" && $3=="links:" { mld=1 }
+		$1=="-" && $2=="link" { id=($3=="ID" && $4~/^[0-9]+$/ ? $4 : ""); next }
+		mld && $1=="channel" && id!="" {
+			f=substr($3,2)+0
+			if (f>=2400 && f<2500) low[id]=1
+			if (f>=4900 && f<5925) high[id]=1
+		}
+		END {
+			n=0
+			if (ap && mld) {
+				for (a in low) { n=1; for (b in high) if (a!=b) n=2 }
+				if (!n) for (b in high) n=1
+			}
+			print n
+		}')
+	[ "$links" = 2 ] && [ "$configured" = true ] && active=true
+	return 0
+}
+
+# Only record interface names and bands. Do not log iw dumps, MACs, SSIDs or secrets.
+existing_aps() {
+	iw dev | awk -v own="$ifname" '
+		$1=="Interface" { name=$2; ap=0 }
+		$1=="type" { ap=($2=="AP") }
+		$1=="channel" && ap && name!=own {
+			f=substr($3,2)+0
+			if (f>=2400 && f<2500) print name,2
+			if (f>=4900 && f<5925) print name,5
+		}' | sort -u
+}
+
+preflight() {
+	local dev list band path2 path5 idx2 idx5 ap devices enc key ssid5 occupied=0
+	list=$(conf show snapshot | sed -n 's/^snapshot\.\([A-Za-z0-9_]*\)=wifi-iface$/\1/p')
+	if get "$section" >/dev/null; then
+		if [ "$(get "$section")" != wifi-iface ] || [ "$(get "$section.zte_owner")" != "$owner" ] ||
+		   [ "$(get "$section.ifname")" != "$ifname" ] || [ "$(get "$section.mode")" != ap ] ||
+		   [ "$(get "$section.mlo")" != 1 ]; then
+			reason='专用配置名称已被占用，未修改现有接口'
+			return
+		fi
+		managed=true
+		enabled "$section" && configured=true
+		ssid=$(get "$section.ssid")
+		runtime
+		supported=true
+		[ "$active" = true ] || reason='已有专用配置，尚未确认双频链路'
+		if [ "$configured" = false ]; then
+			reason='专用接口已被手动停用，请先通过 zte-wifi7 set-mlo 0 移除该接口'
+		fi
+		return
+	fi
+	if ! command -v iw >/dev/null || ! command -v wifi >/dev/null ||
+	   ! ubus -v list hostapd | grep -q '"mld_set"'; then
+		reason='无线服务尚未提供 MLD 接口，请先检查双频热点和 hostapd'
+		return
+	fi
+	if iw dev "$ifname" info >/dev/null || [ -e "/sys/class/net/$ifname" ]; then
+		reason='专用接口名已被占用，未修改现有接口'
+		return
+	fi
+	for dev in $(conf show snapshot | sed -n 's/^snapshot\.\([A-Za-z0-9_]*\)=wifi-device$/\1/p'); do
+		enabled "$dev" || continue
+		[ "$(get "$dev.type")" = mac80211 ] || continue
+		band=$(get "$dev.band")
+		case "$(get "$dev.htmode")" in EHT20|EHT40|EHT80|EHT160|EHT320) ;; *) continue;; esac
+		case "$band" in
+			2g) [ -z "$low" ] || { reason='检测到多个 2.4 GHz 射频，无法安全选择'; return; }; low=$dev;;
+			5g) [ -z "$high" ] || { reason='检测到多个 5 GHz 射频，无法安全选择'; return; }; high=$dev;;
+		esac
+	done
+	if [ -z "$low" ] || [ -z "$high" ]; then
+		reason='请先开启 2.4 GHz 和 5 GHz，并将两路均设为 802.11be（EHT）'
+		return
+	fi
+	path2=$(get "$low.path" || get "$low.phy")
+	path5=$(get "$high.path" || get "$high.phy")
+	idx2=$(get "$low.radio")
+	idx5=$(get "$high.radio")
+	if [ -z "$path2" ] || [ "$path2" != "$path5" ] ||
+	   ! { [ "$idx2:$idx5" = 0:1 ] || [ "$idx2:$idx5" = 1:0 ]; }; then
+		reason='两路射频需要位于同一无线设备，且 radio 编号应分别为 0 和 1'
+		return
+	fi
+	for ap in $list; do
+		devices=$(get "$ap.device")
+		case "$(get "$ap.mlo")" in 1|true|on|yes) occupied=1;; esac
+		case "$devices" in *' '*) occupied=1;; esac
+		if [ "$occupied" = 1 ] || [ "$(get "$ap.ifname")" = "$ifname" ]; then
+			reason='检测到自建多链路配置或同名接口，已保留原配置'
+			return
+		fi
+		[ "$devices" = "$high" ] && enabled "$ap" && [ "$(get "$ap.mode")" = ap ] || continue
+		[ "$(get "$ap.network")" = lan ] || continue
+		case "$(get "$ap.isolate")" in ''|0|false|off|no) ;; *) continue;; esac
+		enc=$(get "$ap.encryption")
+		case "${enc%%+*}" in sae|sae-mixed|sae-compat|psk3|psk3-mixed) ;; *) continue;; esac
+		[ -z "$source_ap" ] || { reason='检测到多个可用的 5 GHz 主热点，未自动选择口令'; return; }
+		source_ap=$ap
+	done
+	if [ -z "$source_ap" ]; then
+		reason='需要启用接入 LAN 的 5 GHz WPA3-SAE 或 WPA2/WPA3 混合热点'
+		return
+	fi
+	key=$(get "$source_ap.key")
+	ssid5=$(get "$source_ap.ssid")
+	if [ "${#key}" -lt 8 ] || [ "${#key}" -gt 63 ] || [ -z "$ssid5" ] ||
+	   printf '%s' "$key$ssid5" | grep -q '[[:cntrl:]]' ||
+	   [ "$(get "$source_ap.key" | wc -l)" -ne 1 ] || [ "$(get "$source_ap.ssid" | wc -l)" -ne 1 ] ||
+	   [ -n "$(get "$source_ap.sae_password_file")" ] || [ -n "$(get "$source_ap.wpa_psk_file")" ]; then
+		reason='5 GHz 热点没有可直接复用的 SSID 或 8 至 63 字节共享口令'
+		return
+	fi
+	ssid="$ssid5-MLO"
+	[ "${#ssid}" -le 32 ] || ssid='ZX-WiFi7-MLO'
+	for ap in $list; do
+		if [ "$(get "$ap.ssid")" = "$ssid" ]; then
+			reason='派生的 MLO 热点名称已存在，未覆盖原热点'
+			return
+		fi
+	done
+	# Only the UCI-quoted value enters the generated file, never a process argument.
+	quoted_key=$(conf show "snapshot.$source_ap.key") || { reason='无法读取热点口令'; return; }
+	quoted_key=${quoted_key#*=}
+	supported=true
+}
+
+prepare() {
+	low='' high='' quoted_key='' source_ap=''
+	if [ ! -f "$cfg" ] || [ -L "$cfg" ] || ! cp "$cfg" "$work/snapshot" ||
+	   ! conf show snapshot >/dev/null; then
+		reason='无线配置不可读取或格式异常'
+		return
+	fi
+	preflight
+	if staged; then
+		supported=false
+		reason='请先应用或撤销其他待提交的 UCI 配置'
+	fi
+}
+
+# wireless.uc copies macaddr to the MLD before overriding each BSS with
+# radio_macaddr[index(device)]. Reserve all three before hostapd cold-starts.
+allocate_addresses() {
+	local seed digest path
+	seed=$({
+		get "$source_ap.macaddr"
+		for path in /sys/class/ieee80211/phy*/macaddress /sys/class/net/eth*/address /sys/class/net/*/address; do
+			[ ! -r "$path" ] || cat "$path"
+		done
+	} | awk 'length($0)==17 && $0 ~ /^[[:xdigit:]:]+$/ && $0!="00:00:00:00:00:00" { print tolower($0); exit }')
+	[ -n "$seed" ] || return 1
+	digest=$(printf '%s:%s' "$owner" "$seed" | sha256sum) || return 1
+	{
+		printf '%s\n' "$digest"
+		conf show snapshot | sed -nE '/\.(radio_macaddr|macaddr_base|macaddr|bssid)=/p'
+		for path in /sys/class/net/*/address /sys/class/ieee80211/phy*/macaddress /sys/class/ieee80211/phy*/addresses; do
+			[ ! -r "$path" ] || cat "$path"
+		done
+		iw dev | awk '$1=="addr" || ($1=="-" && $2=="link")'
+	} | awk '
+		NR==1 {
+			if (length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/) exit 1
+			prefix="02"
+			for (i=1;i<=8;i+=2) prefix=prefix ":" substr($1,i,2)
+			next
+		}
+		{
+			gsub(/-/,":")
+			gsub(/[^[:xdigit:]:]/," ")
+			for (i=1;i<=NF;i++) if (length($i)==17) used[tolower($i)]=1
+		}
+		END {
+			if (length(prefix)!=14) exit 1
+			for (i=0;i<256 && count<3;i++) {
+				addr=sprintf("%s:%02x",prefix,i)
+				if (!used[addr]) { print addr; count++ }
+			}
+			if (count!=3) exit 1
+		}' > "$work/addresses" || return 1
+	{
+		IFS= read -r mld_addr && IFS= read -r low_addr && IFS= read -r high_addr
+	} < "$work/addresses"
+}
+
+make_candidate() {
+	if [ "$1" = 1 ]; then
+		local quoted_ssid
+		allocate_addresses || { failure='无法分配独立的 MLO 与链路地址，未更改配置'; return 1; }
+		quoted_ssid=$(printf '%s' "$ssid" | sed "s/'/'\\\\''/g") || return 1
+		[ -z "$(tail -c 1 "$work/snapshot")" ] || printf '\n' >> "$work/snapshot" || return 1
+		cat >> "$work/snapshot" <<EOF || return 1
+# BEGIN zte-wifi7-v1
+config wifi-iface '$section'
+	option zte_owner '$owner'
+	option ifname '$ifname'
+	list device '$low'
+	list device '$high'
+	option macaddr '$mld_addr'
+	list radio_macaddr '$low_addr'
+	list radio_macaddr '$high_addr'
+	option mode 'ap'
+	option network 'lan'
+	option mlo '1'
+	option ssid '$quoted_ssid'
+	option encryption 'sae'
+	option key $quoted_key
+	option ieee80211w '2'
+	option ieee80211r '0'
+	option gcmp256 '1'
+	option sae_ext_key '1'
+	option disabled '0'
+# END zte-wifi7-v1
+EOF
+		[ "$(get "$section.device")" = "$low $high" ] &&
+			[ "$(get "$section.macaddr")" = "$mld_addr" ] &&
+			[ "$(get "$section.radio_macaddr")" = "$low_addr $high_addr" ] &&
+			[ "$(get "$section.ssid")" = "$ssid" ] &&
+			[ "$(get "$section.key")" = "$(get "$source_ap.key")" ] || return 1
+	else
+		conf delete "snapshot.$section" && conf commit snapshot || return 1
+		if get "$section" >/dev/null; then return 1; fi
+		# Keep comments and whitespace when still present. Trust the filtered
+		# copy only if libuci sees exactly the same data as deleting our section.
+		if sed '/^# BEGIN zte-wifi7-v1$/,/^# END zte-wifi7-v1$/d' "$work/original" > "$work/preserved" &&
+		   conf -N export preserved > "$work/check" &&
+		   sed '1s/^package preserved$/package snapshot/' "$work/check" > "$work/check.normal" &&
+		   conf -N export snapshot > "$work/check.uci" && cmp -s "$work/check.normal" "$work/check.uci"; then
+			mv -f "$work/preserved" "$work/snapshot" || return 1
+		fi
+	fi
+	conf show snapshot >/dev/null
+}
+
+install_file() {
+	local tmp
+	tmp=$(mktemp "${cfg%/*}/.zte-wifi7.XXXXXX") || return 1
+	if cat "$1" > "$tmp" && cmp -s "$cfg" "$2" && mv -f "$tmp" "$cfg"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
+check_running() {
+	local attempts="$2"
+	while [ "$attempts" -gt 0 ]; do
+		if [ "$1" = 1 ]; then
+			managed=true configured=true
+			runtime
+			[ "$active" = true ]
+		else
+			! iw dev "$ifname" info >/dev/null && [ ! -e "/sys/class/net/$ifname" ]
+		fi && {
+			existing_aps > "$work/after"
+			awk 'NR==FNR { up[$0]=1; next } !($0 in up) {exit 1}' "$work/after" "$work/before" &&
+				{ [ ! -s "$work/before" ] || [ -s "$work/after" ]; } && return 0
+		}
+		sleep 1
+		attempts=$((attempts - 1))
+	done
+	return 1
+}
+
+finish() {
+	trap - EXIT HUP INT TERM
+	if [ "$changed" = 1 ]; then
+		if install_file "$work/original" "$work/snapshot"; then
+			if wifi reload && check_running "$previous" 10; then
+				failure='未确认无线变更生效，已恢复原配置'
+			else
+				failure='已恢复原配置，但无线运行状态尚未恢复，请通过有线连接检查'
+			fi
+		else
+			failure='无线配置被并发修改或恢复失败，未覆盖新配置，请人工检查'
+		fi
+	fi
+	printf '%s\n' "$failure" > "$state/result.new" && mv -f "$state/result.new" "$state/result"
+	rm -rf "$work"
+}
+
+apply() {
+	failure='无线配置准备失败，未应用变更'
+	trap finish EXIT
+	trap 'exit 1' INT TERM
+	trap '' HUP
+	if ! command -v iw >/dev/null || ! command -v wifi >/dev/null; then
+		failure='缺少无线状态或重载工具，未应用配置'
+		exit 1
+	fi
+	existing_aps > "$work/before"
+	if [ "$1" = 1 ] && { ! grep -q ' 2$' "$work/before" || ! grep -q ' 5$' "$work/before"; }; then
+		failure='请先确认现有 2.4 GHz 和 5 GHz 热点均在运行'
+		exit 1
+	fi
+	cp "$work/snapshot" "$work/original" && make_candidate "$1" || exit 1
+	if staged || ! install_file "$work/snapshot" "$work/original"; then
+		failure='检测到暂存或并发变更，未应用无线配置'
+		exit 1
+	fi
+	changed=1
+	wifi reload && check_running "$1" 25 && cmp -s "$cfg" "$work/snapshot" || exit 1
+	changed=0
+	failure=
+}
+
+mkdir -p "$state" || { reply '无法建立运行状态目录'; exit 0; }
+command -v flock >/dev/null || { reply '缺少无线配置锁工具'; exit 0; }
+exec 9>"$state/lock"
+if ! flock -n 9; then pending=true; fi
+work=$(mktemp -d /tmp/zte-wifi7.XXXXXX) || { reply '无法创建私有工作目录'; exit 0; }
+mkdir "$work/delta" "$work/overrides" || { rmdir "$work/delta" "$work/overrides" "$work"; reply '无法建立暂存区'; exit 0; }
+prepare
+if [ "$pending" = false ] && [ -s "$state/result" ]; then
+	IFS= read -r last_error < "$state/result"
+fi
+case "$1:$#:${2:-}" in
+	status:1:) reply '';;
+	set-mlo:2:0|set-mlo:2:1)
+		if [ "$pending" = true ]; then
+			reply '已有无线操作正在处理'
+		elif [ "$supported" != true ]; then
+			reply "$reason"
+		elif [ "$2" = 1 ] && [ "$managed" = true ]; then
+			if [ "$active" = true ]; then reply ''; else reply "$reason"; fi
+		elif [ "$2" = 0 ] && [ "$managed" != true ]; then
+			reply ''
+		else
+			previous=0
+			[ "$configured" = true ] && previous=1
+			pending=true last_error=
+			( apply "$2" ) </dev/null >/dev/null 2>&1 &
+			reply ''
+			exit 0
+		fi;;
+	*) reply '参数无效';;
+esac
+rm -rf "$work"

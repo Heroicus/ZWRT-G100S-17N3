@@ -8,6 +8,7 @@
  *   - Physical link/carrier changes: 0 ms instant wakeup via NETLINK_ROUTE
  */
 #include "zte_pond.h"
+#include "zte_epon_fec.h"
 #include "ux3326s_fttr.h"
 #include "zte_pon_shm.h"
 
@@ -275,9 +276,9 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 	st->npu_flow_offload_hw = eng->fw_flow_hw;
 	st->npu_fullcone = eng->fw_fullcone;
 	st->npu_fullcone_active = (eng->fw_fullcone > 0U &&
-		shm_read_i32("/sys/module/nft_fullcone/refcnt", 0) > 0) ? 1U :
-		(eng->fw_fullcone > 0U ? 1U : 0U);
+		shm_read_i32("/sys/module/nft_fullcone/refcnt", 0) > 0) ? 1U : 0U;
 
+	st->npu_ready = 0U;
 	if (shm_read_line(ETH_SYS_DIR "/offload_info", buf, sizeof(buf))) {
 		if (shm_extract_kv_token(buf, "ready", tok, sizeof(tok)))
 			st->npu_ready = (uint8_t)(atoi(tok) != 0);
@@ -292,19 +293,10 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 		if (shm_extract_kv_token(buf, "seddr_mb", tok, sizeof(tok)))
 			st->npu_seddr_mb = (uint32_t)strtoul(tok, NULL, 10);
 	}
-	if (shm_read_line(ETH_SYS_DIR "/zx279201_status", buf, sizeof(buf))) {
-		if (shm_extract_kv_token(buf, "ready", tok, sizeof(tok)))
-			st->npu_zx201_ready = (uint8_t)(atoi(tok) != 0);
-		if (shm_extract_kv_token(buf, "chip_id", tok, sizeof(tok)))
-			snprintf(st->npu_zx201_id, sizeof(st->npu_zx201_id), "%s", tok);
-		if (shm_extract_kv_token(buf, "xmac2_10g_link", tok, sizeof(tok)))
-			st->npu_zx201_10g_link = (uint8_t)(atoi(tok) != 0);
-		if (shm_extract_kv_token(buf, "xmac3_phy_link", tok, sizeof(tok)))
-			st->npu_zx201_phy_link = (uint8_t)(atoi(tok) != 0);
-	}
 	(void)shm_read_line(ETH_SYS_DIR "/wan_ports", st->npu_wan_ports,
 			    sizeof(st->npu_wan_ports));
 
+	st->npu_zcam_used = 0U;
 	if (shm_read_line(FLOW_DBG_PATH, buf, sizeof(buf))) {
 		const char *zp = strstr(buf, "zcam_used");
 		if (zp) {
@@ -321,10 +313,9 @@ static void shm_sample_npu_and_system(struct zte_pond_shm_engine *eng,
 
 	st->npu_conntrack_total = (uint32_t)shm_read_u64(
 		"/proc/sys/net/netfilter/nf_conntrack_count", 0ULL);
-	if (st->npu_zcam_used > 0U) {
-		st->npu_conntrack_offload = st->npu_zcam_used;
-	} else if (do_slow) {
+	if (do_slow) {
 		FILE *cfp = fopen("/proc/net/nf_conntrack", "r");
+		st->npu_conntrack_offload = 0U;
 		if (cfp) {
 			uint32_t off_cnt = 0U, lines = 0U;
 			char cline[384];
@@ -484,6 +475,111 @@ static void shm_sample_ports(struct zte_pond_shm_engine *eng,
 	}
 }
 
+/* The SPI driver exposes a multi-line snapshot. Its CPU and PHY-side
+ * SerDes links are independent of the copper speed and FTTR optics. */
+static int zx201_bit(const char *buf, const char *key)
+{
+	char token[8];
+
+	if (!shm_extract_kv_token(buf, key, token, sizeof(token)) ||
+	    (token[0] != '0' && token[0] != '1') || token[1])
+		return -1;
+	return token[0] - '0';
+}
+
+static bool zx201_read_links(const char *root, char *buf, size_t size)
+{
+	DIR *dir = opendir(root);
+	struct dirent *entry;
+	bool found = false;
+
+	if (!dir)
+		return false;
+	while (!found && (entry = readdir(dir)) != NULL) {
+		char path[512], compat[256];
+		FILE *fp;
+		size_t n;
+		bool match = false;
+
+		if (strncmp(entry->d_name, "spi", 3) != 0 ||
+		    snprintf(path, sizeof(path), "%s/%s/of_node/compatible",
+			     root, entry->d_name) >= (int)sizeof(path))
+			continue;
+		fp = fopen(path, "r");
+		if (!fp)
+			continue;
+		n = fread(compat, 1, sizeof(compat) - 1, fp);
+		fclose(fp);
+		compat[n] = 0;
+		for (size_t pos = 0; pos < n; pos += strlen(compat + pos) + 1) {
+			if (!strcmp(compat + pos, "zte,zx279201")) {
+				match = true;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/ethernet_links", root, entry->d_name);
+		fp = fopen(path, "r");
+		if (!fp)
+			continue;
+		n = fread(buf, 1, size - 1, fp);
+		found = n > 0 && n < size - 1 && !ferror(fp);
+		buf[n] = 0;
+		fclose(fp);
+	}
+	closedir(dir);
+	return found;
+}
+
+static void shm_sample_zx201(struct zte_pon_shm *st, const char *root, const char *legacy)
+{
+	char buf[512], token[32];
+	struct zte_pon_shm_port *lan = &st->ports[ZTE_ZX201_LAN1_INDEX];
+	int ready, cpu, phy;
+	uint16_t flags = 0;
+
+	st->npu_zx201_id[0] = 0;
+	if (zx201_read_links(root, buf, sizeof(buf))) {
+		int pll = zx201_bit(buf, "cpu_10g_pll_locked");
+		int cdr = zx201_bit(buf, "cpu_10g_cdr_locked");
+		int inner = zx201_bit(buf, "innerport_xmac0_link");
+		int mac = zx201_bit(buf, "rj45_xmac3_link");
+		int base = zx201_bit(buf, "rj45_2500basex_pll_locked");
+
+		flags = ZTE_ZX201_SPI_LINKS;
+		ready = pll >= 0 && cdr >= 0 && inner >= 0 ? 1 : -1;
+		cpu = ready == 1 ? (pll && cdr && inner) : -1;
+		if (mac >= 0 && base >= 0)
+			flags |= ZTE_ZX201_XMAC3_VALID | ((mac && base) ? ZTE_ZX201_XMAC3_UP : 0);
+		phy = zx201_bit(buf, "rj45_link");
+		lan->up = phy == 1;
+		lan->speed_mbps = -1;
+		lan->duplex[0] = 0;
+		if (phy == 1 && shm_extract_kv_token(buf, "rj45_speed_mbps", token, sizeof(token))) {
+			if (!strcmp(token, "10") || !strcmp(token, "100") ||
+			    !strcmp(token, "1000") || !strcmp(token, "2500"))
+				lan->speed_mbps = atoi(token);
+		}
+		if (phy == 1 && shm_extract_kv_token(buf, "rj45_duplex", token, sizeof(token)) &&
+		    (!strcmp(token, "full") || !strcmp(token, "half")))
+			snprintf(lan->duplex, sizeof(lan->duplex), "%.4s", token);
+	} else if (shm_read_line(legacy, buf, sizeof(buf))) {
+		ready = zx201_bit(buf, "ready");
+		cpu = zx201_bit(buf, "xmac2_10g_link");
+		phy = zx201_bit(buf, "xmac3_phy_link");
+		shm_extract_kv_token(buf, "chip_id", st->npu_zx201_id, sizeof(st->npu_zx201_id));
+	} else {
+		ready = cpu = phy = -1;
+	}
+
+	st->npu_zx201_ready = ready == 1;
+	st->npu_zx201_10g_link = cpu == 1;
+	st->npu_zx201_phy_link = phy == 1;
+	st->npu_zx201_flags = flags | (ready >= 0 ? ZTE_ZX201_READY_VALID : 0) |
+		(cpu >= 0 ? ZTE_ZX201_CPU_VALID : 0) | (phy >= 0 ? ZTE_ZX201_PHY_VALID : 0);
+}
+
 static void shm_sample_pon_vlans(const char *base_dev, struct zte_pon_shm *st)
 {
 	DIR *dir;
@@ -620,7 +716,7 @@ static void shm_sample_optical(struct zte_pond_ctx *ctx, struct zte_pon_shm *st,
 		if (tx_x100 > 32000)
 			tx_x100 = 32000;
 
-		st->rx_dbm_ring[st->opt_ring_head] = (int16_t)rx_x100;
+		st->rx_dbm_ring[st->opt_ring_head] = st->rx_los ? ZTE_PON_SHM_DBM_INVALID : (int16_t)rx_x100;
 		st->tx_dbm_ring[st->opt_ring_head] = (int16_t)tx_x100;
 		st->opt_ring_head = (uint16_t)((st->opt_ring_head + 1U) % ZTE_PON_SHM_HIST_LEN);
 		if (st->opt_ring_count < ZTE_PON_SHM_HIST_LEN)
@@ -630,8 +726,7 @@ static void shm_sample_optical(struct zte_pond_ctx *ctx, struct zte_pon_shm *st,
 			snprintf(st->opt_i2c_bus, sizeof(st->opt_i2c_bus), "%d", bus);
 		else if (!st->opt_i2c_bus[0])
 			snprintf(st->opt_i2c_bus, sizeof(st->opt_i2c_bus), "unavailable");
-		if (!st->opt_calib_busy)
-			st->opt_valid_ddm = 0U;
+		st->opt_valid_ddm = 0U;
 	}
 }
 
@@ -842,6 +937,7 @@ void zte_pond_shm_refresh(struct zte_pond_ctx *ctx, uint64_t now_ms, bool force)
 	}
 
 	st->drv_present = have_drv ? 1U : 0U;
+	st->epon_fec_flags = have_drv ? zte_read_epon_fec(ctx->pon_fd, &info) : 0U;
 	st->pon_mode_id = info.pon_mode;
 	st->onu_state_num = info.onu_state;
 	st->initialized = info.initialized ? 1U : 0U;
@@ -999,6 +1095,7 @@ void zte_pond_shm_refresh(struct zte_pond_ctx *ctx, uint64_t now_ms, bool force)
 		shm_sample_fttr(st);
 	shm_sample_npu_and_system(&g_shm_eng, st, do_slow);
 	shm_sample_ports(&g_shm_eng, ctx->cfg.netdev, now_ms, st);
+	shm_sample_zx201(st, "/sys/bus/spi/devices", ETH_SYS_DIR "/zx279201_status");
 	if (do_slow)
 		shm_sample_pon_vlans(ctx->cfg.netdev, st);
 

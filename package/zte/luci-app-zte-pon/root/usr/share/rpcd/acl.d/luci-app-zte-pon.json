@@ -26,6 +26,9 @@
 				]
 			},
 			"file": {
+				"/usr/sbin/zte-pon-mgr capabilities": [
+					"exec"
+				],
 				"/usr/sbin/zte-pon-mgr status-json": [
 					"exec"
 				],

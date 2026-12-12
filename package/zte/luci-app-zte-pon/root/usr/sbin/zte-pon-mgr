@@ -3127,7 +3127,7 @@ case "$cmd" in
 		if [ -S /var/run/zte-pond.sock ] && [ -x /usr/bin/zte-pondctl ]; then
 			exec /usr/bin/zte-pondctl events --after 0
 		fi
-		printf '[]\n'
+		fail 'zte-pond 事件服务不可用'
 		;;
 	status-json)
 		cmd_status_json

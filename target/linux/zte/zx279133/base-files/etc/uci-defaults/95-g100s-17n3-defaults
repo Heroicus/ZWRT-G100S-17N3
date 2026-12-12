@@ -176,13 +176,14 @@ if [ "$(uci -q get system.led_wlan.sysfs)" = "green:wlan" ] && \
 	uci -q commit system
 fi
 
-# Optional signed GitHub Pages kmod feed (commented by default in source-only builds;
-# automatically uncommented & rewritten by the CI release workflow when publishing gh-pages)
-if [ -d /etc/apk/repositories.d ] && [ ! -f /etc/apk/repositories.d/g100s-kmods.list ]; then
-	cat <<'KMOD_EOF' > /etc/apk/repositories.d/g100s-kmods.list
-# ZTE ZXEN G100S-17N3 / G100P-17N3 signed kernel modules (kmods) feed (enable after publishing gh-pages)
-https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.2.3/packages.adb
-KMOD_EOF
+# Update only the published G100 package URL. Preserve custom and disabled feeds.
+feed=/etc/apk/repositories.d/g100s-kmods.list
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v1.3.0/packages.adb
+if [ -d /etc/apk/repositories.d ] && [ ! -e "$feed" ]; then
+	printf '%s\n' '# G100S / G100P signed kernel modules' "$url" > "$feed"
+elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
+     grep -qE '^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
 fi
 
 # Pin MT7993 PCIe Wi-Fi 7 IRQ to CPU1 on boot (keeping Ethernet/PON on CPU0)
