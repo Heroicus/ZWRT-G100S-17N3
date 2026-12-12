@@ -126,8 +126,17 @@ cp "$packages"/kernel-*.apk "$packages"/kmod-*.apk "$feed/"
 compgen -G "$feed/kmod-tun-*.apk" >/dev/null && die "Unexpected kmod-tun"
 (
     cd "$feed"
-    "$apk" mkndx --root "$top" --keys-dir "$work/keys" --allow-untrusted \
-        --sign "$secret" --output packages.adb kernel-*.apk kmod-*.apk
+    # The build system signs its index only. Sign our freshly staged
+    # package copies and verify them before indexing their final sizes.
+    # apk-tools 3.0.5 may sign only the first archive in a multi-file call.
+    for file in kernel-*.apk kmod-*.apk; do
+        "$apk" adbsign --allow-untrusted --keys-dir "$work/keys" \
+            --sign-key "$secret" "$file"
+    done
+    "$apk" verify --keys-dir "$work/keys" kernel-*.apk kmod-*.apk > "$work/verified" ||
+        { grep -v ': OK$' "$work/verified" >&2 || :; die "Untrusted kernel package"; }
+    "$apk" mkndx --root "$top" --keys-dir "$work/keys" \
+        --sign-key "$secret" --output packages.adb kernel-*.apk kmod-*.apk
     "$apk" verify --keys-dir "$work/keys" packages.adb
     "$apk" adbdump --format json packages.adb > "$work/packages.json"
     python3 "$top/scripts/make-index-json.py" -f apk -a aarch64_cortex-a53 - \
@@ -163,7 +172,7 @@ for pkg in zte-npu zte-npu-pon zte-fnoffload zte-zx279201 npu-tun cfg80211 mac80
     [[ ${#files[@]} == 1 && -f ${files[0]} ]] || die "Missing or duplicate kmod-$pkg"
     dest=$work/ex-$pkg
     mkdir "$dest"
-    "$apk" extract --allow-untrusted --destination "$dest" "${files[0]}" >/dev/null
+    "$apk" extract --keys-dir "$work/keys" --destination "$dest" "${files[0]}" >/dev/null
     count=0
     for mod in "$dest/lib/modules/$linux/"*.ko{,.xz,.gz,.zst}; do
         [[ -f $mod ]] || continue

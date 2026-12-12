@@ -378,6 +378,14 @@ def check_feed(directory, apk, key, packages):
         if name == "kernel" or name.startswith("kmod-"):
             require(versions.get(name) == ver, f"Feed vs manifest mismatch: {name}")
     checksums(directory, files)
+    signed = sorted(str(directory / f) for f in files if f.endswith(".apk"))
+    require(signed and set(signed) == {str(p) for p in directory.glob("*.apk")},
+            "Unexpected APK outside the signed index")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "public-key.pem").write_bytes(key)
+        subprocess.run([apk, "verify", "--keys-dir", tmp, *signed], check=True,
+                       stdout=subprocess.DEVNULL)
+    print(f"Verified {len(signed)} individual APK signatures")
 
 
 def main():

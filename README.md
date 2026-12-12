@@ -67,7 +67,7 @@ G100S 464M 和 G100P 256M 的目标配置加载 `mt7996e zte_woe_en=1`。D-16 �
 | 模块 | 说明 |
 | --- | --- |
 | **系统底座** | iStoreOS `25.12.6` + Linux `7.3.8`，简体中文，Argon + QuickStart + iStore 应用商店 |
-| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥（正式构建要求公钥指纹 `56b9ce03…b680f12f2c`），默认接入 `gh-pages/kmods/<版本>/packages.adb`；`apk update && apk add kmod-*` 直接可用，vermagic 与内核严格一致 |
+| **签名 `kmod` 源** | 固件内置 ECDSA P-256 信任公钥。正式构建检查公钥指纹 `56b9ce03…b680f12f2c`，对发布的内核与模块 APK 逐包签名验签，并单独签署和验证 `gh-pages/kmods/<版本>/packages.adb` |
 | **一机一码射频校准** | 开机用 `11-mt76-caldata` 只读挂载原厂 `/dev/mtd4`（JFFS2），提取每台独有的 `/caldata` 与 `/paramtag` 出厂 Wi-Fi MAC，失败自动回退内置 ROM 表 |
 | **指示灯与按键** | `PCA9535 @ 0x21` 全量映射（`green:wlan` 经 `phy0radio` 联控 2.4G+5G；暴露 `olt`/`vpn`/`usb`/`lan1/2/3/5`），`Reset`/`WLAN` 加 60 ms 防抖；锁死 `PCA9535 @ 0x22`（保护供电轨） |
 | **内存固化优化** | `nf_conntrack_max=32768`、`vm.vfs_cache_pressure=120`、`quickstart` `GOGC=35 GOMEMLIMIT=18MiB`、192 MiB `zstd` ZRAM、`schedutil`（500–1000 MHz）；新装未配置时可选停用空闲 NAS/WebTTY |

@@ -205,6 +205,26 @@ class ReleaseTests(unittest.TestCase):
                 VERIFY["check_feed"](self.directory, "apk", b"expected", {})
             self.assertEqual(run.call_args.args[0][:3], ["apk", "verify", "--keys-dir"])
 
+    def test_signed_index_does_not_permit_bad_apk(self):
+        directory = self.directory
+        key = b"test"
+        index = directory / "packages.adb"
+        package = directory / "kernel-7.apk"
+        index.write_bytes(b"index")
+        package.write_bytes(b"invalid")
+        (directory / "public-key.pem").write_bytes(key)
+        (directory / "SHA256SUMS.txt").write_text("".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+            for path in sorted(directory.iterdir())))
+        with patch("subprocess.check_output", return_value=
+                   b'{"packages":[{"name":"kernel","version":"7","file-size":7}]}'), \
+             patch("subprocess.run", side_effect=[None, subprocess.CalledProcessError(1, "apk")]) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                VERIFY["check_feed"](directory, "apk", key, {"kernel": "7"})
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0][-1], str(package))
+            self.assertNotIn("--allow-untrusted", run.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
