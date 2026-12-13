@@ -1,0 +1,20 @@
+1-dev:    size   erasesize  name
+mtd0: 20000000 00040000 "whole flash"
+mtd1: 00380000 00040000 "u-boot"
+mtd2: 00280000 00040000 "others"
+mtd3: 00400000 00040000 "parameter tags"
+mtd4: 00400000 00040000 "wlan"
+mtd5: 00800000 00040000"usercfg"
+mtd6: 02000000 00040000 "framework"
+mtd7: 02000000 00040000 "framework1"
+mtd8: 00600000 00040000 "dbus"
+mtd9: 04000000 00040000 "kernel1"
+mtd10: 04000000 00040000 "kernel2"
+mtd11: 12000000 00040000 "plugin_data"
+mtd12: 03a00000 00040000 "rootfs1"
+mtd13: 04000000 00040000 "rootfs2
+
+
+
+
+console=ttyAMA0,115200n8  patch=9ff70000 earlyprintk=pl011,0x10d0d000 swiotlb=128 vid=10 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=一jffs2 mem=512M;
