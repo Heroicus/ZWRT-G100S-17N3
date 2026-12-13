@@ -1,12 +1,12 @@
-name: Verify and sign pinned local G100 v1.4.1 kernel packages
+name: Verify and sign pinned local G100 v1.4.2 kernel packages
 on:
   workflow_dispatch:
     inputs:
       release_tag:
         type: choice
         required: true
-        options: [v1.4.1]
-        default: v1.4.1
+        options: [v1.4.2]
+        default: v1.4.2
       publish_kmods:
         type: boolean
         required: false
@@ -17,7 +17,7 @@ jobs:
   fetch:
     permissions:
       contents: write
-    if: github.repository == 'Heroicus/ZWRT-G100S-17N3' && github.ref == 'refs/heads/g100-woe-pon' && inputs.release_tag == 'v1.4.1' && !inputs.publish_kmods
+    if: github.repository == 'Heroicus/ZWRT-G100S-17N3' && github.ref == 'refs/heads/g100-woe-pon' && inputs.release_tag == 'v1.4.2' && !inputs.publish_kmods
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -30,8 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/875836692 -H 'Accept: application/octet-stream' > input.tar
-          echo 'fcff2506dac02e4df713d7174f7fabc7b3626111d9e39321d13a51d671c774d7  input.tar'|sha256sum -c -
+          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/875903933 -H 'Accept: application/octet-stream' > input.tar
+          echo 'c3fd4531e8d3a0238323538a20870afbfbf454d1c7e0baead1045f81b5702851  input.tar'|sha256sum -c -
       - name: Transfer the verified input without exposing a signing key to this job
         uses: actions/upload-artifact@v4
         with:
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          echo 'fcff2506dac02e4df713d7174f7fabc7b3626111d9e39321d13a51d671c774d7  input.tar'|sha256sum -c -
+          echo 'c3fd4531e8d3a0238323538a20870afbfbf454d1c7e0baead1045f81b5702851  input.tar'|sha256sum -c -
           mkdir feed apk-src
           tar --no-same-owner -xf input.tar -C feed
           test "$(find feed -type f |wc -l)" = 250
@@ -118,7 +118,7 @@ jobs:
       - name: Upload verified packages only
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-kmods-v1.4.1
+          name: istoreos-g100-kmods-v1.4.2
           path: ${{ runner.temp }}/feed/
           if-no-files-found: error
           compression-level: 0
