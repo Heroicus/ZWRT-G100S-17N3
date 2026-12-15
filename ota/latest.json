@@ -1,0 +1,29 @@
+{
+  "schema": "zwrt-ota-manifest/v1",
+  "generated_at": "2026-12-15T05:23:28Z",
+  "channels": {
+    "stable": {
+      "version": "2.0.0",
+      "published_at": "2026-12-15T05:23:28Z",
+      "notes": "ZWRT 2.0.0 正式版：全新全光极速首页、内置一键在线 OTA 升级、精简纯配置光猫管理页、内核级 ksmbd 共享替代 samba4、物理内存再省 12+35 MiB、多 WAN 硬件流表与 TCP 乱序根治。",
+      "min_version": "1.0.0",
+      "boards": {
+        "zte,g100p-17n3-256m": {
+          "filename": "istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin",
+          "size": 30075285,
+          "sha256": "8cf4fa467921af4513c2d1ffe8fd704fc20d1516573d375c9b15349b604fb865",
+          "compat_version": "1.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
+        },
+        "zte,g100s-17n3": {
+          "filename": "istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin",
+          "size": 30075551,
+          "sha256": "7004b08f6d9bc4803ac0d585bcd18d1bcbae6db97c50ac966ca7b4b8fe1886c3",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+        }
+      }
+    },
+    "beta": null
+  }
+}
