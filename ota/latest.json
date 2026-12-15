@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-15T15:23:28Z",
+  "generated_at": "2026-12-15T19:18:26Z",
   "channels": {
     "stable": {
-      "version": "2.2.0",
-      "published_at": "2026-12-15T15:23:28Z",
-      "notes": "ZWRT 2.2.0：彻底修复下联光口启动异常、光模块标定与激光安全联锁；修复手机端界面排版、下拉框错位与网页终端白屏；统一优化多品牌手机 Wi-Fi 游戏延迟，并加固智能流控与升级保配置体验。",
+      "version": "2.2.1",
+      "published_at": "2026-12-15T19:18:26Z",
+      "notes": "ZWRT 2.2.1：彻底修复焊接 BoB 下联光口 pon_abs=1 误拦截与内核 765 读回防误判（已实机点亮 +3.55 dBm）；全面重构 Wi-Fi 7 MLO 休眠仲裁/40ms 非对称唤醒防抖/连续流排空边界/槽位自动补领，新增 hostapd MLO 5G 主链路优先引导（覆盖已保存热点与首次扫频）与 6 项 MRU 全生命周期加固；修复托管 MLO 改无线配置后开关误锁死与 5G auto 断链问题。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin",
-          "size": 29225366,
-          "sha256": "115e9a944002d5e4c7195bfdfa99023ed8e889fb7ea00d9687257e509fda4168",
+          "size": 29245846,
+          "sha256": "a1dfbc3d60f37b7e8c4a4219df4ab4c77e11a5b5de3a5eefe048ef630eee9a7b",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.1/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin",
-          "size": 29225632,
-          "sha256": "0a7379462f40dd0e4031244320136ecf979c4bbe6ca1ceb4157fa30e61601a78",
+          "size": 29246112,
+          "sha256": "72230e6462b67a56a25b4d8372fbf08eab9b216263f3b0d7780bd571488ca2d6",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.1/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
         }
       },
-      "build_id": "e73a3fcee373376d41ec8e00ab1e506f5b607c90",
-      "release_sequence": 220,
-      "expires_at": 1812900208
+      "build_id": "79207be1205adea07da009f2747d36366f67d296",
+      "release_sequence": 221,
+      "expires_at": 1812914306
     },
     "beta": null
   }
