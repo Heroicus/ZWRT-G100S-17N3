@@ -336,7 +336,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			vlan_hdr = (struct vlan_hdr *)skb->data;
  			skb_pull_rcsum(skb, VLAN_HLEN);
  			vlan_set_encap_proto(skb, vlan_hdr);
-@@ -724,7 +731,14 @@
+@@ -745,7 +752,14 @@
  	if (err)
  		return err;
  
@@ -352,7 +352,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	skb_clear_hash_if_not_l4(skb);
  
  	if (out_tun->inner_proto == IPPROTO_GRE)
-@@ -777,7 +791,14 @@
+@@ -798,7 +812,14 @@
  	if (err)
  		return err;
  
@@ -368,7 +368,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	skb_clear_hash_if_not_l4(skb);
  
  	if (out_tun->inner_proto == IPPROTO_GRE)
-@@ -810,12 +831,16 @@
+@@ -831,12 +852,16 @@
  	for (i = tuple->encap_num - 1; i >= 0; i--) {
  		switch (tuple->encap[i].proto) {
  		case htons(ETH_P_8021Q):
@@ -388,7 +388,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		case htons(ETH_P_PPP_SES):
  			if (nf_flow_pppoe_push(skb, tuple->encap[i].id,
  					       needed_headroom) < 0)
-@@ -958,21 +983,14 @@
+@@ -979,21 +1004,14 @@
  	return nf_flow_queue_xmit(state->net, skb, &xmit);
  }
  
@@ -413,7 +413,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (unlikely(tuplehash->tuple.out_tun.active)) {
  		const struct flow_offload_out_tunnel *out_tun =
-@@ -995,6 +1013,39 @@
+@@ -1016,6 +1034,39 @@
  	}
  
  	return nf_flow_xmit_v4(skb, tuplehash, state, ip_daddr);
@@ -453,7 +453,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static unsigned int
-@@ -1343,21 +1394,14 @@
+@@ -1360,21 +1411,14 @@
  	return nf_flow_queue_xmit(state->net, skb, &xmit);
  }
  
@@ -478,7 +478,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (unlikely(tuplehash->tuple.out_tun.active)) {
  		const struct flow_offload_out_tunnel *out_tun =
-@@ -1382,6 +1426,39 @@
+@@ -1399,6 +1443,39 @@
  	}
  
  	return nf_flow_xmit_v6(skb, tuplehash, state, ip6_daddr);

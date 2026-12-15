@@ -932,7 +932,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	if (nf_flow_tuple_ip(ctx, skb, &tuple) < 0)
  		return NULL;
  
-@@ -478,10 +568,7 @@
+@@ -503,10 +593,7 @@
  	dir = tuplehash->tuple.dir;
  	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
  
@@ -944,19 +944,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
  		return 0;
  
-@@ -516,8 +603,10 @@
- 	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
- 	nf_flow_sqm_stamp_skb(flow, dir, skb);
- 	/* Sending through the upper device counts there, receiving does not. */
--	if (tuplehash->tuple.encap_num)
-+	if (tuplehash->tuple.encap_num || tuplehash->tuple.tun_num)
- 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
-+	if (unlikely(tuplehash->tuple.out_tun.active))
-+		nf_flow_encap_tx_acct(flow, dir, 1, skb->len);
- 
- 	return 1;
- }
-@@ -587,23 +676,50 @@
+@@ -610,23 +697,50 @@
  	return 0;
  }
  
@@ -1019,7 +1007,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	err = skb_cow_head(skb, headroom);
  	if (err)
  		return err;
-@@ -611,97 +727,76 @@
+@@ -634,97 +748,76 @@
  	skb_scrub_packet(skb, true);
  	skb_clear_hash_if_not_l4(skb);
  
@@ -1161,7 +1149,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	return 0;
  }
  
-@@ -746,15 +841,22 @@
+@@ -769,15 +862,22 @@
  	struct net_device *dev = xmit->outdev;
  	unsigned int hh_len = LL_RESERVED_SPACE(dev);
  
@@ -1192,7 +1180,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	dev_queue_xmit(skb);
  }
  
-@@ -802,34 +904,23 @@
+@@ -825,34 +925,23 @@
  	return NF_STOLEN;
  }
  
@@ -1241,7 +1229,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	switch (tuplehash->tuple.xmit_type) {
  	case FLOW_OFFLOAD_XMIT_NEIGH:
-@@ -867,34 +958,100 @@
+@@ -890,34 +979,100 @@
  	return nf_flow_queue_xmit(state->net, skb, &xmit);
  }
  
@@ -1358,7 +1346,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  }
  EXPORT_SYMBOL_GPL(nf_flow_offload_ip_hook);
  
-@@ -1081,10 +1238,7 @@
+@@ -1104,10 +1259,7 @@
  	dir = tuplehash->tuple.dir;
  	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
  
@@ -1370,19 +1358,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
  		return 0;
  
-@@ -1118,8 +1272,10 @@
- 	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
- 	nf_flow_sqm_stamp_skb(flow, dir, skb);
- 	/* Sending through the upper device counts there, receiving does not. */
--	if (tuplehash->tuple.encap_num)
-+	if (tuplehash->tuple.encap_num || tuplehash->tuple.tun_num)
- 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
-+	if (unlikely(tuplehash->tuple.out_tun.active))
-+		nf_flow_encap_tx_acct(flow, dir, 1, skb->len);
- 
- 	return 1;
- }
-@@ -1129,43 +1285,27 @@
+@@ -1150,43 +1302,27 @@
  			    struct nf_flowtable *flow_table,
  			    struct sk_buff *skb)
  {
@@ -1438,7 +1414,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	switch (tuplehash->tuple.xmit_type) {
  	case FLOW_OFFLOAD_XMIT_NEIGH:
-@@ -1203,33 +1343,95 @@
+@@ -1224,33 +1360,95 @@
  	return nf_flow_queue_xmit(state->net, skb, &xmit);
  }
  
