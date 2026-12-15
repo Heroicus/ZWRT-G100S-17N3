@@ -8596,5 +8596,5 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +				    zte_nppt_zcam_used(o->np),
 +				    ZTE_NPPT_ZCAM_SLOTS);
  	}
- 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=3000 per_connection_bytes=not_attributed\n", o->stat_group_count);
+ 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=1000 per_connection_bytes=not_attributed\n", o->stat_group_count);
  		break;
