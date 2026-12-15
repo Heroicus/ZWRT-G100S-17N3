@@ -1284,7 +1284,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,1340 @@
+@@ -0,0 +1,1393 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
@@ -1697,6 +1697,46 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	zte_nppt_end(np);
 +}
 +
++static bool zx279133_fttr_upper_matches_mac_rcu(struct net_device *dev,
++						const u8 *mac,
++						unsigned int depth)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	if (!dev || depth > 4U)
++		return false;
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (upper->addr_len == ETH_ALEN && upper->dev_addr &&
++		    ether_addr_equal(mac, upper->dev_addr))
++			return true;
++		if (zx279133_fttr_upper_matches_mac_rcu(upper, mac,
++							depth + 1U))
++			return true;
++	}
++	return false;
++}
++
++static bool zx279133_fttr_is_local_mac_rcu(struct zx279133_eth *eth,
++					   struct net_device *fndev,
++					   const u8 *mac)
++{
++	const struct net_device *c_lan;
++
++	if (fndev) {
++		if (ether_addr_equal(mac, fndev->dev_addr))
++			return true;
++		if (zx279133_fttr_upper_matches_mac_rcu(fndev, mac, 0))
++			return true;
++	}
++	if (eth->ndev && ether_addr_equal(mac, eth->ndev->dev_addr))
++		return true;
++	c_lan = rcu_dereference(eth->companion_lan_ndev);
++	if (c_lan && ether_addr_equal(mac, c_lan->dev_addr))
++		return true;
++	return false;
++}
++
 +static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
 +				    u16 vid, u16 gemport)
 +{
@@ -1705,6 +1745,15 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	u32 h = zx279133_fttr_fdb_hash(sa, vid);
 +
 +	rcu_read_lock();
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		struct net_device *fndev =
++			rcu_dereference(eth->companion_fttr_ndev);
++
++		if (unlikely(zx279133_fttr_is_local_mac_rcu(eth, fndev, sa))) {
++			rcu_read_unlock();
++			return;
++		}
++	}
 +	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
 +		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
 +			if (READ_ONCE(e->gemport) == gemport) {
@@ -1720,6 +1769,17 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	spin_lock_bh(&eth->fttr_fdb_lock);
 +	if (unlikely(eth->fttr_stopping))
 +		goto out_unlock;
++	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
++		struct net_device *fndev;
++		bool is_local;
++
++		rcu_read_lock();
++		fndev = rcu_dereference(eth->companion_fttr_ndev);
++		is_local = zx279133_fttr_is_local_mac_rcu(eth, fndev, sa);
++		rcu_read_unlock();
++		if (unlikely(is_local))
++			goto out_unlock;
++	}
 +
 +	hlist_for_each_entry(e, &eth->fttr_fdb_ht[h], hnode) {
 +		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
@@ -1857,31 +1917,11 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	return found;
 +}
 +
-+static bool zx279133_fttr_is_local_mac(struct zx279133_eth *eth,
-+				       const struct net_device *fndev,
-+				       const struct net_device *master,
-+				       const u8 *mac)
-+{
-+	const struct net_device *c_lan;
-+
-+	if (fndev && ether_addr_equal(mac, fndev->dev_addr))
-+		return true;
-+	if (eth->ndev && ether_addr_equal(mac, eth->ndev->dev_addr))
-+		return true;
-+	c_lan = rcu_dereference(eth->companion_lan_ndev);
-+	if (c_lan && ether_addr_equal(mac, c_lan->dev_addr))
-+		return true;
-+	if (master && ether_addr_equal(mac, master->dev_addr))
-+		return true;
-+	return false;
-+}
-+
 +/* Caller holds rcu_read_lock() and has verified READ_ONCE(eth->fttr_client_isolate). */
 +bool zx279133_fttr_rx_isolate_drop(struct zx279133_eth *eth,
 +				   struct net_device *fndev,
 +				   const struct sk_buff *skb, u16 vid)
 +{
-+	struct net_device *master;
 +	const u8 *da, *sa;
 +
 +	if (unlikely(skb->len < ETH_HLEN)) {
@@ -1892,14 +1932,13 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +
 +	da = skb->data;
 +	sa = skb->data + ETH_ALEN;
-+	master = netdev_master_upper_dev_get_rcu(fndev);
 +
 +	/* Reject invalid/multicast SA and spoofed local router/bridge MACs
-+	 * before FDB learning so an isolated ONU cannot poison fttr_fdb_ht
-+	 * or SDT 0x0c ZCAM.
++	 * (including VLAN/bridge uppers above fttr0) before FDB learning so
++	 * an isolated ONU cannot poison fttr_fdb_ht or SDT 0x0c ZCAM.
 +	 */
 +	if (unlikely(!is_valid_ether_addr(sa) ||
-+		     zx279133_fttr_is_local_mac(eth, fndev, master, sa))) {
++		     zx279133_fttr_is_local_mac_rcu(eth, fndev, sa))) {
 +		atomic64_inc(&eth->fttr_isolate_rx_drops);
 +		dev_core_stats_rx_dropped_inc(fndev);
 +		return true;
@@ -1910,7 +1949,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	 * upstream; TX isolation drops any lateral reflection back out fttr0.
 +	 */
 +	if (!is_multicast_ether_addr(da) &&
-+	    !zx279133_fttr_is_local_mac(eth, fndev, master, da) &&
++	    !zx279133_fttr_is_local_mac_rcu(eth, fndev, da) &&
 +	    unlikely(zx279133_fttr_fdb_has_mac_rcu(eth, da, vid))) {
 +		atomic64_inc(&eth->fttr_isolate_rx_drops);
 +		dev_core_stats_rx_dropped_inc(fndev);
@@ -1919,31 +1958,33 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	return false;
 +}
 +
-+static void zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
++static int zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
 +{
 +	struct zx279133_fttr_fdb_entry *e;
 +	struct hlist_node *tmp;
-+	struct net_device *fndev, *master;
++	struct net_device *fndev;
 +	bool need_gc = false, removed = false;
 +	unsigned int bkt;
++	int ret = 0;
 +
 +	rcu_read_lock();
 +	fndev = rcu_dereference(eth->companion_fttr_ndev);
-+	master = fndev ? netdev_master_upper_dev_get_rcu(fndev) : NULL;
 +	spin_lock_bh(&eth->fttr_fdb_lock);
 +	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
 +		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
-+			if (!zx279133_fttr_is_local_mac(eth, fndev, master, e->addr))
++			if (!zx279133_fttr_is_local_mac_rcu(eth, fndev, e->addr))
 +				continue;
 +			if (e->zrow.words) {
 +				struct zx279133_fttr_zcam_row *old;
 +
 +				old = kmemdup(&e->zrow, sizeof(*old), GFP_ATOMIC);
-+				if (old) {
-+					list_add_tail(&old->gc_node,
-+						      &eth->fttr_zcam_gc);
-+					need_gc = true;
++				if (!old) {
++					ret = -ENOMEM;
++					continue;
 +				}
++				list_add_tail(&old->gc_node,
++					      &eth->fttr_zcam_gc);
++				need_gc = true;
 +				e->zrow.words = 0;
 +			}
 +			hlist_del_rcu(&e->hnode);
@@ -1960,6 +2001,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +
 +	if (need_gc && !READ_ONCE(eth->fttr_stopping))
 +		schedule_work(&eth->fttr_zcam_work);
++	return ret;
 +}
 +
 +/*
@@ -2349,7 +2391,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +					 const char *buf, size_t count)
 +{
 +	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
-+	bool en;
++	bool en, prev;
 +	int ret;
 +
 +	if (!capable(CAP_NET_ADMIN))
@@ -2359,9 +2401,20 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	ret = kstrtobool(buf, &en);
 +	if (ret)
 +		return ret;
++	prev = READ_ONCE(eth->fttr_client_isolate);
 +	WRITE_ONCE(eth->fttr_client_isolate, en);
-+	if (en)
-+		zx279133_fttr_scrub_local_macs(eth);
++	if (en) {
++		/* Drain in-flight RX readers that saw isolation disabled
++		 * before scrubbing pre-existing local MAC entries.
++		 */
++		synchronize_rcu();
++		ret = zx279133_fttr_scrub_local_macs(eth);
++		if (ret) {
++			if (!prev)
++				WRITE_ONCE(eth->fttr_client_isolate, false);
++			return ret;
++		}
++	}
 +	return count;
 +}
 +static DEVICE_ATTR(fttr_client_isolate, 0600, fttr_client_isolate_show,
