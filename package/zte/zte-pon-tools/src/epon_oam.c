@@ -28,6 +28,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,6 +123,105 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->vlan_rule_count = 0;
 	ctx->unicast_vid_cnt = 0;
 	ctx->mcast_vid_cnt = 0;
+	memset(&ctx->oam_ctc, 0, sizeof(ctx->oam_ctc));
+	ctx->oam_ctc.initialized = true;
+	ctx->oam_ctc.holdover_state = 1U;
+	ctx->oam_ctc.port_loop_detect = 1U;
+	ctx->oam_ctc.phy_admin_state = 2U;
+	ctx->oam_ctc.autoneg_admin_state = 2U;
+	ctx->oam_ctc.mcast_tag_oper[0] = 0x00U; /* Keep */
+	ctx->oam_ctc.mcast_tag_oper_len = 1U;
+	ctx->oam_ctc.mcast_switch = 0x00U; /* IGMP Snooping */
+	ctx->oam_ctc.group_num_max = 64U;
+	ctx->oam_ctc.fast_leave_admin_state = 1U;
+}
+
+static void oam_ctc_ensure_init(struct zte_pond_ctx *ctx)
+{
+	if (ctx->oam_ctc.initialized)
+		return;
+	memset(&ctx->oam_ctc, 0, sizeof(ctx->oam_ctc));
+	ctx->oam_ctc.initialized = true;
+	ctx->oam_ctc.holdover_state = 1U;
+	ctx->oam_ctc.port_loop_detect = 1U;
+	ctx->oam_ctc.phy_admin_state = 2U;
+	ctx->oam_ctc.autoneg_admin_state = 2U;
+	ctx->oam_ctc.mcast_tag_oper[0] = 0x00U;
+	ctx->oam_ctc.mcast_tag_oper_len = 1U;
+	ctx->oam_ctc.mcast_switch = 0x00U;
+	ctx->oam_ctc.group_num_max = 64U;
+	ctx->oam_ctc.fast_leave_admin_state = 1U;
+}
+
+static void oam_add_mcast_vid(struct zte_pond_ctx *ctx, uint16_t vid)
+{
+	uint8_t i;
+
+	if (vid < 1U || vid > 4094U)
+		return;
+	for (i = 0; i < ctx->mcast_vid_cnt && i < 16U; i++) {
+		if (ctx->mcast_vids[i] == vid)
+			return;
+	}
+	if (ctx->mcast_vid_cnt < 16U)
+		ctx->mcast_vids[ctx->mcast_vid_cnt++] = vid;
+}
+
+static void oam_del_mcast_vid(struct zte_pond_ctx *ctx, uint16_t vid)
+{
+	uint8_t i;
+
+	for (i = 0; i < ctx->mcast_vid_cnt && i < 16U; i++) {
+		if (ctx->mcast_vids[i] == vid) {
+			if (i + 1U < ctx->mcast_vid_cnt)
+				memmove(&ctx->mcast_vids[i],
+					&ctx->mcast_vids[i + 1U],
+					(ctx->mcast_vid_cnt - i - 1U) *
+						sizeof(ctx->mcast_vids[0]));
+			ctx->mcast_vid_cnt--;
+			return;
+		}
+	}
+}
+
+static uint16_t oam_scale_optical_uw10(uint16_t raw, double offset_db)
+{
+	double scaled;
+
+	if (raw == 0U || offset_db == 0.0)
+		return raw;
+	scaled = (double)raw * pow(10.0, offset_db / 10.0);
+	if (scaled <= 0.0)
+		return 0U;
+	if (scaled >= 65535.0)
+		return 65535U;
+	return (uint16_t)llround(scaled);
+}
+
+static void oam_fill_optical_ddm(const struct zte_pond_ctx *ctx, uint8_t out[10])
+{
+	uint8_t a2[10] = { 0 };
+
+	if (zte_read_bosa_ddm_raw(ctx->cfg.i2c_bus, a2, NULL) &&
+	    (a2[0] | a2[1] | a2[2] | a2[3] | a2[4] |
+	     a2[5] | a2[6] | a2[7] | a2[8] | a2[9]) != 0U) {
+		uint16_t tx_raw = oam_scale_optical_uw10(
+			oam_be16(&a2[6]), ctx->cfg.ddm_tx_offset_db);
+		uint16_t rx_raw = oam_scale_optical_uw10(
+			oam_be16(&a2[8]), ctx->cfg.ddm_rx_offset_db);
+
+		memcpy(out, a2, 6U);
+		oam_put_be16(&out[6], tx_raw);
+		oam_put_be16(&out[8], rx_raw);
+		return;
+	}
+
+	/* Safe nominal fallback when optical I2C DDM is unavailable */
+	oam_put_be16(&out[0], 45U * 256U); /* 45.0 C */
+	oam_put_be16(&out[2], 33000U);     /* 3.30 V */
+	oam_put_be16(&out[4], 6000U);      /* 12.0 mA */
+	oam_put_be16(&out[6], 15000U);     /* ~+1.76 dBm */
+	oam_put_be16(&out[8], 100U);       /* -20.0 dBm */
 }
 
 #ifdef __linux__
@@ -714,11 +814,12 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 	size_t roff = 4U, pos = 4U;
 	uint8_t ge_ports = ctx->cfg.ge_ports ? ctx->cfg.ge_ports : 4U;
 
+	oam_ctc_ensure_init(ctx);
 	memset(resp, 0, sizeof(resp));
 	memcpy(&resp[0], p, 3U);
 	resp[3] = 0x02U; /* Extended Variable Response */
 
-	while (pos + 3U <= len && roff + 96U < sizeof(resp)) {
+	while (pos + 3U <= len && roff + 128U < sizeof(resp)) {
 		uint8_t branch = p[pos];
 		uint16_t leaf;
 
@@ -806,14 +907,22 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			resp[roff + 25] = 0U; /* BatteryBackup */
 			roff += 26U;
 		} else if (branch == 0xc7U && leaf == 0x0005U) {
-			/* OpticalTransceiverDiagnosis (10 bytes: Temp/Vcc/Bias/Tx/Rx) */
+			/* OpticalTransceiverDiagnosis (10B SFF-8472 live DDM) */
 			resp[roff++] = 10U;
-			oam_put_be16(&resp[roff + 0], 45U * 256U); /* 45 C */
-			oam_put_be16(&resp[roff + 2], 33000U);     /* 3.3 V */
-			oam_put_be16(&resp[roff + 4], 6000U);      /* 12 mA */
-			oam_put_be16(&resp[roff + 6], 15000U);     /* ~1.8 dBm */
-			oam_put_be16(&resp[roff + 8], 100U);       /* ~-20 dBm */
+			oam_fill_optical_ddm(ctx, &resp[roff]);
 			roff += 10U;
+		} else if (branch == 0xc7U && leaf == 0x0006U) {
+			/* ServiceSLA */
+			if (ctx->oam_ctc.service_sla_len > 0U &&
+			    ctx->oam_ctc.service_sla_len <= sizeof(ctx->oam_ctc.service_sla)) {
+				resp[roff++] = ctx->oam_ctc.service_sla_len;
+				memcpy(&resp[roff], ctx->oam_ctc.service_sla,
+				       ctx->oam_ctc.service_sla_len);
+				roff += ctx->oam_ctc.service_sla_len;
+			} else {
+				resp[roff++] = 1U;
+				resp[roff++] = 0x00U; /* SLA deactivated */
+			}
 		} else if (branch == 0xc7U && leaf == 0x0007U) {
 			/* ONU Capabilities-2 (16 bytes: HGU, Single-LLID, GE ports) */
 			resp[roff++] = 16U;
@@ -827,6 +936,16 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			oam_put_be16(&resp[roff + 13], ge_ports);
 			resp[roff + 15] = 0U;              /* BatteryBackup */
 			roff += 16U;
+		} else if (branch == 0xc7U && leaf == 0x0008U) {
+			/* HoldoverConfig (8B: state BE32 + time_ms BE32) */
+			resp[roff++] = 8U;
+			oam_put_be32(&resp[roff + 0], ctx->oam_ctc.holdover_state);
+			oam_put_be32(&resp[roff + 4], ctx->oam_ctc.holdover_time_ms);
+			roff += 8U;
+		} else if (branch == 0xc7U && leaf == 0x000bU) {
+			/* ActivePONIF (1B) */
+			resp[roff++] = 1U;
+			resp[roff++] = ctx->oam_ctc.active_pon_if;
 		} else if (branch == 0xc7U && leaf == 0x000cU) {
 			/* ONU Capabilities-3 (3 bytes, CTC 3.0) */
 			resp[roff++] = 3U;
@@ -834,6 +953,154 @@ static void handle_ctc_get(struct zte_pond_ctx *ctx,
 			resp[roff + 1] = 0U; /* PowerSupplyControl */
 			resp[roff + 2] = 1U; /* ServiceSLASupported */
 			roff += 3U;
+		} else if (branch == 0xc7U && leaf == 0x000dU) {
+			/* PowerSavingCapabilities (2B: sleep_mode=0, early_wakeup=0) */
+			resp[roff++] = 2U;
+			resp[roff + 0] = 0U;
+			resp[roff + 1] = 0U;
+			roff += 2U;
+		} else if (branch == 0xc7U && leaf == 0x000eU) {
+			/* PowerSavingConfig (7B: early_wakeup + max_sleep_duration) */
+			resp[roff++] = 7U;
+			memset(&resp[roff], 0, 7U);
+			roff += 7U;
+		} else if (branch == 0xc7U && leaf == 0x000fU) {
+			/* OnuProtectionParameters (4B: t_los_opt + t_los_mac) */
+			resp[roff++] = 4U;
+			memset(&resp[roff], 0, 4U);
+			roff += 4U;
+		} else if (branch == 0xc7U && leaf == 0x0011U) {
+			/* EthPortLinkState (1B: 0x01=Up) */
+			resp[roff++] = 1U;
+			resp[roff++] = 0x01U;
+		} else if (branch == 0xc7U && leaf == 0x0012U) {
+			/* EthPortPause (1B: 0x00=disabled, 0x01=enabled) */
+			resp[roff++] = 1U;
+			resp[roff++] = ctx->oam_ctc.eth_port_pause;
+		} else if (branch == 0xc7U && leaf == 0x0013U) {
+			/* EthPortPolicing (1B: 0x00=disabled) */
+			resp[roff++] = 1U;
+			resp[roff++] = 0x00U;
+		} else if (branch == 0xc7U && leaf == 0x0016U) {
+			/* EthPortDSRateLimiting (1B: 0x00=disabled) */
+			resp[roff++] = 1U;
+			resp[roff++] = 0x00U;
+		} else if (branch == 0xc7U && leaf == 0x0017U) {
+			/* PortLoopDetect (4B BE32: 1=deactivated, 2=activated) */
+			resp[roff++] = 4U;
+			oam_put_be32(&resp[roff], ctx->oam_ctc.port_loop_detect);
+			roff += 4U;
+		} else if (branch == 0xc7U && leaf == 0x0021U) {
+			/* Port VLAN Get */
+			if (ctx->oam_ctc.vlan_raw_len > 0U &&
+			    ctx->oam_ctc.vlan_raw_len <= sizeof(ctx->oam_ctc.vlan_raw)) {
+				resp[roff++] = ctx->oam_ctc.vlan_raw_len;
+				memcpy(&resp[roff], ctx->oam_ctc.vlan_raw,
+				       ctx->oam_ctc.vlan_raw_len);
+				roff += ctx->oam_ctc.vlan_raw_len;
+			} else if (ctx->unicast_vid_cnt == 1U) {
+				resp[roff++] = 5U;
+				resp[roff + 0] = 0x01U; /* Tag mode */
+				oam_put_be16(&resp[roff + 1], 0x8100U);
+				oam_put_be16(&resp[roff + 3],
+					     ctx->unicast_vids[0] & 0x0fffU);
+				roff += 5U;
+			} else {
+				resp[roff++] = 1U;
+				resp[roff++] = 0x00U; /* Transparent */
+			}
+		} else if (branch == 0xc7U && leaf == 0x0041U) {
+			/* Multicast VLAN Get: [op=0x03 List][BE16 vid...] */
+			uint8_t cnt = ctx->mcast_vid_cnt < 16U ?
+				      ctx->mcast_vid_cnt : 16U;
+			uint8_t vi;
+
+			resp[roff++] = (uint8_t)(1U + cnt * 2U);
+			resp[roff++] = 0x03U; /* List */
+			for (vi = 0; vi < cnt; vi++) {
+				oam_put_be16(&resp[roff],
+					     ctx->mcast_vids[vi] & 0x0fffU);
+				roff += 2U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0042U) {
+			/* Multicast Tag Oper */
+			uint8_t n = ctx->oam_ctc.mcast_tag_oper_len;
+
+			if (n == 0U || n > sizeof(ctx->oam_ctc.mcast_tag_oper)) {
+				resp[roff++] = 1U;
+				resp[roff++] = 0x00U;
+			} else {
+				resp[roff++] = n;
+				memcpy(&resp[roff], ctx->oam_ctc.mcast_tag_oper, n);
+				roff += n;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0043U) {
+			/* MulticastSwitch (1B: 0x00=IGMP Snooping, 0x01=CTC) */
+			resp[roff++] = 1U;
+			resp[roff++] = ctx->oam_ctc.mcast_switch;
+		} else if (branch == 0xc7U && leaf == 0x0044U) {
+			/* MulticastControl: [op=0x03 List][type][count][entries] */
+			uint8_t elen = ctx->oam_ctc.mcast_ctrl_len;
+
+			if (elen > sizeof(ctx->oam_ctc.mcast_ctrl_entries))
+				elen = sizeof(ctx->oam_ctc.mcast_ctrl_entries);
+			resp[roff++] = (uint8_t)(3U + elen);
+			resp[roff + 0] = 0x03U; /* List */
+			resp[roff + 1] = ctx->oam_ctc.mcast_ctrl_type;
+			resp[roff + 2] = ctx->oam_ctc.mcast_ctrl_count;
+			roff += 3U;
+			if (elen > 0U) {
+				memcpy(&resp[roff],
+				       ctx->oam_ctc.mcast_ctrl_entries, elen);
+				roff += elen;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0045U) {
+			/* GroupNumMax (1B) */
+			resp[roff++] = 1U;
+			resp[roff++] = ctx->oam_ctc.group_num_max;
+		} else if (branch == 0xc7U && leaf == 0x0046U) {
+			/* aFastLeaveAbility (4B count + 4B * N mode enums) */
+			static const uint32_t modes_ctc30[6] = {
+				0x00000000U, 0x00000001U, 0x00000002U,
+				0x00000010U, 0x00000011U, 0x00000012U,
+			};
+			static const uint32_t modes_ctc21[4] = {
+				0x00000000U, 0x00000001U,
+				0x00000010U, 0x00000011U,
+			};
+			const uint32_t *modes =
+				(ctx->oam_ctc_version == 0U ||
+				 ctx->oam_ctc_version >= 0x30U) ?
+				modes_ctc30 : modes_ctc21;
+			size_t nmodes =
+				(ctx->oam_ctc_version == 0U ||
+				 ctx->oam_ctc_version >= 0x30U) ? 6U : 4U;
+			size_t mi;
+
+			resp[roff++] = (uint8_t)(4U + nmodes * 4U);
+			oam_put_be32(&resp[roff], (uint32_t)nmodes);
+			roff += 4U;
+			for (mi = 0; mi < nmodes; mi++) {
+				oam_put_be32(&resp[roff], modes[mi]);
+				roff += 4U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0047U) {
+			/* aFastLeaveAdminState (4B BE32: 1=deactivated, 2=activated) */
+			resp[roff++] = 4U;
+			oam_put_be32(&resp[roff],
+				     ctx->oam_ctc.fast_leave_admin_state);
+			roff += 4U;
+		} else if (branch == 0x07U && leaf == 0x0025U) {
+			/* IEEE aPhyAdminState (4B BE32: 1=disabled, 2=enabled) */
+			resp[roff++] = 4U;
+			oam_put_be32(&resp[roff], ctx->oam_ctc.phy_admin_state);
+			roff += 4U;
+		} else if (branch == 0x07U && leaf == 0x004fU) {
+			/* IEEE aAutoNegAdminState (4B BE32) */
+			resp[roff++] = 4U;
+			oam_put_be32(&resp[roff],
+				     ctx->oam_ctc.autoneg_admin_state);
+			roff += 4U;
 		} else if (branch == 0x07U && leaf == 0x0139U) {
 			/* IEEE aFECAbility: 2 = Supported */
 			resp[roff++] = 4U;
@@ -868,6 +1135,7 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 	uint8_t resp[512];
 	size_t roff = 4U, pos = 4U;
 
+	oam_ctc_ensure_init(ctx);
 	memset(resp, 0, sizeof(resp));
 	memcpy(&resp[0], p, 3U);
 	resp[3] = 0x04U; /* Extended Variable Set Response */
@@ -876,6 +1144,8 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 		uint8_t branch = p[pos];
 		uint16_t leaf = oam_be16(&p[pos + 1]);
 		uint8_t w = p[pos + 3];
+		uint8_t status = 0x80U; /* Set_OK */
+		const uint8_t *val;
 
 		if (branch == 0x00U)
 			break;
@@ -890,85 +1160,307 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 			break;
 		}
 		if (w >= 0x80U) {
+			/* Parameterless actions carry 0x80 indication with 0 payload bytes */
+			if ((branch == 0xc9U && leaf == 0x0001U) ||
+			    (branch == 0x09U && leaf == 0x000bU)) {
+				zte_pond_log_event(
+					ctx, "oam", "%s acknowledged",
+					(branch == 0xc9U) ?
+					"CTC ResetONU action" :
+					"IEEE acAutoNegRestartAutoConfig");
+				resp[roff + 0] = branch;
+				oam_put_be16(&resp[roff + 1], leaf);
+				resp[roff + 3] = 0x80U;
+				roff += 4U;
+			}
 			pos += 4U;
 			continue;
 		}
 		if (pos + 4U + w > len)
 			break;
 
-		if (branch == 0x07U && leaf == 0x013aU && w == 4U) {
+		val = &p[pos + 4U];
+
+		if (branch == 0x07U && leaf == 0x013aU) {
 			/* IEEE aFECmode SET: 2=Enable, 3=Disable */
-			uint32_t v = oam_be32(&p[pos + 4]);
-			bool en = (v == 2U);
+			if (w != 4U) {
+				status = 0x86U;
+			} else {
+				uint32_t v = oam_be32(val);
 
+				if (v != 2U && v != 3U) {
+					status = 0x86U;
+				} else {
+					bool en = (v == 2U);
 #ifdef __linux__
-			/* 10G-EPON Sym RS-FEC is mandatory ON per 802.3av */
-			if (ctx->pon_fd >= 0 &&
-			    ctx->cfg.pon_mode != ZTE_PON_MODE_10GEPON_SYM) {
-				struct zte_pon_epon_ctrl ctrl;
+					/* 10G-EPON Sym RS-FEC is mandatory ON per 802.3av */
+					if (ctx->pon_fd >= 0 &&
+					    ctx->cfg.pon_mode != ZTE_PON_MODE_10GEPON_SYM) {
+						struct zte_pon_epon_ctrl ctrl;
 
-				memset(&ctrl, 0, sizeof(ctrl));
-				ctrl.flags = ZTE_PON_EPON_CTRL_F_FEC_TX;
-				ctrl.fec_tx = en ? 1U : 0U;
-				(void)ioctl(ctx->pon_fd,
-					    ZTE_PON_IOC_SET_EPON_CTRL, &ctrl);
-			}
-#endif
-			zte_pond_log_event(ctx, "oam", "CTC FEC mode set -> %s",
-					   en ? "enable" : "disable");
-		} else if (branch == 0xc7U && leaf == 0x0021U && w >= 1U) {
-			/* CTC Port VLAN configuration */
-			uint8_t vmode = p[pos + 4];
-
-			if (vmode == 1U && w >= 5U) {
-				/* Tag mode: [mode=1][tpid:2][tci:2] */
-				uint16_t vid = oam_be16(&p[pos + 7]) & 0x0fffU;
-
-				if (vid >= 1U && vid <= 4094U) {
-					if (ctx->unicast_vid_cnt < 16U)
-						ctx->unicast_vids[ctx->unicast_vid_cnt++] = vid;
-					oam_add_flow(ctx, vid, vid,
-						     ZTE_PON_VLAN_PASS);
-				}
-			} else if (vmode == 2U && w >= 9U) {
-				/* Translation: [mode=2][def:4][old:4,new:4]... */
-				size_t p_off = pos + 9U;
-
-				while (p_off + 8U <= pos + 4U + w) {
-					uint16_t u_vid = oam_be16(&p[p_off + 2]) & 0x0fffU;
-					uint16_t a_vid = oam_be16(&p[p_off + 6]) & 0x0fffU;
-
-					if (u_vid >= 1U && u_vid <= 4094U &&
-					    a_vid >= 1U && a_vid <= 4094U) {
-						oam_add_flow(ctx, u_vid, a_vid,
-							     (u_vid == a_vid) ?
-							     ZTE_PON_VLAN_PASS :
-							     ZTE_PON_VLAN_TRANSLATE);
+						memset(&ctrl, 0, sizeof(ctrl));
+						ctrl.flags = ZTE_PON_EPON_CTRL_F_FEC_TX;
+						ctrl.fec_tx = en ? 1U : 0U;
+						(void)ioctl(ctx->pon_fd,
+							    ZTE_PON_IOC_SET_EPON_CTRL,
+							    &ctrl);
 					}
-					p_off += 8U;
+#endif
+					zte_pond_log_event(ctx, "oam",
+							   "CTC FEC mode set -> %s",
+							   en ? "enable" : "disable");
 				}
-			} else if (vmode == 4U && w >= 5U) {
-				/* Trunk: [mode=4][def:4][tag:4]... */
-				size_t p_off = pos + 9U;
+			}
+		} else if (branch == 0x09U && leaf == 0x0005U) {
+			/* IEEE acPhyAdminControl */
+			if (w == 4U) {
+				uint32_t v = oam_be32(val);
 
-				while (p_off + 4U <= pos + 4U + w) {
-					uint16_t vid = oam_be16(&p[p_off + 2]) & 0x0fffU;
+				if (v == 1U || v == 2U)
+					ctx->oam_ctc.phy_admin_state = v;
+				else
+					status = 0x86U;
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0x09U && leaf == 0x000cU) {
+			/* IEEE acAutoNegAdminControl */
+			if (w == 4U) {
+				uint32_t v = oam_be32(val);
 
-					if (vid >= 1U && vid <= 4094U)
+				if (v == 1U || v == 2U)
+					ctx->oam_ctc.autoneg_admin_state = v;
+				else
+					status = 0x86U;
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0006U) {
+			/* ServiceSLA */
+			if (w == 0U) {
+				status = 0x86U;
+			} else if (w > sizeof(ctx->oam_ctc.service_sla)) {
+				status = 0x87U;
+			} else {
+				memcpy(ctx->oam_ctc.service_sla, val, w);
+				ctx->oam_ctc.service_sla_len = w;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0008U) {
+			/* HoldoverConfig */
+			if (w == 8U) {
+				uint32_t st = oam_be32(&val[0]);
+				uint32_t ms = oam_be32(&val[4]);
+
+				if (st == 1U || st == 2U) {
+					ctx->oam_ctc.holdover_state = st;
+					ctx->oam_ctc.holdover_time_ms = ms;
+				} else {
+					status = 0x86U;
+				}
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x000bU) {
+			if (w == 1U)
+				ctx->oam_ctc.active_pon_if = val[0];
+			else
+				status = 0x86U;
+		} else if (branch == 0xc7U && leaf == 0x0012U) {
+			if (w == 1U && val[0] <= 1U)
+				ctx->oam_ctc.eth_port_pause = val[0];
+			else
+				status = 0x86U;
+		} else if (branch == 0xc7U && leaf == 0x0017U) {
+			if (w == 4U) {
+				uint32_t v = oam_be32(val);
+
+				if (v == 1U || v == 2U)
+					ctx->oam_ctc.port_loop_detect = v;
+				else
+					status = 0x86U;
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0021U) {
+			/* CTC Port VLAN configuration */
+			if (w < 1U) {
+				status = 0x86U;
+			} else {
+				uint8_t vmode = val[0];
+
+				if (w <= sizeof(ctx->oam_ctc.vlan_raw)) {
+					memcpy(ctx->oam_ctc.vlan_raw, val, w);
+					ctx->oam_ctc.vlan_raw_len = w;
+				}
+				if (vmode == 1U && w >= 5U) {
+					/* Tag mode: [mode=1][tpid:2][tci:2] */
+					uint16_t vid = oam_be16(&val[3]) & 0x0fffU;
+
+					if (vid >= 1U && vid <= 4094U) {
+						if (ctx->unicast_vid_cnt < 16U)
+							ctx->unicast_vids[ctx->unicast_vid_cnt++] = vid;
 						oam_add_flow(ctx, vid, vid,
 							     ZTE_PON_VLAN_PASS);
-					p_off += 4U;
+					}
+				} else if (vmode == 2U && w >= 9U) {
+					/* Translation: [mode=2][def:4][old:4,new:4]... */
+					size_t p_off = 5U;
+
+					while (p_off + 8U <= w) {
+						uint16_t u_vid = oam_be16(&val[p_off + 2U]) & 0x0fffU;
+						uint16_t a_vid = oam_be16(&val[p_off + 6U]) & 0x0fffU;
+
+						if (u_vid >= 1U && u_vid <= 4094U &&
+						    a_vid >= 1U && a_vid <= 4094U) {
+							oam_add_flow(ctx, u_vid, a_vid,
+								     (u_vid == a_vid) ?
+								     ZTE_PON_VLAN_PASS :
+								     ZTE_PON_VLAN_TRANSLATE);
+						}
+						p_off += 8U;
+					}
+				} else if (vmode == 4U && w >= 5U) {
+					/* Trunk: [mode=4][def:4][tag:4]... */
+					size_t p_off = 5U;
+
+					while (p_off + 4U <= w) {
+						uint16_t vid = oam_be16(&val[p_off + 2U]) & 0x0fffU;
+
+						if (vid >= 1U && vid <= 4094U)
+							oam_add_flow(ctx, vid, vid,
+								     ZTE_PON_VLAN_PASS);
+						p_off += 4U;
+					}
 				}
+				if (!ctx->cfg.loid[0] || ctx->auth_status == -1)
+					epon_maybe_mark_service_ready(ctx, "ctc_vlan");
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 			}
-			if (!ctx->cfg.loid[0] || ctx->auth_status == -1)
-				epon_maybe_mark_service_ready(ctx, "ctc_vlan");
-			ctx->datapath_dirty = true;
-			ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
+		} else if (branch == 0xc7U && leaf == 0x0041U) {
+			/* Multicast VLAN Add(0x01)/Del(0x00)/Clear(0x02) */
+			if (w < 1U) {
+				status = 0x86U;
+			} else if (val[0] == 0x02U) {
+				ctx->mcast_vid_cnt = 0;
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
+			} else if ((val[0] == 0x00U || val[0] == 0x01U) &&
+				   w >= 3U && ((w - 1U) % 2U) == 0U) {
+				size_t off;
+
+				for (off = 1U; off + 2U <= w; off += 2U) {
+					uint16_t vid = oam_be16(&val[off]) & 0x0fffU;
+
+					if (val[0] == 0x01U)
+						oam_add_mcast_vid(ctx, vid);
+					else
+						oam_del_mcast_vid(ctx, vid);
+				}
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0042U) {
+			/* Multicast Tag Oper: 0=Keep, 1=Strip, 2=Translate(1+4N) */
+			if (w >= 1U && w <= sizeof(ctx->oam_ctc.mcast_tag_oper) &&
+			    (val[0] <= 1U ||
+			     (val[0] == 2U && w >= 5U && ((w - 1U) % 4U) == 0U))) {
+				memcpy(ctx->oam_ctc.mcast_tag_oper, val, w);
+				ctx->oam_ctc.mcast_tag_oper_len = w;
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0043U) {
+			/* MulticastSwitch: 0=IGMP Snooping, 1=CTC Controllable */
+			if (w == 1U && val[0] <= 1U)
+				ctx->oam_ctc.mcast_switch = val[0];
+			else
+				status = 0x86U;
+		} else if (branch == 0xc7U && leaf == 0x0044U) {
+			/* MulticastControl: 0=Del, 1=Add, 2=Clear */
+			if (w >= 1U && val[0] == 0x02U) {
+				ctx->oam_ctc.mcast_ctrl_count = 0;
+				ctx->oam_ctc.mcast_ctrl_len = 0;
+			} else if (w >= 3U && (val[0] == 0x00U || val[0] == 0x01U) &&
+				   val[1] <= 0x05U) {
+				uint8_t op = val[0];
+				uint8_t ctype = val[1];
+				uint8_t cnt = val[2];
+				size_t blen = (size_t)w - 3U;
+
+				if (op == 0x01U) {
+					if (blen > sizeof(ctx->oam_ctc.mcast_ctrl_entries)) {
+						status = 0x87U;
+					} else {
+						ctx->oam_ctc.mcast_ctrl_type = ctype;
+						ctx->oam_ctc.mcast_ctrl_count = cnt;
+						ctx->oam_ctc.mcast_ctrl_len = (uint8_t)blen;
+						if (blen > 0U)
+							memcpy(ctx->oam_ctc.mcast_ctrl_entries,
+							       &val[3], blen);
+						if ((ctype == 0x00U || ctype == 0x01U) &&
+						    cnt > 0U && blen == (size_t)cnt * 10U) {
+							size_t ei;
+
+							for (ei = 0; ei < cnt; ei++) {
+								uint16_t vid =
+									oam_be16(&val[3U + ei * 10U + 8U]) &
+									0x0fffU;
+								oam_add_mcast_vid(ctx, vid);
+							}
+						}
+					}
+				} else {
+					if (blen == 0U ||
+					    (blen == ctx->oam_ctc.mcast_ctrl_len &&
+					     memcmp(ctx->oam_ctc.mcast_ctrl_entries,
+						    &val[3], blen) == 0)) {
+						ctx->oam_ctc.mcast_ctrl_count = 0;
+						ctx->oam_ctc.mcast_ctrl_len = 0;
+					}
+				}
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc7U && leaf == 0x0045U) {
+			if (w == 1U)
+				ctx->oam_ctc.group_num_max = val[0];
+			else
+				status = 0x86U;
+		} else if (branch == 0xc7U &&
+			   (leaf == 0x0046U || leaf == 0x0047U)) {
+			/* Read-only per CTC 3.0; OLT uses 0xC9/0x0048 */
+			status = 0x86U;
+		} else if (branch == 0xc9U && leaf == 0x0048U) {
+			/* acFastLeaveAdminControl (4B BE32: 1=deact, 2=act) */
+			if (w == 4U) {
+				uint32_t v = oam_be32(val);
+
+				if (v == 1U || v == 2U) {
+					ctx->oam_ctc.fast_leave_admin_state = v;
+					zte_pond_log_event(
+						ctx, "oam",
+						"CTC FastLeaveAdminControl -> %s",
+						v == 2U ? "activated" : "deactivated");
+				} else {
+					status = 0x86U;
+				}
+			} else {
+				status = 0x86U;
+			}
+		} else if (branch == 0xc9U && leaf == 0x0001U) {
+			zte_pond_log_event(ctx, "oam",
+					   "CTC ResetONU action acknowledged");
+		} else if (branch == 0xc9U && leaf == 0x0002U) {
+			zte_pond_log_event(ctx, "oam",
+					   "CTC SleepControl action acknowledged");
 		}
 
 		resp[roff + 0] = branch;
 		oam_put_be16(&resp[roff + 1], leaf);
-		resp[roff + 3] = 0x80U; /* Set_OK */
+		resp[roff + 3] = status;
 		roff += 4U;
 		pos += 4U + w;
 	}
