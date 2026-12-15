@@ -406,6 +406,29 @@ struct zte_cfg_file_stat {
 };
 
 /* Daemon runtime context (~110 KB flat BSS/heap, zero dynamic fragmentation) */
+#define ZTE_OAM_MAX_PORTS       8U
+#define ZTE_OAM_VLAN_RAW_MAX    127U
+#define ZTE_OAM_MCAST_CTRL_MAX  124U
+
+struct zte_oam_ctc_port {
+	uint8_t eth_port_pause;
+	uint32_t port_loop_detect;
+	uint32_t phy_admin_state;
+	uint32_t autoneg_admin_state;
+	uint8_t vlan_raw[ZTE_OAM_VLAN_RAW_MAX];
+	uint8_t vlan_raw_len;
+	uint16_t mcast_vids[16];
+	uint8_t mcast_vid_cnt;
+	uint8_t mcast_tag_oper[127];
+	uint8_t mcast_tag_oper_len;
+	uint8_t mcast_ctrl_type;
+	uint8_t mcast_ctrl_count;
+	uint8_t mcast_ctrl_rec_len;
+	uint8_t mcast_ctrl_entries[ZTE_OAM_MCAST_CTRL_MAX];
+	uint8_t mcast_ctrl_len;
+	uint8_t group_num_max;
+};
+
 struct zte_pond_ctx {
 	struct zte_factory_info fac;
 	struct zte_uci_cfg cfg;
@@ -530,26 +553,14 @@ struct zte_pond_ctx {
 	/* Per-session CTC 3.0 extended attribute state (reset on OAM reset) */
 	struct {
 		bool initialized;
-		uint8_t service_sla[96];
+		uint8_t service_sla[127];
 		uint8_t service_sla_len;
 		uint32_t holdover_state;
 		uint32_t holdover_time_ms;
 		uint8_t active_pon_if;
-		uint8_t eth_port_pause;
-		uint32_t port_loop_detect;
-		uint32_t phy_admin_state;
-		uint32_t autoneg_admin_state;
-		uint8_t vlan_raw[96];
-		uint8_t vlan_raw_len;
-		uint8_t mcast_tag_oper[65];
-		uint8_t mcast_tag_oper_len;
 		uint8_t mcast_switch;
-		uint8_t mcast_ctrl_type;
-		uint8_t mcast_ctrl_count;
-		uint8_t mcast_ctrl_entries[96];
-		uint8_t mcast_ctrl_len;
-		uint8_t group_num_max;
 		uint32_t fast_leave_admin_state;
+		struct zte_oam_ctc_port ports[ZTE_OAM_MAX_PORTS];
 	} oam_ctc;
 
 	/* Optional board-agnostic optical status LEDs (sysfs :pon / :los / :net) */
