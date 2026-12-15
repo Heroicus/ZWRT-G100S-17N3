@@ -1,0 +1,32 @@
+From: Heroicus <163228373+Heroicus@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: tighten RX BA reorder timeout to 40ms across all TIDs
+
+Tighten the software RX Block Ack reorder flush timeout for AC_BE/AC_BK
+(TID 0-3) from HZ / 10 (100 ms) to HZ / 25 (40 ms), matching AC_VI/AC_VO.
+On modern HE/EHT 80/160 MHz links, 40 ms still accommodates multiple hardware
+retry TXOPs while preventing 100 ms uplink head-of-line stalls whenever a
+single MPDU is lost before Block Ack Request (BAR) recovery.
+
+Signed-off-by: Heroicus <163228373+Heroicus@users.noreply.github.com>
+---
+ agg-rx.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -6,10 +6,11 @@
+ 
+ static unsigned long mt76_aggr_tid_to_timeo(u8 tidno)
+ {
+-	/* Currently voice traffic (AC_VO) always runs without aggregation,
+-	 * no special handling is needed. AC_BE/AC_BK use tids 0-3. Just check
+-	 * for non AC_BK/AC_BE and set smaller timeout for it. */
+-	return HZ / (tidno >= 4 ? 25 : 10);
++	/* Keep software RX BA reorder flush bounded to 40 ms across all TIDs
++	 * (matching AC_VI/AC_VO) to avoid 100 ms AC_BE head-of-line stalls.
++	 */
++	(void)tidno;
++	return HZ / 25;
+ }
+ 
+ static void

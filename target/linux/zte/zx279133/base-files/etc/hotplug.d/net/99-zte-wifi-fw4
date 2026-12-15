@@ -23,6 +23,29 @@ zte_wifi_set_irq_mask() {
 		printf '%x' "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null
 }
 
+zte_wifi_pin_tx_kthreads() {
+	local mask="$1" pid_dir pid comm cmd
+
+	command -v taskset >/dev/null 2>&1 || return 0
+	for pid_dir in /proc/[0-9]*; do
+		[ -r "$pid_dir/comm" ] || continue
+		[ ! -e "$pid_dir/exe" ] || continue
+		cmd=""
+		IFS= read -r cmd < "$pid_dir/cmdline" 2>/dev/null || true
+		[ -z "$cmd" ] || continue
+		IFS= read -r comm < "$pid_dir/comm" 2>/dev/null || continue
+		case "$comm" in
+		mt76-tx*)
+			pid="${pid_dir##*/}"
+			case "$pid" in
+			''|*[!0-9]*) continue ;;
+			esac
+			taskset -p "$mask" "$pid" >/dev/null 2>&1 || true
+			;;
+		esac
+	done
+}
+
 zte_wifi_tune_irqs() {
 	local ncpu dev vendor device msi has_msi legacy_irq line irq mask
 	local has_mt_hif mt_pri_mask mt_hif_mask ath_mask
@@ -114,6 +137,10 @@ zte_wifi_tune_irqs() {
 			;;
 		esac
 	done < /proc/interrupts
+
+	# Keep mt76-tx worker kthreads off NPU/PON CPU0 (and CPU0..1 on 4-core
+	# ZX279132) by co-locating them with the 5 GHz HIF core.
+	zte_wifi_pin_tx_kthreads "$mt_hif_mask"
 }
 
 zte_wifi_tune_irqs
@@ -125,7 +152,12 @@ zte_wifi_tune_irqs
 	zte_wifi_tune_irqs
 	if [ -x /sbin/fw4 ] && \
 	   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
-		/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
+		if /etc/init.d/firewall enabled 2>/dev/null; then
+			fw4 reload >/dev/null 2>&1
+			# Re-pin after procd's 1 s firewall->packet_steering trigger settles
+			sleep 2
+			zte_wifi_tune_irqs
+		fi
 	fi
 ) >/dev/null 2>&1 &
 

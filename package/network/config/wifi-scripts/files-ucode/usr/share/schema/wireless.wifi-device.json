@@ -203,11 +203,11 @@
 		},
 		"he_mu_edca_ac_be_ecwmin": {
 			"type": "number",
-			"default": 9
+			"default": 4
 		},
 		"he_mu_edca_ac_be_timer": {
 			"type": "number",
-			"default": 255
+			"default": 8
 		},
 		"he_mu_edca_ac_bk_aci": {
 			"type": "number",
@@ -223,11 +223,11 @@
 		},
 		"he_mu_edca_ac_bk_ecwmin": {
 			"type": "number",
-			"default": 9
+			"default": 5
 		},
 		"he_mu_edca_ac_bk_timer": {
 			"type": "number",
-			"default": 255
+			"default": 8
 		},
 		"he_mu_edca_ac_vi_aci": {
 			"type": "number",
@@ -247,7 +247,7 @@
 		},
 		"he_mu_edca_ac_vi_timer": {
 			"type": "number",
-			"default": 255
+			"default": 8
 		},
 		"he_mu_edca_ac_vo_aci": {
 			"type": "number",
@@ -267,7 +267,7 @@
 		},
 		"he_mu_edca_ac_vo_timer": {
 			"type": "number",
-			"default": 255
+			"default": 8
 		},
 		"he_mu_edca_qos_info_param_count": {
 			"type": "number",
