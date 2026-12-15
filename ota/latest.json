@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-15T07:58:57Z",
+  "generated_at": "2026-12-15T09:18:02Z",
   "channels": {
     "stable": {
-      "version": "2.0.1",
-      "published_at": "2026-12-15T07:58:57Z",
-      "notes": "ZWRT v2.0.1 正式版（中兴 G100S-17N3 / G100P-17N3 双板型）：\n- 无线低延迟与稳定性全面优化：修复 Wi-Fi 7 多链路高优先级流量错发 2.4GHz 与硬件加速 BA 恢复问题、收紧上行重排与 MU-EDCA 退避窗口、默认开启 5GHz 自动打孔抗干扰、修复弱信号漫游频繁扫描与升级后 CPU 调频策略残留。\n- 首页实时网速与链路延迟修复：恢复 1Hz 硬件流表统计回写并升级平滑采样窗，消除恒速测速锯齿跳变；默认关闭动态降速时亦可按需显示链路延迟。\n- 软件商店兼容率提升至 96.7%：签名源补齐 13 个防火墙兼容包（零固件体积增长）并清理内置无效软件源。\n- 纯开源多制式 Mini-OLT 与 10G-EPON 增强：内置按需启动的多制式纯 Rust Mini-OLT 引擎与监控终端隔离支持，补齐 10G-EPON 诊断与标准管理扩展。\n- 安全在线升级：统一单入口更新清单并启用离线 Ed25519 验签与防回退保护，兼容 v2.0.0 直接一键在线升级。",
+      "version": "2.1.0",
+      "published_at": "2026-12-15T09:18:02Z",
+      "notes": "ZWRT v2.1.0 正式版（中兴 G100S-17N3 / G100P-17N3 双板型）：\n- 纯开源下联光口（Mini-OLT）真机出光与光模块监控：补齐硬件复位安全门控、光模块完整初始化与掉电自愈巡检、零依赖实时光功率/温度/偏置电流/电压解码，以及真机实测 GPON 测距与静音指示灯联动。\n- 全新浅色「下联光口（Mini-OLT）」管理页：一键启停按需服务（默认关闭、零常驻后台进程），支持多制式切换、通用透明桥接与监控客户端隔离一键切换、在线从光猫列表与光衰告警展示。\n- 无线稳定性与真机保配置升级修复：修复无线发送线程绑核被系统包转发配置覆盖的问题；老版本保配置升级自动补全无线硬件加速参数并一次性释放历史 1000 MHz 频率上限至 1200 MHz；新增无线连接与硬件转发加固及核心温度优先读取。\n- 安全在线升级：继续采用统一单入口离线 Ed25519 验签清单，完整保留既有软件源并兼容 v2.0.0 / v2.0.1 直接一键在线升级。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin",
-          "size": 29573526,
-          "sha256": "eb53264ec88cb42821e1a310823dc256c2badd73bdb11c6d75587fc6d8cd6d8d",
+          "size": 29604246,
+          "sha256": "d8689a11803d2d8192677406336376485e9e4d6e96ce88f650bf52167ab55c36",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin",
-          "size": 29573792,
-          "sha256": "bfae6adc93d2bfa4b3e4f7f14cfde79e8227188cca77e9614d0caea9d8f8a3a0",
+          "size": 29604512,
+          "sha256": "bedeb9eed59a1ecab95aed2aefcdf9b69a1224484cded4d31c42cc4fffa5f5d5",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.1.0/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
         }
       },
-      "build_id": "ae1d9ebbda0547f71d494ea6be6219b47eaccfa9",
-      "release_sequence": 201,
-      "expires_at": 1812873537
+      "build_id": "8484138978c9d70e9787ab57334ff4ef951bab80",
+      "release_sequence": 210,
+      "expires_at": 1812878282
     },
     "beta": null
   }
