@@ -1,12 +1,12 @@
-name: Verify and sign pinned local G100 v1.4.4 kernel packages
+name: Verify and sign pinned local G100 v2.3.0 kernel packages
 on:
   workflow_dispatch:
     inputs:
       release_tag:
         type: choice
         required: true
-        options: [v1.4.4]
-        default: v1.4.4
+        options: [v2.3.0]
+        default: v2.3.0
       publish_kmods:
         type: boolean
         required: false
@@ -17,7 +17,7 @@ jobs:
   fetch:
     permissions:
       contents: write
-    if: github.repository == 'Heroicus/ZWRT-G100S-17N3' && github.ref == 'refs/heads/g100-woe-pon' && inputs.release_tag == 'v1.4.4' && !inputs.publish_kmods
+    if: github.repository == 'Heroicus/ZWRT-G100S-17N3' && github.ref == 'refs/heads/g100-woe-pon' && inputs.release_tag == 'v2.3.0' && !inputs.publish_kmods
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     defaults:
@@ -30,8 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/880735735 -H 'Accept: application/octet-stream' > input.tar
-          echo '38a52a0be896b89a696a016f7b9e9700a4fb9e95cf77f719dbe5c2937cddf5b9  input.tar'|sha256sum -c -
+          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/888697302 -H 'Accept: application/octet-stream' > input.tar
+          echo 'a721d95d66ff1a4752ba53269689e8c649d0813b5ba8d880cd4cef571e3fcfa6  input.tar'|sha256sum -c -
       - name: Transfer the verified input without exposing a signing key to this job
         uses: actions/upload-artifact@v4
         with:
@@ -57,15 +57,15 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          echo '38a52a0be896b89a696a016f7b9e9700a4fb9e95cf77f719dbe5c2937cddf5b9  input.tar'|sha256sum -c -
+          echo 'a721d95d66ff1a4752ba53269689e8c649d0813b5ba8d880cd4cef571e3fcfa6  input.tar'|sha256sum -c -
           mkdir feed apk-src
           tar --no-same-owner -xf input.tar -C feed
-          test "$(find feed -type f |wc -l)" = 250
+          test "$(find feed -type f |wc -l)" = 266
           test "$(find feed -type l |wc -l)" = 0
           mv feed/apk-3.0.5.tar.zst .
           echo 'bdb70571302d4baeafd4558522a49ce4c834c2acb51b954a19a3eea7f20b01b7  apk-3.0.5.tar.zst'|sha256sum -c -
           tar --no-same-owner -xf apk-3.0.5.tar.zst -C apk-src --strip-components=1
-          test "$(find feed -name '*.apk' |wc -l)" = 249
+          test "$(find feed -name '*.apk' |wc -l)" = 265
           test ! -e feed/public-key.pem
       - name: Build apk-tools 3.0.5 from its pinned OpenWrt source
         run: |
@@ -101,24 +101,24 @@ jobs:
           mkdir keys
           cp feed/public-key.pem keys/
           cd feed
-          packages=(kernel-*.apk kmod-*.apk)
-          test "${#packages[@]}" = 249
+          packages=(*.apk)
+          test "${#packages[@]}" = 265
           for f in "${packages[@]}";do
              "$apk" adbsign --allow-untrusted --keys-dir "$RUNNER_TEMP/keys" --sign-key "$work/key.pem" "$f"
           done
           "$apk" verify --keys-dir "$RUNNER_TEMP/keys" "${packages[@]}" > ../signed.log
-          test "$(grep -c ': OK$' ../signed.log)" = 249
+          test "$(grep -c ': OK$' ../signed.log)" = 265
           "$apk" mkndx --keys-dir "$RUNNER_TEMP/keys" --sign-key "$work/key.pem" --output packages.adb "${packages[@]}"
           "$apk" verify --keys-dir "$RUNNER_TEMP/keys" packages.adb
           unlink "$work/key.pem"
           chmod 644 -- *.apk *.adb public-key.pem
           sha256sum *.apk *.adb public-key.pem > SHA256SUMS.txt
           sha256sum -c --quiet SHA256SUMS.txt
-          echo "Pinned public key $pub. All 249 packages and the index passed."
+          echo "Pinned public key $pub. All 265 packages and the index passed."
       - name: Upload verified packages only
         uses: actions/upload-artifact@v4
         with:
-          name: istoreos-g100-kmods-v1.4.4
+          name: istoreos-g100-kmods-v2.3.0
           path: ${{ runner.temp }}/feed/
           if-no-files-found: error
           compression-level: 0
