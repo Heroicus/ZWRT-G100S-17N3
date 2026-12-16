@@ -1,31 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-15T19:18:26Z",
+  "generated_at": "2026-12-16T04:36:32Z",
   "channels": {
     "stable": {
-      "version": "2.2.1",
-      "published_at": "2026-12-15T19:18:26Z",
-      "notes": "ZWRT 2.2.1：彻底修复焊接 BoB 下联光口 pon_abs=1 误拦截与内核 765 读回防误判（已实机点亮 +3.55 dBm）；全面重构 Wi-Fi 7 MLO 休眠仲裁/40ms 非对称唤醒防抖/连续流排空边界/槽位自动补领，新增 hostapd MLO 5G 主链路优先引导（覆盖已保存热点与首次扫频）与 6 项 MRU 全生命周期加固；修复托管 MLO 改无线配置后开关误锁死与 5G auto 断链问题。",
+      "version": "2.3.0",
+      "published_at": "2026-12-16T04:36:32Z",
+      "notes": "ZWRT 2.3.0：新增 G100P-17N6（vid=11）512M 独立适配与坏块感知迁移工具；新增出厂非法 SN 长度防护（Issue #11）；下联 Mini-OLT 新增原生 OMCI LOID 认证（CTC 65530 / ITU-T 256，内置电信 subGateway/0000000000 预设与 accept_any）；修复下联标准 GPON 从光猫 O2->O3 发现时隙与突发接收参数（Issue #12）；发布包改用简洁三机型文件名，保持旧版无缝 OTA。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin",
-          "size": 29245846,
-          "sha256": "a1dfbc3d60f37b7e8c4a4219df4ab4c77e11a5b5de3a5eefe048ef630eee9a7b",
+          "filename": "G100SP-17N3-256M-sysupgrade.bin",
+          "size": 29256081,
+          "sha256": "a5143ee3ef338da5df2781431dc7b090047b6f6115fd0ff87e2edefa2f40237f",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.1/istoreos-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/G100SP-17N3-256M-sysupgrade.bin"
+        },
+        "zte,g100p-17n6": {
+          "filename": "G100SP-17N6-512M-sysupgrade.bin",
+          "size": 29256305,
+          "sha256": "855874577f18b8f501ebc8ccde92c92ec312c8874d7938790c0fb5029d0a28b5",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin",
-          "size": 29246112,
-          "sha256": "72230e6462b67a56a25b4d8372fbf08eab9b216263f3b0d7780bd571488ca2d6",
+          "filename": "G100SP-17N3-512M-sysupgrade.bin",
+          "size": 29256347,
+          "sha256": "4369f8c10b1e1a2d0f9103389a2fec54019edabfa72151c4ebea96e46b09eb54",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.2.1/istoreos-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "79207be1205adea07da009f2747d36366f67d296",
-      "release_sequence": 221,
-      "expires_at": 1812914306
+      "build_id": "a031d98d86837f76ffb827b35f1394a24dc4347c",
+      "release_sequence": 230,
+      "expires_at": 1828931792
     },
     "beta": null
   }
