@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-16T14:53:21Z",
+  "generated_at": "2026-12-16T16:01:06Z",
   "channels": {
     "stable": {
-      "version": "3.0.0",
-      "published_at": "2026-12-16T14:53:21Z",
+      "version": "3.0.1",
+      "published_at": "2026-12-16T16:01:06Z",
       "notes": "",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
           "size": 29348240,
-          "sha256": "8c6d923db0b6a37cc761afe05b7e0b89208c057625b588b3895a54d021b6b863",
+          "sha256": "ff7af4958af3eeebb9a87a33c41ef3c2d7a484df6e3b195811cbe8454eecf4e7",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.0/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.1/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
           "size": 29348464,
-          "sha256": "e13e67eb5f15655626f4a630075c7b19d6083d21cb67524378da9010f2129b87",
+          "sha256": "b47719ce6b0031bb02f150cfa403d427cc93288ff8facb75bcbaa29a4457d355",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.0/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.1/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
           "size": 29348506,
-          "sha256": "9912fe10fb9c17a2a0394192b838410a74f7db5a0fda2cba3998cb6b4bcda3c6",
+          "sha256": "bea32e3ed696c8176b274ec812a58c6b947be1d7e05abff4012be785fe3ce433",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.0/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.1/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "242aa77bf3d9ded4a998f994387436abec75ec2c",
-      "release_sequence": 300,
-      "expires_at": 1812984800
+      "build_id": "9bf83ba42f3fbb64580de4a13ffb93c0e5c0b9d2",
+      "release_sequence": 301,
+      "expires_at": 1812988866
     },
     "beta": null
   }
