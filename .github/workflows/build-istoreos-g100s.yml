@@ -30,8 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/891903596 -H 'Accept: application/octet-stream' > input.tar
-          echo '6838f8972229f96cd7331f756ca07a5bdda9ef485b6837975a647478c761de08  input.tar'|sha256sum -c -
+          gh api repos/Heroicus/ZWRT-G100S-17N3/releases/assets/891908466 -H 'Accept: application/octet-stream' > input.tar
+          echo '152ba30f169eefae107bc5c338301e3789b895b766fcef6e3664d48e48f16be3  input.tar'|sha256sum -c -
       - name: Transfer the verified input without exposing a signing key to this job
         uses: actions/upload-artifact@v4
         with:
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          echo '6838f8972229f96cd7331f756ca07a5bdda9ef485b6837975a647478c761de08  input.tar'|sha256sum -c -
+          echo '152ba30f169eefae107bc5c338301e3789b895b766fcef6e3664d48e48f16be3  input.tar'|sha256sum -c -
           mkdir feed apk-src
           tar --no-same-owner -xf input.tar -C feed
           test "$(find feed -type f |wc -l)" = 266
