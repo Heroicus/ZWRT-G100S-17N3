@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config ZX279133_FXS_PROBE
+	tristate "ZX279133 passive FXS ID inventory"
+	depends on OF
+	default n
+	help
+	  Decode a captured stock SLIC ID without touching SPI, GPIO or power.
+	  There is no hardware transport and no converter enable path.
+	  This does not verify the electrical state of a physical board.

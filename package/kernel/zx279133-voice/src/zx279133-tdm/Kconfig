@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config ZX279133_TDM
+	tristate "ZTE ZX279133 isolated TDM1 digital loopback"
+	depends on OF && HAS_IOMEM && HAS_DMA && COMMON_CLK && RESET_CONTROLLER
+	default n
+	help
+	  Diagnostic four-lane internal loopback only. Requires a verified
+	  exclusive TDM reset, clock resources and physical SLIC isolation.
+	  Does not configure the pinmux, a SLIC, or an external audio link.
+	  No sound subsystem dependency. Module name: zx279133_tdm.

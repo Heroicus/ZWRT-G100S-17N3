@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * CPP include once near the end of zx279133-zte-g100s-17n3.dts.
+ * The 256 MiB G100P defines G100_FLASH_256M before including that file.
+ * The 0x78 span is the known register window, not a decoded bus aperture.
+ * Neither status alone nor selecting the package authorizes a bench run.
+ */
+#ifndef ZX279133_VOICE_STAGING_DTSI
+#define ZX279133_VOICE_STAGING_DTSI
+/ {
+	soc {
+		tdm1: audio-controller@14f08000 {
+			compatible = "zte,zx279133-tdm";
+			reg = <0x0 0x14f08000 0x0 0x78>;
+			/* Missing: verified interrupts, clocks, clock-names,
+			 * resets, reset-names ("tdm"), isolated clock mode
+			 * and physical isolation attestation. No pinctrl here.
+			 */
+			status = "disabled";
+		};
+	};
+
+	fxs_inventory: fxs-inventory {
+		compatible = "zte,zx279133-fxs-id";
+#ifdef G100_FLASH_256M
+		/* G100P: connector count only. Population and mode unknown. */
+		zte,fxs-ports = <4>;
+#else
+		/* G100S: prior Si32192 evidence is not a live ID sample. */
+		zte,fxs-ports = <1>;
+#endif
+		/* No reset release, SSP1 client, power supply or ID assertion. */
+		status = "disabled";
+	};
+};
+#endif
