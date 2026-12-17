@@ -10,6 +10,8 @@ pub mod cli;
 pub mod epoll_sys;
 pub mod http;
 pub mod ipc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod plugin_inventory;
 #[cfg(target_os = "linux")]
 pub mod server;
 pub mod telemetry;
