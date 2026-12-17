@@ -1623,7 +1623,6 @@ fn install_cfg_atomic(new_bytes: &[u8], expected_current: &[u8]) -> bool {
 // libuci locks the package inode but drops that lock *before* its rename.
 // Exchange keeps the actual displaced inode available for post-commit checks.
 fn exchange_files(a: &Path, b: &Path) -> bool {
-    use std::os::raw::c_char;
     let (Ok(a), Ok(b)) = (
         CString::new(a.as_os_str().as_bytes()),
         CString::new(b.as_os_str().as_bytes()),
@@ -1632,20 +1631,35 @@ fn exchange_files(a: &Path, b: &Path) -> bool {
     };
     #[cfg(target_os = "macos")]
     {
+        use std::os::raw::c_char;
         extern "C" {
             fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
         }
         const RENAME_SWAP: u32 = 0x0000_0002;
         unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) == 0 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        use std::os::raw::c_long;
         extern "C" {
-            fn renameat2(afd: i32, a: *const c_char, bfd: i32, b: *const c_char, flags: u32) -> i32;
+            fn syscall(number: c_long, ...) -> c_long;
         }
+        // Linux UAPI syscall numbers for the two supported target ABIs.
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: c_long = 276;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: c_long = 316;
         const AT_FDCWD: i32 = -100;
         const RENAME_EXCHANGE: u32 = 2;
-        unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) == 0 }
+        // musl does not export renameat2 on every supported toolchain. Keep
+        // the single kernel exchange; a non-atomic rename is not equivalent.
+        // SAFETY: both CString arguments remain live and flags are constant.
+        unsafe { syscall(SYS_RENAMEAT2, AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) == 0 }
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
+    {
+        let _ = (a, b);
+        false
     }
 }
 
