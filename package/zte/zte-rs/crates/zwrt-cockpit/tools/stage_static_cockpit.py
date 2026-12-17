@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import json
 import re
 import stat
+import struct
 
 from cockpit_asset_inventory import ASSET_SPECS, HOME_ROUTES
 
@@ -272,6 +273,57 @@ def stage(output: Path, files: dict[str, bytes]) -> None:
             file.write(data)
 
 
+def image_file(root: Path, name: str, max_bytes: int, *, executable: bool = False) -> bytes:
+    # This is an already extracted, stable build artifact, not a running rootfs.
+    path = root / name
+    info = path.lstat()
+    if (path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode)
+            or not 0 < info.st_size <= max_bytes or (executable and not info.st_mode & 0o111)):
+        raise ValueError(f"invalid extracted image file: {name}")
+    return path.read_bytes()
+
+
+def aarch64_load_segments(raw: bytes) -> list[bytes]:
+    if (len(raw) < 64 or raw[:7] != b"\x7fELF\x02\x01\x01"
+            or struct.unpack_from("<HHI", raw, 16) not in ((2, 183, 1), (3, 183, 1))):
+        raise ValueError("installed uhttpd is not an AArch64 executable")
+    phoff, = struct.unpack_from("<Q", raw, 32)
+    ehsize, entsize, count = struct.unpack_from("<HHH", raw, 52)
+    if ehsize != 64 or entsize != 56 or not 0 < count <= 128 or not 64 <= phoff <= len(raw) - count * entsize:
+        raise ValueError("invalid ELF program table in installed uhttpd")
+    segments = []
+    for offset in range(phoff, phoff + count * entsize, entsize):
+        kind, flags, start, _, _, size, memsz, _ = struct.unpack_from("<IIQQQQQQ", raw, offset)
+        if kind != 1:  # PT_LOAD
+            continue
+        if not size <= memsz or not start <= len(raw) - size:
+            raise ValueError("invalid ELF segment in installed uhttpd")
+        if flags & 4 and size:  # PF_R
+            segments.append(raw[start:start + size])
+    return segments
+
+
+def check_extracted_image(root: Path, files: dict[str, bytes]) -> None:
+    expected_manifest = files["asset-manifest.json"]
+    manifest = json.loads(expected_manifest)
+    for name, data in files.items():
+        if name == "ferro-static-assets.h":
+            continue  # Build input for uhttpd, not an installed asset.
+        installed = image_file(root, f"usr/share/ferro-cockpit/{name}", len(data))
+        if installed != data:
+            raise ValueError(f"extracted Cockpit asset differs from pinned candidate: {name}")
+
+    native = image_file(root, "usr/sbin/uhttpd", 4 * 1024 * 1024, executable=True)
+    segments = aarch64_load_segments(native)
+    # The staged header writes this prefix and ETags as C string literals. Locate
+    # those exact bytes in loaded data, not in symbol tables or an appended note.
+    marker = expected_manifest.split(b'  "evidence_level": ', 1)[0]
+    expected_strings = [marker, *(row["etag"].encode() for row in manifest["assets"])]
+    if not all(any(value + b"\0" in segment for segment in segments) for value in expected_strings):
+        raise ValueError("installed uhttpd lacks the pinned Cockpit carrier markers")
+    image_file(root, "etc/init.d/uhttpd", 256 * 1024, executable=True)
+
+
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, required=True)
@@ -279,9 +331,18 @@ def main() -> None:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--output", type=Path)
     target.add_argument("--header", type=Path)
+    target.add_argument("--check-extracted-image", type=Path)
     opts = parser.parse_args()
     repo = opts.repository.resolve(strict=True)
     files = build(repo, opts.source_commit)
+    if opts.check_extracted_image:
+        try:
+            check_extracted_image(opts.check_extracted_image.resolve(strict=True), files)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Cockpit image verification failed: {error}\n")
+        print("verified extracted static bytes and native AArch64 carrier markers; "
+              "service startup, HTTPS and authentication not measured")
+        return
     if opts.header:
         header = opts.header
         data = files["ferro-static-assets.h"]

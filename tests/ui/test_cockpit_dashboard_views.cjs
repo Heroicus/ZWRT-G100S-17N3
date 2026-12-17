@@ -77,6 +77,7 @@ test('the bundled settings and standalone login preserve routes, permissions and
   const cancelled = new Set();
   const staleInterceptions = [];
   const replies = new Set();
+  let deniedStatus = 401;
   let fibreRead = false;
   let outletRead = false;
   let flightRead = true;
@@ -100,7 +101,7 @@ test('the bundled settings and standalone login preserve routes, permissions and
           if (url.pathname === nativeStatus || url.pathname === nativeHistory) {
             const frame = url.pathname === nativeStatus ? (fibreRead ? optics : outletRead && outlet) : (flightRead && history);
             if (frame) { body = Buffer.from(JSON.stringify(frame)); type = 'application/json'; native = true; }
-            else status = 401;
+            else status = url.pathname === nativeStatus ? deniedStatus : 401;
           } else if (assets.has(url.pathname)) [type, body] = assets.get(url.pathname);
           else if (url.pathname === '/') { type = 'text/html'; body = homeHtml; }
           else if (loginPaths.includes(url.pathname)) {
@@ -379,6 +380,17 @@ test('the bundled settings and standalone login preserve routes, permissions and
     outletRead = false;
     await until(() => document.querySelector('#now [role=status]')?.innerText.includes('登录后查看'));
     assert.ok(await evaluate(() => !document.querySelector('#now').innerText.includes('bound_wan')));
+    deniedStatus = 403;
+    await navigate('/?proof=denied', '网络总览');
+    await until(() => document.querySelector('#home-next h2')?.textContent === '无权查看接入状态');
+    assert.equal(await evaluate(() => document.querySelector('#home-next').innerText.includes('登录后查看')), false);
+    await navigate('/diagnosis?proof=denied#now', '诊断');
+    await until(() => document.querySelector('#now [role=status]')?.textContent === '无权查看接入状态');
+    assert.ok(await evaluate(() => !document.querySelector('#now').innerText.includes('bound_wan')));
+    deniedStatus = 503;
+    await navigate('/?proof=unavailable', '网络总览');
+    await until(() => document.querySelector('#home-next h2')?.textContent === '暂未取得设备上报');
+    deniedStatus = 401;
     await navigate('/network?proof=missing#wan', '网络');
     await until(() => document.querySelector('#wan-outlet [role=status]')?.textContent === '未知');
     assert.equal(await evaluate(() => document.querySelector('a[href="/net#card-pppoe-wan"]') !== null), true);

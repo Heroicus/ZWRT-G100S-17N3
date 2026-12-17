@@ -381,6 +381,9 @@ impl CarrierWatchdog {
             return CarrierAction::None;
         }
         let Some(st) = link_state else {
+            // The debounce requires uninterrupted evidence, but a missing sample
+            // must not replenish the retry budget or the action interval.
+            self.unhealthy_since_ms = 0;
             return CarrierAction::None;
         };
         if st.is_up && st.carrier {
@@ -415,6 +418,13 @@ impl CarrierWatchdog {
 fn read_pon_link_state(netdev: &str) -> Option<PonLinkState> {
     let base = resolve_path(&format!("/sys/class/net/{netdev}"));
     let flags_raw = fs::read_to_string(base.join("flags")).ok()?;
+    pon_link_state(&flags_raw, || fs::read_to_string(base.join("carrier")).ok())
+}
+
+fn pon_link_state(
+    flags_raw: &str,
+    read_carrier: impl FnOnce() -> Option<String>,
+) -> Option<PonLinkState> {
     let trimmed = flags_raw.trim();
     let hex = trimmed
         .strip_prefix("0x")
@@ -423,9 +433,11 @@ fn read_pon_link_state(netdev: &str) -> Option<PonLinkState> {
     let flags = u32::from_str_radix(hex, 16).ok()?;
     let is_up = (flags & 0x1) != 0;
     let carrier = if is_up {
-        fs::read_to_string(base.join("carrier"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
+        match read_carrier()?.trim() {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        }
     } else {
         false
     };
@@ -1335,6 +1347,43 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pon_link_state_distinguishes_unavailable_carrier_from_carrier_down() {
+        assert_eq!(pon_link_state("0x1", || None), None);
+        assert_eq!(pon_link_state("0x1", || Some("".into())), None);
+        assert_eq!(pon_link_state("0x1", || Some("2\n".into())), None);
+        assert_eq!(
+            pon_link_state("0x1", || Some("0\n".into())),
+            Some(PonLinkState { is_up: true, carrier: false })
+        );
+        assert_eq!(
+            pon_link_state("0x1", || Some("1\n".into())),
+            Some(PonLinkState { is_up: true, carrier: true })
+        );
+        assert_eq!(
+            pon_link_state("0x0", || panic!("admin-down does not read carrier")),
+            Some(PonLinkState { is_up: false, carrier: false })
+        );
+    }
+
+    #[test]
+    fn carrier_watchdog_unknown_interrupts_debounce_without_replenishing_retries() {
+        let mut wd = CarrierWatchdog::default();
+        let no_carrier = Some(PonLinkState { is_up: true, carrier: false });
+        assert_eq!(wd.evaluate(10_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(12_999, true, None), CarrierAction::None);
+        assert_eq!(wd.evaluate(13_000, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(15_999, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(16_000, true, no_carrier), CarrierAction::ResyncDatapath);
+
+        assert_eq!(wd.evaluate(16_100, true, None), CarrierAction::None);
+        assert_eq!(wd.retries, 1);
+        assert_eq!(wd.evaluate(16_200, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(20_999, true, no_carrier), CarrierAction::None);
+        assert_eq!(wd.evaluate(21_000, true, no_carrier), CarrierAction::ResyncDatapath);
+        assert_eq!(wd.retries, 2);
+    }
 
     #[test]
     fn carrier_watchdog_brings_up_admin_down_after_debounce() {

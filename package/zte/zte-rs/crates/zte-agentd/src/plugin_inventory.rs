@@ -90,7 +90,8 @@ fn installed(reader: impl Read) -> Option<Rows> {
             }
             let row = Row {
                 version: version.take()?,
-                arch: arch.take()?,
+                // APK 3 omits the architecture field when it is not recorded.
+                arch: arch.take().unwrap_or_else(|| "unknown".to_owned()),
             };
             if rows.insert(name.take()?, row).is_some() {
                 return None;
@@ -302,6 +303,52 @@ mod tests {
             "x".repeat(MAX_LINE as usize)
         );
         assert!(installed(large.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn apk3_installed_metadata_keeps_only_public_inventory() {
+        // apk-tools 3 writes installed-only records after each package header
+        // (tags, replacement metadata, directory/file names, ACLs, hashes).
+        let apk3 = concat!(
+            "P:luci-app-example\nV:1.0-r1\nA:noarch\n",
+            "g:test\nr:old-package\nq:1\ns:testing\nf:S\n",
+            "F:usr/lib/example\nM:0:0:755\nR:owned-file\n",
+            "a:0:0:644\nZ:Q1AAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\n",
+            "P:kernel\nV:7.3.8-r1\nA:aarch64_cortex-a53\n\n",
+            "P:kmod-mt7996e\nV:7.3.8-r1\nA:aarch64_cortex-a53\n\n",
+        );
+        let view = PluginInventory(installed(apk3.as_bytes()));
+        assert_eq!(
+            view.page(0).unwrap(),
+            concat!(
+                r#"{"schema":1,"mode":"read_only","inventory":"present","feed":"unknown","total":3,"offset":0,"items":["#,
+                r#"{"name":"kernel","installed":"7.3.8-r1","available":null,"arch":"aarch64_cortex-a53","abi":"unknown","kind":"kernel"},"#,
+                r#"{"name":"kmod-mt7996e","installed":"7.3.8-r1","available":null,"arch":"aarch64_cortex-a53","abi":"unknown","kind":"module"},"#,
+                r#"{"name":"luci-app-example","installed":"1.0-r1","available":null,"arch":"noarch","abi":"unknown","kind":"app"}]}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn apk3_optional_arch_does_not_hide_a_mixed_inventory() {
+        // apk_pkg_write_index_header in apk-tools 3 omits A when it is empty.
+        let apk3 = concat!(
+            "P:legacy-package\nV:1.0-r1\nT:legacy metadata\n\n",
+            "P:current-package\nV:2.0-r1\nA:aarch64_cortex-a53\n\n",
+        );
+        let view = PluginInventory(installed(apk3.as_bytes()));
+        assert_eq!(
+            view.page(0).unwrap(),
+            concat!(
+                r#"{"schema":1,"mode":"read_only","inventory":"present","feed":"unknown","total":2,"offset":0,"items":["#,
+                r#"{"name":"current-package","installed":"2.0-r1","available":null,"arch":"aarch64_cortex-a53","abi":"unknown","kind":"package"},"#,
+                r#"{"name":"legacy-package","installed":"1.0-r1","available":null,"arch":"unknown","abi":"unknown","kind":"package"}]}"#,
+            ),
+        );
+        for invalid in ["A:\n", "A:invalid arch\n", "A:noarch\nA:noarch\n"] {
+            let apk3 = format!("P:p\nV:1\n{invalid}\n");
+            assert!(installed(apk3.as_bytes()).is_none());
+        }
     }
 
     #[test]

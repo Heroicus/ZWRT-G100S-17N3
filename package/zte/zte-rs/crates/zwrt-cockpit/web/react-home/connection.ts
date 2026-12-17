@@ -72,7 +72,7 @@ export function createHomeConnection(readXray: ReadXray, clock: HomeClock): Home
       stopTimeout = undefined;
       const denied = res.status === 401 || res.status === 403;
       const ready = res.status === 200;
-      state = withTransport(state, id, denied ? 'auth' : ready ? 'ready'
+      state = withTransport(state, id, res.status === 401 ? 'auth' : res.status === 403 ? 'forbidden' : ready ? 'ready'
         : res.status === 0 ? 'offline' : 'unavailable');
       if (ready) state = receiveHomeFrame(state, id, res.data, started, clock.now());
       scheduleExpiry();

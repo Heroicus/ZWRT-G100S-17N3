@@ -92,7 +92,7 @@ pub const REACT_HOME_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/react-home.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-6bb95b42820859c3""#,
+    etag: r#""zwrt2-aee8f881a604bcd1""#,
 };
 
 pub const REACT_RUNTIME_JS: StaticAsset = StaticAsset {
@@ -113,7 +113,7 @@ pub const REACT_SETTINGS_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/react-settings.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-e49ea99edcdc0331""#,
+    etag: r#""zwrt2-2e52ef1c26762721""#,
 };
 
 pub const REACT_LOGIN_JS: StaticAsset = StaticAsset {
@@ -241,7 +241,7 @@ pub const ALL_ASSETS: &[AssetEntry] = &[
     AssetEntry {
         route: "/react-home.js",
         source_file: "react-home.js",
-        raw_bytes: 32050,
+        raw_bytes: 32247,
         asset: REACT_HOME_JS,
     },
     AssetEntry {
@@ -259,7 +259,7 @@ pub const ALL_ASSETS: &[AssetEntry] = &[
     AssetEntry {
         route: "/react-settings.js",
         source_file: "react-settings.js",
-        raw_bytes: 65781,
+        raw_bytes: 65979,
         asset: REACT_SETTINGS_JS,
     },
     AssetEntry {

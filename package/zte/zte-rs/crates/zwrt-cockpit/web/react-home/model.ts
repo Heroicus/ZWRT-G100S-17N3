@@ -6,7 +6,7 @@ import { EMPTY_WAN, WAN_PHASE, clearWanDisplay, receiveWanOutlet, type WanOutlet
 export const FRAME_TTL_MS = 6000;
 // Exact 03e0 AgentD GET /api/v2/xray reuses a sampler result for at most 250 ms.
 export const XRAY_SERVER_CACHE_MS = 250;
-export type Transport = 'connecting' | 'ready' | 'auth' | 'offline' | 'unavailable';
+export type Transport = 'connecting' | 'ready' | 'auth' | 'forbidden' | 'offline' | 'unavailable';
 const MAX_VIEWER_BOOT_EPOCHS = 8;
 export type Tone = 'neutral' | 'good' | 'warn' | 'bad';
 type PonCode = 'unknown' | 'loss' | 'waiting' | 'ready';
@@ -267,6 +267,7 @@ export function receiveHomeFrame(
 
 function notice(transport: Transport, pon: PonState, outlet: WanOutlet | null): Pick<HomeView, 'headline' | 'next' | 'tone'> {
   if (transport === 'auth') return { headline: '登录后查看接入状态', next: '在账号安全中核对当前设备的管理授权。', tone: 'neutral' };
+  if (transport === 'forbidden') return { headline: '无权查看接入状态', next: '设备拒绝了这次读取。请向设备管理员确认查看权限。', tone: 'neutral' };
   if (transport === 'offline') return { headline: '未连接设备', next: '连接设备后再查看光纤与 WAN。', tone: 'neutral' };
   if (transport === 'unavailable') return { headline: '暂未取得设备上报', next: '稍后重试，暂不判断线路故障。', tone: 'neutral' };
   if (transport === 'connecting') return { headline: '正在读取接入状态', next: '等待读取光纤与 WAN。', tone: 'neutral' };

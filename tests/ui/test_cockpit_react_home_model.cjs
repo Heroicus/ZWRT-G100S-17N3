@@ -248,7 +248,11 @@ test('401/403 clear evidence and only explicit reconnect performs another read',
   connection.reconnect();
   await flush();
   assert.equal(count, 2);
+  assert.equal(connection.getSnapshot().headline, '无权查看接入状态');
   noStatus(connection.getSnapshot());
+  clock.advance(39000);
+  await flush();
+  assert.equal(count, 2);
   status = 200;
   connection.reconnect();
   await flush();
