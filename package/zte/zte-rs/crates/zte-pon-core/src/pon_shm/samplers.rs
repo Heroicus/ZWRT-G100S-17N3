@@ -133,62 +133,15 @@ pub fn parse_firewall_uci(text: &str) -> (u8, u8, u8) {
     (flow_sw, flow_hw, fullcone)
 }
 
-/// One kernel entry counts once, even if both flags are present.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Conntrack {
-    pub total: u32,
-    pub hw: u32,
-    pub sw: u32,
-}
-
-pub fn scan_conntrack<R: BufRead>(mut r: R, limit: u32) -> Option<Conntrack> {
-    use std::io::Read;
-    let mut counts = Conntrack::default();
-    let mut line = Vec::with_capacity(512);
-    loop {
-        line.clear();
-        // A corrupt row must not grow the read buffer or yield partial percentages.
-        if (&mut r).take(4096).read_until(b'\n', &mut line).ok()? == 0 {
-            return Some(counts);
-        }
-        if !line.ends_with(b"\n") || counts.total >= limit {
-            return None;
-        }
-        let mut sw = false;
-        let mut hw = false;
-        for word in line.split(|c| c.is_ascii_whitespace()) {
-            sw |= word == b"[OFFLOAD]";
-            hw |= word == b"[HW_OFFLOAD]";
-        }
-        counts.total += 1;
-        counts.hw += u32::from(hw);
-        counts.sw += u32::from(sw && !hw);
-    }
-}
+pub use zte_sys::dataplane_read::{
+    parse_offload_summary, parse_offload_summary_snapshot, scan_conntrack, Conntrack, OffloadSummary,
+};
 
 /// ABI v4 exposes the historical combined count, never a hardware hit ratio.
 pub fn sample_conntrack_reader<R: BufRead>(reader: R) -> (u32, u32) {
     scan_conntrack(reader, 1_048_576)
         .map(|c| (c.total, c.hw + c.sw))
         .unwrap_or((u32::MAX, u32::MAX))
-}
-
-pub fn parse_offload_summary(line: &str) -> Option<u32> {
-    let value = |key: &str| -> Option<u64> {
-        let mut values = line.split_ascii_whitespace().filter_map(|t| {
-            let (k, v) = t.split_once('=')?;
-            (k == key).then_some(v)
-        });
-        let v = values.next()?.parse().ok()?;
-        values.next().is_none().then_some(v)
-    };
-    if value("version")? != 1 || value("ready")? != 1 {
-        return None;
-    }
-    value("generation")?;
-    let used = value("zcam_used")?;
-    let capacity = value("zcam_capacity")?;
-    (capacity > 0 && used <= capacity && capacity < u32::MAX as u64).then_some(used as u32)
 }
 
 /// Convenience wrapper over [`sample_conntrack_reader`] for in-memory text fixtures.

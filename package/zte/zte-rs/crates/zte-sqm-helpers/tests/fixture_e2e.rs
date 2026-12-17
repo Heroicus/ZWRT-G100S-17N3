@@ -119,6 +119,11 @@ fn populate_full_npu_fixture(fx: &Fixture) {
 
     let eth = "sys/devices/platform/soc/19000000.ethernet/";
     fx.write(&format!("{eth}offload_info"), "api=2 ready=1 ikey_depth=512 stat_depth=256 age_depth=128 ddr_bytes=16777216\n", false);
+    fx.write(
+        &format!("{eth}offload_summary"),
+        "version=1 ready=1 generation=7 zcam_used=0 zcam_capacity=5120\n",
+        false,
+    );
     fx.write(&format!("{eth}npu_qos"), "enabled=1 seddr_mb=32 plcr_buckets=2028\n", false);
     fx.write(&format!("{eth}npu_esp_rss"), "active=1 ipv6=1\n", false);
     fx.write(&format!("{eth}wan_ports"), "pon\nlan1\n", false);
@@ -210,9 +215,10 @@ fn test_npu_status_full_json_schema_and_benchmark() {
     for needle in [
         r#""wifi":{"mode":"woe-hw-d16","woe_enabled":true,"stas":7,"zcam":7,"bands":["#,
         r#""en":true,"batches":27,"hw_free":51"#,
+        r#""woe_active":null,"woe_activity_evidence":"not_observed_by_legacy_status""#,
         r#""flow_offloading":true,"flow_offloading_hw":true,"fullcone":2"#,
         r#""ready":true,"api":2,"ikey_depth":512,"stat_depth":256,"age_depth":128,"ddr_mb":16"#,
-        r#""zcam_used":142,"hw_flows":256,"pending":2,"error":-5"#,
+        r#""zcam_used":0,"hw_flows":null,"pending":null,"error":null,"zcam_source":"kernel_offload_summary","zcam_evidence":"direct""#,
         r#""conntrack_total":500,"conntrack_offload":375,"conntrack_hw":250"#,
         r#""wan_ports":"pon lan1","qos_enabled":true,"seddr_mb":32,"plcr_buckets":2028"#,
         r#""esp_rss":true,"esp_ipv6":true,"l2br_armed":true"#,
@@ -718,4 +724,25 @@ fn test_wifi7_rejection_matrix_and_legacy_v1() {
         ""
     );
     assert!(!fs::read_to_string(&cfg_path).unwrap().contains("zte_wifi7_mlo"));
+}
+
+#[test]
+fn test_legacy_npu_status_distinguishes_unknown_table_from_conntrack_and_zcam() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-npu-no-alias-", false);
+    populate_full_npu_fixture(&fx);
+    let empty_bin = fx.path("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    env::set_var("PATH", &empty_bin);
+
+    fs::remove_file(fx.path("sys/devices/platform/soc/19000000.ethernet/offload_summary")).unwrap();
+    let json = render_status_json(&collect_status());
+    assert!(json.contains(r#""zcam_used":null,"hw_flows":null,"pending":null,"error":null"#));
+    assert!(json.contains(r#""zcam_evidence":"unknown""#));
+    assert!(json.contains(r#""fullcone_active":null,"fullcone_rule_expression_present":null,"fullcone_hardware_forwarding":null"#));
+    assert!(json.contains(r#""conntrack_complete":true,"conntrack_total":500,"conntrack_offload":375,"conntrack_hw":250"#));
+
+    fx.write("proc/net/nf_conntrack", "ipv4 tcp [HW_OFFLOAD]\ntruncated [HW_OFFLOAD]", false);
+    let json = render_status_json(&collect_status());
+    assert!(json.contains(r#""conntrack_complete":false,"conntrack_total":null,"conntrack_offload":null,"conntrack_hw":null"#));
 }

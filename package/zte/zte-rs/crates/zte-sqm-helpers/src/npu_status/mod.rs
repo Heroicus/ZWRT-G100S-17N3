@@ -84,6 +84,9 @@ fn write_wifi(w: &mut JsonWriter, wifi: &WifiTelemetry) {
         write_peer_group(w, "ordinary", &peers.ordinary);
         w.end_obj();
     }
+    // Driver enablement is not a proof of current accelerated traffic.
+    w.kv_null("woe_active");
+    w.kv_str("woe_activity_evidence", "not_observed_by_legacy_status");
     w.end_obj();
 }
 
@@ -106,17 +109,24 @@ pub fn render_status_json(st: &StatusSnapshot) -> String {
         w.kv_null("fullcone");
     }
     write_opt_bool(&mut w, "fullcone_active", st.fullcone_active);
+    // Historical name above means only the observed rule expression.
+    write_opt_bool(&mut w, "fullcone_rule_expression_present", st.fullcone_active);
+    w.kv_null("fullcone_hardware_forwarding");
     write_opt_bool(&mut w, "ready", st.eth.ready);
     w.kv_i64("api", st.eth.api);
     w.kv_i64("ikey_depth", st.eth.ikey_depth);
     w.kv_i64("stat_depth", st.eth.stat_depth);
     w.kv_i64("age_depth", st.eth.age_depth);
     w.kv_i64("ddr_mb", st.eth.ddr_mb);
-    w.kv_i64("zcam_used", st.flows.zcam_used);
-    w.kv_i64("hw_flows", st.flows.hw_flows);
-    w.kv_i64("pending", st.flows.pending);
-    w.kv_i64("error", st.flows.error);
+    write_opt_u64(&mut w, "zcam_used", st.offload_summary.map(|sample| u64::from(sample.zcam_used)));
+    // The lightweight summary has no directional flow/pending/error counters.
+    for key in ["hw_flows", "pending", "error"] {
+        w.kv_null(key);
+    }
+    w.kv_str("zcam_source", "kernel_offload_summary");
+    w.kv_str("zcam_evidence", if st.offload_summary.is_some() { "direct" } else { "unknown" });
     write_opt_bool(&mut w, "flowtable_hw", st.flowtable_hw);
+    w.kv_bool("conntrack_complete", st.conntrack.is_some());
     if let Some(ct) = &st.conntrack {
         w.kv_u64("conntrack_total", ct.total);
         w.kv_u64("conntrack_offload", ct.offload);
@@ -142,7 +152,7 @@ pub fn render_status_json(st: &StatusSnapshot) -> String {
     write_opt_bool(&mut w, "zx279201_2500basex_link", st.bridge.link_2500basex);
     write_opt_u64(&mut w, "zx279201_speed_mbps", st.bridge.speed_mbps);
     w.kv_opt_str("zx279201_duplex", st.bridge.duplex.as_deref());
-    write_opt_u64(&mut w, "zcam_capacity", st.flows.zcam_capacity);
+    write_opt_u64(&mut w, "zcam_capacity", st.offload_summary.map(|sample| u64::from(sample.zcam_capacity)));
     write_opt_bool(&mut w, "mcast_offload", st.mcast.enabled);
     write_opt_u64(&mut w, "mcast_active_groups", st.mcast.active_groups);
     write_opt_u64(&mut w, "mcast_active_acls", st.mcast.active_acls);

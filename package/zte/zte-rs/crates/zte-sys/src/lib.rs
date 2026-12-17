@@ -2,6 +2,7 @@
 //! Shared zero-dependency Linux/musl FFI, UAPI structs, SeqLock SHM,
 //! fast JSON encoder, native UCI parser, and sysfs/procfs helpers for ZTE ZX279133.
 
+pub mod dataplane_read;
 pub mod json;
 pub mod libc_ffi;
 pub mod pon;

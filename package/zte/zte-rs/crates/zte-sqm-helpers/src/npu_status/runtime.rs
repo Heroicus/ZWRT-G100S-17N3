@@ -2,7 +2,9 @@
 //! Linux sysfs/procfs/debugfs/UCI/nft/iw I/O adapters and mutating commands for `zte-npu-status`.
 
 use std::fs;
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
+use zte_sys::dataplane_read::{parse_offload_summary_snapshot, scan_conntrack, OffloadSummary};
 use zte_sys::json::JsonWriter;
 
 use crate::common::{
@@ -12,10 +14,10 @@ use crate::common::{
 };
 use crate::npu_status::parsers::{
     awk_i64, format_mdeg, has_ws_adjacent, nft_flowtables_has_ft, parse_bridge_snapshot,
-    parse_conntrack, parse_eth_telemetry, parse_flow_debug, parse_fw_bool, parse_fw_fullcone,
+    parse_eth_telemetry, parse_fw_bool, parse_fw_fullcone,
     parse_hostapd_status, parse_iw_inventory, parse_iw_stations, parse_kv, parse_loadavg,
     parse_mcast_debug, parse_meminfo_swaps, parse_uptime, parse_wifi_telemetry,
-    update_sysctl_tcp_cc_conf, BridgeStatus, ConntrackStats, EthTelemetry, FlowDebugStats,
+    update_sysctl_tcp_cc_conf, BridgeStatus, ConntrackStats, EthTelemetry,
     McastOffloadStats, MemStats, RadioRow, WifiTelemetry,
 };
 use crate::uci_compat::{
@@ -364,7 +366,7 @@ pub struct StatusSnapshot {
     pub fw_fc: u64,
     pub fullcone_active: Option<bool>,
     pub eth: EthTelemetry,
-    pub flows: FlowDebugStats,
+    pub offload_summary: Option<OffloadSummary>,
     pub mcast: McastOffloadStats,
     pub flowtable_hw: Option<bool>,
     pub conntrack: Option<ConntrackStats>,
@@ -390,6 +392,15 @@ pub struct StatusSnapshot {
     pub load1: String,
     pub uptime_sec: u64,
     pub ports: Vec<PortInfo>,
+}
+
+fn bounded_offload_summary() -> Option<OffloadSummary> {
+    const LIMIT: usize = 1024;
+    let file = fs::File::open(resolve_path(&format!("{ETH_SYS}/offload_summary"))).ok()?;
+    let mut data = Vec::with_capacity(256);
+    file.take((LIMIT + 1) as u64).read_to_end(&mut data).ok()?;
+    if data.len() > LIMIT || !data.ends_with(b"\n") { return None; }
+    parse_offload_summary_snapshot(std::str::from_utf8(&data).ok()?)
 }
 
 pub fn collect_status() -> StatusSnapshot {
@@ -457,35 +468,21 @@ pub fn collect_status() -> StatusSnapshot {
     let wan_ports = read_text(&format!("{ETH_SYS}/wan_ports"))
         .map(|s| collapse_whitespace(&s))
         .unwrap_or_default();
-    let mut flows = read_text(FLOW_DBG)
-        .map(|s| parse_flow_debug(&s))
-        .unwrap_or_default();
-    if let Some(sum) = read_text(&format!("{ETH_SYS}/offload_summary")) {
-        if let Some(u) = parse_kv(&sum, "zcam_used").and_then(|v| v.parse::<i64>().ok()) {
-            if flows.zcam_used == 0 {
-                flows.zcam_used = u;
-            }
-        }
-        if let Some(c) = parse_kv(&sum, "zcam_capacity").and_then(|v| v.parse::<u64>().ok()) {
-            flows.zcam_capacity = Some(c);
-        }
-    }
+    let offload_summary = bounded_offload_summary();
     let mcast = parse_mcast_debug(read_text(MCAST_DBG).as_deref(), read_trimmed(MCAST_PARAM).as_deref());
     let l2br_armed = read_text(L2BR_DBG)
         .and_then(|s| parse_kv(&s, "ppu_armed").map(|v| v == "1"))
         .unwrap_or(false);
-    let conntrack = read_text("/proc/net/nf_conntrack").map(|s| parse_conntrack(&s));
-    // Under ZFP V4.0, zx279133-flows-* may return EAGAIN at high flow counts while O(1)
-    // offload_summary + conntrack [HW_OFFLOAD] remain accurate; never report hw_flows=0
-    // when hardware offload entries are clearly active.
-    if flows.hw_flows == 0 {
-        let ct_hw = conntrack.as_ref().map(|c| c.hw as i64).unwrap_or(0);
-        if ct_hw > 0 {
-            flows.hw_flows = ct_hw;
-        } else if flows.zcam_used > 0 {
-            flows.hw_flows = flows.zcam_used;
-        }
-    }
+    // Kernel-tagged connections have a different unit to ZCAM occupancy or
+    // directional driver rows; only a complete bounded traversal counts.
+    let conntrack = fs::File::open(resolve_path("/proc/net/nf_conntrack"))
+        .ok()
+        .and_then(|file| scan_conntrack(BufReader::new(file), 8192))
+        .map(|sample| ConntrackStats {
+            total: sample.total.into(),
+            offload: (sample.hw + sample.sw).into(),
+            hw: sample.hw.into(),
+        });
 
     // 4. TCP CC & cpufreq UCI/sysfs
     let tcp_avail = if is_writable_regular_file(&resolve_path(TCP_CFG)) {
@@ -561,7 +558,7 @@ pub fn collect_status() -> StatusSnapshot {
         fw_fc,
         fullcone_active,
         eth,
-        flows,
+        offload_summary,
         mcast,
         flowtable_hw,
         conntrack,
