@@ -1,0 +1,10 @@
+{
+  "ferro4-observe": {
+    "description": "Read-only FerroOS management observations",
+    "read": {
+      "ubus": {
+        "ferro4": ["dashboard_get", "network_get", "packages_get", "maintenance_get"]
+      }
+    }
+  }
+}

@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+# rpcd supplies a selected method via argv. None of the request body, peer
+# strings or ubus values may become an executable, shell fragment or path.
+unavailable() {
+	printf '%s\n' '{"schema":1,"revision":"0","status":"unavailable"}'
+}
+
+network_get() {
+	local observation up protocol state
+	observation=$(/bin/ubus -t 2 call network.interface.wan status '{}' 2>/dev/null) || {
+		unavailable
+		return
+	}
+	up=$(printf '%s' "$observation" | /usr/bin/jsonfilter -e '@.up' 2>/dev/null) || up=
+	protocol=$(printf '%s' "$observation" | /usr/bin/jsonfilter -e '@.proto' 2>/dev/null) || protocol=
+	case "$up" in true|false) state=ready;; *) up=null; state=unknown;; esac
+	case "$protocol" in dhcp|static|pppoe|none) protocol="\"$protocol\"";; *) protocol=null;; esac
+	printf '{"schema":1,"revision":"0","status":"%s","data":{"wan":{"up":%s,"protocol":%s}}}\n' "$state" "$up" "$protocol"
+}
+
+dashboard_get() {
+	local observation uptime
+	observation=$(/bin/ubus -t 2 call system info '{}' 2>/dev/null) || {
+		unavailable
+		return
+	}
+	uptime=$(printf '%s' "$observation" | /usr/bin/jsonfilter -e '@.uptime' 2>/dev/null) || uptime=
+	case "$uptime" in
+		''|*[!0-9]*|0?*) unavailable; return;;
+	esac
+	[ "${#uptime}" -le 10 ] || { unavailable; return; }
+	printf '{"schema":1,"revision":"0","status":"ready","data":{"uptime_seconds":%s}}\n' "$uptime"
+}
+
+case "$#:${1:-}" in
+	1:list)
+		printf '%s\n' '{"dashboard_get":{},"network_get":{},"packages_get":{"offset":0,"limit":0},"maintenance_get":{}}'
+		;;
+	2:call)
+		case "$2" in
+			dashboard_get) dashboard_get;;
+			network_get) network_get;;
+			packages_get|maintenance_get) unavailable;;
+			*) exit 1;;
+		esac
+		;;
+	*) exit 1;;
+esac
