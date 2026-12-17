@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+.ferro-login {
+  --login-ink: #182b40;
+  --login-muted: #496078;
+  --login-border: #d7e3ef;
+  --login-primary: #255e9c;
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: clamp(1rem, 4vw, 2.5rem);
+  color: var(--login-ink);
+  background: linear-gradient(156deg, #fafcff 12%, #eef4fa 100%);
+}
+
+.ferro-login__shell {
+  display: grid;
+  gap: 1.05rem;
+  width: min(100%, 28rem);
+  min-width: 0;
+}
+
+.ferro-login .ferro-login__brand {
+  display: inline-flex;
+  width: fit-content;
+  gap: .58rem;
+  padding: .32rem 0;
+  color: var(--login-ink);
+  text-decoration: none;
+}
+
+.ferro-login__heading h1 {
+  margin: 0;
+  font-size: clamp(1.65rem, 4vw, 2.18rem);
+  line-height: 1.2;
+}
+
+.ferro-login__heading p {
+  margin: .4rem 0 0;
+  color: var(--login-muted);
+}
+
+.ferro-login #account, .ferro-login .ferro-overview__fallback {
+  margin: 0;
+  padding: clamp(.85rem, 4vw, 1.35rem);
+  border: 1px solid var(--login-border);
+  border-radius: .85rem;
+  background: #fff;
+  box-shadow: 0 .45rem 1.75rem #233f5720;
+}
+
+.ferro-login #account h2 { margin: 0; font-size: 1.08rem; }
+.ferro-login #account p { margin: .54rem 0; }
+.ferro-login #account [role="status"]:empty { display: none; }
+.ferro-login .ferro-inline-form { display: grid; gap: .7rem; }
+
+.ferro-login .ferro-inline-form input {
+  width: 100%;
+  min-height: 2.75rem;
+  background: #fff;
+  border-radius: .46rem;
+}
+
+.ferro-login #account button {
+  width: 100%;
+  min-height: 2.75rem;
+  border-color: var(--login-primary);
+  background: var(--login-primary);
+  color: #fff;
+  font-weight: 630;
+}
+
+.ferro-login #account button:not(:disabled):hover { background: #1b497c; }
+.ferro-login #account button:disabled { cursor: wait; opacity: .68; }
+
+.ferro-login__links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem 1.05rem;
+  font-size: .9rem;
+}
+
+.ferro-login a:not(.ferro-login__brand) {
+  color: var(--login-primary);
+  text-underline-offset: .17em;
+}
+
+.ferro-login :is(a, input, button):focus-visible {
+  outline: 2px solid var(--login-primary);
+  outline-offset: 2px;
+}

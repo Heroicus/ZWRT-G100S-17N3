@@ -1,7 +1,7 @@
 {
-  "name": "ZWRT-OS 2.0 Cockpit",
-  "short_name": "ZWRT 2.0",
-  "description": "ZWRT-OS 2.0 硬件透视与全光路由驾驶舱 (ZX279133 / Wi-Fi 7 MLO / FTTR Mini-OLT / MCP)",
+  "name": "FerroOS Cockpit",
+  "short_name": "FerroOS",
+  "description": "本地网络总览、设置与硬件诊断",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

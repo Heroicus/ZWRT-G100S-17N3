@@ -8,79 +8,300 @@ pub const INDEX_HTML: StaticAsset = StaticAsset {
     mime: "text/html; charset=utf-8",
     bytes: include_bytes!("../assets/index.html.gz"),
     gzipped: true,
-    etag: r#""zwrt2-b33dc2f289d6935f""#,
+    etag: r#""zwrt2-2b2b4cec0d93642f""#,
+};
+
+pub const DIAGNOSTICS_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/diagnostics.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-0f043dfaed56450b""#,
+};
+
+pub const OBSERVATIONS_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/observations.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-0c499159154e72ed""#,
+};
+
+pub const SETTINGS_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/settings.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-e1c598dc87df8ac8""#,
+};
+
+pub const PRODUCT_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/product.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-5231d563081388e3""#,
+};
+
+pub const LOGIN_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/login.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-16c7277b8ae262a9""#,
+};
+
+pub const MAINTENANCE_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/maintenance.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-573d5207f541b0e4""#,
+};
+
+pub const UPGRADE_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/upgrade.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-f6446953b9027145""#,
+};
+
+pub const RESCUE_HTML: StaticAsset = StaticAsset {
+    mime: "text/html; charset=utf-8",
+    bytes: include_bytes!("../assets/rescue.html.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-617af26472b32ac5""#,
+};
+
+pub const TRANSPORT_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/transport.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-3b3e30635d127e23""#,
 };
 
 pub const APP_CSS: StaticAsset = StaticAsset {
     mime: "text/css; charset=utf-8",
     bytes: include_bytes!("../assets/app.css.gz"),
     gzipped: true,
-    etag: r#""zwrt2-2e420460d05ff1f1""#,
+    etag: r#""zwrt2-49309027cab948b3""#,
 };
 
 pub const APP_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/app.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-b2213672fc832dc1""#,
+    etag: r#""zwrt2-61e7c55126a5a495""#,
+};
+
+pub const REACT_HOME_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-home.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-6bb95b42820859c3""#,
+};
+
+pub const REACT_RUNTIME_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-runtime.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-d3217909cead7bc8""#,
+};
+
+pub const REACT_DIAGNOSTICS_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-diagnostics.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-cd1ba834765c03ef""#,
+};
+
+pub const REACT_SETTINGS_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-settings.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-e49ea99edcdc0331""#,
+};
+
+pub const REACT_LOGIN_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-login.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-99ed5d323f7147cc""#,
+};
+
+pub const REACT_OPERATIONS_JS: StaticAsset = StaticAsset {
+    mime: "application/javascript; charset=utf-8",
+    bytes: include_bytes!("../assets/react-operations.js.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-ae9c189751e107fb""#,
+};
+
+pub const REACT_HOME_CSS: StaticAsset = StaticAsset {
+    mime: "text/css; charset=utf-8",
+    bytes: include_bytes!("../assets/react-home.css.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-e6c68cbbdc17ebcc""#,
+};
+
+pub const LOGIN_CSS: StaticAsset = StaticAsset {
+    mime: "text/css; charset=utf-8",
+    bytes: include_bytes!("../assets/login.css.gz"),
+    gzipped: true,
+    etag: r#""zwrt2-49d693b1364f66c3""#,
 };
 
 pub const MANIFEST_JSON: StaticAsset = StaticAsset {
     mime: "application/manifest+json; charset=utf-8",
     bytes: include_bytes!("../assets/manifest.json.gz"),
     gzipped: true,
-    etag: r#""zwrt2-39f105be7fb1bbb0""#,
+    etag: r#""zwrt2-9e88b4fd0c59c868""#,
 };
 
 pub const SW_JS: StaticAsset = StaticAsset {
     mime: "application/javascript; charset=utf-8",
     bytes: include_bytes!("../assets/sw.js.gz"),
     gzipped: true,
-    etag: r#""zwrt2-2fe7ae7ff9eb6e1b""#,
+    etag: r#""zwrt2-a94cffd7da0346c0""#,
 };
 
 pub const ICON_SVG: StaticAsset = StaticAsset {
     mime: "image/svg+xml",
     bytes: include_bytes!("../assets/icon.svg.gz"),
     gzipped: true,
-    etag: r#""zwrt2-5934b068ec71a525""#,
+    etag: r#""zwrt2-d07effdaf6351964""#,
 };
 
 pub const ALL_ASSETS: &[AssetEntry] = &[
     AssetEntry {
         route: "/index.html",
         source_file: "index.html",
-        raw_bytes: 59294,
+        raw_bytes: 1018,
         asset: INDEX_HTML,
+    },
+    AssetEntry {
+        route: "/diagnostics.html",
+        source_file: "diagnostics.html",
+        raw_bytes: 56693,
+        asset: DIAGNOSTICS_HTML,
+    },
+    AssetEntry {
+        route: "/observations.html",
+        source_file: "observations.html",
+        raw_bytes: 858,
+        asset: OBSERVATIONS_HTML,
+    },
+    AssetEntry {
+        route: "/settings.html",
+        source_file: "settings.html",
+        raw_bytes: 809,
+        asset: SETTINGS_HTML,
+    },
+    AssetEntry {
+        route: "/product.html",
+        source_file: "product.html",
+        raw_bytes: 1044,
+        asset: PRODUCT_HTML,
+    },
+    AssetEntry {
+        route: "/login.html",
+        source_file: "login.html",
+        raw_bytes: 1469,
+        asset: LOGIN_HTML,
+    },
+    AssetEntry {
+        route: "/maintenance.html",
+        source_file: "maintenance.html",
+        raw_bytes: 803,
+        asset: MAINTENANCE_HTML,
+    },
+    AssetEntry {
+        route: "/upgrade.html",
+        source_file: "upgrade.html",
+        raw_bytes: 843,
+        asset: UPGRADE_HTML,
+    },
+    AssetEntry {
+        route: "/rescue.html",
+        source_file: "rescue.html",
+        raw_bytes: 1417,
+        asset: RESCUE_HTML,
+    },
+    AssetEntry {
+        route: "/transport.js",
+        source_file: "transport.js",
+        raw_bytes: 4659,
+        asset: TRANSPORT_JS,
     },
     AssetEntry {
         route: "/app.css",
         source_file: "app.css",
-        raw_bytes: 33628,
+        raw_bytes: 33853,
         asset: APP_CSS,
     },
     AssetEntry {
         route: "/app.js",
         source_file: "app.js",
-        raw_bytes: 125928,
+        raw_bytes: 77283,
         asset: APP_JS,
+    },
+    AssetEntry {
+        route: "/react-home.js",
+        source_file: "react-home.js",
+        raw_bytes: 32050,
+        asset: REACT_HOME_JS,
+    },
+    AssetEntry {
+        route: "/react-runtime.js",
+        source_file: "react-runtime.js",
+        raw_bytes: 218568,
+        asset: REACT_RUNTIME_JS,
+    },
+    AssetEntry {
+        route: "/react-diagnostics.js",
+        source_file: "react-diagnostics.js",
+        raw_bytes: 14684,
+        asset: REACT_DIAGNOSTICS_JS,
+    },
+    AssetEntry {
+        route: "/react-settings.js",
+        source_file: "react-settings.js",
+        raw_bytes: 65781,
+        asset: REACT_SETTINGS_JS,
+    },
+    AssetEntry {
+        route: "/react-login.js",
+        source_file: "react-login.js",
+        raw_bytes: 12245,
+        asset: REACT_LOGIN_JS,
+    },
+    AssetEntry {
+        route: "/react-operations.js",
+        source_file: "react-operations.js",
+        raw_bytes: 15225,
+        asset: REACT_OPERATIONS_JS,
+    },
+    AssetEntry {
+        route: "/react-home.css",
+        source_file: "react-home.css",
+        raw_bytes: 29365,
+        asset: REACT_HOME_CSS,
+    },
+    AssetEntry {
+        route: "/login.css",
+        source_file: "login.css",
+        raw_bytes: 2152,
+        asset: LOGIN_CSS,
     },
     AssetEntry {
         route: "/manifest.json",
         source_file: "manifest.json",
-        raw_bytes: 535,
+        raw_bytes: 477,
         asset: MANIFEST_JSON,
     },
     AssetEntry {
         route: "/sw.js",
         source_file: "sw.js",
-        raw_bytes: 1847,
+        raw_bytes: 4944,
         asset: SW_JS,
     },
     AssetEntry {
         route: "/icon.svg",
         source_file: "icon.svg",
-        raw_bytes: 1288,
+        raw_bytes: 1503,
         asset: ICON_SVG,
     },
 ];

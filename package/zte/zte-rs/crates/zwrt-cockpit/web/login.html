@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f3f6fa">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="form-action 'none'; base-uri 'none'; object-src 'none'">
+  <title>登录 · FerroOS</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/react-home.css">
+  <link rel="stylesheet" href="/login.css">
+  <script type="module" src="/react-login.js"></script>
+</head>
+<body class="ferro-overview">
+  <main id="react-login-root" class="ferro-login">
+    <div class="ferro-login__shell">
+      <a class="ferro-login__brand ferro-dash__brand" href="/" aria-label="FerroOS 总览">
+        <img src="/icon.svg" alt="" width="32" height="32"><strong>FerroOS</strong>
+      </a>
+      <div class="ferro-login__heading">
+        <h1>登录 FerroOS</h1>
+        <p>本机设备管理</p>
+      </div>
+      <section class="ferro-home__card ferro-overview__fallback" aria-label="登录状态">
+        <p role="status">登录功能尚未加载。此处不会收集账户或口令。</p>
+        <nav class="ferro-login__links" aria-label="登录帮助">
+          <a href="/rescue">独立救援指引</a>
+          <a href="/cgi-bin/luci/">原 LuCI 管理入口</a>
+        </nav>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

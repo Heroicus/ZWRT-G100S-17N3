@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "files": [
+    "model.ts",
+    "connection.ts",
+    "native-read.ts",
+    "diagnostics.ts",
+    "lan-settings.ts",
+    "Home.tsx",
+    "OverviewShell.tsx",
+    "HardwareDiagnostics.tsx",
+    "LocalNetworkSettings.tsx",
+    "mount.tsx",
+    "browser.ts",
+    "Operations.tsx",
+    "react-runtime.ts",
+    "diagnostics-entry.tsx",
+    "operations-entry.tsx",
+    "diagnostic-read.ts",
+    "FlightHistory.tsx",
+    "navigation.ts",
+    "ProductNavigation.tsx",
+    "Account.tsx",
+    "ProductPages.tsx",
+    "product-entry.tsx",
+    "login-entry.tsx"
+  ]
+}

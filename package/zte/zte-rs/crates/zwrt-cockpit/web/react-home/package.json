@@ -1,0 +1,23 @@
+{
+  "name": "ferro-cockpit-react-home-assets",
+  "version": "0.0.0",
+  "private": true,
+  "license": "GPL-2.0-only",
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "scheduler": "0.28.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "csstype": "3.2.4",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --project tsconfig.json --noEmit"
+  }
+}

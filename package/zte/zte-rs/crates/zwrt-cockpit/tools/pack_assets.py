@@ -11,32 +11,27 @@ import os
 import re
 import sys
 
+from cockpit_asset_inventory import ASSET_SPECS, HOME_ROUTES
+
 CRATE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(CRATE_DIR, "web")
 ASSETS_DIR = os.path.join(CRATE_DIR, "assets")
 MANIFEST_RS = os.path.join(CRATE_DIR, "src", "assets_manifest.rs")
 
-ASSET_SPECS = [
-    ("INDEX_HTML", "/index.html", "index.html", "text/html; charset=utf-8"),
-    ("APP_CSS", "/app.css", "app.css", "text/css; charset=utf-8"),
-    ("APP_JS", "/app.js", "app.js", "application/javascript; charset=utf-8"),
-    ("MANIFEST_JSON", "/manifest.json", "manifest.json", "application/manifest+json; charset=utf-8"),
-    ("SW_JS", "/sw.js", "sw.js", "application/javascript; charset=utf-8"),
-    ("ICON_SVG", "/icon.svg", "icon.svg", "image/svg+xml"),
-]
+BUDGET_BYTES = 256 * 1024  # legacy opt-in Rust embed generator guard
+HOME_BUDGET_BYTES = 150 * 1024  # legacy opt-in Rust embed source cohort guard
 
-BUDGET_BYTES = 150 * 1024  # 150 KiB hard ceiling
 
 
 def verify_dom_integrity() -> None:
-    with open(os.path.join(WEB_DIR, "index.html"), "r", encoding="utf-8") as f:
+    with open(os.path.join(WEB_DIR, "diagnostics.html"), "r", encoding="utf-8") as f:
         html = f.read()
     with open(os.path.join(WEB_DIR, "app.js"), "r", encoding="utf-8") as f:
         js = f.read()
     with open(os.path.join(WEB_DIR, "manifest.json"), "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
-    assert manifest.get("name") == "ZWRT-OS 2.0 Cockpit", "Unexpected manifest name"
+    assert manifest.get("name") == "FerroOS Cockpit", "Unexpected manifest name"
     assert manifest.get("display") == "standalone", "PWA display must be standalone"
 
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
@@ -80,8 +75,13 @@ def pack() -> None:
         print(f"  {route:<16} raw={len(raw):6d} B  gz={len(gz_bytes):6d} B  ({len(gz_bytes)*100.0/len(raw):4.1f}%)  etag={etag}")
 
     print(f"[total] raw={total_raw} B ({total_raw/1024:.2f} KiB) -> gz={total_gz} B ({total_gz/1024:.2f} KiB) / budget {BUDGET_BYTES/1024:.0f} KiB")
-    if total_gz >= BUDGET_BYTES:
-        raise SystemExit(f"ERROR: total gzip payload {total_gz} >= budget {BUDGET_BYTES}")
+    if total_gz > BUDGET_BYTES:
+        raise SystemExit(f"ERROR: total gzip payload {total_gz} > budget {BUDGET_BYTES}")
+
+    home_gz = sum(row[-1] for row in rows if row[1] in HOME_ROUTES)
+    print(f"[legacy embed] Home compressed source assets={home_gz} B ({home_gz/1024:.2f} KiB) / budget {HOME_BUDGET_BYTES/1024:.0f} KiB (not a production static package or transfer measurement)")
+    if home_gz > HOME_BUDGET_BYTES:
+        raise SystemExit(f"ERROR: Home compressed source assets {home_gz} > budget {HOME_BUDGET_BYTES}")
 
     lines = [
         "// SPDX-License-Identifier: GPL-2.0-only",

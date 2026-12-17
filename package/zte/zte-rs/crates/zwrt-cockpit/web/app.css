@@ -299,7 +299,7 @@ body {
   color: var(--text-2);
 }
 
-.board-select {
+.hud-title .board-identity {
   background: var(--cyan-dim);
   color: var(--cyan);
   border: 1px solid var(--border-hi);
@@ -308,10 +308,7 @@ body {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
-  cursor: pointer;
-  outline: none;
 }
-.board-select option { background: var(--bg-2); color: var(--text-0); }
 
 .hud-pills {
   display: flex;
@@ -1125,3 +1122,9 @@ pre.codebox {
   .ev-row .ev-msg { grid-column: 1 / -1; }
   .hud-pills { justify-content: flex-start; }
 }
+
+/* A disconnected compatibility page must not expose legacy placeholders. */
+#legacy-panels[hidden] { display: none !important; }
+body:not(.legacy-has-snapshot) .hud-pills > div.pill { display: none; }
+.legacy-guard { margin: .75rem auto; padding: .4rem 1rem; max-width: 1220px; }
+.legacy-guard p { margin: .45rem 0; }

@@ -3,16 +3,23 @@
 //!
 //! Zero external crates, zero runtime disk I/O, zero build-time Node/Python
 //! dependencies. All assets are pre-compressed into deterministic `assets/*.gz`
-//! payloads totaling well under the 150 KiB budget.
+//! payloads totaling well under the 256 KiB budget.
 
 mod assets_manifest;
 #[cfg(test)]
 mod gunzip_test;
 
-use assets_manifest::{ALL_ASSETS, APP_CSS, APP_JS, ICON_SVG, INDEX_HTML, MANIFEST_JSON, SW_JS};
+use assets_manifest::{
+    ALL_ASSETS, APP_CSS, APP_JS, DIAGNOSTICS_HTML, ICON_SVG, INDEX_HTML, LOGIN_CSS, LOGIN_HTML,
+    MAINTENANCE_HTML, MANIFEST_JSON, OBSERVATIONS_HTML, PRODUCT_HTML, REACT_DIAGNOSTICS_JS,
+    REACT_HOME_CSS, REACT_HOME_JS, REACT_LOGIN_JS, REACT_OPERATIONS_JS, REACT_RUNTIME_JS,
+    REACT_SETTINGS_JS, RESCUE_HTML, SETTINGS_HTML, SW_JS, TRANSPORT_JS, UPGRADE_HTML,
+};
 
-/// Hard ceiling for total embedded gzipped web asset payload (150 KiB).
-pub const MAX_GZIP_BUDGET_BYTES: usize = 150 * 1024;
+/// Hard ceiling for total embedded gzipped web asset payload (256 KiB).
+pub const MAX_GZIP_BUDGET_BYTES: usize = 256 * 1024;
+/// Source artifact budget for the Home entry cohort, not a browser transfer measurement.
+pub const MAX_HOME_ENTRY_GZIP_BYTES: usize = 150 * 1024;
 
 /// A pre-compressed embedded static HTTP asset served by `zte-agentd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +46,7 @@ pub struct VerifyReport {
     pub total_gzip_bytes: usize,
     pub total_raw_bytes: usize,
     pub budget_bytes: usize,
+    pub home_entry_gzip_bytes: usize,
 }
 
 /// Returns the complete static manifest of embedded Cockpit assets.
@@ -48,11 +56,10 @@ pub fn all_assets() -> &'static [AssetEntry] {
 
 /// Resolves an HTTP request path to an embedded pre-compressed Cockpit asset.
 ///
-/// Handles exact asset paths (`/`, `/index.html`, `/app.css`, `/app.js`,
-/// `/manifest.json`, `/sw.js`, `/icon.svg`), strips query strings / fragments,
-/// rejects path traversal and backend API routes (`/api/...`, `/mcp`), and
-/// falls back to `index.html` for extensionless SPA routes (e.g. `/xray`,
-/// `/net`, `/wifi`, `/pon`, `/sys`).
+/// `/` and `/index.html` are the React Network Overview. The separate diagnostics
+/// shell serves existing feature routes such as `/xray`, `/net`, and `/sys`.
+/// Exact assets strip query strings/fragments. Path traversal and backend
+/// API routes are not static assets.
 pub fn get_asset(path: &str) -> Option<StaticAsset> {
     let clean = path
         .split('?')
@@ -76,20 +83,38 @@ pub fn get_asset(path: &str) -> Option<StaticAsset> {
 
     match normalized {
         "/" | "/index.html" => Some(INDEX_HTML),
+        "/diagnostics.html" => Some(DIAGNOSTICS_HTML),
+        "/observations" | "/observations/" | "/observations.html" => Some(OBSERVATIONS_HTML),
+        "/settings" | "/settings/" | "/settings.html" => Some(SETTINGS_HTML),
+        "/network" | "/network/" | "/wireless" | "/wireless/" | "/fiber" | "/fiber/"
+        | "/diagnosis" | "/diagnosis/" | "/system" | "/system/" | "/product.html" => Some(PRODUCT_HTML),
+        "/login" | "/login/" | "/login.html" => Some(LOGIN_HTML),
+        "/maintenance" | "/maintenance/" | "/maintenance.html" => Some(MAINTENANCE_HTML),
+        "/upgrade" | "/upgrade/" | "/upgrade.html" => Some(UPGRADE_HTML),
+        "/rescue" | "/rescue/" | "/rescue.html" => Some(RESCUE_HTML),
+        "/transport.js" => Some(TRANSPORT_JS),
         "/app.css" => Some(APP_CSS),
         "/app.js" => Some(APP_JS),
+        "/react-home.js" => Some(REACT_HOME_JS),
+        "/react-runtime.js" => Some(REACT_RUNTIME_JS),
+        "/react-diagnostics.js" => Some(REACT_DIAGNOSTICS_JS),
+        "/react-settings.js" => Some(REACT_SETTINGS_JS),
+        "/react-login.js" => Some(REACT_LOGIN_JS),
+        "/react-operations.js" => Some(REACT_OPERATIONS_JS),
+        "/react-home.css" => Some(REACT_HOME_CSS),
+        "/login.css" => Some(LOGIN_CSS),
         "/manifest.json" => Some(MANIFEST_JSON),
         "/sw.js" => Some(SW_JS),
         "/icon.svg" => Some(ICON_SVG),
         _ => {
-            if is_backend_route(normalized) {
+            if is_backend_route(normalized) || normalized.starts_with("/login/") {
                 return None;
             }
             let last_seg = normalized.rsplit('/').next().unwrap_or("");
             if last_seg.contains('.') {
                 return None;
             }
-            Some(INDEX_HTML)
+            Some(DIAGNOSTICS_HTML)
         }
     }
 }
@@ -106,6 +131,14 @@ fn is_backend_route(path: &str) -> bool {
 /// Returns the total byte length of all unique embedded gzipped web assets.
 pub fn total_gzip_bytes() -> usize {
     ALL_ASSETS.iter().map(|entry| entry.asset.bytes.len()).sum()
+}
+
+/// Gzip source sizes for all known Home entry resources, including PWA metadata.
+pub fn home_entry_gzip_bytes() -> usize {
+    [INDEX_HTML, REACT_HOME_CSS, REACT_HOME_JS, REACT_RUNTIME_JS, ICON_SVG, MANIFEST_JSON, SW_JS]
+        .iter()
+        .map(|asset| asset.bytes.len())
+        .sum()
 }
 
 /// Returns the total uncompressed byte length of all embedded Cockpit assets.
@@ -156,8 +189,8 @@ pub fn verify_embedded_assets() -> Result<VerifyReport, String> {
     if get_asset("/") != Some(INDEX_HTML) {
         return Err("root route '/' did not resolve to index.html".into());
     }
-    if get_asset("/wifi") != Some(INDEX_HTML) {
-        return Err("SPA fallback route '/wifi' did not resolve to index.html".into());
+    if get_asset("/wifi") != Some(DIAGNOSTICS_HTML) {
+        return Err("SPA fallback route '/wifi' did not resolve to diagnostics.html".into());
     }
     if get_asset("/api/v2/xray").is_some() {
         return Err("API route '/api/v2/xray' must not resolve to static asset".into());
@@ -167,14 +200,20 @@ pub fn verify_embedded_assets() -> Result<VerifyReport, String> {
     }
 
     let gz = total_gzip_bytes();
-    if gz >= MAX_GZIP_BUDGET_BYTES {
+    if gz > MAX_GZIP_BUDGET_BYTES {
         return Err(format!(
             "total gzip payload {} B exceeds {} B budget",
             gz, MAX_GZIP_BUDGET_BYTES
         ));
     }
 
+    let home_entry = home_entry_gzip_bytes();
+    if home_entry > MAX_HOME_ENTRY_GZIP_BYTES {
+        return Err(format!("Home entry gzip source {home_entry} B exceeds {MAX_HOME_ENTRY_GZIP_BYTES} B budget"));
+    }
+
     Ok(VerifyReport {
+        home_entry_gzip_bytes: home_entry,
         asset_count: ALL_ASSETS.len(),
         total_gzip_bytes: gz,
         total_raw_bytes: total_raw_bytes(),
@@ -212,6 +251,10 @@ fn format_info_text() -> String {
         raw as f64 / 1024.0,
         MAX_GZIP_BUDGET_BYTES / 1024
     ));
+    out.push_str(&format!(
+        "HOME ENTRY SOURCES: {} B / {} B gzip budget (browser transfer not measured)\n",
+        home_entry_gzip_bytes(), MAX_HOME_ENTRY_GZIP_BYTES
+    ));
     out
 }
 
@@ -219,11 +262,13 @@ fn format_info_json() -> String {
     let mut out = String::new();
     out.push_str("{\"name\":\"ZWRT-OS 2.0 Cockpit\",");
     out.push_str(&format!(
-        "\"asset_count\":{},\"total_gzip_bytes\":{},\"total_raw_bytes\":{},\"budget_bytes\":{},\"assets\":[",
+        "\"asset_count\":{},\"total_gzip_bytes\":{},\"total_raw_bytes\":{},\"budget_bytes\":{},\"home_entry_gzip_bytes\":{},\"home_entry_budget_bytes\":{},\"assets\":[",
         ALL_ASSETS.len(),
         total_gzip_bytes(),
         total_raw_bytes(),
-        MAX_GZIP_BUDGET_BYTES
+        MAX_GZIP_BUDGET_BYTES,
+        home_entry_gzip_bytes(),
+        MAX_HOME_ENTRY_GZIP_BYTES
     ));
     for (idx, e) in ALL_ASSETS.iter().enumerate() {
         if idx > 0 {
@@ -249,7 +294,7 @@ fn format_usage() -> &'static str {
      \n\
      Commands:\n\
        info    Display embedded Cockpit PWA asset sizes, MIMEs, and ETags\n\
-       verify  Validate gzip headers, ISIZE trailers, routes, and 150 KiB budget\n"
+       verify  Validate gzip headers, ISIZE trailers, routes, and 256 KiB budget\n"
 }
 
 /// CLI entrypoint for the `zwrt-cockpit` applet (`info`, `verify`).
@@ -349,8 +394,21 @@ mod tests {
         let exact = [
             ("/", "text/html; charset=utf-8"),
             ("/index.html", "text/html; charset=utf-8"),
+            ("/diagnostics.html", "text/html; charset=utf-8"),
+            ("/observations", "text/html; charset=utf-8"),
+            ("/observations.html", "text/html; charset=utf-8"),
+            ("/settings", "text/html; charset=utf-8"),
+            ("/settings.html", "text/html; charset=utf-8"),
+            ("/login", "text/html; charset=utf-8"),
+            ("/login/", "text/html; charset=utf-8"),
+            ("/login.html", "text/html; charset=utf-8"),
+            ("/react-login.js", "application/javascript; charset=utf-8"),
+            ("/login.css", "text/css; charset=utf-8"),
+            ("/transport.js", "application/javascript; charset=utf-8"),
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "application/javascript; charset=utf-8"),
+            ("/react-home.js", "application/javascript; charset=utf-8"),
+            ("/react-home.css", "text/css; charset=utf-8"),
             ("/manifest.json", "application/manifest+json; charset=utf-8"),
             ("/sw.js", "application/javascript; charset=utf-8"),
             ("/icon.svg", "image/svg+xml"),
@@ -369,7 +427,7 @@ mod tests {
 
         // SPA fallback routes resolve to index.html
         for spa in ["/xray", "/net", "/wifi", "/pon", "/sys", "/mesh/nodes"] {
-            assert_eq!(get_asset(spa), Some(INDEX_HTML), "SPA fallback failed for {spa}");
+            assert_eq!(get_asset(spa), Some(DIAGNOSTICS_HTML), "SPA fallback failed for {spa}");
         }
 
         // Backend APIs, unknown file extensions, and path traversal return None
@@ -377,7 +435,8 @@ mod tests {
             "/api",
             "/api/v2/xray",
             "/api/v2/stream",
-            "/api/v2/mcp",
+            "/api/v2/ferro-auth/login",
+            "/login/child",
             "/mcp",
             "/rpc/call",
             "/nonexistent.png",
@@ -391,12 +450,12 @@ mod tests {
     }
 
     #[test]
-    fn gzip_magic_and_budget_under_150_kib() {
+    fn gzip_magic_and_core_budget() {
         let total = total_gzip_bytes();
         assert!(total > 0, "total gzip bytes must be > 0");
         assert!(
-            total < MAX_GZIP_BUDGET_BYTES,
-            "total gzip payload {total} B exceeds 150 KiB ({MAX_GZIP_BUDGET_BYTES} B)"
+            total <= MAX_GZIP_BUDGET_BYTES,
+            "total gzip payload {total} B exceeds 256 KiB ({MAX_GZIP_BUDGET_BYTES} B)"
         );
         for entry in all_assets() {
             assert_eq!(
@@ -439,25 +498,65 @@ mod tests {
     }
 
     #[test]
+    fn home_entry_excludes_the_legacy_engine_and_keeps_unknown_fallback() {
+        let raw = gunzip(get_asset("/").expect("Home route").bytes).expect("gunzip Home");
+        let html = std::str::from_utf8(&raw).expect("Home UTF-8");
+        assert!(html.contains(r#"id="react-home-root""#));
+        assert!(html.contains("光纤接入：未知 · WAN 接口：未知"));
+        assert!(!html.contains(r#"src="/transport.js""#));
+        assert!(html.contains(r#"src="/react-home.js""#));
+        assert!(!html.contains(r#"src="/app.js""#));
+        assert!(!html.contains(r#"href="/app.css""#));
+        assert!(home_entry_gzip_bytes() <= MAX_HOME_ENTRY_GZIP_BYTES);
+        assert_ne!(get_asset("/"), get_asset("/xray"));
+        let sw = String::from_utf8(gunzip(SW_JS.bytes).expect("gunzip SW")).expect("SW UTF-8");
+        let home_assets = sw.split("const HOME_NETWORK_ONLY =").nth(1).unwrap().split("]);").next().unwrap();
+        assert!(!home_assets.contains("/app.js"));
+        assert!(!home_assets.contains("/app.css"));
+        assert!(home_assets.contains("/react-runtime.js"));
+        assert!(home_assets.contains("/index.html"));
+        assert!(home_assets.contains("/sw.js"));
+        for page in ["/react-diagnostics.js", "/react-settings.js", "/react-operations.js"] {
+            assert!(!home_assets.contains(page));
+        }
+    }
+
+    #[test]
     fn manifest_json_is_strict_valid_json_with_pwa_fields() {
         let raw = gunzip(MANIFEST_JSON.bytes).expect("gunzip manifest.json");
         let text = std::str::from_utf8(&raw).expect("manifest utf8");
         validate_json(text).expect("manifest.json must be valid RFC 8259 JSON");
-        assert!(text.contains("\"name\": \"ZWRT-OS 2.0 Cockpit\""));
+        assert!(text.contains("\"name\": \"FerroOS Cockpit\""));
         assert!(text.contains("\"display\": \"standalone\""));
         assert!(text.contains("\"/icon.svg\""));
     }
 
     #[test]
+    fn served_board_profile_is_an_observation_not_a_selector() {
+        let html = String::from_utf8(gunzip(DIAGNOSTICS_HTML.bytes).expect("gunzip")).expect("html UTF-8");
+        assert!(html.contains(r#"<span id="hud-board" class="board-identity" role="status""#));
+        assert!(html.contains("后端报告的主板身份\">未知</span>"));
+        assert!(!html.contains(r#"<select id="hud-board""#));
+        assert!(html.contains(r#"href="/upgrade#firmware""#));
+        assert!(!html.contains(r#"id="btn-sysup-flash""#));
+
+        let js = String::from_utf8(gunzip(APP_JS.bytes).expect("gunzip")).expect("JS UTF-8");
+        assert!(js.contains("raw.board_identity"));
+        assert!(js.contains("!LEGACY_READ_ROUTES.has(path)"));
+        assert!(!js.contains("method: 'POST'"));
+        assert!(!js.contains("normalizeBoard("));
+        assert!(!js.contains("getBoardDefaultLanPorts("));
+        assert!(!js.contains("已下发 zwrt-sysupgrade"));
+    }
+
+    #[test]
     fn html_css_js_svg_contain_all_cockpit_subsystems() {
-        let html_raw = gunzip(INDEX_HTML.bytes).expect("gunzip index.html");
+        let html_raw = gunzip(DIAGNOSTICS_HTML.bytes).expect("gunzip diagnostics.html");
         let html = std::str::from_utf8(&html_raw).expect("html utf8");
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("</html>"));
         for required in [
-            "G100S-17N3",
-            "G100P-17N3",
-            "F7715TV3",
+            "hud-board",
             "hud-boot-ms",
             "tx-banner",
             "确认保留",
@@ -475,10 +574,10 @@ mod tests {
             "ZX279201 + UX3326S",
             "ZOAF × 8-Queue HQoS × Autorate v2",
             "cgroup v2",
-            "Native AI MCP Server",
-            "zwrt-sysupgrade",
+            "MCP 接口说明",
+            "/upgrade#firmware",
         ] {
-            assert!(html.contains(required), "index.html missing required cockpit element: {required}");
+            assert!(html.contains(required), "diagnostics.html missing required cockpit element: {required}");
         }
 
         let js_raw = gunzip(APP_JS.bytes).expect("gunzip app.js");
@@ -486,23 +585,34 @@ mod tests {
         for endpoint in [
             "/api/v2/xray",
             "/api/v2/stream",
-            "/api/v2/config/diff",
-            "/api/v2/config/commit",
-            "/api/v2/config/confirm",
-            "/api/v2/config/rollback",
-            "/api/v2/intent",
             "/api/v2/flight",
             "/api/v2/diag/export",
             "/api/v2/mesh",
             "/api/v2/fttr",
             "/api/v2/sandbox",
-            "/api/v2/sysupgrade/inspect",
-            "/api/v2/mcp",
-            "get_pipeline_xray",
-            "confirm_transaction",
         ] {
             assert!(js.contains(endpoint), "app.js missing endpoint/tool: {endpoint}");
         }
+        let login = String::from_utf8(gunzip(REACT_LOGIN_JS.bytes).expect("gunzip react-login.js"))
+            .expect("login JS utf8");
+        for endpoint in ["/api/v2/ferro-auth/login", "/api/v2/ferro-auth/logout"] {
+            assert!(login.contains(endpoint), "React login missing: {endpoint}");
+            assert!(!js.contains(endpoint), "old app.js must not own: {endpoint}");
+            assert!(get_asset(endpoint).is_none(), "auth must not resolve to a static page");
+        }
+        assert!(get_asset("/login/child").is_none());
+        assert!(!login.contains("/api/v2/auth/login"));
+        assert!(!js.contains("/api/v2/sysupgrade/inspect"), "old JS must not still upload artifacts");
+        let ops = String::from_utf8(gunzip(REACT_OPERATIONS_JS.bytes).expect("gunzip operations.js"))
+            .expect("operations JS utf8");
+        assert!(ops.contains("不接收固件文件，也不执行安装"));
+        for forbidden in ["/api/v2/sysupgrade", "application/octet-stream", "firmware-file"] {
+            assert!(!ops.contains(forbidden), "packaged operations must not expose firmware intake: {forbidden}");
+        }
+        let upgrade = String::from_utf8(gunzip(UPGRADE_HTML.bytes).expect("gunzip upgrade.html"))
+            .expect("upgrade HTML utf8");
+        assert!(upgrade.contains("/rescue"));
+        assert!(!upgrade.contains("<input") && !upgrade.contains("/transport.js"));
         // Balanced braces sanity check
         assert_eq!(js.matches('{').count(), js.matches('}').count(), "unbalanced braces in app.js");
 
@@ -528,7 +638,7 @@ mod tests {
         let sw_raw = gunzip(SW_JS.bytes).expect("gunzip sw.js");
         let sw = std::str::from_utf8(&sw_raw).expect("sw utf8");
         assert!(sw.contains("self.addEventListener('fetch'"));
-        assert!(sw.contains("/api/"));
+        assert!(sw.contains("'/api'"));
     }
 
     #[test]
@@ -559,7 +669,7 @@ mod tests {
             sum += e.asset.bytes.len();
         }
         assert_eq!(sum, total_gzip_bytes());
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 23);
     }
 
     #[test]
@@ -573,7 +683,7 @@ mod tests {
 
     #[test]
     fn wifi_24g_bandwidth_guardrail_forbids_80_and_160_mhz() {
-        let html_raw = gunzip(INDEX_HTML.bytes).expect("gunzip index.html");
+        let html_raw = gunzip(DIAGNOSTICS_HTML.bytes).expect("gunzip diagnostics.html");
         let html = std::str::from_utf8(&html_raw).expect("html utf8");
         let start = html.find("id=\"w24-bw\"").expect("w24-bw select exists");
         let end = html[start..].find("</select>").expect("w24-bw closes");
@@ -585,14 +695,15 @@ mod tests {
     }
 
     #[test]
-    fn backend_rest_sse_mcp_contract_alignment() {
+    fn backend_compatibility_read_contract_alignment() {
         let js_raw = gunzip(APP_JS.bytes).expect("gunzip app.js");
         let js = std::str::from_utf8(&js_raw).expect("js utf8");
         for required in [
-            "normalizeBoard",
-            "g100s-17n3",
-            "g100p-17n3",
-            "f7715tv3",
+            "setBoardIdentity",
+            "raw.board_identity",
+            "zte,g100s-17n3",
+            "zte,g100p-17n3-256m",
+            "zte,g100p-17n6",
             "uptime_s",
             "boot_timing.total_boot_ms",
             "softirq_pct",
@@ -600,10 +711,9 @@ mod tests {
             "memory.total_kb",
             "memory.zram_mem_used_kb",
             "memory.zram_swap_used_kb",
-            "npu.offload_rate_pct",
-            "npu.hw_flows",
-            "npu.zcam_used",
-            "npu.zcam_error",
+            "npu?.conntrack_complete",
+            "npu?.conntrack_total",
+            "npu?.conntrack_hw",
             "npu.tcp_ofo_delta",
             "pon.optical.rx_dbm",
             "pon.optical.tx_dbm",
@@ -613,29 +723,32 @@ mod tests {
             "ts_sec",
             "e.summary",
             "laser_safety.laser_currently_enabled",
-            "{ intent: 'esports' }",
-            "dscp: 46",
-            "primary_wan: 'wan0'",
-            "result.content.0.text",
         ] {
             assert!(
                 js.contains(required),
                 "app.js missing backend contract token: {required}"
             );
         }
-        assert!(
-            !js.contains("preset: 'esports_direct'"),
-            "stale MCP apply_intent_policy preset arg must not exist"
-        );
-        assert!(
-            !js.contains("dscp: 'EF'"),
-            "stale string DSCP arg must not exist"
-        );
+        // The legacy panel cannot infer flows or collisions from ZCAM occupancy.
+        // The separate React observations UI still decodes the typed slot receipt.
+        for unsupported in ["npu.hw_flows", "npu.zcam_used", "npu.zcam_error"] {
+            assert!(!js.contains(unsupported), "legacy panel consumed {unsupported}");
+        }
+        assert!(js.contains("t.ppuFlows = null;") && js.contains("t.ppuCollisions = null;"));
+        assert!(js.contains("t.ppuFlows === null ? '未知'"));
+        assert!(js.contains("t.ppuCollisions === null ? '未知'"));
+        let observations_model = include_str!("../web/react-home/diagnostics.ts");
+        assert!(observations_model.contains("npu.zcam_receipt"));
+        assert!(js.contains("const LEGACY_READ_ROUTES"));
+        assert!(!js.contains("method: 'POST'"));
+        assert!(!js.contains("startTxBanner"));
+        assert!(!js.contains("?token="));
+        assert!(js.contains("new EventSource('/api/v2/stream')"));
     }
 
     #[test]
-    fn bright_glacier_default_cmdk_zero_demo_live_and_pppoe_form() {
-        let html_raw = gunzip(INDEX_HTML.bytes).expect("gunzip index.html");
+    fn bright_glacier_bookmarks_remain_read_only() {
+        let html_raw = gunzip(DIAGNOSTICS_HTML.bytes).expect("gunzip diagnostics.html");
         let html = std::str::from_utf8(&html_raw).expect("html utf8");
 
         // 1. Glacier Bright Luminous Tech default + 4-preset switcher + Cmd+K modal
@@ -687,27 +800,27 @@ mod tests {
             "id=\"wan1-mask\"",
             "id=\"wan1-gw\"",
             "id=\"btn-wan-dial-save\"",
-            "保存并立即拨号",
+            "拨号配置只能在正式授权入口提交",
         ] {
             assert!(html.contains(required), "index.html missing PPPoE/WAN form control: {required}");
         }
 
-        // 4. Zero-demo LIVE mode purge, Cmd+K keyboard nav, theme persistence, and PPPoE TOML commit
+        assert!(html.contains(r#"id="legacy-panels" hidden"#));
+        assert!(html.contains(r#"id="btn-wan-dial-save" type="button" disabled"#));
+        // 4. Snapshot expiry, no credentials in the stream URL and no configuration dispatch.
         let js_raw = gunzip(APP_JS.bytes).expect("gunzip app.js");
         let js = std::str::from_utf8(&js_raw).expect("js utf8");
         for required in [
             "localStorage.getItem('zwrt_theme')",
             "state.live = true",
             "enterLiveMode()",
-            "probe.status === 0",
-            "未连接 / -- dBm",
+            "invalidateLegacySnapshot",
+            "if (epoch !== backendEpoch || state.token || sse) return",
+            "LEGACY_SNAPSHOT_MAX_AGE",
             "PD0 懒池待机 · 已省 5 MiB",
             "bpool_state",
             "ArrowDown",
             "ArrowUp",
-            "buildUpdatedConfigToml",
-            "/api/v2/config",
-            "saveAndDialWan",
         ] {
             assert!(js.contains(required), "app.js missing required live/UI logic: {required}");
         }
