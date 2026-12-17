@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-16T18:32:43Z",
+  "generated_at": "2026-12-17T12:27:53Z",
   "channels": {
     "stable": {
-      "version": "3.0.2",
-      "published_at": "2026-12-16T18:32:43Z",
-      "notes": "",
+      "version": "3.0.3",
+      "published_at": "2026-12-17T12:27:53Z",
+      "notes": "FerroOS 3.0.3：回收 32 MiB 物理内存（移除已证伪 se-ddr），开启 Linux 7.3 CONFIG_NF_CONNTRACK_CHAIN_EVENTS，同步上游 IPTV 组播 4ms 批处理与单线复用预设、PON OPSD 未接引脚 N/A 显示及 kmod 打包修复。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
-          "size": 29348240,
-          "sha256": "c1f616de2c37e807045809a73f2fbc213346a186ca3dc4ab4e785a024e1c6cf7",
+          "size": 29358485,
+          "sha256": "a19c2ec93fef541329c2be95933a546b31da4c831c2046700d938f69ad96e9b6",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.2/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.3/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
-          "size": 29348464,
-          "sha256": "bd1a2f3cb92a3d9b08765023f5528749c126b6b589add5b6674392748bdf19e6",
+          "size": 29358709,
+          "sha256": "ff78cb68a8f9f6966c328315e476123f8b2e3c1e86ae355b93c863558ea1961a",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.2/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.3/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
-          "size": 29348506,
-          "sha256": "bb6db7fe43b5284acb002bc349e41809391b252b0c99844785b2336b1bede26d",
+          "size": 29358751,
+          "sha256": "67eb0fd8042638a53b009611291db5e6cf9beeccd6704402ab26e1ae272ab92a",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.2/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.0.3/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "d772891e6062ac76473e845a4ce98430d2e577d2",
-      "release_sequence": 302,
-      "expires_at": 1812997962
+      "build_id": "0f77866ad82afc73fffb594443050002af4cba3f",
+      "release_sequence": 303,
+      "expires_at": 1829046473
     },
     "beta": null
   }
