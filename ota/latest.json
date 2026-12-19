@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-19T09:14:48Z",
+  "generated_at": "2026-12-19T09:49:28Z",
   "channels": {
     "stable": {
-      "version": "3.1.3",
-      "published_at": "2026-12-19T09:14:48Z",
-      "notes": "FerroOS 3.1.3 更新：\n• 继续对齐上游 444b536c：ZX279133 cci_aclk 500→688.128MHz；NPU 4-Bulk DDR、PPU miss-chain、ZCAM 5120、Bank0 RCLR128、cookie_ht 扩容（749 dual-WAN 已适配新 cookie_ht/ZCAM 动态槽位）。\n• Mesh 上游 6d02c0c5：mt7996e EHT/WOE 能力动态探测（MT7993 保留 EHT 模式不降级）、Mesh 拓扑识别 G100 图标。\n• G100P-17N6 已实机验收：README / INSTALL_GUIDE 更新为可正式刷写（N6 与 17N3 镜像仍不可互刷）。\n• 新增 Mesh 组网（面向下联 PON 从猫）：内置 zte-meshd（1905/LLDP/传输/升级后端）与 luci-app-zte-mesh，三块 G100 板型均内置；菜单 光猫管理 → Mesh 组网（admin/ont/mesh），初始 enabled=0。\n• 新增完整 FTTR 下联光口支持：zte-fttrd + luci-app-zte-fttr（概览/从光猫准入与业务/光路遥测与诊断），G100S/17N3 DTS 打开 FTTR 硬件通路（i2c1 pinctrl+phandle、zx279201 gpio-controller、zte,miniolt-enable、ux3326-reset-gpios=GPIO6、zte,companion-miniolt/fttr）；G100P-17N6 保持关闭（G100_NO_FTTR）；默认关闭，需在页面启用。\n• 界面单入口：下联光口（FTTR）在 光猫管理 → admin/ont/olt（overview/provision/optical），OEM Mini-OLT 回退页在 admin/ont/olt/oem；旧 admin/ont/olt 菜单已从 luci-app-zte-pon 移除；Mesh 的 FTTR 链接指向 admin/ont/olt，不再 404。\n• 内核补丁栈对齐上游 ZWRT next：新增 739/741（FTTR UNI56 datapath）；mcast 组播硬件复制到 FTTR/2.5G companion（mcast_fttr 默认 0、mcast_x2g5 默认 1）；GPON untagged L2 bridge offload + STP/BR_ISOLATED（l2br_gpon_untagged 默认 0）；APD 双 BoB 极性/关机保护；laser lease ioctl；PPU TUN bypass；Wi-Fi 漫游 offload 保留；2.5G 伴生上行按 RJ45 速率调速；zx279201 2500BASE-X 1000M PCS。保留 G100S 专有 delta。\n• 新增 OMCI 对时（ME256 Synchronize Time，NTP 未同步时用 OLT 时间校准；olt_time/olt_time_utc，24h 回退/5 年上限等硬化）。\n• 新增同一 PON 口“从光猫”普查：zte-ponctl peers / peers-json / clear-peers，光猫诊断页“同一 PON 口下的从光猫”卡片。\n• Rust 生产路径同步：lan_pool 排除 fttr*/mini-olt、OMCI MIB reset 清 OLT identity；状态页 pond backend_state 中文化。\n• 首页详情弹窗去重复导航入口（移除 27 处 jump 按钮）；首页新增下联光口（FTTR）磁贴/搜索；Mesh 菜单 order=35；mt76 后端 5G 允许 EHT80/EHT160。\n• restore-user-packages：失败不再写 .done，写 .failed 并 exit 2，procd respawn 自动重试；等待 DNS 改系统解析器。\n• 继承 3.1.2：首页联网状态后端单一判定 internet.up/reason，联网要求 WAN 具备默认路由（wan.default_route）；前端不再重复推导。\n• 继承 3.1.1：升级后用户插件自动保留（sysupgrade 自动备份 overlay 包清单，首次开机自动重装；含自装梯子/strongSwan 等；失败自动重试）。\n• 从 3.0.x / 3.1.0 旧版升级前，仍请先执行“升级前保留”命令：\n  sysupgrade -k -b /tmp/pre.tgz && mkdir -p /etc/backup && tar -xzOf /tmp/pre.tgz etc/backup/installed_packages.txt > /etc/backup/installed_packages.txt && grep -qxF /etc/backup/installed_packages.txt /etc/sysupgrade.conf || echo /etc/backup/installed_packages.txt >> /etc/sysupgrade.conf\n• 限制：overlay 包须仍在当前软件源；已下架/旧版独有包列入 .failed。手工放 /etc 以外的文件请加入 /etc/sysupgrade.conf。新镜像自带 rom 包不会重装。\n• 继承 3.1.0/3.1.1/3.1.2 更新：界面与入口回归、Wi-Fi 状态误报修复、多拨页面修复、游戏体验回退修复与一键游戏优先预设、发版前独立审计修复、官方 APK 签名 key 沿用。",
+      "version": "3.1.4",
+      "published_at": "2026-12-19T09:49:28Z",
+      "notes": "FerroOS 3.1.4 更新：\n• G100S 镜像内置 strongSwan + jq：strongswan、strongswan-charon、strongswan-swanctl、17 个 strongswan-mod-* 与 jq 直接打进 G100S-17N3 / G100P-17N3-256M / G100P-17N6 镜像（ROM）。升级后不再依赖 restore-user-packages 到 OpenWrt packages feed 重装（官方索引不可达时全局 IPsec 隧道就会失效）；用户配置 /etc/swanctl/conf.d/vps.conf、/etc/ipsec-gw 与密钥仍走 /etc 备份，不在公开镜像里。\n• 其余同 3.1.3：Mesh 组网（zte-meshd + luci-app-zte-mesh，下联 PON 从猫）；完整 FTTR 下联光口（zte-fttrd + luci-app-zte-fttr，G100S DTS 已打开 FTTR 通路，默认关闭）；内核补丁栈对齐上游 444b536c（ZX279133 cci_aclk 688MHz、NPU 4-Bulk DDR/PPU miss-chain/ZCAM 5120/cookie_ht、mcast offload、GPON untagged L2 bridge、APD 双 BoB/保护、PPU TUN bypass、漫游 offload、2.5G 伴生调速）；OMCI 对时；同一 PON 口从光猫普查；lan_pool 排除 fttr*/mini-olt、OLT identity 清理、pond backend_state 中文化；首页去重复入口；联网状态单一判定；升级保留用户插件（失败自动重试）。\n• 从 3.0.x / 3.1.0 旧版升级前，仍请先执行一次“升级前保留”命令：\n  sysupgrade -k -b /tmp/pre.tgz && mkdir -p /etc/backup && tar -xzOf /tmp/pre.tgz etc/backup/installed_packages.txt > /etc/backup/installed_packages.txt && grep -qxF /etc/backup/installed_packages.txt /etc/sysupgrade.conf || echo /etc/backup/installed_packages.txt >> /etc/sysupgrade.conf\n• G100P-17N6 已实机验收，可正式刷写；N6 与 17N3 镜像不可互刷。17N6 日常升级用 G100SP-17N6-512M-sysupgrade.bin，不要上传 .itb。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
-          "size": 29665680,
-          "sha256": "8e10eba017c9c91244c1d606c59709da4a2ed7aca9c1d6acc3e236fd12b6af90",
+          "size": 30321040,
+          "sha256": "e0f5dfd802f710c49408aed6af13f7fa00e040e7a76d220843d03105f9f80e6a",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.3/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
-          "size": 29665904,
-          "sha256": "70f95bcc42c3b53e3a06d5746780b5192081baa40c8c05c39da02fec5a802cb4",
+          "size": 30321264,
+          "sha256": "73ef3d5a95072b172ae43587816a033d34086b71529c049dcfd36d3c044711a2",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.3/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
-          "size": 29665946,
-          "sha256": "5f3a31863624bfcceef2a8843d2edb213722e353b883f5bf0923717d719351d0",
+          "size": 30321306,
+          "sha256": "5566852a29b937d8d81a2172990e3e6789511058aee1cd5ee6fef257fcfb05a0",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.3/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "39037c814dc934d46030d6cf04b09f95d8a3cb82",
-      "release_sequence": 313,
-      "expires_at": 1829207688
+      "build_id": "0c0dfb857a932969fa8f03b364996a3ae9ca50ae",
+      "release_sequence": 314,
+      "expires_at": 1829209768
     },
     "beta": null
   }
