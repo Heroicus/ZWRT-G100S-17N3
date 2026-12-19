@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-19T09:49:28Z",
+  "generated_at": "2026-12-19T12:51:22Z",
   "channels": {
     "stable": {
-      "version": "3.1.4",
-      "published_at": "2026-12-19T09:49:28Z",
-      "notes": "FerroOS 3.1.4 更新：\n• G100S 镜像内置 strongSwan + jq：strongswan、strongswan-charon、strongswan-swanctl、17 个 strongswan-mod-* 与 jq 直接打进 G100S-17N3 / G100P-17N3-256M / G100P-17N6 镜像（ROM）。升级后不再依赖 restore-user-packages 到 OpenWrt packages feed 重装（官方索引不可达时全局 IPsec 隧道就会失效）；用户配置 /etc/swanctl/conf.d/vps.conf、/etc/ipsec-gw 与密钥仍走 /etc 备份，不在公开镜像里。\n• 其余同 3.1.3：Mesh 组网（zte-meshd + luci-app-zte-mesh，下联 PON 从猫）；完整 FTTR 下联光口（zte-fttrd + luci-app-zte-fttr，G100S DTS 已打开 FTTR 通路，默认关闭）；内核补丁栈对齐上游 444b536c（ZX279133 cci_aclk 688MHz、NPU 4-Bulk DDR/PPU miss-chain/ZCAM 5120/cookie_ht、mcast offload、GPON untagged L2 bridge、APD 双 BoB/保护、PPU TUN bypass、漫游 offload、2.5G 伴生调速）；OMCI 对时；同一 PON 口从光猫普查；lan_pool 排除 fttr*/mini-olt、OLT identity 清理、pond backend_state 中文化；首页去重复入口；联网状态单一判定；升级保留用户插件（失败自动重试）。\n• 从 3.0.x / 3.1.0 旧版升级前，仍请先执行一次“升级前保留”命令：\n  sysupgrade -k -b /tmp/pre.tgz && mkdir -p /etc/backup && tar -xzOf /tmp/pre.tgz etc/backup/installed_packages.txt > /etc/backup/installed_packages.txt && grep -qxF /etc/backup/installed_packages.txt /etc/sysupgrade.conf || echo /etc/backup/installed_packages.txt >> /etc/sysupgrade.conf\n• G100P-17N6 已实机验收，可正式刷写；N6 与 17N3 镜像不可互刷。17N6 日常升级用 G100SP-17N6-512M-sysupgrade.bin，不要上传 .itb。",
+      "version": "3.1.5",
+      "published_at": "2026-12-19T12:51:22Z",
+      "notes": "FerroOS 3.1.5（铁核）\n\n本版更新：\n1. G100S-17N3 2.5G SFP/RJ45 Combo 主机侧扩展：新增原厂 HSGMII 2.5G force/auto、USXGMII/2.5GBASE-R、2500BASE-X/AN、1000BASE-X/SGMII 1G 主机模式；修正 1G SerDes profile、1000BASE-X PCS_MODE、PCS 重启、MII_CTRL bit5、MAC_FRAME_CFG。SFP 默认模式仍为 eth，需要时执行 echo auto > /sys/bus/spi/devices/spi1.0/sfp_combo；1G 模块可用 sfp1g/sgmii1g。\n2. 多拨上游身份扩展：每条多拨线路新增 MAC、LOID、SN 字段；MAC 建立独立 macvlan 源 MAC，LOID 写入 PPPoE Service-Name，SN 文本自动转十六进制写入 Host-Uniq（也支持 0x 十六进制）。固件内置 kmod-macvlan。\n3. 首页 Combo 提示优化：SFP 未启用时显示 LAN1占用，LAN1 被 SFP 占用时显示 SFP占用。\n其余继承 3.1.4（G100 镜像内置 strongSwan + jq、Mesh 组网等）。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
-          "size": 30321040,
-          "sha256": "e0f5dfd802f710c49408aed6af13f7fa00e040e7a76d220843d03105f9f80e6a",
+          "size": 30341520,
+          "sha256": "3c23fddbfbe02affadd8c9a1eb6c6d35ae1285ebfe7719a1e591d94fa01c95f3",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.5/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
-          "size": 30321264,
-          "sha256": "73ef3d5a95072b172ae43587816a033d34086b71529c049dcfd36d3c044711a2",
+          "size": 30341744,
+          "sha256": "d7d04094c4cd2caa04782381d05eb76de03d945074873d6bd65bef98106a3c66",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.5/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
-          "size": 30321306,
-          "sha256": "5566852a29b937d8d81a2172990e3e6789511058aee1cd5ee6fef257fcfb05a0",
+          "size": 30341786,
+          "sha256": "ec9c34e53ce486a94c97f5e19cbfc8df68b7fc0499b538e23daac3e0fadab8fb",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.4/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.5/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "0c0dfb857a932969fa8f03b364996a3ae9ca50ae",
-      "release_sequence": 314,
-      "expires_at": 1829209768
+      "build_id": "0d0f48742c7ac2978da3c0d71e89e9ef1ac871ae",
+      "release_sequence": 315,
+      "expires_at": 1829220682
     },
     "beta": null
   }
