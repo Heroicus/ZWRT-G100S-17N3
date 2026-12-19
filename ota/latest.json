@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-19T13:41:23Z",
+  "generated_at": "2026-12-19T15:54:45Z",
   "channels": {
     "stable": {
-      "version": "3.1.6",
-      "published_at": "2026-12-19T13:41:23Z",
-      "notes": "FerroOS 3.1.6（铁核）\n\n本版更新：\n1. 修复恢复出厂设置 / 复位键长按无效：iStoreOS 的 /sbin/jffs2reset 指向 /sbin/firstboot，firstboot 又调用 factoryreset，factoryreset 再 exec jffs2reset 形成递归。现已移除该符号链接覆盖，并将 fstools 原生 factoryreset 安装为 /sbin/jffs2reset，恢复出厂与长按复位按钮均可清空 overlay。\n2. 修复 G100S-17N3 SFP/RJ45 mux 极性：实测 SEL=0 选 SFP、SEL=1 选 RTL8221B 电口。之前按错误记录把 SEL=1 当 SFP，导致 SFP 主机路径没有真正接到 XMAC3（所有模式 RX_LOS=1/CDR=0）。修正后，真实 2.5G 网卡下 sfp_combo=auto 的 2500BASE-X 已起链 2500Mbps/Full。3.1.5 用户请升级到 3.1.6。\n3. 其余继承 3.1.5：SFP 主机模式扩展（HSGMII/USXGMII/2500BASE-X/1G）、多拨每线路 MAC/LOID/SN 上游身份、首页 Combo 提示优化等。",
+      "version": "3.1.7",
+      "published_at": "2026-12-19T15:54:45Z",
+      "notes": "FerroOS 3.1.7（sequence 317）\n- 修复 G100S-17N3 SFP/RJ45 控制脚：G100S 的 SEL 在 PCA9535 @0x22 P1_2（板级表 0xba），P1_1 为低有效 SERDES_EN；G100P-17N3 的 SEL 在 P1_1（0xb9）。驱动按 live vid=14/10 选择 SEL bit，并在切换前拉低 P1_1。\n- G100S 实机验证：sfp_combo=auto + 2.5G SFP 模块，2500BASE-X 起链 2500Mbps/Full，DHCP 与 ping 正常；sfp_combo=eth 保持 LAN1 电口。\n- 继承 3.1.6 恢复出厂修复（fstools 原生 /sbin/jffs2reset）和 3.1.5 SFP 主机模式、多拨 MAC/LOID/SN。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
           "size": 30341520,
-          "sha256": "65afff7da95e66d9500a80dccc6f7303cbfbaeccd586cc1f2ea5eb1167eaddff",
+          "sha256": "a47cc8531d6f2b16a1372cfcdfdb6e2cd6a44b544cba4aa7a8e864ba98cbebf7",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.6/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
           "size": 30341744,
-          "sha256": "2a65d0528c4f92fb627c4056ff0c32feda79aff524d06c4629d038484103e089",
+          "sha256": "9158ca9832960e63c735cf1456b4d7293d051c73b40b20aa82e12227eb10d533",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.6/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
           "size": 30341786,
-          "sha256": "5e14190659053920bdb631769ed8d6759b853fd31727e92c1afb245d29f1e577",
+          "sha256": "d52d91ee9acf0ff8d196b10341c185de9aea998cabbe0cf4f1c4f22a9cd820b3",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.6/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "9d01e763e7b98702f03df5861d5289dd1e505947",
-      "release_sequence": 316,
-      "expires_at": 1829223683
+      "build_id": "5241fa6e0eee3ed43a402d48652da35aa96aa2e9",
+      "release_sequence": 317,
+      "expires_at": 1829231685
     },
     "beta": null
   }
