@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-19T15:54:45Z",
+  "generated_at": "2026-12-19T16:48:30Z",
   "channels": {
     "stable": {
-      "version": "3.1.7",
-      "published_at": "2026-12-19T15:54:45Z",
-      "notes": "FerroOS 3.1.7（sequence 317）\n- 修复 G100S-17N3 SFP/RJ45 控制脚：G100S 的 SEL 在 PCA9535 @0x22 P1_2（板级表 0xba），P1_1 为低有效 SERDES_EN；G100P-17N3 的 SEL 在 P1_1（0xb9）。驱动按 live vid=14/10 选择 SEL bit，并在切换前拉低 P1_1。\n- G100S 实机验证：sfp_combo=auto + 2.5G SFP 模块，2500BASE-X 起链 2500Mbps/Full，DHCP 与 ping 正常；sfp_combo=eth 保持 LAN1 电口。\n- 继承 3.1.6 恢复出厂修复（fstools 原生 /sbin/jffs2reset）和 3.1.5 SFP 主机模式、多拨 MAC/LOID/SN。",
+      "version": "3.1.8",
+      "published_at": "2026-12-19T16:48:30Z",
+      "notes": "FerroOS 3.1.8（sequence 318）\n- G100S-17N3 下联 FTTR/UX3326S：支持 5744 字节 bob_ux3326s.bin，UX3326S 解锁/页面/校准/DDM；激光经 fttr_ctrl 许可后控制真实 PONDIS 位。实测 calibrated=true、laser_on=true。\n- 修复 PON/br-lan 默认 MAC 与光口克隆 MAC 持久化：PON=factory+8、br-lan=factory，迁移旧 LA(base+8)，不再删除 pon.main.macaddr，并从 network PON device 恢复。\n- 继承 3.1.7 SFP P1_2 修复和 3.1.6 恢复出厂修复。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
           "size": 30341520,
-          "sha256": "a47cc8531d6f2b16a1372cfcdfdb6e2cd6a44b544cba4aa7a8e864ba98cbebf7",
+          "sha256": "193b61b924333b7995bf256e20894e583b1a5d7c923c625afff3e033e3ee9fc7",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.8/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
           "size": 30341744,
-          "sha256": "9158ca9832960e63c735cf1456b4d7293d051c73b40b20aa82e12227eb10d533",
+          "sha256": "520cbae45f287e97e70e0c52a911577b69d57d6bdfbcbb08a42596a92af1ca3e",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.8/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
           "size": 30341786,
-          "sha256": "d52d91ee9acf0ff8d196b10341c185de9aea998cabbe0cf4f1c4f22a9cd820b3",
+          "sha256": "2baa783fb2fabbe3ab247c84294437481847c20278997c209535aecbb100c253",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.7/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.8/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "5241fa6e0eee3ed43a402d48652da35aa96aa2e9",
-      "release_sequence": 317,
-      "expires_at": 1829231685
+      "build_id": "5edcb7a545dc99c4e7a01bee629e2117d5a14c48",
+      "release_sequence": 318,
+      "expires_at": 1829234910
     },
     "beta": null
   }
