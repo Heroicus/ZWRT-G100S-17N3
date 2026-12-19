@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-18T23:15:04Z",
+  "generated_at": "2026-12-19T02:17:32Z",
   "channels": {
     "stable": {
-      "version": "3.1.0",
-      "published_at": "2026-12-18T23:15:04Z",
-      "notes": "FerroOS 3.1.0 更新：\n• 恢复 3.0.5 风格界面，清理冗长文案，去重菜单入口，与 iStoreOS 统一融合。\n• 修复 Wi-Fi 正常开启时首页误报“无线未开启”（rpcd 按实际 MLO/单频接口检测）。\n• 修复多拨上网页面白屏，并复核修复其他前端运行时问题。\n• 修复 3.0.6 后游戏体验回退，新增一键游戏优先预设。\n• 合入发版前独立审计修复；版本 3.1.0，release_sequence 310。",
+      "version": "3.1.1",
+      "published_at": "2026-12-19T02:17:32Z",
+      "notes": "FerroOS 3.1.1 更新：\n• 修复升级后用户插件丢失：3.1.1 起 sysupgrade 总是自动备份 overlay 已安装软件包清单（不再需要 -k），首次开机自动重装 overlay 包（含自装梯子、strongSwan 等）；完成写 /etc/backup/restore-user-packages.done，失败项写 /etc/backup/restore-user-packages.failed，日志 /tmp/restore-user-packages.log。个别软件源暂时不可达不会中断重装（apk update 采用 best-effort，继续用可用仓库索引）。\n• 从 3.0.x / 3.1.0 旧版升级到 3.1.1 前，请先在旧固件 ssh 执行一次“升级前保留”命令：\n  sysupgrade -k -b /tmp/pre.tgz && mkdir -p /etc/backup && tar -xzOf /tmp/pre.tgz etc/backup/installed_packages.txt > /etc/backup/installed_packages.txt && grep -qxF /etc/backup/installed_packages.txt /etc/sysupgrade.conf || echo /etc/backup/installed_packages.txt >> /etc/sysupgrade.conf\n  执行后再升级；3.1.1 首次开机会自动重装清单中的 overlay 包（3.1.1 起后续升级不再需要这条命令）。\n• 限制：清单中的包须仍存在于当前软件源；已下架或旧版独有的包会列入 .failed。手工放到 /etc 以外的非 apk 文件请加入 /etc/sysupgrade.conf。新镜像自带 rom 包不会重装。\n• 继承 3.1.0 更新：恢复 3.0.5 风格界面并清理冗长文案/去重菜单入口、Wi-Fi 状态误报修复、多拨页面白屏修复、3.0.6 游戏体验回退修复与一键游戏优先预设、发版前独立审计修复、官方 APK 签名 key 沿用。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
           "size": 29389199,
-          "sha256": "974404e421439630ca50abed6a695738572e4df7d267ca0b10a7c42f6eeeadfc",
+          "sha256": "d8612278392298fe3dc543b09ab92ddf0f5ba71922b34c9868837f1bbb755325",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.0/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.1/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
           "size": 29389423,
-          "sha256": "f699d16cbddb4c2441b41404054c1af133acb73fb9363896c660661bfc9b2268",
+          "sha256": "404c137245090de856687b5168d2d42105b0cb15dc4f064e18c08dfd78fb1fe1",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.0/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.1/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
           "size": 29389465,
-          "sha256": "db2f66c4c70590b2ab119422d3dfcd007c02831bcf7b87624c5ddff0d5126d95",
+          "sha256": "0308757d5d343941a1cc6c510d86dbe774f69bdddd34a24b4528710f9cd64eda",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.0/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v3.1.1/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "bd1c0e32f41e0c417d4a55bfeb854526deb22d2f",
-      "release_sequence": 310,
-      "expires_at": 1829171704
+      "build_id": "5ecd1796a701233538d416bd4914cfb82c52c29b",
+      "release_sequence": 311,
+      "expires_at": 1829182652
     },
     "beta": null
   }
