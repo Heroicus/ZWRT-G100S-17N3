@@ -10,16 +10,10 @@ import {
   renderCard,
   renderDataTable,
   renderStatTile,
-  renderTabs,
 } from '../../lib/ui-kit.js';
 import { renderAppIconSvg } from '../../lib/icons.js';
 
-const TABS = [
-  { id: 'qos', label: '智能 QoS' },
-  { id: 'apps', label: '应用识别' },
-  { id: 'limits', label: '单机硬件限速' },
-  { id: 'routing', label: '策略分流' },
-];
+const VALID_SUBS = new Set(['qos', 'apps', 'limits', 'routing']);
 
 const QUEUE_META = [
   { id: 0, code: 'Q0', label: '控制与语音', desc: 'DNS / VoIP / 控制信令', mode: 'strict_priority', defaultWeight: 0, color: '#1464f7', tone: 'info' },
@@ -1520,12 +1514,8 @@ async function renderRoutingTab(ctx, reload, readOnly = false) {
 
 export async function renderView(ctx, subRoute) {
   const norm = subRoute === 'lowlat' ? 'qos' : subRoute;
-  const active = TABS.some((t) => t.id === norm) ? norm : 'qos';
-  const wrap = h('div', { class: 'stack' });
+  const active = VALID_SUBS.has(norm) ? norm : 'qos';
   const host = h('div', { class: 'stack' });
-
-  wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`traffic/${id}`)));
-  wrap.appendChild(host);
 
   async function paint() {
     while (host.firstChild) host.removeChild(host.firstChild);
@@ -1544,5 +1534,5 @@ export async function renderView(ctx, subRoute) {
   }
 
   await paint();
-  return wrap;
+  return host;
 }

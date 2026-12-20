@@ -38,9 +38,6 @@ DEFAULT_PACKAGES += \
 	6rd \
 	gre \
 	wireguard-tools \
-	luci-proto-ipv6 \
-	luci-proto-wireguard \
-	luci-proto-gre \
 	ethtool \
 	kmod-ipsec \
 	kmod-ipsec4 \
@@ -48,7 +45,6 @@ DEFAULT_PACKAGES += \
 	kmod-xfrm-interface \
 	kmod-nft-xfrm \
 	xfrm \
-	luci-proto-xfrm \
 	kmod-tls \
 	kmod-dm \
 	kmod-crypto-essiv \
@@ -73,9 +69,7 @@ DEFAULT_PACKAGES += \
 	zx-sec-ctl \
 	libopenssl-conf \
 	libopenssl-devcrypto \
-	openssl-util \
-	luci-app-cpufreq \
-	luci-i18n-cpufreq-zh-cn
+	openssl-util
 
 define Target/Description
 	Build squashfs firmware and initramfs FIT images for the ZTE ZX279133 SoC family

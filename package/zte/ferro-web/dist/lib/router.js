@@ -152,6 +152,99 @@ routes: [
 subAliases: { blackbox: 'blackbox', ab: 'ab', hwdiag: 'hwdiag' },
 },
 ];
+export const SIDEBAR_SUBMENUS = {
+overview: [
+{ route: 'overview', title: '运行总览' },
+{ route: 'overview/connections', title: '活跃连接' },
+{ route: 'overview/resources', title: '系统资源' },
+{ route: 'overview/timemachine', title: '运行回放' },
+],
+clients: [
+{ route: 'clients/list', title: '在线终端' },
+{ route: 'clients/policy', title: '分组与管控' },
+],
+traffic: [
+{ route: 'traffic/qos', title: '智能 QoS' },
+{ route: 'traffic/apps', title: '应用识别' },
+{ route: 'traffic/limits', title: '单机硬件限速' },
+{ route: 'traffic/routing', title: '策略分流' },
+],
+wan: [
+{ route: 'wan/pon', title: '光模块与 PON' },
+{ route: 'wan/multiwan', title: '多线与拨号' },
+{ route: 'wan/interfaces', title: '网络接口' },
+{ route: 'wan/iptv', title: 'IPTV 专网' },
+],
+wireless: [
+{ route: 'wireless/radios', title: 'Wi-Fi 7 与射频' },
+{ route: 'wireless/ssids', title: '无线网络 (SSID)' },
+{ route: 'wireless/roaming', title: '无缝漫游' },
+{ route: 'wireless/mesh', title: 'Mesh 组网' },
+{ route: 'wireless/fttr', title: 'FTTR 从光猫' },
+],
+security: [
+{ route: 'security/firewall', title: '防火墙' },
+{ route: 'security/nat', title: '端口转发' },
+{ route: 'security/vpn', title: 'IPsec / VPN' },
+{ route: 'security/access', title: '访问安全' },
+],
+services: [
+{ route: 'services/dhcp', title: 'DHCP 与邻居' },
+{ route: 'services/dns', title: 'DNS 设置' },
+{ route: 'services/lan', title: '局域网与路由' },
+{ route: 'services/ddns', title: 'DDNS / UPnP' },
+{ route: 'services/tools', title: '网络工具箱' },
+],
+system: [
+{ route: 'system/setup', title: '一键满速向导' },
+{ route: 'system/ota', title: '固件与升级' },
+{ route: 'system/services', title: '系统服务' },
+{ route: 'system/logs', title: '系统日志' },
+{ route: 'system/backup', title: '备份恢复' },
+{ route: 'system/maintenance', title: '重启维护' },
+],
+lab: [
+{ route: 'lab/hwdiag', title: '硬件引擎诊断' },
+{ route: 'lab/blackbox', title: '17 分钟运行黑匣子' },
+],
+};
+const SIDEBAR_SUB_ALIASES = {
+'overview/overview': 'overview',
+'traffic/lowlat': 'traffic/qos',
+'wan/ipv6': 'wan/interfaces',
+'wan/usb': 'wan/multiwan',
+'wireless/wifi7': 'wireless/radios',
+'wireless/spectrum': 'wireless/radios',
+'wireless/roam': 'wireless/roaming',
+'security/rules': 'security/firewall',
+'security/ipsec': 'security/vpn',
+'security/wireguard': 'security/vpn',
+'services/routes': 'services/lan',
+'services/apps': 'services/ddns',
+'services/upnp': 'services/ddns',
+'services/devices': 'services/dhcp',
+'services/storage': 'services/dhcp',
+'services/terminal': 'services/dhcp',
+'system/artifacts': 'system/backup',
+'system/processes': 'system/logs',
+'system/cron': 'system/maintenance',
+'system/general': 'system/ota',
+'system/ledger': 'system/ota',
+'system/extensions': 'system/ota',
+'system/packages': 'system/ota',
+'system/transactions': 'system/backup',
+'lab/experiments': 'lab/hwdiag',
+'lab/probe': 'lab/hwdiag',
+'lab/verdicts': 'lab/hwdiag',
+'lab/ab': 'lab/hwdiag',
+};
+export function resolveSidebarSubItem(domainKey, subRoute) {
+const list = SIDEBAR_SUBMENUS[domainKey] || [];
+if (!list.length) return null;
+const raw = subRoute && subRoute !== domainKey ? `${domainKey}/${subRoute}` : domainKey;
+const target = SIDEBAR_SUB_ALIASES[raw] || raw;
+return list.find((it) => it.route === target) || list[0];
+}
 const VIEW_LOADERS = {
 overview: () => import('../views/overview/index.js'),
 clients: () => import('../views/clients/index.js'),

@@ -8,11 +8,9 @@ fmtHwOffloadRatio,
 renderBadge,
 renderCard,
 renderDataTable,
-renderTabs,
 renderSignalBars,
 } from '../../lib/ui-kit.js';
 import {
-renderGatewayHeroSvg,
 renderDeviceIconSvg,
 renderAppIconSvg,
 renderPortVisualSvg,
@@ -21,28 +19,33 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 let svgUid = 0;
 let trafficSamples = [];
 let cachedRadar = null;
+let cachedFttr = null;
 let cachedScenario = 'smart';
 const SCENARIOS = [
 {
 id: 'smart',
+short: '均衡',
 label: '均衡日常',
 desc: '智能识别业务流量并兼顾吞吐与低延迟',
 payload: { enabled: true, profile: 'smart', aql_mode: 'balanced', tcp_cc: 'bbr' },
 },
 {
 id: 'gaming',
+short: '电竞',
 label: '电竞低延迟',
 desc: '游戏与语音严格高优排队，压低无线空口抖动',
 payload: { enabled: true, profile: 'gaming', aql_mode: 'lowlat', tcp_cc: 'bbr' },
 },
 {
 id: 'throughput',
+short: '影音',
 label: '影音满速',
 desc: '优先保障高码率影音与大文件满带宽转发',
 payload: { enabled: true, profile: 'throughput', aql_mode: 'throughput', tcp_cc: 'bbr' },
 },
 {
 id: 'eco',
+short: '节能',
 label: '节能省电',
 desc: '降低轻载突发整形开销，保持平稳温和运行',
 payload: { enabled: true, profile: 'eco', aql_mode: 'balanced', tcp_cc: 'bbr' },
@@ -496,11 +499,21 @@ if (kind === 'sig') return '特征签名';
 return '域名特征';
 }
 function portDisplayName(name) {
-if (name === 'pon') return 'XG-PON 光口';
+if (name === 'pon') return '上联 XG-PON';
+if (name === 'fttr' || name === 'fttr0') return '下联 FTTR PON';
+if (name === 'sfp') return 'SFP 2.5G 光口';
 if (name === 'lan1') return 'LAN1 (2.5G)';
 return String(name || '').toUpperCase();
 }
+function portShortLabel(p) {
+if (p.label) return p.label;
+if (p.name === 'pon') return 'XG-PON';
+if (p.name === 'fttr' || p.name === 'fttr0') return 'FTTR PON';
+if (p.name === 'sfp') return 'SFP';
+return String(p.name || '').toUpperCase();
+}
 function portSpeedLabel(p) {
+if (p?.sub) return p.sub;
 if (!p?.up) return '未接入';
 const spd = Number(p.speed || 0);
 if (spd >= 10000) return '10 Gbps';
@@ -508,6 +521,118 @@ if (spd >= 2500) return '2.5 Gbps';
 if (spd >= 1000) return '1 Gbps';
 if (spd > 0) return `${spd} Mbps`;
 return p.name === 'pon' ? '10G/2.5G' : '已连接';
+}
+function buildPhysicalPorts(ctx, ov, fttrData) {
+const home = ov?.home || {};
+const npu = home.npu || {};
+const pon = home.pon || {};
+const rawPorts =
+Array.isArray(home.ports) && home.ports.length
+? home.ports
+: Array.isArray(ov?.npu_live?.ports) && ov.npu_live.ports.length
+? ov.npu_live.ports
+: DEFAULT_PORTS;
+const byName = Object.create(null);
+for (const p of rawPorts) {
+if (p && p.name) byName[String(p.name).toLowerCase()] = p;
+}
+const boardId = String(ov?.board_id || ctx?.board?.board_id || '').toLowerCase();
+const hasSfp = Boolean(npu.sfp_combo) || (boardId === 'g100s-17n3' && npu.sfp_combo !== false);
+const sfpActive = hasSfp && Boolean(npu.sfp_active);
+const sfpPresent = hasSfp && Boolean(npu.sfp_present);
+const supportsFttr =
+boardId !== 'g100p-17n6' &&
+(fttrData?.capabilities?.supported === true ||
+Boolean(fttrData?.olt_live) ||
+fttrData?.capabilities?.supported !== false);
+const out = [];
+const ponRec = byName.pon || DEFAULT_PORTS[0];
+const ponUp = Boolean(ponRec.up || pon.state_num === 5);
+out.push({
+...ponRec,
+name: 'pon',
+label: 'XG-PON',
+up: ponUp,
+cap: ponRec.cap || '10G/2.5G',
+sub: ponUp ? (pon.state_num === 5 ? '10G · O5' : portSpeedLabel({ ...ponRec, up: true })) : '未接入',
+});
+if (supportsFttr) {
+const olt = fttrData?.olt_live || null;
+const mod = olt?.['光模块'] || {};
+const runState = String(olt?.['运行状态'] || '').toLowerCase();
+const running = runState === 'running';
+const onlineOnus = Number(olt?.['在线从光猫数'] ?? 0);
+const totalOnus = Number(olt?.['已登记从光猫总数'] ?? 0);
+const fttrUp = running && onlineOnus > 0;
+const fttrSub = olt
+? fttrUp
+? `在线 ${onlineOnus} 台`
+: running
+? '待机 · 无从猫'
+: '已停用'
+: '未采集';
+out.push({
+name: 'fttr0',
+label: 'FTTR PON',
+up: fttrUp,
+running,
+cap: mod['光模块型号'] ? `下联 · ${mod['光模块型号']}` : '2.5G 下联光口',
+sub: fttrSub,
+speed: fttrUp ? 2500 : 0,
+fttrOlt: olt,
+fttrMod: mod,
+onlineOnus,
+totalOnus,
+});
+}
+const l1Rec = byName.lan1 || DEFAULT_PORTS[1];
+const l1Up = Boolean(l1Rec.up);
+const l1Spd = Number(l1Rec.speed || 0);
+if (hasSfp) {
+const sfpUp = sfpActive && l1Up;
+const sfpSub = sfpActive
+? portSpeedLabel({ ...l1Rec, up: sfpUp, speed: l1Spd })
+: l1Up
+? 'LAN1 占用'
+: sfpPresent
+? '已插模块'
+: '未接入';
+out.push({
+name: 'sfp',
+label: 'SFP',
+up: sfpUp,
+present: sfpPresent,
+sfpActive,
+lan1Occupied: !sfpActive && l1Up,
+cap: '2.5G 光电复用',
+sub: sfpSub,
+speed: sfpUp ? l1Spd : 0,
+duplex: sfpUp ? l1Rec.duplex || 'full' : '',
+rx_bps: sfpUp ? l1Rec.rx_bps : 0,
+tx_bps: sfpUp ? l1Rec.tx_bps : 0,
+rx_bytes: sfpUp ? l1Rec.rx_bytes : 0,
+tx_bytes: sfpUp ? l1Rec.tx_bytes : 0,
+});
+}
+for (let n = 1; n <= 5; n++) {
+const nm = `lan${n}`;
+const rec = byName[nm] || DEFAULT_PORTS[n] || { name: nm, cap: n === 1 ? '2.5G' : '1G', up: false, speed: 0 };
+const isLan1SfpMuted = n === 1 && sfpActive;
+const up = isLan1SfpMuted ? false : Boolean(rec.up);
+out.push({
+...rec,
+name: nm,
+label: `LAN${n}`,
+up,
+sfpOccupied: isLan1SfpMuted,
+cap: n === 1 && hasSfp ? '2.5G 光电复用' : rec.cap || (n === 1 ? '2.5G' : '1G'),
+sub: isLan1SfpMuted ? 'SFP 占用' : portSpeedLabel({ ...rec, up }),
+speed: up ? Number(rec.speed || 0) : 0,
+rx_bps: up ? rec.rx_bps : 0,
+tx_bps: up ? rec.tx_bps : 0,
+});
+}
+return out;
 }
 function openNodeModal(ctx, kind, ov) {
 const home = ov?.home || {};
@@ -595,15 +720,6 @@ h(
 'div',
 { class: 'stack' },
 h(
-'div',
-{ style: { display: 'flex', justifyContent: 'center', padding: '4px 0' } },
-renderGatewayHeroSvg({
-ponUp: pon.state_num === 5,
-wifi7Active: Boolean(wifi7.active),
-ports: home.ports || [],
-})
-),
-h(
 'dl',
 { class: 'kv-list' },
 ...kvRow('设备型号', home.device?.model || ctx.board?.model || 'G100S-17N3', true),
@@ -661,12 +777,46 @@ function openPortModal(ctx, port, ov) {
 const pon = ov?.home?.pon || {};
 const npu = ov?.home?.npu || {};
 const isPon = port.name === 'pon';
+const isFttr = port.name === 'fttr' || port.name === 'fttr0';
+const isSfp = port.name === 'sfp';
 const rxP = fmtSpeedPair(port.rx_bps || 0);
 const txP = fmtSpeedPair(port.tx_bps || 0);
-const rows = [
+let rows;
+let targetRoute = 'wan/interfaces';
+let targetLabel = '前往网络接口 →';
+if (isFttr) {
+const olt = port.fttrOlt || null;
+const mod = port.fttrMod || {};
+const laserRaw = olt ? olt['下行激光已开启'] : null;
+const laserTxt = laserRaw === true ? '已开启' : laserRaw === false ? '已关闭' : '未采集 / 停用';
+rows = [
+...kvRow('端口名称', '下联 FTTR PON (fttr0)', true),
+...kvRow('工作制式', olt?.['制式名称'] || 'GPON（2.5G 下行 / 1.25G 上行）'),
+...kvRow('运行状态', olt ? (port.running ? '运行中' : '已停用') : '未采集'),
+...kvRow('下行激光状态', laserTxt),
+...kvRow('在线 / 登记从光猫', olt ? `${port.onlineOnus ?? 0} 台在线 / ${port.totalOnus ?? 0} 台登记` : '未采集', true),
+...kvRow('光模块型号', mod['光模块型号'] || 'UX3326S', true),
+...kvRow('发射 / 接收光功率', mod['发射光功率dBm'] != null ? `${Number(mod['发射光功率dBm']).toFixed(2)} dBm / ${mod['接收光功率dBm'] != null ? Number(mod['接收光功率dBm']).toFixed(2) : '--'} dBm` : '--', true),
+...kvRow('温度 / 电压 / 偏流', mod['模块温度C'] != null ? `${Number(mod['模块温度C']).toFixed(1)} °C · ${mod['供电电压V'] ?? '--'} V · ${mod['偏置电流mA'] ?? '--'} mA` : '--', true),
+];
+targetRoute = 'wireless/fttr';
+targetLabel = '前往 FTTR 从光猫 →';
+} else if (isSfp) {
+rows = [
+...kvRow('端口名称', 'SFP 2.5G 光口（光电复用）', true),
+...kvRow('复用架构', 'ZX279201 2.5G SFP / LAN1 光电复用通道'),
+...kvRow('光模块在位', port.present ? '已检测到 SFP 模块' : '未插入模块'),
+...kvRow('当前激活介质', port.sfpActive ? 'SFP 光口激活' : port.lan1Occupied ? 'LAN1 电口占用中' : 'LAN1 电口默认待机'),
+...kvRow('链路状态', port.up ? '已连接' : port.sub || '未接入'),
+...kvRow('协商速率', port.up ? portSpeedLabel(port) : '--', true),
+...kvRow('实时收发速率', port.up ? `↓ ${rxP.val} ${rxP.unit} / ↑ ${txP.val} ${txP.unit}` : '--', true),
+...kvRow('累计收发流量', port.up ? `${fmtBytes(port.rx_bytes)} / ${fmtBytes(port.tx_bytes)}` : '--', true),
+];
+} else {
+rows = [
 ...kvRow('端口名称', portDisplayName(port.name), true),
 ...kvRow('硬件规格', port.cap || (isPon ? '10G/2.5G' : '千兆以太网'), true),
-...kvRow('链路状态', port.up ? '已连接' : '未接入'),
+...kvRow('链路状态', port.up ? '已连接' : port.sfpOccupied ? 'SFP 光口占用中' : '未接入'),
 ...kvRow('协商速率', portSpeedLabel(port), true),
 ...kvRow('双工模式', port.duplex === 'full' ? '全双工' : port.duplex === 'half' ? '半双工' : port.up ? '自动协商' : '--'),
 ...kvRow('实时收发速率', port.up ? `↓ ${rxP.val} ${rxP.unit} / ↑ ${txP.val} ${txP.unit}` : '--', true),
@@ -678,8 +828,11 @@ rows.push(
 ...kvRow('接收 / 发射光功率', pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm / ${pon.tx_dbm != null ? Number(pon.tx_dbm).toFixed(2) : '--'} dBm` : '--', true),
 ...kvRow('OLT 厂商', pon.olt_vendor || '--', true)
 );
+targetRoute = 'wan/pon';
+targetLabel = '前往光模块设置 →';
 } else if (port.name === 'lan1' && npu.sfp_combo) {
-rows.push(...kvRow('2.5G 光电复用口', npu.sfp_active ? '当前使用 SFP 光口' : '当前使用 RJ45 电口'));
+rows.push(...kvRow('2.5G 光电复用口', npu.sfp_active ? '当前由 SFP 光口占用' : '当前使用 RJ45 电口'));
+}
 }
 ctx.store.openModal(
 `物理端口详情 · ${portDisplayName(port.name)}`,
@@ -689,8 +842,11 @@ h(
 h(
 'div',
 { class: 'row', style: { justifyContent: 'center', padding: '6px 0' } },
-renderPortVisualSvg(port.name, Boolean(port.up), port.speed),
-renderBadge(port.up ? (isPon ? 'info' : 'ok') : 'muted', port.up ? portSpeedLabel(port) : '未接入')
+renderPortVisualSvg(port.name, Boolean(port.up), port.speed, {
+running: port.running,
+present: port.present,
+}),
+renderBadge(port.up ? (isPon ? 'info' : 'ok') : port.running ? 'info' : 'muted', portSpeedLabel(port))
 ),
 h('dl', { class: 'kv-list' }, ...rows)
 ),
@@ -704,10 +860,10 @@ type: 'button',
 class: 'btn btn-primary',
 onClick: () => {
 ctx.store.closeModal();
-ctx.store.navigate(isPon ? 'wan/pon' : 'wan/interfaces');
+ctx.store.navigate(targetRoute);
 },
 },
-isPon ? '前往光模块设置 →' : '前往网络接口 →'
+targetLabel
 ),
 h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
 )
@@ -928,28 +1084,18 @@ saveBtn
 )
 );
 }
-function renderScenarioBar(ctx, activeId, onChanged) {
+function renderCompactScenarioSwitcher(ctx, activeId, onChanged) {
 const isReplay = ctx.api.isReplayMode();
-const activeMeta = SCENARIOS.find((s) => s.id === activeId) || SCENARIOS[0];
 return h(
 'div',
-{ class: 'scenario-bar' },
-h(
-'div',
-{ class: 'row', style: { gap: '10px' } },
-renderBadge('info', '智能场景'),
-h('strong', { style: { fontSize: '14px', fontWeight: 660 } }, activeMeta.label),
-h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, activeMeta.desc)
-),
-h(
-'div',
-{ class: 'scenario-pills' },
+{ class: 'scenario-inline', role: 'group', 'aria-label': '加速场景切换' },
 ...SCENARIOS.map((sc) =>
 h(
 'button',
 {
 type: 'button',
-class: `scenario-pill ${sc.id === activeId ? 'active' : ''}`.trim(),
+class: `scenario-chip ${sc.id === activeId ? 'active' : ''}`.trim(),
+title: `${sc.label}：${sc.desc}`,
 disabled: isReplay,
 onClick: async () => {
 if (isReplay) {
@@ -966,13 +1112,12 @@ ctx.store.toast(`场景切换失败：${err?.message || err}`, 'danger');
 }
 },
 },
-sc.label
-)
+sc.short
 )
 )
 );
 }
-function renderHeroTopologyCard(ctx, ov) {
+function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
 const home = ov?.home || {};
 const pon = home.pon || {};
 const wan = home.wan || {};
@@ -980,7 +1125,6 @@ const clients = home.clients || {};
 const offload = ov?.npu_live?.offload || {};
 const wifi = ov?.npu_live?.wifi || home.wifi || {};
 const wifi7 = ov?.wifi7_live?.mlo || {};
-const ports = Array.isArray(home.ports) && home.ports.length ? home.ports : ov?.npu_live?.ports || [];
 const netUp = home.internet?.up ?? Boolean(wan.up);
 const ponO5 = pon.state_num === 5;
 const ponRxTxt = pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm` : '未采集';
@@ -1003,46 +1147,13 @@ h(
 { class: 'row' },
 renderBadge(netUp ? 'ok' : 'danger', netUp ? '宽带在线' : '宽带断开'),
 ponO5 ? renderBadge('info', `XG-PON O5 · ${ponRxTxt}`) : renderBadge('warn', pon.state || '等待光路注册'),
-wifi7.active ? renderBadge('ok', 'Wi-Fi 7 MLO') : null
+wifi7.active ? renderBadge('ok', 'Wi-Fi 7 MLO') : null,
+scenarioSlotEl || null
 )
 ),
 h(
 'div',
-{ class: 'hero-showcase' },
-h(
-'button',
-{
-type: 'button',
-onClick: () => openNodeModal(ctx, 'gateway', ov),
-style: {
-border: '1px solid var(--line)',
-borderRadius: '16px',
-background: 'linear-gradient(180deg, var(--soft) 0%, var(--paper) 100%)',
-padding: '12px 10px 10px',
-display: 'flex',
-flexDirection: 'column',
-alignItems: 'center',
-gap: '4px',
-textAlign: 'center',
-},
-},
-renderGatewayHeroSvg({
-ponUp: ponO5,
-wifi7Active: Boolean(wifi7.active || wifi.ap5_up),
-ports,
-}),
-h('strong', { style: { fontSize: '13.5px', color: 'var(--ink)' } }, shortModel),
-h(
-'span',
-{ style: { fontSize: '11.5px', color: 'var(--muted)' } },
-home.device?.uptime_sec != null
-? `稳定运行 ${fmtDuration(home.device.uptime_sec)}`
-: 'ZX279133 铁核光网关'
-)
-),
-h(
-'div',
-{ class: 'topo-network', style: { margin: '8px 0 4px' } },
+{ class: 'topo-network' },
 h(
 'button',
 { type: 'button', class: 'topo-node', onClick: () => openNodeModal(ctx, 'internet', ov) },
@@ -1134,13 +1245,12 @@ h('span', { class: 'topo-v', style: { display: 'block' } }, '2.5G + 千兆 LAN')
 h('span', { class: 'ep-amount' }, h('b', null, String(wiredCount)), '台')
 )
 )
-)
 ),
 null,
 'topo-card'
 );
 }
-function renderTrafficCard(ov, hoverState) {
+function renderTrafficCard(ctx, ov, hoverState) {
 const wan = ov?.home?.wan || {};
 const samples = syncTrafficSamples(ov);
 const latest = samples[samples.length - 1] || { rx: 0, tx: 0 };
@@ -1160,12 +1270,17 @@ h(
 'div',
 { class: 'row', style: { gap: '8px' } },
 renderBadge('info', `峰值 ↓ ${peakDl.val} ${peakDl.unit} · ↑ ${peakUl.val} ${peakUl.unit}`),
-h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, `${samples.length}s 采样`)
+h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, `${samples.length}s 采样`),
+h(
+'button',
+{ type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/timemachine') },
+'历史回放 →'
+)
 )
 ),
 h(
 'div',
-null,
+{ class: 'traffic-body' },
 h(
 'div',
 { class: 'speed-row' },
@@ -1192,7 +1307,7 @@ box
 )
 );
 }
-function renderSiliconThermalCard(ov) {
+function renderSiliconThermalCard(ctx, ov) {
 const home = ov?.home || {};
 const npuLive = ov?.npu_live || {};
 const cpu = home.cpu || {};
@@ -1223,11 +1338,20 @@ h(
 'div',
 { class: 'spread', style: { width: '100%' } },
 h('h3', null, '双核硅片与温控'),
-h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `负载 ${cpu.load1 ?? npuLive.system?.load1 ?? '--'} · 软中断 ${sirqPct}%`)
+h(
+'div',
+{ class: 'row', style: { gap: '8px' } },
+h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `负载 ${cpu.load1 ?? npuLive.system?.load1 ?? '--'} · 软中断 ${sirqPct}%`),
+h(
+'button',
+{ type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/resources') },
+'系统资源 →'
+)
+)
 ),
 h(
 'div',
-null,
+{ class: 'sys-body' },
 h(
 'div',
 { class: 'dual-core-grid' },
@@ -1291,8 +1415,8 @@ hwFlows > 0 ? `DDR 硬件流 ${ddrFlows} 流` : hwRatio.text
 renderProgressBar(hwFlows > 0 ? hwRatio.pct ?? 0 : 0, hwFlows > 0 ? 'green' : 'amber'),
 h(
 'div',
-{ class: 'spread', style: { marginTop: '6px', fontSize: '12px', color: 'var(--muted)' } },
-h('span', { class: 'mono' }, `DDR 硬件流 ${ddrFlows} 流 · 片上 ZCAM ${zcamUsed}/${zcamCap}`),
+{ class: 'spread', style: { marginTop: '6px', fontSize: '12px', color: 'var(--muted)', gap: '6px' } },
+h('span', { class: 'mono', style: { minWidth: 0, wordBreak: 'break-word' } }, `DDR 硬件流 ${ddrFlows} 流 · 片上 ZCAM ${zcamUsed}/${zcamCap}`),
 offload.fullcone_active ? renderBadge('ok', 'FullCone') : null
 )
 ),
@@ -1307,39 +1431,55 @@ renderThermalCell('光模块', thermal.optical_c, 1)
 )
 );
 }
-function renderPortsCard(ctx, ov) {
-const home = ov?.home || {};
-const npuLive = ov?.npu_live || {};
-const rawPorts = Array.isArray(home.ports) && home.ports.length ? home.ports : Array.isArray(npuLive.ports) && npuLive.ports.length ? npuLive.ports : DEFAULT_PORTS;
+function renderPortsCard(ctx, ov, fttrData) {
+const ports = buildPhysicalPorts(ctx, ov, fttrData);
+const upCnt = ports.filter((p) => p.up).length;
+const gridCls = ports.length <= 6 ? 'ports-grid cols-3' : 'ports-grid';
 return renderCard(
 h(
 'div',
 { class: 'spread', style: { width: '100%' } },
+h(
+'div',
+{ class: 'row', style: { gap: '8px' } },
 h('h3', null, '交互式物理端口面板'),
+renderBadge(upCnt > 0 ? 'info' : 'muted', `${upCnt}/${ports.length} 已连接`)
+),
 h(
 'div',
 { class: 'row' },
-h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '点击端口查看实时详情'),
+h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '点击端口查看详情'),
 h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('wan/interfaces') }, '管理接口 →')
 )
 ),
 h(
 'div',
-{ class: 'ports-grid' },
-...rawPorts.map((p) =>
-h(
+{ class: gridCls },
+...ports.map((p) => {
+const kindCls =
+p.name === 'pon'
+? 'is-pon'
+: p.name === 'fttr0' || p.name === 'fttr'
+? 'is-fttr'
+: p.name === 'sfp'
+? 'is-sfp'
+: '';
+return h(
 'button',
 {
 type: 'button',
-class: `port-tile ${p.up ? 'is-up' : ''} ${p.name === 'pon' ? 'is-pon' : ''}`.trim(),
+class: `port-tile ${p.up ? 'is-up' : ''} ${p.running ? 'is-running' : ''} ${kindCls}`.trim(),
 onClick: () => openPortModal(ctx, p, ov),
 },
-renderPortVisualSvg(p.name, Boolean(p.up), p.speed),
-h('b', null, p.name === 'pon' ? 'XG-PON' : String(p.name || '').toUpperCase()),
+renderPortVisualSvg(p.name, Boolean(p.up), p.speed, {
+running: p.running,
+present: p.present,
+}),
+h('b', null, portShortLabel(p)),
 h('small', null, portSpeedLabel(p)),
 h('small', { style: { color: 'var(--sub)', fontWeight: 400 } }, p.cap || '')
-)
-)
+);
+})
 )
 );
 }
@@ -1555,7 +1695,7 @@ const searchInput = h('input', {
 class: 'input',
 type: 'search',
 placeholder: '筛选源 IP、目标 IP、端口或协议…',
-style: { maxWidth: '280px', height: '34px' },
+style: { width: '100%', maxWidth: '280px', height: '34px' },
 onInput: () => paintTable(),
 });
 function paintTable() {
@@ -1762,17 +1902,6 @@ const validTabs = ['overview', 'connections', 'resources', 'timemachine'];
 const activeTab = validTabs.includes(subRoute) ? subRoute : 'overview';
 const wrap = h('div', { class: 'stack' });
 const content = h('div', { class: 'stack' });
-const tabs = renderTabs(
-[
-{ id: 'overview', label: '运行总览' },
-{ id: 'connections', label: '活跃连接' },
-{ id: 'resources', label: '系统资源' },
-{ id: 'timemachine', label: '运行回放' },
-],
-activeTab,
-(id) => ctx.store.navigate(id === 'overview' ? 'overview' : `overview/${id}`)
-);
-wrap.appendChild(tabs);
 wrap.appendChild(content);
 if (activeTab === 'connections') {
 content.appendChild(await renderConnectionsSub(ctx));
@@ -1801,7 +1930,9 @@ loading: !cachedRadar,
 targets: cachedRadar || [],
 };
 let clientRows = Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : [];
-const scenarioSlot = h('div');
+let fttrState = cachedFttr;
+let latestOverview = ov;
+const scenarioInlineSlot = h('div', { style: { display: 'inline-flex' } });
 const heroSlot = h('div', { class: 'topo-card' });
 const trafficSlot = h('div');
 const sysSlot = h('div');
@@ -1810,25 +1941,26 @@ const radarSlot = h('div');
 const appsSlot = h('div', { class: 'topo-card' });
 const clientsSlot = h('div', { class: 'topo-card' });
 function paintScenario() {
-clearEl(scenarioSlot);
-scenarioSlot.appendChild(
-renderScenarioBar(ctx, currentScenario, (nextId) => {
+clearEl(scenarioInlineSlot);
+scenarioInlineSlot.appendChild(
+renderCompactScenarioSwitcher(ctx, currentScenario, (nextId) => {
 currentScenario = nextId;
 paintScenario();
 })
 );
 }
 function paintTelemetry(snapshot) {
+latestOverview = snapshot;
 clearEl(heroSlot);
-heroSlot.appendChild(renderHeroTopologyCard(ctx, snapshot));
+heroSlot.appendChild(renderHeroTopologyCard(ctx, snapshot, scenarioInlineSlot));
 if (!hoverState.active) {
 clearEl(trafficSlot);
-trafficSlot.appendChild(renderTrafficCard(snapshot, hoverState));
+trafficSlot.appendChild(renderTrafficCard(ctx, snapshot, hoverState));
 }
 clearEl(sysSlot);
-sysSlot.appendChild(renderSiliconThermalCard(snapshot));
+sysSlot.appendChild(renderSiliconThermalCard(ctx, snapshot));
 clearEl(portsSlot);
-portsSlot.appendChild(renderPortsCard(ctx, snapshot));
+portsSlot.appendChild(renderPortsCard(ctx, snapshot, fttrState));
 clearEl(appsSlot);
 appsSlot.appendChild(renderAppsWallCard(ctx, snapshot));
 }
@@ -1871,9 +2003,18 @@ h('h3', null, '当前已连接设备'),
 renderBadge('info', `${onlineCnt} 台在线`)
 ),
 h(
+'div',
+{ class: 'row', style: { gap: '4px' } },
+h(
+'button',
+{ type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/connections') },
+'活跃连接 →'
+),
+h(
 'button',
 { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('clients/list') },
-'终端全景管理 →'
+'终端全景 →'
+)
 )
 ),
 renderClientsListBody(ctx, clientRows, () => fetchClients()),
@@ -1924,6 +2065,19 @@ paintScenario();
 }
 } catch (_) {}
 }
+async function fetchFttr() {
+if (typeof document === 'undefined') return;
+try {
+const res = await ctx.api.get('/api/v2/wireless/fttr');
+if (typeof document === 'undefined') return;
+if (res && typeof res === 'object') {
+fttrState = res;
+cachedFttr = res;
+clearEl(portsSlot);
+portsSlot.appendChild(renderPortsCard(ctx, latestOverview, fttrState));
+}
+} catch (_) {}
+}
 paintScenario();
 paintTelemetry(ov);
 paintRadar();
@@ -1931,20 +2085,20 @@ paintClients();
 const grid = h(
 'div',
 { class: 'home-grid' },
+appsSlot,
 heroSlot,
 trafficSlot,
 sysSlot,
 portsSlot,
 radarSlot,
-appsSlot,
 clientsSlot
 );
-content.appendChild(scenarioSlot);
 content.appendChild(grid);
 if (typeof window !== 'undefined') {
 fetchActiveScenario();
 fetchRadar(false);
 fetchClients();
+fetchFttr();
 if (typeof setInterval !== 'undefined') {
 let tick = 0;
 const timer = setInterval(async () => {

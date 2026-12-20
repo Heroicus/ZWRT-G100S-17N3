@@ -115,13 +115,15 @@ if [ -e /etc/config/dockerd ]; then
 EOF
 fi
 
-if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.rollback)" ]; then
-    uci -q set luci.apply.rollback=30
+if [ -f /etc/config/luci ]; then
+    if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.rollback)" ]; then
+        uci -q set luci.apply.rollback=30
+    fi
+    if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.holdoff)" ]; then
+        uci -q set luci.apply.holdoff=2
+    fi
+    uci -q commit luci
 fi
-if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get luci.apply.holdoff)" ]; then
-    uci -q set luci.apply.holdoff=2
-fi
-uci -q commit luci
 
 if [ "$ISTOREOS_INIT" != "1" ]; then
     uci -q batch <<-EOF >/dev/null

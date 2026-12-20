@@ -11,7 +11,6 @@ import {
   renderDataTable,
   renderSignalBars,
   renderStatTile,
-  renderTabs,
 } from '../../lib/ui-kit.js';
 import { renderDeviceIconSvg } from '../../lib/icons.js';
 
@@ -1151,16 +1150,6 @@ export async function renderView(ctx, subRoute) {
   const wrap = h('div', { class: 'stack' });
   const bodyHost = h('div', { class: 'stack' });
 
-  wrap.appendChild(
-    renderTabs(
-      [
-        { id: 'list', label: '在线终端' },
-        { id: 'policy', label: '分组与管控' },
-      ],
-      activeTab,
-      (id) => ctx.store.navigate(`clients/${id}`)
-    )
-  );
   wrap.appendChild(bodyHost);
 
   async function loadAndRender() {

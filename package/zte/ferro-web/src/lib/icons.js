@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 4.0 Bespoke Multi-Tone Hardware, Device, App & Port SVG Library (Zero Deps, Zero innerHTML)
 
+import { cols, rows, spriteUrl, matchRealAppIcon } from './app-icons-map.js';
+
 const W = '#fff', D = '#124', B = '#27e', A = '#6ef', G = '#4fa',
   steel = '#fff #def #9ac #eff', gold = '#ffb #eb4 #951 #fd8';
 let serial = 0;
@@ -59,25 +61,42 @@ function tile(size, tone) {
 }
 
 const fiber = /pon|fiber|光|sc\/apc/i;
+const fttrRe = /fttr|olt/i;
+const sfpRe = /sfp/i;
 const on = (v) => /^(1|true|up|on)$/i.test(String(v ?? ''));
 
-function jack({ r, c, p, paint }, rawName, up, speed) {
+function jack({ r, c, p, paint }, rawName, up, speed, extra = {}) {
   const name = String(rawName || '');
   const spd = Number(speed || 0);
   const live = on(up);
   const fast = spd >= 2500 || /lan\s*1\b|2[.p]5g|2500/i.test(name);
   r(1, 2, 46, 33, 5, D);
-  if (fiber.test(name)) {
+  if (sfpRe.test(name)) {
+    const present = on(extra.present);
+    r(2, 3, 44, 30, 4, live ? '#7fe #0a7 #065' : present ? '#cde #69c #358' : steel);
+    r(5, 6, 38, 24, 2.5, '#012 #234');
+    r(18, 8, 12, 3.2, 1.2, live ? G : present ? A : '#567');
+    for (const cx of [15.5, 32.5]) {
+      c(cx, 20, 5.4, '#134 #357');
+      c(cx, 20, 3.4, D);
+      if (live) c(cx, 20, 6.2, paint('#fff #4fd #1ef0', true));
+      c(cx, 20, 1.5, live ? W : present ? A : '#567');
+    }
+    r(20, 27, 8, 1.6, 0.8, live ? G : '#567');
+  } else if (fttrRe.test(name) || fiber.test(name)) {
+    const isFttr = fttrRe.test(name);
+    const running = on(extra.running);
     r(2, 6, 44, 24, 3, steel);
     for (const x of [5, 43]) c(x, 18, 1.6, D);
-    r(8, 1, 32, 33, 4, '#8fd #0a8 #065');
-    r(11, 4, 26, 27, 2, '#054 #1da');
+    r(8, 1, 32, 33, 4, isFttr ? '#7fd #097 #044' : '#8fd #0a8 #065');
+    r(11, 4, 26, 27, 2, isFttr ? '#044 #1c9' : '#054 #1da');
     p('M13 10H20V6H28V10H35V28H13Z', '#124 #179');
-    c(24, 19, 8, '#28d #7ef');
+    c(24, 19, 8, isFttr ? '#0a7 #5fd' : '#28d #7ef');
     c(24, 19, 6, steel);
     c(24, 19, 4, D);
     if (live) c(24, 19, 9, paint('#fff #4fd #1ef0', true));
-    c(24, 19, 1.6, live ? W : '#567');
+    else if (running) c(24, 19, 7, paint('#aff #3bf #1ef0', true));
+    c(24, 19, 1.6, live ? W : running ? A : '#567');
   } else {
     r(2, 1, 44, 32, 4, fast ? gold : steel);
     p('M6 8H42V24H35V28H30V31H18V28H13V24H6Z', '#012 #346');
@@ -91,9 +110,9 @@ function jack({ r, c, p, paint }, rawName, up, speed) {
   }
 }
 
-export function renderPortVisualSvg(name, up, speedMbps) {
+export function renderPortVisualSvg(name, up, speedMbps, extra) {
   const a = art(48, 36);
-  jack(a, name, up, speedMbps);
+  jack(a, name, up, speedMbps, extra);
   return a.svg;
 }
 
@@ -299,10 +318,30 @@ const apps = [
   }, 10],
 ];
 
+const APP_ICON_SIZE = 38;
+
 export function renderAppIconSvg(appName, catId) {
+  const real = matchRealAppIcon(appName);
+  if (real) {
+    const el = document.createElement('span');
+    el.className = 'app-icon-real';
+    el.setAttribute('aria-hidden', 'true');
+    const s = el.style;
+    s.width = `${APP_ICON_SIZE}px`;
+    s.height = `${APP_ICON_SIZE}px`;
+    s.borderRadius = '9.5px';
+    s.display = 'inline-block';
+    s.flexShrink = '0';
+    s.backgroundImage = `url('${spriteUrl}')`;
+    s.backgroundRepeat = 'no-repeat';
+    s.backgroundSize = `${cols * APP_ICON_SIZE}px ${rows * APP_ICON_SIZE}px`;
+    s.backgroundPosition = `${-real.col * APP_ICON_SIZE}px ${-real.row * APP_ICON_SIZE}px`;
+    s.boxShadow = 'inset 0 0 0 0.5px rgba(0,0,0,0.08), 0 2px 6px rgba(15,23,42,0.08)';
+    return el;
+  }
   const name = String(appName || '');
   const hit = apps.find((x) => x[0].test(name)) || apps.find((x) => x[3] === Number(catId));
-  const a = tile(38, hit?.[1] || '#4df #35e');
+  const a = tile(APP_ICON_SIZE, hit?.[1] || '#4df #35e');
   if (hit) hit[2](a);
   else {
     a.c(19, 19, 12, W);

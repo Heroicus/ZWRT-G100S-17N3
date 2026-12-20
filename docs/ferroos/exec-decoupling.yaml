@@ -88,11 +88,13 @@ headless_runtime_subpackages:
       replaces_runtime_from: "istoreos-files"
       owns:
         - "/etc/board.d/10_system"
+        - "/etc/config/cpufreq"
         - "/etc/crontabs/root"
         - "/etc/dropbear/dropbear_failsafe_host_key"
         - "/etc/hotplug.d/block/09-blockmount"
         - "/etc/hotplug.d/iface/19-fw-wan-input"
         - "/etc/init.d/blockmount"
+        - "/etc/init.d/cpufreq"
         - "/etc/init.d/debug"
         - "/etc/init.d/io_uring"
         - "/etc/init.d/odhcpd-state"

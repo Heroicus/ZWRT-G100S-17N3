@@ -5,15 +5,8 @@ renderBadge,
 renderCard,
 renderDataTable,
 renderStatTile,
-renderTabs,
 } from '../../lib/ui-kit.js';
-const TABS = [
-{ id: 'dhcp', label: 'DHCP 与邻居' },
-{ id: 'dns', label: 'DNS 设置' },
-{ id: 'lan', label: '局域网与路由' },
-{ id: 'ddns', label: 'DDNS / UPnP' },
-{ id: 'tools', label: '网络工具箱' },
-];
+const VALID_SUBS = new Set(['dhcp', 'dns', 'lan', 'ddns', 'tools']);
 const DNS_PRESETS = [
 { label: '阿里 223.5.5.5', ip: '223.5.5.5' },
 { label: '腾讯 119.29.29.29', ip: '119.29.29.29' },
@@ -1264,14 +1257,9 @@ subRoute === 'routes' || subRoute === 'devices'
 : subRoute === 'storage' || subRoute === 'terminal'
 ? 'tools'
 : subRoute;
-const active = TABS.some((t) => t.id === norm) ? norm : 'dhcp';
+const active = VALID_SUBS.has(norm) ? norm : 'dhcp';
 const wrap = h('div', { class: 'stack' });
 const host = h('div', { class: 'stack' });
-wrap.appendChild(
-renderTabs(TABS, active, (id) => {
-if (typeof ctx?.store?.navigate === 'function') ctx.store.navigate(`services/${id}`);
-})
-);
 if (isReplay(ctx)) {
 wrap.appendChild(renderAlert('warn', '只读回放状态', '当前为历史回放视角，所有配置修改与诊断执行按钮已暂停，切回实时态后可操作。'));
 }

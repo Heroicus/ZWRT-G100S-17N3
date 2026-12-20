@@ -511,6 +511,52 @@ fn spawn_detached(prog: &str, args: &[&str]) {
     let _ = Command::new(prog).args(args).spawn();
 }
 
+static WIFI_RESTART_LOCK: Mutex<()> = Mutex::new(());
+static WIFI_RESTART_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const FULL_WIFI_RESTART_SEQUENCE: &[&str] = &["down", "up"];
+
+fn wifi_bin() -> &'static str {
+    if Path::new("/sbin/wifi").exists() {
+        "/sbin/wifi"
+    } else {
+        "wifi"
+    }
+}
+
+/// Non-blocking, serialized, coalesced full dual-band wireless restart (`wifi down` -> `wifi up`).
+///
+/// Root cause fix (#833): on OpenWrt 25.12 + `mt7996e` Wi-Fi 7 MLO (`zte-mld0` spanning `radio0`
+/// 2.4G + `radio1` 5G), `wifi reload` only reloads the single radio whose UCI hash changed,
+/// causing `netifd` to recreate `zte-mld0` with only one link (dropping 2.4G `link0` when only
+/// `radio1` changed). Running a delayed background `wifi down` -> 1s -> `wifi up` guarantees:
+/// 1. The HTTP 200 JSON receipt finishes flushing to the browser before links drop.
+/// 2. Both `radio0` (2.4G `link0`) and `radio1` (5G `link1`) always tear down and come up as a pair.
+/// 3. Burst saves within the flush window coalesce into a single serialized restart.
+fn spawn_full_wifi_restart() {
+    let my_gen = WIFI_RESTART_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let _ = thread::Builder::new()
+        .name("ferro-wifi-rst".to_string())
+        .spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(800));
+            if WIFI_RESTART_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                return;
+            }
+            let _guard = WIFI_RESTART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if WIFI_RESTART_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                return;
+            }
+            let bin = wifi_bin();
+            for (idx, subcmd) in FULL_WIFI_RESTART_SEQUENCE.iter().enumerate() {
+                if idx > 0 {
+                    thread::sleep(std::time::Duration::from_millis(1000));
+                }
+                let timeout_ms = if *subcmd == "down" { 15_000 } else { 20_000 };
+                let _ = crate::live_hw::run_cmd_capture_timeout(bin, &[*subcmd], timeout_ms);
+            }
+        });
+}
+
 /// Resolve the real OpenWrt UCI section reference (named identifier or 0-based `@stype[idx]`).
 fn canonical_uci_ref(sections: &[UciSection], target_idx: usize) -> String {
     let sec = &sections[target_idx];
@@ -2157,6 +2203,143 @@ pub fn handle_traffic_qos_set(
     HttpResponse::json(200, w.into_string())
 }
 
+fn fnv1a_64_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn app_override_uci_sec(app_id: &str) -> String {
+    if !app_id.is_empty()
+        && app_id.len() <= 24
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        format!("ferro_app_{app_id}")
+    } else {
+        format!("ferro_app_h{}", fnv1a_64_hex(app_id))
+    }
+}
+
+fn normalize_qos_queue(q: &str, action: &str) -> String {
+    let qt = q.trim().to_ascii_uppercase();
+    if qt.len() == 2 && qt.starts_with('Q') && (b'0'..=b'7').contains(&qt.as_bytes()[1]) {
+        return qt;
+    }
+    match action {
+        "prioritize" | "priority" => "Q1".to_string(),
+        "block" | "rate_limit" | "limit" => "Q7".to_string(),
+        _ => "Q4".to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AppOverrideEntry {
+    app_id: String,
+    action: String,
+    upload_bit_s: u64,
+    download_bit_s: u64,
+    reason: String,
+    queue: String,
+    source: &'static str,
+}
+
+fn collect_app_overrides(
+    uci: &[UciSection],
+    tx_state_dir: &Path,
+) -> Vec<AppOverrideEntry> {
+    let mut by_id: BTreeMap<String, AppOverrideEntry> = BTreeMap::new();
+
+    // 1. Load persistent UCI `config app_limit` (native sqm-npu L7 rate limits)
+    for sec in uci.iter().filter(|s| s.stype == "app_limit" && s.opt_bool("enabled", true)) {
+        let Some(aid) = sec.opt("app_id").filter(|s| !s.is_empty() && *s != "0") else {
+            continue;
+        };
+        let up_b = sec
+            .opt("up_kbps")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        let dn_b = sec
+            .opt("down_kbps")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        by_id.insert(
+            aid.to_string(),
+            AppOverrideEntry {
+                app_id: aid.to_string(),
+                action: "rate_limit".to_string(),
+                upload_bit_s: up_b,
+                download_bit_s: dn_b,
+                reason: sec.opt("name").unwrap_or("uci_app_limit").to_string(),
+                queue: "Q7".to_string(),
+                source: "uci",
+            },
+        );
+    }
+
+    // 2. Load persistent UCI `config app_rule` (FerroOS 4.0 Issue #25 overrides)
+    for sec in uci.iter().filter(|s| s.stype == "app_rule" && s.opt_bool("enabled", true)) {
+        let aid = sec.opt("app_id").unwrap_or(&sec.name);
+        let act = sec.opt("action").unwrap_or("observe");
+        if !matches!(
+            act,
+            "ignore" | "block" | "rate_limit" | "limit" | "prioritize" | "priority"
+        ) {
+            continue;
+        }
+        let up_b = sec
+            .opt("upload_bit_s")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let dn_b = sec
+            .opt("download_bit_s")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        by_id.insert(
+            aid.to_string(),
+            AppOverrideEntry {
+                app_id: aid.to_string(),
+                action: act.to_string(),
+                upload_bit_s: up_b,
+                download_bit_s: dn_b,
+                reason: sec
+                    .opt("reason")
+                    .unwrap_or("operator_false_positive_override")
+                    .to_string(),
+                queue: sec.opt("queue").unwrap_or("").to_string(),
+                source: "uci",
+            },
+        );
+    }
+
+    // 3. Merge runtime TSV overrides (used in synthetic sysroot tests & pending shadow state)
+    for row in load_tsv_rows(&tx_state_dir.join("app_overrides.tsv")) {
+        if row.len() >= 2 {
+            let aid = row[0].clone();
+            by_id.insert(
+                aid.clone(),
+                AppOverrideEntry {
+                    app_id: aid,
+                    action: row[1].clone(),
+                    upload_bit_s: row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    download_bit_s: row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    reason: row.get(4).cloned().unwrap_or_default(),
+                    queue: row.get(5).cloned().unwrap_or_default(),
+                    source: "runtime",
+                },
+            );
+        }
+    }
+
+    by_id.into_values().collect()
+}
+
 pub fn handle_traffic_apps_get(
     sysroot: Option<&Path>,
     tx_state_dir: &Path,
@@ -2169,11 +2352,20 @@ pub fn handle_traffic_apps_get(
         .collect();
     let oaf_stats_path = resolve_in_sysroot(sysroot, "/tmp/sqm-oaf-stats.json");
     let oaf_raw = fs::read_to_string(&oaf_stats_path).ok();
-    let override_rows = load_tsv_rows(&tx_state_dir.join("app_overrides.tsv"));
+    let overrides = collect_app_overrides(&uci, tx_state_dir);
+    let override_by_key: BTreeMap<String, &AppOverrideEntry> = overrides
+        .iter()
+        .map(|o| (o.app_id.clone(), o))
+        .collect();
+    let ignored_apps: Vec<&str> = overrides
+        .iter()
+        .filter(|o| o.action == "ignore")
+        .map(|o| o.app_id.as_str())
+        .collect();
 
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty() || oaf_raw.is_some() || !override_rows.is_empty(),
+        !uci.is_empty() || oaf_raw.is_some() || !overrides.is_empty(),
         HwProgrammed::NotApplicable,
         "DNS/SNI/narrow-port app classification & Issue #25 manual override table",
     );
@@ -2186,28 +2378,55 @@ pub fn handle_traffic_apps_get(
     w.kv_str("signature_audit", "issue_25_wide_udp_removed");
     w.key_arr("apps");
     for r in &app_rules {
+        let aid = r.opt("app_id").unwrap_or(&r.name);
+        let nm = r.opt("name").unwrap_or(&r.name);
+        let base_action = r.opt("action").unwrap_or("observe");
+        let base_queue = r.opt("queue").unwrap_or("Q4");
+        let ov = override_by_key
+            .get(aid)
+            .or_else(|| override_by_key.get(nm))
+            .copied();
+        let override_action = ov.map(|o| o.action.as_str()).unwrap_or("");
+        let ignored = override_action == "ignore" || base_action == "ignore";
+        let eff_action = if !override_action.is_empty() {
+            override_action
+        } else {
+            base_action
+        };
+        let eff_queue = ov
+            .filter(|o| !o.queue.is_empty())
+            .map(|o| o.queue.as_str())
+            .unwrap_or(base_queue);
+
         w.begin_obj();
-        w.kv_str("app_id", r.opt("app_id").unwrap_or(&r.name));
-        w.kv_str("name", r.opt("name").unwrap_or(&r.name));
+        w.kv_str("app_id", aid);
+        w.kv_str("name", nm);
         w.kv_str("category", r.opt("category").unwrap_or("custom"));
-        w.kv_str("action", r.opt("action").unwrap_or("observe"));
-        w.kv_str("queue", r.opt("queue").unwrap_or("Q4"));
+        w.kv_str("action", eff_action);
+        w.kv_str("queue", eff_queue);
         w.kv_str("match_source", r.opt("match_source").unwrap_or("dns_nftset"));
+        w.kv_bool("ignored", ignored);
+        w.kv_str("override_action", override_action);
         w.end_obj();
     }
     w.end_arr();
     w.key_arr("overrides");
-    for row in &override_rows {
-        if row.len() >= 2 {
-            w.begin_obj();
-            w.kv_str("app_id", &row[0]);
-            w.kv_str("action", &row[1]);
-            w.kv_u64("upload_bit_s", row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0));
-            w.kv_u64("download_bit_s", row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0));
-            w.kv_str("reason", row.get(4).map(|s| s.as_str()).unwrap_or(""));
-            w.kv_str("queue", row.get(5).map(|s| s.as_str()).unwrap_or(""));
-            w.end_obj();
-        }
+    for ov in &overrides {
+        w.begin_obj();
+        w.kv_str("app_id", &ov.app_id);
+        w.kv_str("action", &ov.action);
+        w.kv_bool("ignored", ov.action == "ignore");
+        w.kv_u64("upload_bit_s", ov.upload_bit_s);
+        w.kv_u64("download_bit_s", ov.download_bit_s);
+        w.kv_str("reason", &ov.reason);
+        w.kv_str("queue", &ov.queue);
+        w.kv_str("source", ov.source);
+        w.end_obj();
+    }
+    w.end_arr();
+    w.key_arr("ignored_apps");
+    for id in &ignored_apps {
+        w.val_str(id);
     }
     w.end_arr();
     let sqm_live = crate::live_hw::fetch_sqm_status_json(sysroot);
@@ -2219,6 +2438,90 @@ pub fn handle_traffic_apps_get(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+fn apply_live_traffic_app_override(
+    app_id: &str,
+    action: &str,
+    up_bit_s: u64,
+    dn_bit_s: u64,
+    reason: &str,
+    queue: &str,
+) -> Result<(), String> {
+    let sec = app_override_uci_sec(app_id);
+    let numeric_aid = app_id.parse::<u16>().ok().filter(|&v| v > 0);
+    let up_kbps = up_bit_s / 1000;
+    let dn_kbps = dn_bit_s / 1000;
+
+    if action == "clear" {
+        let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
+        if let Some(aid) = numeric_aid {
+            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
+        }
+        run_uci(&["commit", "sqm-npu"])?;
+        if let Some(aid) = numeric_aid {
+            let target = format!("app:{aid}");
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/usr/sbin/sqm-npu-ctl",
+                &["app-limit", "del", &target, "any"],
+                3000,
+            );
+        }
+        spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
+        return Ok(());
+    }
+
+    let eff_queue = normalize_qos_queue(queue, action);
+    run_uci_set_kv(&format!("sqm-npu.{sec}"), "app_rule")?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1")?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.app_id"), app_id)?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.name"), app_id)?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.action"), action)?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.queue"), &eff_queue)?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.upload_bit_s"), &up_bit_s.to_string())?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.download_bit_s"), &dn_bit_s.to_string())?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.reason"), reason)?;
+
+    if let Some(aid) = numeric_aid {
+        if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
+            let lsec = format!("al_any_a{aid}");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}"), "app_limit");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.enabled"), "1");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.app_id"), &aid.to_string());
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.cat_id"), "0");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.mac"), "");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.up_kbps"), &up_kbps.to_string());
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.down_kbps"), &dn_kbps.to_string());
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.name"), app_id);
+        } else {
+            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
+        }
+    }
+
+    run_uci(&["commit", "sqm-npu"])?;
+
+    if let Some(aid) = numeric_aid {
+        let target = format!("app:{aid}");
+        if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
+            let up_s = up_kbps.to_string();
+            let dn_s = dn_kbps.to_string();
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/usr/sbin/sqm-npu-ctl",
+                &["app-limit", "set", &target, "any", &up_s, &dn_s, app_id],
+                3000,
+            );
+        } else {
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/usr/sbin/sqm-npu-ctl",
+                &["app-limit", "del", &target, "any"],
+                3000,
+            );
+        }
+    }
+    if action != "ignore" {
+        spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
+    }
+    Ok(())
 }
 
 pub fn handle_traffic_apps_override(
@@ -2234,8 +2537,9 @@ pub fn handle_traffic_apps_override(
         .map(|s| s.to_string())
         .or_else(|| extract_json_string(body, "app_id"))
         .unwrap_or_default();
-    if app_id.is_empty() {
-        return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing app_id", request_id);
+    let app_id = clean_tsv_cell(&app_id);
+    if app_id.is_empty() || !is_valid_uci_value(&app_id) {
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing or invalid app_id", request_id);
     }
     let action = if is_delete {
         "clear".to_string()
@@ -2255,9 +2559,14 @@ pub fn handle_traffic_apps_override(
     }
     let up = extract_json_u64_flex(body, "upload_bit_s").unwrap_or(0);
     let dn = extract_json_u64_flex(body, "download_bit_s").unwrap_or(0);
-    let reason = extract_json_string(body, "reason")
-        .unwrap_or_else(|| "operator_false_positive_override".to_string());
-    let queue = extract_json_string(body, "queue").unwrap_or_default();
+    let reason = clean_tsv_cell(
+        &extract_json_string(body, "reason")
+            .unwrap_or_else(|| "operator_false_positive_override".to_string()),
+    );
+    let queue = normalize_qos_queue(&extract_json_string(body, "queue").unwrap_or_default(), &action);
+    if !is_valid_uci_value(&reason) {
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid reason", request_id);
+    }
 
     let path = tx_state_dir.join("app_overrides.tsv");
     let mut rows = load_tsv_rows(&path);
@@ -2276,16 +2585,37 @@ pub fn handle_traffic_apps_override(
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
 
+    let mut applied_live = false;
+    if is_live_openwrt_host(tx_state_dir) {
+        if let Err(e) = apply_live_traffic_app_override(&app_id, &action, up, dn, &reason, &queue) {
+            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        // Keep `/etc/config/sqm-npu` as single persistent ground truth on live hardware
+        let _ = fs::remove_file(&path);
+        applied_live = true;
+    }
+
     let receipt = build_write_receipt(
         board,
-        HwProgrammed::NotApplicable,
-        format!("app override {app_id} -> {action} persisted (Issue #25 false-positive guard)"),
+        if applied_live && action != "ignore" {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::NotApplicable
+        },
+        if applied_live {
+            format!("app override {app_id} -> {action} committed to UCI sqm-npu and applied")
+        } else {
+            format!("app override {app_id} -> {action} persisted (Issue #25 false-positive guard)")
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("app_id", &app_id);
     w.kv_str("action", &action);
+    w.kv_str("queue", &queue);
+    w.kv_bool("ignored", action == "ignore");
+    w.kv_bool("applied_live", applied_live);
     w.kv_u64("override_count", rows.len() as u64);
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -4346,6 +4676,43 @@ pub fn probe_hostapd_ap_enabled(sysroot: Option<&Path>, ifname: &str, disabled: 
     (false, "DEGRADED_NOT_ENABLED")
 }
 
+fn fetch_mru_status_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return None;
+    }
+    let (code, stdout, _) =
+        crate::live_hw::run_cmd_capture_timeout("/usr/sbin/zte-mru", &["status"], 2000).ok()?;
+    if code != 0 {
+        return None;
+    }
+    let s = stdout.trim();
+    if s.starts_with('{') && s.ends_with('}') {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn apply_live_wireless_mru(enabled: bool) -> Result<Option<String>, String> {
+    let arg = if enabled { "1" } else { "0" };
+    let (code, stdout, stderr) =
+        crate::live_hw::run_cmd_capture_timeout("/usr/sbin/zte-mru", &["set", arg], 5000)?;
+    let out_trim = stdout.trim();
+    if code != 0 {
+        let detail = extract_json_string(out_trim, "error")
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim().to_string()))
+            .or_else(|| (!out_trim.is_empty()).then(|| out_trim.to_string()))
+            .unwrap_or_else(|| format!("zte-mru set {arg} exited {code}"));
+        return Err(detail);
+    }
+    if out_trim.starts_with('{') && out_trim.ends_with('}') {
+        Ok(Some(out_trim.to_string()))
+    } else {
+        Ok(fetch_mru_status_json(None))
+    }
+}
+
 pub fn handle_wireless_radios_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -4355,6 +4722,7 @@ pub fn handle_wireless_radios_get(
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-iface").collect();
     let live_bands = crate::live_hw::fetch_live_wifi_bands(sysroot);
     let wifi7_json = crate::live_hw::fetch_wifi7_status_json(sysroot);
+    let mru_json = fetch_mru_status_json(sysroot);
 
     let mut any_degraded = false;
     let mut enabled_radios = 0usize;
@@ -4444,6 +4812,9 @@ pub fn handle_wireless_radios_get(
     if let Some(ref w7) = wifi7_json {
         w.kv_raw("wifi7_live", w7);
     }
+    if let Some(ref mj) = mru_json {
+        w.kv_raw("mru_live", mj);
+    }
     w.kv_u64("enabled_radios", enabled_radios as u64);
     w.kv_u64("ap_enabled_count", ready_aps as u64);
 
@@ -4507,6 +4878,8 @@ pub fn handle_wireless_ssids_get(
         .enumerate()
         .filter(|(_, s)| s.stype == "wifi-iface")
         .collect();
+    let wifi7_json = crate::live_hw::fetch_wifi7_status_json(sysroot);
+    let mru_json = fetch_mru_status_json(sysroot);
     let receipt = build_read_receipt(
         board,
         !uci.is_empty(),
@@ -4561,6 +4934,12 @@ pub fn handle_wireless_ssids_get(
         w.end_obj();
     }
     w.end_arr();
+    if let Some(ref w7) = wifi7_json {
+        w.kv_raw("wifi7_live", w7);
+    }
+    if let Some(ref mj) = mru_json {
+        w.kv_raw("mru_live", mj);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -4601,15 +4980,22 @@ fn resolve_live_wifi_iface_ref(
 
 fn apply_live_wireless_radios(body: &str) -> Result<bool, String> {
     let action = extract_json_string(body, "action").unwrap_or_default();
+    if action == "set_mlo" {
+        let en = extract_json_bool(body, "mlo")
+            .or_else(|| extract_json_bool(body, "enabled"))
+            .unwrap_or(false);
+        spawn_detached("/usr/sbin/zte-wifi7", &["set-mlo", if en { "1" } else { "0" }]);
+        return Ok(true);
+    }
     if action == "reload" {
-        spawn_detached("wifi", &["reload"]);
+        spawn_full_wifi_restart();
         return Ok(true);
     }
     let radio = extract_json_string(body, "name")
         .or_else(|| extract_json_string(body, "device"))
         .unwrap_or_default();
     if radio.is_empty() {
-        spawn_detached("wifi", &["reload"]);
+        spawn_full_wifi_restart();
         return Ok(true);
     }
     if !is_valid_uci_section(&radio) {
@@ -4648,7 +5034,7 @@ fn apply_live_wireless_radios(body: &str) -> Result<bool, String> {
         )?;
     }
     run_uci(&["commit", "wireless"])?;
-    spawn_detached("wifi", &["reload"]);
+    spawn_full_wifi_restart();
     Ok(true)
 }
 
@@ -4671,7 +5057,7 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
             .ok_or_else(|| "target wifi-iface not found".to_string())?;
         run_uci(&["delete", &format!("wireless.{sec_ref}")])?;
         run_uci(&["commit", "wireless"])?;
-        spawn_detached("wifi", &["reload"]);
+        spawn_full_wifi_restart();
         return Ok(true);
     }
 
@@ -4786,7 +5172,7 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
     }
 
     run_uci(&["commit", "wireless"])?;
-    spawn_detached("wifi", &["reload"]);
+    spawn_full_wifi_restart();
     Ok(true)
 }
 
@@ -4872,7 +5258,7 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
         }
         if w_changed {
             let _ = run_uci(&["commit", "wireless"]);
-            spawn_detached("wifi", &["reload"]);
+            spawn_full_wifi_restart();
         }
     }
 
@@ -4881,6 +5267,8 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
     }
     Ok(true)
 }
+
+const MESH_SYNC_UBUS_ARGS: &[&str] = &["call", "zte.mesh", "sync_all"];
 
 fn apply_live_wireless_mesh(body: &str, action: &str) -> Result<bool, String> {
     if action == "scan" {
@@ -4894,10 +5282,14 @@ fn apply_live_wireless_mesh(body: &str, action: &str) -> Result<bool, String> {
         if Path::new("/etc/init.d/zte-meshd").exists() {
             spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
         }
+        // Issue #24: explicitly trigger `ubus call zte.mesh sync_all` so saving & syncing
+        // actually dispatches config across controller + mesh agents.
+        spawn_detached("ubus", MESH_SYNC_UBUS_ARGS);
         return Ok(true);
     }
     let _ = run_uci_set_kv("zte_mesh.global", "mesh");
-    if let Some(en) = extract_json_bool(body, "enabled") {
+    let enabled_opt = extract_json_bool(body, "enabled");
+    if let Some(en) = enabled_opt {
         let _ = run_uci_set_kv("zte_mesh.global.enabled", if en { "1" } else { "0" });
     }
     if let Some(role) = extract_json_string(body, "role") {
@@ -4917,6 +5309,14 @@ fn apply_live_wireless_mesh(body: &str, action: &str) -> Result<bool, String> {
     if Path::new("/etc/init.d/zte-meshd").exists() {
         spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
     }
+    if enabled_opt == Some(true) || extract_json_bool(body, "sync_all") == Some(true) {
+        let _ = thread::Builder::new()
+            .name("ferro-mesh-sync".to_string())
+            .spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(600));
+                let _ = crate::live_hw::run_cmd_capture_timeout("ubus", MESH_SYNC_UBUS_ARGS, 5000);
+            });
+    }
     Ok(true)
 }
 
@@ -4931,12 +5331,76 @@ pub fn handle_wireless_state_post(
     let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
 
     // Strict validation per wireless domain
-    if domain == "ssids" {
-        if !matches!(action.as_str(), "save" | "create" | "delete" | "set_mlo") {
+    if matches!(domain, "radios" | "ssids") && action == "set_mru" {
+        let Some(en) = extract_json_bool(body, "enabled")
+            .or_else(|| extract_json_bool(body, "mru"))
+        else {
             return HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
-                "ssids action must be save|create|delete|set_mlo",
+                "missing boolean enabled/mru for set_mru",
+                request_id,
+            );
+        };
+        let path = tx_state_dir.join(format!("wireless_{domain}.tsv"));
+        let mut map = load_tsv_map(&path);
+        map.insert("action".to_string(), "set_mru".to_string());
+        map.insert("mru".to_string(), if en { "true" } else { "false" }.to_string());
+        if let Err(e) = save_tsv_map(&path, &map) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        let mut applied_live = false;
+        let mut mru_live_json: Option<String> = None;
+        if is_live_openwrt_host(tx_state_dir) {
+            match apply_live_wireless_mru(en) {
+                Ok(mru_json) => {
+                    applied_live = true;
+                    mru_live_json = mru_json;
+                }
+                Err(e) => {
+                    return HttpResponse::error_json(500, "MRU_APPLY_ERROR", &e, request_id);
+                }
+            }
+        }
+        let receipt = build_write_receipt(
+            board,
+            if applied_live {
+                HwProgrammed::True
+            } else {
+                HwProgrammed::Unknown
+            },
+            if applied_live {
+                format!("Wi-Fi 7 MRU set to {} via zte-mru", if en { "1" } else { "0" })
+            } else {
+                format!("Wi-Fi 7 MRU set ({}) staged", if en { "1" } else { "0" })
+            },
+        );
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_str("domain", domain);
+        w.kv_str("action", "set_mru");
+        w.kv_bool("enabled", en);
+        w.kv_bool("saved", true);
+        w.kv_bool("applied_live", applied_live);
+        if let Some(ref mj) = mru_live_json {
+            w.kv_raw("mru_live", mj);
+        }
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
+    if domain == "ssids" {
+        if !matches!(
+            action.as_str(),
+            "save" | "create" | "delete" | "set_mlo" | "set_mru"
+        ) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "ssids action must be save|create|delete|set_mlo|set_mru",
                 request_id,
             );
         }
@@ -5574,6 +6038,147 @@ mod tests {
             "w3",
         );
         assert_eq!(w_mesh_scan.status, 200, "{}", resp_body(&w_mesh_scan));
+
+        // 5. MLO dual-band full restart invariant (#833): always `down` then `up`, never partial `reload`
+        assert_eq!(FULL_WIFI_RESTART_SEQUENCE, &["down", "up"]);
+        assert!(!FULL_WIFI_RESTART_SEQUENCE.contains(&"reload"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wireless_set_mru_validation_and_sysroot_isolation_for_radios_and_ssids() {
+        let dir = temp_dir("mru_ctrl");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio1'\n\toption band '5g'\n\toption htmode 'EHT160'\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption ssid 'Ferro5G'\n\toption hidden '1'\n\toption isolate '1'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Sysroot GET must stay strictly isolated (never forks live zte-mru)
+        assert!(fetch_mru_status_json(Some(&sys)).is_none());
+        let ssids_resp = resp_body(&handle_wireless_ssids_get(Some(&sys), &board));
+        assert!(ssids_resp.contains("\"hidden\":true"), "{ssids_resp}");
+        assert!(ssids_resp.contains("\"isolate\":true"), "{ssids_resp}");
+
+        // POST set_mru on radios (enabled: true) and ssids (mru: false)
+        let r_on = handle_wireless_state_post(
+            "radios",
+            &make_req("{\"action\":\"set_mru\",\"enabled\":true}"),
+            &tx,
+            &board,
+            "mru-1",
+        );
+        assert_eq!(r_on.status, 200, "{}", resp_body(&r_on));
+        assert!(resp_body(&r_on).contains("\"action\":\"set_mru\""));
+        assert!(resp_body(&r_on).contains("\"enabled\":true"));
+        assert_eq!(
+            load_tsv_map(&tx.join("wireless_radios.tsv")).get("mru").map(String::as_str),
+            Some("true")
+        );
+
+        let s_off = handle_wireless_state_post(
+            "ssids",
+            &make_req("{\"action\":\"set_mru\",\"mru\":false}"),
+            &tx,
+            &board,
+            "mru-2",
+        );
+        assert_eq!(s_off.status, 200, "{}", resp_body(&s_off));
+        assert!(resp_body(&s_off).contains("\"enabled\":false"));
+        assert_eq!(
+            load_tsv_map(&tx.join("wireless_ssids.tsv")).get("mru").map(String::as_str),
+            Some("false")
+        );
+
+        // Missing boolean -> 400 VALIDATION_ERROR
+        let bad = handle_wireless_state_post(
+            "radios",
+            &make_req("{\"action\":\"set_mru\"}"),
+            &tx,
+            &board,
+            "mru-3",
+        );
+        assert_eq!(bad.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue25_app_override_annotates_ignored_and_merges_uci_and_mesh_sync_all_args() {
+        let dir = temp_dir("i25_apps_mesh");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config app_rule 'r_val'\n\
+             \toption app_id '5018'\n\
+             \toption name '无畏契约'\n\
+             \toption category 'game'\n\
+             \toption action 'observe'\n\
+             \toption queue 'Q1'\n\
+             config app_rule 'ferro_app_5002'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5002'\n\
+             \toption name '和平精英'\n\
+             \toption action 'prioritize'\n\
+             \toption queue 'Q0'\n\
+             config app_limit 'al_any_a5515'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5515'\n\
+             \toption up_kbps '10000'\n\
+             \toption down_kbps '50000'\n\
+             \toption name '小米服务'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Mark 5018 ignored via POST /api/v2/traffic/apps/override
+        let ov_ign = handle_traffic_apps_override(
+            &make_req("{\"app_id\":\"5018\",\"action\":\"ignore\",\"reason\":\"iot_false_positive\"}"),
+            &tx,
+            &board,
+            false,
+            "ov-1",
+        );
+        assert_eq!(ov_ign.status, 200, "{}", resp_body(&ov_ign));
+        assert!(resp_body(&ov_ign).contains("\"ignored\":true"));
+
+        // GET /api/v2/traffic/apps must annotate 5018 as ignored, surface ignored_apps, and merge UCI rules
+        let apps = resp_body(&handle_traffic_apps_get(Some(&sys), &tx, &board));
+        assert!(apps.contains("\"app_id\":\"5018\""), "{apps}");
+        assert!(apps.contains("\"ignored\":true"), "{apps}");
+        assert!(apps.contains("\"override_action\":\"ignore\""), "{apps}");
+        assert!(apps.contains("\"ignored_apps\":[\"5018\"]"), "{apps}");
+        assert!(apps.contains("\"app_id\":\"5002\",\"action\":\"prioritize\""), "{apps}");
+        assert!(apps.contains("\"app_id\":\"5515\",\"action\":\"rate_limit\""), "{apps}");
+        assert!(apps.contains("\"download_bit_s\":50000000"), "{apps}");
+
+        // Chinese app_id gets deterministic safe UCI section name
+        let zh_sec = app_override_uci_sec("抖音");
+        assert!(is_valid_uci_section(&zh_sec), "invalid uci sec: {zh_sec}");
+        assert_eq!(app_override_uci_sec("5018"), "ferro_app_5018");
+
+        // Mesh sync_all ubus dispatch invariant (#847)
+        assert_eq!(MESH_SYNC_UBUS_ARGS, &["call", "zte.mesh", "sync_all"]);
+        let m_sync = handle_wireless_state_post(
+            "mesh",
+            &make_req("{\"action\":\"sync\"}"),
+            &tx,
+            &board,
+            "ms-1",
+        );
+        assert_eq!(m_sync.status, 200, "{}", resp_body(&m_sync));
 
         let _ = fs::remove_dir_all(&dir);
     }

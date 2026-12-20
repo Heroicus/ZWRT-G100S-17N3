@@ -7,7 +7,7 @@ use crate::domain::{
     natural_sort_words, uci_is_enabled, word_in_list, MAX_L2_PON_BRIDGES,
 };
 use crate::hardware::get_pon_dev;
-use crate::sys::{SysCtx, IPTV_CTL_BIN, IPTV_MENU_JSON};
+use crate::sys::{SysCtx, IPTV_CTL_BIN, IPTV_INIT_SCRIPT, IPTV_MENU_JSON};
 use crate::uci_store::{UciPackage, UciStore};
 use std::fs;
 use std::path::Path;
@@ -21,7 +21,8 @@ pub fn is_physical_lan_candidate(ctx: &SysCtx, p: &str) -> bool {
 }
 
 pub fn detect_iptv_installed(ctx: &SysCtx) -> bool {
-    ctx.is_executable(IPTV_CTL_BIN) && ctx.is_file(IPTV_MENU_JSON)
+    ctx.is_executable(IPTV_CTL_BIN)
+        && (ctx.is_file(IPTV_INIT_SCRIPT) || ctx.is_file(IPTV_MENU_JSON))
 }
 
 pub fn detect_dsa_reserved_vids(ctx: &SysCtx) -> Vec<u16> {

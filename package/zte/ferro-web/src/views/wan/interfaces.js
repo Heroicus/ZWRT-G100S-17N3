@@ -85,13 +85,6 @@ function parseListField(val) {
   return [];
 }
 
-function fmtPacketCount(n) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return '';
-  const num = Number(n);
-  if (num < 0) return '';
-  return ` (${num.toLocaleString('en-US')} 数据包)`;
-}
-
 function netmaskToCidr(mask) {
   if (!mask || !IPV4_RE.test(mask)) return null;
   const parts = mask.split('.').map(Number);
@@ -136,6 +129,20 @@ function inferZone(iface) {
   return '';
 }
 
+function zoneAccentColor(zone) {
+  if (zone === 'lan') return '#10b981';
+  if (zone === 'wan') return '#f43f5e';
+  if (zone === 'vpn') return '#f59e0b';
+  return '#64748b';
+}
+
+function fmtPacketBadge(n) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return '暂无包计数';
+  const num = Number(n);
+  if (num < 0) return '暂无包计数';
+  return `${num.toLocaleString('en-US')} 包`;
+}
+
 function zoneHeadClass(zone) {
   if (zone === 'lan') return 'zone-lan';
   if (zone === 'wan') return 'zone-wan';
@@ -174,6 +181,27 @@ function deviceTypeLabel(type, name) {
   return { label: '物理网卡', tone: 'ok' };
 }
 
+function formatLinkSpeed(speed, speedMbps) {
+  if (speed) return String(speed);
+  if (speedMbps === null || speedMbps === undefined || Number.isNaN(Number(speedMbps))) return '';
+  const n = Number(speedMbps);
+  if (n <= 0) return '';
+  if (n >= 1000) {
+    const g = n / 1000;
+    return `${Number.isInteger(g) ? g : g.toFixed(1)} Gbps`;
+  }
+  return `${Math.round(n)} Mbps`;
+}
+
+function normalizeDeviceType(type, name, isBridge) {
+  const t = String(type || '').toLowerCase();
+  if (t === 'bridge' || isBridge) return 'bridge';
+  if (t === '8021q' || t === 'vlan' || String(name || '').includes('.')) return '8021q';
+  if (t === 'macvlan') return 'macvlan';
+  if (t === 'device') return 'device';
+  return 'netdev';
+}
+
 function normalizeDevices(data) {
   const raw = Array.isArray(data?.devices) ? data.devices : [];
   const map = new Map();
@@ -183,15 +211,18 @@ function normalizeDevices(data) {
     const ports = parseListField(d.ports);
     const isBridge = String(d.type || '').toLowerCase() === 'bridge' || d.name.startsWith('br-') || ports.length > 0;
     map.set(d.name, {
+      section: d.section || '',
       name: d.name,
-      type: d.type || (isBridge ? 'bridge' : d.name.includes('.') ? '8021q' : 'ethernet'),
+      type: normalizeDeviceType(d.type, d.name, isBridge),
       ports,
       mtu: d.mtu ?? null,
       mac: d.mac || d.macaddr || '',
       macaddr: d.macaddr || '',
       operstate: d.operstate || (d.carrier === true || d.up === true ? 'up' : d.carrier === false || d.up === false ? 'down' : ''),
       carrier: d.carrier ?? (d.up === true || String(d.operstate || '').toLowerCase() === 'up' ? true : d.up === false || String(d.operstate || '').toLowerCase() === 'down' ? false : null),
-      speed: d.speed || '',
+      speed: formatLinkSpeed(d.speed, d.speed_mbps),
+      rx_bytes: d.rx_bytes ?? null,
+      tx_bytes: d.tx_bytes ?? null,
       igmp_snooping: d.igmp_snooping === true || d.igmp_snooping === '1',
       bridge_empty: d.bridge_empty === true || d.bridge_empty === '1',
       vlan_filtering: d.vlan_filtering === true || d.vlan_filtering === '1',
@@ -206,8 +237,9 @@ function normalizeDevices(data) {
     if (devName && !devName.startsWith('@') && !map.has(devName)) {
       const isBridge = devName.startsWith('br-') || bridgePorts.length > 0;
       map.set(devName, {
+        section: '',
         name: devName,
-        type: isBridge ? 'bridge' : devName.includes('.') ? '8021q' : 'ethernet',
+        type: normalizeDeviceType('', devName, isBridge),
         ports: bridgePorts,
         mtu: iface.mtu ?? null,
         mac: iface.mac || '',
@@ -215,6 +247,8 @@ function normalizeDevices(data) {
         operstate: isInterfaceUp(iface) ? 'up' : 'down',
         carrier: isInterfaceUp(iface),
         speed: '',
+        rx_bytes: iface.rx_bytes ?? null,
+        tx_bytes: iface.tx_bytes ?? null,
         igmp_snooping: false,
         bridge_empty: false,
         vlan_filtering: false,
@@ -226,8 +260,9 @@ function normalizeDevices(data) {
     for (const p of bridgePorts) {
       if (!map.has(p)) {
         map.set(p, {
+          section: '',
           name: p,
-          type: 'ethernet',
+          type: 'netdev',
           ports: [],
           mtu: null,
           mac: '',
@@ -235,6 +270,8 @@ function normalizeDevices(data) {
           operstate: '',
           carrier: null,
           speed: '',
+          rx_bytes: null,
+          tx_bytes: null,
           igmp_snooping: false,
           bridge_empty: false,
           vlan_filtering: false,
@@ -316,9 +353,9 @@ function renderField(label, control, hint = '') {
   return h(
     'div',
     { class: 'field' },
-    h('label', null, label),
+    h('label', { style: { fontSize: '13px' } }, label),
     control,
-    hint ? h('small', { style: { fontSize: '11.5px', color: 'var(--muted)' } }, hint) : null
+    hint ? h('small', { style: { fontSize: '12.5px', color: 'var(--muted)', lineHeight: '1.45' } }, hint) : null
   );
 }
 
@@ -504,6 +541,7 @@ function renderProtoFields(draft, disabled) {
     const passIn = h('input', {
       type: 'password',
       class: 'input mono',
+      style: { flex: '1', minWidth: '0' },
       value: draft.password,
       placeholder: draft.isCreate ? '请输入宽带拨号密码' : '留空保持原有密码不变',
       disabled,
@@ -1152,7 +1190,7 @@ function openConfigureDeviceModal(ctx, dev, allDevices, onReload) {
     const portGrid = h('div', {
       style: {
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fill, minmax(112px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 108px), 1fr))',
         gap: '8px',
       },
     });
@@ -1294,13 +1332,14 @@ function openConfigureDeviceModal(ctx, dev, allDevices, onReload) {
         const payload = {
           action: 'save_device',
           name: dev.name,
-          type: isBridge ? 'bridge' : dev.type || 'ethernet',
+          type: normalizeDeviceType(dev.type, dev.name, isBridge),
           macaddr: draft.macaddr,
           ipv6: Boolean(draft.ipv6),
         };
+        if (dev.section) payload.section = dev.section;
         if (draft.mtu !== '') payload.mtu = Number(draft.mtu);
         if (isBridge) {
-          payload.ports = finalPorts.join(' ');
+          payload.ports = finalPorts;
           payload.igmp_snooping = Boolean(draft.igmp_snooping);
           payload.bridge_empty = Boolean(draft.bridge_empty);
           payload.vlan_filtering = Boolean(draft.vlan_filtering);
@@ -1333,117 +1372,116 @@ function openConfigureDeviceModal(ctx, dev, allDevices, onReload) {
   ctx.store.openModal(`配置设备 · ${dev.name}`, root, footer);
 }
 
-function renderInterfaceRow(ctx, iface, data, devices, deviceMap, onReload) {
+function renderInfoSubPanel(title, rightTag, ...children) {
+  return h(
+    'div',
+    {
+      style: {
+        background: 'var(--soft)',
+        border: '1px solid var(--line)',
+        borderRadius: '12px',
+        padding: '13px 15px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        minWidth: '0',
+      },
+    },
+    h(
+      'div',
+      {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+        },
+      },
+      h('span', { style: { fontSize: '12px', fontWeight: '650', color: 'var(--muted)', letterSpacing: '0.02em' } }, title),
+      rightTag || null
+    ),
+    ...children
+  );
+}
+
+function renderKvItem(label, valueNode) {
+  return h(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: '0' } },
+    h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, label),
+    valueNode
+  );
+}
+
+function renderTrafficMiniTile(direction, arrow, colorVar, bytesVal, packetsVal) {
+  return h(
+    'div',
+    {
+      style: {
+        background: 'var(--paper)',
+        border: '1px solid var(--line)',
+        borderRadius: '10px',
+        padding: '11px 13px',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        gap: '4px',
+        minWidth: '0',
+      },
+    },
+    h(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12.5px', fontWeight: '620', color: colorVar } },
+      h('span', null, arrow),
+      h('span', null, direction)
+    ),
+    h(
+      'div',
+      {
+        class: 'mono',
+        style: {
+          fontSize: '18px',
+          fontWeight: '700',
+          color: 'var(--ink)',
+          letterSpacing: '-0.02em',
+          lineHeight: '1.25',
+          fontVariantNumeric: 'tabular-nums',
+        },
+      },
+      fmtBytes(bytesVal)
+    ),
+    h(
+      'div',
+      {
+        class: 'mono',
+        style: {
+          fontSize: '12px',
+          color: 'var(--muted)',
+          fontVariantNumeric: 'tabular-nums',
+        },
+      },
+      fmtPacketBadge(packetsVal)
+    )
+  );
+}
+
+function renderInterfaceCard(ctx, iface, data, devices, deviceMap, onReload) {
   const isReplay = ctx.api.isReplayMode();
   const up = isInterfaceUp(iface);
   const disabledFlag = iface.disabled === true || iface.disabled === '1';
   const zone = inferZone(iface);
+  const accent = zoneAccentColor(zone);
   const bridgePorts = resolveBridgePortsForIface(iface, deviceMap);
   const devLabel = iface.device || iface.config_device || iface.name;
   const cfgLabel = iface.config_device && iface.config_device !== devLabel ? iface.config_device : '';
 
-  const portStrip = h('div', { class: 'iface-port-strip' });
-  if (bridgePorts.length > 0) {
-    for (const p of bridgePorts) {
-      const pDev = deviceMap.get(p);
-      const pUp = pDev ? (pDev.carrier === true || String(pDev.operstate || '').toLowerCase() === 'up') : false;
-      portStrip.appendChild(
-        h('span', { class: `iface-mini-port ${pUp ? 'up' : ''}`.trim(), title: p }, formatPortLabel(p))
-      );
-    }
-  } else {
-    portStrip.appendChild(
-      h('span', { class: `iface-mini-port ${up ? 'up' : ''}`.trim() }, devLabel)
-    );
-  }
-
-  const badgeCard = h(
-    'div',
-    { class: 'iface-badge-card' },
-    h('div', { class: `iface-badge-head ${zoneHeadClass(zone)}`.trim() }, iface.name.toUpperCase()),
-    h(
-      'div',
-      { class: 'iface-badge-body' },
-      portStrip,
-      h(
-        'div',
-        { class: 'mono', style: { fontSize: '11.5px', color: 'var(--muted)' } },
-        bridgePorts.length > 0 ? devLabel : (cfgLabel ? `底层 ${cfgLabel}` : (disabledFlag ? '已停用' : (up ? '链路就绪' : '未连接')))
-      )
-    )
-  );
-
   const protoName = PROTO_LABELS[iface.proto] || iface.proto || '不配置协议';
   const statusText = disabledFlag ? '已停用' : up ? '已连接' : '未连接';
   const statusTone = disabledFlag ? 'warn' : up ? 'ok' : 'muted';
-  const uptimeText = iface.uptime != null && Number(iface.uptime) > 0
-    ? fmtDuration(iface.uptime)
-    : (up ? '运行中' : '--');
+  const hasUptime = iface.uptime != null && Number(iface.uptime) > 0;
+  const uptimePillText = hasUptime ? `运行 ${fmtDuration(iface.uptime)}` : (up ? '运行中' : '未启动');
 
-  const metaLines = [
-    h(
-      'div',
-      { class: 'row', style: { gap: '8px', marginBottom: '2px' } },
-      h('span', null, '协议：', h('b', null, protoName), iface.proto ? h('span', { class: 'mono', style: { color: 'var(--muted)', marginLeft: '4px', fontSize: '12px' } }, `(${iface.proto})`) : null),
-      renderBadge(statusTone, statusText),
-      renderBadge(zoneBadgeTone(zone), zoneLabel(zone))
-    ),
-    h(
-      'div',
-      null,
-      '已运行：',
-      h('b', { class: 'mono' }, uptimeText),
-      iface.mtu ? h('span', { class: 'mono', style: { color: 'var(--muted)', marginLeft: '12px', fontSize: '12px' } }, `MTU ${iface.mtu}`) : null
-    ),
-    h('div', null, 'MAC：', h('span', { class: 'mono' }, iface.mac ? String(iface.mac).toUpperCase() : '--')),
-    h(
-      'div',
-      null,
-      '接收：',
-      h('span', { class: 'mono' }, h('b', null, fmtBytes(iface.rx_bytes)), fmtPacketCount(iface.rx_packets))
-    ),
-    h(
-      'div',
-      null,
-      '发送：',
-      h('span', { class: 'mono' }, h('b', null, fmtBytes(iface.tx_bytes)), fmtPacketCount(iface.tx_packets))
-    ),
-  ];
-
-  const ipv4Text = formatIpv4(iface.ipaddr, iface.netmask);
-  if (ipv4Text || iface.gateway) {
-    metaLines.push(
-      h(
-        'div',
-        null,
-        'IPv4：',
-        h('b', { class: 'mono' }, ipv4Text || '--'),
-        iface.gateway ? h('span', { style: { marginLeft: '12px', color: 'var(--muted)' } }, '网关：', h('span', { class: 'mono', style: { color: 'var(--ink)' } }, iface.gateway)) : null
-      )
-    );
-  }
-
-  const ipv6Text = formatAddrList(iface.ipv6addr);
-  if (ipv6Text) {
-    metaLines.push(
-      h('div', null, 'IPv6：', h('span', { class: 'mono' }, ipv6Text))
-    );
-  }
-
-  const pdText = formatAddrList(iface.ipv6_pd);
-  if (pdText || iface.proto === 'dhcpv6' || String(iface.name || '').includes('6')) {
-    metaLines.push(
-      h(
-        'div',
-        null,
-        'IPv6-PD：',
-        h('span', { class: 'mono', style: { color: pdText ? 'var(--blue)' : 'var(--muted)', fontWeight: pdText ? '600' : '400' } }, pdText || '等待上游分配')
-      )
-    );
-  }
-
-  const meta = h('div', { class: 'iface-meta' }, ...metaLines);
-
+  // Action buttons (top right of card header)
   let busy = false;
   const restartBtn = h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay }, '重启');
   const toggleAction = up && !disabledFlag ? 'stop' : 'start';
@@ -1501,8 +1539,315 @@ function renderInterfaceRow(ctx, iface, data, devices, deviceMap, onReload) {
     return runStateAction(toggleAction);
   });
 
-  const actions = h('div', { class: 'iface-actions' }, restartBtn, toggleBtn, editBtn, delBtn);
-  return h('div', { class: 'iface-row' }, badgeCard, meta, actions);
+  // Top Header Row: Zone badge + Interface name · Protocol + Status + Uptime | Actions
+  const headerBar = h(
+    'div',
+    {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '14px',
+        flexWrap: 'wrap',
+        paddingBottom: '12px',
+        borderBottom: '1px solid var(--line)',
+      },
+    },
+    h(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: '0' } },
+      h(
+        'span',
+        {
+          class: `iface-badge-head ${zoneHeadClass(zone)}`.trim(),
+          style: {
+            borderRadius: '8px',
+            padding: '4px 10px',
+            fontSize: '12px',
+            letterSpacing: '0.02em',
+            lineHeight: '1.3',
+          },
+        },
+        zone ? zone.toUpperCase() : '未指定'
+      ),
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'baseline', gap: '7px', flexWrap: 'wrap' } },
+        h('strong', { style: { fontSize: '17px', fontWeight: '700', color: 'var(--ink)', letterSpacing: '-0.02em' } }, iface.name.toUpperCase()),
+        h('span', { style: { fontSize: '14px', fontWeight: '560', color: 'var(--ink-2)' } }, `· ${protoName}`),
+        iface.proto ? h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `(${iface.proto})`) : null
+      ),
+      renderBadge(statusTone, `● ${statusText}`),
+      h(
+        'span',
+        {
+          class: 'mono',
+          style: {
+            padding: '3px 10px',
+            borderRadius: '999px',
+            background: 'var(--soft)',
+            border: '1px solid var(--line)',
+            fontSize: '12.5px',
+            color: 'var(--ink-2)',
+            fontVariantNumeric: 'tabular-nums',
+          },
+        },
+        uptimePillText
+      )
+    ),
+    h('div', { class: 'iface-actions', style: { flexWrap: 'wrap', maxWidth: '100%' } }, restartBtn, toggleBtn, editBtn, delBtn)
+  );
+
+  // Column 1: Address & Routing
+  const protoLower = String(iface.proto || '').toLowerCase();
+  const isV6Primary = protoLower === 'dhcpv6'
+    || (String(iface.name || '').toLowerCase().includes('6') && !['static', 'dhcp', 'pppoe'].includes(protoLower));
+  const ipv4Text = formatIpv4(iface.ipaddr, iface.netmask);
+  const ipv6Text = formatAddrList(iface.ipv6addr);
+  const pdText = formatAddrList(iface.ipv6_pd);
+  const addrItems = [];
+
+  if (isV6Primary) {
+    addrItems.push(
+      renderKvItem(
+        'IPv6 地址',
+        h(
+          'div',
+          {
+            class: 'mono',
+            style: {
+              fontSize: '14.5px',
+              fontWeight: '700',
+              color: ipv6Text ? 'var(--ink)' : 'var(--muted)',
+              overflowWrap: 'anywhere',
+              lineHeight: '1.4',
+            },
+          },
+          ipv6Text || '尚未获取 IPv6 地址'
+        )
+      )
+    );
+    addrItems.push(
+      renderKvItem(
+        'IPv6-PD 前缀委派',
+        pdText
+          ? h(
+              'span',
+              {
+                class: 'mono',
+                style: {
+                  display: 'inline-block',
+                  alignSelf: 'flex-start',
+                  padding: '4px 10px',
+                  borderRadius: '8px',
+                  background: 'var(--hl)',
+                  border: '1px solid var(--hl-border)',
+                  color: 'var(--blue)',
+                  fontSize: '13.5px',
+                  fontWeight: '680',
+                  overflowWrap: 'anywhere',
+                },
+              },
+              pdText
+            )
+          : h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '等待上游分配')
+      )
+    );
+    if (iface.gateway && String(iface.gateway).includes(':')) {
+      addrItems.push(
+        renderKvItem(
+          'IPv6 网关',
+          h('div', { class: 'mono', style: { fontSize: '13px', color: 'var(--ink-2)', overflowWrap: 'anywhere' } }, iface.gateway)
+        )
+      );
+    }
+  } else {
+    addrItems.push(
+      renderKvItem(
+        'IPv4 地址',
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' } },
+          h(
+            'strong',
+            {
+              class: 'mono',
+              style: {
+                fontSize: '15.5px',
+                fontWeight: '700',
+                color: ipv4Text ? 'var(--ink)' : 'var(--muted)',
+                fontVariantNumeric: 'tabular-nums',
+              },
+            },
+            ipv4Text || '--'
+          ),
+          iface.gateway
+            ? h(
+                'span',
+                { style: { fontSize: '12.5px', color: 'var(--muted)' } },
+                '网关 ',
+                h('span', { class: 'mono', style: { color: 'var(--ink-2)', fontWeight: '600' } }, iface.gateway)
+              )
+            : null
+        )
+      )
+    );
+    if (ipv6Text) {
+      addrItems.push(
+        renderKvItem(
+          'IPv6 地址',
+          h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)', overflowWrap: 'anywhere', lineHeight: '1.4' } }, ipv6Text)
+        )
+      );
+    }
+    if (pdText) {
+      addrItems.push(
+        renderKvItem(
+          'IPv6-PD 前缀委派',
+          h(
+            'span',
+            {
+              class: 'mono',
+              style: {
+                display: 'inline-block',
+                alignSelf: 'flex-start',
+                padding: '4px 10px',
+                borderRadius: '8px',
+                background: 'var(--hl)',
+                border: '1px solid var(--hl-border)',
+                color: 'var(--blue)',
+                fontSize: '13px',
+                fontWeight: '650',
+              },
+            },
+            pdText
+          )
+        )
+      );
+    }
+  }
+
+  const addrPanel = renderInfoSubPanel(
+    '地址与路由',
+    renderBadge(zoneBadgeTone(zone), zoneLabel(zone)),
+    ...addrItems
+  );
+
+  // Column 2: Link & Hardware
+  const linkItems = [
+    renderKvItem(
+      '物理 / 逻辑设备',
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' } },
+        h('strong', { class: 'mono', style: { fontSize: '14px', fontWeight: '700', color: 'var(--ink)' } }, devLabel),
+        cfgLabel ? h('span', { class: 'mono', style: { fontSize: '12.5px', color: 'var(--muted)' } }, `· 底层 ${cfgLabel}`) : null
+      )
+    ),
+    h(
+      'div',
+      { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 145px), 1fr))', gap: '10px' } },
+      renderKvItem(
+        'MAC 地址',
+        h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)', overflowWrap: 'anywhere' } }, iface.mac ? String(iface.mac).toUpperCase() : '--')
+      ),
+      renderKvItem(
+        'MTU / 跃点',
+        h(
+          'div',
+          { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)' } },
+          iface.mtu ? String(iface.mtu) : '--',
+          iface.metric != null ? h('span', { style: { color: 'var(--muted)', fontWeight: '500', marginLeft: '6px' } }, `· 跃点 ${iface.metric}`) : null
+        )
+      )
+    ),
+  ];
+
+  if (bridgePorts.length > 0) {
+    const portStrip = h(
+      'div',
+      { class: 'iface-port-strip', style: { justifyContent: 'flex-start', gap: '6px', marginBottom: '0' } },
+      ...bridgePorts.map((p) => {
+        const pDev = deviceMap.get(p);
+        const pUp = pDev ? (pDev.carrier === true || String(pDev.operstate || '').toLowerCase() === 'up') : false;
+        return h(
+          'span',
+          {
+            class: `iface-mini-port ${pUp ? 'up' : ''}`.trim(),
+            style: { fontSize: '12px', padding: '3px 8px', borderRadius: '7px' },
+            title: p,
+          },
+          formatPortLabel(p)
+        );
+      })
+    );
+    linkItems.push(renderKvItem(`网桥成员端口 (${bridgePorts.length})`, portStrip));
+  }
+
+  const linkPanel = renderInfoSubPanel(
+    '链路与硬件',
+    bridgePorts.length > 0 ? renderBadge('info', '网桥模式') : null,
+    ...linkItems
+  );
+
+  // Column 3: RX / TX Traffic Stats
+  const trafficPanel = renderInfoSubPanel(
+    '收发流量统计',
+    null,
+    h(
+      'div',
+      {
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 124px), 1fr))',
+          gap: '10px',
+          flex: '1',
+          alignItems: 'stretch',
+        },
+      },
+      renderTrafficMiniTile('接收', '↓', 'var(--blue)', iface.rx_bytes, iface.rx_packets),
+      renderTrafficMiniTile('发送', '↑', 'var(--green)', iface.tx_bytes, iface.tx_packets)
+    )
+  );
+
+  const bodyGrid = h(
+    'div',
+    {
+      class: 'iface-card-grid iface-grid-3',
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
+        gap: '16px',
+        alignItems: 'stretch',
+      },
+    },
+    addrPanel,
+    linkPanel,
+    trafficPanel
+  );
+
+  return h(
+    'section',
+    {
+      class: 'iface-card',
+      style: {
+        borderRadius: '16px',
+        border: '1px solid var(--border)',
+        borderLeft: `4px solid ${accent}`,
+        background: 'var(--paper)',
+        boxShadow: 'var(--shadow)',
+        padding: '16px 18px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '16px',
+        minWidth: '0',
+        maxWidth: '100%',
+        overflow: 'hidden',
+      },
+    },
+    headerBar,
+    bodyGrid
+  );
 }
 
 function renderInterfacesPanel(ctx, data, devices, onReload) {
@@ -1510,17 +1855,6 @@ function renderInterfacesPanel(ctx, data, devices, onReload) {
   const list = (data.interfaces || []).filter((i) => i && i.name !== 'loopback');
   const deviceMap = new Map(devices.map((d) => [d.name, d]));
   const upCount = list.filter((i) => isInterfaceUp(i)).length;
-
-  const listWrap = h('div', null);
-  if (list.length === 0) {
-    listWrap.appendChild(
-      h('div', { style: { padding: '20px 22px' } }, h('div', { class: 'empty-box' }, '暂无网络接口，可点击下方按钮添加新接口。'))
-    );
-  } else {
-    for (const iface of list) {
-      listWrap.appendChild(renderInterfaceRow(ctx, iface, data, devices, deviceMap, onReload));
-    }
-  }
 
   const addBtn = h(
     'button',
@@ -1534,36 +1868,34 @@ function renderInterfacesPanel(ctx, data, devices, onReload) {
     '+ 添加新接口…'
   );
 
-  return h(
-    'section',
-    { class: 'card' },
+  const wrap = h('div', { class: 'stack', style: { gap: '14px' } });
+
+  wrap.appendChild(
     h(
-      'header',
-      { class: 'card-head', style: { paddingBottom: '16px', borderBottom: '1px solid var(--line)' } },
+      'div',
+      { class: 'spread', style: { padding: '2px 2px 0' } },
       h(
         'div',
-        { class: 'spread', style: { width: '100%' } },
-        h(
-          'h3',
-          null,
-          '逻辑接口总览',
-          renderBadge(upCount > 0 ? 'ok' : 'muted', `${upCount} / ${list.length} 已连接`)
-        ),
-        h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '支持接口启停、多协议配置、高级参数及防火墙区域分配')
-      )
-    ),
-    listWrap,
-    h(
-      'footer',
-      { class: 'card-foot' },
-      h(
-        'div',
-        { class: 'spread' },
-        addBtn,
-        h('span', null, isReplay ? '当前处于只读回放模式，写操作已锁定' : '所有保存将写入网络配置并重载生效')
-      )
+        { class: 'row', style: { gap: '10px' } },
+        h('h3', { style: { fontSize: '16px', fontWeight: '680', color: 'var(--ink)', letterSpacing: '-0.02em' } }, '逻辑接口总览'),
+        renderBadge(upCount > 0 ? 'ok' : 'muted', `${upCount} / ${list.length} 已连接`),
+        h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, isReplay ? '只读回放模式已锁定写操作' : '修改将自动持久化并重载网络服务')
+      ),
+      addBtn
     )
   );
+
+  if (list.length === 0) {
+    wrap.appendChild(
+      renderCard(null, h('div', { class: 'empty-box' }, '暂无网络接口，可点击右上角「+ 添加新接口…」创建。'))
+    );
+  } else {
+    for (const iface of list) {
+      wrap.appendChild(renderInterfaceCard(ctx, iface, data, devices, deviceMap, onReload));
+    }
+  }
+
+  return wrap;
 }
 
 function renderDevicesPanel(ctx, devices, onReload) {
@@ -1575,7 +1907,7 @@ function renderDevicesPanel(ctx, devices, onReload) {
       'div',
       { class: 'spread', style: { width: '100%' } },
       h('h3', null, '网络设备与网桥', renderBadge('info', `共 ${devices.length} 台设备`)),
-      h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '管理网桥成员端口、VLAN 过滤、IGMP 监听与底层 MTU / MAC')
+      h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '管理网桥成员端口、VLAN 过滤、IGMP 监听与底层 MTU / MAC')
     ),
     renderDataTable(
       [
@@ -1587,18 +1919,28 @@ function renderDevicesPanel(ctx, devices, onReload) {
             const strip = isBridge && d.ports.length > 0
               ? h(
                   'div',
-                  { class: 'iface-port-strip', style: { justifyContent: 'flex-start', marginTop: '5px', marginBottom: 0 } },
+                  { class: 'iface-port-strip', style: { justifyContent: 'flex-start', gap: '6px', marginTop: '6px', marginBottom: '0' } },
                   ...d.ports.map((p) => {
                     const pDev = deviceMap.get(p);
                     const pUp = pDev ? (pDev.carrier === true || String(pDev.operstate || '').toLowerCase() === 'up') : false;
-                    return h('span', { class: `iface-mini-port ${pUp ? 'up' : ''}`.trim() }, formatPortLabel(p));
+                    return h(
+                      'span',
+                      {
+                        class: `iface-mini-port ${pUp ? 'up' : ''}`.trim(),
+                        style: { fontSize: '12px', padding: '3px 8px', borderRadius: '7px' },
+                      },
+                      formatPortLabel(p)
+                    );
                   })
                 )
               : null;
+            const tags = [];
+            if (isBridge && d.igmp_snooping) tags.push(renderBadge('info', 'IGMP 监听'));
+            if (isBridge && d.vlan_filtering) tags.push(renderBadge('warn', 'VLAN 过滤'));
             return h(
               'div',
-              null,
-              h('strong', { class: 'mono' }, d.name),
+              { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              h('div', { class: 'row', style: { gap: '8px' } }, h('strong', { class: 'mono', style: { fontSize: '14px' } }, d.name), ...tags),
               strip
             );
           },
@@ -1625,7 +1967,7 @@ function renderDevicesPanel(ctx, devices, onReload) {
         },
         {
           key: 'operstate',
-          label: '链路状态',
+          label: '链路与速率',
           render: (d) => {
             const st = String(d.operstate || '').toLowerCase();
             const isUp = d.carrier === true || st === 'up';
@@ -1633,9 +1975,24 @@ function renderDevicesPanel(ctx, devices, onReload) {
             const label = isUp ? '已连接' : isDown ? '未连接' : '未采集';
             return h(
               'div',
-              { class: 'row', style: { gap: '6px' } },
+              { class: 'row', style: { gap: '8px' } },
               renderBadge(isUp ? 'ok' : 'muted', label),
-              d.speed ? h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, String(d.speed)) : null
+              d.speed ? h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: '600', color: 'var(--ink-2)' } }, String(d.speed)) : null
+            );
+          },
+        },
+        {
+          key: 'rx_bytes',
+          label: '收发流量',
+          mono: true,
+          render: (d) => {
+            if (d.rx_bytes == null && d.tx_bytes == null) return h('span', { style: { color: 'var(--muted)' } }, '--');
+            return h(
+              'span',
+              { style: { fontSize: '13px', fontVariantNumeric: 'tabular-nums' } },
+              h('span', { style: { color: 'var(--blue)', fontWeight: '600' } }, `↓ ${fmtBytes(d.rx_bytes)}`),
+              h('span', { style: { color: 'var(--muted)', margin: '0 6px' } }, '/'),
+              h('span', { style: { color: 'var(--green)', fontWeight: '600' } }, `↑ ${fmtBytes(d.tx_bytes)}`)
             );
           },
         },
@@ -1675,12 +2032,14 @@ function renderGlobalsPanel(ctx, data, onReload) {
           : (globals.packet_steering ?? '0')
     ),
     steering_flows: globals.steering_flows != null ? String(globals.steering_flows) : '',
+    dhcp_default_duid: globals.dhcp_default_duid || '',
   };
 
   const errHost = h('div', null);
   const ulaIn = h('input', {
     type: 'text',
     class: 'input mono',
+    style: { flex: '1', minWidth: '0' },
     value: draft.ula_prefix,
     placeholder: '例如 fd00:1234:5678::/48（留空禁用 ULA）',
     disabled: isReplay,
@@ -1727,6 +2086,15 @@ function renderGlobalsPanel(ctx, data, onReload) {
     onInput: () => { draft.steering_flows = flowsIn.value.trim(); },
   });
 
+  const duidIn = h('input', {
+    type: 'text',
+    class: 'input mono',
+    value: draft.dhcp_default_duid,
+    placeholder: '可选，留空由系统自动生成',
+    disabled: isReplay,
+    onInput: () => { draft.dhcp_default_duid = duidIn.value.trim(); },
+  });
+
   const saveBtn = h(
     'button',
     {
@@ -1750,6 +2118,7 @@ function renderGlobalsPanel(ctx, data, onReload) {
           action: 'save_globals',
           ula_prefix: draft.ula_prefix,
           packet_steering: draft.packet_steering,
+          dhcp_default_duid: draft.dhcp_default_duid,
         };
         if (draft.steering_flows !== '') {
           payload.steering_flows = Number(draft.steering_flows);
@@ -1784,7 +2153,7 @@ function renderGlobalsPanel(ctx, data, onReload) {
       errHost,
       h(
         'div',
-        { class: 'form-grid' },
+        { class: 'grid-2', style: { gap: '18px 24px', alignItems: 'start' } },
         renderField(
           'IPv6 ULA 前缀',
           h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, ulaIn, genBtn),
@@ -1799,6 +2168,11 @@ function renderGlobalsPanel(ctx, data, onReload) {
           '引导流表条目数',
           flowsIn,
           '每队列 RPS 流表容量，留空或填 0 使用系统默认值'
+        ),
+        renderField(
+          'DHCPv6 默认 DUID',
+          duidIn,
+          '自定义 DHCPv6 客户端唯一标识符，通常留空即可'
         )
       ),
       renderAlert(

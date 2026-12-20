@@ -7,18 +7,9 @@ renderBadge,
 renderCard,
 renderDataTable,
 renderStatTile,
-renderTabs,
 } from '../../lib/ui-kit.js';
-import { renderGatewayHeroSvg } from '../../lib/icons.js';
 import { renderSetupWizardView } from './setup.js';
-const TABS = [
-{ id: 'setup', label: '⚡ 一键满速向导' },
-{ id: 'ota', label: '固件与升级' },
-{ id: 'services', label: '系统服务' },
-{ id: 'logs', label: '系统日志' },
-{ id: 'backup', label: '备份恢复' },
-{ id: 'maintenance', label: '重启维护' },
-];
+const VALID_SUBVIEWS = new Set(['setup', 'ota', 'services', 'logs', 'backup', 'maintenance']);
 const TIMEZONE_OPTIONS = [
 { zonename: 'Asia/Shanghai', timezone: 'CST-8', label: '中国标准时间 (Asia/Shanghai · UTC+8)' },
 { zonename: 'Asia/Hong_Kong', timezone: 'HKT-8', label: '中国香港 (Asia/Hong_Kong · UTC+8)' },
@@ -437,8 +428,6 @@ soc_temp_millic: genRes?.soc_temp_millic,
 heyang_nand_read_only_guard: Boolean(genRes?.heyang_nand_read_only_guard || ota.heyang_read_only_guard),
 ...(overlay || {}),
 };
-const ovState = ctx.store.getState()?.overview || null;
-const home = ovState?.home || null;
 const versionLabel = fmtVersionLabel(ota.current_version);
 const memTotalBytes = ota.mem_total_bytes || (general.mem_total_kib ? general.mem_total_kib * 1024 : 0);
 const memAvailBytes = ota.mem_available_bytes || (general.mem_available_kib ? general.mem_available_kib * 1024 : 0);
@@ -499,16 +488,34 @@ checkUpdateBtn.disabled = false;
 checkUpdateBtn.textContent = '检查系统更新';
 }
 });
+const brandMark = h(
+'div',
+{
+'aria-hidden': 'true',
+style: {
+width: '48px',
+height: '48px',
+borderRadius: '14px',
+background: 'linear-gradient(135deg, var(--blue) 0%, #0284c7 100%)',
+color: '#ffffff',
+display: 'grid',
+placeItems: 'center',
+flex: 'none',
+boxShadow: '0 6px 16px -6px rgba(20, 100, 247, 0.45)',
+fontWeight: 780,
+fontSize: '20px',
+letterSpacing: '-0.6px',
+},
+},
+'F'
+);
 const heroCard = renderCard(
 null,
 h('div', { class: 'stack', style: { gap: '14px' } },
-h('div', { class: 'hero-showcase' },
-renderGatewayHeroSvg({
-ponUp: Boolean(home && home.pon?.state_num === 5),
-wifi7Active: Boolean(ovState?.wifi7_live?.mlo?.active),
-ports: home?.ports || [],
-}),
-h('div', { class: 'stack', style: { gap: '10px' } },
+h('div', { class: 'spread', style: { gap: '16px', alignItems: 'center' } },
+h('div', { class: 'row', style: { gap: '14px', flexWrap: 'nowrap', minWidth: 0 } },
+brandMark,
+h('div', { class: 'stack', style: { gap: '5px', minWidth: 0 } },
 h('div', { class: 'row', style: { gap: '8px' } },
 h('h2', { style: { fontSize: '20px', fontWeight: 720, letterSpacing: '-0.4px' } }, ota.board_label || ota.board_id || ctx.board?.model || '路由器设备'),
 renderBadge('info', versionLabel),
@@ -516,11 +523,12 @@ renderBadge(ota.boot_confirmed ? 'ok' : 'warn', ota.boot_confirmed ? '引导已�
 ),
 h('div', { style: { fontSize: '13.5px', color: 'var(--ink-2)' } },
 `主机名 ${general.hostname} · 时区 ${general.zonename} (${general.timezone}) · ${ota.layout_description || fmtFlashTopology(ota.flash_topology)}`
+)
+)
 ),
-h('div', { class: 'row', style: { marginTop: '4px' } },
+h('div', { class: 'row', style: { gap: '8px', flex: 'none' } },
 checkUpdateBtn,
 generalBtn
-)
 )
 ),
 updateBannerHost
@@ -1584,12 +1592,9 @@ const norm = subRoute === 'artifacts' ? 'backup'
 : subRoute === 'setup' ? 'setup'
 : subRoute === 'general' || subRoute === 'ledger' || subRoute === 'extensions' || subRoute === 'packages' ? 'ota'
 : subRoute;
-const active = TABS.some((t) => t.id === norm) ? norm : 'ota';
-const wrap = h('div', { class: 'stack' });
+const active = VALID_SUBVIEWS.has(norm) ? norm : 'ota';
 const host = h('div', { class: 'stack' });
 const stateRef = { serviceKeyword: '', serviceScope: 'all' };
-wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`system/${id}`)));
-wrap.appendChild(host);
 async function paint() {
 clearNode(host);
 try {
@@ -1604,5 +1609,5 @@ host.appendChild(renderAlert('danger', '加载失败', String(err?.message || er
 }
 }
 await paint();
-return wrap;
+return host;
 }

@@ -8,14 +8,9 @@ renderBadge,
 renderCard,
 renderSectionHeader,
 renderStatTile,
-renderTabs,
 } from '../../lib/ui-kit.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let svgUid = 0;
-const TABS = [
-{ id: 'hwdiag', label: '硬件引擎诊断' },
-{ id: 'blackbox', label: '17 分钟运行黑匣子' },
-];
 const ANOMALY_BITS = [
 [1 << 0, 'PPU 队列丢包'],
 [1 << 1, 'ZCAM 同步错'],
@@ -28,8 +23,22 @@ const ANOMALY_BITS = [
 [1 << 8, '加密回退'],
 [1 << 9, '计数器重置'],
 ];
-const SUB_CELL_STYLE = { padding: '8px 10px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' };
-const SOFT_PANEL_STYLE = { padding: '14px 16px', borderRadius: '14px', background: 'var(--soft)', border: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: '10px' };
+const STYLE_CARD_H3 = { fontSize: '15px', fontWeight: 650, lineHeight: 1.4 };
+const STYLE_SUB_TITLE = { fontSize: '15px', fontWeight: 650, color: 'var(--ink)', lineHeight: 1.4 };
+const STYLE_KPI_NUM = { fontSize: '23px', fontWeight: 700, letterSpacing: '-0.4px', lineHeight: 1.2, color: 'var(--ink)' };
+const STYLE_BODY = { fontSize: '13.5px', lineHeight: 1.6, color: 'var(--ink-2)' };
+const STYLE_SUB = { fontSize: '12.5px', lineHeight: 1.5, color: 'var(--muted)' };
+const STYLE_KV_LIST = { fontSize: '13.5px', lineHeight: 1.6, gap: '10px 16px', gridTemplateColumns: '168px 1fr' };
+const STYLE_SUB_CELL = { padding: '10px 12px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' };
+const STYLE_SOFT_PANEL = {
+padding: '16px 18px',
+borderRadius: '14px',
+background: 'var(--soft)',
+border: '1px solid var(--line)',
+display: 'flex',
+flexDirection: 'column',
+gap: '12px',
+};
 function sEl(tag, attrs = {}, ...children) {
 const el = document.createElementNS(SVG_NS, tag);
 for (const [k, v] of Object.entries(attrs)) {
@@ -81,6 +90,10 @@ const r = s % 60;
 if (m === 0) return `${r} 秒`;
 return r > 0 ? `${m} 分 ${r} 秒` : `${m} 分钟`;
 }
+function parseHtWidthMhz(htmode) {
+const m = String(htmode || '').trim().match(/(\d{2,3})$/);
+return m ? Number(m[1]) : null;
+}
 function tempMeta(val) {
 if (val === null || val === undefined || Number.isNaN(Number(val))) {
 return { tone: 'muted', label: '未采集', color: 'var(--border-strong)', pct: 0 };
@@ -129,9 +142,9 @@ h('div', { style: { width: `${clamped > 0 ? Math.max(2, clamped) : 0}%`, height:
 function renderMiniCell(label, value) {
 return h(
 'div',
-{ style: SUB_CELL_STYLE },
-h('div', { style: { fontSize: '11.5px', color: 'var(--muted)' } }, label),
-h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: 650, marginTop: '2px' } }, value)
+{ style: STYLE_SUB_CELL },
+h('div', { style: STYLE_SUB }, label),
+h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: 650, lineHeight: 1.5, marginTop: '3px', color: 'var(--ink)' } }, value)
 );
 }
 function frameCpuPct(f) {
@@ -154,7 +167,64 @@ const d = new Date();
 const p = (x) => String(x).padStart(2, '0');
 return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
-function buildHwDiagContent(diag, ov, onRefresh) {
+function isWirelessClient(c) {
+if (!c || c.online === false) return false;
+return (
+c.access_type === 'wireless' ||
+c.kind === 'wireless' ||
+c.access === 'MLO' ||
+Boolean(c.wifi_standard) ||
+c.signal_dbm != null
+);
+}
+function resolveBandTelemetry(band, radio, mloInfo, mloEnabledFlag) {
+const liveCh = pickPos(band?.channel);
+const radioChRaw = String(radio?.active_channel ?? radio?.channel ?? '').trim();
+let chTxt = '信道未采集';
+if (liveCh !== null) {
+chTxt = `信道 ${liveCh}`;
+} else if (radioChRaw) {
+if (radioChRaw.toLowerCase() === 'auto') chTxt = '自动信道 (auto)';
+else if (/^\d+$/.test(radioChRaw) && Number(radioChRaw) > 0) chTxt = `信道 ${radioChRaw}`;
+else chTxt = `信道 ${radioChRaw}`;
+}
+const liveBw = pickPos(band?.width_mhz, radio?.active_width_mhz);
+const htmode = String(radio?.htmode || '').trim();
+const cfgBw = parseHtWidthMhz(htmode);
+let bwTxt = '频宽未采集';
+if (liveBw !== null) {
+bwTxt = `${liveBw} MHz`;
+} else if (cfgBw !== null) {
+bwTxt = `${cfgBw} MHz (${htmode})`;
+} else if (htmode) {
+bwTxt = htmode;
+}
+let mldTxt = '';
+if (band?.mld === true) {
+mldTxt = 'MLD';
+} else if (radio?.disabled === true) {
+mldTxt = '射频已停用';
+} else if (mloEnabledFlag || mloInfo?.configured) {
+if (mloInfo?.active === true) mldTxt = 'MLD';
+else if (liveCh === null) mldTxt = 'MLD 链路待就绪';
+else if (radio?.mlo_capable) mldTxt = 'MLD';
+}
+const enabled =
+band?.en === true
+? true
+: band?.en === false
+? false
+: radio?.disabled === true
+? false
+: null;
+return {
+enabled,
+pkts: pickNum(band?.hw_free, radio?.woe_hw_free),
+batches: pickNum(band?.batches, radio?.woe_batches),
+summary: [chTxt, bwTxt, mldTxt].filter(Boolean).join(' · '),
+};
+}
+function buildHwDiagContent(diag, ov, radiosData, clientsData, onRefresh) {
 const home = ov?.home || {};
 const npuLive = ov?.npu_live || {};
 const offload = npuLive.offload || {};
@@ -166,6 +236,7 @@ const homeThermal = home.thermal || {};
 const homeNpu = home.npu || {};
 const homeWifi = home.wifi || {};
 const homePon = home.pon || {};
+const homeClients = home.clients || {};
 const ddrMb = pickPos(offload.ddr_mb, 16);
 const ageDepth = pickPos(offload.age_depth, 131072);
 const ikeyDepth = pickPos(offload.ikey_depth, null);
@@ -233,14 +304,24 @@ const mcastOn = offload.mcast_offload ?? homeNpu.mcast_offload;
 const mcastGroups = pickNum(offload.mcast_active_groups, homeNpu.mcast_active_groups);
 const tcfPoolMib = pickNum(diag.tcf_pool_mib, 18);
 const bands = Array.isArray(wifiLive.bands) ? wifiLive.bands : [];
-const band24 = bands[0] || {};
-const band5 = bands[1] || {};
+const radioList = Array.isArray(radiosData?.radios) ? radiosData.radios : [];
+const radio24 = radioList.find((r) => String(r?.band || '').toLowerCase().includes('2') || r?.name === 'radio0') || null;
+const radio5 = radioList.find((r) => String(r?.band || '').toLowerCase().includes('5') || r?.name === 'radio1') || null;
+const mloInfo = ov?.wifi7_live?.mlo || radiosData?.wifi7_live?.mlo || {};
+const mloEnabledFlag = Boolean(radiosData?.mlo_enabled || mloInfo?.configured);
+const b24 = resolveBandTelemetry(bands[0] || {}, radio24, mloInfo, mloEnabledFlag);
+const b5 = resolveBandTelemetry(bands[1] || {}, radio5, mloInfo, mloEnabledFlag);
 const woeEnabled = wifiLive.woe_enabled ?? homeWifi.woe_enabled;
-const woe24Pkts = pickNum(band24.hw_free);
-const woe5Pkts = pickNum(band5.hw_free);
-const woeTotalPkts = woe24Pkts != null || woe5Pkts != null ? (woe24Pkts || 0) + (woe5Pkts || 0) : null;
-const wifiStas = pickNum(wifiLive.stas, homeWifi.stas, 0);
+const woeTotalPkts = b24.pkts != null || b5.pkts != null ? (b24.pkts || 0) + (b5.pkts || 0) : null;
 const wifiPeers = wifiLive.peers || null;
+const clientList = Array.isArray(clientsData?.clients) ? clientsData.clients : null;
+const apiWirelessCount = clientList ? clientList.filter(isWirelessClient).length : null;
+const homeWirelessCount = pickNum(homeClients.wireless);
+const woeActiveStas = pickNum(wifiLive.stas, homeWifi.stas);
+const wirelessClientsCount =
+apiWirelessCount !== null && homeWirelessCount !== null
+? Math.max(apiWirelessCount, homeWirelessCount)
+: pickNum(apiWirelessCount, homeWirelessCount, woeActiveStas, 0);
 const modelName = home.device?.model || diag.board_id?.toUpperCase() || 'ZX279133 平台';
 let topTone = 'ok';
 let topText = 'NPU 数据面正常';
@@ -298,79 +379,79 @@ renderAlert(
 }
 const ddrPanel = h(
 'div',
-{ style: { ...SOFT_PANEL_STYLE, border: '1px solid var(--hl-border)', padding: '16px 18px', gap: '12px' } },
+{ style: { ...STYLE_SOFT_PANEL, border: '1px solid var(--hl-border)' } },
 h(
 'div',
 { class: 'spread' },
 h('div', null,
-h('div', { style: { fontSize: '14.5px', fontWeight: 680, color: 'var(--ink)' } }, 'NPU DDR 硬件流表（主转发流表）'),
-h('div', { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '2px' } }, `外部独立 ${ddrMb} MiB DDR 硬件老化表 (age_depth=${fmtInt(ageDepth)})`)
+h('div', { style: STYLE_SUB_TITLE }, 'NPU DDR 硬件流表（主转发流表）'),
+h('div', { style: { ...STYLE_SUB, marginTop: '3px' } }, `外部独立 ${ddrMb} MiB DDR 硬件老化表 (age_depth=${fmtInt(ageDepth)})`)
 ),
 renderBadge('info', `${ddrMb} MiB DDR`)
 ),
 h(
 'div',
 { class: 'spread', style: { alignItems: 'baseline' } },
-h('div', { class: 'mono', style: { fontSize: '26px', fontWeight: 720, letterSpacing: '-0.6px', color: 'var(--ink)' } },
+h('div', { class: 'mono', style: STYLE_KPI_NUM },
 fmtInt(hwFlows),
-h('span', { style: { fontSize: '14px', fontWeight: 500, color: 'var(--muted)', marginLeft: '6px' } }, `/ ${fmtInt(ageDepth)} 条`)
+h('span', { style: { fontSize: '13.5px', fontWeight: 500, color: 'var(--muted)', marginLeft: '6px' } }, `/ ${fmtInt(ageDepth)} 条`)
 ),
-h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--blue)' } }, `已用 ${ddrUsagePct > 0 && ddrUsagePct < 0.01 ? '<0.01' : ddrUsagePct.toFixed(2)}%`)
+h('span', { class: 'mono', style: { fontSize: '13.5px', fontWeight: 600, color: 'var(--blue)' } }, `已用 ${ddrUsagePct > 0 && ddrUsagePct < 0.01 ? '<0.01' : ddrUsagePct.toFixed(2)}%`)
 ),
 renderProgressBar(ddrUsagePct, 'var(--blue)', 9),
 h(
 'div',
-{ class: 'grid-3', style: { gap: '8px' } },
+{ class: 'grid-3', style: { gap: '10px' } },
 renderMiniCell('老化表容量', fmtInt(ageDepth)),
 renderMiniCell('索引 / 统计深度', `${ikeyDepth ? fmtInt(ikeyDepth) : '--'} / ${statDepth ? fmtInt(statDepth) : '--'}`),
 renderMiniCell('连接硬解占比', hwRatio.text)
 ),
 h(
 'div',
-{ style: { fontSize: '12px', color: 'var(--ink-2)', lineHeight: 1.55 } },
+{ style: STYLE_BODY },
 `主硬件转发流表驻留于 ${ddrMb} MiB 专用 DDR，可承载多达 ${fmtInt(ageDepth)} 条并发 NAT/路由硬件加速流` +
 `${seddrMb ? `（SE-DDR ${seddrMb} MiB${plcrBuckets ? ` · PLCR 限速桶 ${fmtInt(plcrBuckets)}` : ''}）` : ''}。`
 )
 );
 const zcamPanel = h(
 'div',
-{ style: { ...SOFT_PANEL_STYLE, border: '1px solid var(--mint-border)', padding: '16px 18px', gap: '12px' } },
+{ style: { ...STYLE_SOFT_PANEL, border: '1px solid var(--mint-border)' } },
 h(
 'div',
 { class: 'spread' },
 h('div', null,
-h('div', { style: { fontSize: '14.5px', fontWeight: 680, color: 'var(--ink)' } }, '片上 ZCAM 查找表（高速物理槽位）'),
-h('div', { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '2px' } }, `ZX279133 片内硬件 CAM 规则/热点槽位（固定 ${fmtInt(zcamCap)} 槽）`)
+h('div', { style: STYLE_SUB_TITLE }, '片上 ZCAM 查找表（高速物理槽位）'),
+h('div', { style: { ...STYLE_SUB, marginTop: '3px' } }, `ZX279133 片内硬件 CAM 规则/热点槽位（固定 ${fmtInt(zcamCap)} 槽）`)
 ),
 renderBadge(zcamReady === false ? 'warn' : 'ok', zcamReady === false ? '未就绪' : '片上高速 CAM')
 ),
 h(
 'div',
 { class: 'spread', style: { alignItems: 'baseline' } },
-h('div', { class: 'mono', style: { fontSize: '26px', fontWeight: 720, letterSpacing: '-0.6px', color: 'var(--ink)' } },
+h('div', { class: 'mono', style: STYLE_KPI_NUM },
 fmtInt(zcamUsed),
-h('span', { style: { fontSize: '14px', fontWeight: 500, color: 'var(--muted)', marginLeft: '6px' } }, `/ ${fmtInt(zcamCap)} 物理槽位`)
+h('span', { style: { fontSize: '13.5px', fontWeight: 500, color: 'var(--muted)', marginLeft: '6px' } }, `/ ${fmtInt(zcamCap)} 物理槽位`)
 ),
-h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: 600, color: zcamPct >= 85 ? 'var(--amber)' : 'var(--green)' } }, `占用 ${zcamPct.toFixed(1)}%`)
+h('span', { class: 'mono', style: { fontSize: '13.5px', fontWeight: 600, color: zcamPct >= 85 ? 'var(--amber)' : 'var(--green)' } }, `占用 ${zcamPct.toFixed(1)}%`)
 ),
 renderProgressBar(zcamPct, zcamPct >= 85 ? 'var(--amber-dot)' : 'var(--green-dot)', 9),
 h(
 'div',
-{ class: 'grid-3', style: { gap: '8px' } },
+{ class: 'grid-3', style: { gap: '10px' } },
 renderMiniCell('无线 WOE 槽位', wifiLive.zcam != null ? fmtInt(wifiLive.zcam) : '--'),
 renderMiniCell('硬件限速槽位', `${fmtInt(rateSlotsUsed)} / ${fmtInt(rateSlotsMax)}`),
 renderMiniCell('TCF 专用池', `${tcfPoolMib} MiB`)
 ),
 h(
 'div',
-{ style: { fontSize: '12px', color: 'var(--ink-2)', lineHeight: 1.55 } },
+{ style: STYLE_BODY },
 `ZCAM 仅负责芯片内部高速分类、热点命中与策略匹配（${fmtInt(zcamCap)} 物理槽位），并非系统最大流表上限；海量并发连接由左侧 ${fmtInt(ageDepth)} 容量的 DDR 硬件流表承载。`
 )
 );
 root.appendChild(
 renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, 'NPU 分层流表架构：DDR 硬件流表 vs 片上 ZCAM 查找表'),
+h('h3', { style: STYLE_CARD_H3 }, 'NPU 分层流表架构：DDR 硬件流表 vs 片上 ZCAM 查找表'),
 h('div', { class: 'row' }, renderBadge('info', `活跃硬流 ${fmtInt(hwFlows)}`), renderBadge('ok', `ZCAM ${fmtInt(zcamUsed)}/${fmtInt(zcamCap)}`))
 ),
 h('div', { class: 'grid-2' }, ddrPanel, zcamPanel)
@@ -381,23 +462,23 @@ const val = pct != null ? Math.round(pct) : null;
 const barColor = val != null && val >= 85 ? 'var(--red-dot)' : val != null && val >= 65 ? 'var(--amber-dot)' : 'var(--blue)';
 return h(
 'div',
-{ class: 'core-pill' },
-h('div', { class: 'core-pill-top' },
-h('span', null, `${name} · `, h('span', { class: 'mono', style: { color: 'var(--blue)' } }, `${mhz} MHz`)),
-h('strong', { class: 'mono' }, val != null ? `${val}%` : '--')
+{ class: 'core-pill', style: { padding: '12px 14px' } },
+h('div', { class: 'core-pill-top', style: { marginBottom: '8px' } },
+h('span', { style: { fontSize: '13.5px', fontWeight: 600 } }, `${name} · `, h('span', { class: 'mono', style: { color: 'var(--blue)' } }, `${mhz} MHz`)),
+h('strong', { class: 'mono', style: { fontSize: '15px', fontWeight: 700 } }, val != null ? `${val}%` : '--')
 ),
 renderProgressBar(val ?? 0, barColor, 7)
 );
 };
 const cpuCard = renderCard(
-h('div', { class: 'spread', style: { width: '100%' } }, h('h3', null, '双核处理器频率与负载'), renderBadge('info', `OPP 最高 ${oppMaxMhz} MHz`)),
+h('div', { class: 'spread', style: { width: '100%' } }, h('h3', { style: STYLE_CARD_H3 }, '双核处理器频率与负载'), renderBadge('info', `OPP 最高 ${oppMaxMhz} MHz`)),
 h(
 'div',
-{ class: 'stack', style: { gap: '14px' } },
-h('div', { class: 'dual-core-grid', style: { marginBottom: 0 } }, renderCoreTile('CPU0 (A53)', cpu0Mhz, cpu0Pct), renderCoreTile('CPU1 (A53)', cpu1Mhz, cpu1Pct)),
+{ class: 'stack', style: { gap: '16px' } },
+h('div', { class: 'dual-core-grid', style: { marginBottom: 0, gap: '12px' } }, renderCoreTile('CPU0 (A53)', cpu0Mhz, cpu0Pct), renderCoreTile('CPU1 (A53)', cpu1Mhz, cpu1Pct)),
 h(
 'dl',
-{ class: 'kv-list' },
+{ class: 'kv-list', style: STYLE_KV_LIST },
 h('dt', null, '总体占用 / 中断'),
 h('dd', { class: 'mono' }, `总计 ${cpuTotalPct != null ? `${cpuTotalPct}%` : '--'} · 软中断 ${cpuSirqPct != null ? `${cpuSirqPct}%` : '--'} · 硬中断 ${cpuIrqPct != null ? `${cpuIrqPct}%` : '--'}`),
 h('dt', null, '调频策略与范围'),
@@ -420,12 +501,12 @@ const overallTempMeta = tempMeta(maxTemp);
 const ponOpt = opticalMeta(homePon.rx_dbm);
 const thermalCard = renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, '4 路芯片温度监测'),
+h('h3', { style: STYLE_CARD_H3 }, '4 路芯片温度监测'),
 renderBadge(overallTempMeta.tone, maxTemp != null ? `峰值 ${maxTemp.toFixed(1)} °C · ${overallTempMeta.label}` : '等待传感器')
 ),
 h(
 'div',
-{ class: 'stack', style: { gap: '14px' } },
+{ class: 'stack', style: { gap: '16px' } },
 h(
 'div',
 { class: 'thermal-strip', style: { marginTop: 0, paddingTop: 0, borderTop: 0 } },
@@ -435,16 +516,21 @@ const numColor = it.val != null && it.val >= 80 ? 'var(--red)' : it.val != null 
 return h(
 'div',
 { class: 'thermal-cell', style: { padding: '6px 8px' } },
-h('strong', { class: 'mono', style: { color: numColor } }, it.val != null ? it.val.toFixed(1) : '--', h('small', null, '°C')),
-h('span', { style: { display: 'block', fontWeight: 600, color: 'var(--ink-2)', marginTop: '2px' } }, it.name),
-h('span', { style: { display: 'block', fontSize: '11px', color: 'var(--sub)' } }, it.sub),
-h('div', { style: { marginTop: '8px', padding: '0 6px' } }, renderProgressBar(meta.pct, meta.color, 5))
+h(
+'strong',
+{ class: 'mono', style: { ...STYLE_KPI_NUM, color: numColor, display: 'block' } },
+it.val != null ? it.val.toFixed(1) : '--',
+h('small', { style: { fontSize: '12.5px', fontWeight: 500, color: 'var(--muted)', marginLeft: '2px' } }, '°C')
+),
+h('span', { style: { display: 'block', fontSize: '13.5px', fontWeight: 600, color: 'var(--ink-2)', marginTop: '4px' } }, it.name),
+h('span', { style: { ...STYLE_SUB, display: 'block', marginTop: '2px' } }, it.sub),
+h('div', { style: { marginTop: '10px', padding: '0 6px' } }, renderProgressBar(meta.pct, meta.color, 6))
 );
 })
 ),
 h(
 'div',
-{ class: 'switch-row', style: { fontSize: '12.5px' } },
+{ class: 'switch-row', style: { fontSize: '13.5px', lineHeight: 1.6 } },
 h('span', { style: { color: 'var(--muted)' } },
 '光口实测功率：',
 h('strong', { class: 'mono', style: { color: 'var(--ink)' } }, `RX ${ponOpt.text}`),
@@ -455,60 +541,60 @@ renderBadge(ponOpt.tone, ponOpt.label)
 )
 );
 root.appendChild(h('div', { class: 'grid-2' }, cpuCard, thermalCard));
-const renderBandBox = (label, band, accentColor) => {
-const enabled = band.en;
-const pkts = pickNum(band.hw_free);
-const batches = pickNum(band.batches);
-const ch = band.channel != null ? `信道 ${band.channel}` : '信道 --';
-const bw = band.width_mhz ? `${band.width_mhz} MHz` : '--';
-return h(
+const renderBandBox = (label, info, accentColor) =>
+h(
 'div',
-{ style: { ...SOFT_PANEL_STYLE, padding: '13px 15px', gap: '8px' } },
-h('div', { class: 'spread' },
-h('strong', { style: { fontSize: '14px', color: 'var(--ink)' } }, label),
-renderBadge(enabled === true ? 'ok' : 'muted', enabled === true ? 'WOE 硬解开启' : enabled === false ? '未启用' : '未采集')
+{ style: STYLE_SOFT_PANEL },
+h('div', { class: 'spread', style: { alignItems: 'center' } },
+h('strong', { style: STYLE_SUB_TITLE }, label),
+renderBadge(info.enabled === true ? 'ok' : 'muted', info.enabled === true ? 'WOE 硬解开启' : info.enabled === false ? '未启用' : '未采集')
 ),
-h('div', { class: 'spread', style: { alignItems: 'baseline' } },
-h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '硬件卸载包数 (hw_free)'),
-h('span', { class: 'mono', style: { fontSize: '19px', fontWeight: 700, color: accentColor } }, fmtPkts(pkts))
+h('div', { class: 'spread', style: { alignItems: 'baseline', gap: '16px' } },
+h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+h('span', { style: STYLE_SUB }, '硬件卸载包数 (hw_free)'),
+h('span', { class: 'mono', style: { fontSize: '13.5px', lineHeight: 1.5, color: 'var(--ink-2)' } }, info.summary)
 ),
-h('div', { class: 'spread', style: { fontSize: '12px', color: 'var(--muted)' } },
-h('span', { class: 'mono' }, `${ch} · ${bw}${band.mld ? ' · MLD' : ''}`),
-h('span', { class: 'mono' }, `累计 ${fmtInt(pkts)} 包 · ${fmtInt(batches)} 批`)
+h('div', { style: { textAlign: 'right' } },
+h('div', { class: 'mono', style: { fontSize: '22px', fontWeight: 700, lineHeight: 1.2, color: accentColor } }, fmtPkts(info.pkts)),
+h('div', { class: 'mono', style: { ...STYLE_SUB, marginTop: '3px' } }, `累计 ${fmtInt(info.pkts)} 包 · ${fmtInt(info.batches)} 批`)
+)
 )
 );
-};
 const woeCard = renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, 'WOE 无线硬件卸载（2.4G / 5G）'),
+h('h3', { style: STYLE_CARD_H3 }, 'WOE 无线硬件卸载（2.4G / 5G）'),
 h('div', { class: 'row' },
 renderBadge(woeEnabled === true ? 'ok' : 'muted', woeEnabled === true ? 'WOE 已激活' : woeEnabled === false ? 'WOE 关闭' : '待采集'),
-renderBadge('info', `无线终端 ${fmtInt(wifiStas)} 台`)
+renderBadge('info', `无线终端 ${fmtInt(wirelessClientsCount)} 台`)
 )
 ),
 h(
 'div',
 { class: 'stack', style: { gap: '12px' } },
-renderBandBox('2.4 GHz 射频卸载引擎', band24, 'var(--blue)'),
-renderBandBox('5 GHz 射频卸载引擎', band5, 'var(--green)'),
-h('div', { class: 'switch-row', style: { fontSize: '12.5px' } },
-h('span', { style: { color: 'var(--muted)' } }, '双频 WOE 硬件卸载总计'),
+renderBandBox('2.4 GHz 射频卸载引擎', b24, 'var(--blue)'),
+renderBandBox('5 GHz 射频卸载引擎', b5, 'var(--green)'),
+h('div', { class: 'switch-row', style: { fontSize: '13.5px', lineHeight: 1.6 } },
+h('span', { style: { color: 'var(--muted)' } },
+woeActiveStas != null && woeActiveStas !== wirelessClientsCount
+? `双频 WOE 硬件卸载总计（硬解活跃 ${fmtInt(woeActiveStas)} 台）`
+: '双频 WOE 硬件卸载总计'
+),
 h('strong', { class: 'mono', style: { color: 'var(--ink)' } }, woeTotalPkts != null ? `${fmtInt(woeTotalPkts)} 包 (${fmtPkts(woeTotalPkts)})` : '--')
 ),
 wifiPeers
-? h('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
+? h('div', { style: STYLE_SUB },
 `分组硬解：MLO 并发 ${fmtInt(wifiPeers.mlo?.hw_free ?? 0)} 包 · MLD 单链 ${fmtInt(wifiPeers.mld_single?.hw_free ?? 0)} 包 · 常规终端 ${fmtInt(wifiPeers.ordinary?.hw_free ?? 0)} 包`)
 : null
 )
 );
 const featureCard = renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, 'ZX279201 10G 芯片与引擎特性'),
+h('h3', { style: STYLE_CARD_H3 }, 'ZX279201 10G 芯片与引擎特性'),
 renderBadge(zx10gLink === true ? 'ok' : 'muted', zx10gLink === true ? 'ZX279201 10G 锁定' : 'ZX279201 待机')
 ),
 h(
 'dl',
-{ class: 'kv-list' },
+{ class: 'kv-list', style: STYLE_KV_LIST },
 h('dt', null, '10G 伴侣芯片 ZX279201'),
 h('dd', { class: 'row', style: { gap: '6px' } },
 renderBadge(zxReady === true ? 'ok' : 'muted', zxReady === true ? '芯片就绪' : zxReady === false ? '未就绪' : '未采集'),
@@ -535,16 +621,16 @@ renderBadge(espIpv6 === true ? 'info' : 'muted', espIpv6 === true ? 'IPv6 开启
 diag.sec_debugfs_present === true ? renderBadge('ok', 'SEC 硬加在线') : null
 ),
 h('dt', null, 'TCP 拥塞控制'),
-h('dd', { class: 'row', style: { gap: '6px' } },
+h('dd', { class: 'row', style: { gap: '8px' } },
 renderBadge(tcpCc.toLowerCase() === 'bbr' ? 'ok' : tcpCc ? 'info' : 'muted', tcpCc ? tcpCc.toUpperCase() : '未采集'),
-offload.tcp_available ? h('span', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--muted)' } }, `可选：${offload.tcp_available}`) : null
+offload.tcp_available ? h('span', { class: 'mono', style: STYLE_SUB }, `可选：${offload.tcp_available}`) : null
 ),
 h('dt', null, '硬件 QoS / 组播硬解'),
 h('dd', { class: 'mono' }, `QoS ${offload.qos_enabled ? '开启' : '关闭'} · 组播 ${mcastOn ? `开启 (${fmtInt(mcastGroups ?? 0)} 组)` : '关闭'} · L2 桥接 ${offload.l2br_armed ? '已启用' : '常规'}`),
 h('dt', null, 'NPU 错误计数'),
 h('dd', { class: 'row', style: { gap: '8px' } },
 renderBadge(npuErrors === 0 ? 'ok' : 'danger', `${fmtInt(npuErrors)} 次`),
-h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `待同步队列 ${fmtInt(npuPending)}`)
+h('span', { class: 'mono', style: STYLE_SUB }, `待同步队列 ${fmtInt(npuPending)}`)
 )
 )
 );
@@ -554,23 +640,31 @@ return root;
 async function renderHwDiagTab(ctx) {
 const container = h('div', { class: 'stack' });
 async function load() {
-const [diag, ov] = await Promise.all([
+const [diag, ov, radiosData, clientsData] = await Promise.all([
 ctx.api.get('/api/v2/lab/hwdiag').catch(() => ({})),
 ctx.api.get('/api/v2/overview').catch(() => ({})),
+ctx.api.get('/api/v2/wireless/radios').catch(() => ({})),
+ctx.api.get('/api/v2/clients/list').catch(() => ({})),
 ]);
 if (ov && typeof ov === 'object' && Object.keys(ov).length > 0 && ctx.store?.setState) {
 ctx.store.setState({ overview: ov });
 }
 clearNode(container);
 container.appendChild(
-buildHwDiagContent(diag || {}, ov || ctx.store?.getState?.()?.overview || {}, async () => {
+buildHwDiagContent(
+diag || {},
+ov || ctx.store?.getState?.()?.overview || {},
+radiosData || {},
+clientsData || {},
+async () => {
 try {
 await load();
 ctx.store?.toast?.('硬件引擎遥测已更新', 'ok', 2200);
 } catch (err) {
 ctx.store?.toast?.(`刷新失败：${err?.message || err}`, 'danger');
 }
-})
+}
+)
 );
 }
 await load();
@@ -677,10 +771,10 @@ const guide = sEl('line', { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stro
 svgChildren.push(guide);
 for (const ad of activeDots) svgChildren.push(ad.dot);
 if (!hasData) {
-svgChildren.push(sEl('text', { x: W / 2, y: H / 2 + 4, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 12 }, '当前缓冲帧未采集该项指标'));
+svgChildren.push(sEl('text', { x: W / 2, y: H / 2 + 4, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 12.5 }, '当前缓冲帧未采集该项指标'));
 }
 const svg = sEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', style: 'width:100%;height:104px;display:block;' }, ...svgChildren);
-const readoutEl = h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: 650, color: 'var(--ink)' } }, '--');
+const readoutEl = h('span', { class: 'mono', style: { fontSize: '13.5px', fontWeight: 650, color: 'var(--ink)' } }, '--');
 const chartBox = h(
 'div',
 { style: { position: 'relative', cursor: n > 1 ? 'crosshair' : 'default', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)', padding: '4px 6px' } },
@@ -705,18 +799,18 @@ chartBox.addEventListener('mousemove', (ev) => { if (dragging) pickFromPointer(e
 chartBox.addEventListener('click', pickFromPointer);
 }
 const legendNodes = extracted.map((s) =>
-h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: 'var(--muted)' } },
-h('i', { style: { width: '9px', height: '3px', borderRadius: '2px', background: s.color, display: 'inline-block' } }),
+h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', color: 'var(--muted)' } },
+h('i', { style: { width: '10px', height: '3px', borderRadius: '2px', background: s.color, display: 'inline-block' } }),
 s.label
 )
 );
 const rangeTxt = hasData ? `${yMin.toFixed(unit === 'dBm' ? 1 : 0)} ~ ${yMax.toFixed(unit === 'dBm' ? 1 : 0)}${unit ? ` ${unit}` : ''}` : '无有效样本';
 const cardEl = h(
 'div',
-{ style: { ...SOFT_PANEL_STYLE, padding: '13px 15px', gap: '8px' } },
-h('div', { class: 'spread' }, h('strong', { style: { fontSize: '13.5px', color: 'var(--ink)' } }, title), readoutEl),
+{ style: { ...STYLE_SOFT_PANEL, padding: '14px 16px', gap: '10px' } },
+h('div', { class: 'spread' }, h('strong', { style: STYLE_SUB_TITLE }, title), readoutEl),
 chartBox,
-h('div', { class: 'spread' }, h('div', { class: 'row', style: { gap: '10px' } }, ...legendNodes), h('span', { class: 'mono', style: { fontSize: '11px', color: 'var(--sub)' } }, rangeTxt))
+h('div', { class: 'spread' }, h('div', { class: 'row', style: { gap: '12px' } }, ...legendNodes), h('span', { class: 'mono', style: STYLE_SUB }, rangeTxt))
 );
 function setCursor(idx) {
 if (n === 0) return;
@@ -856,7 +950,7 @@ freeze.active ? 'warn' : 'ok',
 }
 if (frames.length === 0) {
 root.appendChild(
-renderCard('时间轴回看与趋势图', h('div', { class: 'empty-box' }, '黑匣子正在采集首批 1 Hz 采样帧，请稍候数秒后点击右上角「刷新」。'))
+renderCard(h('h3', { style: STYLE_CARD_H3 }, '时间轴回看与趋势图'), h('div', { class: 'empty-box' }, '黑匣子正在采集首批 1 Hz 采样帧，请稍候数秒后点击右上角「刷新」。'))
 );
 return root;
 }
@@ -865,9 +959,9 @@ const offsetBadgeEl = h('span', { class: 'badge badge-muted mono' });
 const tierSlotEl = h('span', null);
 const anomSlotEl = h('span', null);
 const makeFrameMetric = (label, tone) => {
-const valEl = h('div', { class: 'stat-value mono', style: { fontSize: '21px' } }, '--');
-const subEl = h('div', { class: 'stat-sub' }, '--');
-const tile = h('div', { class: `stat-tile stat-${tone}` }, h('div', { class: 'stat-label' }, label), valEl, subEl);
+const valEl = h('div', { class: 'stat-value mono', style: { fontSize: '22px', fontWeight: 700 } }, '--');
+const subEl = h('div', { class: 'stat-sub', style: { fontSize: '12.5px' } }, '--');
+const tile = h('div', { class: `stat-tile stat-${tone}` }, h('div', { class: 'stat-label', style: { fontSize: '12.5px' } }, label), valEl, subEl);
 return { tile, valEl, subEl };
 };
 const mCpu = makeFrameMetric('CPU 占用率', 'info');
@@ -877,7 +971,7 @@ const mHw = makeFrameMetric('硬件加速流', 'ok');
 const mOpt = makeFrameMetric('光功率状态', 'info');
 const extraMetaEl = h('div', {
 class: 'row',
-style: { gap: '14px', padding: '10px 14px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)', fontSize: '12.5px', color: 'var(--muted)' },
+style: { gap: '16px', padding: '12px 16px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)', fontSize: '13.5px', lineHeight: 1.6, color: 'var(--muted)' },
 });
 const slider = h('input', {
 type: 'range',
@@ -951,7 +1045,7 @@ onSelectIndex: (i) => selectIndex(i),
 }),
 ];
 const tableBodyEl = h('tbody');
-const tableCountEl = h('span', { style: { fontSize: '12px', color: 'var(--muted)' } });
+const tableCountEl = h('span', { style: STYLE_SUB });
 const modeCursorBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '游标附近');
 const modeLatestBtn = h('button', { type: 'button', class: 'btn btn-sm' }, '最新 30 帧');
 modeCursorBtn.addEventListener('click', () => {
@@ -991,7 +1085,7 @@ tableBodyEl.appendChild(
 h(
 'tr',
 { style: { cursor: 'pointer', background: isSelected ? 'var(--hl)' : null, fontWeight: isSelected ? 600 : null }, onClick: () => selectIndex(idx) },
-h('td', { class: 'mono' }, `#${f.seq ?? idx}`, isSelected ? h('span', { class: 'badge badge-info', style: { marginLeft: '6px', padding: '1px 7px', fontSize: '11px' } }, '当前') : null),
+h('td', { class: 'mono' }, `#${f.seq ?? idx}`, isSelected ? h('span', { class: 'badge badge-info', style: { marginLeft: '6px', padding: '1px 8px', fontSize: '12.5px' } }, '当前') : null),
 h('td', { class: 'mono' }, fmtClock(f.ts_sec)),
 h('td', null, tierBadge(f.sampling_tier)),
 h('td', { class: 'mono' }, cpu != null ? `${cpu.toFixed(1)}%` : '--'),
@@ -1073,7 +1167,7 @@ slider.addEventListener('change', () => selectIndex(Number(slider.value)));
 root.appendChild(
 renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, '时间轴回溯（拖动滑块回看任意 1 秒）'),
+h('h3', { style: STYLE_CARD_H3 }, '时间轴回溯（拖动滑块回看任意 1 秒）'),
 h('div', { class: 'row' }, cursorBadgeEl, offsetBadgeEl, tierSlotEl, anomSlotEl)
 ),
 h(
@@ -1081,13 +1175,13 @@ h(
 { class: 'stack', style: { gap: '14px' } },
 h(
 'div',
-{ style: { padding: '12px 16px', borderRadius: '14px', background: 'var(--soft)', border: '1px solid var(--line)' } },
+{ style: { padding: '14px 16px', borderRadius: '14px', background: 'var(--soft)', border: '1px solid var(--line)' } },
 h('div', { class: 'spread', style: { marginBottom: '6px' } },
-h('span', { style: { fontSize: '12.5px', color: 'var(--ink-2)', fontWeight: 560 } }, `拖动滑块或点击下方折线图精确定位（共 ${fmtInt(frames.length)} 秒记录）`),
+h('span', { style: { fontSize: '13.5px', color: 'var(--ink-2)', fontWeight: 560 } }, `拖动滑块或点击下方折线图精确定位（共 ${fmtInt(frames.length)} 秒记录）`),
 h('div', { class: 'row', style: { gap: '6px' } }, stepBtn('-10s', -10), stepBtn('-1s', -1), stepBtn('+1s', 1), stepBtn('+10s', 10), stepBtn('最新', 'latest'))
 ),
 slider,
-h('div', { class: 'spread mono', style: { fontSize: '11.5px', color: 'var(--muted)', marginTop: '2px' } },
+h('div', { class: 'spread mono', style: { ...STYLE_SUB, marginTop: '4px' } },
 h('span', null, `起点 #${firstFrame.seq} · ${fmtClock(firstFrame.ts_sec)}`),
 h('span', null, `中点 #${midFrame.seq} · ${fmtClock(midFrame.ts_sec)}`),
 h('span', null, `最新 #${lastFrame.seq} · ${fmtClock(lastFrame.ts_sec)}`)
@@ -1101,8 +1195,8 @@ extraMetaEl
 root.appendChild(
 renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, '迷你趋势折线图（与时间轴实时联动）'),
-h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, freezeIdx >= 0 ? '橙虚线为冻结触发点 · 点击曲线可联动跳转' : '点击或拖动曲线可联动跳转游标')
+h('h3', { style: STYLE_CARD_H3 }, '迷你趋势折线图（与时间轴实时联动）'),
+h('span', { style: STYLE_SUB }, freezeIdx >= 0 ? '橙虚线为冻结触发点 · 点击曲线可联动跳转' : '点击或拖动曲线可联动跳转游标')
 ),
 h('div', { class: 'grid-2' }, ...charts.map((c) => c.el))
 )
@@ -1110,7 +1204,7 @@ h('div', { class: 'grid-2' }, ...charts.map((c) => c.el))
 root.appendChild(
 renderCard(
 h('div', { class: 'spread', style: { width: '100%' } },
-h('h3', null, '采样帧明细表'),
+h('h3', { style: STYLE_CARD_H3 }, '采样帧明细表'),
 h('div', { class: 'row' }, tableCountEl, modeCursorBtn, modeLatestBtn)
 ),
 h(
@@ -1118,10 +1212,10 @@ h(
 { class: 'table-wrap' },
 h(
 'table',
-{ class: 'data-table' },
+{ class: 'data-table', style: { fontSize: '13.5px', lineHeight: 1.6 } },
 h('thead', null,
 h('tr', null,
-...['序号', '采样时间', '采集模式', 'CPU %', '可用内存', '总连接', '硬件加速流', 'ZCAM 槽位', '光功率 RX', '状态'].map((lbl) => h('th', null, lbl))
+...['序号', '采样时间', '采集模式', 'CPU %', '可用内存', '总连接', '硬件加速流', 'ZCAM 槽位', '光功率 RX', '状态'].map((lbl) => h('th', { style: { fontSize: '12.5px' } }, lbl))
 )
 ),
 tableBodyEl
@@ -1148,14 +1242,11 @@ return container;
 }
 export async function renderView(ctx, subRoute) {
 const active = subRoute === 'blackbox' ? 'blackbox' : 'hwdiag';
-const wrap = h('div', { class: 'stack' });
 const host = h('div', { class: 'stack' });
-wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`lab/${id}`)));
-wrap.appendChild(host);
 try {
 host.appendChild(active === 'blackbox' ? await renderBlackboxTab(ctx) : await renderHwDiagTab(ctx));
 } catch (err) {
 host.appendChild(renderAlert('danger', '加载失败', String(err?.message || err)));
 }
-return wrap;
+return host;
 }

@@ -13,12 +13,14 @@
 //!   `!cfg!(test) && sysroot.is_none() && crate::live_hw::is_live_openwrt(tx_state_dir)`
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::realtime_sec;
+use zwrt_txcfg::write_file_atomic;
 
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, parse_uci_file, write_board_header, UciSection,
@@ -29,6 +31,7 @@ use crate::http::{
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
+pub const SETUP_DONE_MARKER_PATH: &str = "/etc/ferro-setup.done";
 const MAX_MBPS: u64 = 10_000;
 const MIN_DOWN_MBPS: u64 = 10;
 const MIN_UP_MBPS: u64 = 5;
@@ -1317,6 +1320,36 @@ fn is_live_execution(sysroot: Option<&Path>, tx_state_dir: &Path) -> bool {
     !cfg!(test) && sysroot.is_none() && crate::live_hw::is_live_openwrt(tx_state_dir)
 }
 
+fn setup_done_path(sysroot: Option<&Path>) -> PathBuf {
+    resolve_in_sysroot(sysroot, SETUP_DONE_MARKER_PATH)
+}
+
+fn is_setup_completed(sysroot: Option<&Path>) -> bool {
+    setup_done_path(sysroot).is_file()
+}
+
+/// Atomically persist `/etc/ferro-setup.done` (under `sysroot` during isolated tests, or
+/// on real OpenWrt hardware when `is_live_execution` is true).
+fn mark_setup_completed(
+    sysroot: Option<&Path>,
+    tx_state_dir: &Path,
+    reason: &str,
+) -> Result<bool, String> {
+    if sysroot.is_none() && !is_live_execution(sysroot, tx_state_dir) {
+        return Ok(false);
+    }
+    let path = setup_done_path(sysroot);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建完成标记目录: {e}"))?;
+    }
+    let content = format!(
+        "completed=1\nreason={reason}\ntimestamp={}\n",
+        realtime_sec()
+    );
+    write_file_atomic(&path, &content)?;
+    Ok(true)
+}
+
 fn uci_set_live(key: &str, val: &str, sensitive: bool) -> Result<(), String> {
     let arg = format!("{key}={val}");
     let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout("uci", &["set", &arg], 3000)?;
@@ -1380,7 +1413,34 @@ fn run_reload_sync(program: &str, args: &[&str], timeout_ms: u64) -> Result<(), 
     Ok(())
 }
 
-/// Dispatch connectivity-sensitive reloads (`network reload`, `wifi reload`, `zte-wifi7 set-mlo`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WifiReloadPlan {
+    None,
+    /// Full dual-band `/sbin/wifi down` -> 1s -> `/sbin/wifi up` so OpenWrt 25.12 + mt7996e
+    /// MLO (`zte-mld0`) never loses 2.4G `link0` after a single-radio UCI change.
+    FullDualBandRestart,
+    /// Invoke `/usr/sbin/zte-wifi7 set-mlo <0|1>` to atomically merge/split MLO config.
+    ToggleMlo(bool),
+}
+
+/// Decide the safest non-destructive wireless reload strategy without partial `wifi reload`.
+fn select_wifi_reload_plan(
+    has_wifi7_bin: bool,
+    before_mlo: bool,
+    before_mlo_active: Option<bool>,
+    want_mlo: bool,
+    uci_dirty: bool,
+) -> WifiReloadPlan {
+    if has_wifi7_bin && before_mlo != want_mlo {
+        return WifiReloadPlan::ToggleMlo(want_mlo);
+    }
+    if uci_dirty || (want_mlo && before_mlo && before_mlo_active != Some(true)) {
+        return WifiReloadPlan::FullDualBandRestart;
+    }
+    WifiReloadPlan::None
+}
+
+/// Dispatch connectivity-sensitive reloads (`network reload`, `zte-wifi7 set-mlo`)
 /// on a short 150ms delay so the HTTP 200 JSON receipt finishes reaching the browser first.
 fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
     let _ = thread::Builder::new()
@@ -1389,6 +1449,37 @@ fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
             thread::sleep(Duration::from_millis(150));
             let _ = Command::new(program)
                 .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+}
+
+/// Full dual-band wireless restart (`/sbin/wifi down` -> 1s -> `/sbin/wifi up`) on a background
+/// thread after a 300ms HTTP-flush grace delay.
+///
+/// Prevents OpenWrt 25.12 + `mt7996e` partial `wifi reload` from dropping 2.4G `link0` on shared
+/// MLO interface `zte-mld0` whenever only a single radio's UCI options change.
+fn spawn_delayed_wifi_full_restart() {
+    let _ = thread::Builder::new()
+        .name("ferro-setup-wifi-restart".to_string())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let wifi_bin = if Path::new("/sbin/wifi").exists() {
+                "/sbin/wifi"
+            } else {
+                "wifi"
+            };
+            let _ = Command::new(wifi_bin)
+                .arg("down")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            thread::sleep(Duration::from_secs(1));
+            let _ = Command::new(wifi_bin)
+                .arg("up")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1408,6 +1499,7 @@ fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
 pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let cur = collect_audit_current(sysroot);
     let report = evaluate_audit(&cur);
+    let setup_completed = is_setup_completed(sysroot);
 
     let has_any_source = cur.has_network_uci
         || cur.has_firewall_uci
@@ -1433,6 +1525,7 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     let mut w = JsonWriter::with_capacity(4096);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_bool("setup_completed", setup_completed);
     w.kv_u64("score", report.score);
     w.kv_u64("optimal_count", report.optimal_count);
     w.kv_u64("issue_count", report.issue_count);
@@ -1519,6 +1612,49 @@ pub fn handle_setup_optimize(
     let Ok(body) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "VALIDATION_ERROR", "请求体不是有效 UTF-8", req_id);
     };
+
+    // 0. Lightweight dismiss action (`{"action":"dismiss"}`): mark completed without touching UCI
+    if let Some(action_raw) = extract_json_string(body, "action") {
+        let action = action_raw.trim();
+        if !action.is_empty() {
+            if let Err(e) = validate_safe_input(action, 32, false) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", e, req_id);
+            }
+            if action == "dismiss" {
+                let written = match mark_setup_completed(sysroot, tx_state_dir, "dismiss") {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, req_id);
+                    }
+                };
+                let setup_completed = written || is_setup_completed(sysroot);
+                let receipt = build_write_receipt(
+                    board,
+                    HwProgrammed::NotApplicable,
+                    "setup wizard dismissed and persisted to /etc/ferro-setup.done",
+                );
+                let mut w = JsonWriter::with_capacity(512);
+                w.begin_obj();
+                write_board_header(&mut w, board);
+                w.kv_bool("ok", true);
+                w.kv_str("action", "dismiss");
+                w.kv_bool("setup_completed", setup_completed);
+                w.kv_str("note", "已标记新手配置完成，后续不再在顶栏提示");
+                w.key("receipt");
+                receipt.write_json(&mut w);
+                w.end_obj();
+                return HttpResponse::json(200, w.into_string());
+            }
+            if !matches!(action, "optimize" | "apply") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "action 仅支持 optimize、apply 或 dismiss",
+                    req_id,
+                );
+            }
+        }
+    }
 
     // 1. Parse & strictly validate all inputs BEFORE touching any config
     let profile_str = extract_json_string(body, "profile").unwrap_or_else(|| "max_speed".to_string());
@@ -1690,8 +1826,7 @@ pub fn handle_setup_optimize(
     let mut steps: Vec<OptimizeStep> = Vec::with_capacity(5);
     let mut need_network_reload = false;
     let mut need_firewall_reload = false;
-    let mut need_wifi_reload = false;
-    let mut need_mlo_cmd: Option<bool> = None;
+    let mut wifi_reload_plan = WifiReloadPlan::None;
 
     // ------------------------------------------------------------------------
     // Step 1: WAN configuration (default keep -> never interrupts broadband)
@@ -2134,16 +2269,16 @@ pub fn handle_setup_optimize(
                             uci_dirty = true;
                         }
                     }
-                } else if before_cur.wifi_mlo != wifi_mlo
-                    || (wifi_mlo && before_cur.wifi_mlo_active != Some(true))
-                {
-                    need_mlo_cmd = Some(wifi_mlo);
                 }
 
                 uci_commit_live("wireless")?;
-                if uci_dirty {
-                    need_wifi_reload = true;
-                }
+                wifi_reload_plan = select_wifi_reload_plan(
+                    has_wifi7_bin,
+                    before_cur.wifi_mlo,
+                    before_cur.wifi_mlo_active,
+                    wifi_mlo,
+                    uci_dirty,
+                );
                 Ok(())
             })();
             if let Err(e) = res {
@@ -2305,17 +2440,22 @@ pub fn handle_setup_optimize(
         if need_network_reload && Path::new("/etc/init.d/network").exists() {
             spawn_delayed_reload("/etc/init.d/network", vec!["reload".to_string()]);
         }
-        if let Some(mlo_en) = need_mlo_cmd {
-            // `zte-wifi7 set-mlo` atomically updates MLO config and reloads wireless safely.
-            spawn_delayed_reload(
-                "/usr/sbin/zte-wifi7",
-                vec![
-                    "set-mlo".to_string(),
-                    if mlo_en { "1" } else { "0" }.to_string(),
-                ],
-            );
-        } else if need_wifi_reload {
-            spawn_delayed_reload("wifi", vec!["reload".to_string()]);
+        match wifi_reload_plan {
+            WifiReloadPlan::ToggleMlo(mlo_en) => {
+                // `zte-wifi7 set-mlo` atomically merges/splits MLO config and reloads both links.
+                spawn_delayed_reload(
+                    "/usr/sbin/zte-wifi7",
+                    vec![
+                        "set-mlo".to_string(),
+                        if mlo_en { "1" } else { "0" }.to_string(),
+                    ],
+                );
+            }
+            WifiReloadPlan::FullDualBandRestart => {
+                // Full `/sbin/wifi down` -> 1s -> `/sbin/wifi up` keeps MLO 2.4G link0 + 5G link1 paired.
+                spawn_delayed_wifi_full_restart();
+            }
+            WifiReloadPlan::None => {}
         }
     }
 
@@ -2326,6 +2466,15 @@ pub fn handle_setup_optimize(
     let skipped_count = steps.iter().filter(|s| s.status == "skipped").count() as u64;
     let failed_count = steps.iter().filter(|s| s.status == "failed").count() as u64;
     let ok = failed_count == 0;
+
+    let mut setup_completed = is_setup_completed(sysroot);
+    if ok && failed_count == 0 {
+        if let Ok(written) = mark_setup_completed(sysroot, tx_state_dir, profile.as_str()) {
+            if written {
+                setup_completed = true;
+            }
+        }
+    }
 
     let after_report = if live {
         let refreshed = collect_audit_current(None);
@@ -2338,7 +2487,7 @@ pub fn handle_setup_optimize(
         format!(
             "部分优化项执行失败（成功 {applied_count}，跳过 {skipped_count}，失败 {failed_count}），请查看明细并重试"
         )
-    } else if live && (need_wifi_reload || need_mlo_cmd.is_some() || need_network_reload) {
+    } else if live && (wifi_reload_plan != WifiReloadPlan::None || need_network_reload) {
         format!(
             "已按{}完成 {applied_count} 项最优配置；无线/网络正在后台平滑重载，预计 5~10 秒内恢复并生效",
             profile.label()
@@ -2374,6 +2523,7 @@ pub fn handle_setup_optimize(
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("ok", ok);
+    w.kv_bool("setup_completed", setup_completed);
     w.kv_str("profile", profile.as_str());
     w.kv_bool("applied_live", live);
     w.kv_u64("applied_count", applied_count);
@@ -2815,5 +2965,118 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_completed_marker_tracks_optimize_and_dismiss() {
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Dismiss flow: starts false -> dismiss writes /etc/ferro-setup.done -> audit flips true
+        let dir_dismiss = make_temp_dir("dismiss_flow");
+        setup_bottlenecked_sysroot(&dir_dismiss);
+        let tx_dismiss = dir_dismiss.join("tx");
+        fs::create_dir_all(&tx_dismiss).unwrap();
+
+        let audit_before = handle_setup_audit(Some(&dir_dismiss), &board);
+        let body_before = String::from_utf8(audit_before.body).unwrap();
+        assert_eq!(extract_json_bool(&body_before, "setup_completed"), Some(false), "{body_before}");
+        assert!(!dir_dismiss.join("etc/ferro-setup.done").exists());
+
+        let dismiss_resp = handle_setup_optimize(
+            &post_req(r#"{"action":"dismiss"}"#),
+            Some(&dir_dismiss),
+            &tx_dismiss,
+            &board,
+            "req-dismiss",
+        );
+        assert_eq!(dismiss_resp.status, 200);
+        let dismiss_body = String::from_utf8(dismiss_resp.body).unwrap();
+        assert_eq!(extract_json_bool(&dismiss_body, "ok"), Some(true), "{dismiss_body}");
+        assert_eq!(extract_json_bool(&dismiss_body, "setup_completed"), Some(true), "{dismiss_body}");
+        assert!(dir_dismiss.join("etc/ferro-setup.done").is_file());
+
+        let audit_after_dismiss = handle_setup_audit(Some(&dir_dismiss), &board);
+        let body_after_dismiss = String::from_utf8(audit_after_dismiss.body).unwrap();
+        assert_eq!(
+            extract_json_bool(&body_after_dismiss, "setup_completed"),
+            Some(true),
+            "{body_after_dismiss}"
+        );
+        let _ = fs::remove_dir_all(&dir_dismiss);
+
+        // 2. Full optimize flow: starts false -> successful optimize persists marker -> audit flips true
+        let dir_opt = make_temp_dir("opt_done_flow");
+        setup_bottlenecked_sysroot(&dir_opt);
+        let tx_opt = dir_opt.join("tx");
+        fs::create_dir_all(&tx_opt).unwrap();
+
+        let audit_pre = handle_setup_audit(Some(&dir_opt), &board);
+        let body_pre = String::from_utf8(audit_pre.body).unwrap();
+        assert_eq!(extract_json_bool(&body_pre, "setup_completed"), Some(false), "{body_pre}");
+
+        let opt_resp = handle_setup_optimize(
+            &post_req(r#"{"profile":"max_speed","down_mbps":1000,"up_mbps":50}"#),
+            Some(&dir_opt),
+            &tx_opt,
+            &board,
+            "req-opt-done",
+        );
+        assert_eq!(opt_resp.status, 200);
+        let opt_body = String::from_utf8(opt_resp.body).unwrap();
+        assert_eq!(extract_json_bool(&opt_body, "ok"), Some(true), "{opt_body}");
+        assert_eq!(extract_json_bool(&opt_body, "setup_completed"), Some(true), "{opt_body}");
+        assert!(dir_opt.join("etc/ferro-setup.done").is_file());
+
+        let audit_post = handle_setup_audit(Some(&dir_opt), &board);
+        let body_post = String::from_utf8(audit_post.body).unwrap();
+        assert_eq!(extract_json_bool(&body_post, "setup_completed"), Some(true), "{body_post}");
+
+        // 3. Unknown / injected action must be rejected without writing marker
+        let dir_bad = make_temp_dir("bad_action");
+        let bad_resp = handle_setup_optimize(
+            &post_req(r#"{"action":"dismiss;rm -rf /"}"#),
+            Some(&dir_bad),
+            &tx_opt,
+            &board,
+            "req-bad-act",
+        );
+        assert_eq!(bad_resp.status, 400);
+        assert!(!dir_bad.join("etc/ferro-setup.done").exists());
+
+        let _ = fs::remove_dir_all(&dir_opt);
+        let _ = fs::remove_dir_all(&dir_bad);
+    }
+
+    #[test]
+    fn wifi_reload_plan_uses_full_dual_band_restart_never_partial_reload() {
+        // Single-radio UCI change with MLO already enabled -> full dual-band down/up (protects 2.4G link0)
+        assert_eq!(
+            select_wifi_reload_plan(true, true, Some(true), true, true),
+            WifiReloadPlan::FullDualBandRestart
+        );
+        // Degraded MLO (configured but inactive) -> full dual-band restart heals both links
+        assert_eq!(
+            select_wifi_reload_plan(true, true, Some(false), true, false),
+            WifiReloadPlan::FullDualBandRestart
+        );
+        // Toggling MLO on/off with zte-wifi7 present -> delegate atomic merge/split to zte-wifi7
+        assert_eq!(
+            select_wifi_reload_plan(true, false, None, true, true),
+            WifiReloadPlan::ToggleMlo(true)
+        );
+        assert_eq!(
+            select_wifi_reload_plan(true, true, Some(true), false, false),
+            WifiReloadPlan::ToggleMlo(false)
+        );
+        // Fallback without zte-wifi7 binary -> full dual-band restart when UCI changed
+        assert_eq!(
+            select_wifi_reload_plan(false, false, None, true, true),
+            WifiReloadPlan::FullDualBandRestart
+        );
+        // Healthy MLO + zero UCI change -> no unnecessary wireless bounce
+        assert_eq!(
+            select_wifi_reload_plan(true, true, Some(true), true, false),
+            WifiReloadPlan::None
+        );
     }
 }

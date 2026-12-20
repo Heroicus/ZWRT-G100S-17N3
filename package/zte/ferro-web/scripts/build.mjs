@@ -22,12 +22,14 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'main.js',
   'lib/ui-kit.js',
   'lib/icons.js',
+  'lib/app-icons-map.js',
   'lib/store.js',
   'lib/api.js',
   'lib/sse.js',
   'lib/router.js',
   'shell/app-shell.js',
   'views/overview/index.js',
+  'assets/app-icons.webp',
 ]);
 
 function parseOutDir(argv) {

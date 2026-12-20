@@ -296,10 +296,12 @@ EOF
 	fi
 fi
 
-# Default Simplified Chinese UI when unset
-if [ -z "$(uci -q get luci.main.lang)" ] || [ "$(uci -q get luci.main.lang)" = "auto" ]; then
-	uci -q set luci.main.lang='zh_cn'
-	uci -q commit luci
+# Default Simplified Chinese UI when LuCI config exists
+if [ -f /etc/config/luci ]; then
+	if [ -z "$(uci -q get luci.main.lang)" ] || [ "$(uci -q get luci.main.lang)" = "auto" ]; then
+		uci -q set luci.main.lang='zh_cn'
+		uci -q commit luci
+	fi
 fi
 
 # Configure tn-netports to match real G100S-17N3 / G100P-17N3 6 physical ports (1x XG-PON + 1x 2.5G + 4x 1G)
@@ -358,7 +360,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v3.3.1/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.0.0/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

@@ -6,15 +6,17 @@ import { h, renderAlert as A, renderBadge as B, renderCard as C, renderDataTable
 const NS = 'http://www.w3.org/2000/svg';
 const BAD = /[\x00-\x1f\x7f"'`;$|]/;
 const NA = '未采集';
+const RO_MSG = '只读回放模式下禁止写入';
 const API = '/api/v2/system/setup/';
 const API_R = '/api/v2/overview/radar';
-const CTA = 'height:42px;padding:0 20px;font-weight:660';
-const BOX = 'padding:12px 14px;border-radius:12px;background:var(--soft);border:1px solid var(--line)';
+const CTA = 'min-height:42px;height:auto;padding:8px 18px;font-weight:660;max-width:100%';
+const BOX = 'padding:12px 14px;border-radius:12px;background:var(--soft);border:1px solid var(--line);min-width:0;max-width:100%';
+const PILL_ST = 'height:auto;min-height:32px;padding:5px 12px;max-width:100%;white-space:normal;text-align:left;line-height:1.35';
 
 const STEPS = [
-  [1, '宽带与签约带宽', '光口与带宽'],
+  [1, '宽带与签约带宽', '光口/带宽'],
   [2, 'Wi-Fi 7 满速配置', '160MHz/MLO'],
-  [3, '加速场景与 DNS', '硬解与解析'],
+  [3, '加速场景与 DNS', '硬解/解析'],
   [4, '清单对比与应用', '一键验收'],
 ];
 
@@ -39,13 +41,13 @@ const DNS = [
 ];
 
 const WANS = [
-  ['keep', '保持当前上网设置不变（推荐，不断网）', '不改账号密码'],
-  ['pppoe', '重新设置 PPPoE 拨号', '新装或更换账号'],
-  ['dhcp', '自动获取 DHCP', '自动获取 IP'],
+  ['keep', '保持当前上网设置不变（推荐，不断网）', '不改账号'],
+  ['pppoe', '重新设置 PPPoE 拨号', '新装/改号'],
+  ['dhcp', '自动获取 DHCP', '自动 IP'],
 ];
 
 const STM = {
-  optimal: ['ok', '已最优'], warn: ['warn', '待优化'], critical: ['danger', '限速瓶颈'],
+  optimal: ['ok', '最优'], warn: ['warn', '待优化'], critical: ['danger', '限速瓶颈'],
   applied: ['ok', '已生效'], skipped: ['muted', '跳过'], failed: ['danger', '失败'],
 };
 
@@ -62,12 +64,16 @@ const numF = (v, d = 1) => (okN(v) ? (+v).toFixed(d) : null);
 const dv = (c, ...k) => h('div', c ? { class: c } : null, ...k);
 const sub = (t, c = 'section-sub') => h('div', { class: c }, t);
 const bt = (c, t, fn, x) => h('button', { type: 'button', class: c, onClick: fn, ...x }, t);
-const pill = (l, on, fn, ds) => bt(`scenario-pill${on ? ' active' : ''}`, l, fn, { dataset: ds });
+const pill = (l, on, fn, ds) => bt(`scenario-pill${on ? ' active' : ''}`, l, fn, { dataset: ds, style: PILL_ST });
 const fl = (l, ...k) => dv('field', h('label', null, l), ...k);
 const inEl = (a, fn) => { const e = h('input', { class: 'input', ...a, onInput: () => fn(e.value) }); return e; };
 const bdg = (k) => { const m = STM[k]; return B(m ? m[0] : 'muted', m ? m[1] : NA); };
 const pName = (id) => (MODES.find((m) => m[0] === id)?.[1] || MODES[0][1]).replace('（推荐）', '');
 const isO5 = (s) => /^O5/i.test(String(s || ''));
+const markDone = () => {
+  try { localStorage.setItem('ferro_setup_done', '1'); } catch (_) {}
+  try { window.dispatchEvent(new CustomEvent('ferro:setup-done')); } catch (_) {}
+};
 
 function sEl(tag, a, txt) {
   const e = document.createElementNS(NS, tag);
@@ -87,7 +93,7 @@ const scInfo = (s) => (!okN(s) ? ['var(--muted)', NA] : +s >= 95 ? ['var(--green
 
 function ringSvg(sc) {
   const ok = okN(sc), v = ok ? clp(sc, 0, 100, 0) : 0, [col, lbl] = scInfo(ok ? v : null);
-  const svg = sEl('svg', { viewBox: '0 0 120 120', width: 104, height: 104, role: 'img', 'aria-label': ok ? `满速评分 ${v}` : NA });
+  const svg = sEl('svg', { viewBox: '0 0 120 120', width: 104, height: 104, style: 'flex:none', role: 'img', 'aria-label': ok ? `满速评分 ${v}` : NA });
   const cc = { cx: 60, cy: 60, r: 46, fill: 'none', 'stroke-width': 9 }, tx = { x: 60, 'text-anchor': 'middle' };
   for (const [t, a, x] of [
     ['circle', { cx: 60, cy: 60, r: 53, fill: col, opacity: 0.1 }],
@@ -113,30 +119,30 @@ function heroBadges(c = {}) {
 
 const pick = (on, ex, fn, ...k) => h('button', {
   type: 'button', ...ex, onClick: fn,
-  style: `padding:12px 14px;border-radius:14px;text-align:left;display:flex;flex-direction:column;gap:5px;border:${on ? '1.5px solid var(--blue)' : '1px solid var(--border)'};background:var(${on ? '--hl' : '--paper'});${ex?.st || ''}`,
+  style: `padding:12px 14px;border-radius:14px;text-align:left;display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;border:${on ? '1.5px solid var(--blue)' : '1px solid var(--border)'};background:var(${on ? '--hl' : '--paper'});${ex?.st || ''}`,
 }, ...k);
 
-const swRow = (t, s, cb, dim) => h('label', { class: 'switch-row', style: dim ? 'opacity:.6;cursor:not-allowed' : 'cursor:pointer' }, dv(null, h('strong', null, t), sub(s)), cb);
+const swRow = (t, s, cb, dim) => h('label', { class: 'switch-row', style: dim ? 'opacity:.6;cursor:not-allowed' : 'cursor:pointer' }, h('div', { style: 'min-width:0;flex:1' }, h('strong', null, t), sub(s)), cb);
 
 function pwIn(val, vis, ph, dis, onV, onT) {
-  const inp = inEl({ type: vis ? 'text' : 'password', value: val, placeholder: ph, disabled: dis, autocomplete: 'new-password' }, onV);
+  const inp = inEl({ type: vis ? 'text' : 'password', value: val, placeholder: ph, disabled: dis, autocomplete: 'new-password', style: 'flex:1 1 0;min-width:0' }, onV);
   const lb = (v) => (v ? '隐藏密码' : '显示密码');
   const btn = h('button', {
     type: 'button', class: 'icon-btn', disabled: dis, title: lb(vis), 'aria-label': lb(vis),
     onClick: () => { const v = onT(); inp.type = v ? 'text' : 'password'; ['title', 'aria-label'].forEach((k) => btn.setAttribute(k, lb(v))); clr(btn); btn.appendChild(eyeSvg(v)); },
   }, eyeSvg(vis));
-  return h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:8px' }, inp, btn);
+  return h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:8px;width:100%;min-width:0' }, inp, btn);
 }
 
 export async function renderSetupWizardView(ctx) {
   const { api, store } = ctx || {};
-  const wrap = dv('stack');
+  const wrap = h('div', { class: 'stack', style: 'min-width:0;max-width:100%' });
   const ro = () => Boolean(api?.isReplayMode?.() || store?.getState?.()?.viewMode === 'replay');
   const toast = (m, t = 'info') => store?.toast?.(m, t);
   const goHome = () => store?.navigate?.('overview');
   const recheck = () => fetchAudit(true);
   const card = (n, body) => C(`第 ${n} 步 · ${STEPS[n - 1][1]}`, body);
-  const st = { step: 1, loading: false, busy: false, rdrLoad: false, err: '', audit: null, radar: null, res: null, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF } };
+  const st = { step: 1, loading: false, busy: false, rdrLoad: false, done: false, err: '', audit: null, radar: null, res: null, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF } };
   const set = (k, v, rd) => { st.f[k] = v; st.dirty = true; if (rd) paint(); };
   const chk = (k, rd, dis) => { const e = h('input', { type: 'checkbox', checked: st.f[k], disabled: dis, onChange: () => set(k, e.checked, rd) }); return e; };
 
@@ -145,6 +151,7 @@ export async function renderSetupWizardView(ctx) {
     try {
       const d = await api.get(`${API}audit`);
       st.audit = d && typeof d === 'object' ? d : null;
+      if (st.audit?.setup_completed === true) { st.done = true; markDone(); }
       if (st.audit && !st.dirty) {
         const c = st.audit.current || {};
         if (c.wan_username) st.f.pppoe_user = String(c.wan_username);
@@ -169,20 +176,20 @@ export async function renderSetupWizardView(ctx) {
   function checkForm(f) {
     if (f.wan_action === 'pppoe') {
       const u = f.pppoe_user.trim();
-      if (!u) return [1, '请填写 PPPoE 账号'];
-      if (BAD.test(u) || BAD.test(f.pppoe_pass)) return [1, '账号或密码含非法字符'];
+      if (!u) return [1, '请填 PPPoE 账号'];
+      if (BAD.test(u) || BAD.test(f.pppoe_pass)) return [1, '宽带账号或密码含非法字符'];
     }
     if (f.wifi_optimize) {
       const s = f.wifi_ssid.trim(), p = f.wifi_password;
       const sb = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length;
-      if (s && (BAD.test(s) || sb > 32)) return [2, 'Wi-Fi 名称须 ≤32 字节且无特殊字符'];
-      if (p && (p.length < 8 || p.length > 63 || BAD.test(p))) return [2, p.length < 8 || p.length > 63 ? `Wi-Fi 密码需 8–63 位（当前 ${p.length} 位）` : 'Wi-Fi 密码含非法字符'];
+      if (s && (BAD.test(s) || sb > 32)) return [2, 'Wi-Fi 名称须 ≤32 字节且无非法字符'];
+      if (p && (p.length < 8 || p.length > 63 || BAD.test(p))) return [2, BAD.test(p) ? 'Wi-Fi 密码含非法字符' : `Wi-Fi 密码需 8–63 位（当前 ${p.length} 位）`];
     }
     return null;
   }
 
   async function runApply(ovr) {
-    if (ro()) return toast('只读回放模式下禁止写入', 'warn');
+    if (ro()) return toast(RO_MSG, 'warn');
     const f = ovr || st.f, bad = checkForm(f);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); paint(); return; }
     const b = {
@@ -202,6 +209,7 @@ export async function renderSetupWizardView(ctx) {
       st.res = res && typeof res === 'object' ? res : { ok: true, steps: [] };
       st.f.pppoe_pass = ''; st.f.wifi_password = ''; st.wPw = false; st.fPw = false;
       const aN = +(st.res.applied_count ?? 0), fN = +(st.res.failed_count ?? 0), w = st.res.ok === false || fN > 0;
+      if (!w || st.res.setup_completed === true) { st.done = true; markDone(); }
       toast(w ? `生效 ${aN}，失败 ${fN}` : `已应用最优配置（${aN} 项）`, w ? 'warn' : 'ok');
       const [a, r] = await Promise.allSettled([api.get(`${API}audit`), api.get(API_R)]);
       if (a.status === 'fulfilled' && a.value) st.audit = a.value;
@@ -215,41 +223,58 @@ export async function renderSetupWizardView(ctx) {
   }
 
   function oneClick() {
-    if (ro()) return toast('只读回放模式下禁止写入', 'warn');
+    if (ro()) return toast(RO_MSG, 'warn');
     const pre = { ...DEF, down_mbps: clp(st.f.down_mbps, 10, 10000, 1000), up_mbps: clp(st.f.up_mbps, 5, 5000, 50) };
     const go = () => { store?.closeModal?.(); st.f = { ...st.f, ...pre }; st.dirty = true; runApply(pre); };
     if (typeof store?.openModal !== 'function') return go();
     store.openModal('一键自动调优',
-      A('info', '不断网、不改密', `保持宽带与 Wi-Fi 密码不变，按 ${pre.down_mbps}M/${pre.up_mbps}M 开启硬件卸载、160MHz/MLO 与极速 DNS。`),
+      A('info', '不断网、不改密', `不改账号密码，按 ${pre.down_mbps}M/${pre.up_mbps}M 开启硬解、160MHz/MLO 与极速 DNS。`),
       dv('row', bt('btn', '取消', () => store.closeModal()), bt('btn btn-primary', '⚡ 确认立即优化', go, { disabled: ro() }))
     );
   }
 
+  async function dismissTopbar() {
+    if (ro()) return toast(RO_MSG, 'warn');
+    st.busy = true; paint();
+    try {
+      const r = await api.post(`${API}optimize`, { action: 'dismiss' });
+      if (r?.ok !== false) { st.done = true; if (st.audit) st.audit.setup_completed = true; markDone(); toast('已隐藏', 'ok'); }
+    } catch (e) { toast(`${e?.message || e}`, 'danger'); }
+    st.busy = false; paint();
+  }
+
   function hero() {
     const a = st.audit, sc = a?.score ?? null, iss = okN(a?.issue_count) ? +a.issue_count : null;
-    const ttl = st.err ? '体检未完成' : !a ? '正在体检…' : iss > 0 ? `发现 ${iss} 项限速瓶颈，一键优化跑满千兆/2.5G` : !okN(sc) ? '待完成满速体检' : sc >= 95 ? '当前已处于最优满速状态' : '核心加速已就绪';
-    return h('section', { class: 'scenario-bar', style: 'padding:18px 22px;gap:16px' },
-      h('div', { style: 'display:flex;align-items:center;gap:16px;flex:1 1 340px;min-width:0' },
+    const ttl = st.err ? '体检未完成' : !a ? '正在体检…' : iss > 0 ? `发现 ${iss} 项限速瓶颈，一键优化跑满千兆/2.5G` : !okN(sc) ? '待体检' : sc >= 95 ? '当前已处于最优满速状态' : '核心加速就绪';
+    const done = st.done || a?.setup_completed === true, dis = ro() || st.busy || st.loading;
+    return h('section', { class: 'scenario-bar wizard-hero', style: 'padding:16px 18px;justify-content:space-between' },
+      h('div', { class: 'wizard-hero', style: 'flex:1 1 auto;min-width:0;max-width:100%' },
         ringSvg(sc),
-        dv('stack',
+        h('div', { class: 'stack', style: 'min-width:0;max-width:100%' },
           h('h2', { class: 'section-title' }, ttl),
-          sub(st.err || (a ? `已达标 ${a.optimal_count ?? '--'} · 待优化 ${iss ?? '--'} · 新手向导 30 秒自动调优` : '正在核查硬件与无线瓶颈…')),
+          sub(st.err || (a ? `达标 ${a.optimal_count ?? '--'} · 待优化 ${iss ?? '--'}` : '体检中…')),
           dv('row', ...heroBadges(a?.current))
         )
       ),
-      dv('row',
-        bt('btn btn-primary', st.busy ? '优化中…' : '⚡ 懒人一键优化（推荐）', oneClick, { disabled: ro() || st.busy || st.loading, style: CTA }),
-        bt('btn', st.loading ? '体检中…' : '重新体检', recheck, { disabled: st.loading || st.busy, style: 'height:42px' })
+      h('div', { class: 'row', style: 'justify-content:center;max-width:100%' },
+        bt('btn btn-primary', st.busy ? '优化中…' : '⚡ 懒人一键优化（推荐）', oneClick, { disabled: dis, style: CTA }),
+        bt('btn', st.loading ? '体检中…' : '重新体检', recheck, { disabled: st.loading || st.busy }),
+        !done ? bt('btn btn-ghost btn-sm', '不再在顶栏提示', dismissTopbar, { disabled: dis }) : null
       )
     );
   }
 
   function stepper() {
-    return h('div', { class: 'grid-4', role: 'tablist', 'aria-label': '配置向导步骤' }, ...STEPS.map(([id, t, s]) => {
+    return h('div', {
+      class: 'wizard-stepper',
+      style: 'grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr))',
+      role: 'tablist',
+      'aria-label': '配置向导步骤',
+    }, ...STEPS.map(([id, t, s]) => {
       const on = st.step === id, dn = st.step > id || Boolean(st.res && st.res.ok !== false);
-      return pick(on, { role: 'tab', 'aria-selected': on ? 'true' : 'false', dataset: { step: id }, st: 'flex-direction:row;align-items:center;gap:10px' }, () => { st.step = id; paint(); },
+      return pick(on, { role: 'tab', 'aria-selected': on ? 'true' : 'false', dataset: { step: id }, st: 'flex-direction:row;align-items:center;gap:8px;padding:10px 12px' }, () => { st.step = id; paint(); },
         B(on ? 'info' : dn ? 'ok' : 'muted', dn && !on ? '✓' : String(id)),
-        dv(null, h('div', { style: `font-weight:${on ? 680 : 600};${on ? 'color:var(--blue)' : ''}` }, t), sub(s))
+        h('div', { style: 'min-width:0' }, h('div', { style: `font-weight:${on ? 680 : 600};font-size:13px;line-height:1.3;${on ? 'color:var(--blue)' : ''}` }, t), sub(s))
       );
     }));
   }
@@ -263,9 +288,9 @@ export async function renderSetupWizardView(ctx) {
 
     return card(1, dv('stack',
       dv('grid-3',
-        S('PON 注册态', c.pon_o_state || NA, `收光：${rx ? `${rx} dBm` : NA}`, c.pon_o_state ? (isO5(c.pon_o_state) ? 'ok' : 'warn') : 'neutral'),
-        S('WAN IPv4', c.wan_ipv4 || NA, `协议：${c.wan_proto ? String(c.wan_proto).toUpperCase() : NA}`, c.wan_ipv4 ? 'info' : 'neutral'),
-        S('当前流控带宽', c.down_mbps != null || c.up_mbps != null ? `${c.down_mbps ?? '--'}M/${c.up_mbps ?? '--'}M` : NA, low ? '低于 300M 易限速' : c.sqm_enabled == null ? NA : c.sqm_enabled ? '已启用' : '未启用', low ? 'danger' : c.sqm_enabled ? 'ok' : 'neutral')
+        S('PON 注册态', c.pon_o_state || NA, rx ? `${rx} dBm` : NA, c.pon_o_state ? (isO5(c.pon_o_state) ? 'ok' : 'warn') : 'neutral'),
+        S('WAN IPv4', c.wan_ipv4 || NA, c.wan_proto ? String(c.wan_proto).toUpperCase() : NA, c.wan_ipv4 ? 'info' : 'neutral'),
+        S('流控带宽', c.down_mbps != null || c.up_mbps != null ? `${c.down_mbps ?? '--'}M/${c.up_mbps ?? '--'}M` : NA, low ? '偏低易限速' : c.sqm_enabled == null ? NA : c.sqm_enabled ? '已开' : '未开', low ? 'danger' : c.sqm_enabled ? 'ok' : 'neutral')
       ),
       dv('grid-3', ...WANS.map(([id, t, s]) => pick(f.wan_action === id, { dataset: { wanAction: id } }, () => set('wan_action', id, true),
         h('strong', { style: f.wan_action === id ? 'color:var(--blue)' : '' }, t), sub(s)))),
@@ -284,18 +309,18 @@ export async function renderSetupWizardView(ctx) {
   }
 
   function step2() {
-    const c = st.audit?.current || {}, f = st.f, hint = sub('');
+    const c = st.audit?.current || {}, f = st.f, dis = !f.wifi_optimize, hint = sub('');
     const sh = () => { const n = f.wifi_password.length; hint.textContent = !n ? '留空不变' : n < 8 ? `至少 8 位（当前 ${n} 位）` : `已填 ${n} 位`; hint.style.color = !n ? 'var(--muted)' : n < 8 ? 'var(--red)' : 'var(--green)'; };
     sh();
 
     return card(2, dv('stack',
-      swRow('开启 5GHz 160MHz 满血频宽 + 国家码 CN 满发射功率', `当前 5G：${c.wifi_5g_htmode || NA} · 国家码：${c.wifi_country || NA}`, chk('wifi_optimize', true)),
-      swRow('开启 Wi-Fi 7 MLO 双频聚合', '2.4GHz + 5GHz 双链路聚合，提速抗干扰', chk('wifi_mlo', false, !f.wifi_optimize), !f.wifi_optimize),
+      swRow('开启 5GHz 160MHz 满血频宽 + 国家码 CN 满发射功率', `5G:${c.wifi_5g_htmode || NA} · ${c.wifi_country || NA}`, chk('wifi_optimize', true)),
+      swRow('开启 Wi-Fi 7 MLO 双频聚合', '2.4GHz + 5GHz 双链路聚合', chk('wifi_mlo', false, dis), dis),
       h('div', { class: 'stack', style: `${BOX};gap:10px` },
-        dv('spread', h('strong', null, '可选：修改主 Wi-Fi'), B('info', '留空保持现状，不让家中设备重新连网')),
+        dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '留空保持现状，不让家中设备重新连网')),
         dv('form-grid',
-          fl('新 Wi-Fi 名称', inEl({ type: 'text', maxlength: 32, disabled: !f.wifi_optimize, value: f.wifi_ssid, placeholder: c.wifi_ssid ? `当前：${c.wifi_ssid}` : '留空不变' }, (v) => set('wifi_ssid', v))),
-          fl('新 Wi-Fi 密码（>=8 位）', pwIn(f.wifi_password, st.fPw, '留空不变', !f.wifi_optimize, (v) => { set('wifi_password', v); sh(); }, () => (st.fPw = !st.fPw)), hint)
+          fl('新 Wi-Fi 名称', inEl({ type: 'text', maxlength: 32, disabled: dis, value: f.wifi_ssid, placeholder: c.wifi_ssid ? `当前：${c.wifi_ssid}` : '留空不变' }, (v) => set('wifi_ssid', v))),
+          fl('新 Wi-Fi 密码（>=8 位）', pwIn(f.wifi_password, st.fPw, '留空不变', dis, (v) => { set('wifi_password', v); sh(); }, () => (st.fPw = !st.fPw)), hint)
         )
       )
     ));
@@ -303,7 +328,7 @@ export async function renderSetupWizardView(ctx) {
 
   function step3() {
     const c = st.audit?.current || {}, f = st.f;
-    const dnsCur = Array.isArray(c.dns_servers) && c.dns_servers.length ? c.dns_servers.join(', ') : '运营商默认';
+    const dnsCur = Array.isArray(c.dns_servers) && c.dns_servers.length ? c.dns_servers.join(', ') : '默认';
     return card(3, dv('stack',
       dv('grid-3', ...MODES.map(([id, t, tag, tone, desc]) => {
         const on = f.profile === id;
@@ -313,8 +338,8 @@ export async function renderSetupWizardView(ctx) {
           sub(desc)
         );
       })),
-      swRow('NPU 硬件 NAT 卸载 + 双核数据包引导 (packet_steering=1)', '必选：防止单核跑满卡 500M', chk('hw_offload_optimize')),
-      dv('spread', h('strong', null, 'DNS 加速'), sub(`当前：${dnsCur} · 缓存 ${c.dns_cachesize ?? '--'}`, 'mono section-sub')),
+      swRow('NPU 硬件 NAT 卸载 + 双核数据包引导 (packet_steering=1)', '必选：防单核跑满卡 500M', chk('hw_offload_optimize')),
+      dv('spread', h('strong', null, 'DNS 加速'), h('div', { class: 'mono section-sub', style: 'overflow-wrap:anywhere;min-width:0' }, `${dnsCur} · 缓存 ${c.dns_cachesize ?? '--'}`)),
       dv('scenario-pills', ...DNS.map(([id, l]) => pill(l, f.dns_preset === id, () => { f.dns_preset = id; f.dns_optimize = id !== 'keep'; st.dirty = true; paint(); }, { dnsPreset: id })))
     ));
   }
@@ -325,9 +350,9 @@ export async function renderSetupWizardView(ctx) {
     const pre = r.before_score ?? st.pre, aft = r.after_score ?? st.audit?.score ?? null, diff = okN(pre) && okN(aft) ? +aft - +pre : null;
     const ok = r.ok !== false && +(r.failed_count ?? 0) === 0, tg = Array.isArray(st.radar?.targets) ? st.radar.targets : [];
 
-    return C('优化回执与实测验收', dv('stack',
+    return C('优化回执与验收', h('div', { class: 'stack', style: 'min-width:0;max-width:100%' },
       dv(`spread alert ${ok ? 'alert-ok' : 'alert-warn'}`,
-        dv(null, dv('row', B(ok ? 'ok' : 'warn', ok ? '优化完成' : '部分未生效'), h('strong', null, pName(r.profile || st.f.profile))),
+        h('div', { style: 'min-width:0' }, dv('row', B(ok ? 'ok' : 'warn', ok ? '优化完成' : '部分未生效'), h('strong', null, pName(r.profile || st.f.profile))),
           dv('alert-body', `生效 ${+(r.applied_count ?? 0)} · 跳过 ${+(r.skipped_count ?? 0)} · 失败 ${+(r.failed_count ?? 0)}${r.note ? ` · ${r.note}` : ''}`)),
         dv('row', h('span', { class: 'mono' }, `${pre ?? '--'} →`), h('strong', { class: 'mono', style: `font-size:20px;color:${scInfo(aft)[0]}` }, `${aft ?? '--'} 分`), diff > 0 ? B('ok', `+${diff}`) : null)
       ),
@@ -336,29 +361,29 @@ export async function renderSetupWizardView(ctx) {
         { label: '结果', render: (x) => bdg(x.status) },
         { key: 'detail', label: '详情' },
       ], Array.isArray(r.steps) ? r.steps : [], '无明细'),
-      dv('spread', h('strong', null, '实时延迟雷达'), bt('btn btn-sm', st.rdrLoad ? '探测中…' : '刷新探测', fetchRadar, { disabled: st.rdrLoad })),
+      dv('spread', h('strong', null, '延迟雷达'), bt('btn btn-sm', st.rdrLoad ? '探测中…' : '刷新', fetchRadar, { disabled: st.rdrLoad })),
       tg.length ? dv('radar-grid', ...tg.map((t) => {
         const ms = t?.ok ? numF(t.rtt_ms, 1) : null, n = ms == null ? 999 : +ms;
         const [tn, lb, col] = ms == null ? ['danger', '超时', '--red'] : n < 60 ? ['ok', n < 25 ? '极佳' : '良好', '--green'] : n < 120 ? ['warn', '偏高', '--amber'] : ['danger', '拥堵', '--red'];
         return dv('radar-node', dv('rn-top', h('span', null, t.label || '节点'), B(tn, lb)),
           h('div', { class: 'rn-ms mono', style: `color:var(${col})` }, ms ? `${ms} ms` : '无响应'),
           dv('rn-host mono', t.host || '--'));
-      })) : dv('empty-box', st.rdrLoad ? '探测中…' : '未采集到延迟数据')
-    ), dv('spread', h('span', null, '建议立即测速验证'), dv('row', bt('btn', '重新体检', recheck), bt('btn btn-primary', '前往网络总览', goHome))));
+      })) : dv('empty-box', st.rdrLoad ? '探测中…' : NA)
+    ), dv('spread', h('span', null, '可立即测速验证'), dv('row', bt('btn', '重新体检', recheck), bt('btn btn-primary', '前往网络总览', goHome))));
   }
 
   function step4() {
     const chkList = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
-    return dv('stack',
-      card(4, dv('stack',
+    return h('div', { class: 'stack', style: 'min-width:0;max-width:100%' },
+      card(4, h('div', { class: 'stack', style: 'min-width:0;max-width:100%' },
         T([
           { label: '体检项', render: (r) => dv(null, h('strong', null, r.title || r.id || '--'), r.category ? sub(r.category) : null) },
           { label: '状态', render: (r) => bdg(r.status) },
           { label: '当前', mono: true, render: (r) => r.current ?? NA },
           { label: '推荐最优', mono: true, render: (r) => h('strong', { style: 'color:var(--blue)' }, r.recommended ?? '--') },
           { label: '网速影响', render: (r) => dv('row', h('span', null, r.impact || '--'), r.auto_fixable ? B('info', '可优化') : null) },
-        ], chkList, st.loading ? '正在加载清单…' : '暂无体检清单'),
-        dv('spread', sub(ro() ? '只读回放已锁定' : '仅重载变更服务'),
+        ], chkList, st.loading ? '加载中…' : '暂无清单'),
+        dv('spread', sub(ro() ? RO_MSG : '仅重载变更服务'),
           bt('btn btn-primary', st.busy ? '应用中…' : '🚀 立即应用最优配置', () => runApply(), { disabled: ro() || st.busy, style: CTA }))
       )),
       receipt()
@@ -368,13 +393,13 @@ export async function renderSetupWizardView(ctx) {
   function paint() {
     clr(wrap);
     wrap.appendChild(hero());
-    if (ro()) wrap.appendChild(A('warn', '只读回放模式已锁定写入', '已禁用优化与应用按钮，请切回实时模式。'));
-    if (st.err) wrap.appendChild(A('danger', '体检接口不可用', st.err));
+    if (ro()) wrap.appendChild(A('warn', RO_MSG, '请切回实时模式后再应用优化。'));
+    if (st.err) wrap.appendChild(A('danger', '体检失败', st.err));
     wrap.appendChild(stepper());
     wrap.appendChild(st.step === 1 ? step1() : st.step === 2 ? step2() : st.step === 3 ? step3() : step4());
     wrap.appendChild(dv('spread',
       bt('btn', '← 上一步', () => { st.step -= 1; paint(); }, { disabled: st.step <= 1 || st.busy }),
-      sub(`步骤 ${st.step} / 4 · ${STEPS[st.step - 1][1]}`),
+      sub(`步骤 ${st.step} / 4`),
       st.step < 4 ? bt('btn btn-primary', '下一步 →', () => { st.step += 1; paint(); }, { disabled: st.busy }) : bt('btn', '前往网络总览', goHome)
     ));
   }

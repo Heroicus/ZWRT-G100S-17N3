@@ -351,7 +351,7 @@ pub fn cmd_bind_iptv(
     let req = load_bind_req(ctx, args, &mut cleanup)?;
 
     if !detect_iptv_installed(ctx) {
-        return Err("未安装 luci-app-zte-iptv 软件包，无法写入 IPTV 专网参数".to_string());
+        return Err("未安装 zte-iptv-runtime IPTV 运行时，无法写入 IPTV 专网参数".to_string());
     }
 
     let pon_dev = get_pon_dev(ctx, uci);

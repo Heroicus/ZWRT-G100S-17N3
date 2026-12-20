@@ -5,7 +5,7 @@ PKG_NAME:=ferro-web
 PKG_VERSION:=4.0.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
-PKG_FILE_DEPENDS:=$(CURDIR)/index.html $(CURDIR)/src $(CURDIR)/scripts
+PKG_FILE_DEPENDS:=$(CURDIR)/index.html $(CURDIR)/src $(CURDIR)/scripts $(CURDIR)/files
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -39,7 +39,8 @@ define Build/Compile
 endef
 
 define Package/ferro-web/install
-	$(INSTALL_DIR) $(1)/www/ferro
+	$(INSTALL_DIR) $(1)/www $(1)/www/ferro
+	$(INSTALL_DATA) ./files/www-root-index.html $(1)/www/index.html
 	$(CP) $(PKG_BUILD_DIR)/dist/. $(1)/www/ferro/
 	rm -f $(1)/www/ferro/build-manifest.json
 endef

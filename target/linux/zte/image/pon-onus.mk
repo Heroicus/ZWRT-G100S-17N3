@@ -44,17 +44,17 @@ G100_BUILTIN_PACKAGES := \
 ZTE_ONU_COMMON_PACKAGES := \
 	kmod-gpio-button-hotplug \
 	kmod-zte-direct-ge kmod-zte-npu-pon \
-	zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-	zte-meshd luci-app-zte-mesh \
-	zte-fttrd luci-app-zte-fttr \
-	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+	ferro-base-defaults zte-core ferro-web \
+	rpcd zte-pon-core zte-pon-tools zte-pon-runtime \
+	zte-meshd zte-fttrd \
+	npu-qos sqm-npu-policy zte-sqm-runtime zte-wifi7-runtime \
+	zte-iptv-runtime zte-iptv-omcproxy zte-iptv-msd \
 	kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-loop \
 	dnsmasq-full ip-full ip-bridge mdio-tools i2c-tools \
 	firewall4 nftables-json \
-	luci-base luci-mod-admin-full luci-app-firewall luci-theme-zwrt \
-	luci-proto-ipv6 luci-proto-ppp ppp ppp-mod-pppoe \
+	ppp ppp-mod-pppoe \
 	odhcp6c odhcpd-ipv6only \
-	dropbear uhttpd uhttpd-mod-ubus openssh-sftp-server \
+	dropbear uhttpd libustream-openssl openssl-util openssh-sftp-server \
 	mtd ubi-utils nand-utils
 
 # Pure shared PON ONU base (SoC NPU/SQM/PON packages + FIT kernel/initramfs).
@@ -134,15 +134,14 @@ TARGET_DEVICES += zte_g7615
 G100_TRANSIT_PACKAGES := kmod-zte-npu kmod-zte-direct-ge dropbear openssh-sftp-server dnsmasq mtd ubi-utils nand-utils uboot-envtools \
 	-kmod-npu-tun -kmod-zte-fnoffload -kmod-nf-flow -kmod-nft-offload -kmod-nf-nat6 \
 	-kmod-ip6-tunnel -kmod-sit -kmod-ipip -kmod-gre -kmod-gre6 -kmod-wireguard -kmod-vxlan \
-	-ds-lite -6in4 -6rd -gre -wireguard-tools -luci-proto-ipv6 -luci-proto-wireguard -luci-proto-gre \
-	-ethtool -kmod-ipsec -kmod-ipsec4 -kmod-ipsec6 -kmod-xfrm-interface -kmod-nft-xfrm -xfrm -luci-proto-xfrm \
+	-ds-lite -6in4 -6rd -gre -wireguard-tools \
+	-ethtool -kmod-ipsec -kmod-ipsec4 -kmod-ipsec6 -kmod-xfrm-interface -kmod-nft-xfrm -xfrm \
 	-kmod-tls -kmod-dm -kmod-crypto-essiv -kmod-macsec \
 	-kmod-crypto-aead -kmod-crypto-authenc -kmod-crypto-cbc -kmod-crypto-ccm -kmod-crypto-cmac \
 	-kmod-crypto-ctr -kmod-crypto-des -kmod-crypto-ecb -kmod-crypto-echainiv -kmod-crypto-gcm \
 	-kmod-crypto-hmac -kmod-crypto-md5 -kmod-crypto-seqiv -kmod-crypto-sha1 -kmod-crypto-sha256 \
 	-kmod-crypto-sha512 -kmod-crypto-user -zx-sec-ctl \
-	-libopenssl-conf -libopenssl-devcrypto -openssl-util \
-	-luci-app-cpufreq -luci-i18n-cpufreq-zh-cn
+	-libopenssl-conf -libopenssl-devcrypto -openssl-util
 
 define Device/zte_g100s-17n3
   $(Device/zte-xgpon-onu-nand-ubi)
@@ -152,7 +151,7 @@ define Device/zte_g100s-17n3
   DEVICE_COMPAT_VERSION := 2.0
   DEVICE_COMPAT_MESSAGE := 464 MiB single-system UBI layout (mtd7 16 MiB kernel + mtd8 464 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools luci-app-zte-roam $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100s-17n3 zte,zxen-g100s-17n3
 endef
 TARGET_DEVICES += zte_g100s-17n3
@@ -179,7 +178,7 @@ define Device/zte_g100p-17n3-256m
   DEVICE_COMPAT_VERSION := 1.0
   DEVICE_COMPAT_MESSAGE := 256 MiB NAND single-system UBI layout (mtd7 16 MiB kernel @ 0x1700000 + mtd8 213 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools luci-app-zte-roam $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100p-17n3-256m
 endef
 TARGET_DEVICES += zte_g100p-17n3-256m
@@ -206,7 +205,7 @@ define Device/zte_g100p-17n6
   DEVICE_COMPAT_VERSION := 2.0
   DEVICE_COMPAT_MESSAGE := 464 MiB single-system UBI layout (mtd7 16 MiB kernel + mtd8 464 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools luci-app-zte-roam $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100p-17n6
 endef
 TARGET_DEVICES += zte_g100p-17n6

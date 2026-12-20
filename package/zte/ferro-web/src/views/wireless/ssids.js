@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 Wireless SSIDs View — Full Editable CRUD (Create, Edit, Password Toggle, Guest Wi-Fi, Delete)
+// FerroOS 4.0 Wireless SSIDs View — MLO-Aware Smart Layout & Full Editable CRUD
 
 import {
   h,
@@ -7,7 +7,6 @@ import {
   renderBadge,
   renderCard,
   renderDataTable,
-  renderStatTile,
 } from '../../lib/ui-kit.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -73,14 +72,14 @@ function resolveRadioMap(radios) {
 
 function detectBandKey(item, radioMap) {
   const dev = String(item?.device || '').trim();
-  if (item?.mlo || dev.includes(',')) return 'mlo';
+  if (item?.mlo || item?.mld || dev.includes(',')) return 'mlo';
   if (dev === radioMap.r5g || dev === 'radio1' || dev.includes('5g')) return '5g';
   return '2g';
 }
 
 function formatBandBadge(item, radioMap) {
   const key = detectBandKey(item, radioMap);
-  if (key === 'mlo') return renderBadge('info', '双频 Wi-Fi 7 MLO');
+  if (key === 'mlo') return renderBadge('info', '2.4G / 5G 双频合一 (MLO)');
   if (key === '5g') return renderBadge('info', '5 GHz');
   return renderBadge('ok', '2.4 GHz');
 }
@@ -91,21 +90,117 @@ function bandKeyToDevice(bandKey, radioMap) {
   return radioMap.r2g;
 }
 
+function isExtraNetwork(item) {
+  return Boolean(
+    item?.isolate ||
+      item?.network === 'guest' ||
+      /guest|访客|iot|smart/i.test(String(item?.ssid || '')) ||
+      /guest|iot/i.test(String(item?.name || ''))
+  );
+}
+
 function utf8ByteLen(str) {
   if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
   return str.length;
 }
 
-function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, onDone }) {
+function sectionRef(item) {
+  return item?.uci_section || item?.name || '';
+}
+
+function openMloSwitchModal(ctx, { nextVal, mlo, onDone }) {
+  const body = h(
+    'div',
+    { class: 'stack', style: { gap: '12px' } },
+    nextVal
+      ? renderAlert(
+          'info',
+          '开启 Wi-Fi 7 MLO 双频合一模式',
+          '开启后 2.4G 与 5G 将自动聚合为同一 Wi-Fi 7 MLO 无线网络（需 WPA3-SAE 加密），无线终端会短暂重连（约 5–8 秒）。'
+        )
+      : renderAlert(
+          'warn',
+          '关闭 Wi-Fi 7 MLO 并恢复分频热点',
+          '关闭后将自动恢复原 2.4 GHz 与 5 GHz 独立分频热点，无线终端会短暂重连（约 5–8 秒）。'
+        ),
+    mlo?.ssid
+      ? h(
+          'dl',
+          { class: 'kv-list', style: { gridTemplateColumns: 'minmax(96px, 128px) minmax(0, 1fr)' } },
+          h('dt', null, '当前 MLO 网络名'),
+          h('dd', { class: 'mono' }, mlo.ssid)
+        )
+      : null
+  );
+
+  const btn = h(
+    'button',
+    { type: 'button', class: `btn ${nextVal ? 'btn-primary' : 'btn-danger'}` },
+    nextVal ? '确认开启 MLO' : '确认关闭 MLO'
+  );
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.textContent = '切换中…';
+    try {
+      await ctx.api.post('/api/v2/wireless/ssids', {
+        action: 'set_mlo',
+        mlo: nextVal,
+        enabled: nextVal,
+      });
+      ctx.store.closeModal();
+      ctx.store.toast('正在切换 MLO，约 5–8 秒恢复', 'ok', 5000);
+      if (onDone) onDone();
+    } catch (err) {
+      ctx.store.toast(`切换失败：${err?.message || err}`, 'danger');
+      btn.disabled = false;
+      btn.textContent = nextVal ? '确认开启 MLO' : '确认关闭 MLO';
+    }
+  });
+
+  ctx.store.openModal(
+    nextVal ? '开启 Wi-Fi 7 MLO 双频合一' : '关闭 Wi-Fi 7 MLO 切换为分频模式',
+    body,
+    h(
+      'div',
+      { class: 'row' },
+      h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
+      btn
+    )
+  );
+}
+
+function openSsidModal(
+  ctx,
+  {
+    mode,
+    item = null,
+    radioMap,
+    mloOn = false,
+    lockBand = null,
+    defaultBand = null,
+    presetGuest = false,
+    onDone,
+  }
+) {
   const isEdit = mode === 'edit' && item;
   let isGuest = isEdit
-    ? Boolean(item.isolate || item.network === 'guest' || /guest|访客/i.test(item.ssid || ''))
+    ? isExtraNetwork(item) && Boolean(item.isolate || item.network === 'guest' || /guest|访客/i.test(item.ssid || ''))
     : Boolean(presetGuest);
 
-  const initBand = isEdit ? detectBandKey(item, radioMap) : presetGuest ? '2g' : 'mlo';
+  const lockedToMlo = lockBand === 'mlo' || (isEdit && mloOn && detectBandKey(item, radioMap) === 'mlo');
+  const initBand =
+    lockBand ||
+    (isEdit
+      ? detectBandKey(item, radioMap)
+      : defaultBand || (presetGuest ? '2g' : mloOn ? '2g' : '5g'));
+
   const initEnc = isEdit
-    ? (ENC_OPTIONS.some(([v]) => v === item.encryption) ? item.encryption : 'sae-mixed')
-    : 'sae-mixed';
+    ? ENC_OPTIONS.some(([v]) => v === item.encryption)
+      ? item.encryption
+      : 'sae-mixed'
+    : lockedToMlo
+      ? 'sae-mixed'
+      : 'sae-mixed';
 
   const ssidIn = h('input', {
     class: 'input',
@@ -115,14 +210,25 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
     value: isEdit ? item.ssid || '' : presetGuest ? 'FerroOS-Guest' : '',
   });
 
+  const bandOptions = lockedToMlo
+    ? [['mlo', '2.4G / 5G 双频合一 (Wi-Fi 7 MLO)']]
+    : mloOn
+      ? [
+          ['2g', `2.4 GHz 广覆盖频段 (${radioMap.r2g})`],
+          ['5g', `5 GHz 高速频段 (${radioMap.r5g})`],
+        ]
+      : [
+          ['5g', `5 GHz 高速频段 (${radioMap.r5g})`],
+          ['2g', `2.4 GHz 广覆盖频段 (${radioMap.r2g})`],
+        ];
+
+  const resolvedInitBand = bandOptions.some(([v]) => v === initBand) ? initBand : bandOptions[0][0];
   const bandSel = h(
     'select',
-    { class: 'select' },
-    h('option', { value: 'mlo', selected: initBand === 'mlo' }, '双频 Wi-Fi 7 MLO (2.4G + 5G 聚合)'),
-    h('option', { value: '5g', selected: initBand === '5g' }, `5 GHz 高速频段 (${radioMap.r5g})`),
-    h('option', { value: '2g', selected: initBand === '2g' }, `2.4 GHz 广覆盖频段 (${radioMap.r2g})`)
+    { class: 'select', disabled: Boolean(lockedToMlo || lockBand) },
+    ...bandOptions.map(([v, label]) => h('option', { value: v, selected: resolvedInitBand === v }, label))
   );
-  bandSel.value = initBand;
+  bandSel.value = resolvedInitBand;
 
   const encSel = h(
     'select',
@@ -137,6 +243,7 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
     type: 'password',
     autocomplete: 'new-password',
     maxlength: 63,
+    style: { flex: '1 1 0', minWidth: 0 },
     placeholder: isEdit
       ? '留空保持原密码不变（输入 8–63 位修改密码）'
       : '请输入 8–63 位 Wi-Fi 密码',
@@ -168,11 +275,9 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
     h(
       'label',
       null,
-      isEdit
-        ? `Wi-Fi 密码${item.has_key ? '（当前已设置密码，留空则不修改）' : ''}`
-        : 'Wi-Fi 密码'
+      isEdit ? `Wi-Fi 密码${item.has_key ? '（当前已设置密码，留空则不修改）' : ''}` : 'Wi-Fi 密码'
     ),
-    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, pwdIn, eyeBtn)
+    h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', width: '100%', minWidth: 0 } }, pwdIn, eyeBtn)
   );
 
   const openWarn = renderAlert(
@@ -204,7 +309,7 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
   );
 
   const hiddenChk = h('input', { type: 'checkbox', checked: Boolean(isEdit && item.hidden) });
-  const isolateChk = h('input', { type: 'checkbox', checked: isGuest });
+  const isolateChk = h('input', { type: 'checkbox', checked: Boolean(isEdit ? item.isolate : isGuest) });
   const enabledChk = h('input', { type: 'checkbox', checked: isEdit ? !item.disabled : true });
 
   function syncEncUi() {
@@ -219,7 +324,7 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
   syncEncUi();
 
   const presetHost = h('div', { class: 'scenario-pills' });
-  if (!isEdit) {
+  if (!isEdit && !lockBand) {
     const stdPill = h('button', {
       type: 'button',
       class: `scenario-pill ${!isGuest ? 'active' : ''}`.trim(),
@@ -231,11 +336,11 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
         if (!ssidIn.value.trim() || ssidIn.value.trim() === 'FerroOS-Guest') {
           ssidIn.value = '';
         }
-        bandSel.value = 'mlo';
+        bandSel.value = bandOptions[0][0];
         encSel.value = 'sae-mixed';
         syncEncUi();
       },
-    }, '标准无线网络');
+    }, mloOn ? '附加分频网络' : '标准无线网络');
 
     const guestPill = h('button', {
       type: 'button',
@@ -259,23 +364,38 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
   const body = h(
     'div',
     { class: 'stack', style: { gap: '14px' } },
-    !isEdit
+    !isEdit && !lockBand
       ? h(
           'div',
           { class: 'spread' },
           h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '快速创建模板'),
           presetHost
         )
-      : h(
-          'div',
-          { class: 'row', style: { fontSize: '12.5px', color: 'var(--muted)' } },
-          h('span', null, `配置段：${item.name}`),
-          item.ifname ? renderBadge('muted', `接口 ${item.ifname}`) : null
-        ),
+      : isEdit
+        ? h(
+            'div',
+            { class: 'row', style: { fontSize: '12.5px', color: 'var(--muted)' } },
+            h('span', null, `配置段：${sectionRef(item)}`),
+            item.ifname ? renderBadge('muted', `接口 ${item.ifname}`) : null
+          )
+        : null,
+    lockedToMlo
+      ? renderAlert(
+          'info',
+          '当前为 Wi-Fi 7 MLO 双频合一网络',
+          '工作频段已锁定为 2.4G / 5G 聚合以防误拆；如需独立设置 2.4G 与 5G 名称密码，请先关闭 Wi-Fi 7 MLO 模式。'
+        )
+      : null,
     h('div', { class: 'field' }, h('label', null, 'Wi-Fi 名称 (SSID)'), ssidIn),
     h(
       'div',
-      { class: 'form-grid' },
+      {
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))',
+          gap: '14px 16px',
+        },
+      },
       h('div', { class: 'field' }, h('label', null, '工作频段'), bandSel),
       h('div', { class: 'field' }, h('label', null, '加密方式'), encSel)
     ),
@@ -287,29 +407,31 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
       { class: 'switch-row' },
       h(
         'div',
-        null,
+        { style: { minWidth: 0, flex: '1' } },
         h('div', { style: { fontWeight: 600 } }, '隐藏无线网络名称 (隐藏 SSID)'),
         h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '开启后终端扫描不可见，需手动输入名称连接')
       ),
       hiddenChk
     ),
+    !lockedToMlo
+      ? h(
+          'div',
+          { class: 'switch-row' },
+          h(
+            'div',
+            { style: { minWidth: 0, flex: '1' } },
+            h('div', { style: { fontWeight: 600 } }, '访客客户端隔离 (AP Isolation)'),
+            h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '阻止同网络无线终端相互访问，推荐访客 Wi-Fi 开启')
+          ),
+          isolateChk
+        )
+      : null,
     h(
       'div',
       { class: 'switch-row' },
       h(
         'div',
-        null,
-        h('div', { style: { fontWeight: 600 } }, '访客客户端隔离 (AP Isolation)'),
-        h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '阻止同网络无线终端相互访问，推荐访客 Wi-Fi 开启')
-      ),
-      isolateChk
-    ),
-    h(
-      'div',
-      { class: 'switch-row' },
-      h(
-        'div',
-        null,
+        { style: { minWidth: 0, flex: '1' } },
         h('div', { style: { fontWeight: 600 } }, '启用该无线网络'),
         h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '关闭后保留配置并立即暂停广播')
       ),
@@ -332,7 +454,7 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
     }
 
     const encryption = encSel.value;
-    const bandKey = bandSel.value;
+    const bandKey = lockedToMlo ? 'mlo' : bandSel.value;
     if (bandKey === 'mlo' && (encryption === 'psk2' || encryption === 'none')) {
       ctx.store.toast('双频 Wi-Fi 7 MLO 请使用 WPA3-SAE 或 WPA2/WPA3 混合加密', 'warn');
       return;
@@ -355,7 +477,7 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
     const device = bandKeyToDevice(bandKey, radioMap);
     const mlo = bandKey === 'mlo';
     const mld = mlo ? (isEdit && item.mld ? item.mld : 'zte-mld0') : '';
-    const network = isEdit ? item.network || 'lan' : isolateChk.checked && isGuest ? 'lan' : 'lan';
+    const network = isEdit ? item.network || 'lan' : 'lan';
 
     const payload = {
       action: isEdit ? 'save' : 'create',
@@ -366,15 +488,16 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
       mld,
       encryption,
       hidden: hiddenChk.checked,
-      isolate: isolateChk.checked,
-      guest: isGuest || isolateChk.checked,
+      isolate: lockedToMlo ? Boolean(isEdit && item.isolate) : isolateChk.checked,
+      guest: !lockedToMlo && (isGuest || isolateChk.checked),
       network,
       disabled: !enabledChk.checked,
       enabled: enabledChk.checked,
     };
     if (isEdit) {
       payload.name = item.name;
-      payload.section = item.name;
+      payload.section = sectionRef(item);
+      if (item.uci_section) payload.uci_section = item.uci_section;
     }
     if (encryption !== 'none' && key) {
       payload.key = key;
@@ -402,7 +525,15 @@ function openSsidModal(ctx, { mode, item = null, radioMap, presetGuest = false, 
   );
 
   ctx.store.openModal(
-    isEdit ? `编辑无线网络 · ${item.ssid || item.name}` : presetGuest ? '新建访客 Wi-Fi' : '新建无线网络 (SSID)',
+    isEdit
+      ? `编辑无线网络 · ${item.ssid || item.name}`
+      : presetGuest
+        ? '新建访客 Wi-Fi'
+        : lockBand === '2g'
+          ? '新建 2.4 GHz 主网络'
+          : lockBand === '5g'
+            ? '新建 5 GHz 主网络'
+            : '新建无线网络 (SSID)',
     body,
     footer
   );
@@ -445,7 +576,8 @@ function openDeleteModal(ctx, item, totalCount, radioMap, onDone) {
       await ctx.api.post('/api/v2/wireless/ssids', {
         action: 'delete',
         name: item.name,
-        section: item.name,
+        section: sectionRef(item),
+        uci_section: item.uci_section || undefined,
         ssid: item.ssid || '',
       });
       ctx.store.closeModal();
@@ -470,12 +602,245 @@ function openDeleteModal(ctx, item, totalCount, radioMap, onDone) {
   );
 }
 
+function renderPrimaryNetworkCard(
+  ctx,
+  {
+    title,
+    bandKey,
+    bandLabel,
+    bandTone,
+    item,
+    radioMap,
+    mloOn,
+    mloLive,
+    totalCount,
+    isReplay,
+    onDone,
+  }
+) {
+  if (!item) {
+    return renderCard(
+      h(
+        'div',
+        { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
+        h('div', { class: 'row', style: { gap: '8px', flex: '1 1 160px', minWidth: 0 } }, h('h3', { style: { wordBreak: 'break-word' } }, title), renderBadge(bandTone, bandLabel)),
+        renderBadge('muted', '未配置')
+      ),
+      h(
+        'div',
+        { class: 'empty-box' },
+        h('div', { style: { marginBottom: '12px' } }, `尚未配置 ${title}，点击下方按钮一键创建。`),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-primary btn-sm',
+            disabled: isReplay,
+            onClick: () =>
+              openSsidModal(ctx, {
+                mode: 'create',
+                radioMap,
+                mloOn,
+                lockBand: bandKey,
+                defaultBand: bandKey,
+                onDone,
+              }),
+          },
+          `+ 一键创建 ${title}`
+        )
+      )
+    );
+  }
+
+  const toggleChk = h('input', {
+    type: 'checkbox',
+    class: 'apple-switch',
+    checked: !item.disabled,
+    disabled: isReplay,
+    'aria-label': `启用或停用 ${item.ssid || title}`,
+  });
+
+  toggleChk.addEventListener('change', async () => {
+    const nextEnabled = toggleChk.checked;
+    const nextDisabled = !nextEnabled;
+    toggleChk.disabled = true;
+    try {
+      await ctx.api.post('/api/v2/wireless/ssids', {
+        action: 'save',
+        name: item.name,
+        section: sectionRef(item),
+        uci_section: item.uci_section || undefined,
+        ssid: item.ssid || '',
+        device: item.device || bandKeyToDevice(bandKey, radioMap),
+        mlo: bandKey === 'mlo' || Boolean(item.mlo),
+        mld: item.mld || (bandKey === 'mlo' ? 'zte-mld0' : ''),
+        encryption: item.encryption || 'sae-mixed',
+        hidden: Boolean(item.hidden),
+        isolate: Boolean(item.isolate),
+        network: item.network || 'lan',
+        disabled: nextDisabled,
+        enabled: nextEnabled,
+      });
+      ctx.store.toast(
+        nextDisabled ? `已停用「${item.ssid || title}」` : `已启用「${item.ssid || title}」`,
+        'ok'
+      );
+      await onDone();
+    } catch (err) {
+      toggleChk.checked = !nextEnabled;
+      toggleChk.disabled = isReplay;
+      ctx.store.toast(`切换状态失败：${err?.message || err}`, 'danger');
+    }
+  });
+
+  const encText = ENC_SHORT[item.encryption] || item.encryption || '--';
+  const linkInfo =
+    bandKey === 'mlo'
+      ? mloLive?.active
+        ? `2.4G + 5G 双频并发 (${mloLive.links || 2}/2 链路)`
+        : '2.4G + 5G 聚合（待就绪）'
+      : bandKey === '5g'
+        ? `高速 5 GHz (${radioMap.r5g})`
+        : `广覆盖 2.4 GHz (${radioMap.r2g})`;
+
+  const head = h(
+    'div',
+    { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
+    h(
+      'div',
+      { class: 'row', style: { gap: '8px', flex: '1 1 180px', minWidth: 0 } },
+      h('h3', { style: { wordBreak: 'break-word' } }, title),
+      renderBadge(bandTone, bandLabel),
+      renderBadge(
+        item.disabled ? 'muted' : item.ap_enabled ? 'ok' : 'warn',
+        item.disabled ? '已停用' : item.ap_enabled ? '广播中' : '未就绪'
+      )
+    ),
+    h(
+      'div',
+      { class: 'row', style: { gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+      h(
+        'label',
+        {
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '6px',
+            flex: 'none',
+            whiteSpace: 'nowrap',
+            fontSize: '12.5px',
+            color: 'var(--ink-2)',
+            cursor: isReplay ? 'not-allowed' : 'pointer',
+          },
+        },
+        h('span', null, item.disabled ? '已停用' : '广播'),
+        toggleChk
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-sm btn-primary',
+          disabled: isReplay,
+          onClick: () =>
+            openSsidModal(ctx, {
+              mode: 'edit',
+              item,
+              radioMap,
+              mloOn,
+              lockBand: bandKey === 'mlo' ? 'mlo' : null,
+              onDone,
+            }),
+        },
+        '编辑'
+      ),
+      bandKey !== 'mlo'
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              disabled: isReplay,
+              onClick: () => openDeleteModal(ctx, item, totalCount, radioMap, onDone),
+            },
+            '删除'
+          )
+        : null
+    )
+  );
+
+  const infoGrid = h(
+    'div',
+    {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+        gap: '12px',
+      },
+    },
+    h(
+      'div',
+      { class: 'core-pill', style: { minWidth: 0 } },
+      h('div', { class: 'core-pill-top' }, h('span', null, 'Wi-Fi 名称 (SSID)')),
+      h(
+        'div',
+        { class: 'row', style: { gap: '6px', marginTop: '4px' } },
+        h('strong', { style: { fontSize: '16px', color: 'var(--ink)', wordBreak: 'break-word' } }, item.ssid || '(未设置名称)'),
+        item.hidden ? renderBadge('muted', '隐藏 SSID') : null
+      ),
+      h(
+        'div',
+        { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)', marginTop: '4px', overflowWrap: 'anywhere' } },
+        `接口 ${item.ifname || '--'} · ${sectionRef(item)}`
+      )
+    ),
+    h(
+      'div',
+      { class: 'core-pill', style: { minWidth: 0 } },
+      h('div', { class: 'core-pill-top' }, h('span', null, '加密与安全')),
+      h(
+        'div',
+        { class: 'row', style: { gap: '6px', marginTop: '4px' } },
+        h('strong', { style: { fontSize: '15px', color: 'var(--ink)' } }, encText),
+        item.encryption !== 'none'
+          ? renderBadge(item.has_key ? 'ok' : 'warn', item.has_key ? '已设密码' : '未设密码')
+          : renderBadge('warn', '无密码')
+      ),
+      h(
+        'div',
+        { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '4px' } },
+        item.hidden ? '已开启隐藏广播，终端需手动输入名称' : '公开广播 SSID，支持设备直接搜索连接'
+      )
+    ),
+    bandKey === 'mlo'
+      ? h(
+          'div',
+          { class: 'core-pill', style: { minWidth: 0 } },
+          h('div', { class: 'core-pill-top' }, h('span', null, '多链路聚合状态')),
+          h('div', { style: { fontSize: '15px', fontWeight: 650, color: 'var(--blue)', marginTop: '4px', wordBreak: 'break-word' } }, linkInfo),
+          h(
+            'div',
+            { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '4px' } },
+            '终端按信号与负载自动在 2.4G / 5G 并发传输'
+          )
+        )
+      : null
+  );
+
+  return renderCard(head, infoGrid);
+}
+
 export async function renderSsidsTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack' });
   wrap.appendChild(host);
+  let pendingMloTimer = null;
 
   async function loadAndRender() {
+    if (pendingMloTimer) {
+      clearTimeout(pendingMloTimer);
+      pendingMloTimer = null;
+    }
     clearEl(host);
     let data;
     let radiosData = { radios: [] };
@@ -491,41 +856,171 @@ export async function renderSsidsTab(ctx) {
       return;
     }
 
+    const isReplay = Boolean(
+      ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay'
+    );
     const radioMap = resolveRadioMap(radiosData.radios);
     const ssids = data.ssids || [];
-    const activeCnt = ssids.filter((s) => !s.disabled && s.ap_enabled).length;
-    const mloCnt = ssids.filter((s) => detectBandKey(s, radioMap) === 'mlo').length;
-    const openCnt = ssids.filter((s) => s.encryption === 'none').length;
+    const mloLive = data.wifi7_live?.mlo || radiosData.wifi7_live?.mlo || {};
+    const mloIfaces = ssids.filter((s) => detectBandKey(s, radioMap) === 'mlo');
+    const hasLiveMlo = Boolean(mloLive && ('active' in mloLive || 'configured' in mloLive));
+    const mloOn = hasLiveMlo ? Boolean(mloLive.active || mloLive.configured) : mloIfaces.length > 0;
 
-    host.appendChild(
-      h(
-        'div',
-        { class: 'stat-grid' },
-        renderStatTile('已配置无线网络', `${ssids.length} 个`, `${activeCnt} 个广播中`, activeCnt > 0 ? 'ok' : 'neutral'),
-        renderStatTile('双频 Wi-Fi 7 MLO', `${mloCnt} 个`, '2.4G + 5G 单名多链路并发', mloCnt > 0 ? 'info' : 'neutral'),
-        renderStatTile(
-          '无线安全加密',
-          openCnt > 0 ? `含 ${openCnt} 个开放网络` : '全部已加密',
-          openCnt > 0 ? '建议检查开放网络隔离策略' : 'WPA3 / WPA2 安全保护',
-          openCnt > 0 ? 'warn' : 'ok'
-        )
-      )
-    );
+    const scheduleReloadAfterMlo = () => {
+      pendingMloTimer = setTimeout(() => {
+        pendingMloTimer = null;
+        if (wrap.isConnected !== false) loadAndRender();
+      }, 6000);
+    };
 
-    const header = h(
+    // Mode banner at top
+    const modeBar = h(
       'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, `无线网络 (SSID) (${ssids.length})`),
+      { class: 'scenario-bar' },
       h(
         'div',
-        { class: 'row' },
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '刷新'),
+        { class: 'row', style: { gap: '8px', flex: '1 1 220px', minWidth: 0 } },
+        h(
+          'strong',
+          { style: { fontSize: '14px', color: 'var(--ink)', wordBreak: 'break-word' } },
+          mloOn ? '当前为 Wi-Fi 7 MLO 双频合一模式 · 2.4G / 5G 聚合' : '当前为独立分频模式 · 2.4 GHz / 5 GHz 独立管理'
+        ),
+        mloOn
+          ? renderBadge(
+              mloLive.active ? 'ok' : 'warn',
+              mloLive.active ? `双链路已激活 (${mloLive.links || 2}/2)` : '已配置 · 待就绪'
+            )
+          : renderBadge('muted', 'MLO 已关闭'),
+        isReplay ? renderBadge('warn', '只读回放态') : null
+      ),
+      h(
+        'div',
+        { class: 'row', style: { gap: '8px' } },
         h(
           'button',
           {
             type: 'button',
             class: 'btn btn-sm',
-            onClick: () => openSsidModal(ctx, { mode: 'create', radioMap, presetGuest: true, onDone: loadAndRender }),
+            onClick: () => ctx.store.navigate('wireless/radios'),
+          },
+          '前往射频设置'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: `btn btn-sm ${mloOn ? '' : 'btn-primary'}`.trim(),
+            disabled: isReplay,
+            onClick: () =>
+              openMloSwitchModal(ctx, {
+                nextVal: !mloOn,
+                mlo: mloLive,
+                onDone: scheduleReloadAfterMlo,
+              }),
+          },
+          mloOn ? '关闭 MLO 并分频' : '开启 Wi-Fi 7 MLO'
+        ),
+        h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '刷新')
+      )
+    );
+    host.appendChild(modeBar);
+
+    let extraSsids = [];
+
+    if (mloOn) {
+      // Primary unified MLO card only (hide split 2.4G/5G main cards to prevent accidental misconfig)
+      const primaryMlo =
+        mloIfaces.find((s) => !isExtraNetwork(s)) ||
+        ssids.find((s) => mloLive.ssid && s.ssid === mloLive.ssid && !isExtraNetwork(s)) ||
+        ssids.find((s) => !isExtraNetwork(s)) ||
+        null;
+
+      extraSsids = ssids.filter((s) => {
+        if (primaryMlo && s === primaryMlo) return false;
+        if (isExtraNetwork(s)) return true;
+        // Hide split-band primary entries that belong to the unified MLO network
+        if (primaryMlo && s.ssid && primaryMlo.ssid && s.ssid === primaryMlo.ssid) return false;
+        if (s.mld && primaryMlo?.mld && s.mld === primaryMlo.mld) return false;
+        if (/^default_radio\d+$/i.test(String(s.name || ''))) return false;
+        return true;
+      });
+
+      host.appendChild(
+        renderPrimaryNetworkCard(ctx, {
+          title: '2.4G / 5G 双频合一网络 (Wi-Fi 7 MLO)',
+          bandKey: 'mlo',
+          bandLabel: 'Wi-Fi 7 MLO',
+          bandTone: 'info',
+          item: primaryMlo,
+          radioMap,
+          mloOn: true,
+          mloLive,
+          totalCount: ssids.length,
+          isReplay,
+          onDone: loadAndRender,
+        })
+      );
+    } else {
+      // MLO off: symmetric 2-column 2.4G & 5G independent primary network cards
+      const primary2g = ssids.find((s) => !isExtraNetwork(s) && detectBandKey(s, radioMap) === '2g') || null;
+      const primary5g = ssids.find((s) => !isExtraNetwork(s) && detectBandKey(s, radioMap) === '5g') || null;
+      extraSsids = ssids.filter((s) => s !== primary2g && s !== primary5g);
+
+      host.appendChild(
+        h(
+          'div',
+          { class: 'grid-2' },
+          renderPrimaryNetworkCard(ctx, {
+            title: '2.4 GHz 无线网络',
+            bandKey: '2g',
+            bandLabel: '2.4 GHz',
+            bandTone: 'ok',
+            item: primary2g,
+            radioMap,
+            mloOn: false,
+            mloLive,
+            totalCount: ssids.length,
+            isReplay,
+            onDone: loadAndRender,
+          }),
+          renderPrimaryNetworkCard(ctx, {
+            title: '5 GHz 无线网络',
+            bandKey: '5g',
+            bandLabel: '5 GHz',
+            bandTone: 'info',
+            item: primary5g,
+            radioMap,
+            mloOn: false,
+            mloLive,
+            totalCount: ssids.length,
+            isReplay,
+            onDone: loadAndRender,
+          })
+        )
+      );
+    }
+
+    const extraHead = h(
+      'div',
+      { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
+      h('h3', null, `访客与附加网络 (${extraSsids.length})`),
+      h(
+        'div',
+        { class: 'row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm',
+            disabled: isReplay,
+            onClick: () =>
+              openSsidModal(ctx, {
+                mode: 'create',
+                radioMap,
+                mloOn,
+                presetGuest: true,
+                onDone: loadAndRender,
+              }),
           },
           '+ 访客 Wi-Fi'
         ),
@@ -534,14 +1029,22 @@ export async function renderSsidsTab(ctx) {
           {
             type: 'button',
             class: 'btn btn-sm btn-primary',
-            onClick: () => openSsidModal(ctx, { mode: 'create', radioMap, presetGuest: false, onDone: loadAndRender }),
+            disabled: isReplay,
+            onClick: () =>
+              openSsidModal(ctx, {
+                mode: 'create',
+                radioMap,
+                mloOn,
+                presetGuest: false,
+                onDone: loadAndRender,
+              }),
           },
-          '+ 新建无线网络 (SSID)'
+          '+ 新建附加网络 (SSID)'
         )
       )
     );
 
-    const table = renderDataTable(
+    const extraTable = renderDataTable(
       [
         {
           key: 'ssid',
@@ -560,7 +1063,7 @@ export async function renderSsidsTab(ctx) {
               h(
                 'div',
                 { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)', marginTop: '2px' } },
-                `${r.ifname || '--'} · ${r.name}`
+                `${r.ifname || '--'} · ${sectionRef(r)}`
               )
             ),
         },
@@ -604,6 +1107,7 @@ export async function renderSsidsTab(ctx) {
                 {
                   type: 'button',
                   class: 'btn btn-sm',
+                  disabled: isReplay,
                   onClick: async (ev) => {
                     const btn = ev.currentTarget;
                     btn.disabled = true;
@@ -612,7 +1116,8 @@ export async function renderSsidsTab(ctx) {
                       await ctx.api.post('/api/v2/wireless/ssids', {
                         action: 'save',
                         name: r.name,
-                        section: r.name,
+                        section: sectionRef(r),
+                        uci_section: r.uci_section || undefined,
                         ssid: r.ssid || '',
                         device: r.device || radioMap.r2g,
                         mlo: Boolean(r.mlo),
@@ -631,7 +1136,7 @@ export async function renderSsidsTab(ctx) {
                       await loadAndRender();
                     } catch (err) {
                       ctx.store.toast(`切换状态失败：${err?.message || err}`, 'danger');
-                      btn.disabled = false;
+                      btn.disabled = isReplay;
                     }
                   },
                 },
@@ -642,7 +1147,15 @@ export async function renderSsidsTab(ctx) {
                 {
                   type: 'button',
                   class: 'btn btn-sm btn-primary',
-                  onClick: () => openSsidModal(ctx, { mode: 'edit', item: r, radioMap, onDone: loadAndRender }),
+                  disabled: isReplay,
+                  onClick: () =>
+                    openSsidModal(ctx, {
+                      mode: 'edit',
+                      item: r,
+                      radioMap,
+                      mloOn,
+                      onDone: loadAndRender,
+                    }),
                 },
                 '编辑'
               ),
@@ -651,6 +1164,7 @@ export async function renderSsidsTab(ctx) {
                 {
                   type: 'button',
                   class: 'btn btn-sm btn-danger',
+                  disabled: isReplay,
                   onClick: () => openDeleteModal(ctx, r, ssids.length, radioMap, loadAndRender),
                 },
                 '删除'
@@ -658,11 +1172,11 @@ export async function renderSsidsTab(ctx) {
             ),
         },
       ],
-      ssids,
-      '暂未配置无线网络，点击右上角「+ 新建无线网络 (SSID)」快速创建。'
+      extraSsids,
+      '暂无访客或附加无线网络，点击右上角「+ 访客 Wi-Fi」可快速创建带客户端隔离的访客热点。'
     );
 
-    host.appendChild(renderCard(header, table));
+    host.appendChild(renderCard(extraHead, extraTable));
   }
 
   await loadAndRender();

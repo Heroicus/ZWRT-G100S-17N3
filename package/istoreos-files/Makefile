@@ -19,9 +19,32 @@ endef
 
 define Package/ferro-base-defaults/description
   Headless base runtime defaults decoupled from istoreos-files (P0-02): owns
-  board defaults, FullCone/UPnP/system uci-defaults, blockmount/storage hotplug,
-  odhcpd-state/io_uring/debug/wan_drop/zprintk init scripts, sysctl tuning,
-  preinit failsafe dropbear helper, and curl wrapper without any LuCI or iStoreOS branding.
+  board defaults, 1200 MHz fixed-rail cpufreq init/config, FullCone/UPnP/system
+  uci-defaults, blockmount/storage hotplug, odhcpd-state/io_uring/debug/wan_drop/
+  zprintk init scripts, sysctl tuning, preinit failsafe dropbear helper, and
+  curl wrapper without any LuCI or iStoreOS branding.
+endef
+
+define Package/ferro-base-defaults/conffiles
+/etc/config/cpufreq
+endef
+
+define Package/ferro-base-defaults/postinst
+#!/bin/sh
+
+HOST_SED="$(subst ${STAGING_DIR_HOST},$${STAGING_DIR_HOST},$(SED))"
+
+[ -n "$${IPKG_INSTROOT}" ] && {
+	[ -s "$${IPKG_INSTROOT}/etc/apk/arch" ] && grep -q '^aarch64_' "$${IPKG_INSTROOT}/etc/apk/arch" && {
+		grep -Fxq "aarch64_generic" "$${IPKG_INSTROOT}/etc/apk/arch" || {
+			echo "add aarch64_generic to /etc/apk/arch"
+			echo "aarch64_generic" >> "$${IPKG_INSTROOT}/etc/apk/arch"
+		}
+	}
+	[ -f "$${IPKG_INSTROOT}/etc/apk/repositories.d/distfeeds.list" ] && \
+		$${HOST_SED} '\#/\(base\|kmods/.*\|packages\|routing\|telephony\|video\)/packages\.adb$$#!d' "$${IPKG_INSTROOT}/etc/apk/repositories.d/distfeeds.list"
+}
+true
 endef
 
 define Package/$(PKG_NAME)
@@ -29,7 +52,6 @@ define Package/$(PKG_NAME)
   CATEGORY:=Base system
   TITLE:=iStoreOS files
   MAINTAINER:=jjm2473 <jjm2473@gmail.com>
-  DEFAULT:=y
   HIDDEN:=y
   DEPENDS:=+ferro-base-defaults +luci-theme-zwrt
 endef
@@ -60,16 +82,18 @@ endef
 Build/Compile = $(Build/Compile/Default)
 
 define Package/ferro-base-defaults/install
-	$(INSTALL_DIR) $(1)/etc/board.d $(1)/etc/crontabs $(1)/etc/dropbear \
+	$(INSTALL_DIR) $(1)/etc/board.d $(1)/etc/config $(1)/etc/crontabs $(1)/etc/dropbear \
 		$(1)/etc/hotplug.d/block $(1)/etc/hotplug.d/iface \
 		$(1)/etc/init.d $(1)/etc/sysctl.d $(1)/etc/uci-defaults \
 		$(1)/lib/preinit $(1)/usr/libexec $(1)/usr/sbin
 	$(INSTALL_BIN) ./files/etc/board.d/10_system $(1)/etc/board.d/10_system
+	$(INSTALL_CONF) ./files/etc/config/cpufreq $(1)/etc/config/cpufreq
 	$(INSTALL_DATA) ./files/etc/crontabs/root $(1)/etc/crontabs/root
 	$(INSTALL_DATA) ./files/etc/dropbear/dropbear_failsafe_host_key $(1)/etc/dropbear/dropbear_failsafe_host_key
 	$(INSTALL_DATA) ./files/etc/hotplug.d/block/09-blockmount $(1)/etc/hotplug.d/block/09-blockmount
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/19-fw-wan-input $(1)/etc/hotplug.d/iface/19-fw-wan-input
 	$(INSTALL_BIN) ./files/etc/init.d/blockmount $(1)/etc/init.d/blockmount
+	$(INSTALL_BIN) ./files/etc/init.d/cpufreq $(1)/etc/init.d/cpufreq
 	$(INSTALL_BIN) ./files/etc/init.d/debug $(1)/etc/init.d/debug
 	$(INSTALL_BIN) ./files/etc/init.d/io_uring $(1)/etc/init.d/io_uring
 	$(INSTALL_BIN) ./files/etc/init.d/odhcpd-state $(1)/etc/init.d/odhcpd-state
@@ -86,17 +110,19 @@ define Package/ferro-base-defaults/install
 	$(INSTALL_BIN) ./files/usr/sbin/curl $(1)/usr/sbin/curl
 endef
 
-# P0-02: istoreos-files installs only legacy branding/LuCI glue; all 20 headless runtime
+# P0-02: istoreos-files installs only legacy branding/LuCI glue; all 22 headless runtime
 # files are owned exclusively by ferro-base-defaults (zero file collision).
 define Package/$(PKG_NAME)/install
 	$(CP) ./files/* $(1)/
 	rm -f \
 		$(1)/etc/board.d/10_system \
+		$(1)/etc/config/cpufreq \
 		$(1)/etc/crontabs/root \
 		$(1)/etc/dropbear/dropbear_failsafe_host_key \
 		$(1)/etc/hotplug.d/block/09-blockmount \
 		$(1)/etc/hotplug.d/iface/19-fw-wan-input \
 		$(1)/etc/init.d/blockmount \
+		$(1)/etc/init.d/cpufreq \
 		$(1)/etc/init.d/debug \
 		$(1)/etc/init.d/io_uring \
 		$(1)/etc/init.d/odhcpd-state \
@@ -111,7 +137,7 @@ define Package/$(PKG_NAME)/install
 		$(1)/usr/libexec/blockmount.sh \
 		$(1)/usr/libexec/blockphy.sh \
 		$(1)/usr/sbin/curl
-	rmdir $(1)/etc/board.d $(1)/etc/crontabs $(1)/etc/dropbear \
+	rmdir $(1)/etc/board.d $(1)/etc/config $(1)/etc/crontabs $(1)/etc/dropbear \
 		$(1)/etc/hotplug.d/block $(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d \
 		$(1)/etc/sysctl.d $(1)/lib/preinit $(1)/lib \
 		$(1)/usr/libexec $(1)/usr/sbin 2>/dev/null || true

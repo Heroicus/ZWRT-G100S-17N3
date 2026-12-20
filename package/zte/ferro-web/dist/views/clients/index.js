@@ -8,7 +8,6 @@ renderCard,
 renderDataTable,
 renderSignalBars,
 renderStatTile,
-renderTabs,
 } from '../../lib/ui-kit.js';
 import { renderDeviceIconSvg } from '../../lib/icons.js';
 const GROUPS_STORAGE_KEY = 'ferro_client_groups_v1';
@@ -1069,16 +1068,6 @@ let keyword = '';
 let clientsData = { counts: {}, clients: [] };
 const wrap = h('div', { class: 'stack' });
 const bodyHost = h('div', { class: 'stack' });
-wrap.appendChild(
-renderTabs(
-[
-{ id: 'list', label: '在线终端' },
-{ id: 'policy', label: '分组与管控' },
-],
-activeTab,
-(id) => ctx.store.navigate(`clients/${id}`)
-)
-);
 wrap.appendChild(bodyHost);
 async function loadAndRender() {
 while (bodyHost.firstChild) bodyHost.removeChild(bodyHost.firstChild);

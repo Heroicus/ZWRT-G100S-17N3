@@ -24,6 +24,7 @@ pub const PON_CALIBRATE_BIN: &str = "/usr/sbin/zte-pon-calibrate";
 pub const PON_DEBUG_BIN: &str = "/usr/sbin/zte-pon-debug";
 pub const PONDCTL_BIN: &str = "/usr/bin/zte-pondctl";
 pub const IPTV_CTL_BIN: &str = "/usr/sbin/zte-iptv-ctl";
+pub const IPTV_INIT_SCRIPT: &str = "/etc/init.d/zte-iptv";
 pub const IPTV_MENU_JSON: &str = "/usr/share/luci/menu.d/luci-app-zte-iptv.json";
 pub const NET_INIT: &str = "/etc/init.d/network";
 pub const FW_INIT: &str = "/etc/init.d/firewall";

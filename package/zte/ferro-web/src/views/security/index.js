@@ -10,15 +10,9 @@ import {
   renderCard,
   renderDataTable,
   renderStatTile,
-  renderTabs,
 } from '../../lib/ui-kit.js';
 
-const TABS = [
-  { id: 'firewall', label: '防火墙' },
-  { id: 'nat', label: '端口转发' },
-  { id: 'vpn', label: 'IPsec / VPN' },
-  { id: 'access', label: '访问安全' },
-];
+const VALID_SUBROUTES = new Set(['firewall', 'nat', 'vpn', 'access']);
 
 const POLICY_OPTIONS = [
   { value: 'ACCEPT', label: 'ACCEPT（允许）' },
@@ -1616,12 +1610,8 @@ export async function renderView(ctx, subRoute) {
     : subRoute === 'rules' ? 'firewall'
     : subRoute === 'ssh' ? 'access'
     : subRoute;
-  const active = TABS.some((t) => t.id === norm) ? norm : 'firewall';
-  const wrap = h('div', { class: 'stack' });
+  const active = VALID_SUBROUTES.has(norm) ? norm : 'firewall';
   const host = h('div', { class: 'stack' });
-
-  wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`security/${id}`)));
-  wrap.appendChild(host);
 
   async function paint() {
     clearEl(host);
@@ -1636,5 +1626,5 @@ export async function renderView(ctx, subRoute) {
   }
 
   await paint();
-  return wrap;
+  return host;
 }

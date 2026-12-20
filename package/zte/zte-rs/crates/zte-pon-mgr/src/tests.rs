@@ -726,6 +726,35 @@ fn test_bind_wan_pppoe_conflicts_stdin_and_redaction() {
 }
 
 #[test]
+fn test_bind_iptv_headless_pure_ferro40_without_luci_menu() {
+    let td = TempDir::new("bind-iptv-pure40");
+    setup_base_router_uci(&td);
+    // Pure FerroOS 4.0: zte-iptv-runtime ships /usr/sbin/zte-iptv-ctl + /etc/init.d/zte-iptv
+    // with ZERO /usr/share/luci/menu.d/luci-app-zte-iptv.json!
+    td.write_exec("/usr/sbin/zte-iptv-ctl", "#!/bin/sh\nexit 0\n");
+    td.write_exec("/etc/init.d/zte-iptv", "#!/bin/sh /etc/rc.common\n");
+
+    let ctx = td.ctx();
+    let (rc, stdout, stderr) = dispatch(&ctx, &args(&["zte-pon-mgr", "bind-context"]), true);
+    assert_eq!(rc, 0, "stderr: {stderr}");
+    assert!(
+        stdout.contains("\"iptv_installed\":true"),
+        "pure 4.0 headless IPTV runtime must be detected: {stdout}"
+    );
+
+    let (rc, stdout, stderr) = dispatch(
+        &ctx,
+        &args(&["zte-pon-mgr", "bind-iptv", "role=unicast", "vid=43"]),
+        true,
+    );
+    assert_eq!(rc, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        r#"{"ok":true,"role":"unicast","wan_dev":"pon","vlan_id":"43","mcast_vlan":""}"#
+    );
+}
+
+#[test]
 fn test_bind_iptv_unicast_multicast_and_conflicts() {
     let td = TempDir::new("bind-iptv");
     setup_base_router_uci(&td);

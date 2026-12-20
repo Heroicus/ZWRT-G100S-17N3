@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=3.3.1
-PKG_RELEASE:=37
+PKG_VERSION:=4.0.0
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_FILE_DEPENDS := \
@@ -64,7 +64,7 @@ core_links = $(shell awk '($$1=="production" || $$1=="ferro-api") && $$4=="$(1)"
 
 define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
-		$(1)/etc/config $(1)/usr/libexec/rpcd $(1)/usr/share/rpcd/acl.d \
+		$(1)/etc/config \
 		$(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
@@ -79,8 +79,6 @@ define Package/zte-core/install
 		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
 	fi
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
-	$(INSTALL_BIN) ./files/usr/libexec/rpcd/luci.zte-ota $(1)/usr/libexec/rpcd/luci.zte-ota
-	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-zte-ota.json $(1)/usr/share/rpcd/acl.d/luci-zte-ota.json
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
 	$(INSTALL_BIN) ./files/etc/uci-defaults/96-ferro-apid $(1)/etc/uci-defaults/96-ferro-apid
 	$(INSTALL_BIN) ./files/etc/uci-defaults/98-zte-ota-mirror-migrate $(1)/etc/uci-defaults/98-zte-ota-mirror-migrate

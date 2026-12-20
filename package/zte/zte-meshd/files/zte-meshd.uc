@@ -137,6 +137,19 @@ function ensure_batman_network(enable) {
 	return false;
 }
 
+/* Issue #24: persist wireless UCI to flash before driver reload and serialize clean
+ * down/up restarts whenever VAP topology changes to avoid mt7996e hot-swap panics. */
+function exec_safe_wifi_apply(clean_restart, reason) {
+	system('sync >/dev/null 2>&1');
+	const tag = replace('' + (reason || 'wireless_update'), /[^0-9A-Za-z_.-]/g, '_');
+	if (clean_restart) {
+		system(sprintf('logger -t zte-meshd "VAP topology change (%s); running sync + serialized wifi down/sleep 2/up" >/dev/null 2>&1', tag));
+		system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down; sleep 2; /sbin/wifi up) >/dev/null 2>&1 &');
+	} else {
+		system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi reload) >/dev/null 2>&1 &');
+	}
+}
+
 /* Remove zmesh-managed VAPs / MLD sections and re-enable any suspended default VAPs */
 function teardown_managed_wireless() {
 	let changed = false;
@@ -171,7 +184,7 @@ function teardown_managed_wireless() {
 
 		if (uci_dirty) {
 			uci.commit('wireless');
-			system('/sbin/wifi reload >/dev/null 2>&1 &');
+			exec_safe_wifi_apply(true, 'teardown_managed_wireless');
 			changed = true;
 		}
 	}
@@ -1057,8 +1070,8 @@ function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 		if (uci.get('zte_mesh', nsec_u))
 			uci.delete('zte_mesh', nsec_u);
 		uci.commit('zte_mesh');
-		teardown_managed_wireless();
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
+		if (!teardown_managed_wireless())
+			exec_safe_wifi_apply(true, 'unbind_restore');
 	} else {
 		for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
 			const bp = `${NET_BAK_DIR}/${f}`;
@@ -1139,7 +1152,7 @@ function restore_network_backup(force_default_fallback, is_explicit_unbind) {
 		system('/etc/init.d/odhcpd reload >/dev/null 2>&1');
 		system('(/etc/init.d/network reload; ifup lan; ifup wan; sleep 3; /etc/init.d/dropbear reload) >/dev/null 2>&1 &');
 		system('/etc/init.d/firewall reload >/dev/null 2>&1 &');
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
+		exec_safe_wifi_apply(true, 'restore_network_backup');
 	}
 	return restored;
 }
@@ -1154,7 +1167,7 @@ function recover_pending_rollback() {
 		rename(WIRELESS_BAK_PATH, '/etc/config/wireless');
 		unlink(WIRELESS_PENDING_SENTINEL);
 		state.tx_status = 'rolled_back';
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
+		exec_safe_wifi_apply(true, 'recover_pending_rollback');
 	}
 }
 
@@ -2283,7 +2296,7 @@ function schedule_5g_ap_health_check(radios, profile, node_ov, sig) {
 			     target, res.reason, state.radio5g_heal_attempts));
 		system(sprintf('logger -t zte-meshd "5G AP %s unhealthy (%s); self-healing via wifi down/up (attempt %d/2)" >/dev/null 2>&1',
 			       target, res.reason, state.radio5g_heal_attempts));
-		system(sprintf('(/sbin/wifi down %s; ip link set dev mesh0 nomaster 2>/dev/null; ip link set dev mesh0 down 2>/dev/null; iw dev mesh0 del 2>/dev/null; sleep 2; /sbin/wifi up %s) >/dev/null 2>&1 &',
+		system(sprintf('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down %s; ip link set dev mesh0 nomaster 2>/dev/null; ip link set dev mesh0 down 2>/dev/null; iw dev mesh0 del 2>/dev/null; sleep 2; /sbin/wifi up %s) >/dev/null 2>&1 &',
 			       target, target));
 		schedule_5g_ap_health_check(radios, profile, node_ov, sig);
 	});
@@ -2388,7 +2401,8 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 					unlink(WIRELESS_PENDING_SENTINEL);
 					state.last_wireless_sig = '';
 					state.tx_status = 'rolled_back';
-					system('/sbin/wifi reload >/dev/null 2>&1 &');
+					system('sync >/dev/null 2>&1');
+					system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down; sleep 2; /sbin/wifi up) >/dev/null 2>&1 &');
 				}
 			});
 		}
@@ -2401,6 +2415,43 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 
 	const uci = cursor();
 	uci.load('wireless');
+
+	/* Issue #24: snapshot VAP topology before/after UCI rewrite so any VAP add/del,
+	 * default_radio* toggle, extra_bss change, or BSSID<->SSID slot swap triggers
+	 * sync + clean serialized wifi down/sleep 2/up instead of in-place wifi reload. */
+	const snap_vap_topology = (u) => {
+		const snap = {};
+		u.foreach('wireless', 'wifi-iface', (s) => {
+			const name = s['.name'];
+			if (!name)
+				return;
+			const dev_s = (type(s.device) == 'array') ? join(',', s.device) : (s.device || '');
+			const dis_s = (s.disabled == '1') ? '1' : '0';
+			const mgr_s = (s.zmesh_managed == '1') ? '1' : '0';
+			snap['iface:' + name] = sprintf('%s|%s|%s|%s|%s|%s|%s',
+				dev_s, s.mode || '', s.ifname || '', dis_s, s.ssid || '', s.mld || '', mgr_s);
+		});
+		u.foreach('wireless', 'wifi-mld', (m) => {
+			const name = m['.name'];
+			if (!name)
+				return;
+			snap['mld:' + name] = sprintf('%s|%s',
+				m.ssid || '', (m.zmesh_managed == '1') ? '1' : '0');
+		});
+		return snap;
+	};
+	const detect_vap_topology_change = (before_map, after_map) => {
+		for (let k, v in before_map) {
+			if (after_map[k] != v)
+				return true;
+		}
+		for (let k, v in after_map) {
+			if (before_map[k] != v)
+				return true;
+		}
+		return false;
+	};
+	const before_vaps = snap_vap_topology(uci);
 
 	const stale = [];
 	uci.foreach('wireless', 'wifi-iface', (s) => {
@@ -2744,10 +2795,19 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		teardown_stale_mesh0_netdev();
 	}
 
+	const after_vaps = snap_vap_topology(uci);
+	const vap_topo_changed = detect_vap_topology_change(before_vaps, after_vaps);
+
 	uci.commit('wireless');
+	system('sync >/dev/null 2>&1');
 	state.last_wireless_sig = sig;
 	if (!skip_wifi_reload) {
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
+		if (vap_topo_changed) {
+			system('logger -t zte-meshd "VAP topology changed; running sync + serialized wifi down/sleep 2/up" >/dev/null 2>&1');
+			system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down; sleep 2; /sbin/wifi up) >/dev/null 2>&1 &');
+		} else {
+			system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi reload) >/dev/null 2>&1 &');
+		}
 		schedule_5g_ap_health_check(radios, profile, node_ov, sig);
 	}
 	enforce_local_acl_kicks(profile);
@@ -2762,7 +2822,8 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 				unlink(WIRELESS_PENDING_SENTINEL);
 				state.last_wireless_sig = '';
 				state.tx_status = 'rolled_back';
-				system('/sbin/wifi reload >/dev/null 2>&1 &');
+				system('sync >/dev/null 2>&1');
+				system('(trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down; sleep 2; /sbin/wifi up) >/dev/null 2>&1 &');
 			}
 		});
 	}
@@ -3022,7 +3083,7 @@ function apply_agent_network(bundle, ctrl_mac, rx_ifname) {
 	apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id] || {}, false, true);
 	system('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
 	system('/etc/init.d/odhcpd reload >/dev/null 2>&1');
-	system('(/etc/init.d/network reload; ifup lan; sleep 3; /sbin/wifi reload; /etc/init.d/dropbear reload) >/dev/null 2>&1 &');
+	system('(/etc/init.d/network reload; ifup lan; sleep 3; (trap \'/bin/lock -u /var/lock/zmesh-wifi.lock 2>/dev/null || true\' EXIT; /bin/lock /var/lock/zmesh-wifi.lock 2>/dev/null || true; /sbin/wifi down; sleep 2; /sbin/wifi up); /etc/init.d/dropbear reload) >/dev/null 2>&1 &');
 	system('/etc/init.d/firewall reload >/dev/null 2>&1 &');
 	npu_roam_flush('', '', true);
 	sync_transport_config({ pair_sec: 0, rebind: true });
@@ -5910,7 +5971,7 @@ function cleanup_temp_easymesh_bsta() {
 		if (was_dis && length(radio_sec) > 0 && uci.get('wireless', radio_sec))
 			uci.set('wireless', radio_sec, 'disabled', '1');
 		uci.commit('wireless');
-		system('/sbin/wifi reload >/dev/null 2>&1 &');
+		exec_safe_wifi_apply(true, 'cleanup_temp_easymesh_bsta');
 	}
 }
 
@@ -5963,7 +6024,7 @@ function ensure_temp_easymesh_bsta_for_wps() {
 	uci.set('wireless', 'zmesh_bsta', 'multi_ap_profile', '2');
 	uci.set('wireless', 'zmesh_bsta', 'wps_pushbutton', '1');
 	uci.commit('wireless');
-	system('/sbin/wifi reload >/dev/null 2>&1 &');
+	exec_safe_wifi_apply(true, 'ensure_temp_easymesh_bsta');
 	return true;
 }
 
@@ -6735,7 +6796,7 @@ const ubus_methods = {
 					if (uci.load('wireless') && uci.get('wireless', 'zmesh_bsta')) {
 						uci.set('wireless', 'zmesh_bsta', 'bssid', tbss);
 						uci.commit('wireless');
-						system('/sbin/wifi reload >/dev/null 2>&1 &');
+						exec_safe_wifi_apply(false, 'slave_bh_steer');
 					}
 				}
 			} else if (ev == 'slave_cmd' && state.role == 'agent') {
@@ -6988,8 +7049,11 @@ const ubus_methods = {
 
 	sync_all: {
 		call: function() {
+			invalidate_status_cache(true);
 			detect_identity();
+			_identity_ts = mono_time();
 			load_config();
+			state.last_wireless_sig = '';
 			push_config_to_agents();
 			return { ok: true };
 		}
@@ -7716,6 +7780,7 @@ const ubus_methods = {
 			load_config();
 			if (req?.args?.meta_only)
 				return { ok: true };
+			state.last_wireless_sig = '';
 			if (req?.args?.radio_only) {
 				if (state.cfg.enabled) {
 					const target_nid = lc('' + (req.args?.node_id || ''));

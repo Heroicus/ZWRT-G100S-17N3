@@ -44,14 +44,17 @@ grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$ldir/.config"
 grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
-              PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
-              PACKAGE_luci-app-zte-home PACKAGE_luci-theme-zwrt PACKAGE_ksmbd-server \
-              PACKAGE_kmod-fs-ksmbd PACKAGE_luci-app-ksmbd; do
+              PACKAGE_zte-miniolt PACKAGE_zte-core PACKAGE_ferro-web \
+              PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core PACKAGE_zte-pon-tools \
+              PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
+              PACKAGE_zte-iptv-runtime PACKAGE_zte-roam-runtime \
+              PACKAGE_rpcd PACKAGE_uhttpd PACKAGE_libustream-openssl \
+              PACKAGE_ksmbd-server PACKAGE_kmod-fs-ksmbd; do
     grep -Fxq "CONFIG_$option=y" .config || die "Missing CONFIG_$option"
 done
 if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config ||
-   grep -Eq '^CONFIG_(PACKAGE_quickstart|PACKAGE_luci-app-quickstart|PACKAGE_samba4-server|PACKAGE_unishare|PACKAGE_luci-theme-argon|PACKAGE_luci-theme-bootstrap|PACKAGE_luci-theme-design|PACKAGE_luci-app-argon-config)=y$' .config; then
-    die "Incompatible build configuration"
+   grep -Eq '^CONFIG_PACKAGE_(luci|luci-[a-z0-9-]+|istoreos-files|istoreos-intl|quickstart|taskd|lua|uhttpd-mod-ubus|samba4-server|unishare)=y$' .config; then
+    die "Incompatible build configuration (legacy LuCI/iStoreOS or unsafe option enabled)"
 fi
 for pkg in libxtables libip4tc libip6tc libiptext libiptext6 libiptext-nft \
            xtables-nft iptables-nft ip6tables-nft \
@@ -124,18 +127,20 @@ for board in sys.argv[5:]:
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
+    for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if not any(row.split()[:2] == ["-rwxr-xr-x", "0/0"] and
-               row.endswith(" squashfs-root/usr/libexec/rpcd/luci.zte-ota")
-               for row in listing.splitlines()):
-        sys.exit(f"Missing or non-executable usr/libexec/rpcd/luci.zte-ota in {board}")
-    if read("etc/zwrt_version").strip() != "3.3.1":
+    if read("etc/zwrt_version").strip() != "4.0.0":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
-    home_menu = json.loads(read("usr/share/luci/menu.d/luci-app-zte-home.json"))
-    if "admin/zwrt-home" not in home_menu:
-        sys.exit(f"Missing luci-app-zte-home menu entry in {board}")
+    root_idx = read("www/index.html")
+    if "/ferro/" not in root_idx or "location.replace" not in root_idx:
+        sys.exit(f"Missing / -> /ferro/ redirect in www/index.html in {board}")
+    ferro_idx = read("www/ferro/index.html")
+    if "FerroOS 4.0" not in ferro_idx or "./main.js" not in ferro_idx:
+        sys.exit(f"Missing FerroOS 4.0 cockpit index in {board}")
+    for forbidden_path in (" squashfs-root/www/cgi-bin/luci", " squashfs-root/www/luci-static", " squashfs-root/usr/lib/lua"):
+        if forbidden_path in listing:
+            sys.exit(f"Forbidden legacy LuCI path {forbidden_path.strip()} in {board}")
     db = read("lib/apk/db/installed")
     lines = []
     for entry in db.strip().split("\n\n"):
@@ -145,8 +150,8 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v3.3.1/packages.adb" not in defaults:
-        sys.exit(f"Missing v3.3.1 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.0.0/packages.adb" not in defaults:
+        sys.exit(f"Missing v4.0.0 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")
