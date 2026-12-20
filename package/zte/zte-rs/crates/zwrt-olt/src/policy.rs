@@ -20,7 +20,7 @@ use crate::hal::{OltError, PonFamily, Result};
 use crate::omci::{AniGOpticalDiag, BridgeProvisionSpec, VlanTagMode};
 
 /// 默认 `fttr0` 内核 sysfs 目录路径。
-pub const DEFAULT_FTTR_SYSFS_DIR: &str = "/sys/class/net/fttr0";
+pub const DEFAULT_FTTR_SYSFS_DIR: &str = "/sys/class/net/fttr0/device";
 /// 默认内核客户端隔离开关属性文件名。
 pub const FTTR_ISOLATE_ATTR: &str = "fttr_client_isolate";
 /// 默认内核 GEM 活跃列表属性文件名。
@@ -207,7 +207,24 @@ pub struct LinuxFttrSysfs {
 
 impl Default for LinuxFttrSysfs {
     fn default() -> Self {
-        Self::new(DEFAULT_FTTR_SYSFS_DIR)
+        // 3.3.0+ attaches the fttr attribute group to the ethernet device
+        // (`fttr0/device/...`); keep supporting kernels that expose the files
+        // directly under `fttr0/`.
+        let current = Path::new(DEFAULT_FTTR_SYSFS_DIR);
+        if current.join(FTTR_ISOLATE_ATTR).exists()
+            || current.join(FTTR_GEM_LIST_ATTR).exists()
+            || current.join(FTTR_ISOLATE_STATS_ATTR).exists()
+        {
+            return Self::new(current);
+        }
+        let legacy = Path::new("/sys/class/net/fttr0");
+        if legacy.join(FTTR_ISOLATE_ATTR).exists()
+            || legacy.join(FTTR_GEM_LIST_ATTR).exists()
+            || legacy.join(FTTR_ISOLATE_STATS_ATTR).exists()
+        {
+            return Self::new(legacy);
+        }
+        Self::new(current)
     }
 }
 

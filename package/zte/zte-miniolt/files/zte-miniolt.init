@@ -65,9 +65,13 @@ start_service() {
 
 stop_service() {
 	assert_laser_off
-	if [ -w /sys/class/net/fttr0/fttr_gem_list ]; then
-		echo '' > /sys/class/net/fttr0/fttr_gem_list 2>/dev/null || true
-	fi
+	local p
+	for p in /sys/class/net/fttr0/device/fttr_gem_list /sys/class/net/fttr0/fttr_gem_list; do
+		if [ -w "$p" ]; then
+			echo '' > "$p" 2>/dev/null || true
+			break
+		fi
+	done
 	rm -f "$WORKDIR/state.json" "$WORKDIR/state.json.tmp" 2>/dev/null || true
 	if [ -d /sys/class/net/fttr0 ]; then
 		ip link set dev fttr0 nomaster down >/dev/null 2>&1 || true

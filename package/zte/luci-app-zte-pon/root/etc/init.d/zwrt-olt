@@ -18,13 +18,26 @@ ZWRT_OLT_SPI_ROOT="${ZWRT_OLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
 ZWRT_OLT_SPI_DEVICES="${ZWRT_OLT_SPI_DEVICES:-/sys/bus/spi/devices}"
 ZWRT_OLT_ETH_SYSFS="${ZWRT_OLT_ETH_SYSFS:-/sys/devices/platform/soc/19000000.ethernet}"
 ZWRT_OLT_NET_ROOT="${ZWRT_OLT_NET_ROOT:-/sys/class/net}"
-ZWRT_OLT_ISOLATE_SYSFS="${ZWRT_OLT_ISOLATE_SYSFS:-$ZWRT_OLT_NET_ROOT/fttr0/fttr_client_isolate}"
+ZWRT_OLT_ISOLATE_SYSFS="${ZWRT_OLT_ISOLATE_SYSFS:-$ZWRT_OLT_NET_ROOT/fttr0/device/fttr_client_isolate}"
 ZWRT_OLT_PERIPHERAL_DEV="${ZWRT_OLT_PERIPHERAL_DEV:-/dev/peripheral}"
 ZWRT_OLT_BRIDGE="${ZWRT_OLT_BRIDGE:-br-lan}"
 ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
 ZWRT_OLT_LOCK_DIR="${ZWRT_OLT_LOCK_DIR:-/var/lock/zwrt-olt.lock}"
 ZWRT_OLT_IP_BIN="${ZWRT_OLT_IP_BIN:-ip}"
 UCI_BIN="${UCI_BIN:-uci}"
+
+# 3.3.0+ 把 fttr 属性组挪到了 ethernet 设备目录（fttr0/device/...），
+# 旧内核直接放在 fttr0/ 下；按实际存在的位置解析。
+fttr_attr_sysfs() {
+	local name="$1" p
+	for p in "$ZWRT_OLT_NET_ROOT/fttr0/device/$name" "$ZWRT_OLT_NET_ROOT/fttr0/$name"; do
+		if [ -e "$p" ]; then
+			printf '%s' "$p"
+			return 0
+		fi
+	done
+	printf '%s' "$ZWRT_OLT_NET_ROOT/fttr0/device/$name"
+}
 
 sanitize_olt_mode() {
 	case "$1" in
@@ -221,7 +234,8 @@ oem_olt_running() {
 }
 
 clear_olt_gem_list() {
-	local gem_sysfs="$ZWRT_OLT_NET_ROOT/fttr0/fttr_gem_list"
+	local gem_sysfs
+	gem_sysfs="$(fttr_attr_sysfs fttr_gem_list)"
 	if [ -e "$gem_sysfs" ]; then
 		[ -w "$gem_sysfs" ] || return 1
 		echo '' > "$gem_sysfs" || return 1
@@ -230,6 +244,10 @@ clear_olt_gem_list() {
 }
 
 teardown_olt_netdevs() {
+	local fttr_en="$ZWRT_OLT_ETH_SYSFS/fttr_enable"
+	if [ -w "$fttr_en" ]; then
+		echo '0' > "$fttr_en" 2>/dev/null || true
+	fi
 	if [ -d "$ZWRT_OLT_NET_ROOT/fttr0" ]; then
 		"$ZWRT_OLT_IP_BIN" link set dev fttr0 nomaster down >/dev/null 2>&1 || \
 			"$ZWRT_OLT_IP_BIN" link set dev fttr0 down >/dev/null 2>&1 || true
@@ -257,10 +275,11 @@ rollback_olt_provisioning() {
 
 apply_olt_isolate_sysfs() {
 	local policy="$1"
-	local val="0"
+	local val="0" path="$ZWRT_OLT_ISOLATE_SYSFS"
 	[ "$policy" = "surveillance" ] && val="1"
-	[ -w "$ZWRT_OLT_ISOLATE_SYSFS" ] || return 1
-	echo "$val" > "$ZWRT_OLT_ISOLATE_SYSFS" || return 1
+	[ -e "$path" ] || path="$(fttr_attr_sysfs fttr_client_isolate)"
+	[ -w "$path" ] || return 1
+	echo "$val" > "$path" || return 1
 	return 0
 }
 
@@ -452,6 +471,17 @@ start_service() {
 	else
 		if ! "$ZWRT_OLT_IP_BIN" link set dev fttr0 up >/dev/null 2>&1; then
 			rollback_olt_provisioning "$spi_dir" "拉起数据接口 fttr0 失败"
+			return 1
+		fi
+	fi
+
+	# 3.3.0+ gates the UNI56/0702 NPU data path on fttr_enable.  Enable it
+	# before applying isolation so FDB/offload updates and the carrier state
+	# follow the actual isolation setting.  Skip on older kernels without it.
+	fttr_en_path="$ZWRT_OLT_ETH_SYSFS/fttr_enable"
+	if [ -e "$fttr_en_path" ]; then
+		if ! echo '1' > "$fttr_en_path"; then
+			rollback_olt_provisioning "$spi_dir" "启用 fttr0 数据通路 (fttr_enable=1) 失败"
 			return 1
 		fi
 	fi

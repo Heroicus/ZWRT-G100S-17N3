@@ -29,7 +29,7 @@ pub const INDIR_READ_POLL_MAX: usize = 50;
 
 /// Default device and sysfs paths on G100S-17N3 Linux target.
 pub const DEFAULT_PERIPHERAL_DEV: &str = "/dev/peripheral";
-pub const DEFAULT_FTTR_GEM_LIST_PATH: &str = "/sys/class/net/fttr0/fttr_gem_list";
+pub const DEFAULT_FTTR_GEM_LIST_PATH: &str = "/sys/class/net/fttr0/device/fttr_gem_list";
 pub const DEFAULT_MINIOLT_IFACE: &str = "mini-olt";
 pub const MAX_FTTR_GEMS: usize = 100;
 /// Default bounded receive timeout for `mini-olt` raw OMCI sockets (never blocks indefinitely).
@@ -626,22 +626,6 @@ mod linux_ffi {
         do_i2c_read_reg(path, addr, 0x2c).is_ok()
     }
 
-    pub fn do_spi_ioctl(path: &Path, cmd: u32, req: &mut super::Zx201SpiRequest) -> io::Result<()> {
-        let fd = open_dev(path)?;
-        let rc = unsafe { ioctl(fd, cmd as c_ulong, req as *mut super::Zx201SpiRequest) };
-        let err = if rc < 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
-        unsafe {
-            close(fd);
-        }
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
 }
 
 /// Parsed snapshot of kernel `fttr_status` / `fttr_ctrl` sysfs attributes (patch `765`).
@@ -778,6 +762,11 @@ pub struct LinuxSpiBus {
     laser_allowed: AtomicBool,
     reset_epoch: AtomicUsize,
     io_lock: Mutex<()>,
+    /// Persistent `/dev/peripheral` fd.  The zx279201 MFD driver remembers the
+    /// file descriptor that switched the laser on and forces the laser off in
+    /// its release() callback; opening/closing a fresh fd per SPI access makes
+    /// every write look like the owner going away, so the laser never stays on.
+    fd: Mutex<Option<i32>>,
 }
 
 impl LinuxSpiBus {
@@ -794,6 +783,7 @@ impl LinuxSpiBus {
             laser_allowed: AtomicBool::new(false),
             reset_epoch: AtomicUsize::new(0),
             io_lock: Mutex::new(()),
+            fd: Mutex::new(None),
         }
     }
 
@@ -840,8 +830,29 @@ impl LinuxSpiBus {
 
     #[cfg(target_os = "linux")]
     fn exec_ioctl(&self, cmd: u32, req: &mut Zx201SpiRequest) -> Result<()> {
-        linux_ffi::do_spi_ioctl(&self.dev_path, cmd, req)
-            .map_err(|e| OltError::Bus(format!("SPI ioctl 0x{cmd:02x} 失败: {e}")))
+        // Keep one `/dev/peripheral` descriptor for the lifetime of the daemon:
+        // the MFD driver ties laser ownership to the struct file that enabled
+        // the transmitter.  A per-ioctl open/close sequence triggers release()
+        // right after the laser-on write and immediately forces it off again.
+        let mut guard = self
+            .fd
+            .lock()
+            .map_err(|_| OltError::Bus("SPI 设备句柄锁异常".to_string()))?;
+        let fd = match *guard {
+            Some(fd) => fd,
+            None => {
+                let fd = linux_ffi::open_dev(&self.dev_path)
+                    .map_err(|e| OltError::Bus(format!("打开 {} 失败: {e}", self.dev_path.display())))?;
+                *guard = Some(fd);
+                fd
+            }
+        };
+        let rc = unsafe { linux_ffi::ioctl(fd, cmd as std::os::raw::c_ulong, req as *mut Zx201SpiRequest) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(OltError::Bus(format!("SPI ioctl 0x{cmd:02x} 失败: {e}")));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -918,6 +929,19 @@ impl Zx279201Bus for LinuxSpiBus {
 
     fn set_laser_allowed_state(&self, allowed: bool) {
         self.set_laser_allowed(allowed);
+    }
+}
+
+impl Drop for LinuxSpiBus {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(mut guard) = self.fd.lock() {
+            if let Some(fd) = guard.take() {
+                unsafe {
+                    linux_ffi::close(fd);
+                }
+            }
+        }
     }
 }
 
@@ -1823,7 +1847,7 @@ impl Drop for MiniOltRawSocket {
 // ============================================================================
 
 /// Manages active downstream/upstream subscriber GEM Port-IDs (`1..=4095`, max 100)
-/// synchronized with `/sys/class/net/fttr0/fttr_gem_list`.
+/// synchronized with `/sys/class/net/fttr0/device/fttr_gem_list`.
 #[derive(Debug, Clone)]
 pub struct FttrGemTable {
     sysfs_path: PathBuf,
@@ -1954,7 +1978,7 @@ impl FttrGemTable {
     }
 }
 
-/// Clears kernel `/sys/class/net/fttr0/fttr_gem_list` using newline-terminated semantics (`"\n"`),
+/// Clears kernel `/sys/class/net/fttr0/device/fttr_gem_list` using newline-terminated semantics (`"\n"`),
 /// matching [`crate::policy::LinuxFttrSysfs::sync_gem_list`] so Linux sysfs always runs the store hook.
 pub fn clear_fttr_gem_list_sysfs(path: &Path) -> Result<()> {
     fs::write(path, "\n").map_err(|e| {

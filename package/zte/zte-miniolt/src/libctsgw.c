@@ -9,7 +9,7 @@
  *   - Event 8 (getMinioltRegionCode): returns 0.
  *   - Event 1 (oltMacReportGemport2Onu): parses {count, gemports[100],
  *     sns[100][8]}, pushes deduplicated active Traffic GEM Port IDs (1..4095)
- *     to /sys/class/net/fttr0/fttr_gem_list, and atomically updates sanitized
+ *     to /sys/class/net/fttr0/device/fttr_gem_list, and atomically updates sanitized
  *     JSON (/var/run/zte-miniolt/state.json) without ever logging or storing
  *     raw ONU serial numbers.
  *   - Event 3 (oltMacGetBasicStatsFromDB): populates 12-byte basic stats
@@ -54,7 +54,7 @@ typedef __UINT32_TYPE__ uint32_t;
 #define MINIOLT_SN_OFFSET		404U	/* 4 + 100 * 4 */
 #define MINIOLT_SN_LEN			8U
 
-#define DEFAULT_GEM_LIST_PATH		"/sys/class/net/fttr0/fttr_gem_list"
+#define DEFAULT_GEM_LIST_PATH		"/sys/class/net/fttr0/device/fttr_gem_list"
 #define DEFAULT_STATE_DIR		"/var/run/zte-miniolt"
 #define DEFAULT_STATE_TMP_PATH		"/var/run/zte-miniolt/state.json.tmp"
 #define DEFAULT_STATE_PATH		"/var/run/zte-miniolt/state.json"

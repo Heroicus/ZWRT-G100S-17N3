@@ -48,7 +48,7 @@ pub struct GemportReport {
 }
 
 impl GemportReport {
-    /// Formats deduplicated active Traffic GEM Port IDs for `/sys/class/net/fttr0/fttr_gem_list`.
+    /// Formats deduplicated active Traffic GEM Port IDs for `/sys/class/net/fttr0/device/fttr_gem_list`.
     pub fn format_gem_list(&self) -> String {
         let mut s = String::new();
         for (i, g) in self.unique_gems.iter().enumerate() {

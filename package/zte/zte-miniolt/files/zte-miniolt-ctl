@@ -171,7 +171,8 @@ case "$CMD" in
 		TX="$(read_attr "$NET_ROOT/mini-olt/statistics/tx_packets")"
 		FTTR_RX="$(read_attr "$NET_ROOT/fttr0/statistics/rx_packets")"
 		FTTR_TX="$(read_attr "$NET_ROOT/fttr0/statistics/tx_packets")"
-		GEMS="$(read_attr "$NET_ROOT/fttr0/fttr_gem_list")"
+		GEMS="$(read_attr "$NET_ROOT/fttr0/device/fttr_gem_list")"
+		[ -n "$GEMS" ] || GEMS="$(read_attr "$NET_ROOT/fttr0/fttr_gem_list")"
 		STATE="$(read_attr "$STATE_JSON")"
 		OEM_READY=false
 		if [ -x "$OEM_DIR/xpondrvARM32.bin" ] && [ -x "$OEM_LIBDIR/ld-linux-armhf.so.3" ]; then
@@ -198,7 +199,9 @@ case "$CMD" in
 		fi
 		;;
 	gems)
-		if [ -r "$NET_ROOT/fttr0/fttr_gem_list" ]; then
+		if [ -r "$NET_ROOT/fttr0/device/fttr_gem_list" ]; then
+			cat "$NET_ROOT/fttr0/device/fttr_gem_list"
+		elif [ -r "$NET_ROOT/fttr0/fttr_gem_list" ]; then
 			cat "$NET_ROOT/fttr0/fttr_gem_list"
 		else
 			echo "zte-miniolt-ctl: fttr0 not active" >&2

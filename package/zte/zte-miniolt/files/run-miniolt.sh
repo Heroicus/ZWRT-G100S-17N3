@@ -50,8 +50,15 @@ assert_laser_off() {
 }
 
 clear_fttr_runtime() {
-	if [ -w "$NET_ROOT/fttr0/fttr_gem_list" ]; then
-		echo '' > "$NET_ROOT/fttr0/fttr_gem_list" 2>/dev/null || true
+	local p
+	for p in "$NET_ROOT/fttr0/device/fttr_gem_list" "$NET_ROOT/fttr0/fttr_gem_list"; do
+		if [ -w "$p" ]; then
+			echo '' > "$p" 2>/dev/null || true
+			break
+		fi
+	done
+	if [ -w "$ETH_SYSFS/fttr_enable" ]; then
+		echo '0' > "$ETH_SYSFS/fttr_enable" 2>/dev/null || true
 	fi
 	rm -f "$STATE_JSON" "$STATE_JSON.tmp" 2>/dev/null || true
 }
@@ -117,6 +124,12 @@ assert_laser_off
 if [ -w "$ETH_SYSFS/companion_miniolt_enable" ]; then
 	echo '1' > "$ETH_SYSFS/companion_miniolt_enable" || {
 		log_msg "failed to enable companion mini-OLT netdevs"
+		exit 1
+	}
+fi
+if [ -w "$ETH_SYSFS/fttr_enable" ]; then
+	echo '1' > "$ETH_SYSFS/fttr_enable" || {
+		log_msg "failed to enable companion fttr0 datapath"
 		exit 1
 	}
 fi

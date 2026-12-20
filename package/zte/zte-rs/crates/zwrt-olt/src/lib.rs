@@ -847,7 +847,15 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let gem_list_path = match fttr_sysfs {
         Some(ref dir) => PathBuf::from(dir).join("fttr_gem_list"),
-        None => PathBuf::from(DEFAULT_FTTR_GEM_LIST_PATH),
+        None => {
+            let current = PathBuf::from(DEFAULT_FTTR_GEM_LIST_PATH);
+            if current.exists() {
+                current
+            } else {
+                let legacy = PathBuf::from("/sys/class/net/fttr0/fttr_gem_list");
+                if legacy.exists() { legacy } else { current }
+            }
+        }
     };
 
     if matches!(

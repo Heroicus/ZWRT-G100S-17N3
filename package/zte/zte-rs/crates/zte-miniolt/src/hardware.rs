@@ -123,6 +123,21 @@ pub fn discover_zx279201_spi_dir(spi_driver_root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolves an `fttr0` sysfs attribute path. 3.3.0+ attaches the attribute
+/// group to the parent ethernet device (`fttr0/device/...`); older kernels
+/// exposed it directly under `fttr0/`.  Prefer the path that exists.
+fn fttr_attr_path(net_root: &Path, name: &str) -> PathBuf {
+    let new = net_root.join("fttr0/device").join(name);
+    if new.exists() {
+        return new;
+    }
+    let legacy = net_root.join("fttr0").join(name);
+    if legacy.exists() {
+        return legacy;
+    }
+    new
+}
+
 fn read_trimmed_path(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     Some(text.trim().to_string())
@@ -278,7 +293,8 @@ pub fn probe_hardware(paths: &HardwarePaths) -> MiniOltHardwareSnapshot {
     snap.miniolt_tx_packets = read_u64_path(&miniolt_dev.join("statistics/tx_packets"));
     snap.fttr0_rx_packets = read_u64_path(&fttr0_dev.join("statistics/rx_packets"));
     snap.fttr0_tx_packets = read_u64_path(&fttr0_dev.join("statistics/tx_packets"));
-    if let Some(gems_txt) = read_trimmed_path(&fttr0_dev.join("fttr_gem_list")) {
+    let gem_list_path = fttr_attr_path(&paths.net_root, "fttr_gem_list");
+    if let Some(gems_txt) = read_trimmed_path(&gem_list_path) {
         snap.fttr_gem_list = parse_gem_list_text(&gems_txt);
     }
 
@@ -503,7 +519,7 @@ pub fn enable_laser_verified(paths: &HardwarePaths) -> Result<LaserSafetyReport,
 
 /// Clears active downstream GEM port routing on `fttr0/fttr_gem_list` (matches `run-miniolt.sh`).
 pub fn clear_fttr_gem_list(paths: &HardwarePaths) {
-    let gem_path = paths.net_root.join("fttr0/fttr_gem_list");
+    let gem_path = fttr_attr_path(&paths.net_root, "fttr_gem_list");
     if gem_path.exists() {
         let _ = fs::write(gem_path, "");
     }
@@ -529,7 +545,7 @@ impl LaserSafetyGuard {
             });
         Self {
             ctrl_path,
-            gem_list_path: paths.net_root.join("fttr0/fttr_gem_list"),
+            gem_list_path: fttr_attr_path(&paths.net_root, "fttr_gem_list"),
             armed: true,
         }
     }
