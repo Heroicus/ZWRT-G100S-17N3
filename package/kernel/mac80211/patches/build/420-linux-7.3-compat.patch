@@ -10,6 +10,8 @@ Adapt backports-6.18.55 to Linux 7.3 kernels:
 - Pass dev_net(dev) to wireless_nlevent_flush() on Linux >= 7.0.
 - Return const struct ns_common * via to_ns_common() from
   wiphy_namespace() on Linux >= 7.0.
+- Use strscpy_pad() instead of removed strncpy() in net/mac80211/trace.h
+  when CONFIG_EVENT_TRACING / CONFIG_KPROBE_EVENTS is enabled.
 ---
 --- a/Makefile
 +++ b/Makefile
@@ -96,3 +98,14 @@ Adapt backports-6.18.55 to Linux 7.3 kernels:
  
  struct class ieee80211_class = {
  	.name = "ieee80211",
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -1802,7 +1802,7 @@
+ 				SWITCH_ENTRY_ASSIGN(vif.vif_type, vif->type);
+ 				SWITCH_ENTRY_ASSIGN(vif.p2p, vif->p2p);
+ 				SWITCH_ENTRY_ASSIGN(link_id, link_conf->link_id);
+-				strncpy(local_vifs[i].vif.vif_name,
++				strscpy_pad(local_vifs[i].vif.vif_name,
+ 					sdata->name,
+ 					sizeof(local_vifs[i].vif.vif_name));
+ 				SWITCH_ENTRY_ASSIGN(old_chandef.control_freq,
