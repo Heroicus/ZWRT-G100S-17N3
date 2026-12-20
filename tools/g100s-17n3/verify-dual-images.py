@@ -451,7 +451,7 @@ def manifest(path):
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 13), ("zte-iptv-omcproxy", 6),
                           ("sqm-npu-policy", 29), ("zte-iptv-msd", 6), ("zte-meshd", 19),
-                          ("zte-fttrd", 15), ("ddnsto", 2), ("ferro-ipsec-gw", 2),
+                          ("zte-fttrd", 15), ("ddnsto", 2), ("ferro-ipsec-gw", 3),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
