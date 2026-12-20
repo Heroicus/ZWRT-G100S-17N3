@@ -1,5 +1,5 @@
 import { h, renderAlert, fmtDuration } from '../lib/ui-kit.js';
-import { NAV_DOMAINS, findDomain, getAllCanonicalRoutes, renderDomainRoute } from '../lib/router.js';
+import { NAV_DOMAINS, findDomain, getSearchableRoutes, renderDomainRoute } from '../lib/router.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
 grid: [['rect', { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }]],
@@ -65,6 +65,7 @@ let renderSeq = 0;
 let shellMounted = false;
 let txTickTimer = null;
 let txRemainingLocal = 0;
+let txBannerKey = '';
 let sidebarHost, topbarHost, bannerHost, viewHost, drawerHost, modalHost, cmdkHost, toastHost, veilHost;
 function buildCtx() {
 const st = store.getState();
@@ -72,6 +73,7 @@ return { api, store, board: extractBoardIdentity(st) };
 }
 function renderLoginScreen() {
 shellMounted = false;
+rootEl.className = '';
 clear(rootEl);
 const st = store.getState();
 const board = extractBoardIdentity(st);
@@ -142,6 +144,7 @@ setTimeout(() => { try { passInput.focus(); } catch (_) {} }, 20);
 }
 function ensureShellDom() {
 if (shellMounted) return;
+rootEl.className = '';
 clear(rootEl);
 sidebarHost = h('aside', { class: 'wb-sidebar', 'aria-label': '主导航' });
 topbarHost = h('header', { class: 'wb-topbar' });
@@ -282,6 +285,16 @@ h(
 'button',
 {
 type: 'button',
+class: 'btn btn-sm wizard-pill',
+title: '新手流程化向导：一键体检并配置为满速最优参数',
+onClick: () => store.navigate('system/setup'),
+},
+h('span', null, '⚡ 一键满速优化')
+),
+h(
+'button',
+{
+type: 'button',
 class: 'tb-search',
 onClick: () => store.setCmdkOpen(true),
 },
@@ -317,8 +330,21 @@ if (!bannerHost) return;
 clear(bannerHost);
 const st = store.getState();
 const tx = st.txStatus;
-if (tx && tx.phase === 'pending_confirm') {
-txRemainingLocal = Number(tx.deadline_remaining_s || tx.remaining_secs || txRemainingLocal || 60);
+const isPending = Boolean(
+tx && (
+tx.phase === 'pending_confirm'
+|| tx.phase === 'applied'
+|| tx.state === 'applied'
+|| tx.status === 'pending'
+)
+);
+if (isPending) {
+const key = `${tx.generation ?? tx.tx_id ?? ''}:${tx.deadline_remaining_s ?? tx.remaining_secs ?? ''}:${tx.phase ?? tx.state ?? ''}`;
+if (key !== txBannerKey) {
+txBannerKey = key;
+const rawRem = Number(tx.deadline_remaining_s ?? tx.remaining_secs ?? 60);
+txRemainingLocal = Number.isFinite(rawRem) && rawRem > 0 ? Math.round(rawRem) : 60;
+}
 if (!txTickTimer) {
 txTickTimer = setInterval(() => {
 if (txRemainingLocal > 0) txRemainingLocal -= 1;
@@ -354,9 +380,12 @@ await store.refreshTxStatus();
 )
 )
 );
-} else if (txTickTimer) {
+} else {
+txBannerKey = '';
+if (txTickTimer) {
 clearInterval(txTickTimer);
 txTickTimer = null;
+}
 }
 }
 function renderDrawer() {
@@ -408,7 +437,7 @@ function renderCmdk() {
 if (!cmdkHost) return;
 clear(cmdkHost);
 if (!store.getState().cmdkOpen) return;
-const allRoutes = getAllCanonicalRoutes();
+const allRoutes = getSearchableRoutes();
 const listEl = h('div', { class: 'cmdk-list' });
 const input = h('input', {
 type: 'text',
@@ -419,7 +448,7 @@ onInput: () => populate(input.value),
 function populate(q) {
 clear(listEl);
 const kw = String(q || '').trim().toLowerCase();
-const hits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route}`.toLowerCase().includes(kw)).slice(0, 18);
+const hits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw)).slice(0, 18);
 if (!hits.length) {
 listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能'));
 return;
@@ -506,7 +535,7 @@ if (wasUnmounted || changed.includes('modal')) renderModal();
 if (wasUnmounted || changed.includes('cmdkOpen')) renderCmdk();
 if (wasUnmounted || changed.includes('toasts')) renderToasts();
 if (wasUnmounted || changed.includes('route')) {
-renderActiveView(wasUnmounted);
+renderActiveView(true);
 }
 });
 if (store.getState().auth.authenticated) {

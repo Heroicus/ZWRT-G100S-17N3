@@ -25,7 +25,7 @@ use crate::auth::{
     CSRF_HEADER_NAME,
 };
 use crate::backend::{
-    handle_fttr_laser, handle_fttr_status, handle_ota_apply_guard, handle_ota_status,
+    handle_fttr_laser_req, handle_fttr_status, handle_ota_apply_guard, handle_ota_status_req,
     handle_policy_metadata, handle_traffic_limits_delete, handle_traffic_limits_get,
     handle_traffic_limits_set, handle_tx_commit, handle_tx_confirm, handle_tx_diff,
     handle_tx_drift, handle_tx_drift_resolve, handle_tx_recover, handle_tx_rollback,
@@ -65,6 +65,7 @@ use crate::http::{
     ReadHttpError,
 };
 use crate::receipt::EvidenceLevel;
+use crate::setup_wizard::{handle_setup_audit, handle_setup_optimize};
 use crate::snapshot::{
     resolve_in_sysroot, BoardCapabilities, SharedSnapshotCache, DEFAULT_CONNTRACK_SCAN_CAP,
     DEFAULT_SNAPSHOT_TTL_MS,
@@ -464,6 +465,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         drop(stopped);
 
         let active_viewers = shared.sse.active_clients();
+        crate::live_hw::sample_wan_throughput_tick(shared.cfg.sysroot.as_deref());
         let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
         let raw = sample_unattended_o1(
             &bb_paths,
@@ -998,6 +1000,14 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                     extras.push_str(",\"lowlat_live\":");
                     extras.push_str(&lowlat_json);
                 }
+                if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
+                    extras.push_str(",\"sqm_live\":");
+                    extras.push_str(&sqm_json);
+                }
+                if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
+                    extras.push_str(",\"traffic_history\":");
+                    extras.push_str(&hist_json);
+                }
                 if !extras.is_empty() {
                     body.pop();
                     body.push_str(&extras);
@@ -1005,6 +1015,9 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                 }
             }
             HttpResponse::json(200, body)
+        }
+        ("GET", "/api/v2/overview/radar") => {
+            HttpResponse::json(200, crate::live_hw::fetch_latency_radar_json(sysroot))
         }
         ("GET", "/api/v2/overview/connections") => {
             handle_overview_connections(req, sysroot, &board)
@@ -1194,7 +1207,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         }
         ("GET", "/api/v2/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
         ("GET", "/api/v2/wireless/fttr") => handle_fttr_status(sysroot, &board),
-        ("POST", "/api/v2/wireless/fttr/laser") => handle_fttr_laser(sysroot, &board, req_id),
+        ("POST", "/api/v2/wireless/fttr/laser") => handle_fttr_laser_req(req, sysroot, &board, req_id),
 
         // --- M6 Security & VPN ---
         ("GET", "/api/v2/security/firewall") => {
@@ -1317,6 +1330,10 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         }
 
         // --- M9 System Maintenance & Single-UBI OTA (`zte-ota`) ---
+        ("GET", "/api/v2/system/setup/audit") => handle_setup_audit(sysroot, &board),
+        ("POST", "/api/v2/system/setup/optimize") => {
+            handle_setup_optimize(req, sysroot, &shared.tx_state_dir, &board, req_id)
+        }
         ("GET", "/api/v2/system/general")
         | ("GET", "/api/v2/system/setup")
         | ("GET", "/api/v2/system/resources")
@@ -1355,7 +1372,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
             handle_system_power_action("factory-reset", req, &board, req_id)
         }
         ("GET", "/api/v2/system/ota") | ("GET", "/api/v2/ota/status") => {
-            handle_ota_status(sysroot, &board)
+            handle_ota_status_req(req, sysroot, &board)
         }
         ("POST", "/api/v2/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
 

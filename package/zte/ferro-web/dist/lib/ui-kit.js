@@ -49,8 +49,8 @@ if (n < 1_000_000) return `${(n / 1000).toFixed(1)} Kbps`;
 if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(2)} Mbps`;
 return `${(n / 1_000_000_000).toFixed(2)} Gbps`;
 }
-export function fmtSpeedPair(bytesPerSec) {
-const bps = Math.max(0, Number(bytesPerSec || 0)) * 8;
+export function fmtSpeedPair(bitsPerSec) {
+const bps = Math.max(0, Number(bitsPerSec || 0));
 if (bps < 1000) return { val: String(Math.round(bps)), unit: 'bps' };
 if (bps < 1_000_000) return { val: (bps / 1000).toFixed(1), unit: 'Kbps' };
 if (bps < 1_000_000_000) return { val: (bps / 1_000_000).toFixed(2), unit: 'Mbps' };

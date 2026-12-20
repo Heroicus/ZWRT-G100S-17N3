@@ -183,6 +183,34 @@ export function getAllCanonicalRoutes() {
   return out;
 }
 
+const EXTRA_SEARCH_ENTRIES = [
+  { domain: 'system', domainTitle: '系统设置', route: 'system/setup', title: '新手一键满速配置向导', keywords: '新手 向导 一键 优化 满速 提速 跑不满 千兆 2.5g 初始化' },
+  { domain: 'traffic', domainTitle: '流控与加速', route: 'traffic/limits', title: '单机硬件限速', keywords: '限速 速率 上行 下行 配额' },
+  { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/interfaces', title: '网络接口 / 设备 / 全局网络选项', keywords: '接口 设备 网桥 lan wan wan6 pppoe ipv6 pd' },
+  { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/multiwan', title: 'PPPoE 拨号与多线负载', keywords: '宽带 拨号 pppoe 多拨 重拨 账号 密码' },
+  { domain: 'wireless', domainTitle: '无线与组网', route: 'wireless/ssids', title: 'Wi-Fi 名称与密码 (SSID)', keywords: 'wifi ssid 密码 mlo 2.4g 5g 访客' },
+  { domain: 'wireless', domainTitle: '无线与组网', route: 'wireless/radios', title: '射频信道与 Wi-Fi 7 MLO/MRU', keywords: '信道 频宽 功率 mlo mru 射频' },
+  { domain: 'security', domainTitle: '安全与 VPN', route: 'security/rules', title: '防火墙自定义规则', keywords: '防火墙 规则 端口 放行 拦截' },
+  { domain: 'security', domainTitle: '安全与 VPN', route: 'security/nat', title: 'NAT 端口转发与映射', keywords: '端口转发 端口映射 nat dmz' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/routes', title: '静态路由与策略路由', keywords: '路由 静态路由 网关 路由表' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/ddns', title: 'DDNS 动态域名', keywords: 'ddns 动态域名 域名' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/upnp', title: 'UPnP / NAT-PMP 映射', keywords: 'upnp natpmp 自动映射' },
+  { domain: 'system', domainTitle: '系统设置', route: 'system/maintenance', title: '重启路由器与系统维护', keywords: '重启 恢复出厂 关机 维护' },
+];
+
+export function getSearchableRoutes() {
+  const seen = new Set();
+  const out = [];
+  for (const item of EXTRA_SEARCH_ENTRIES) {
+    seen.add(item.route);
+    out.push(item);
+  }
+  for (const r of getAllCanonicalRoutes()) {
+    if (!seen.has(r.route)) out.push({ ...r, keywords: '' });
+  }
+  return out;
+}
+
 export function parseHash(rawHash) {
   const clean = String(rawHash || '').replace(/^#?\/?/, '').trim();
   if (!clean) {

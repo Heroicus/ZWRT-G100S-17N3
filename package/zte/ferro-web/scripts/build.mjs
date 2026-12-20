@@ -21,6 +21,7 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'styles/app.css',
   'main.js',
   'lib/ui-kit.js',
+  'lib/icons.js',
   'lib/store.js',
   'lib/api.js',
   'lib/sse.js',

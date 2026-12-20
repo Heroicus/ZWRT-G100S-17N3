@@ -55,8 +55,9 @@ export function fmtBitRate(bitPerSec) {
   return `${(n / 1_000_000_000).toFixed(2)} Gbps`;
 }
 
-export function fmtSpeedPair(bytesPerSec) {
-  const bps = Math.max(0, Number(bytesPerSec || 0)) * 8;
+// Input MUST be bits per second (matching ubus zte.pon.home wan.rx_bps/tx_bps and traffic_history).
+export function fmtSpeedPair(bitsPerSec) {
+  const bps = Math.max(0, Number(bitsPerSec || 0));
   if (bps < 1000) return { val: String(Math.round(bps)), unit: 'bps' };
   if (bps < 1_000_000) return { val: (bps / 1000).toFixed(1), unit: 'Kbps' };
   if (bps < 1_000_000_000) return { val: (bps / 1_000_000).toFixed(2), unit: 'Mbps' };

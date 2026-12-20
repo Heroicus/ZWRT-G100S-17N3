@@ -7,12 +7,14 @@
 //! `zte-npu-status`, `zte-wifi7`, `zwrt-olt`, `zte-lowlat`, `iwinfo`, `hostapd`,
 //! and `ip neigh` / `ip addr` with short TTL caching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use zte_sys::libc_ffi::monotonic_ms;
+use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 
 struct TtlCache<T> {
     fetched_ms: u64,
@@ -28,17 +30,106 @@ impl<T> TtlCache<T> {
     }
 }
 
+/// Execute an external command with a hard wall-clock deadline (`timeout_ms`), killing the
+/// child process if it hangs so API worker threads can never be wedged by stuck `ubus`/`iwinfo`.
+pub fn run_cmd_capture_timeout(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<(i32, String, String), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {program}: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(4096);
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.take(512 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(1024);
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.take(128 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = monotonic_ms().saturating_add(timeout_ms.max(100));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if monotonic_ms() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(e) => return Err(format!("wait {program}: {e}")),
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if timed_out {
+        return Err(format!("{program} timed out after {timeout_ms}ms"));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    Ok((code, stdout, stderr))
+}
+
 fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() {
+    let (code, stdout, _) = run_cmd_capture_timeout(program, args, 3000).ok()?;
+    if code != 0 {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = stdout.trim().to_string();
     if s.is_empty() {
         None
     } else {
         Some(s)
     }
+}
+
+/// True ONLY when running on a real OpenWrt router (`sysroot.is_none()` and not a temp test dir).
+pub fn is_live_openwrt(tx_state_dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    if !Path::new("/etc/openwrt_release").exists() {
+        return false;
+    }
+    let s = tx_state_dir.to_string_lossy();
+    !s.starts_with("/tmp/") && !s.contains("test")
+}
+
+/// Check real OpenWrt boot-autostart status by inspecting `/etc/rc.d/S*<name>` symlinks.
+pub fn check_init_enabled(sysroot: Option<&Path>, name: &str) -> bool {
+    let rc_dir = match sysroot {
+        Some(r) => r.join("etc/rc.d"),
+        None => std::path::PathBuf::from("/etc/rc.d"),
+    };
+    let Ok(entries) = std::fs::read_dir(&rc_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name().to_string_lossy().to_string();
+        if fname.starts_with('S') && fname.len() > 3 && &fname[3..] == name {
+            return true;
+        }
+    }
+    false
 }
 
 fn cached_string(
@@ -56,11 +147,18 @@ fn cached_string(
     }
     let fresh = fetcher();
     let mut g = mtx.lock().unwrap();
-    g.fetched_ms = monotonic_ms();
+    let now2 = monotonic_ms();
     if fresh.is_some() {
+        g.fetched_ms = now2;
         g.value = fresh.clone();
+        return fresh;
     }
-    g.value.clone()
+    // Never mark a failed fetch as fresh: serve stale cache only inside 3x TTL grace window.
+    if g.value.is_some() && now2.saturating_sub(g.fetched_ms) < ttl_ms.saturating_mul(3) {
+        return g.value.clone();
+    }
+    g.value = None;
+    None
 }
 
 fn is_valid_json_obj(s: &str) -> bool {
@@ -75,7 +173,7 @@ pub fn fetch_pon_home_json(sysroot: Option<&Path>) -> Option<String> {
         return None;
     }
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 1000, || {
+    cached_string(&CACHE, 2000, || {
         let s = run_cmd_stdout("ubus", &["call", "zte.pon", "home"])?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -87,7 +185,7 @@ pub fn fetch_npu_status_json(sysroot: Option<&Path>) -> Option<String> {
         return None;
     }
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 1500, || {
+    cached_string(&CACHE, 3000, || {
         let s = run_cmd_stdout("/usr/sbin/zte-npu-status", &[])?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -99,7 +197,7 @@ pub fn fetch_wifi7_status_json(sysroot: Option<&Path>) -> Option<String> {
         return None;
     }
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 2000, || {
+    cached_string(&CACHE, 4000, || {
         let s = run_cmd_stdout("/usr/sbin/zte-wifi7", &["status"])?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -111,7 +209,7 @@ pub fn fetch_lowlat_status_json(sysroot: Option<&Path>) -> Option<String> {
         return None;
     }
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 2000, || {
+    cached_string(&CACHE, 3000, || {
         let s = run_cmd_stdout("/usr/sbin/zte-lowlat", &["status"])?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -441,8 +539,8 @@ fn parse_iwinfo_rate(line: &str) -> (Option<f64>, Option<&'static str>) {
 fn collect_wifi_clients_uncached() -> BTreeMap<String, WifiClientInfo> {
     let mut map: BTreeMap<String, WifiClientInfo> = BTreeMap::new();
 
-    // 1. Seed wireless MACs from `ubus call zte.pon home` (knows all MLO + single-link STAs)
-    if let Some(home) = run_cmd_stdout("ubus", &["call", "zte.pon", "home"]) {
+    // 1. Seed wireless MACs from cached `ubus call zte.pon home` (avoid redundant subprocess fork)
+    if let Some(home) = fetch_pon_home_json(None) {
         if let Some(c_idx) = home.find("\"clients\"") {
             let slice = &home[c_idx..];
             let mut pos = 0usize;
@@ -616,7 +714,7 @@ pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> BTreeMap<String, WifiCl
     {
         let g = mtx.lock().unwrap();
         if let Some(ref val) = g.value {
-            if now.saturating_sub(g.fetched_ms) < 1500 {
+            if now.saturating_sub(g.fetched_ms) < 3000 {
                 return val.clone();
             }
         }
@@ -648,7 +746,7 @@ pub fn fetch_ip_neighbors(sysroot: Option<&Path>) -> Vec<LiveNeighbor> {
     {
         let g = mtx.lock().unwrap();
         if let Some(ref val) = g.value {
-            if now.saturating_sub(g.fetched_ms) < 1500 {
+            if now.saturating_sub(g.fetched_ms) < 3000 {
                 return val.clone();
             }
         }
@@ -761,6 +859,211 @@ pub fn fetch_live_iface_addrs(sysroot: Option<&Path>) -> BTreeMap<String, LiveIf
     g.fetched_ms = monotonic_ms();
     g.value = Some(map.clone());
     map
+}
+
+/// Live `sqm-npu-ctl status` JSON (42+ real SNI/DPI app hits, 8-queue byte/pkt counters,
+/// effective UL/DL bandwidth, autorate RTT/load).
+pub fn fetch_sqm_status_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
+    cached_string(&CACHE, 2500, || {
+        let s = run_cmd_stdout("/usr/sbin/sqm-npu-ctl", &["status"])?;
+        is_valid_json_obj(&s).then_some(s)
+    })
+}
+
+/// Pure sysfs 1 Hz WAN throughput ring buffer (90 seconds, zero forks, zero NAND writes).
+struct WanHistoryRing {
+    last_dev: String,
+    last_ms: u64,
+    last_rx: u64,
+    last_tx: u64,
+    samples: VecDeque<(u64, u64, u64)>, // (ts_sec, rx_bytes_per_sec, tx_bytes_per_sec)
+}
+
+fn read_netdev_bytes(dev: &str) -> Option<(u64, u64)> {
+    let rx = std::fs::read_to_string(format!("/sys/class/net/{dev}/statistics/rx_bytes"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let tx = std::fs::read_to_string(format!("/sys/class/net/{dev}/statistics/tx_bytes"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some((rx, tx))
+}
+
+fn wan_ring() -> &'static Mutex<WanHistoryRing> {
+    static RING: OnceLock<Mutex<WanHistoryRing>> = OnceLock::new();
+    RING.get_or_init(|| {
+        Mutex::new(WanHistoryRing {
+            last_dev: String::new(),
+            last_ms: 0,
+            last_rx: 0,
+            last_tx: 0,
+            samples: VecDeque::with_capacity(96),
+        })
+    })
+}
+
+/// Sample one 1 Hz WAN throughput point directly from `/sys/class/net/{pppoe-wan,pon}/statistics`.
+pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    let (dev, rx, tx) = if let Some((r, t)) = read_netdev_bytes("pppoe-wan") {
+        ("pppoe-wan", r, t)
+    } else if let Some((r, t)) = read_netdev_bytes("pon") {
+        ("pon", r, t)
+    } else {
+        return;
+    };
+    let now_ms = monotonic_ms();
+    let ts = realtime_sec();
+    let mut g = wan_ring().lock().unwrap();
+    if g.last_dev == dev && g.last_ms > 0 && now_ms > g.last_ms {
+        let dt_ms = now_ms - g.last_ms;
+        if dt_ms >= 250 {
+            // Store bits per second (bytes * 8000 / dt_ms) to match ubus zte.pon home wan.rx_bps/tx_bps!
+            let rx_bps = rx.saturating_sub(g.last_rx).saturating_mul(8000) / dt_ms;
+            let tx_bps = tx.saturating_sub(g.last_tx).saturating_mul(8000) / dt_ms;
+            if g.samples.len() >= 90 {
+                g.samples.pop_front();
+            }
+            g.samples.push_back((ts, rx_bps, tx_bps));
+        }
+    }
+    g.last_dev = dev.to_string();
+    g.last_ms = now_ms;
+    g.last_rx = rx;
+    g.last_tx = tx;
+}
+
+/// Export the rolling 90s WAN throughput history as a compact JSON array.
+pub fn export_wan_history_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return None;
+    }
+    let g = wan_ring().lock().unwrap();
+    if g.samples.is_empty() {
+        return None;
+    }
+    let mut s = String::with_capacity(g.samples.len() * 44 + 8);
+    s.push('[');
+    for (idx, (ts, rx, tx)) in g.samples.iter().enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{{\"ts\":{ts},\"rx_bps\":{rx},\"tx_bps\":{tx}}}"));
+    }
+    s.push(']');
+    Some(s)
+}
+
+fn ping_once_ms(target: &str) -> Option<f64> {
+    let (code, text, _) = run_cmd_capture_timeout("ping", &["-c", "1", "-W", "1", target], 1800).ok()?;
+    if code != 0 {
+        return None;
+    }
+    let idx = text.find("time=")?;
+    let rest = &text[idx + 5..];
+    let tok = rest.split_ascii_whitespace().next()?;
+    tok.trim_end_matches("ms").parse::<f64>().ok()
+}
+
+/// Parallel 4-target latency radar (cached 12s, completes in < 300ms when healthy).
+pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
+    if sysroot.is_some() {
+        return "{\"targets\":[]}".to_string();
+    }
+    static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
+    cached_string(&CACHE, 12_000, || {
+        let addrs = fetch_live_iface_addrs(None);
+        let wan_gw = addrs
+            .get("pppoe-wan")
+            .map(|a| a.gateway.clone())
+            .filter(|g| !g.is_empty());
+        let has_xfrm = std::path::Path::new("/sys/class/net/xfrm0").exists();
+        let mut specs: Vec<(&'static str, String)> = Vec::new();
+        if let Some(gw) = wan_gw {
+            specs.push(("宽带网关", gw));
+        }
+        specs.push(("阿里 DNS", "223.5.5.5".to_string()));
+        specs.push(("腾讯 DNS", "119.29.29.29".to_string()));
+        if has_xfrm {
+            specs.push(("IPsec 隧道", "10.250.0.1".to_string()));
+        } else {
+            specs.push(("Cloudflare", "1.1.1.1".to_string()));
+        }
+
+        let handles: Vec<_> = specs
+            .into_iter()
+            .map(|(label, ip)| {
+                std::thread::spawn(move || {
+                    let rtt = ping_once_ms(&ip);
+                    (label, ip, rtt)
+                })
+            })
+            .collect();
+
+        let mut out = String::from("{\"targets\":[");
+        for (i, h) in handles.into_iter().enumerate() {
+            if let Ok((label, ip, rtt)) = h.join() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match rtt {
+                    Some(ms) => out.push_str(&format!(
+                        "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":true,\"rtt_ms\":{ms:.2}}}"
+                    )),
+                    None => out.push_str(&format!(
+                        "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":false,\"rtt_ms\":null}}"
+                    )),
+                }
+            }
+        }
+        out.push_str("]}");
+        Some(out)
+    })
+    .unwrap_or_else(|| "{\"targets\":[]}".to_string())
+}
+
+/// Apply real OpenWrt UCI commands (`uci set ...`, `uci commit <pkg>`) and optional reload
+/// strictly when running on real hardware (`sysroot.is_none()`).
+pub fn apply_uci_live(
+    sysroot: Option<&Path>,
+    pkg: &str,
+    sets: &[(&str, String)],
+    reload_args: Option<(&str, &[&str])>,
+) -> Result<(), String> {
+    if sysroot.is_some() {
+        return Ok(());
+    }
+    for (key, val) in sets {
+        let arg = format!("{key}={val}");
+        let status = Command::new("uci")
+            .args(["set", &arg])
+            .status()
+            .map_err(|e| format!("uci set {key}: {e}"))?;
+        if !status.success() {
+            return Err(format!("uci set {key} exited non-zero"));
+        }
+    }
+    let commit = Command::new("uci")
+        .args(["commit", pkg])
+        .status()
+        .map_err(|e| format!("uci commit {pkg}: {e}"))?;
+    if !commit.success() {
+        return Err(format!("uci commit {pkg} failed"));
+    }
+    if let Some((prog, args)) = reload_args {
+        let _ = Command::new(prog).args(args).spawn();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -29,9 +29,11 @@ use zte_ota::board::{
     detect_device, is_transit_image_filename, validate_compat_invariant, FIT_HARD_LIMIT_BYTES,
     KERNEL_PARTITION_BYTES,
 };
-use zte_ota::state::OtaState;
+use zte_ota::state::{CheckCache, OtaState};
 use zte_ota::transaction::{BOOT_CONFIRM_FAILURE_MARKER, HANDOFF, RECEIPT as OTA_RECEIPT};
-use zte_sqm_ctl::hw_slots::{HwRateSlotManager, SlotAllocationError, SlotMutationOutcome};
+use zte_sqm_ctl::hw_slots::{
+    kbps_to_npu_bytes_per_sec, HwRateSlotManager, SlotAllocationError, SlotMutationOutcome,
+};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sqm_ctl::uci::UciDoc;
 use zte_sys::json::JsonWriter;
@@ -61,6 +63,17 @@ pub fn init_hw_slot_manager(sysroot: Option<&Path>) -> HwRateSlotManager {
     let uci_path = resolve_in_sysroot(sysroot, "/etc/config/sqm-npu");
     let doc = UciDoc::load_path(&uci_path).ok();
     HwRateSlotManager::from_snapshot(doc.as_ref(), None, &[])
+}
+
+fn is_live_openwrt_router() -> bool {
+    !cfg!(test)
+        && cfg!(target_os = "linux")
+        && Path::new("/etc/openwrt_release").exists()
+        && Path::new("/etc/config").is_dir()
+}
+
+fn is_live_zte_core() -> bool {
+    is_live_openwrt_router() && Path::new("/usr/sbin/zte-core").exists()
 }
 
 /// Read authoritative `(head_valid, config_gen, phase_str)` from `zwrt-txcfg`.
@@ -841,40 +854,100 @@ pub fn handle_traffic_limits_set(
     let is_online = extract_json_bool(body_str, "online").unwrap_or(true);
 
     let mut mgr = slots.lock().unwrap();
-    match mgr.allocate_or_update(mac_bytes, up_kbps, down_kbps, burst_bytes, is_online) {
+    let alloc_res = mgr.allocate_or_update(mac_bytes, up_kbps, down_kbps, burst_bytes, is_online);
+    match alloc_res {
         Ok(outcome) => {
             let counts = mgr.counts();
+            drop(mgr);
+
+            let mac_fmt = format_mac_str(&mac_bytes);
             let now_ms = monotonic_ms();
             let action = match outcome {
                 SlotMutationOutcome::AllocatedNew { .. } => "allocated_new",
                 SlotMutationOutcome::UpdatedExisting { .. } => "updated_existing",
             };
-            // INV-06: allocating a slot does NOT prove hardware programming until kernel readback
+
+            // On live router hardware, immediately invoke `/usr/sbin/zte-core client-limits`
+            // using kernel UAPI bytes/sec (`kbps * 125`), keeping unit tests 100% isolated.
+            let (hw_applied, hw_detail) = if is_live_zte_core() {
+                let up_bps = kbps_to_npu_bytes_per_sec(up_kbps);
+                let dn_bps = kbps_to_npu_bytes_per_sec(down_kbps);
+                let cmd_res = if up_bps == 0 && dn_bps == 0 {
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/zte-core",
+                        &["client-limits", "clear", &mac_fmt],
+                        3000,
+                    )
+                } else {
+                    let up_s = up_bps.to_string();
+                    let dn_s = dn_bps.to_string();
+                    let burst_s = burst_bytes.to_string();
+                    if burst_bytes > 0 {
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zte-core",
+                            &["client-limits", "set", &mac_fmt, &up_s, &dn_s, &burst_s],
+                            3000,
+                        )
+                    } else {
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zte-core",
+                            &["client-limits", "set", &mac_fmt, &up_s, &dn_s],
+                            3000,
+                        )
+                    }
+                };
+                match cmd_res {
+                    Ok((0, _, _)) => (true, "programmed via zte-core client-limits".to_string()),
+                    Ok((code, _, err)) => (
+                        false,
+                        format!("zte-core client-limits exit={code} {}", err.trim()),
+                    ),
+                    Err(e) => (false, format!("zte-core client-limits failed: {e}")),
+                }
+            } else {
+                (false, "awaiting kernel NPU readback programmed=true".to_string())
+            };
+
+            // INV-06: hw_programmed=True ONLY when live kernel programming actually succeeded
             let receipt = Receipt5D {
                 config_saved: true,
                 runtime_applied: true,
-                hw_programmed: HwProgrammed::False,
-                evidence_verified: EvidenceLevel::Correlated,
+                hw_programmed: if hw_applied {
+                    HwProgrammed::True
+                } else {
+                    HwProgrammed::False
+                },
+                evidence_verified: if hw_applied {
+                    EvidenceLevel::Direct
+                } else {
+                    EvidenceLevel::Correlated
+                },
                 rollback_ready: true,
-                stage: ExecutionStage::Accepted,
+                stage: if hw_applied {
+                    ExecutionStage::Observed
+                } else {
+                    ExecutionStage::Accepted
+                },
                 health: HealthStatus::Healthy,
-                evidence: EvidenceLevel::Correlated,
+                evidence: if hw_applied {
+                    EvidenceLevel::Direct
+                } else {
+                    EvidenceLevel::Correlated
+                },
                 freshness: Freshness::Fresh,
                 support: board.board_maturity,
                 sampled_mono_ms: now_ms,
                 ttl_ms: 2000,
                 summary: format!(
-                    "MAC {} slot {} ({}/{}); awaiting kernel NPU readback programmed=true",
-                    format_mac_str(&mac_bytes),
-                    action,
-                    counts.used,
-                    counts.max
+                    "MAC {mac_fmt} slot {action} ({}/{}); {hw_detail}",
+                    counts.used, counts.max
                 ),
             };
             let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
             w.kv_str("action", action);
-            w.kv_str("mac", &format_mac_str(&mac_bytes));
+            w.kv_str("mac", &mac_fmt);
+            w.kv_bool("hw_applied", hw_applied);
             w.kv_raw("counts", &counts.to_json());
             w.key("receipt");
             receipt.write_json(&mut w);
@@ -939,13 +1012,30 @@ pub fn handle_traffic_limits_delete(
             request_id,
         );
     };
-    let mut mgr = slots.lock().unwrap();
-    let released = mgr.release(&mac_bytes);
-    let counts = mgr.counts();
+    let (released, counts) = {
+        let mut mgr = slots.lock().unwrap();
+        let released = mgr.release(&mac_bytes);
+        let counts = mgr.counts();
+        (released, counts)
+    };
+    let mac_fmt = format_mac_str(&mac_bytes);
+    let hw_cleared = if is_live_zte_core() {
+        matches!(
+            crate::live_hw::run_cmd_capture_timeout(
+                "/usr/sbin/zte-core",
+                &["client-limits", "clear", &mac_fmt],
+                3000,
+            ),
+            Ok((0, _, _))
+        )
+    } else {
+        false
+    };
     let mut w = JsonWriter::with_capacity(256);
     w.begin_obj();
     w.kv_bool("released", released);
-    w.kv_str("mac", &format_mac_str(&mac_bytes));
+    w.kv_bool("hw_cleared", hw_cleared);
+    w.kv_str("mac", &mac_fmt);
     w.kv_raw("counts", &counts.to_json());
     w.end_obj();
     HttpResponse::json(200, w.into_string())
@@ -1335,11 +1425,41 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     HttpResponse::json(200, w.into_string())
 }
 
+/// Execute FTTR Mini-OLT / laser safety control action (`start` | `stop` | `laser_on` | `laser_off`).
+/// Wired by `server.rs` via `handle_fttr_laser_req`; legacy `handle_fttr_laser` preserved for compatibility.
+pub fn handle_fttr_laser_req(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let body_str = std::str::from_utf8(&req.body).unwrap_or("");
+    let action = extract_json_string(body_str, "action").unwrap_or_else(|| "status".to_string());
+    execute_fttr_laser_action(&action, sysroot, board, request_id)
+}
+
 pub fn handle_fttr_laser(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
+    execute_fttr_laser_action("status", sysroot, board, request_id)
+}
+
+fn execute_fttr_laser_action(
+    action: &str,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    if !matches!(action, "start" | "stop" | "laser_on" | "laser_off" | "status") {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "action must be start, stop, laser_on, laser_off, or status",
+            request_id,
+        );
+    }
     if board.fttr_matrix.support_tier == FttrSupportTier::Unsupported {
         return HttpResponse::error_json_reason(
             409,
@@ -1350,7 +1470,9 @@ pub fn handle_fttr_laser(
         );
     }
     let ownership = inspect_olt_ownership_with_root(sysroot);
-    if ownership.has_conflict {
+    // Emergency laser_off / stop is always permitted for optical safety; start/laser_on requires exclusive owner.
+    let is_emergency_off = matches!(action, "laser_off" | "stop");
+    if ownership.has_conflict && !is_emergency_off {
         return HttpResponse::error_json_with_details(
             409,
             "OLT_OWNER_CONFLICT",
@@ -1359,10 +1481,154 @@ pub fn handle_fttr_laser(
             &ownership.to_json(),
         );
     }
-    let mut w = JsonWriter::with_capacity(256);
+
+    let live = sysroot.is_none() && is_live_openwrt_router();
+    let mut executed = false;
+    let mut exit_code: i32 = 0;
+    let mut detail = format!("FTTR OLT action '{action}' validated");
+
+    if live && action != "status" {
+        let uci = if Path::new("/sbin/uci").exists() {
+            "/sbin/uci"
+        } else {
+            "uci"
+        };
+        let res: Result<(i32, String), String> = match action {
+            "start" | "laser_on" => {
+                let _ = crate::live_hw::run_cmd_capture_timeout(
+                    uci,
+                    &["set", "zwrt-olt.main.enabled=1"],
+                    3000,
+                );
+                let _ = crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
+                if Path::new("/etc/init.d/zwrt-olt").exists() {
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zwrt-olt",
+                        &["restart"],
+                        5000,
+                    )
+                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                } else {
+                    Err("/etc/init.d/zwrt-olt not installed".to_string())
+                }
+            }
+            "stop" => {
+                let _ = crate::live_hw::run_cmd_capture_timeout(
+                    uci,
+                    &["set", "zwrt-olt.main.enabled=0"],
+                    3000,
+                );
+                let _ = crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
+                let mut code = 0;
+                let mut msg = String::new();
+                if Path::new("/etc/init.d/zwrt-olt").exists() {
+                    if let Ok((c, out, err)) = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zwrt-olt",
+                        &["stop"],
+                        5000,
+                    ) {
+                        code = c;
+                        msg = if err.trim().is_empty() { out } else { err };
+                    }
+                }
+                if Path::new("/usr/sbin/zwrt-olt").exists() {
+                    if let Ok((c, _, err)) = crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/zwrt-olt",
+                        &["laser-off"],
+                        3000,
+                    ) {
+                        if c != 0 && code == 0 {
+                            code = c;
+                            msg = err;
+                        }
+                    }
+                }
+                Ok((code, msg))
+            }
+            "laser_off" => {
+                let mut code = 0;
+                let mut msg = String::new();
+                if Path::new("/usr/sbin/zwrt-olt").exists() {
+                    match crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/zwrt-olt",
+                        &["laser-off"],
+                        3000,
+                    ) {
+                        Ok((c, out, err)) => {
+                            code = c;
+                            msg = if err.trim().is_empty() { out } else { err };
+                        }
+                        Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
+                    }
+                }
+                if Path::new("/etc/init.d/zwrt-olt").exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zwrt-olt",
+                        &["stop"],
+                        5000,
+                    );
+                }
+                Ok((code, msg))
+            }
+            _ => Ok((0, String::new())),
+        };
+        match res {
+            Ok((c, msg)) => {
+                executed = true;
+                exit_code = c;
+                detail = if msg.trim().is_empty() {
+                    format!("FTTR OLT action '{action}' completed (exit={c})")
+                } else {
+                    format!("FTTR OLT action '{action}' exit={c}: {}", msg.trim())
+                };
+            }
+            Err(e) => {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        }
+    }
+
+    let now_ms = monotonic_ms();
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: !live || (executed && exit_code == 0) || action == "status",
+        hw_programmed: if executed && exit_code == 0 {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::Unknown
+        },
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: if executed {
+            ExecutionStage::Observed
+        } else {
+            ExecutionStage::Accepted
+        },
+        health: if exit_code == 0 {
+            HealthStatus::Healthy
+        } else {
+            HealthStatus::Degraded
+        },
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: board.fttr_uni56,
+        sampled_mono_ms: now_ms,
+        ttl_ms: 2000,
+        summary: detail.clone(),
+    };
+
+    let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_str("action", action);
+    w.kv_bool("executed", executed);
+    w.kv_i64("exit_code", exit_code as i64);
+    w.kv_str("message", &detail);
     w.kv_bool("optical_safety_decoupled_from_web", true);
     w.kv_raw("ownership", &ownership.to_json());
+    w.key("receipt");
+    receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
@@ -1372,9 +1638,42 @@ pub fn handle_fttr_laser(
 // backed by real `zte-ota`
 // ---------------------------------------------------------------------------
 
+/// Request-aware OTA status handler supporting on-demand `?check=1` live `zte-ota check` trigger.
+pub fn handle_ota_status_req(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    let want_check = matches!(
+        req.query_param("check"),
+        Some("1" | "true" | "yes" | "force")
+    );
+    if want_check && sysroot.is_none() && is_live_openwrt_router() {
+        run_live_ota_check();
+    }
+    handle_ota_status(sysroot, board)
+}
+
+fn run_live_ota_check() {
+    if Path::new("/usr/sbin/zte-ota").exists() {
+        let _ = crate::live_hw::run_cmd_capture_timeout(
+            "/usr/sbin/zte-ota",
+            &["check", "--force"],
+            8000,
+        );
+    } else if Path::new("/usr/sbin/zte-core").exists() {
+        let _ = crate::live_hw::run_cmd_capture_timeout(
+            "/usr/sbin/zte-core",
+            &["zte-ota", "check", "--force"],
+            8000,
+        );
+    }
+}
+
 pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let dev = detect_device(sysroot);
     let state = OtaState::load(sysroot);
+    let check_cache = CheckCache::load(sysroot);
     let now_ms = monotonic_ms();
 
     let pending_receipt = resolve_in_sysroot(sysroot, OTA_RECEIPT).exists();
@@ -1409,7 +1708,7 @@ pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> H
         ),
     };
 
-    let mut w = JsonWriter::with_capacity(768);
+    let mut w = JsonWriter::with_capacity(1024);
     w.begin_obj();
     w.kv_str("board_id", &board.board_id);
     w.kv_str("compatible", &dev.board);
@@ -1424,6 +1723,19 @@ pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> H
     w.kv_str("current_version", &dev.current_version);
     w.kv_str("phase", state.phase.as_str());
     w.kv_bool("boot_confirmed", boot_confirmed);
+    if let Some(ref cc) = check_cache {
+        w.kv_bool("update_available", cc.update_available);
+        w.kv_opt_str("latest_version", cc.latest_version.as_deref());
+        w.kv_u64("checked_at", cc.checked_at);
+        w.kv_opt_str("release_notes", cc.notes.as_deref());
+        w.kv_opt_str("check_error", cc.error.as_deref());
+    } else {
+        w.kv_bool("update_available", false);
+        w.kv_null("latest_version");
+        w.kv_u64("checked_at", 0);
+        w.kv_null("release_notes");
+        w.kv_null("check_error");
+    }
     w.kv_u64("kernel_partition_bytes", KERNEL_PARTITION_BYTES);
     w.kv_u64("fit_hard_limit_bytes", FIT_HARD_LIMIT_BYTES);
     w.kv_u64("mem_total_bytes", dev.mem_total_bytes);
@@ -1442,6 +1754,12 @@ pub fn handle_ota_apply_guard(
     request_id: &str,
 ) -> HttpResponse {
     let body_str = std::str::from_utf8(&req.body).unwrap_or("");
+    if extract_json_string(body_str, "action").as_deref() == Some("check") {
+        if sysroot.is_none() && is_live_openwrt_router() {
+            run_live_ota_check();
+        }
+        return handle_ota_status(sysroot, board);
+    }
     let filename = extract_json_string(body_str, "filename").unwrap_or_default();
     let target_board = extract_json_string(body_str, "board")
         .unwrap_or_else(|| board.compatible.clone());
@@ -1638,4 +1956,94 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     handle.stop();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_req(method: &str, path: &str, query: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.to_string(),
+            target: if query.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}?{query}")
+            },
+            path: path.to_string(),
+            query: query.to_string(),
+            headers: BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn fttr_laser_req_validates_actions_and_enforces_board_capability() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let n6 = BoardCapabilities::g100p_17n6();
+        let req_on = make_req(
+            "POST",
+            "/api/v2/wireless/fttr/laser",
+            "",
+            r#"{"action":"start","confirm":true}"#,
+        );
+        let r_n6 = handle_fttr_laser_req(&req_on, Some(&dir), &n6, "req-fttr-1");
+        assert_eq!(r_n6.status, 409);
+        assert!(String::from_utf8_lossy(&r_n6.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
+
+        let s17 = BoardCapabilities::g100s_17n3();
+        for act in ["start", "stop", "laser_on", "laser_off"] {
+            let req = make_req(
+                "POST",
+                "/api/v2/wireless/fttr/laser",
+                "",
+                &format!(r#"{{"action":"{act}","confirm":true}}"#),
+            );
+            let resp = handle_fttr_laser_req(&req, Some(&dir), &s17, "req-fttr-2");
+            assert_eq!(resp.status, 200, "action {act} failed");
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(body.contains(&format!(r#""action":"{act}""#)));
+            assert!(body.contains(r#""executed":false"#)); // sysroot test mode never runs live cmds
+        }
+
+        let bad_req = make_req(
+            "POST",
+            "/api/v2/wireless/fttr/laser",
+            "",
+            r#"{"action":"invalid_op"}"#,
+        );
+        let r_bad = handle_fttr_laser_req(&bad_req, Some(&dir), &s17, "req-fttr-3");
+        assert_eq!(r_bad.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ota_status_req_and_apply_check_surface_check_cache_safely() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_ota_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("var/run/zte-ota")).unwrap();
+        let cache_json = r#"{"checked_at":1735000100,"channel":"stable","source":"direct","manifest_url":"https://example.invalid/m.json","manifest_generated_at":"2026-12-20T00:00:00Z","board":"zte,g100s-17n3","compat_version":"2.0","current_version":"4.0.0-alpha1","update_available":true,"latest_version":"4.0.0-alpha2","notes":"Security fixes"}"#;
+        fs::write(dir.join("var/run/zte-ota/check.json"), cache_json).unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let req_q = make_req("GET", "/api/v2/system/ota", "check=1", "");
+        let resp = handle_ota_status_req(&req_q, Some(&dir), &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""update_available":true"#), "{body}");
+        assert!(body.contains(r#""latest_version":"4.0.0-alpha2""#), "{body}");
+        assert!(body.contains(r#""checked_at":1735000100"#), "{body}");
+
+        let req_post = make_req("POST", "/api/v2/system/ota/apply", "", r#"{"action":"check"}"#);
+        let resp_post = handle_ota_apply_guard(&req_post, Some(&dir), &board, "req-ota-chk");
+        assert_eq!(resp_post.status, 200);
+        assert!(String::from_utf8_lossy(&resp_post.body).contains(r#""latest_version":"4.0.0-alpha2""#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

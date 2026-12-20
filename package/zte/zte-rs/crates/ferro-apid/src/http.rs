@@ -82,6 +82,96 @@ impl HttpRequest {
         }
         None
     }
+
+    pub fn query_param_decoded(&self, key: &str) -> Option<String> {
+        self.query_param(key).map(percent_decode)
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Full RFC 3986 percent-decoding (rejects NUL `%00`, preserves invalid sequences verbatim).
+pub fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded != 0 {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Decode percent-encoded URL path characters safely without unescaping path-traversal
+/// or delimiter characters (`%00`, `%2F`, `%5C`, `%2E`). Fixes `encodeURIComponent(mac)` (`%3A` -> `:`).
+fn percent_decode_path_safe(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded != 0 && !matches!(decoded, b'/' | b'\\' | b'.') {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Decode safe non-delimiter escapes in query strings (notably `%3A` -> `:` for MACs)
+/// while preserving `%26` (`&`) and `%3D` (`=`) so query splitting remains exact.
+fn percent_decode_query_safe(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded != 0 && !matches!(decoded, b'&' | b'=' | b'#' | b'?') {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -288,8 +378,8 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     }
 
     let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.clone(), String::new()),
+        Some((p, q)) => (percent_decode_path_safe(p), percent_decode_query_safe(q)),
+        None => (percent_decode_path_safe(&target), String::new()),
     };
 
     let mut headers = BTreeMap::new();
@@ -441,9 +531,16 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Extract a flat unsigned integer `"key": 12345` from a JSON object payload.
+/// Extract a flat unsigned integer `"key": 12345` (or quoted `"12345"`) from a JSON object payload.
 pub fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let after_colon = find_json_value_start(json, key)?;
+    if let Some(quoted) = after_colon.strip_prefix('"') {
+        let end = quoted.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if end > 0 && quoted.as_bytes().get(end) == Some(&b'"') {
+            return quoted[..end].parse::<u64>().ok();
+        }
+        return None;
+    }
     let end = after_colon
         .bytes()
         .take_while(|b| b.is_ascii_digit())
@@ -463,5 +560,33 @@ pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
         Some(false)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_mac_in_path_and_query_safely() {
+        assert_eq!(
+            percent_decode_path_safe("/api/v2/clients/aa%3Abb%3Acc%3Add%3Aee%3Aff/action"),
+            "/api/v2/clients/aa:bb:cc:dd:ee:ff/action"
+        );
+        // Traversal bytes stay encoded
+        assert_eq!(percent_decode_path_safe("/api/v2/%2e%2e%2fetc"), "/api/v2/%2e%2e%2fetc");
+        // Query decodes %3A without breaking & or =
+        assert_eq!(
+            percent_decode_query_safe("mac=AA%3ABB%3ACC%3ADD%3AEE%3AFF&note=a%26b%3Dc"),
+            "mac=AA:BB:CC:DD:EE:FF&note=a%26b%3Dc"
+        );
+        assert_eq!(percent_decode("a%26b%3Dc"), "a&b=c");
+    }
+
+    #[test]
+    fn extract_json_u64_accepts_number_and_quoted_digits() {
+        assert_eq!(extract_json_u64(r#"{"cachesize":8000}"#, "cachesize"), Some(8000));
+        assert_eq!(extract_json_u64(r#"{"cachesize":"8000"}"#, "cachesize"), Some(8000));
+        assert_eq!(extract_json_u64(r#"{"cachesize":"8000ms"}"#, "cachesize"), None);
     }
 }

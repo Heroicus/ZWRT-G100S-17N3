@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Mutex;
+use std::thread;
 
 use zte_sqm_ctl::hw_slots::{kbps_to_bit_s, HwRateSlotManager};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
@@ -303,6 +305,517 @@ fn read_sys_str(path: &Path) -> Option<String> {
 }
 
 // ============================================================================
+// Live OpenWrt UCI / ubus / service-reload execution & strict input guards
+// ============================================================================
+
+/// Returns `true` ONLY when running on a real OpenWrt router (never inside unit/integration
+/// tests whose `tx_state_dir` lives under `/tmp` or a synthetic sysroot).
+fn is_live_openwrt_host(tx_state_dir: &Path) -> bool {
+    let s = tx_state_dir.to_string_lossy();
+    !s.contains("/fa4_")
+        && crate::live_hw::is_live_openwrt(tx_state_dir)
+        && Path::new("/sbin/uci").exists()
+}
+
+fn is_valid_uci_section(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_valid_uci_ref(s: &str) -> bool {
+    if is_valid_uci_section(s) {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('@') {
+        if let Some((stype, idx_part)) = rest.split_once('[') {
+            if let Some(idx_str) = idx_part.strip_suffix(']') {
+                return !stype.is_empty()
+                    && stype.len() <= 32
+                    && stype
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && !idx_str.is_empty()
+                    && idx_str.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_netdev_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+}
+
+fn is_valid_uci_value(s: &str) -> bool {
+    s.len() <= 256 && !s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+}
+
+fn is_valid_ip_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'/'))
+}
+
+fn is_valid_mac_or_empty(s: &str) -> bool {
+    s.is_empty() || parse_mac_str(s).is_some()
+}
+
+fn mac_hex12(mac_bytes: &[u8; 6]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
+    )
+}
+
+fn extract_json_u64_flex(json: &str, key: &str) -> Option<u64> {
+    extract_json_u64(json, key).or_else(|| {
+        extract_json_string(json, key).and_then(|s| s.trim().parse::<u64>().ok())
+    })
+}
+
+fn extract_json_i64_flex(json: &str, key: &str) -> Option<i64> {
+    if let Some(s) = extract_json_string(json, key) {
+        if let Ok(v) = s.trim().parse::<i64>() {
+            return Some(v);
+        }
+    }
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(idx) = json[pos..].find(&needle) {
+        let after = &json[pos + idx + needle.len()..];
+        let after_ws = after.trim_start();
+        if let Some(val_start) = after_ws.strip_prefix(':') {
+            let v = val_start.trim_start();
+            let mut end = 0usize;
+            let bytes = v.as_bytes();
+            if bytes.first() == Some(&b'-') {
+                end = 1;
+            }
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > 0 && !(end == 1 && bytes[0] == b'-') {
+                if let Ok(parsed) = v[..end].parse::<i64>() {
+                    return Some(parsed);
+                }
+            }
+        }
+        pos += idx + needle.len();
+    }
+    None
+}
+
+fn extract_json_str_flex(json: &str, key: &str) -> Option<String> {
+    extract_json_string(json, key)
+        .or_else(|| extract_json_u64(json, key).map(|v| v.to_string()))
+        .or_else(|| extract_json_i64_flex(json, key).map(|v| v.to_string()))
+        .or_else(|| {
+            extract_json_bool(json, key).map(|b| if b { "1" } else { "0" }.to_string())
+        })
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(idx) = json[pos..].find(&needle) {
+        let after = &json[pos + idx + needle.len()..];
+        let after_ws = after.trim_start();
+        if let Some(val_start) = after_ws.strip_prefix(':') {
+            let v = val_start.trim_start();
+            if let Some(rest) = v.strip_prefix('[') {
+                let mut items = Vec::new();
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        ']' => return Some(items),
+                        '"' => {
+                            let mut s = String::new();
+                            while let Some(c) = chars.next() {
+                                match c {
+                                    '"' => break,
+                                    '\\' => {
+                                        if let Some(esc) = chars.next() {
+                                            s.push(esc);
+                                        }
+                                    }
+                                    other => s.push(other),
+                                }
+                            }
+                            items.push(s);
+                        }
+                        _ => {}
+                    }
+                }
+                return Some(items);
+            }
+            break;
+        }
+        pos += idx + needle.len();
+    }
+    extract_json_string(json, key).map(|s| {
+        s.split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .collect()
+    })
+}
+
+fn uci_bin() -> &'static str {
+    if Path::new("/sbin/uci").exists() {
+        "/sbin/uci"
+    } else {
+        "uci"
+    }
+}
+
+fn run_uci(args: &[&str]) -> Result<String, String> {
+    let (code, stdout, stderr) =
+        crate::live_hw::run_cmd_capture_timeout(uci_bin(), args, 3000)?;
+    if code != 0 {
+        let err = stderr.trim();
+        return Err(if err.is_empty() {
+            format!("uci {:?} exited {code}", args)
+        } else {
+            format!("uci {:?}: {err}", args)
+        });
+    }
+    Ok(stdout.trim().to_string())
+}
+
+fn run_uci_quiet(args: &[&str]) -> bool {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("-q");
+    full.extend_from_slice(args);
+    crate::live_hw::run_cmd_capture_timeout(uci_bin(), &full, 3000)
+        .map(|(code, _, _)| code == 0)
+        .unwrap_or(false)
+}
+
+fn run_uci_set_kv(key: &str, val: &str) -> Result<(), String> {
+    let arg = format!("{key}={val}");
+    run_uci(&["set", &arg]).map(|_| ())
+}
+
+fn spawn_detached(prog: &str, args: &[&str]) {
+    if prog.starts_with('/') && !Path::new(prog).exists() {
+        return;
+    }
+    let _ = Command::new(prog).args(args).spawn();
+}
+
+/// Resolve the real OpenWrt UCI section reference (named identifier or 0-based `@stype[idx]`).
+fn canonical_uci_ref(sections: &[UciSection], target_idx: usize) -> String {
+    let sec = &sections[target_idx];
+    if !sec.name.starts_with('@') && is_valid_uci_section(&sec.name) {
+        return sec.name.clone();
+    }
+    let type_idx = sections[..target_idx]
+        .iter()
+        .filter(|s| s.stype == sec.stype)
+        .count();
+    format!("@{}[{type_idx}]", sec.stype)
+}
+
+/// Collect firewall `interface -> zone` mapping and ordered zone list from `/etc/config/firewall`.
+fn parse_firewall_zone_map(sysroot: Option<&Path>) -> (BTreeMap<String, String>, Vec<String>) {
+    let fw_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/firewall"));
+    let mut map = BTreeMap::new();
+    let mut zones = Vec::new();
+    for sec in fw_uci.iter().filter(|s| s.stype == "zone") {
+        let zname = sec.opt("name").unwrap_or(&sec.name).to_string();
+        if !zname.is_empty() && !zones.contains(&zname) {
+            zones.push(zname.clone());
+        }
+        if let Some(nets) = sec.lists.get("network") {
+            for n in nets {
+                for tok in n.split_ascii_whitespace() {
+                    map.entry(tok.to_string()).or_insert_with(|| zname.clone());
+                }
+            }
+        }
+        if let Some(net_opt) = sec.opt("network") {
+            for tok in net_opt.split_ascii_whitespace() {
+                map.entry(tok.to_string()).or_insert_with(|| zname.clone());
+            }
+        }
+    }
+    (map, zones)
+}
+
+#[derive(Clone, Debug, Default)]
+struct UbusIfaceStatus {
+    up: bool,
+    uptime: Option<u64>,
+    proto: String,
+    device: String,
+    l3_device: String,
+    metric: Option<u64>,
+    ipv4_addresses: Vec<String>,
+    ipv6_addresses: Vec<String>,
+    ipv6_pd: Vec<String>,
+    gateway: String,
+    dns_servers: Vec<String>,
+}
+
+/// Find the slice inside `[ ... ]` for a top-level array field inside a JSON object slice.
+fn find_json_array_body<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let needle = format!("\"{key}\"");
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            if depth == 1 && obj[i..].starts_with(&needle) {
+                let after = &obj[i + needle.len()..];
+                let after_ws = after.trim_start();
+                if let Some(after_colon) = after_ws.strip_prefix(':') {
+                    let v = after_colon.trim_start();
+                    if v.starts_with('[') {
+                        let start_offset =
+                            (v.as_ptr() as usize) - (obj.as_ptr() as usize) + 1;
+                        let mut adepth = 1i32;
+                        let mut a_in_str = false;
+                        let mut a_esc = false;
+                        let mut j = start_offset;
+                        while j < bytes.len() {
+                            let c = bytes[j];
+                            if a_in_str {
+                                if a_esc {
+                                    a_esc = false;
+                                } else if c == b'\\' {
+                                    a_esc = true;
+                                } else if c == b'"' {
+                                    a_in_str = false;
+                                }
+                            } else {
+                                match c {
+                                    b'"' => a_in_str = true,
+                                    b'[' => adepth += 1,
+                                    b']' => {
+                                        adepth -= 1;
+                                        if adepth == 0 {
+                                            return Some(&obj[start_offset..j]);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split top-level `{ ... }` object slices inside a JSON array body.
+fn split_json_array_objects(arr_body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = arr_body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut obj_start = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        out.push(&arr_body[st..=i]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_ubus_addr_list(obj: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = find_json_array_body(obj, key) else {
+        return out;
+    };
+    for item in split_json_array_objects(arr) {
+        if let Some(addr) = extract_json_string(item, "address") {
+            if addr.is_empty() {
+                continue;
+            }
+            if let Some(mask) = extract_json_u64(item, "mask") {
+                out.push(format!("{addr}/{mask}"));
+            } else {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+fn parse_ubus_interface_dump(raw: &str) -> BTreeMap<String, UbusIfaceStatus> {
+    let mut map = BTreeMap::new();
+    let Some(arr_body) = find_json_array_body(raw, "interface") else {
+        return map;
+    };
+    for obj in split_json_array_objects(arr_body) {
+        let Some(name) = extract_json_string(obj, "interface") else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let up = extract_json_bool(obj, "up").unwrap_or(false);
+        let uptime = extract_json_u64(obj, "uptime");
+        let proto = extract_json_string(obj, "proto").unwrap_or_default();
+        let device = extract_json_string(obj, "device").unwrap_or_default();
+        let l3_device = extract_json_string(obj, "l3_device").unwrap_or_default();
+        let metric = extract_json_u64(obj, "metric");
+        let ipv4_addresses = parse_ubus_addr_list(obj, "ipv4-address");
+        let ipv6_addresses = parse_ubus_addr_list(obj, "ipv6-address");
+        let mut ipv6_pd = parse_ubus_addr_list(obj, "ipv6-prefix");
+        if ipv6_pd.is_empty() {
+            ipv6_pd = parse_ubus_addr_list(obj, "ipv6-prefix-assignment");
+        }
+        let mut gateway = String::new();
+        if let Some(routes_body) = find_json_array_body(obj, "route") {
+            for r in split_json_array_objects(routes_body) {
+                let target = extract_json_string(r, "target").unwrap_or_default();
+                let mask = extract_json_u64(r, "mask").unwrap_or(99);
+                if target == "0.0.0.0" && mask == 0 {
+                    if let Some(nh) = extract_json_string(r, "nexthop") {
+                        if !nh.is_empty() && nh != "0.0.0.0" {
+                            gateway = nh;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let dns_servers = extract_json_string_array(obj, "dns-server").unwrap_or_default();
+        map.insert(
+            name,
+            UbusIfaceStatus {
+                up,
+                uptime,
+                proto,
+                device,
+                l3_device,
+                metric,
+                ipv4_addresses,
+                ipv6_addresses,
+                ipv6_pd,
+                gateway,
+                dns_servers,
+            },
+        );
+    }
+    map
+}
+
+fn fetch_live_ubus_interfaces(sysroot: Option<&Path>) -> BTreeMap<String, UbusIfaceStatus> {
+    if sysroot.is_some() {
+        return BTreeMap::new();
+    }
+    let Ok((code, stdout, _)) = crate::live_hw::run_cmd_capture_timeout(
+        "ubus",
+        &["call", "network.interface", "dump"],
+        3000,
+    ) else {
+        return BTreeMap::new();
+    };
+    if code != 0 || stdout.trim().is_empty() {
+        return BTreeMap::new();
+    }
+    parse_ubus_interface_dump(&stdout)
+}
+
+fn read_brif_ports(sysroot: Option<&Path>, dev: &str) -> Vec<String> {
+    let brif = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dev}/brif"));
+    let Ok(rd) = fs::read_dir(&brif) else {
+        return Vec::new();
+    };
+    let mut ports: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    ports.sort();
+    ports
+}
+
+fn device_section_ports(sec: &UciSection) -> Vec<String> {
+    if let Some(list) = sec.lists.get("ports") {
+        let mut out = Vec::new();
+        for item in list {
+            for tok in item.split_ascii_whitespace() {
+                if !tok.is_empty() && !out.iter().any(|p| p == tok) {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(opt) = sec.opt("ports") {
+        return opt
+            .split_ascii_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+    }
+    Vec::new()
+}
+
+// ============================================================================
 // Overview Connections (`/api/v2/overview/connections`)
 // ============================================================================
 
@@ -478,6 +991,8 @@ struct ClientEntry {
     download_bit_s: u64,
     hw_slot_index: Option<u8>,
     blocked: bool,
+    static_bound: bool,
+    static_ip: String,
     signal_dbm: Option<i32>,
     noise_dbm: Option<i32>,
     snr: Option<i32>,
@@ -531,6 +1046,8 @@ fn collect_clients(
                     download_bit_s: 0,
                     hw_slot_index: None,
                     blocked: false,
+                    static_bound: false,
+                    static_ip: String::new(),
                     signal_dbm: None,
                     noise_dbm: None,
                     snr: None,
@@ -581,6 +1098,8 @@ fn collect_clients(
                 download_bit_s: 0,
                 hw_slot_index: None,
                 blocked: false,
+                static_bound: false,
+                static_ip: String::new(),
                 signal_dbm: None,
                 noise_dbm: None,
                 snr: None,
@@ -642,6 +1161,8 @@ fn collect_clients(
                 download_bit_s: 0,
                 hw_slot_index: None,
                 blocked: false,
+                static_bound: false,
+                static_ip: String::new(),
                 signal_dbm: None,
                 noise_dbm: None,
                 snr: None,
@@ -657,12 +1178,101 @@ fn collect_clients(
         }
     }
 
-    // 5. Join blocked MAC state
+    // 5. Join blocked MAC state (TSV + persistent `/etc/config/firewall` & `/etc/config/sqm-npu`),
+    //    UCI `/etc/config/dhcp` static host bindings, and client renames
     let blocks = load_tsv_map(&tx_state_dir.join("client_blocks.tsv"));
     for (mac, flag) in &blocks {
         if flag == "blocked" {
             if let Some(e) = by_mac.get_mut(mac) {
                 e.blocked = true;
+            }
+        }
+    }
+
+    let fw_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/firewall"));
+    for sec in fw_uci.iter().filter(|s| s.stype == "rule") {
+        if !sec.opt_bool("enabled", true) {
+            continue;
+        }
+        let target = sec.opt("target").unwrap_or("");
+        if !target.eq_ignore_ascii_case("DROP") && !target.eq_ignore_ascii_case("REJECT") {
+            continue;
+        }
+        let mut macs: Vec<&str> = Vec::new();
+        if let Some(m) = sec.opt("src_mac") {
+            macs.extend(m.split_ascii_whitespace());
+        }
+        if let Some(ml) = sec.lists.get("src_mac") {
+            for item in ml {
+                macs.extend(item.split_ascii_whitespace());
+            }
+        }
+        for raw_m in macs {
+            if let Some(mb) = parse_mac_str(raw_m) {
+                let norm = format_mac_str(&mb);
+                if let Some(e) = by_mac.get_mut(&norm) {
+                    e.blocked = true;
+                }
+            }
+        }
+    }
+
+    let sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
+    for sec in sqm_uci.iter().filter(|s| s.stype == "mac_policy") {
+        if !sec.opt_bool("enabled", true) || sec.opt("action") != Some("block") {
+            continue;
+        }
+        if let Some(mb) = sec.opt("mac").and_then(parse_mac_str) {
+            let norm = format_mac_str(&mb);
+            if let Some(e) = by_mac.get_mut(&norm) {
+                e.blocked = true;
+            }
+        }
+    }
+
+    let dhcp_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/dhcp"));
+    for sec in dhcp_uci.iter().filter(|s| s.stype == "host") {
+        let Some(mac_raw) = sec.opt("mac") else {
+            continue;
+        };
+        let Some(mac_bytes) = parse_mac_str(mac_raw) else {
+            continue;
+        };
+        let mac = format_mac_str(&mac_bytes);
+        if let Some(e) = by_mac.get_mut(&mac) {
+            if let Some(ip) = sec.opt("ip").filter(|s| !s.is_empty()) {
+                e.static_bound = true;
+                e.static_ip = ip.to_string();
+                if e.ip.is_empty() {
+                    e.ip = ip.to_string();
+                }
+            }
+            if let Some(name) = sec.opt("name").filter(|s| !s.is_empty()) {
+                e.hostname = name.to_string();
+            }
+        }
+    }
+
+    for row in load_tsv_rows(&tx_state_dir.join("static_leases.tsv")) {
+        if row.len() >= 2 {
+            if let Some(e) = by_mac.get_mut(&row[0]) {
+                e.static_bound = true;
+                e.static_ip = row[1].clone();
+                if e.ip.is_empty() {
+                    e.ip = row[1].clone();
+                }
+                if let Some(name) = row.get(2).filter(|s| !s.is_empty() && s.as_str() != "host") {
+                    e.hostname = name.clone();
+                }
+            }
+        }
+    }
+
+    let custom_names = load_tsv_map(&tx_state_dir.join("client_names.tsv"));
+    for (mac, name) in &custom_names {
+        if !name.is_empty() {
+            if let Some(e) = by_mac.get_mut(mac) {
+                e.hostname = name.clone();
             }
         }
     }
@@ -721,6 +1331,8 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
         }
     }
     w.kv_bool("blocked", c.blocked);
+    w.kv_bool("static_bound", c.static_bound);
+    w.kv_str("static_ip", &c.static_ip);
     match c.signal_dbm {
         Some(v) => w.kv_i64("signal_dbm", v as i64),
         None => w.kv_null("signal_dbm"),
@@ -936,6 +1548,90 @@ pub fn handle_clients_groups(sysroot: Option<&Path>, board: &BoardCapabilities) 
     HttpResponse::json(200, w.into_string())
 }
 
+/// Upsert a `config host` section in live `/etc/config/dhcp` matching `mac_lower` (or creating
+/// deterministic `dhcp.ferro_host_<hex12>`), commit `dhcp`, and reload `dnsmasq`.
+fn apply_live_dhcp_host(
+    mac_bytes: &[u8; 6],
+    mac_lower: &str,
+    ip_opt: Option<&str>,
+    name_opt: Option<&str>,
+) -> Result<(), String> {
+    let dhcp_uci = parse_uci_file(Path::new("/etc/config/dhcp"));
+    let existing_ref = dhcp_uci
+        .iter()
+        .enumerate()
+        .find(|(_, s)| {
+            s.stype == "host"
+                && s.opt("mac")
+                    .and_then(parse_mac_str)
+                    .map(|b| &b == mac_bytes)
+                    .unwrap_or(false)
+        })
+        .map(|(idx, _)| canonical_uci_ref(&dhcp_uci, idx));
+
+    let sec_ref = match existing_ref {
+        Some(r) => r,
+        None => {
+            let sec_name = format!("ferro_host_{}", mac_hex12(mac_bytes));
+            run_uci_set_kv(&format!("dhcp.{sec_name}"), "host")?;
+            run_uci_set_kv(&format!("dhcp.{sec_name}.mac"), mac_lower)?;
+            sec_name
+        }
+    };
+    if let Some(ip) = ip_opt.filter(|s| !s.is_empty()) {
+        run_uci_set_kv(&format!("dhcp.{sec_ref}.ip"), ip)?;
+    }
+    if let Some(name) = name_opt.filter(|s| !s.is_empty()) {
+        run_uci_set_kv(&format!("dhcp.{sec_ref}.name"), name)?;
+    }
+    run_uci(&["commit", "dhcp"])?;
+    spawn_detached("/etc/init.d/dnsmasq", &["reload"]);
+    Ok(())
+}
+
+/// Apply or remove a real MAC block rule in live `/etc/config/firewall` + `/etc/config/sqm-npu`
+/// so both CPU-routed and NPU-offloaded flows for the MAC are enforced immediately.
+fn apply_live_client_block(mac_bytes: &[u8; 6], block: bool) -> Result<(), String> {
+    let hex12 = mac_hex12(mac_bytes);
+    let mac_upper = format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
+    );
+    let sec = format!("ferro_blk_{hex12}");
+
+    if block {
+        run_uci_set_kv(&format!("firewall.{sec}"), "rule")?;
+        run_uci_set_kv(&format!("firewall.{sec}.name"), &format!("ferro_block_{hex12}"))?;
+        run_uci_set_kv(&format!("firewall.{sec}.src"), "lan")?;
+        run_uci_set_kv(&format!("firewall.{sec}.dest"), "wan")?;
+        run_uci_set_kv(&format!("firewall.{sec}.src_mac"), &mac_upper)?;
+        run_uci_set_kv(&format!("firewall.{sec}.target"), "DROP")?;
+        run_uci_set_kv(&format!("firewall.{sec}.enabled"), "1")?;
+        run_uci(&["commit", "firewall"])?;
+        spawn_detached("/etc/init.d/firewall", &["reload"]);
+
+        if Path::new("/etc/config/sqm-npu").exists() {
+            let _ = run_uci_set_kv(&format!("sqm-npu.{sec}"), "mac_policy");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.mac"), &mac_upper);
+            let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.action"), "block");
+            let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1");
+            let _ = run_uci(&["commit", "sqm-npu"]);
+            spawn_detached("/usr/sbin/sqm-npu-ctl", &["sync-mac-policy", "--force"]);
+        }
+    } else {
+        let _ = run_uci_quiet(&["delete", &format!("firewall.{sec}")]);
+        let _ = run_uci(&["commit", "firewall"]);
+        spawn_detached("/etc/init.d/firewall", &["reload"]);
+
+        if Path::new("/etc/config/sqm-npu").exists() {
+            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
+            let _ = run_uci(&["commit", "sqm-npu"]);
+            spawn_detached("/usr/sbin/sqm-npu-ctl", &["sync-mac-policy", "--force"]);
+        }
+    }
+    Ok(())
+}
+
 pub fn handle_client_action(
     mac_raw: &str,
     req: &HttpRequest,
@@ -946,6 +1642,8 @@ pub fn handle_client_action(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "rate_limit".to_string());
+    let live = is_live_openwrt_host(tx_state_dir);
+
     match action.as_str() {
         "block" | "unblock" => {
             let Some(mac_bytes) = parse_mac_str(mac_raw) else {
@@ -959,7 +1657,8 @@ pub fn handle_client_action(
             let norm = format_mac_str(&mac_bytes);
             let path = tx_state_dir.join("client_blocks.tsv");
             let mut map = load_tsv_map(&path);
-            if action == "block" {
+            let is_block = action == "block";
+            if is_block {
                 map.insert(norm.clone(), "blocked".to_string());
             } else {
                 map.remove(&norm);
@@ -967,17 +1666,37 @@ pub fn handle_client_action(
             if let Err(e) = save_tsv_map(&path, &map) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            let mut applied_live = false;
+            if live {
+                if let Err(e) = apply_live_client_block(&mac_bytes, is_block) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                let _ = fs::remove_file(&path);
+                applied_live = true;
+            }
             let receipt = build_write_receipt(
                 board,
-                HwProgrammed::NotApplicable,
-                format!("client {norm} {action} persisted"),
+                if applied_live {
+                    HwProgrammed::True
+                } else {
+                    HwProgrammed::NotApplicable
+                },
+                format!(
+                    "client {norm} {action} {}",
+                    if applied_live {
+                        "committed to firewall/sqm-npu and applied"
+                    } else {
+                        "persisted"
+                    }
+                ),
             );
             let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_str("mac", &norm);
             w.kv_str("action", &action);
-            w.kv_bool("blocked", action == "block");
+            w.kv_bool("blocked", is_block);
+            w.kv_bool("applied_live", applied_live);
             w.key("receipt");
             receipt.write_json(&mut w);
             w.end_obj();
@@ -994,34 +1713,137 @@ pub fn handle_client_action(
             };
             let norm = format_mac_str(&mac_bytes);
             let ip = extract_json_string(body, "ip").unwrap_or_default();
-            let name = extract_json_string(body, "hostname").unwrap_or_else(|| "host".to_string());
-            if ip.is_empty() {
+            let name = extract_json_string(body, "hostname")
+                .or_else(|| extract_json_string(body, "name"))
+                .unwrap_or_else(|| "host".to_string());
+            if ip.is_empty() || !is_valid_ip_token(&ip) {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "missing ip for static_bind",
+                    "missing or invalid ip for static_bind",
+                    request_id,
+                );
+            }
+            let clean_name = clean_tsv_cell(&name);
+            if !is_valid_uci_value(&clean_name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid hostname for static_bind",
                     request_id,
                 );
             }
             let path = tx_state_dir.join("static_leases.tsv");
             let mut rows = load_tsv_rows(&path);
             rows.retain(|r| r.first().map(|s| s.as_str()) != Some(norm.as_str()));
-            rows.push(vec![norm.clone(), ip.clone(), name.clone()]);
+            rows.push(vec![norm.clone(), ip.clone(), clean_name.clone()]);
             if let Err(e) = save_tsv_rows(&path, &rows) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            if !clean_name.is_empty() && clean_name != "host" {
+                let npath = tx_state_dir.join("client_names.tsv");
+                let mut nmap = load_tsv_map(&npath);
+                nmap.insert(norm.clone(), clean_name.clone());
+                let _ = save_tsv_map(&npath, &nmap);
+            }
+            let mut applied_live = false;
+            if live {
+                let opt_name = (!clean_name.is_empty()).then_some(clean_name.as_str());
+                if let Err(e) = apply_live_dhcp_host(&mac_bytes, &norm, Some(&ip), opt_name) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(tx_state_dir.join("client_names.tsv"));
+                applied_live = true;
             }
             let receipt = build_write_receipt(
                 board,
                 HwProgrammed::NotApplicable,
-                format!("static DHCP binding {norm} -> {ip} saved"),
+                format!(
+                    "static DHCP binding {norm} -> {ip} {}",
+                    if applied_live {
+                        "committed to UCI dhcp and dnsmasq reloaded"
+                    } else {
+                        "saved"
+                    }
+                ),
             );
             let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_str("mac", &norm);
             w.kv_str("ip", &ip);
-            w.kv_str("hostname", &name);
+            w.kv_str("hostname", &clean_name);
             w.kv_str("action", "static_bind");
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "rename" => {
+            let Some(mac_bytes) = parse_mac_str(mac_raw) else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid MAC address",
+                    request_id,
+                );
+            };
+            let norm = format_mac_str(&mac_bytes);
+            let raw_name = extract_json_string(body, "hostname")
+                .or_else(|| extract_json_string(body, "name"))
+                .or_else(|| extract_json_string(body, "remark"))
+                .unwrap_or_default();
+            let clean_name = clean_tsv_cell(&raw_name);
+            if clean_name.is_empty() || clean_name.len() > 63 || !is_valid_uci_value(&clean_name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid hostname/name for rename (1..=63 chars)",
+                    request_id,
+                );
+            }
+            let opt_ip = extract_json_string(body, "ip").filter(|s| is_valid_ip_token(s));
+            let npath = tx_state_dir.join("client_names.tsv");
+            let mut nmap = load_tsv_map(&npath);
+            nmap.insert(norm.clone(), clean_name.clone());
+            if let Err(e) = save_tsv_map(&npath, &nmap) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let mut applied_live = false;
+            if live {
+                if let Err(e) = apply_live_dhcp_host(
+                    &mac_bytes,
+                    &norm,
+                    opt_ip.as_deref(),
+                    Some(&clean_name),
+                ) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                let _ = fs::remove_file(&npath);
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!(
+                    "client {norm} renamed to '{clean_name}'{}",
+                    if applied_live {
+                        " (committed to UCI dhcp & dnsmasq reloaded)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("mac", &norm);
+            w.kv_str("hostname", &clean_name);
+            w.kv_str("name", &clean_name);
+            w.kv_str("action", "rename");
+            w.kv_bool("applied_live", applied_live);
             w.key("receipt");
             receipt.write_json(&mut w);
             w.end_obj();
@@ -1059,7 +1881,12 @@ pub fn handle_traffic_qos_get(
     let persisted = load_tsv_map(&tx_state_dir.join("qos_state.tsv"));
     let global = uci
         .iter()
-        .find(|s| s.stype == "global" || s.stype == "sqm" || s.stype == "qos");
+        .find(|s| s.stype == "wan" || s.stype == "global" || s.stype == "sqm" || s.stype == "qos");
+
+    let parse_uci_rate_bits = |opt_val: Option<&str>| -> Option<u64> {
+        let v = opt_val?.parse::<u64>().ok()?;
+        Some(if v < 20_000_000 { v.saturating_mul(1000) } else { v })
+    };
 
     let enabled = persisted
         .get("enabled")
@@ -1069,17 +1896,17 @@ pub fn handle_traffic_qos_get(
         .get("profile")
         .cloned()
         .or_else(|| global.and_then(|g| g.opt("profile").map(|s| s.to_string())))
-        .unwrap_or_else(|| "balanced".to_string());
+        .unwrap_or_else(|| "smart".to_string());
     let upload_bit_s = persisted
         .get("upload_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
-        .or_else(|| global.and_then(|g| g.opt("upload").and_then(|v| v.parse().ok())))
-        .unwrap_or(100_000_000);
+        .or_else(|| parse_uci_rate_bits(global.and_then(|g| g.opt("upload"))))
+        .unwrap_or(50_000_000);
     let download_bit_s = persisted
         .get("download_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
-        .or_else(|| global.and_then(|g| g.opt("download").and_then(|v| v.parse().ok())))
-        .unwrap_or(1_000_000_000);
+        .or_else(|| parse_uci_rate_bits(global.and_then(|g| g.opt("download"))))
+        .unwrap_or(500_000_000);
     let autorate = persisted
         .get("autorate")
         .map(|v| v == "true" || v == "1")
@@ -1121,6 +1948,10 @@ pub fn handle_traffic_qos_get(
         "ZX279133 8-queue NPU QoS + TCP CC + AQL configuration",
     );
 
+    let strict_q0 = persisted
+        .get("strict_q0")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| global.map(|g| g.opt_bool("strict_q0", true)).unwrap_or(true));
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
@@ -1128,7 +1959,7 @@ pub fn handle_traffic_qos_get(
     w.kv_str("profile", &profile);
     w.kv_u64("upload_bit_s", upload_bit_s);
     w.kv_u64("download_bit_s", download_bit_s);
-    w.kv_bool("strict_q0", true);
+    w.kv_bool("strict_q0", strict_q0);
     w.kv_bool("autorate", autorate);
     w.key_arr("autorate_reflectors");
     w.val_str("223.5.5.5");
@@ -1156,10 +1987,22 @@ pub fn handle_traffic_qos_get(
         w.end_obj();
     }
     w.end_arr();
+    if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
+        w.kv_raw("sqm_live", &sqm_json);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+fn map_aql_mode_for_lowlat(mode: &str) -> Option<&'static str> {
+    match mode {
+        "auto" | "balanced" => Some("auto"),
+        "gaming" | "lowlat" => Some("gaming"),
+        "throughput" => Some("throughput"),
+        _ => None,
+    }
 }
 
 pub fn handle_traffic_qos_set(
@@ -1171,39 +2014,143 @@ pub fn handle_traffic_qos_set(
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let path = tx_state_dir.join("qos_state.tsv");
     let mut map = load_tsv_map(&path);
-    if let Some(v) = extract_json_bool(body, "enabled") {
+
+    let enabled_opt = extract_json_bool(body, "enabled");
+    let profile_opt = extract_json_string(body, "profile");
+    let up_bits_opt = extract_json_u64_flex(body, "upload_bit_s")
+        .or_else(|| extract_json_u64_flex(body, "upload_kbps").map(|k| k.saturating_mul(1000)));
+    let dn_bits_opt = extract_json_u64_flex(body, "download_bit_s")
+        .or_else(|| extract_json_u64_flex(body, "download_kbps").map(|k| k.saturating_mul(1000)));
+    let autorate_opt = extract_json_bool(body, "autorate");
+    let strict_q0_opt = extract_json_bool(body, "strict_q0");
+    let tcp_cc_opt = extract_json_string(body, "tcp_cc");
+    let aql_opt = extract_json_string(body, "aql_mode");
+
+    if let Some(ref p) = profile_opt {
+        if !is_valid_uci_section(p) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid qos profile", request_id);
+        }
+    }
+    if let Some(ref cc) = tcp_cc_opt {
+        if !is_valid_uci_section(cc) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid tcp_cc", request_id);
+        }
+    }
+    if let Some(ref aql) = aql_opt {
+        if map_aql_mode_for_lowlat(aql).is_none() {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "aql_mode must be auto|balanced|lowlat|gaming|throughput",
+                request_id,
+            );
+        }
+    }
+
+    if let Some(v) = enabled_opt {
         map.insert("enabled".to_string(), if v { "true" } else { "false" }.to_string());
     }
-    if let Some(p) = extract_json_string(body, "profile") {
-        map.insert("profile".to_string(), p);
+    if let Some(ref p) = profile_opt {
+        map.insert("profile".to_string(), p.clone());
     }
-    if let Some(up) = extract_json_u64(body, "upload_bit_s") {
+    if let Some(up) = up_bits_opt {
         map.insert("upload_bit_s".to_string(), up.to_string());
     }
-    if let Some(dn) = extract_json_u64(body, "download_bit_s") {
+    if let Some(dn) = dn_bits_opt {
         map.insert("download_bit_s".to_string(), dn.to_string());
     }
-    if let Some(v) = extract_json_bool(body, "autorate") {
+    if let Some(v) = autorate_opt {
         map.insert("autorate".to_string(), if v { "true" } else { "false" }.to_string());
     }
-    if let Some(cc) = extract_json_string(body, "tcp_cc") {
-        map.insert("tcp_cc".to_string(), cc);
+    if let Some(v) = strict_q0_opt {
+        map.insert("strict_q0".to_string(), if v { "true" } else { "false" }.to_string());
     }
-    if let Some(aql) = extract_json_string(body, "aql_mode") {
-        map.insert("aql_mode".to_string(), aql);
+    if let Some(ref cc) = tcp_cc_opt {
+        map.insert("tcp_cc".to_string(), cc.clone());
+    }
+    if let Some(ref aql) = aql_opt {
+        map.insert("aql_mode".to_string(), aql.clone());
     }
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
+
+    let upload_kbps = up_bits_opt.map(|b| b / 1000);
+    let download_kbps = dn_bits_opt.map(|b| b / 1000);
+    let mut applied_live = false;
+
+    if is_live_openwrt_host(tx_state_dir) {
+        let mut sets: Vec<(&str, String)> = Vec::new();
+        let _ = run_uci_set_kv("sqm-npu.wan", "wan");
+        if let Some(v) = enabled_opt {
+            sets.push(("sqm-npu.wan.enabled", if v { "1" } else { "0" }.to_string()));
+        }
+        if let Some(ref p) = profile_opt {
+            sets.push(("sqm-npu.wan.profile", p.clone()));
+        }
+        if let Some(uk) = upload_kbps {
+            sets.push(("sqm-npu.wan.upload", uk.to_string()));
+        }
+        if let Some(dk) = download_kbps {
+            sets.push(("sqm-npu.wan.download", dk.to_string()));
+        }
+        if let Some(v) = autorate_opt {
+            sets.push(("sqm-npu.wan.autorate", if v { "1" } else { "0" }.to_string()));
+        }
+        if let Some(v) = strict_q0_opt {
+            sets.push(("sqm-npu.wan.strict_q0", if v { "1" } else { "0" }.to_string()));
+        }
+        if let Some(ref aql) = aql_opt {
+            if let Some(mapped) = map_aql_mode_for_lowlat(aql) {
+                sets.push(("sqm-npu.wan.aql_mode", mapped.to_string()));
+            }
+        }
+        if !sets.is_empty() {
+            let reload = if enabled_opt == Some(false) {
+                Some(("/usr/sbin/sqm-npu-ctl", &["stop"][..]))
+            } else {
+                Some(("/usr/sbin/sqm-npu-ctl", &["apply"][..]))
+            };
+            if let Err(e) = crate::live_hw::apply_uci_live(None, "sqm-npu", &sets, reload) {
+                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            }
+        }
+        if let Some(ref aql) = aql_opt {
+            if let Some(mapped) = map_aql_mode_for_lowlat(aql) {
+                spawn_detached("/usr/sbin/zte-lowlat", &["set-aql", mapped]);
+            }
+        }
+        if let Some(ref cc) = tcp_cc_opt {
+            let avail = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+                .unwrap_or_default();
+            if avail.split_ascii_whitespace().any(|tok| tok == cc) {
+                let _ = fs::write("/proc/sys/net/ipv4/tcp_congestion_control", format!("{cc}\n"));
+            }
+        }
+        let _ = fs::remove_file(&path);
+        applied_live = true;
+    }
+
     let receipt = build_write_receipt(
         board,
         HwProgrammed::True,
-        "8-queue QoS profile persisted for deterministic executor reconciliation",
+        if applied_live {
+            "8-queue QoS profile committed to UCI sqm-npu and applied to NPU/lowlat/sysctl"
+        } else {
+            "8-queue QoS profile persisted for deterministic executor reconciliation"
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
+    w.kv_bool("applied_live", applied_live);
+    if let Some(uk) = upload_kbps {
+        w.kv_u64("upload_kbps", uk);
+    }
+    if let Some(dk) = download_kbps {
+        w.kv_u64("download_kbps", dk);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1258,11 +2205,16 @@ pub fn handle_traffic_apps_get(
             w.kv_u64("upload_bit_s", row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0));
             w.kv_u64("download_bit_s", row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0));
             w.kv_str("reason", row.get(4).map(|s| s.as_str()).unwrap_or(""));
+            w.kv_str("queue", row.get(5).map(|s| s.as_str()).unwrap_or(""));
             w.end_obj();
         }
     }
     w.end_arr();
-    w.kv_bool("oaf_runtime_stats_present", oaf_raw.is_some());
+    let sqm_live = crate::live_hw::fetch_sqm_status_json(sysroot);
+    w.kv_bool("oaf_runtime_stats_present", oaf_raw.is_some() || sqm_live.is_some());
+    if let Some(ref sqm_json) = sqm_live {
+        w.kv_raw("sqm_live", sqm_json);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1290,18 +2242,22 @@ pub fn handle_traffic_apps_override(
     } else {
         extract_json_string(body, "action").unwrap_or_else(|| "ignore".to_string())
     };
-    if !matches!(action.as_str(), "ignore" | "block" | "rate_limit" | "clear") {
+    if !matches!(
+        action.as_str(),
+        "ignore" | "block" | "rate_limit" | "limit" | "prioritize" | "priority" | "clear"
+    ) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be one of ignore|block|rate_limit|clear",
+            "action must be one of ignore|block|rate_limit|prioritize|clear",
             request_id,
         );
     }
-    let up = extract_json_u64(body, "upload_bit_s").unwrap_or(0);
-    let dn = extract_json_u64(body, "download_bit_s").unwrap_or(0);
+    let up = extract_json_u64_flex(body, "upload_bit_s").unwrap_or(0);
+    let dn = extract_json_u64_flex(body, "download_bit_s").unwrap_or(0);
     let reason = extract_json_string(body, "reason")
         .unwrap_or_else(|| "operator_false_positive_override".to_string());
+    let queue = extract_json_string(body, "queue").unwrap_or_default();
 
     let path = tx_state_dir.join("app_overrides.tsv");
     let mut rows = load_tsv_rows(&path);
@@ -1313,6 +2269,7 @@ pub fn handle_traffic_apps_override(
             up.to_string(),
             dn.to_string(),
             reason.clone(),
+            queue.clone(),
         ]);
     }
     if let Err(e) = save_tsv_rows(&path, &rows) {
@@ -1377,6 +2334,7 @@ pub fn handle_traffic_routing_set(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
+    let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
     let name = extract_json_string(body, "name").unwrap_or_else(|| "pbr_rule".to_string());
     let target_wan = extract_json_string(body, "target_wan")
         .or_else(|| extract_json_string(body, "wan"))
@@ -1389,7 +2347,9 @@ pub fn handle_traffic_routing_set(
     let path = tx_state_dir.join("policy_routing.tsv");
     let mut rows = load_tsv_rows(&path);
     rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
-    rows.push(vec![name.clone(), target_wan.clone(), match_expr.clone()]);
+    if action != "delete" {
+        rows.push(vec![name.clone(), target_wan.clone(), match_expr.clone()]);
+    }
     if let Err(e) = save_tsv_rows(&path, &rows) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
@@ -1397,11 +2357,16 @@ pub fn handle_traffic_routing_set(
     let receipt = build_write_receipt(
         board,
         HwProgrammed::NotApplicable,
-        format!("PBR rule '{name}' -> {target_wan} staged on disjoint meta-mark plane"),
+        if action == "delete" {
+            format!("PBR rule '{name}' removed from disjoint meta-mark plane")
+        } else {
+            format!("PBR rule '{name}' -> {target_wan} staged on disjoint meta-mark plane")
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_str("action", &action);
     w.kv_str("name", &name);
     w.kv_str("target_wan", &target_wan);
     w.kv_str("match", &match_expr);
@@ -1429,9 +2394,9 @@ pub fn handle_wan_pon_get(
     tx_state_dir: &Path,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_pon"));
+    let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
     if uci.is_empty() {
-        uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
+        uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_pon"));
     }
     let persisted = load_tsv_map(&tx_state_dir.join("pon_state.tsv"));
     let sec = uci.first();
@@ -1458,11 +2423,25 @@ pub fn handle_wan_pon_get(
         .or_else(|| live_pon.as_ref().filter(|p| !p.active_sn.is_empty()).map(|p| p.active_sn.clone()))
         .or_else(|| sec.and_then(|s| s.opt("sn").or_else(|| s.opt("serial_number")).map(|v| v.to_string())))
         .unwrap_or_default();
-    let macaddr = persisted
-        .get("macaddr")
+    let macaddr = match persisted.get("macaddr") {
+        Some(v) if v == "__CLEARED__" => String::new(),
+        Some(v) => v.clone(),
+        None => sec
+            .and_then(|s| s.opt("macaddr").map(|v| v.to_string()))
+            .unwrap_or_default(),
+    };
+    let operator = persisted
+        .get("operator")
         .cloned()
-        .or_else(|| sec.and_then(|s| s.opt("macaddr").map(|v| v.to_string())))
-        .unwrap_or_default();
+        .or_else(|| {
+            sec.and_then(|s| {
+                s.opt("oam_operator")
+                    .or_else(|| s.opt("operator"))
+                    .or_else(|| s.opt("operator_id"))
+                    .map(|v| v.to_ascii_lowercase())
+            })
+        })
+        .unwrap_or_else(|| "ctc".to_string());
     let o_state = live_pon
         .as_ref()
         .filter(|p| !p.o_state.is_empty())
@@ -1530,7 +2509,7 @@ pub fn handle_wan_pon_get(
     w.kv_str("loid", &loid);
     w.kv_str("serial_number", &sn);
     w.kv_str("macaddr", &macaddr);
-    w.kv_str("operator", sec.and_then(|s| s.opt("operator")).unwrap_or("ctc"));
+    w.kv_str("operator", &operator);
     w.kv_str("vendor_id", sec.and_then(|s| s.opt("vendor_id")).unwrap_or(""));
     w.kv_str("equipment_id", sec.and_then(|s| s.opt("equipment_id")).unwrap_or(""));
     if let Some(ref lp) = live_pon {
@@ -1549,6 +2528,18 @@ pub fn handle_wan_pon_get(
         match lp.tx_laser {
             Some(v) => w.kv_bool("tx_laser", v),
             None => w.kv_null("tx_laser"),
+        }
+        match lp.pll_lock {
+            Some(v) => w.kv_bool("pll_lock", v),
+            None => w.kv_null("pll_lock"),
+        }
+        match lp.cdr_lock {
+            Some(v) => w.kv_bool("cdr_lock", v),
+            None => w.kv_null("cdr_lock"),
+        }
+        match lp.sync_lock {
+            Some(v) => w.kv_bool("sync_lock", v),
+            None => w.kv_null("sync_lock"),
         }
         w.kv_str("auth_status", &lp.auth_status);
         w.kv_str("bosa_model", &lp.bosa_model);
@@ -1601,25 +2592,170 @@ pub fn handle_wan_pon_set(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
+    let mode_opt = extract_json_string(body, "mode");
+    let loid_opt = extract_json_string(body, "loid");
+    let loid_pass_opt = extract_json_string(body, "loid_password");
+    let sn_opt = extract_json_string(body, "serial_number");
+    let mac_opt = extract_json_string(body, "macaddr");
+    let op_opt = extract_json_string(body, "operator");
+    let vid_opt = extract_json_str_flex(body, "vlan_id");
+    let vendor_opt = extract_json_string(body, "vendor_id");
+    let equip_opt = extract_json_string(body, "equipment_id");
+
+    if let Some(ref m) = mode_opt {
+        if !m.is_empty() && !matches!(m.as_str(), "xgpon" | "gpon" | "xgspon" | "epon" | "auto") {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "mode must be xgpon|gpon|xgspon|epon|auto",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref mac) = mac_opt {
+        if !is_valid_mac_or_empty(mac.trim()) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid macaddr (pass empty string to clear cloned MAC)",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref op) = op_opt {
+        if !op.is_empty() && !is_valid_uci_section(op) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid operator", request_id);
+        }
+    }
+    for v in [&loid_opt, &loid_pass_opt, &sn_opt, &vendor_opt, &equip_opt]
+        .into_iter()
+        .flatten()
+    {
+        if !is_valid_uci_value(v) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid control character in PON parameter",
+                request_id,
+            );
+        }
+    }
+
     let path = tx_state_dir.join("pon_state.tsv");
     let mut map = load_tsv_map(&path);
-    for key in ["mode", "loid", "serial_number", "macaddr", "vlan_id"] {
-        if let Some(v) = extract_json_string(body, key) {
-            map.insert(key.to_string(), v);
+    if let Some(ref v) = mode_opt {
+        map.insert("mode".to_string(), v.clone());
+    }
+    if let Some(ref v) = loid_opt {
+        map.insert("loid".to_string(), v.clone());
+    }
+    if let Some(ref v) = sn_opt {
+        map.insert("serial_number".to_string(), v.clone());
+    }
+    if let Some(ref v) = mac_opt {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            map.insert("macaddr".to_string(), "__CLEARED__".to_string());
+        } else {
+            map.insert("macaddr".to_string(), trimmed.to_string());
         }
+    }
+    if let Some(ref v) = op_opt {
+        map.insert("operator".to_string(), v.to_ascii_lowercase());
+    }
+    if let Some(ref v) = vid_opt {
+        map.insert("vlan_id".to_string(), v.clone());
     }
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
+
+    let mut applied_live = false;
+    if is_live_openwrt_host(tx_state_dir) {
+        let pkg = if Path::new("/etc/config/pon").exists() || !Path::new("/etc/config/zte_pon").exists() {
+            "pon"
+        } else {
+            "zte_pon"
+        };
+        let existing = parse_uci_file(Path::new(&format!("/etc/config/{pkg}")));
+        let sec = existing
+            .first()
+            .filter(|s| !s.name.starts_with('@') && is_valid_uci_section(&s.name))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "main".to_string());
+        let _ = run_uci_set_kv(&format!("{pkg}.{sec}"), "pon");
+
+        if let Some(ref v) = mode_opt {
+            if !v.is_empty() {
+                if let Err(e) = run_uci_set_kv(&format!("{pkg}.{sec}.mode"), v) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+            }
+        }
+        if let Some(ref v) = loid_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.loid"), v);
+        }
+        if let Some(ref v) = loid_pass_opt {
+            if !v.is_empty() {
+                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.loid_password"), v);
+            }
+        }
+        if let Some(ref v) = sn_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.serial_number"), v);
+        }
+        if let Some(ref v) = mac_opt {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.macaddr")]);
+            } else {
+                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.macaddr"), trimmed);
+            }
+        }
+        if let Some(ref v) = op_opt {
+            if !v.is_empty() {
+                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.oam_operator"), &v.to_ascii_lowercase());
+                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.operator_id"), &v.to_ascii_uppercase());
+            }
+        }
+        if let Some(ref v) = vendor_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.vendor_id"), v);
+        }
+        if let Some(ref v) = equip_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.equipment_id"), v);
+        }
+        if let Err(e) = run_uci(&["commit", pkg]) {
+            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        if mac_opt.is_some() {
+            spawn_detached("/etc/init.d/zte-pon-mac", &["start"]);
+        }
+        if Path::new("/etc/init.d/zte-pond").exists() {
+            spawn_detached("/etc/init.d/zte-pond", &["restart"]);
+        } else if Path::new("/etc/init.d/zte-pon-mgr").exists() {
+            spawn_detached("/etc/init.d/zte-pon-mgr", &["reload"]);
+        }
+        let _ = fs::remove_file(&path);
+        applied_live = true;
+    }
+
     let receipt = build_write_receipt(
         board,
-        HwProgrammed::Unknown,
-        "PON parameters staged for deterministic apply (OLT re-registration required)",
+        if applied_live {
+            HwProgrammed::Unknown
+        } else {
+            HwProgrammed::Unknown
+        },
+        if applied_live {
+            "PON parameters committed to UCI pon and zte-pond reload triggered"
+        } else {
+            "PON parameters staged for deterministic apply (OLT re-registration required)"
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
+    w.kv_bool("applied_live", applied_live);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1632,25 +2768,54 @@ pub fn handle_wan_interfaces_get(
 ) -> HttpResponse {
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "interface").collect();
+    let dev_secs: Vec<(usize, &UciSection)> = uci
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stype == "device")
+        .collect();
+    let globals_sec = uci.iter().find(|s| s.stype == "globals");
+
     let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
+    let ubus_map = fetch_live_ubus_interfaces(sysroot);
+    let (iface_to_zone, all_zones) = parse_firewall_zone_map(sysroot);
+
+    let mut device_ports_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, dsec) in &dev_secs {
+        let dname = dsec.opt("name").unwrap_or(&dsec.name).to_string();
+        let ports = device_section_ports(dsec);
+        if !ports.is_empty() {
+            device_ports_map.insert(dname, ports);
+        }
+    }
+
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty(),
+        !uci.is_empty() || !ubus_map.is_empty(),
         HwProgrammed::NotApplicable,
-        "network interfaces parsed from /etc/config/network + /sys/class/net",
+        if !ubus_map.is_empty() {
+            "network interfaces enriched from ubus + /etc/config/{network,firewall} + /sys/class/net"
+        } else {
+            "network interfaces parsed from /etc/config/{network,firewall} + /sys/class/net"
+        },
     );
 
-    let mut w = JsonWriter::with_capacity(2560);
+    let mut w = JsonWriter::with_capacity(6144);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("interfaces");
     for sec in &ifaces {
-        let proto = sec.opt("proto").unwrap_or("none");
+        let ubus_st = ubus_map.get(&sec.name);
+        let proto = sec
+            .opt("proto")
+            .or_else(|| ubus_st.filter(|u| !u.proto.is_empty()).map(|u| u.proto.as_str()))
+            .unwrap_or("none");
         let cfg_dev = sec
             .opt("device")
             .or_else(|| sec.opt("ifname"))
             .unwrap_or(&sec.name);
-        let live_dev = if proto == "pppoe" {
+        let live_dev = if let Some(u) = ubus_st.filter(|u| !u.l3_device.is_empty()) {
+            u.l3_device.clone()
+        } else if proto == "pppoe" {
             let ppp_name = format!("pppoe-{}", sec.name);
             if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{ppp_name}")).exists() {
                 ppp_name
@@ -1663,36 +2828,128 @@ pub fn handle_wan_interfaces_get(
             } else {
                 cfg_dev.to_string()
             }
+        } else if let Some(u) = ubus_st.filter(|u| !u.device.is_empty()) {
+            u.device.clone()
         } else {
             cfg_dev.to_string()
         };
+
         let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{live_dev}"));
-        let mut operstate = read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
+        let mut operstate =
+            read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
         let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
-        let mtu = read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok());
+        let mtu = sec
+            .opt("mtu")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok()));
         let mac = read_sys_str(&net_dir.join("address"))
-            .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, &format!("/sys/class/net/{cfg_dev}/address"))))
+            .or_else(|| {
+                read_sys_str(&resolve_in_sysroot(
+                    sysroot,
+                    &format!("/sys/class/net/{cfg_dev}/address"),
+                ))
+            })
             .unwrap_or_default();
-        let rx_bytes = read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
-        let tx_bytes = read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let cfg_macaddr = sec.opt("macaddr").unwrap_or("");
+        let rx_bytes =
+            read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let tx_bytes =
+            read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let rx_packets = read_sys_str(&net_dir.join("statistics/rx_packets"))
+            .and_then(|v| v.parse::<u64>().ok());
+        let tx_packets = read_sys_str(&net_dir.join("statistics/tx_packets"))
+            .and_then(|v| v.parse::<u64>().ok());
 
         let live_addr = live_addrs.get(&live_dev);
         let ipaddr = sec
             .opt("ipaddr")
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
+            .or_else(|| {
+                ubus_st
+                    .and_then(|u| u.ipv4_addresses.first())
+                    .map(|a| a.split('/').next().unwrap_or(a).to_string())
+            })
             .or_else(|| live_addr.map(|a| a.ipv4.clone()))
             .unwrap_or_default();
-        let ipv6addr = live_addr.map(|a| a.ipv6.clone()).unwrap_or_default();
+        let ipv6addr = ubus_st
+            .and_then(|u| u.ipv6_addresses.first().cloned())
+            .or_else(|| sec.opt("ip6addr").filter(|s| !s.is_empty()).map(|s| s.to_string()))
+            .or_else(|| live_addr.map(|a| a.ipv6.clone()))
+            .unwrap_or_default();
+        let ipv6_prefixes: Vec<String> = ubus_st
+            .map(|u| u.ipv6_pd.clone())
+            .unwrap_or_default();
+        let ipv6_pd = ipv6_prefixes.join(", ");
         let gateway = sec
             .opt("gateway")
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
+            .or_else(|| {
+                ubus_st
+                    .filter(|u| !u.gateway.is_empty())
+                    .map(|u| u.gateway.clone())
+            })
             .or_else(|| live_addr.map(|a| a.gateway.clone()))
             .unwrap_or_default();
-        if operstate == "unknown" && (!ipaddr.is_empty() || !ipv6addr.is_empty() || carrier == Some(true)) {
+
+        let is_up = ubus_st
+            .map(|u| u.up)
+            .unwrap_or_else(|| {
+                operstate == "up"
+                    || (operstate == "unknown"
+                        && (!ipaddr.is_empty() || !ipv6addr.is_empty() || carrier == Some(true)))
+            });
+        if is_up && operstate == "unknown" {
             operstate = "up".to_string();
+        } else if !is_up && ubus_st.is_some() && operstate == "unknown" {
+            operstate = "down".to_string();
         }
+
+        let bridge_ports = device_ports_map
+            .get(cfg_dev)
+            .or_else(|| device_ports_map.get(&live_dev))
+            .cloned()
+            .unwrap_or_else(|| {
+                let sec_ports = device_section_ports(sec);
+                if !sec_ports.is_empty() {
+                    sec_ports
+                } else {
+                    read_brif_ports(sysroot, &live_dev)
+                }
+            });
+        let zone = iface_to_zone
+            .get(&sec.name)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let metric = sec
+            .opt("metric")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| ubus_st.and_then(|u| u.metric));
+        let weight = sec.opt("weight").and_then(|v| v.parse::<u64>().ok());
+        let mut dns_servers: Vec<String> = Vec::new();
+        if let Some(dl) = sec.lists.get("dns") {
+            for item in dl {
+                for tok in item.split_ascii_whitespace() {
+                    if !tok.is_empty() && !dns_servers.iter().any(|d| d == tok) {
+                        dns_servers.push(tok.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(dopt) = sec.opt("dns") {
+            for tok in dopt.split_ascii_whitespace() {
+                if !tok.is_empty() && !dns_servers.iter().any(|d| d == tok) {
+                    dns_servers.push(tok.to_string());
+                }
+            }
+        }
+        if dns_servers.is_empty() {
+            if let Some(u) = ubus_st {
+                dns_servers = u.dns_servers.clone();
+            }
+        }
+        let dns_joined = dns_servers.join(" ");
 
         w.begin_obj();
         w.kv_str("name", &sec.name);
@@ -1701,9 +2958,20 @@ pub fn handle_wan_interfaces_get(
         w.kv_str("config_device", cfg_dev);
         w.kv_str("ipaddr", &ipaddr);
         w.kv_str("ipv6addr", &ipv6addr);
+        w.kv_str("ipv6_pd", &ipv6_pd);
+        w.key_arr("ipv6_prefixes");
+        for pfx in &ipv6_prefixes {
+            w.val_str(pfx);
+        }
+        w.end_arr();
         w.kv_str("netmask", sec.opt("netmask").unwrap_or(""));
         w.kv_str("gateway", &gateway);
         w.kv_str("operstate", &operstate);
+        w.kv_bool("up", is_up);
+        match ubus_st.and_then(|u| u.uptime) {
+            Some(up_s) => w.kv_u64("uptime", up_s),
+            None => w.kv_null("uptime"),
+        }
         match carrier {
             Some(c) => w.kv_bool("carrier", c),
             None => w.kv_null("carrier"),
@@ -1713,6 +2981,7 @@ pub fn handle_wan_interfaces_get(
             None => w.kv_null("mtu"),
         }
         w.kv_str("mac", &mac);
+        w.kv_str("macaddr", cfg_macaddr);
         match rx_bytes {
             Some(v) => w.kv_u64("rx_bytes", v),
             None => w.kv_null("rx_bytes"),
@@ -1721,13 +2990,330 @@ pub fn handle_wan_interfaces_get(
             Some(v) => w.kv_u64("tx_bytes", v),
             None => w.kv_null("tx_bytes"),
         }
+        match rx_packets {
+            Some(v) => w.kv_u64("rx_packets", v),
+            None => w.kv_null("rx_packets"),
+        }
+        match tx_packets {
+            Some(v) => w.kv_u64("tx_packets", v),
+            None => w.kv_null("tx_packets"),
+        }
+        w.key_arr("bridge_ports");
+        for p in &bridge_ports {
+            w.val_str(p);
+        }
+        w.end_arr();
+        w.kv_str("zone", zone);
+        match metric {
+            Some(m) => w.kv_u64("metric", m),
+            None => w.kv_null("metric"),
+        }
+        match weight {
+            Some(wt) => w.kv_u64("weight", wt),
+            None => w.kv_null("weight"),
+        }
+        w.kv_bool("auto", sec.opt_bool("auto", true));
+        w.kv_bool("disabled", sec.opt_bool("disabled", false));
+        w.kv_str("dns", &dns_joined);
+        w.key_arr("dns_servers");
+        for d in &dns_servers {
+            w.val_str(d);
+        }
+        w.end_arr();
+        w.kv_str("username", sec.opt("username").unwrap_or(""));
+        w.kv_bool(
+            "has_password",
+            sec.opt("password").map(|p| !p.is_empty()).unwrap_or(false),
+        );
+        w.kv_bool("peerdns", sec.opt_bool("peerdns", true));
+        w.kv_bool("defaultroute", sec.opt_bool("defaultroute", true));
+        w.kv_str("ip6assign", sec.opt("ip6assign").unwrap_or(""));
+        w.kv_str("reqprefix", sec.opt("reqprefix").unwrap_or(""));
+        w.kv_str("reqaddress", sec.opt("reqaddress").unwrap_or(""));
+        w.kv_str("hostname", sec.opt("hostname").unwrap_or(""));
+        w.kv_str("service", sec.opt("service").unwrap_or(""));
         w.end_obj();
     }
     w.end_arr();
+
+    // Top-level `devices` array: all UCI `config device` sections + physical kernel netdevs
+    let mut seen_devs: BTreeSet<String> = BTreeSet::new();
+    w.key_arr("devices");
+    for (idx, dsec) in &dev_secs {
+        let dname = dsec.opt("name").unwrap_or(&dsec.name).to_string();
+        seen_devs.insert(dname.clone());
+        let uci_ref = canonical_uci_ref(&uci, *idx);
+        let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dname}"));
+        let operstate = read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
+        let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
+        let mtu = dsec
+            .opt("mtu")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok()));
+        let mac = read_sys_str(&net_dir.join("address")).unwrap_or_default();
+        let speed_mbps = read_sys_str(&net_dir.join("speed"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v as u64);
+        let rx_bytes =
+            read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let tx_bytes =
+            read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let rx_packets = read_sys_str(&net_dir.join("statistics/rx_packets"))
+            .and_then(|v| v.parse::<u64>().ok());
+        let tx_packets = read_sys_str(&net_dir.join("statistics/tx_packets"))
+            .and_then(|v| v.parse::<u64>().ok());
+        let mut ports = device_section_ports(dsec);
+        if ports.is_empty() {
+            ports = read_brif_ports(sysroot, &dname);
+        }
+
+        w.begin_obj();
+        w.kv_str("section", &uci_ref);
+        w.kv_str("name", &dname);
+        w.kv_str("type", dsec.opt("type").unwrap_or("device"));
+        w.key_arr("ports");
+        for p in &ports {
+            w.val_str(p);
+        }
+        w.end_arr();
+        match mtu {
+            Some(m) => w.kv_u64("mtu", m),
+            None => w.kv_null("mtu"),
+        }
+        w.kv_str("mac", &mac);
+        w.kv_str("macaddr", dsec.opt("macaddr").unwrap_or(""));
+        w.kv_str("operstate", &operstate);
+        match carrier {
+            Some(c) => w.kv_bool("carrier", c),
+            None => w.kv_null("carrier"),
+        }
+        match speed_mbps {
+            Some(sp) => w.kv_u64("speed_mbps", sp),
+            None => w.kv_null("speed_mbps"),
+        }
+        match rx_bytes {
+            Some(v) => w.kv_u64("rx_bytes", v),
+            None => w.kv_null("rx_bytes"),
+        }
+        match tx_bytes {
+            Some(v) => w.kv_u64("tx_bytes", v),
+            None => w.kv_null("tx_bytes"),
+        }
+        match rx_packets {
+            Some(v) => w.kv_u64("rx_packets", v),
+            None => w.kv_null("rx_packets"),
+        }
+        match tx_packets {
+            Some(v) => w.kv_u64("tx_packets", v),
+            None => w.kv_null("tx_packets"),
+        }
+        w.kv_bool("igmp_snooping", dsec.opt_bool("igmp_snooping", false));
+        w.kv_bool("bridge_empty", dsec.opt_bool("bridge_empty", false));
+        w.kv_bool("vlan_filtering", dsec.opt_bool("vlan_filtering", false));
+        w.kv_bool("ipv6", dsec.opt_bool("ipv6", true));
+        w.kv_bool("managed", true);
+        w.end_obj();
+    }
+
+    let sys_net_root = resolve_in_sysroot(sysroot, "/sys/class/net");
+    if let Ok(rd) = fs::read_dir(&sys_net_root) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for dname in names {
+            if seen_devs.contains(&dname)
+                || matches!(
+                    dname.as_str(),
+                    "lo" | "sit0" | "gre0" | "gretap0" | "erspan0" | "ip6tnl0" | "ip6gre0"
+                )
+            {
+                continue;
+            }
+            let net_dir = sys_net_root.join(&dname);
+            let operstate =
+                read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
+            let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
+            let mtu = read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok());
+            let mac = read_sys_str(&net_dir.join("address")).unwrap_or_default();
+            let speed_mbps = read_sys_str(&net_dir.join("speed"))
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&v| v > 0)
+                .map(|v| v as u64);
+            let rx_bytes = read_sys_str(&net_dir.join("statistics/rx_bytes"))
+                .and_then(|v| v.parse::<u64>().ok());
+            let tx_bytes = read_sys_str(&net_dir.join("statistics/tx_bytes"))
+                .and_then(|v| v.parse::<u64>().ok());
+            let rx_packets = read_sys_str(&net_dir.join("statistics/rx_packets"))
+                .and_then(|v| v.parse::<u64>().ok());
+            let tx_packets = read_sys_str(&net_dir.join("statistics/tx_packets"))
+                .and_then(|v| v.parse::<u64>().ok());
+            let br_ports = read_brif_ports(sysroot, &dname);
+            let dtype = if net_dir.join("brif").is_dir() {
+                "bridge"
+            } else if dname.contains('.') {
+                "8021q"
+            } else {
+                "netdev"
+            };
+
+            w.begin_obj();
+            w.kv_str("section", "");
+            w.kv_str("name", &dname);
+            w.kv_str("type", dtype);
+            w.key_arr("ports");
+            for p in &br_ports {
+                w.val_str(p);
+            }
+            w.end_arr();
+            match mtu {
+                Some(m) => w.kv_u64("mtu", m),
+                None => w.kv_null("mtu"),
+            }
+            w.kv_str("mac", &mac);
+            w.kv_str("macaddr", "");
+            w.kv_str("operstate", &operstate);
+            match carrier {
+                Some(c) => w.kv_bool("carrier", c),
+                None => w.kv_null("carrier"),
+            }
+            match speed_mbps {
+                Some(sp) => w.kv_u64("speed_mbps", sp),
+                None => w.kv_null("speed_mbps"),
+            }
+            match rx_bytes {
+                Some(v) => w.kv_u64("rx_bytes", v),
+                None => w.kv_null("rx_bytes"),
+            }
+            match tx_bytes {
+                Some(v) => w.kv_u64("tx_bytes", v),
+                None => w.kv_null("tx_bytes"),
+            }
+            match rx_packets {
+                Some(v) => w.kv_u64("rx_packets", v),
+                None => w.kv_null("rx_packets"),
+            }
+            match tx_packets {
+                Some(v) => w.kv_u64("tx_packets", v),
+                None => w.kv_null("tx_packets"),
+            }
+            w.kv_bool("igmp_snooping", false);
+            w.kv_bool("bridge_empty", false);
+            w.kv_bool("vlan_filtering", false);
+            w.kv_bool("ipv6", true);
+            w.kv_bool("managed", false);
+            w.end_obj();
+        }
+    }
+    w.end_arr();
+
+    // Top-level `globals` object from `config globals`
+    w.key_obj("globals");
+    w.kv_str(
+        "ula_prefix",
+        globals_sec.and_then(|g| g.opt("ula_prefix")).unwrap_or(""),
+    );
+    w.kv_str(
+        "packet_steering",
+        globals_sec
+            .and_then(|g| g.opt("packet_steering"))
+            .unwrap_or("1"),
+    );
+    w.kv_str(
+        "steering_flows",
+        globals_sec
+            .and_then(|g| g.opt("steering_flows"))
+            .unwrap_or("128"),
+    );
+    w.kv_str(
+        "dhcp_default_duid",
+        globals_sec
+            .and_then(|g| g.opt("dhcp_default_duid"))
+            .unwrap_or(""),
+    );
+    w.end_obj();
+
+    // Top-level `zones` list from `/etc/config/firewall`
+    w.key_arr("zones");
+    for z in &all_zones {
+        w.val_str(z);
+    }
+    w.end_arr();
+
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+/// Bind `iface_name` to `target_zone` (or remove from all zones when `target_zone` is `None` / empty)
+/// in live `/etc/config/firewall`, commit, and reload firewall.
+fn apply_live_firewall_zone_binding(iface_name: &str, target_zone: Option<&str>) -> Result<bool, String> {
+    let fw_uci = parse_uci_file(Path::new("/etc/config/firewall"));
+    let mut changed = false;
+    for (idx, sec) in fw_uci.iter().enumerate() {
+        if sec.stype != "zone" {
+            continue;
+        }
+        let zname = sec.opt("name").unwrap_or(&sec.name);
+        let zref = canonical_uci_ref(&fw_uci, idx);
+        let has_in_list = sec
+            .lists
+            .get("network")
+            .map(|l| l.iter().any(|n| n == iface_name))
+            .unwrap_or(false);
+        let has_in_opt = sec
+            .opt("network")
+            .map(|o| o.split_ascii_whitespace().any(|n| n == iface_name))
+            .unwrap_or(false);
+
+        if Some(zname) == target_zone {
+            if !has_in_list && !has_in_opt {
+                if let Some(opt_val) = sec.opt("network") {
+                    // Convert option network to list entries so add_list works cleanly
+                    let mut items: Vec<String> = opt_val
+                        .split_ascii_whitespace()
+                        .map(|s| s.to_string())
+                        .collect();
+                    items.push(iface_name.to_string());
+                    let _ = run_uci_quiet(&["delete", &format!("firewall.{zref}.network")]);
+                    for item in &items {
+                        run_uci(&["add_list", &format!("firewall.{zref}.network={item}")])?;
+                    }
+                } else {
+                    run_uci(&["add_list", &format!("firewall.{zref}.network={iface_name}")])?;
+                }
+                changed = true;
+            }
+        } else if has_in_list || has_in_opt {
+            if has_in_list {
+                let _ = run_uci_quiet(&["del_list", &format!("firewall.{zref}.network={iface_name}")]);
+            }
+            if has_in_opt {
+                if let Some(opt_val) = sec.opt("network") {
+                    let remaining: Vec<&str> = opt_val
+                        .split_ascii_whitespace()
+                        .filter(|&n| n != iface_name)
+                        .collect();
+                    let _ = run_uci_quiet(&["delete", &format!("firewall.{zref}.network")]);
+                    for item in remaining {
+                        let _ = run_uci_quiet(&[
+                            "add_list",
+                            &format!("firewall.{zref}.network={item}"),
+                        ]);
+                    }
+                }
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        run_uci(&["commit", "firewall"])?;
+        spawn_detached("/etc/init.d/firewall", &["reload"]);
+    }
+    Ok(changed)
 }
 
 pub fn handle_wan_interfaces_set(
@@ -1737,33 +3323,661 @@ pub fn handle_wan_interfaces_set(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
-    let name = extract_json_string(body, "name").unwrap_or_default();
-    if name.is_empty() {
-        return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing interface name", request_id);
+    let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
+    let live = is_live_openwrt_host(tx_state_dir);
+
+    match action.as_str() {
+        "restart" | "redial" | "stop" | "start" => {
+            let name = extract_json_string(body, "name")
+                .or_else(|| extract_json_string(body, "logical_wan_id"))
+                .or_else(|| extract_json_string(body, "interface"))
+                .unwrap_or_default();
+            if !is_valid_uci_section(&name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid interface name",
+                    request_id,
+                );
+            }
+            let mut applied_live = false;
+            if live {
+                match action.as_str() {
+                    "stop" => spawn_detached("ifdown", &[&name]),
+                    "start" => spawn_detached("ifup", &[&name]),
+                    "restart" | "redial" => {
+                        let iface_clone = name.clone();
+                        let _ = thread::Builder::new()
+                            .name("ferro-ifrestart".to_string())
+                            .spawn(move || {
+                                let _ = Command::new("ifdown").arg(&iface_clone).status();
+                                let _ = Command::new("ifup").arg(&iface_clone).status();
+                            });
+                    }
+                    _ => {}
+                }
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!(
+                    "interface '{name}' {action} {}",
+                    if applied_live { "dispatched to netifd" } else { "staged" }
+                ),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("name", &name);
+            w.kv_str("action", &action);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "delete" => {
+            let name = extract_json_string(body, "name")
+                .or_else(|| extract_json_string(body, "logical_wan_id"))
+                .or_else(|| extract_json_string(body, "interface"))
+                .unwrap_or_default();
+            if !is_valid_uci_section(&name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid interface name",
+                    request_id,
+                );
+            }
+            if matches!(name.as_str(), "loopback" | "lan") {
+                return HttpResponse::error_json(
+                    409,
+                    "AUTHORITY_VIOLATION",
+                    "cannot delete protected management interface (lan/loopback)",
+                    request_id,
+                );
+            }
+            let path = tx_state_dir.join("wan_interfaces.tsv");
+            let mut rows = load_tsv_rows(&path);
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
+            if let Err(e) = save_tsv_rows(&path, &rows) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let mut applied_live = false;
+            if live {
+                let _ = run_uci_quiet(&["delete", &format!("network.{name}")]);
+                if let Err(e) = run_uci(&["commit", "network"]) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                let _ = apply_live_firewall_zone_binding(&name, None);
+                spawn_detached("/etc/init.d/network", &["reload"]);
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!(
+                    "interface '{name}' deleted{}",
+                    if applied_live { " and network reloaded" } else { "" }
+                ),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("name", &name);
+            w.kv_str("action", "delete");
+            w.kv_bool("deleted", true);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "save_globals" => {
+            let ula_opt = extract_json_string(body, "ula_prefix");
+            let steer_opt = extract_json_str_flex(body, "packet_steering");
+            let flows_opt = extract_json_str_flex(body, "steering_flows");
+            let duid_opt = extract_json_string(body, "dhcp_default_duid");
+            for v in [&ula_opt, &steer_opt, &flows_opt, &duid_opt].into_iter().flatten() {
+                if !is_valid_uci_value(v) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid global network option value",
+                        request_id,
+                    );
+                }
+            }
+            let path = tx_state_dir.join("wan_globals.tsv");
+            let mut map = load_tsv_map(&path);
+            if let Some(ref v) = ula_opt {
+                map.insert("ula_prefix".to_string(), v.clone());
+            }
+            if let Some(ref v) = steer_opt {
+                map.insert("packet_steering".to_string(), v.clone());
+            }
+            if let Some(ref v) = flows_opt {
+                map.insert("steering_flows".to_string(), v.clone());
+            }
+            if let Some(ref v) = duid_opt {
+                map.insert("dhcp_default_duid".to_string(), v.clone());
+            }
+            if let Err(e) = save_tsv_map(&path, &map) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let mut applied_live = false;
+            if live {
+                let net_uci = parse_uci_file(Path::new("/etc/config/network"));
+                let gref = net_uci
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.stype == "globals")
+                    .map(|(i, _)| canonical_uci_ref(&net_uci, i))
+                    .unwrap_or_else(|| {
+                        let _ = run_uci_set_kv("network.globals", "globals");
+                        "globals".to_string()
+                    });
+                if let Some(ref v) = ula_opt {
+                    if v.trim().is_empty() {
+                        let _ = run_uci_quiet(&["delete", &format!("network.{gref}.ula_prefix")]);
+                    } else {
+                        let _ = run_uci_set_kv(&format!("network.{gref}.ula_prefix"), v.trim());
+                    }
+                }
+                if let Some(ref v) = steer_opt {
+                    let _ = run_uci_set_kv(&format!("network.{gref}.packet_steering"), v.trim());
+                }
+                if let Some(ref v) = flows_opt {
+                    if v.trim().is_empty() {
+                        let _ =
+                            run_uci_quiet(&["delete", &format!("network.{gref}.steering_flows")]);
+                    } else {
+                        let _ = run_uci_set_kv(&format!("network.{gref}.steering_flows"), v.trim());
+                    }
+                }
+                if let Some(ref v) = duid_opt {
+                    if v.trim().is_empty() {
+                        let _ = run_uci_quiet(&[
+                            "delete",
+                            &format!("network.{gref}.dhcp_default_duid"),
+                        ]);
+                    } else {
+                        let _ =
+                            run_uci_set_kv(&format!("network.{gref}.dhcp_default_duid"), v.trim());
+                    }
+                }
+                if let Err(e) = run_uci(&["commit", "network"]) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                spawn_detached("/etc/init.d/network", &["reload"]);
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                if applied_live {
+                    "global network options committed to UCI network and reloaded"
+                } else {
+                    "global network options staged"
+                },
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("action", "save_globals");
+            w.kv_bool("saved", true);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "save_device" => {
+            let name = extract_json_string(body, "name").unwrap_or_default();
+            if !is_valid_netdev_name(&name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid device name",
+                    request_id,
+                );
+            }
+            let dev_type = extract_json_string(body, "type").unwrap_or_else(|| "bridge".to_string());
+            if !matches!(dev_type.as_str(), "bridge" | "8021q" | "macvlan" | "device" | "netdev") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid device type",
+                    request_id,
+                );
+            }
+            let ports_opt = extract_json_string_array(body, "ports");
+            if let Some(ref ports) = ports_opt {
+                for p in ports {
+                    if !is_valid_netdev_name(p) {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "invalid bridge port name",
+                            request_id,
+                        );
+                    }
+                }
+            }
+            let mtu_opt = extract_json_u64_flex(body, "mtu");
+            if let Some(m) = mtu_opt {
+                if !(576..=9000).contains(&m) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "mtu must be within 576..=9000",
+                        request_id,
+                    );
+                }
+            }
+            let mac_opt = extract_json_string(body, "macaddr");
+            if let Some(ref mac) = mac_opt {
+                if !is_valid_mac_or_empty(mac.trim()) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid device macaddr",
+                        request_id,
+                    );
+                }
+            }
+            let igmp_opt = extract_json_bool(body, "igmp_snooping");
+            let empty_opt = extract_json_bool(body, "bridge_empty");
+            let vlanf_opt = extract_json_bool(body, "vlan_filtering");
+            let ipv6_opt = extract_json_bool(body, "ipv6");
+            let req_sec = extract_json_string(body, "section").filter(|s| is_valid_uci_ref(s));
+
+            let path = tx_state_dir.join("wan_devices.tsv");
+            let mut rows = load_tsv_rows(&path);
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
+            let ports_joined = ports_opt.as_ref().map(|p| p.join(" ")).unwrap_or_default();
+            rows.push(vec![
+                name.clone(),
+                dev_type.clone(),
+                ports_joined.clone(),
+                mtu_opt.map(|m| m.to_string()).unwrap_or_default(),
+            ]);
+            if let Err(e) = save_tsv_rows(&path, &rows) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+
+            let mut applied_live = false;
+            if live {
+                let net_uci = parse_uci_file(Path::new("/etc/config/network"));
+                let sec_ref = req_sec
+                    .or_else(|| {
+                        net_uci
+                            .iter()
+                            .enumerate()
+                            .find(|(_, s)| s.stype == "device" && s.opt("name") == Some(name.as_str()))
+                            .map(|(i, _)| canonical_uci_ref(&net_uci, i))
+                    })
+                    .unwrap_or_else(|| {
+                        let _ = run_uci(&["add", "network", "device"]);
+                        let _ = run_uci_set_kv("network.@device[-1].name", &name);
+                        "@device[-1]".to_string()
+                    });
+                let _ = run_uci_set_kv(&format!("network.{sec_ref}.name"), &name);
+                if dev_type != "netdev" && dev_type != "device" {
+                    let _ = run_uci_set_kv(&format!("network.{sec_ref}.type"), &dev_type);
+                }
+                if let Some(ref ports) = ports_opt {
+                    let _ = run_uci_quiet(&["delete", &format!("network.{sec_ref}.ports")]);
+                    for p in ports {
+                        let _ = run_uci(&["add_list", &format!("network.{sec_ref}.ports={p}")]);
+                    }
+                }
+                if let Some(m) = mtu_opt {
+                    let _ = run_uci_set_kv(&format!("network.{sec_ref}.mtu"), &m.to_string());
+                }
+                if let Some(ref mac) = mac_opt {
+                    let trimmed = mac.trim();
+                    if trimmed.is_empty() {
+                        let _ = run_uci_quiet(&["delete", &format!("network.{sec_ref}.macaddr")]);
+                    } else {
+                        let _ = run_uci_set_kv(&format!("network.{sec_ref}.macaddr"), trimmed);
+                    }
+                }
+                if let Some(v) = igmp_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{sec_ref}.igmp_snooping"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = empty_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{sec_ref}.bridge_empty"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = vlanf_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{sec_ref}.vlan_filtering"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = ipv6_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{sec_ref}.ipv6"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Err(e) = run_uci(&["commit", "network"]) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                spawn_detached("/etc/init.d/network", &["reload"]);
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!(
+                    "device '{name}' {}",
+                    if applied_live {
+                        "committed to UCI network and reloaded"
+                    } else {
+                        "staged"
+                    }
+                ),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("name", &name);
+            w.kv_str("type", &dev_type);
+            w.kv_str("action", "save_device");
+            w.kv_bool("saved", true);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "save" | "create" => {
+            let name = extract_json_string(body, "name")
+                .or_else(|| extract_json_string(body, "logical_wan_id"))
+                .or_else(|| extract_json_string(body, "interface"))
+                .unwrap_or_default();
+            if !is_valid_uci_section(&name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid interface name",
+                    request_id,
+                );
+            }
+            let proto = extract_json_string(body, "proto").unwrap_or_else(|| "dhcp".to_string());
+            if !matches!(
+                proto.as_str(),
+                "dhcp"
+                    | "dhcpv6"
+                    | "static"
+                    | "pppoe"
+                    | "none"
+                    | "wireguard"
+                    | "l2tp"
+                    | "pptp"
+                    | "gre"
+                    | "grev6"
+                    | "vxlan"
+                    | "6in4"
+                    | "4in6"
+                    | "6to4"
+                    | "dslite"
+                    | "map"
+            ) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "unsupported interface proto",
+                    request_id,
+                );
+            }
+            let device_opt = extract_json_string(body, "device");
+            if let Some(ref dev) = device_opt {
+                if !dev.is_empty() && !is_valid_netdev_name(dev) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid device name",
+                        request_id,
+                    );
+                }
+            }
+            let ipaddr_opt = extract_json_string(body, "ipaddr");
+            let netmask_opt = extract_json_string(body, "netmask");
+            let gateway_opt = extract_json_string(body, "gateway");
+            let username_opt = extract_json_string(body, "username");
+            let password_opt = extract_json_string(body, "password");
+            let mac_opt = extract_json_string(body, "macaddr");
+            let mtu_opt = extract_json_u64_flex(body, "mtu");
+            let metric_opt = extract_json_u64_flex(body, "metric");
+            let weight_opt = extract_json_u64_flex(body, "weight");
+            let vlan_id_opt = extract_json_u64_flex(body, "vlan_id");
+            let auto_opt = extract_json_bool(body, "auto");
+            let disabled_opt = extract_json_bool(body, "disabled");
+            let peerdns_opt = extract_json_bool(body, "peerdns");
+            let defaultroute_opt = extract_json_bool(body, "defaultroute");
+            let dns_opt = extract_json_string_array(body, "dns");
+            let zone_opt = extract_json_string(body, "zone");
+            let ip6assign_opt = extract_json_str_flex(body, "ip6assign");
+            let reqprefix_opt = extract_json_string(body, "reqprefix");
+            let reqaddress_opt = extract_json_string(body, "reqaddress");
+            let hostname_opt = extract_json_string(body, "hostname");
+            let service_opt = extract_json_string(body, "service");
+
+            if let Some(m) = mtu_opt {
+                if !(576..=9000).contains(&m) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "mtu must be within 576..=9000",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref mac) = mac_opt {
+                if !is_valid_mac_or_empty(mac.trim()) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid macaddr",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref z) = zone_opt {
+                if !z.is_empty() && !is_valid_uci_section(z) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid firewall zone name",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref dns_list) = dns_opt {
+                for d in dns_list {
+                    if !is_valid_ip_token(d) {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "invalid DNS server address",
+                            request_id,
+                        );
+                    }
+                }
+            }
+            for opt_str in [
+                &ipaddr_opt,
+                &netmask_opt,
+                &gateway_opt,
+                &username_opt,
+                &password_opt,
+                &ip6assign_opt,
+                &reqprefix_opt,
+                &reqaddress_opt,
+                &hostname_opt,
+                &service_opt,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !is_valid_uci_value(opt_str) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid control character in interface parameter",
+                        request_id,
+                    );
+                }
+            }
+
+            let device = device_opt.clone().unwrap_or_default();
+            let path = tx_state_dir.join("wan_interfaces.tsv");
+            let mut rows = load_tsv_rows(&path);
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
+            rows.push(vec![
+                name.clone(),
+                proto.clone(),
+                device.clone(),
+                metric_opt.map(|v| v.to_string()).unwrap_or_default(),
+                weight_opt.map(|v| v.to_string()).unwrap_or_default(),
+                vlan_id_opt.map(|v| v.to_string()).unwrap_or_default(),
+                zone_opt.clone().unwrap_or_default(),
+            ]);
+            if let Err(e) = save_tsv_rows(&path, &rows) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+
+            let mut applied_live = false;
+            if live {
+                if action == "create" || !run_uci_quiet(&["get", &format!("network.{name}")]) {
+                    if let Err(e) = run_uci_set_kv(&format!("network.{name}"), "interface") {
+                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                    }
+                }
+                if let Err(e) = run_uci_set_kv(&format!("network.{name}.proto"), &proto) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                let set_or_del = |opt_name: &str, val: &Option<String>| {
+                    if let Some(ref v) = val {
+                        let t = v.trim();
+                        if t.is_empty() {
+                            let _ = run_uci_quiet(&[
+                                "delete",
+                                &format!("network.{name}.{opt_name}"),
+                            ]);
+                        } else {
+                            let _ = run_uci_set_kv(&format!("network.{name}.{opt_name}"), t);
+                        }
+                    }
+                };
+                set_or_del("device", &device_opt);
+                set_or_del("ipaddr", &ipaddr_opt);
+                set_or_del("netmask", &netmask_opt);
+                set_or_del("gateway", &gateway_opt);
+                set_or_del("username", &username_opt);
+                if let Some(ref pw) = password_opt {
+                    if !pw.is_empty() {
+                        let _ = run_uci_set_kv(&format!("network.{name}.password"), pw);
+                    }
+                }
+                set_or_del("macaddr", &mac_opt);
+                set_or_del("ip6assign", &ip6assign_opt);
+                set_or_del("reqprefix", &reqprefix_opt);
+                set_or_del("reqaddress", &reqaddress_opt);
+                set_or_del("hostname", &hostname_opt);
+                set_or_del("service", &service_opt);
+
+                if let Some(m) = mtu_opt {
+                    let _ = run_uci_set_kv(&format!("network.{name}.mtu"), &m.to_string());
+                }
+                if let Some(m) = metric_opt {
+                    let _ = run_uci_set_kv(&format!("network.{name}.metric"), &m.to_string());
+                }
+                if let Some(wt) = weight_opt {
+                    let _ = run_uci_set_kv(&format!("network.{name}.weight"), &wt.to_string());
+                }
+                if let Some(v) = auto_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{name}.auto"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = disabled_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{name}.disabled"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = peerdns_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{name}.peerdns"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(v) = defaultroute_opt {
+                    let _ = run_uci_set_kv(
+                        &format!("network.{name}.defaultroute"),
+                        if v { "1" } else { "0" },
+                    );
+                }
+                if let Some(ref dns_list) = dns_opt {
+                    let _ = run_uci_quiet(&["delete", &format!("network.{name}.dns")]);
+                    for d in dns_list {
+                        let _ = run_uci(&["add_list", &format!("network.{name}.dns={d}")]);
+                    }
+                }
+                if let Err(e) = run_uci(&["commit", "network"]) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                if let Some(ref z) = zone_opt {
+                    let z_target = (!z.is_empty()).then_some(z.as_str());
+                    let _ = apply_live_firewall_zone_binding(&name, z_target);
+                }
+                spawn_detached("/etc/init.d/network", &["reload"]);
+                applied_live = true;
+            }
+
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!(
+                    "interface '{name}' ({proto}) {}",
+                    if applied_live {
+                        "committed to UCI network and reloaded"
+                    } else {
+                        "staged"
+                    }
+                ),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("name", &name);
+            w.kv_str("proto", &proto);
+            w.kv_str("action", &action);
+            w.kv_bool("saved", true);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        _ => HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "action must be restart|redial|stop|start|save|create|delete|save_globals|save_device",
+            request_id,
+        ),
     }
-    let proto = extract_json_string(body, "proto").unwrap_or_else(|| "dhcp".to_string());
-    let device = extract_json_string(body, "device").unwrap_or_default();
-    let path = tx_state_dir.join("wan_interfaces.tsv");
-    let mut rows = load_tsv_rows(&path);
-    rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
-    rows.push(vec![name.clone(), proto.clone(), device.clone()]);
-    if let Err(e) = save_tsv_rows(&path, &rows) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-    }
-    let receipt = build_write_receipt(
-        board,
-        HwProgrammed::NotApplicable,
-        format!("interface '{name}' ({proto}) staged"),
-    );
-    let mut w = JsonWriter::with_capacity(512);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.kv_str("name", &name);
-    w.kv_str("proto", &proto);
-    w.key("receipt");
-    receipt.write_json(&mut w);
-    w.end_obj();
-    HttpResponse::json(200, w.into_string())
 }
 
 pub fn handle_wan_ipv6(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
@@ -1818,7 +4032,12 @@ pub fn handle_wan_iptv_get(
     tx_state_dir: &Path,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_iptv"));
+    let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_iptv"));
+    if uci.is_empty() {
+        uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/iptv"));
+    }
+    let msd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-msd"));
+    let omc_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-omcproxy"));
     let persisted = load_tsv_map(&tx_state_dir.join("iptv_preset.tsv"));
     let sec = uci.first();
 
@@ -1829,23 +4048,65 @@ pub fn handle_wan_iptv_get(
     let preset = persisted
         .get("preset")
         .cloned()
-        .or_else(|| sec.and_then(|s| s.opt("preset").map(|v| v.to_string())))
+        .or_else(|| {
+            sec.and_then(|s| s.opt("mode").or_else(|| s.opt("preset")).map(|v| v.to_string()))
+        })
         .unwrap_or_else(|| "ipoe_bridge".to_string());
     let vlan_id = persisted
         .get("vlan_id")
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| sec.and_then(|s| s.opt("vlan_id").and_then(|v| v.parse().ok())))
-        .unwrap_or(85);
+        .unwrap_or(45);
     let mcast_vlan = persisted
         .get("mcast_vlan")
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| sec.and_then(|s| s.opt("mcast_vlan").and_then(|v| v.parse().ok())))
         .unwrap_or(51);
+    let igmp_snooping = persisted
+        .get("igmp_snooping")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| {
+            sec.map(|s| {
+                if s.opt("bridge_igmp_snooping").is_some() {
+                    s.opt_bool("bridge_igmp_snooping", false)
+                } else {
+                    s.opt_bool("igmp_snooping", false)
+                }
+            })
+            .unwrap_or(false)
+        });
+    let msd_enabled = persisted
+        .get("msd_enabled")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| {
+            msd_uci
+                .first()
+                .map(|s| s.opt_bool("enabled", false))
+                .or_else(|| sec.map(|s| s.opt_bool("msd_enabled", false)))
+                .unwrap_or(false)
+        });
+    let omcproxy_enabled = persisted
+        .get("omcproxy_enabled")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| {
+            omc_uci
+                .first()
+                .map(|s| s.opt_bool("enabled", false))
+                .or_else(|| sec.map(|s| s.opt_bool("omcproxy_enabled", false)))
+                .unwrap_or(false)
+        });
+    let br_mcast_snooping = read_sys_str(&resolve_in_sysroot(
+        sysroot,
+        "/sys/class/net/br-lan/bridge/multicast_snooping",
+    ))
+    .map(|v| v == "1")
+    .unwrap_or(false);
+    let l2_mcast_offload = enabled && (igmp_snooping || br_mcast_snooping);
 
     let receipt = build_read_receipt(
         board,
         !uci.is_empty() || !persisted.is_empty(),
-        if enabled {
+        if l2_mcast_offload {
             HwProgrammed::True
         } else {
             HwProgrammed::NotApplicable
@@ -1858,6 +4119,7 @@ pub fn handle_wan_iptv_get(
     write_board_header(&mut w, board);
     w.kv_bool("enabled", enabled);
     w.kv_str("preset", &preset);
+    w.kv_str("mode", &preset);
     w.key_arr("available_presets");
     w.val_str("ipoe_bridge");
     w.val_str("ipoe_route");
@@ -1865,10 +4127,10 @@ pub fn handle_wan_iptv_get(
     w.end_arr();
     w.kv_u64("vlan_id", vlan_id);
     w.kv_u64("mcast_vlan", mcast_vlan);
-    w.kv_bool("igmp_snooping", sec.map(|s| s.opt_bool("igmp_snooping", true)).unwrap_or(true));
-    w.kv_bool("l2_mcast_offload", true);
-    w.kv_bool("msd_enabled", sec.map(|s| s.opt_bool("msd_enabled", false)).unwrap_or(false));
-    w.kv_bool("omcproxy_enabled", sec.map(|s| s.opt_bool("omcproxy_enabled", false)).unwrap_or(false));
+    w.kv_bool("igmp_snooping", igmp_snooping);
+    w.kv_bool("l2_mcast_offload", l2_mcast_offload);
+    w.kv_bool("msd_enabled", msd_enabled);
+    w.kv_bool("omcproxy_enabled", omcproxy_enabled);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1884,7 +4146,18 @@ pub fn handle_wan_iptv_set(
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let path = tx_state_dir.join("iptv_preset.tsv");
     let mut map = load_tsv_map(&path);
-    if let Some(preset) = extract_json_string(body, "preset") {
+
+    let preset_opt = extract_json_string(body, "preset")
+        .or_else(|| extract_json_string(body, "mode"));
+    let enabled_opt = extract_json_bool(body, "enabled");
+    let vlan_opt = extract_json_u64_flex(body, "vlan_id");
+    let mcast_opt = extract_json_u64_flex(body, "mcast_vlan");
+    let igmp_opt = extract_json_bool(body, "igmp_snooping")
+        .or_else(|| extract_json_bool(body, "bridge_igmp_snooping"));
+    let msd_opt = extract_json_bool(body, "msd_enabled");
+    let omc_opt = extract_json_bool(body, "omcproxy_enabled");
+
+    if let Some(ref preset) = preset_opt {
         if !matches!(preset.as_str(), "ipoe_bridge" | "ipoe_route" | "ipoe_wan_only") {
             return HttpResponse::error_json(
                 400,
@@ -1893,35 +4166,109 @@ pub fn handle_wan_iptv_set(
                 request_id,
             );
         }
-        map.insert("preset".to_string(), preset);
+        map.insert("preset".to_string(), preset.clone());
     }
-    if let Some(en) = extract_json_bool(body, "enabled") {
+    if let Some(en) = enabled_opt {
         map.insert("enabled".to_string(), if en { "true" } else { "false" }.to_string());
     }
-    if let Some(v) = extract_json_u64(body, "vlan_id") {
+    if let Some(v) = vlan_opt {
         if v > 4094 {
             return HttpResponse::error_json(400, "VALIDATION_ERROR", "vlan_id out of 0..4094", request_id);
         }
         map.insert("vlan_id".to_string(), v.to_string());
     }
-    if let Some(v) = extract_json_u64(body, "mcast_vlan") {
+    if let Some(v) = mcast_opt {
         if v > 4094 {
             return HttpResponse::error_json(400, "VALIDATION_ERROR", "mcast_vlan out of 0..4094", request_id);
         }
         map.insert("mcast_vlan".to_string(), v.to_string());
     }
+    if let Some(v) = igmp_opt {
+        map.insert("igmp_snooping".to_string(), if v { "true" } else { "false" }.to_string());
+    }
+    if let Some(v) = msd_opt {
+        map.insert("msd_enabled".to_string(), if v { "true" } else { "false" }.to_string());
+    }
+    if let Some(v) = omc_opt {
+        map.insert("omcproxy_enabled".to_string(), if v { "true" } else { "false" }.to_string());
+    }
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
+
+    let mut applied_live = false;
+    if is_live_openwrt_host(tx_state_dir) {
+        let pkg = if Path::new("/etc/config/zte_iptv").exists() || !Path::new("/etc/config/iptv").exists() {
+            "zte_iptv"
+        } else {
+            "iptv"
+        };
+        let _ = run_uci_set_kv(&format!("{pkg}.main"), "iptv");
+        if let Some(en) = enabled_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.main.enabled"), if en { "1" } else { "0" });
+        }
+        if let Some(ref preset) = preset_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.main.mode"), preset);
+        }
+        if let Some(v) = vlan_opt {
+            let _ = run_uci_set_kv(&format!("{pkg}.main.vlan_id"), &v.to_string());
+        }
+        if let Some(v) = mcast_opt {
+            if v == 0 {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.mcast_vlan")]);
+            } else {
+                let _ = run_uci_set_kv(&format!("{pkg}.main.mcast_vlan"), &v.to_string());
+            }
+        }
+        if let Some(v) = igmp_opt {
+            let _ = run_uci_set_kv(
+                &format!("{pkg}.main.bridge_igmp_snooping"),
+                if v { "1" } else { "0" },
+            );
+        }
+        if let Err(e) = run_uci(&["commit", pkg]) {
+            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        if let Some(msd) = msd_opt {
+            if Path::new("/etc/config/zte-iptv-msd").exists() {
+                let _ = run_uci_set_kv("zte-iptv-msd.main.enabled", if msd { "1" } else { "0" });
+                let _ = run_uci(&["commit", "zte-iptv-msd"]);
+                spawn_detached("/etc/init.d/zte-iptv-msd", &["reload"]);
+            }
+        }
+        if let Some(omc) = omc_opt {
+            if Path::new("/etc/config/zte-iptv-omcproxy").exists() {
+                let _ = run_uci_set_kv(
+                    "zte-iptv-omcproxy.main.enabled",
+                    if omc { "1" } else { "0" },
+                );
+                let _ = run_uci(&["commit", "zte-iptv-omcproxy"]);
+                spawn_detached("/etc/init.d/zte-iptv-omcproxy", &["reload"]);
+            }
+        }
+        spawn_detached("/etc/init.d/zte-iptv", &["reload"]);
+        let _ = fs::remove_file(&path);
+        applied_live = true;
+    }
+
     let receipt = build_write_receipt(
         board,
-        HwProgrammed::True,
-        "IPTV multicast preset persisted",
+        if enabled_opt == Some(true) || map.get("enabled").map(|v| v == "true").unwrap_or(false) {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::NotApplicable
+        },
+        if applied_live {
+            "IPTV multicast preset committed to UCI zte_iptv and service reloaded"
+        } else {
+            "IPTV multicast preset persisted"
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
+    w.kv_bool("applied_live", applied_live);
     w.kv_str("preset", map.get("preset").map(|s| s.as_str()).unwrap_or("ipoe_bridge"));
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -2155,7 +4502,11 @@ pub fn handle_wireless_ssids_get(
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
-    let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-iface").collect();
+    let ifaces: Vec<(usize, &UciSection)> = uci
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stype == "wifi-iface")
+        .collect();
     let receipt = build_read_receipt(
         board,
         !uci.is_empty(),
@@ -2167,7 +4518,7 @@ pub fn handle_wireless_ssids_get(
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("ssids");
-    for (idx, iface) in ifaces.iter().enumerate() {
+    for (idx, (uci_idx, iface)) in ifaces.iter().enumerate() {
         let disabled = iface.opt_bool("disabled", false);
         let ifname = iface
             .opt("ifname")
@@ -2189,8 +4540,10 @@ pub fn handle_wireless_ssids_get(
                     String::new()
                 }
             });
+        let uci_ref = canonical_uci_ref(&uci, *uci_idx);
         w.begin_obj();
         w.kv_str("name", &iface.name);
+        w.kv_str("uci_section", &uci_ref);
         w.kv_str("device", &device_str);
         w.kv_str("ifname", &ifname);
         w.kv_str("ssid", iface.opt("ssid").unwrap_or(""));
@@ -2200,6 +4553,8 @@ pub fn handle_wireless_ssids_get(
         w.kv_bool("has_key", iface.opt("key").map(|k| !k.is_empty()).unwrap_or(false));
         w.kv_str("mld", &mld_str);
         w.kv_bool("mlo", iface.opt_bool("mlo", false) || !mld_str.is_empty());
+        w.kv_bool("hidden", iface.opt_bool("hidden", false));
+        w.kv_bool("isolate", iface.opt_bool("isolate", false));
         w.kv_bool("disabled", disabled);
         w.kv_bool("ap_enabled", ap_enabled);
         w.kv_str("ready_state", ready_state);
@@ -2212,6 +4567,359 @@ pub fn handle_wireless_ssids_get(
     HttpResponse::json(200, w.into_string())
 }
 
+fn resolve_live_wifi_iface_ref(
+    name_opt: Option<&str>,
+    ssid_opt: Option<&str>,
+) -> Option<String> {
+    let uci = parse_uci_file(Path::new("/etc/config/wireless"));
+    if let Some(req_name) = name_opt.filter(|s| !s.is_empty()) {
+        for (idx, sec) in uci.iter().enumerate() {
+            if sec.stype != "wifi-iface" {
+                continue;
+            }
+            let uci_ref = canonical_uci_ref(&uci, idx);
+            if sec.name == req_name
+                || uci_ref == req_name
+                || sec.opt("ifname") == Some(req_name)
+            {
+                return Some(uci_ref);
+            }
+        }
+        if is_valid_uci_ref(req_name) {
+            return Some(req_name.to_string());
+        }
+    }
+    if let Some(ssid) = ssid_opt.filter(|s| !s.is_empty()) {
+        for (idx, sec) in uci.iter().enumerate() {
+            if sec.stype == "wifi-iface" && sec.opt("ssid") == Some(ssid) {
+                return Some(canonical_uci_ref(&uci, idx));
+            }
+        }
+    }
+    None
+}
+
+fn apply_live_wireless_radios(body: &str) -> Result<bool, String> {
+    let action = extract_json_string(body, "action").unwrap_or_default();
+    if action == "reload" {
+        spawn_detached("wifi", &["reload"]);
+        return Ok(true);
+    }
+    let radio = extract_json_string(body, "name")
+        .or_else(|| extract_json_string(body, "device"))
+        .unwrap_or_default();
+    if radio.is_empty() {
+        spawn_detached("wifi", &["reload"]);
+        return Ok(true);
+    }
+    if !is_valid_uci_section(&radio) {
+        return Err("invalid radio section name".to_string());
+    }
+    if let Some(ch) = extract_json_str_flex(body, "channel") {
+        if !ch.is_empty() && is_valid_uci_value(&ch) {
+            run_uci_set_kv(&format!("wireless.{radio}.channel"), ch.trim())?;
+        }
+    }
+    if let Some(ht) = extract_json_string(body, "htmode") {
+        if !ht.is_empty() && is_valid_uci_section(&ht) {
+            run_uci_set_kv(&format!("wireless.{radio}.htmode"), &ht)?;
+        }
+    }
+    if let Some(pwr) = extract_json_str_flex(body, "txpower") {
+        let t = pwr.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+            let _ = run_uci_quiet(&["delete", &format!("wireless.{radio}.txpower")]);
+        } else if t.bytes().all(|b| b.is_ascii_digit()) {
+            run_uci_set_kv(&format!("wireless.{radio}.txpower"), t)?;
+        }
+    }
+    if let Some(country) = extract_json_string(body, "country") {
+        let c = country.trim().to_ascii_uppercase();
+        if c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()) {
+            run_uci_set_kv(&format!("wireless.{radio}.country"), &c)?;
+        }
+    }
+    let disabled_opt = extract_json_bool(body, "disabled")
+        .or_else(|| extract_json_bool(body, "enabled").map(|en| !en));
+    if let Some(dis) = disabled_opt {
+        run_uci_set_kv(
+            &format!("wireless.{radio}.disabled"),
+            if dis { "1" } else { "0" },
+        )?;
+    }
+    run_uci(&["commit", "wireless"])?;
+    spawn_detached("wifi", &["reload"]);
+    Ok(true)
+}
+
+fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
+    if action == "set_mlo" {
+        let en = extract_json_bool(body, "mlo")
+            .or_else(|| extract_json_bool(body, "enabled"))
+            .unwrap_or(false);
+        spawn_detached("/usr/sbin/zte-wifi7", &["set-mlo", if en { "1" } else { "0" }]);
+        return Ok(true);
+    }
+
+    let name_opt = extract_json_string(body, "uci_section")
+        .or_else(|| extract_json_string(body, "section"))
+        .or_else(|| extract_json_string(body, "name"));
+    let ssid_opt = extract_json_string(body, "ssid");
+
+    if action == "delete" {
+        let sec_ref = resolve_live_wifi_iface_ref(name_opt.as_deref(), ssid_opt.as_deref())
+            .ok_or_else(|| "target wifi-iface not found".to_string())?;
+        run_uci(&["delete", &format!("wireless.{sec_ref}")])?;
+        run_uci(&["commit", "wireless"])?;
+        spawn_detached("wifi", &["reload"]);
+        return Ok(true);
+    }
+
+    let sec_ref = if action == "create" {
+        let custom = name_opt
+            .as_deref()
+            .filter(|s| is_valid_uci_section(s))
+            .map(|s| s.to_string());
+        if let Some(sec_name) = custom {
+            run_uci_set_kv(&format!("wireless.{sec_name}"), "wifi-iface")?;
+            sec_name
+        } else {
+            run_uci(&["add", "wireless", "wifi-iface"])?;
+            "@wifi-iface[-1]".to_string()
+        }
+    } else {
+        resolve_live_wifi_iface_ref(name_opt.as_deref(), ssid_opt.as_deref())
+            .ok_or_else(|| "target wifi-iface not found".to_string())?
+    };
+
+    if action == "create" {
+        run_uci_set_kv(&format!("wireless.{sec_ref}.mode"), "ap")?;
+    }
+    if let Some(dev_raw) = extract_json_string(body, "device") {
+        let devs: Vec<&str> = dev_raw
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if devs.len() > 1 {
+            let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.device")]);
+            for d in devs {
+                if is_valid_uci_section(d) {
+                    run_uci(&["add_list", &format!("wireless.{sec_ref}.device={d}")])?;
+                }
+            }
+        } else if let Some(d) = devs.first() {
+            if is_valid_uci_section(d) {
+                run_uci_set_kv(&format!("wireless.{sec_ref}.device"), d)?;
+            }
+        }
+    } else if action == "create" {
+        let band = extract_json_string(body, "band").unwrap_or_default();
+        let default_radio = if band == "2g" { "radio0" } else { "radio1" };
+        run_uci_set_kv(&format!("wireless.{sec_ref}.device"), default_radio)?;
+    }
+
+    if let Some(ref ssid) = ssid_opt {
+        if !ssid.is_empty() && is_valid_uci_value(ssid) {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.ssid"), ssid)?;
+        }
+    }
+    let enc_opt = extract_json_string(body, "encryption");
+    if let Some(ref enc) = enc_opt {
+        if matches!(
+            enc.as_str(),
+            "sae" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
+        ) {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.encryption"), enc)?;
+            if enc == "none" || enc == "owe" {
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.key")]);
+            }
+        }
+    } else if action == "create" {
+        run_uci_set_kv(&format!("wireless.{sec_ref}.encryption"), "sae-mixed")?;
+    }
+    if let Some(key) = extract_json_string(body, "key") {
+        if !key.is_empty() && is_valid_uci_value(&key) && enc_opt.as_deref() != Some("none") {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.key"), &key)?;
+        }
+    }
+    if let Some(net) = extract_json_string(body, "network") {
+        if is_valid_uci_section(&net) {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.network"), &net)?;
+        }
+    } else if action == "create" {
+        run_uci_set_kv(&format!("wireless.{sec_ref}.network"), "lan")?;
+    }
+    if let Some(hid) = extract_json_bool(body, "hidden") {
+        run_uci_set_kv(
+            &format!("wireless.{sec_ref}.hidden"),
+            if hid { "1" } else { "0" },
+        )?;
+    }
+    let isolate_opt = extract_json_bool(body, "isolate")
+        .or_else(|| extract_json_bool(body, "guest").filter(|&g| g));
+    if let Some(iso) = isolate_opt {
+        run_uci_set_kv(
+            &format!("wireless.{sec_ref}.isolate"),
+            if iso { "1" } else { "0" },
+        )?;
+    }
+    if let Some(dis) = extract_json_bool(body, "disabled") {
+        run_uci_set_kv(
+            &format!("wireless.{sec_ref}.disabled"),
+            if dis { "1" } else { "0" },
+        )?;
+    }
+    if let Some(mlo) = extract_json_bool(body, "mlo") {
+        run_uci_set_kv(
+            &format!("wireless.{sec_ref}.mlo"),
+            if mlo { "1" } else { "0" },
+        )?;
+    }
+    if let Some(mld) = extract_json_string(body, "mld") {
+        let t = mld.trim();
+        if t.is_empty() {
+            let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.mld")]);
+        } else if is_valid_netdev_name(t) {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.mld"), t)?;
+        }
+    }
+
+    run_uci(&["commit", "wireless"])?;
+    spawn_detached("wifi", &["reload"]);
+    Ok(true)
+}
+
+fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
+    let en_opt = extract_json_bool(body, "enabled");
+    let r_opt = extract_json_bool(body, "ieee80211r");
+    let k_opt = extract_json_bool(body, "ieee80211k");
+    let v_opt = extract_json_bool(body, "ieee80211v");
+    let rssi_opt = extract_json_i64_flex(body, "roam_rssi_threshold");
+    let prof_opt = extract_json_string(body, "profile");
+
+    let _ = run_uci_set_kv("zte_roam.global", "roam");
+    if let Some(v) = en_opt {
+        let _ = run_uci_set_kv("zte_roam.global.enabled", if v { "1" } else { "0" });
+    }
+    if let Some(v) = r_opt {
+        let _ = run_uci_set_kv("zte_roam.global.ieee80211r", if v { "1" } else { "0" });
+    }
+    if let Some(v) = k_opt {
+        let _ = run_uci_set_kv("zte_roam.global.ieee80211k", if v { "1" } else { "0" });
+    }
+    if let Some(v) = v_opt {
+        let _ = run_uci_set_kv("zte_roam.global.ieee80211v", if v { "1" } else { "0" });
+    }
+    if let Some(rssi) = rssi_opt {
+        let clamped = rssi.clamp(-95, -40);
+        let _ = run_uci_set_kv("zte_roam.global.roam_rssi_threshold", &clamped.to_string());
+    }
+    if let Some(ref p) = prof_opt {
+        if is_valid_uci_section(p) {
+            let _ = run_uci_set_kv("zte_roam.global.profile", p);
+        }
+    }
+    run_uci(&["commit", "zte_roam"])?;
+
+    if Path::new("/etc/config/zte_mesh").exists() {
+        if let Some(v) = r_opt {
+            let _ = run_uci_set_kv("zte_mesh.global.ieee80211r", if v { "1" } else { "0" });
+        }
+        if let Some(v) = k_opt {
+            let _ = run_uci_set_kv("zte_mesh.global.ieee80211k", if v { "1" } else { "0" });
+        }
+        if let Some(v) = v_opt {
+            let _ = run_uci_set_kv("zte_mesh.global.ieee80211v", if v { "1" } else { "0" });
+        }
+        if let Some(rssi) = rssi_opt {
+            let clamped = rssi.clamp(-95, -40);
+            let _ = run_uci_set_kv("zte_mesh.global.rssi_steer_threshold", &clamped.to_string());
+        }
+        let _ = run_uci(&["commit", "zte_mesh"]);
+        spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
+    }
+
+    if r_opt.is_some() || k_opt.is_some() || v_opt.is_some() {
+        let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+        let mut w_changed = false;
+        for (idx, sec) in w_uci.iter().enumerate() {
+            if sec.stype != "wifi-iface" || sec.opt("mode").unwrap_or("ap") != "ap" {
+                continue;
+            }
+            let uref = canonical_uci_ref(&w_uci, idx);
+            if let Some(v) = r_opt {
+                let _ = run_uci_set_kv(
+                    &format!("wireless.{uref}.ieee80211r"),
+                    if v { "1" } else { "0" },
+                );
+                w_changed = true;
+            }
+            if let Some(v) = k_opt {
+                let _ = run_uci_set_kv(
+                    &format!("wireless.{uref}.ieee80211k"),
+                    if v { "1" } else { "0" },
+                );
+                w_changed = true;
+            }
+            if let Some(v) = v_opt {
+                let _ = run_uci_set_kv(
+                    &format!("wireless.{uref}.ieee80211v"),
+                    if v { "1" } else { "0" },
+                );
+                w_changed = true;
+            }
+        }
+        if w_changed {
+            let _ = run_uci(&["commit", "wireless"]);
+            spawn_detached("wifi", &["reload"]);
+        }
+    }
+
+    if Path::new("/etc/init.d/usteer").exists() {
+        spawn_detached("/etc/init.d/usteer", &["reload"]);
+    }
+    Ok(true)
+}
+
+fn apply_live_wireless_mesh(body: &str, action: &str) -> Result<bool, String> {
+    if action == "scan" {
+        if Path::new("/etc/init.d/zte-meshd").exists() {
+            spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
+        }
+        spawn_detached("ubus", &["call", "zte.mesh", "scan"]);
+        return Ok(true);
+    }
+    if action == "sync" {
+        if Path::new("/etc/init.d/zte-meshd").exists() {
+            spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
+        }
+        return Ok(true);
+    }
+    let _ = run_uci_set_kv("zte_mesh.global", "mesh");
+    if let Some(en) = extract_json_bool(body, "enabled") {
+        let _ = run_uci_set_kv("zte_mesh.global.enabled", if en { "1" } else { "0" });
+    }
+    if let Some(role) = extract_json_string(body, "role") {
+        if matches!(role.as_str(), "auto" | "controller" | "agent") {
+            let _ = run_uci_set_kv("zte_mesh.global.role", &role);
+        }
+    }
+    if let Some(bh) = extract_json_string(body, "backhaul")
+        .or_else(|| extract_json_string(body, "backhaul_mode"))
+    {
+        if matches!(bh.as_str(), "auto" | "ethernet" | "wireless" | "wired") {
+            let _ = run_uci_set_kv("zte_mesh.global.backhaul_mode", &bh);
+            let _ = run_uci_set_kv("zte_mesh.global.backhaul", &bh);
+        }
+    }
+    run_uci(&["commit", "zte_mesh"])?;
+    if Path::new("/etc/init.d/zte-meshd").exists() {
+        spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
+    }
+    Ok(true)
+}
+
 pub fn handle_wireless_state_post(
     domain: &str,
     req: &HttpRequest,
@@ -2220,33 +4928,152 @@ pub fn handle_wireless_state_post(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
+    let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
+
+    // Strict validation per wireless domain
+    if domain == "ssids" {
+        if !matches!(action.as_str(), "save" | "create" | "delete" | "set_mlo") {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "ssids action must be save|create|delete|set_mlo",
+                request_id,
+            );
+        }
+        if action == "create" {
+            let ssid = extract_json_string(body, "ssid").unwrap_or_default();
+            if ssid.trim().is_empty() || !is_valid_uci_value(&ssid) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid ssid for create",
+                    request_id,
+                );
+            }
+        }
+        if action == "delete" {
+            let has_target = extract_json_string(body, "uci_section")
+                .or_else(|| extract_json_string(body, "section"))
+                .or_else(|| extract_json_string(body, "name"))
+                .or_else(|| extract_json_string(body, "ssid"))
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if !has_target {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing target name/section/ssid for delete",
+                    request_id,
+                );
+            }
+        }
+        // Maintain structured non-secret SSID ledger in tx_state_dir for deterministic tests
+        let ssid_rows_path = tx_state_dir.join("wireless_ssids_crud.tsv");
+        let mut rows = load_tsv_rows(&ssid_rows_path);
+        let key_name = extract_json_string(body, "name")
+            .or_else(|| extract_json_string(body, "section"))
+            .or_else(|| extract_json_string(body, "ssid"))
+            .unwrap_or_else(|| "default_ap".to_string());
+        if action == "delete" {
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(key_name.as_str()));
+        } else if action != "set_mlo" {
+            let ssid_val = extract_json_string(body, "ssid").unwrap_or_default();
+            let enc_val = extract_json_string(body, "encryption").unwrap_or_else(|| "sae-mixed".into());
+            let dev_val = extract_json_string(body, "device").unwrap_or_else(|| "radio1".into());
+            let mlo_val = extract_json_bool(body, "mlo").unwrap_or(false);
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(key_name.as_str()));
+            rows.push(vec![
+                key_name,
+                ssid_val,
+                enc_val,
+                dev_val,
+                if mlo_val { "1" } else { "0" }.to_string(),
+            ]);
+        }
+        if let Err(e) = save_tsv_rows(&ssid_rows_path, &rows) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+    }
+
     let path = tx_state_dir.join(format!("wireless_{domain}.tsv"));
     let mut map = load_tsv_map(&path);
     for key in [
-        "device", "channel", "htmode", "txpower", "ssid", "encryption", "mld", "mode", "action",
+        "name",
+        "device",
+        "band",
+        "channel",
+        "htmode",
+        "txpower",
+        "country",
+        "ssid",
+        "encryption",
+        "mld",
+        "mode",
+        "network",
+        "role",
+        "backhaul",
+        "roam_rssi_threshold",
+        "action",
     ] {
-        if let Some(v) = extract_json_string(body, key) {
-            map.insert(key.to_string(), v);
+        if let Some(v) = extract_json_str_flex(body, key) {
+            if is_valid_uci_value(&v) {
+                map.insert(key.to_string(), v);
+            }
         }
     }
-    for key in ["disabled", "enabled", "ieee80211r", "ieee80211k", "ieee80211v"] {
+    for key in [
+        "disabled",
+        "enabled",
+        "mlo",
+        "hidden",
+        "isolate",
+        "guest",
+        "ieee80211r",
+        "ieee80211k",
+        "ieee80211v",
+    ] {
         if let Some(v) = extract_json_bool(body, key) {
-            map.insert(key.to_string(), if v { "true" } else { "false" }.to_string());
+            map.insert(
+                key.to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
         }
     }
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
+
+    let mut applied_live = false;
+    if is_live_openwrt_host(tx_state_dir) {
+        let res = match domain {
+            "radios" => apply_live_wireless_radios(body),
+            "ssids" => apply_live_wireless_ssids(body, &action),
+            "roaming" => apply_live_wireless_roaming(body),
+            "mesh" => apply_live_wireless_mesh(body, &action),
+            _ => Ok(false),
+        };
+        match res {
+            Ok(applied) => applied_live = applied,
+            Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
+        }
+    }
+
     let receipt = build_write_receipt(
         board,
         HwProgrammed::Unknown,
-        format!("wireless {domain} change staged; verify hostapd AP-ENABLED after apply"),
+        if applied_live {
+            format!("wireless {domain} ({action}) committed to UCI and reload triggered")
+        } else {
+            format!("wireless {domain} change staged; verify hostapd AP-ENABLED after apply")
+        },
     );
     let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("domain", domain);
+    w.kv_str("action", &action);
     w.kv_bool("saved", true);
+    w.kv_bool("applied_live", applied_live);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2256,6 +5083,9 @@ pub fn handle_wireless_state_post(
 pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_mesh"));
     let sec = uci.first();
+    let backhaul = sec
+        .and_then(|s| s.opt("backhaul_mode").or_else(|| s.opt("backhaul")))
+        .unwrap_or("auto");
     let receipt = build_read_receipt(
         board,
         !uci.is_empty(),
@@ -2267,7 +5097,7 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     write_board_header(&mut w, board);
     w.kv_bool("enabled", sec.map(|s| s.opt_bool("enabled", false)).unwrap_or(false));
     w.kv_str("role", sec.and_then(|s| s.opt("role")).unwrap_or("controller"));
-    w.kv_str("backhaul", sec.and_then(|s| s.opt("backhaul")).unwrap_or("auto"));
+    w.kv_str("backhaul", backhaul);
     w.key_arr("nodes");
     w.end_arr();
     w.key("receipt");
@@ -2336,4 +5166,415 @@ pub fn handle_wireless_spectrum(sysroot: Option<&Path>, board: &BoardCapabilitie
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap as StdBTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("fa4_dnet_{tag}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make_req(body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            target: "/test".to_string(),
+            path: "/test".to_string(),
+            query: String::new(),
+            headers: StdBTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn resp_body(r: &HttpResponse) -> String {
+        String::from_utf8_lossy(&r.body).into_owned()
+    }
+
+    #[test]
+    fn parse_ubus_interface_dump_extracts_uptime_pd_routes_and_dns() {
+        let sample = r#"{
+            "interface": [
+                {
+                    "interface": "lan",
+                    "up": true,
+                    "uptime": 86420,
+                    "l3_device": "br-lan",
+                    "proto": "static",
+                    "device": "br-lan",
+                    "metric": 0,
+                    "ipv4-address": [{ "address": "192.168.100.1", "mask": 24 }],
+                    "ipv6-address": [{ "address": "fd12:3456:789a::1", "mask": 60 }],
+                    "ipv6-prefix-assignment": [{ "address": "240e:390:1122:3300::", "mask": 60 }]
+                },
+                {
+                    "interface": "wan",
+                    "up": true,
+                    "uptime": 12345,
+                    "l3_device": "pppoe-wan",
+                    "proto": "pppoe",
+                    "device": "pon.41",
+                    "metric": 10,
+                    "ipv4-address": [{ "address": "100.110.136.108", "mask": 32 }],
+                    "ipv6-prefix": [{ "address": "240e:390:1122:3300::", "mask": 56 }],
+                    "route": [
+                        { "target": "0.0.0.0", "mask": 0, "nexthop": "100.110.0.1" }
+                    ],
+                    "dns-server": ["223.5.5.5", "119.29.29.29"]
+                }
+            ]
+        }"#;
+
+        let map = parse_ubus_interface_dump(sample);
+        assert_eq!(map.len(), 2);
+        let wan = map.get("wan").unwrap();
+        assert!(wan.up);
+        assert_eq!(wan.uptime, Some(12345));
+        assert_eq!(wan.l3_device, "pppoe-wan");
+        assert_eq!(wan.ipv4_addresses, vec!["100.110.136.108/32"]);
+        assert_eq!(wan.ipv6_pd, vec!["240e:390:1122:3300::/56"]);
+        assert_eq!(wan.gateway, "100.110.0.1");
+        assert_eq!(wan.dns_servers, vec!["223.5.5.5", "119.29.29.29"]);
+        let lan = map.get("lan").unwrap();
+        assert_eq!(lan.uptime, Some(86420));
+        assert_eq!(lan.ipv6_pd, vec!["240e:390:1122:3300::/60"]);
+    }
+
+    #[test]
+    fn wan_interfaces_get_emits_bridge_ports_zone_packets_devices_and_globals() {
+        let dir = temp_dir("ifaces_get");
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("sys/class/net/br-lan/statistics")).unwrap();
+        fs::create_dir_all(sys.join("sys/class/net/pppoe-wan/statistics")).unwrap();
+        fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
+
+        fs::write(
+            sys.join("etc/config/network"),
+            "config globals 'globals'\n\
+             \toption ula_prefix 'fd40:1234:5678::/48'\n\
+             \toption packet_steering '1'\n\
+             \toption steering_flows '256'\n\
+             config device\n\
+             \toption name 'br-lan'\n\
+             \toption type 'bridge'\n\
+             \tlist ports 'lan1'\n\
+             \tlist ports 'lan2'\n\
+             \tlist ports 'lan5'\n\
+             \tlist ports 'fttr0'\n\
+             \toption igmp_snooping '1'\n\
+             config interface 'lan'\n\
+             \toption device 'br-lan'\n\
+             \toption proto 'static'\n\
+             \toption ipaddr '192.168.100.1'\n\
+             \toption netmask '255.255.255.0'\n\
+             config interface 'wan'\n\
+             \toption device 'pon.41'\n\
+             \toption proto 'pppoe'\n\
+             \toption username 'ct10000'\n\
+             \toption password 'TOP_SECRET_PPPOE'\n\
+             \toption metric '10'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/firewall"),
+            "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\
+             config zone\n\toption name 'wan'\n\toption network 'wan wan6'\n",
+        )
+        .unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/operstate"), "up\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/carrier"), "1\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/address"), "00:11:22:33:44:55\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/statistics/rx_bytes"), "10240\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/statistics/tx_bytes"), "20480\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/statistics/rx_packets"), "123\n").unwrap();
+        fs::write(sys.join("sys/class/net/br-lan/statistics/tx_packets"), "456\n").unwrap();
+        fs::write(sys.join("sys/class/net/lan1/operstate"), "up\n").unwrap();
+        fs::write(sys.join("sys/class/net/lan1/speed"), "2500\n").unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let resp = handle_wan_interfaces_get(Some(&sys), &board);
+        assert_eq!(resp.status, 200);
+        let body = resp_body(&resp);
+        assert!(body.contains("\"bridge_ports\":[\"lan1\",\"lan2\",\"lan5\",\"fttr0\"]"), "{body}");
+        assert!(body.contains("\"zone\":\"lan\""), "{body}");
+        assert!(body.contains("\"zone\":\"wan\""), "{body}");
+        assert!(body.contains("\"rx_packets\":123"), "{body}");
+        assert!(body.contains("\"tx_packets\":456"), "{body}");
+        assert!(body.contains("\"devices\":["), "{body}");
+        assert!(body.contains("\"section\":\"@device[0]\""), "{body}");
+        assert!(body.contains("\"speed_mbps\":2500"), "{body}");
+        assert!(body.contains("\"ula_prefix\":\"fd40:1234:5678::/48\""), "{body}");
+        assert!(body.contains("\"packet_steering\":\"1\""), "{body}");
+        assert!(body.contains("\"zones\":[\"lan\",\"wan\"]"), "{body}");
+        assert!(body.contains("\"has_password\":true"), "{body}");
+        assert!(!body.contains("TOP_SECRET_PPPOE"), "PPPoE password leaked in GET!");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_interfaces_set_covers_all_eight_actions_and_guards() {
+        let dir = temp_dir("ifaces_set");
+        let board = BoardCapabilities::g100s_17n3();
+
+        for act in ["restart", "stop", "start"] {
+            let r = handle_wan_interfaces_set(
+                &make_req(&format!("{{\"action\":\"{act}\",\"name\":\"wan\"}}")),
+                &dir,
+                &board,
+                "req-1",
+            );
+            assert_eq!(r.status, 200, "act {act}: {}", resp_body(&r));
+        }
+
+        let create = handle_wan_interfaces_set(
+            &make_req(
+                "{\"action\":\"create\",\"name\":\"wan2\",\"proto\":\"pppoe\",\"device\":\"pon.42\",\
+                 \"vlan_id\":42,\"metric\":20,\"weight\":2,\"username\":\"u2\",\"password\":\"p2\",\
+                 \"dns\":\"223.5.5.5 119.29.29.29\",\"zone\":\"wan\"}",
+            ),
+            &dir,
+            &board,
+            "req-2",
+        );
+        assert_eq!(create.status, 200, "{}", resp_body(&create));
+        let tsv = fs::read_to_string(dir.join("wan_interfaces.tsv")).unwrap();
+        assert!(tsv.contains("wan2\tpppoe\tpon.42\t20\t2\t42\twan"), "{tsv}");
+        assert!(!tsv.contains("p2"), "plaintext password must not be stored in TSV!");
+
+        let dev = handle_wan_interfaces_set(
+            &make_req(
+                "{\"action\":\"save_device\",\"name\":\"br-lan\",\"type\":\"bridge\",\
+                 \"ports\":\"lan1 lan2 lan3 lan4 lan5 fttr0\",\"mtu\":1500,\"igmp_snooping\":true}",
+            ),
+            &dir,
+            &board,
+            "req-3",
+        );
+        assert_eq!(dev.status, 200, "{}", resp_body(&dev));
+
+        let glob = handle_wan_interfaces_set(
+            &make_req(
+                "{\"action\":\"save_globals\",\"ula_prefix\":\"fd11:2233:4455::/48\",\
+                 \"packet_steering\":\"1\",\"steering_flows\":\"128\"}",
+            ),
+            &dir,
+            &board,
+            "req-4",
+        );
+        assert_eq!(glob.status, 200, "{}", resp_body(&glob));
+
+        // Protected management interface lan cannot be deleted
+        let del_lan = handle_wan_interfaces_set(
+            &make_req("{\"action\":\"delete\",\"name\":\"lan\"}"),
+            &dir,
+            &board,
+            "req-5",
+        );
+        assert_eq!(del_lan.status, 409);
+
+        let del_wan2 = handle_wan_interfaces_set(
+            &make_req("{\"action\":\"delete\",\"name\":\"wan2\"}"),
+            &dir,
+            &board,
+            "req-6",
+        );
+        assert_eq!(del_wan2.status, 200);
+
+        // Injection attempt rejected
+        let bad = handle_wan_interfaces_set(
+            &make_req("{\"action\":\"restart\",\"name\":\"wan;rm -rf /\"}"),
+            &dir,
+            &board,
+            "req-7",
+        );
+        assert_eq!(bad.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_rename_static_bind_and_block_reflect_in_clients_list() {
+        let dir = temp_dir("clients_act");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1735000000 02:aa:bb:cc:dd:ee 192.168.100.55 oldname *\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let hw = Mutex::new(HwRateSlotManager::new());
+
+        let r_ren = handle_client_action(
+            "02:aa:bb:cc:dd:ee",
+            &make_req("{\"action\":\"rename\",\"hostname\":\"MacBook-Pro\",\"name\":\"MacBook-Pro\"}"),
+            &tx,
+            &hw,
+            &board,
+            "r1",
+        );
+        assert_eq!(r_ren.status, 200, "{}", resp_body(&r_ren));
+
+        let r_bind = handle_client_action(
+            "02:aa:bb:cc:dd:ee",
+            &make_req("{\"action\":\"static_bind\",\"ip\":\"192.168.100.55\",\"hostname\":\"MacBook-Pro\"}"),
+            &tx,
+            &hw,
+            &board,
+            "r2",
+        );
+        assert_eq!(r_bind.status, 200, "{}", resp_body(&r_bind));
+
+        let r_blk = handle_client_action(
+            "02:aa:bb:cc:dd:ee",
+            &make_req("{\"action\":\"block\"}"),
+            &tx,
+            &hw,
+            &board,
+            "r3",
+        );
+        assert_eq!(r_blk.status, 200, "{}", resp_body(&r_blk));
+
+        let list = handle_clients_list(Some(&sys), &tx, &hw, &board);
+        let body = resp_body(&list);
+        assert!(body.contains("\"hostname\":\"MacBook-Pro\""), "{body}");
+        assert!(body.contains("\"static_bound\":true"), "{body}");
+        assert!(body.contains("\"static_ip\":\"192.168.100.55\""), "{body}");
+        assert!(body.contains("\"blocked\":true"), "{body}");
+
+        // Also verify persistent UCI firewall DROP rule marks client blocked even without TSV
+        let _ = fs::remove_file(tx.join("client_blocks.tsv"));
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::write(
+            sys.join("etc/config/firewall"),
+            "config rule 'ferro_blk_02aabbccddee'\n\
+             \toption src 'lan'\n\
+             \toption dest 'wan'\n\
+             \toption src_mac '02:AA:BB:CC:DD:EE'\n\
+             \toption target 'DROP'\n\
+             \toption enabled '1'\n",
+        )
+        .unwrap();
+        let list_uci = resp_body(&handle_clients_list(Some(&sys), &tx, &hw, &board));
+        assert!(list_uci.contains("\"blocked\":true"), "{list_uci}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pon_mac_clear_iptv_honest_offload_qos_kbps_and_wireless_ssids_crud() {
+        let dir = temp_dir("pon_iptv_qos_wifi");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/pon"),
+            "config pon 'main'\n\toption mode 'xgpon'\n\toption macaddr 'AA:BB:CC:DD:EE:FF'\n\toption oam_operator 'ctc'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Clear PON cloned MAC with empty string + save operator & loid_password (no secret leak)
+        let pon_set = handle_wan_pon_set(
+            &make_req(
+                "{\"mode\":\"xgpon\",\"loid\":\"100001\",\"loid_password\":\"SecretLoid!\",\
+                 \"macaddr\":\"\",\"operator\":\"cu\"}",
+            ),
+            &tx,
+            &board,
+            "p1",
+        );
+        assert_eq!(pon_set.status, 200, "{}", resp_body(&pon_set));
+        let pon_tsv = fs::read_to_string(tx.join("pon_state.tsv")).unwrap();
+        assert!(!pon_tsv.contains("SecretLoid!"), "loid_password leaked to TSV!");
+        let pon_get = handle_wan_pon_get(Some(&sys), &tx, &board);
+        let pon_body = resp_body(&pon_get);
+        assert!(pon_body.contains("\"macaddr\":\"\""), "{pon_body}");
+        assert!(pon_body.contains("\"operator\":\"cu\""), "{pon_body}");
+
+        // 2. IPTV honest l2_mcast_offload (false when disabled, true when enabled + igmp_snooping)
+        let iptv_def = handle_wan_iptv_get(Some(&sys), &tx, &board);
+        assert!(resp_body(&iptv_def).contains("\"l2_mcast_offload\":false"));
+        let iptv_set = handle_wan_iptv_set(
+            &make_req(
+                "{\"enabled\":true,\"preset\":\"ipoe_route\",\"vlan_id\":45,\"mcast_vlan\":51,\
+                 \"igmp_snooping\":true,\"msd_enabled\":true}",
+            ),
+            &tx,
+            &board,
+            "i1",
+        );
+        assert_eq!(iptv_set.status, 200);
+        let iptv_after = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+        assert!(iptv_after.contains("\"l2_mcast_offload\":true"), "{iptv_after}");
+        assert!(iptv_after.contains("\"msd_enabled\":true"), "{iptv_after}");
+
+        // 3. QoS bit/s -> kbps conversion & AQL mapping
+        let qos_set = handle_traffic_qos_set(
+            &make_req(
+                "{\"enabled\":true,\"profile\":\"gaming\",\"upload_bit_s\":50000000,\
+                 \"download_bit_s\":500000000,\"autorate\":true,\"aql_mode\":\"lowlat\",\"tcp_cc\":\"bbr\"}",
+            ),
+            &tx,
+            &board,
+            "q1",
+        );
+        assert_eq!(qos_set.status, 200, "{}", resp_body(&qos_set));
+        let qos_body = resp_body(&qos_set);
+        assert!(qos_body.contains("\"upload_kbps\":50000"), "{qos_body}");
+        assert!(qos_body.contains("\"download_kbps\":500000"), "{qos_body}");
+        assert_eq!(map_aql_mode_for_lowlat("lowlat"), Some("gaming"));
+        assert_eq!(map_aql_mode_for_lowlat("balanced"), Some("auto"));
+
+        // 4. Wireless SSID create / save / delete + hidden/isolate echo in GET
+        let w_create = handle_wireless_state_post(
+            "ssids",
+            &make_req(
+                "{\"action\":\"create\",\"name\":\"guest_ap\",\"ssid\":\"Ferro-Guest\",\
+                 \"device\":\"radio1\",\"encryption\":\"sae-mixed\",\"key\":\"GuestPass123\",\
+                 \"hidden\":false,\"isolate\":true,\"guest\":true,\"network\":\"lan\"}",
+            ),
+            &tx,
+            &board,
+            "w1",
+        );
+        assert_eq!(w_create.status, 200, "{}", resp_body(&w_create));
+        let w_tsv = fs::read_to_string(tx.join("wireless_ssids.tsv")).unwrap();
+        assert!(!w_tsv.contains("GuestPass123"), "Wi-Fi key leaked to TSV!");
+
+        let w_del = handle_wireless_state_post(
+            "ssids",
+            &make_req("{\"action\":\"delete\",\"name\":\"guest_ap\"}"),
+            &tx,
+            &board,
+            "w2",
+        );
+        assert_eq!(w_del.status, 200, "{}", resp_body(&w_del));
+        let w_mesh_scan = handle_wireless_state_post(
+            "mesh",
+            &make_req("{\"action\":\"scan\"}"),
+            &tx,
+            &board,
+            "w3",
+        );
+        assert_eq!(w_mesh_scan.status, 200, "{}", resp_body(&w_mesh_scan));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

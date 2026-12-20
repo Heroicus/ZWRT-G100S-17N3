@@ -12,12 +12,18 @@ const TABS = [
 { id: 'fttr', label: 'FTTR 从光猫' },
 ];
 export async function renderView(ctx, subRoute) {
-const norm = subRoute === 'wifi7' ? 'radios' : subRoute === 'roam' ? 'roaming' : subRoute;
+const openSpectrum = subRoute === 'spectrum';
+const norm =
+subRoute === 'wifi7' || subRoute === 'spectrum'
+? 'radios'
+: subRoute === 'roam'
+? 'roaming'
+: subRoute;
 const active = TABS.some((t) => t.id === norm) ? norm : 'radios';
 const wrap = h('div', { class: 'stack' });
 wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`wireless/${id}`)));
 let body;
-if (active === 'radios') body = await renderRadiosTab(ctx);
+if (active === 'radios') body = await renderRadiosTab(ctx, { openSpectrum });
 else if (active === 'ssids') body = await renderSsidsTab(ctx);
 else if (active === 'roaming') body = await renderRoamingTab(ctx);
 else if (active === 'mesh') body = await renderMeshTab(ctx);

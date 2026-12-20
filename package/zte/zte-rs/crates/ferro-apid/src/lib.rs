@@ -21,6 +21,7 @@ pub mod http;
 pub mod live_hw;
 pub mod receipt;
 pub mod server;
+pub mod setup_wizard;
 pub mod snapshot;
 pub mod sse;
 
