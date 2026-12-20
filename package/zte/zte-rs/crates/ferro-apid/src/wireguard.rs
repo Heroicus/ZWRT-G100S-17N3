@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Pure-Rust WireGuard UCI CRUD & live telemetry backend
-//! (`GET/POST /api/v2/security/wireguard`).
+//! (`GET/POST /api/security/wireguard`).
 //!
 //! Security & architecture invariants:
 //! - Losslessly edits `/etc/config/network` (`config interface '<wg>'` `proto='wireguard'`
@@ -827,7 +827,7 @@ fn render_wireguard_json(
     w.into_string()
 }
 
-/// `GET /api/v2/security/wireguard` — real UCI WireGuard interfaces/peers + live `wg show` stats.
+/// `GET /api/security/wireguard` — real UCI WireGuard interfaces/peers + live `wg show` stats.
 pub fn handle_security_wireguard_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -835,7 +835,7 @@ pub fn handle_security_wireguard_get(
     HttpResponse::json(200, render_wireguard_json(sysroot, board, None, None, None))
 }
 
-/// `POST /api/v2/security/wireguard` — `genkey`, `save_interface`, `delete_interface`,
+/// `POST /api/security/wireguard` — `genkey`, `save_interface`, `delete_interface`,
 /// `save_peer`, `delete_peer` writing real UCI `/etc/config/network`.
 pub fn handle_security_wireguard_post(
     req: &HttpRequest,
@@ -1290,8 +1290,8 @@ mod tests {
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/security/wireguard".to_string(),
-            path: "/api/v2/security/wireguard".to_string(),
+            target: "/api/security/wireguard".to_string(),
+            path: "/api/security/wireguard".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),

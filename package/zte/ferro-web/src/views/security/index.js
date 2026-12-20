@@ -207,7 +207,7 @@ function openZoneModal(ctx, zone, onSaved) {
     saveBtn.disabled = true;
     try {
       const u = { ...zone, input: inSel.value, output: outSel.value, forward: fwdSel.value, masq: masqSw.chk.checked, mtu_fix: mtuSw.chk.checked };
-      await ctx.api.post('/api/v2/security/firewall', { action: 'edit_zone', zone: zone.name, name: zone.name, input: u.input, output: u.output, forward: u.forward, masq: u.masq, mtu_fix: u.mtu_fix });
+      await ctx.api.post('/api/security/firewall', { action: 'edit_zone', zone: zone.name, name: zone.name, input: u.input, output: u.output, forward: u.forward, masq: u.masq, mtu_fix: u.mtu_fix });
       ctx.store.closeModal();
       ctx.store.toast(`区域 ${String(zone.name || '').toUpperCase()} 已更新`, 'ok');
       onSaved?.(u);
@@ -235,7 +235,7 @@ function openRuleModal(ctx, zones, reload) {
     if (dport && !validPort(dport)) { ctx.store.toast('目标端口格式无效', 'warn'); dportIn.focus(); return; }
     saveBtn.disabled = true;
     try {
-      await ctx.api.post('/api/v2/security/rules', { action: 'add', id: name, name, src: srcSel.value, dest: destSel.value, proto: protoSel.value, dest_port: dport, target: targetSel.value });
+      await ctx.api.post('/api/security/rules', { action: 'add', id: name, name, src: srcSel.value, dest: destSel.value, proto: protoSel.value, dest_port: dport, target: targetSel.value });
       ctx.store.closeModal();
       ctx.store.toast(`规则「${name}」已添加`, 'ok');
       await reload();
@@ -251,8 +251,8 @@ function openRuleModal(ctx, zones, reload) {
 async function renderFirewallTab(ctx, reload) {
   const replay = isReplay(ctx);
   const [fwData, rulesData] = await Promise.all([
-    ctx.api.get('/api/v2/security/firewall'),
-    ctx.api.get('/api/v2/security/rules').catch(() => ({ rules: [] })),
+    ctx.api.get('/api/security/firewall'),
+    ctx.api.get('/api/security/rules').catch(() => ({ rules: [] })),
   ]);
   const def = {
     input: fwData.defaults?.input || 'ACCEPT',
@@ -293,7 +293,7 @@ async function renderFirewallTab(ctx, reload) {
       saveBtn.disabled = true;
       try {
         const p = { action: 'update_defaults', flow_offloading: swFlow.chk.checked, flow_offloading_hw: hwFlow.chk.checked, synflood_protect: synSw.chk.checked, fullcone: fcSw.chk.checked, input: inSel.value, output: outSel.value, forward: fwdSel.value };
-        await ctx.api.post('/api/v2/security/firewall', p);
+        await ctx.api.post('/api/security/firewall', p);
         Object.assign(def, p);
         paintKpis();
         ctx.store.toast('全局防火墙策略已保存', 'ok');
@@ -335,7 +335,7 @@ async function renderFirewallTab(ctx, reload) {
           message: `确定删除规则「${r.name || r.id}」吗？`,
           onConfirm: async () => {
             const id = r.id || r.name;
-            await ctx.api.del(`/api/v2/security/rules?id=${encodeURIComponent(id)}`, { id, name: r.name || id, action: 'delete' });
+            await ctx.api.del(`/api/security/rules?id=${encodeURIComponent(id)}`, { id, name: r.name || id, action: 'delete' });
             ctx.store.toast(`规则「${r.name || id}」已删除`, 'ok');
             await reload();
           },
@@ -367,7 +367,7 @@ async function renderFirewallTab(ctx, reload) {
       if (sport && !validPort(sport)) { ctx.store.toast('源端口格式无效', 'warn'); snatPortIn.focus(); return; }
       saveBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/security/firewall', {
+        await ctx.api.post('/api/security/firewall', {
           action: 'add_snat', name, src: srcSel.value, proto: protoSel.value,
           src_ip: cleanTsv(srcIpIn.value), dest_ip: cleanTsv(dstIpIn.value),
           target: tgtSel.value, snat_ip: tgtSel.value === 'SNAT' ? sip : '', snat_port: sport, enabled: enSw.chk.checked,
@@ -406,7 +406,7 @@ async function renderFirewallTab(ctx, reload) {
           title: '删除 SNAT 规则',
           message: `确定删除 SNAT 规则「${r.name || r.id}」吗？`,
           onConfirm: async () => {
-            await ctx.api.post('/api/v2/security/firewall', { action: 'del_snat', id: r.id || r.name, name: r.name || r.id });
+            await ctx.api.post('/api/security/firewall', { action: 'del_snat', id: r.id || r.name, name: r.name || r.id });
             ctx.store.toast(`SNAT 规则「${r.name || r.id}」已删除`, 'ok');
             await reload();
           },
@@ -456,7 +456,7 @@ function openNatModal(ctx, existing, clients, reload) {
     if (!validPort(dp)) { ctx.store.toast('内网端口无效', 'warn'); dstPortIn.focus(); return; }
     saveBtn.disabled = true;
     try {
-      await ctx.api.post('/api/v2/security/nat', {
+      await ctx.api.post('/api/security/nat', {
         action: isEdit ? 'edit' : 'add', id: isEdit ? (existing.id || oldKey) : name, old_name: isEdit ? oldKey : '', name,
         src: existing?.src || 'wan', dest: existing?.dest || 'lan', proto: protoSel.value, src_dport: sp, dest_ip: ip, dest_port: dp, enabled: enSw.chk.checked,
       });
@@ -480,8 +480,8 @@ function openNatModal(ctx, existing, clients, reload) {
 async function renderNatTab(ctx, reload) {
   const replay = isReplay(ctx);
   const [natData, cliData] = await Promise.all([
-    ctx.api.get('/api/v2/security/nat'),
-    ctx.api.get('/api/v2/clients/list').catch(() => ({ clients: [] })),
+    ctx.api.get('/api/security/nat'),
+    ctx.api.get('/api/clients/list').catch(() => ({ clients: [] })),
   ]);
   const rows = natData.redirects || [];
   const clients = cliData.clients || [];
@@ -511,7 +511,7 @@ async function renderNatTab(ctx, reload) {
         if (dmzSw.chk.checked && !validIpv4(ip)) { ctx.store.toast('开启 DMZ 时须输入有效内网 IPv4', 'warn'); dmzIpIn.focus(); return; }
         dmzSaveBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/security/nat', { action: 'set_dmz', enabled: dmzSw.chk.checked, dest_ip: ip, src_zone: dmzZone });
+          await ctx.api.post('/api/security/nat', { action: 'set_dmz', enabled: dmzSw.chk.checked, dest_ip: ip, src_zone: dmzZone });
           ctx.store.toast(dmzSw.chk.checked ? `DMZ 宿主机已指向 ${ip}` : 'DMZ 宿主机已关闭', 'ok');
           await reload();
         } catch (e) { ctx.store.toast(`保存 DMZ 失败：${errMsg(e)}`, 'danger'); dmzSaveBtn.disabled = replay; }
@@ -548,7 +548,7 @@ async function renderNatTab(ctx, reload) {
               title: '删除端口转发',
               message: `确定删除「${r.name || r.id}」（${r.src_dport || '--'} → ${r.dest_ip || '--'}:${r.dest_port || r.src_dport || '--'}）吗？`,
               onConfirm: async () => {
-                await ctx.api.post('/api/v2/security/nat', { action: 'delete', id: r.id || r.name, name: r.name || r.id });
+                await ctx.api.post('/api/security/nat', { action: 'delete', id: r.id || r.name, name: r.name || r.id });
                 ctx.store.toast(`端口转发「${r.name || r.id}」已删除`, 'ok');
                 await reload();
               },
@@ -628,7 +628,7 @@ function openIpsecGwModal(ctx, gw, reload) {
       };
       if (pskBox.clearChk.checked) payload.clear_psk = true;
       else if (pskBox.input.value.trim()) payload.psk = pskBox.input.value.trim();
-      await ctx.api.post('/api/v2/security/ipsec-gw', payload);
+      await ctx.api.post('/api/security/ipsec-gw', payload);
       ctx.store.closeModal();
       ctx.store.toast('IPsec 分流网关节点配置已保存', 'ok');
       await reload();
@@ -672,7 +672,7 @@ function renderIpsecGwCard(ctx, gw, reload) {
     if (replay || !inst) return;
     if (trigger) trigger.disabled = true;
     try {
-      await ctx.api.post('/api/v2/security/ipsec-gw', { action });
+      await ctx.api.post('/api/security/ipsec-gw', { action });
       ctx.store.toast(`IPsec 分流网关已${label}`, 'ok');
       await reload();
     } catch (e) {
@@ -698,7 +698,7 @@ function renderIpsecGwCard(ctx, gw, reload) {
         message: '关闭后将立即断开当前硬件加速 IPsec 隧道并恢复直连转发，确认关闭吗？',
         confirmLabel: '确认关闭',
         onConfirm: async () => {
-          await ctx.api.post('/api/v2/security/ipsec-gw', { action: 'down' });
+          await ctx.api.post('/api/security/ipsec-gw', { action: 'down' });
           ctx.store.toast('IPsec 分流网关已关闭', 'ok');
           await reload();
         },
@@ -786,7 +786,7 @@ function openWgIfaceModal(ctx, existing, reload) {
   const genBtn = mkBtn('一键生成密钥对', 'btn-sm', async () => {
     genBtn.disabled = true;
     try {
-      const r = await ctx.api.post('/api/v2/security/wireguard', { action: 'genkey' });
+      const r = await ctx.api.post('/api/security/wireguard', { action: 'genkey' });
       if (r?.private_key) privBox.input.value = r.private_key;
       if (r?.public_key) { genPub = r.public_key; paintPub(); }
       ctx.store.toast('已生成新的 WireGuard 密钥对（保存后生效）', 'ok');
@@ -803,7 +803,7 @@ function openWgIfaceModal(ctx, existing, reload) {
     try {
       const payload = { action: 'save_interface', name, listen_port: lp, addresses: addrIn.value.trim(), mtu: mtuIn.value.trim() ? Number(mtuIn.value) : 0, disabled: !enSw.chk.checked };
       if (privBox.input.value.trim()) payload.private_key = privBox.input.value.trim();
-      await ctx.api.post('/api/v2/security/wireguard', payload);
+      await ctx.api.post('/api/security/wireguard', payload);
       ctx.store.closeModal();
       ctx.store.toast(`WireGuard 接口 ${name} 已${isEdit ? '更新' : '创建'}`, 'ok');
       await reload();
@@ -851,7 +851,7 @@ function openWgPeerModal(ctx, existing, ifaces, reload) {
       };
       if (pskBox.clearChk.checked) payload.clear_preshared_key = true;
       else if (pskBox.input.value.trim()) payload.preshared_key = pskBox.input.value.trim();
-      await ctx.api.post('/api/v2/security/wireguard', payload);
+      await ctx.api.post('/api/security/wireguard', payload);
       ctx.store.closeModal();
       ctx.store.toast(`WireGuard Peer 已${isEdit ? '更新' : '添加'}`, 'ok');
       await reload();
@@ -896,7 +896,7 @@ function renderWireguardCard(ctx, wg, reload) {
         mkBtn('删除', 'btn-sm btn-danger', () => confirmModal(ctx, {
           title: '删除 WireGuard 接口',
           message: `确定删除接口「${r.name}」及其关联配置吗？`,
-          onConfirm: async () => { await ctx.api.post('/api/v2/security/wireguard', { action: 'delete_interface', name: r.name }); ctx.store.toast(`接口 ${r.name} 已删除`, 'ok'); await reload(); },
+          onConfirm: async () => { await ctx.api.post('/api/security/wireguard', { action: 'delete_interface', name: r.name }); ctx.store.toast(`接口 ${r.name} 已删除`, 'ok'); await reload(); },
         }), { disabled: replay })
       ),
     },
@@ -918,7 +918,7 @@ function renderWireguardCard(ctx, wg, reload) {
         mkBtn('删除', 'btn-sm btn-danger', () => confirmModal(ctx, {
           title: '删除 WireGuard Peer',
           message: `确定删除对端「${r.description || shortKey(r.public_key)}」吗？`,
-          onConfirm: async () => { await ctx.api.post('/api/v2/security/wireguard', { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }); ctx.store.toast('Peer 已删除', 'ok'); await reload(); },
+          onConfirm: async () => { await ctx.api.post('/api/security/wireguard', { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }); ctx.store.toast('Peer 已删除', 'ok'); await reload(); },
         }), { disabled: replay })
       ),
     },
@@ -939,9 +939,9 @@ function renderWireguardCard(ctx, wg, reload) {
 
 async function renderVpnTab(ctx, reload) {
   const [vpn, wg, gw] = await Promise.all([
-    ctx.api.get('/api/v2/security/vpn'),
-    ctx.api.get('/api/v2/security/wireguard').catch(() => ({ interfaces: [], peers: [] })),
-    ctx.api.get('/api/v2/security/ipsec-gw').catch(() => null),
+    ctx.api.get('/api/security/vpn'),
+    ctx.api.get('/api/security/wireguard').catch(() => ({ interfaces: [], peers: [] })),
+    ctx.api.get('/api/security/ipsec-gw').catch(() => null),
   ]);
   const p = parseSecStats(vpn.sec_stats_raw);
   const kat = p.katStatus === 'PASSED' ? 'PASSED' : p.katStatus === 'FAILED' ? 'FAILED' : vpn.sec_debugfs_present ? '已就绪' : '未加载';
@@ -1008,7 +1008,7 @@ async function openDdnstoLogsModal(ctx) {
   const load = async () => {
     pre.textContent = '正在读取运行日志…';
     try {
-      const r = await ctx.api.get('/api/v2/security/ddnsto/logs');
+      const r = await ctx.api.get('/api/security/ddnsto/logs');
       raw = Array.isArray(r?.lines) ? r.lines.join('\n') : Array.isArray(r?.logs) ? r.logs.join('\n') : String(r?.log || r?.logs || r?.output || '');
       pre.textContent = raw.trim() || '暂无 DDNSTO 运行日志。';
     } catch (e) { raw = ''; pre.textContent = `日志读取失败：${errMsg(e)}`; }
@@ -1019,7 +1019,7 @@ async function openDdnstoLogsModal(ctx) {
 
 async function renderDdnstoTab(ctx, reload) {
   const replay = isReplay(ctx);
-  const d = await ctx.api.get('/api/v2/security/ddnsto');
+  const d = await ctx.api.get('/api/security/ddnsto');
   const installed = Boolean(d.installed);
   const running = installed && Boolean(d.running);
   const pid = Number(d.pid || 0);
@@ -1047,7 +1047,7 @@ async function renderDdnstoTab(ctx, reload) {
   const svcAct = async (action, label, b) => {
     if (replay || !installed) return;
     b.disabled = true;
-    try { await ctx.api.post('/api/v2/security/ddnsto', { action }); ctx.store.toast(`DDNSTO 已${label}`, 'ok'); await reload(); }
+    try { await ctx.api.post('/api/security/ddnsto', { action }); ctx.store.toast(`DDNSTO 已${label}`, 'ok'); await reload(); }
     catch (e) { ctx.store.toast(`${label}失败：${errMsg(e)}`, 'danger'); b.disabled = false; }
   };
   const startB = mkBtn('启动', 'btn-sm btn-primary', () => svcAct('start', '启动', startB), { disabled: replay || !installed || running });
@@ -1104,7 +1104,7 @@ async function renderDdnstoTab(ctx, reload) {
       if (tokBox.clearChk.checked) payload.clear_token = true; else if (tokBox.input.value.trim()) payload.token = tokBox.input.value.trim();
       if (pwBox.clearChk.checked) payload.clear_feat_password = true; else if (pwBox.input.value) payload.feat_password = pwBox.input.value;
       saveBtn.disabled = true;
-      try { await ctx.api.post('/api/v2/security/ddnsto', payload); ctx.store.toast('DDNSTO 配置已保存并应用', 'ok'); await reload(); }
+      try { await ctx.api.post('/api/security/ddnsto', payload); ctx.store.toast('DDNSTO 配置已保存并应用', 'ok'); await reload(); }
       catch (e) { ctx.store.toast(`保存失败：${errMsg(e)}`, 'danger'); saveBtn.disabled = replay; }
     },
   },
@@ -1124,7 +1124,7 @@ function openSshKeyModal(ctx, reload) {
     if (key.includes('\n') || key.includes('\r')) { ctx.store.toast('每次仅支持单行公钥', 'warn'); area.focus(); return; }
     if (!key.startsWith('ssh-') && !key.startsWith('ecdsa-') && !key.startsWith('sk-')) { ctx.store.toast('公钥须以 ssh-、ecdsa- 或 sk- 开头', 'warn'); area.focus(); return; }
     saveBtn.disabled = true;
-    try { await ctx.api.post('/api/v2/security/access', { action: 'add_ssh_key', key }); ctx.store.closeModal(); ctx.store.toast('SSH 公钥已添加', 'ok'); await reload(); }
+    try { await ctx.api.post('/api/security/access', { action: 'add_ssh_key', key }); ctx.store.closeModal(); ctx.store.toast('SSH 公钥已添加', 'ok'); await reload(); }
     catch (e) { ctx.store.toast(`添加失败：${errMsg(e)}`, 'danger'); saveBtn.disabled = false; }
   });
   ctx.store.openModal('添加 SSH 公钥', h('div', { class: 'stack' }, mkField('SSH 公钥内容', area), muted('写入 /etc/dropbear/authorized_keys（权限 0600）。')), mkFoot(ctx, saveBtn));
@@ -1133,8 +1133,8 @@ function openSshKeyModal(ctx, reload) {
 async function renderAccessTab(ctx, reload) {
   const replay = isReplay(ctx);
   const [acc, sess] = await Promise.all([
-    ctx.api.get('/api/v2/security/access'),
-    ctx.api.get('/api/v2/security/sessions').catch(() => ({ sessions: null })),
+    ctx.api.get('/api/security/access'),
+    ctx.api.get('/api/security/sessions').catch(() => ({ sessions: null })),
   ]);
   const db = {
     port: String(acc.dropbear?.port || '22'),
@@ -1178,7 +1178,7 @@ async function renderAccessTab(ctx, reload) {
         pwBtn.disabled = true;
         try {
           if (typeof ctx.api.setPassword === 'function') await ctx.api.setPassword(np, cur);
-          else await ctx.api.post('/api/v2/auth/password', { new_password: np, current_password: cur });
+          else await ctx.api.post('/api/auth/password', { new_password: np, current_password: cur });
           curPwIn.value = ''; newPwIn.value = ''; cfmPwIn.value = '';
           ctx.store.setState?.((s) => ({ auth: { ...s.auth, passwordEmpty: false } }));
           ctx.store.toast('管理员密码已更新，当前会话保持有效', 'ok');
@@ -1207,7 +1207,7 @@ async function renderAccessTab(ctx, reload) {
       if (!passSw.chk.checked && !keys.length) ctx.store.toast('提示：当前未配置 SSH 公钥，建议先添加公钥', 'warn');
       saveBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/security/access', { action: 'save_settings', port: String(pNum), ssh_port: String(pNum), interface: ifSel.value, password_auth: passSw.chk.checked, root_password_auth: rootSw.chk.checked, redirect_https: httpsSw.chk.checked });
+        await ctx.api.post('/api/security/access', { action: 'save_settings', port: String(pNum), ssh_port: String(pNum), interface: ifSel.value, password_auth: passSw.chk.checked, root_password_auth: rootSw.chk.checked, redirect_https: httpsSw.chk.checked });
         db.port = String(pNum); db.interface = ifSel.value || '全部接口'; db.password_auth = passSw.chk.checked; db.root_password_auth = rootSw.chk.checked; uh.redirect_https = httpsSw.chk.checked;
         paintKpis();
         ctx.store.toast('访问安全设置已保存', 'ok');
@@ -1229,7 +1229,7 @@ async function renderAccessTab(ctx, reload) {
         render: (r) => mkBtn('删除', 'btn-sm btn-danger', () => confirmModal(ctx, {
           title: '删除 SSH 公钥',
           message: `确定移除公钥「${r.comment || r.fingerprint || r.type}」吗？`,
-          onConfirm: async () => { await ctx.api.post('/api/v2/security/access', { action: 'delete_ssh_key', fingerprint: r.fingerprint || '', index: r.index ?? 0 }); ctx.store.toast('SSH 公钥已删除', 'ok'); await reload(); },
+          onConfirm: async () => { await ctx.api.post('/api/security/access', { action: 'delete_ssh_key', fingerprint: r.fingerprint || '', index: r.index ?? 0 }); ctx.store.toast('SSH 公钥已删除', 'ok'); await reload(); },
         }), { disabled: replay }),
       },
     ], keys, '未配置 SSH 公钥')
@@ -1251,7 +1251,7 @@ async function renderAccessTab(ctx, reload) {
             message: r.current ? '当前正在使用的会话被踢下线后需重新登录，确认继续吗？' : `确定强制结束「${r.username || 'root'}」（${maskSid(sid)}）会话吗？`,
             confirmLabel: '确认踢下线',
             onConfirm: async () => {
-              await ctx.api.del(`/api/v2/security/sessions/${encodeURIComponent(sid)}`);
+              await ctx.api.del(`/api/security/sessions/${encodeURIComponent(sid)}`);
               if (r.current) {
                 ctx.store.toast('当前会话已下线，请重新登录', 'warn');
                 ctx.store.setState((cur) => ({ auth: { ...cur.auth, checked: true, authenticated: false, username: '', csrfToken: '' } }));

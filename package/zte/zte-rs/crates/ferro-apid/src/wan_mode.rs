@@ -854,7 +854,7 @@ fn render_wan_mode_json(
     w.into_string()
 }
 
-/// `GET /api/v2/wan/mode` — inspect current router/bridge WAN mode from `/etc/config/network`.
+/// `GET /api/wan/mode` — inspect current router/bridge WAN mode from `/etc/config/network`.
 pub fn handle_wan_mode_get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let net_path = network_uci_path(sysroot);
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
@@ -863,7 +863,7 @@ pub fn handle_wan_mode_get(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     HttpResponse::json(200, render_wan_mode_json(board, &st, None, None, None))
 }
 
-/// `POST /api/v2/wan/mode` — switch cleanly between `bridge` and `router` modes.
+/// `POST /api/wan/mode` — switch cleanly between `bridge` and `router` modes.
 pub fn handle_wan_mode_post(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -1019,8 +1019,8 @@ config device
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/wan/mode".to_string(),
-            path: "/api/v2/wan/mode".to_string(),
+            target: "/api/wan/mode".to_string(),
+            path: "/api/wan/mode".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),

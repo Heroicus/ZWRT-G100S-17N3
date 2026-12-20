@@ -179,7 +179,7 @@ function openOltSafetyModal(ctx, { initialAction, running, laser, txDbm, rxDbm, 
     confirmBtn.disabled = true;
     confirmBtn.textContent = '执行中…';
     try {
-      await ctx.api.post('/api/v2/wireless/fttr/laser', {
+      await ctx.api.post('/api/wireless/fttr/laser', {
         action: selectedAction,
         confirm: true,
       });
@@ -243,7 +243,7 @@ export async function renderFttrTab(ctx) {
     clearEl(host);
     let data;
     try {
-      data = await ctx.api.get('/api/v2/wireless/fttr');
+      data = await ctx.api.get('/api/wireless/fttr');
     } catch (err) {
       host.appendChild(renderAlert('danger', '无法读取 FTTR 状态', String(err?.message || err)));
       return;
@@ -280,7 +280,7 @@ export async function renderFttrTab(ctx) {
             resolveBtn.disabled = true;
             resolveBtn.textContent = '正在解决冲突…';
             try {
-              await ctx.api.post('/api/v2/wireless/fttr/laser', {
+              await ctx.api.post('/api/wireless/fttr/laser', {
                 action: 'resolve_conflict',
                 confirm: true,
               });

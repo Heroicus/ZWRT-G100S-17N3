@@ -135,7 +135,7 @@ function openOpticalDiagModal(ctx, pon, onRefresh) {
     onClick: async () => {
       refBtn.disabled = true; refBtn.textContent = '采集中…';
       try {
-        const fresh = await ctx.api.get('/api/v2/wan/pon');
+        const fresh = await ctx.api.get('/api/wan/pon');
         if (onRefresh) await onRefresh(fresh);
         openOpticalDiagModal(ctx, fresh, onRefresh);
         ctx.store.toast('光路诊断数据已更新', 'ok');
@@ -191,8 +191,8 @@ export async function renderPonTab(ctx) {
     let fttr = null;
     try {
       const [ponRes, fttrRes] = await Promise.all([
-        pon ? Promise.resolve(pon) : ctx.api.get('/api/v2/wan/pon'),
-        ctx.api.get('/api/v2/wireless/fttr').catch(() => null),
+        pon ? Promise.resolve(pon) : ctx.api.get('/api/wan/pon'),
+        ctx.api.get('/api/wireless/fttr').catch(() => null),
       ]);
       pon = ponRes;
       fttr = fttrRes;
@@ -230,7 +230,7 @@ export async function renderPonTab(ctx) {
     const applyPonEnabled = async (next) => {
       upSw.disabled = true;
       try {
-        await ctx.api.post('/api/v2/wan/pon', { enabled: next });
+        await ctx.api.post('/api/wan/pon', { enabled: next });
         ctx.store.toast(next ? '已开启上行 PON 光口' : '已关闭上行 PON 光口', next ? 'ok' : 'warn');
         await paint();
       } catch (err) {
@@ -262,7 +262,7 @@ export async function renderPonTab(ctx) {
     const applyFttrLaser = async (next) => {
       dnSw.disabled = true;
       try {
-        await ctx.api.post('/api/v2/wireless/fttr/laser', { enabled: next, action: next ? 'laser_on' : 'laser_off', confirm: true });
+        await ctx.api.post('/api/wireless/fttr/laser', { enabled: next, action: next ? 'laser_on' : 'laser_off', confirm: true });
         ctx.store.toast(next ? '已开启下行 FTTR 光口激光' : '已关闭下行 FTTR 光口激光', next ? 'ok' : 'warn');
         await paint();
       } catch (err) {
@@ -414,7 +414,7 @@ export async function renderPonTab(ctx) {
         macIn.value = '';
         if (!pon.macaddr) { ctx.store.toast('已清空克隆 MAC 输入框', 'info'); return; }
         rstMacBtn.disabled = true;
-        try { await ctx.api.post('/api/v2/wan/pon', { action: 'clear_mac' }); ctx.store.toast('已恢复设备出厂 MAC', 'ok'); await paint(); }
+        try { await ctx.api.post('/api/wan/pon', { action: 'clear_mac' }); ctx.store.toast('已恢复设备出厂 MAC', 'ok'); await paint(); }
         catch (err) { ctx.store.toast(`恢复失败：${err?.message || err}`, 'danger'); rstMacBtn.disabled = isReplay; }
       },
     }, '恢复出厂');
@@ -466,7 +466,7 @@ export async function renderPonTab(ctx) {
 
       saveBtn.disabled = true; saveBtn.textContent = '保存并应用中…';
       try {
-        await ctx.api.post('/api/v2/wan/pon', payload);
+        await ctx.api.post('/api/wan/pon', payload);
         ctx.store.toast('PON 配置已写入并触发 zte-pon-mgr 应用', 'ok');
         await paint();
       } catch (err) {
@@ -546,9 +546,9 @@ export async function renderPonTab(ctx) {
       h('div', { class: 'row', style: { gap: '10px' } }, ...tools.map((t) => {
         const exec = async () => {
           try {
-            const res = await ctx.api.post('/api/v2/wan/pon', { action: t.action });
+            const res = await ctx.api.post('/api/wan/pon', { action: t.action });
             if (res?.ok === false) { ctx.store.toast(`${t.label}失败：${res.message || res.error || '执行失败'}`, 'danger'); return; }
-            if (t.modal) openToolModal(ctx, t.label, t.action, res, () => ctx.api.post('/api/v2/wan/pon', { action: t.action }));
+            if (t.modal) openToolModal(ctx, t.label, t.action, res, () => ctx.api.post('/api/wan/pon', { action: t.action }));
             else { ctx.store.toast(res?.message || `${t.label}已执行`, 'ok'); await paint(); }
           } catch (err) { ctx.store.toast(`${t.label}失败：${err?.message || err}`, 'danger'); }
         };

@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS 4.0.2 one-time upgrade migration (owned by ferro-ipsec-gw):
+# Slims oversized legacy 10-cn-domains.conf (>512 KiB, ~107k rules -> ~28 MiB dnsmasq RSS)
+# to compact mode (~22 KiB, server=/cn/ + curated top CN/CDN domains -> ~3-4 MiB RSS)
+# and caps dnsmasq cache-size at 2000 unless user explicitly opted into dns_mode='full'.
+# Preserves backup at /etc/ipsec-gw/10-cn-domains.conf.full.bak and never modifies
+# 00-ai-overseas.conf, geoip_cn.nft, or geoip6_cn.nft.
+
+STATE="${IPSEC_GW_STATE_DIR:-/etc/ipsec-gw}"
+UPDATE_BIN="${IPSEC_GW_UPDATE_BIN:-/usr/sbin/ipsec-gw-update}"
+UCI_BIN="${UCI_BIN:-uci}"
+DNSMASQ_INIT="${DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
+
+DNS_MODE="$("$UCI_BIN" -q get ipsec_gw.main.dns_mode 2>/dev/null || true)"
+if [ -z "$DNS_MODE" ] && "$UCI_BIN" -q get ipsec_gw.main >/dev/null 2>&1; then
+	"$UCI_BIN" -q set ipsec_gw.main.dns_mode='compact'
+	"$UCI_BIN" -q commit ipsec_gw 2>/dev/null || true
+	DNS_MODE="compact"
+fi
+
+[ "$DNS_MODE" = "full" ] && exit 0
+
+CONF="$STATE/dnsmasq.d/10-cn-domains.conf"
+BAK="$STATE/10-cn-domains.conf.full.bak"
+CHANGED=0
+
+if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+	SZ="$(wc -c < "$CONF" 2>/dev/null | tr -d '[:space:]')"
+	case "$SZ" in
+		''|*[!0-9]*) SZ=0 ;;
+	esac
+	if [ "$SZ" -gt 524288 ]; then
+		# Preserve custom domestic DNS IP from existing list if UCI/state lacks one.
+		CUR_DNS="$("$UCI_BIN" -q get ipsec_gw.main.cn_dns 2>/dev/null || true)"
+		if [ -z "$CUR_DNS" ] && [ ! -s "$STATE/cn_dns" ]; then
+			CUR_DNS="$(awk -F/ '/^[[:space:]]*server=\/[^\/]+\/[^[:space:]\/]+/ { sub(/\r$/, "", $3); print $3; exit }' "$CONF" 2>/dev/null || true)"
+			if [ -n "$CUR_DNS" ] && "$UCI_BIN" -q get ipsec_gw.main >/dev/null 2>&1; then
+				"$UCI_BIN" -q set ipsec_gw.main.cn_dns="$CUR_DNS"
+				"$UCI_BIN" -q commit ipsec_gw 2>/dev/null || true
+			fi
+		fi
+
+		if cp -p "$CONF" "${BAK}.tmp.$$" 2>/dev/null && mv -f "${BAK}.tmp.$$" "$BAK"; then
+			if [ -x "$UPDATE_BIN" ]; then
+				if IPSEC_GW_STATE_DIR="$STATE" \
+				   IPSEC_GW_DNS_MODE="compact" \
+				   IPSEC_GW_CN_DNS="${CUR_DNS:-}" \
+				   UCI_BIN="$UCI_BIN" \
+				   "$UPDATE_BIN" --dns-only --no-restart; then
+					CHANGED=1
+				fi
+			fi
+		else
+			rm -f "${BAK}.tmp.$$"
+		fi
+	fi
+fi
+
+# Cap dnsmasq cachesize at 2000 when compact ipsec-gw migration ran or ipsec-gw is active.
+if [ "$CHANGED" = "1" ] || [ -f "$STATE/enabled" ]; then
+	CUR_CACHE="$("$UCI_BIN" -q get dhcp.@dnsmasq[0].cachesize 2>/dev/null || true)"
+	case "$CUR_CACHE" in
+		''|*[!0-9]*) ;;
+		*)
+			if [ "$CUR_CACHE" -gt 2000 ]; then
+				"$UCI_BIN" -q set dhcp.@dnsmasq[0].cachesize='2000'
+				"$UCI_BIN" -q commit dhcp 2>/dev/null || true
+				CHANGED=1
+			fi
+			;;
+	esac
+
+	# Also cap oversized cache-size= in auxiliary drop-ins (never touching 00-ai-overseas.conf).
+	for _cf in "$STATE"/dnsmasq.d/*.conf; do
+		[ -f "$_cf" ] && [ ! -L "$_cf" ] || continue
+		case "${_cf##*/}" in
+			00-ai-overseas.conf|10-cn-domains.conf) continue ;;
+		esac
+		if grep -Eq '^[[:space:]]*cache-size=[0-9]+' "$_cf" 2>/dev/null; then
+			_cv="$(awk -F= '/^[[:space:]]*cache-size=[0-9]+/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$_cf" 2>/dev/null || true)"
+			case "$_cv" in
+				''|*[!0-9]*) ;;
+				*)
+					if [ "$_cv" -gt 2000 ]; then
+						awk '/^[[:space:]]*cache-size=[0-9]+/ { sub(/cache-size=[0-9]+/, "cache-size=2000") } { print }' "$_cf" > "${_cf}.tmp.$$" && \
+							mv -f "${_cf}.tmp.$$" "$_cf" && CHANGED=1 || rm -f "${_cf}.tmp.$$"
+					fi
+					;;
+			esac
+		fi
+	done
+fi
+
+if [ "$CHANGED" = "1" ] && [ -x "$DNSMASQ_INIT" ]; then
+	if command -v pgrep >/dev/null 2>&1 && pgrep -x dnsmasq >/dev/null 2>&1; then
+		"$DNSMASQ_INIT" restart >/dev/null 2>&1 || true
+	fi
+fi
+
+exit 0

@@ -117,10 +117,10 @@ async function applyHardwareLimit(ctx, mac, upMbps, downMbps, online = true) {
   const up = Math.max(0, Number(upMbps || 0));
   const down = Math.max(0, Number(downMbps || 0));
   if (up === 0 && down === 0) {
-    await ctx.api.del(`/api/v2/traffic/limits?mac=${encodeURIComponent(mac)}`);
+    await ctx.api.del(`/api/traffic/limits?mac=${encodeURIComponent(mac)}`);
     return 'cleared';
   }
-  await ctx.api.post('/api/v2/traffic/limits', {
+  await ctx.api.post('/api/traffic/limits', {
     mac,
     upload_bit_s: Math.round(up * 1_000_000),
     download_bit_s: Math.round(down * 1_000_000),
@@ -236,7 +236,7 @@ function openClientControlModal(ctx, client, initialTab, onDone) {
     connState = { ...connState, loading: true, error: null };
     paintPanel();
     try {
-      const res = await ctx.api.get('/api/v2/overview/connections?limit=512');
+      const res = await ctx.api.get('/api/overview/connections?limit=512');
       const allRows = Array.isArray(res?.connections) ? res.connections : [];
       const ip = String(currentClient.ip || '').trim();
       const matched = ip
@@ -320,7 +320,7 @@ function openClientControlModal(ctx, client, initialTab, onDone) {
             return;
           }
           try {
-            await ctx.api.post(`/api/v2/clients/${encodeURIComponent(currentClient.mac)}/action`, {
+            await ctx.api.post(`/api/clients/${encodeURIComponent(currentClient.mac)}/action`, {
               action: 'rename',
               hostname: newName,
               name: newName,
@@ -353,7 +353,7 @@ function openClientControlModal(ctx, client, initialTab, onDone) {
             return;
           }
           try {
-            await ctx.api.post(`/api/v2/clients/${encodeURIComponent(currentClient.mac)}/action`, {
+            await ctx.api.post(`/api/clients/${encodeURIComponent(currentClient.mac)}/action`, {
               action: 'static_bind',
               ip: bindIp,
               hostname: host,
@@ -655,7 +655,7 @@ function openClientControlModal(ctx, client, initialTab, onDone) {
         onClick: async () => {
           const nextAction = blocked ? 'unblock' : 'block';
           try {
-            await ctx.api.post(`/api/v2/clients/${encodeURIComponent(currentClient.mac)}/action`, {
+            await ctx.api.post(`/api/clients/${encodeURIComponent(currentClient.mac)}/action`, {
               action: nextAction,
             });
             currentClient = { ...currentClient, blocked: !blocked };
@@ -830,7 +830,7 @@ function openCreateGroupModal(ctx, onlineClients, editGroup, onSaved) {
           };
 
           try {
-            await ctx.api.post('/api/v2/clients/groups', {
+            await ctx.api.post('/api/clients/groups', {
               action: editGroup ? 'update' : 'create',
               name: groupObj.name,
               label: groupObj.label,
@@ -1089,7 +1089,7 @@ function openCreatePolicyModal(ctx, onlineClients, groups, onSaved) {
               if (act === 'rate_limit') {
                 await applyHardwareLimit(ctx, mac, upMbps, downMbps, true);
               } else {
-                await ctx.api.post(`/api/v2/clients/${encodeURIComponent(mac)}/action`, { action: act });
+                await ctx.api.post(`/api/clients/${encodeURIComponent(mac)}/action`, { action: act });
               }
             }
           } catch (err) {
@@ -1158,10 +1158,10 @@ export async function renderView(ctx, subRoute) {
 
     if (activeTab === 'policy') {
       const [polRes, grpRes, cliRes, limRes] = await Promise.all([
-        ctx.api.get('/api/v2/clients/policy').catch(() => ({ policies: [] })),
-        ctx.api.get('/api/v2/clients/groups').catch(() => ({ groups: [] })),
-        ctx.api.get('/api/v2/clients/list').catch(() => ({ clients: [] })),
-        ctx.api.get('/api/v2/traffic/limits').catch(() => ({ used: 0, max: 32, entries: [] })),
+        ctx.api.get('/api/clients/policy').catch(() => ({ policies: [] })),
+        ctx.api.get('/api/clients/groups').catch(() => ({ groups: [] })),
+        ctx.api.get('/api/clients/list').catch(() => ({ clients: [] })),
+        ctx.api.get('/api/traffic/limits').catch(() => ({ used: 0, max: 32, entries: [] })),
       ]);
 
       const onlineClients = cliRes?.clients || [];
@@ -1351,7 +1351,7 @@ export async function renderView(ctx, subRoute) {
                           if (p.action_kind === 'rate_limit') {
                             await applyHardwareLimit(ctx, mac, 0, 0, true);
                           } else if (p.action_kind === 'block') {
-                            await ctx.api.post(`/api/v2/clients/${encodeURIComponent(mac)}/action`, { action: 'unblock' });
+                            await ctx.api.post(`/api/clients/${encodeURIComponent(mac)}/action`, { action: 'unblock' });
                           }
                         }
                         if (p.local) {
@@ -1379,8 +1379,8 @@ export async function renderView(ctx, subRoute) {
     }
 
     const [cliRes, limRes] = await Promise.all([
-      ctx.api.get('/api/v2/clients/list').catch(() => ({ counts: {}, clients: [] })),
-      ctx.api.get('/api/v2/traffic/limits').catch(() => ({ used: 0, max: 32, online: 0, offline: 0, programmed: 0, entries: [] })),
+      ctx.api.get('/api/clients/list').catch(() => ({ counts: {}, clients: [] })),
+      ctx.api.get('/api/traffic/limits').catch(() => ({ used: 0, max: 32, online: 0, offline: 0, programmed: 0, entries: [] })),
     ]);
     clientsData = cliRes || { counts: {}, clients: [] };
     const limitByMac = new Map();
@@ -1661,7 +1661,7 @@ export async function renderView(ctx, subRoute) {
                       disabled: replay,
                       onClick: async () => {
                         try {
-                          await ctx.api.post(`/api/v2/clients/${encodeURIComponent(r.mac)}/action`, {
+                          await ctx.api.post(`/api/clients/${encodeURIComponent(r.mac)}/action`, {
                             action: r.blocked ? 'unblock' : 'block',
                           });
                           ctx.store.toast(r.blocked ? '已解除拉黑' : '已禁止该设备联网', 'ok');

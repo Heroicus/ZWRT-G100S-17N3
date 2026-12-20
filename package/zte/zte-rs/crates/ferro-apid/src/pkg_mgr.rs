@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! OpenWrt 25.12 APK package manager backend (`GET/POST /api/v2/system/packages`).
+//! OpenWrt 25.12 APK package manager backend (`GET/POST /api/system/packages`).
 //!
 //! Security & anti-brick invariants:
 //! - Strictly validates package names/search terms against `[a-zA-Z0-9._+-]` (max 96 chars,
@@ -227,7 +227,7 @@ fn run_apk_command(args: &[&str]) -> Result<(i32, String), String> {
     Ok((code, combined))
 }
 
-/// `GET /api/v2/system/packages` — return installed APK inventory, sizes, protection flags & repos.
+/// `GET /api/system/packages` — return installed APK inventory, sizes, protection flags & repos.
 pub fn handle_system_packages_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -299,7 +299,7 @@ pub fn handle_system_packages_get(
     HttpResponse::json(200, w.into_string())
 }
 
-/// `POST /api/v2/system/packages` — run validated APK `update` / `search` / `install` / `remove`.
+/// `POST /api/system/packages` — run validated APK `update` / `search` / `install` / `remove`.
 pub fn handle_system_packages_post(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -519,8 +519,8 @@ mod tests {
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/system/packages".to_string(),
-            path: "/api/v2/system/packages".to_string(),
+            target: "/api/system/packages".to_string(),
+            path: "/api/system/packages".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),

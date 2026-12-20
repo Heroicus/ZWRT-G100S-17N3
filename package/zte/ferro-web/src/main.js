@@ -29,7 +29,7 @@ async function bootstrap() {
 
   async function refreshOverview() {
     try {
-      const ov = await api.get('/api/v2/overview');
+      const ov = await api.get('/api/overview');
       store.setState({ overview: ov });
       return ov;
     } catch (_) {
@@ -39,7 +39,7 @@ async function bootstrap() {
 
   async function refreshTxStatus() {
     try {
-      const tx = await api.get('/api/v2/tx/status');
+      const tx = await api.get('/api/tx/status');
       store.setState({ txStatus: tx });
       return tx;
     } catch (_) {
@@ -49,10 +49,10 @@ async function bootstrap() {
 
   async function loadAuthenticatedBootstrap() {
     const [capRes, ovRes, txRes, bbRes] = await Promise.allSettled([
-      api.get('/api/v2/capabilities'),
-      api.get('/api/v2/overview'),
-      api.get('/api/v2/tx/status'),
-      api.get('/api/v2/blackbox/frames?limit=180'),
+      api.get('/api/capabilities'),
+      api.get('/api/overview'),
+      api.get('/api/tx/status'),
+      api.get('/api/blackbox/frames?limit=180'),
     ]);
     store.setState({
       capabilities: capRes.status === 'fulfilled' ? capRes.value : store.getState().capabilities,
@@ -116,9 +116,9 @@ async function bootstrap() {
     },
   });
 
-  // Probe unauthenticated /api/v2/healthz first for real board identity on login screen
+  // Probe unauthenticated /api/healthz first for real board identity on login screen
   try {
-    const health = await api.get('/api/v2/healthz', { skipAuthRedirect: true });
+    const health = await api.get('/api/healthz', { skipAuthRedirect: true });
     store.setState({ health });
   } catch (_) {}
 

@@ -352,7 +352,7 @@ function buildHwDiagContent(diag, ov, radiosData, clientsData, onRefresh) {
   const mcastGroups = pickNum(offload.mcast_active_groups, homeNpu.mcast_active_groups);
   const tcfPoolMib = pickNum(diag.tcf_pool_mib, 18);
 
-  // 5. WOE 2.4G / 5G 硬件卸载（关联 /api/v2/wireless/radios 与 /api/v2/clients/list 实测对齐）
+  // 5. WOE 2.4G / 5G 硬件卸载（关联 /api/wireless/radios 与 /api/clients/list 实测对齐）
   const bands = Array.isArray(wifiLive.bands) ? wifiLive.bands : [];
   const radioList = Array.isArray(radiosData?.radios) ? radiosData.radios : [];
   const radio24 = radioList.find((r) => String(r?.band || '').toLowerCase().includes('2') || r?.name === 'radio0') || null;
@@ -718,10 +718,10 @@ async function renderHwDiagTab(ctx) {
 
   async function load() {
     const [diag, ov, radiosData, clientsData] = await Promise.all([
-      ctx.api.get('/api/v2/lab/hwdiag').catch(() => ({})),
-      ctx.api.get('/api/v2/overview').catch(() => ({})),
-      ctx.api.get('/api/v2/wireless/radios').catch(() => ({})),
-      ctx.api.get('/api/v2/clients/list').catch(() => ({})),
+      ctx.api.get('/api/lab/hwdiag').catch(() => ({})),
+      ctx.api.get('/api/overview').catch(() => ({})),
+      ctx.api.get('/api/wireless/radios').catch(() => ({})),
+      ctx.api.get('/api/clients/list').catch(() => ({})),
     ]);
     if (ov && typeof ov === 'object' && Object.keys(ov).length > 0 && ctx.store?.setState) {
       ctx.store.setState({ overview: ov });
@@ -961,7 +961,7 @@ function buildBlackboxContent(ctx, data, onReload) {
       const orig = freezeBtn.textContent;
       freezeBtn.textContent = '正在冻结…';
       try {
-        const res = await ctx.api.post('/api/v2/blackbox/freeze', { reason: 'manual_freeze' });
+        const res = await ctx.api.post('/api/blackbox/freeze', { reason: 'manual_freeze' });
         ctx.store?.toast?.(`已冻结快照 #${res?.freeze_id ?? 1}（触发序号 #${res?.trigger_seq ?? '--'}，前置 ${res?.pre_trigger_count ?? 0} 帧）`, 'ok');
         await onReload();
       } catch (err) {
@@ -978,7 +978,7 @@ function buildBlackboxContent(ctx, data, onReload) {
     onClick: async () => {
       exportJsonBtn.disabled = true;
       try {
-        const payload = await ctx.api.get('/api/v2/blackbox/export?format=json');
+        const payload = await ctx.api.get('/api/blackbox/export?format=json');
         const txt = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
         const blob = new Blob([txt], { type: 'application/json;charset=utf-8' });
         triggerFileDownload(blob, `ferroos-blackbox-${buildExportStamp()}.json`);
@@ -997,7 +997,7 @@ function buildBlackboxContent(ctx, data, onReload) {
     onClick: async () => {
       exportBinBtn.disabled = true;
       try {
-        const buf = await ctx.api.get('/api/v2/blackbox/export', { raw: true });
+        const buf = await ctx.api.get('/api/blackbox/export', { raw: true });
         const blob = new Blob([buf], { type: 'application/octet-stream' });
         triggerFileDownload(blob, `ferroos-blackbox-${buildExportStamp()}.f4bb`);
         ctx.store?.toast?.(`已导出二进制黑匣子 (${fmtBytes(blob.size)})`, 'ok');
@@ -1375,7 +1375,7 @@ async function renderBlackboxTab(ctx) {
   const container = h('div', { class: 'stack' });
 
   async function load() {
-    const data = await ctx.api.get('/api/v2/blackbox/frames?limit=1024');
+    const data = await ctx.api.get('/api/blackbox/frames?limit=1024');
     if (Array.isArray(data?.frames) && ctx.store?.setState) {
       ctx.store.setState({ blackboxFrames: data.frames });
     }

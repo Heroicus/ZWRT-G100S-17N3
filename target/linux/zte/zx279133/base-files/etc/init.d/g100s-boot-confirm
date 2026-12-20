@@ -2,7 +2,7 @@
 # Bounded 2-attempt boot confirmation watchdog for ZTE ZXEN G100S-17N3 / G100P-17N3.
 # Restores bootcmd="run zwrt_arm1" ONLY after UBIFS /overlay, Dropbear SSH,
 # br-lan UP, and the active control plane (FerroOS 4.0 ferro-apid via zte-ota
-# dual-mode probe or /run/ferro/apid.sock /api/v2/healthz, with 3.x uhttpd/LuCI
+# dual-mode probe or /run/ferro/apid.sock /api/healthz, with 3.x uhttpd/LuCI
 # compatibility fallback when ferro-apid is not deployed) are confirmed healthy.
 # If 2 consecutive boots fail, U-Boot automatically boots the permanent 16 MiB
 # RAM rescue slot (mtd8 @ 0x2c00000).
@@ -84,13 +84,13 @@ probe_ferro_apid_uds() {
 	[ -S "$FERRO_APID_SOCK" ] || return 1
 
 	if command -v curl >/dev/null 2>&1; then
-		body="$(curl --unix-socket "$FERRO_APID_SOCK" -sf --max-time 3 http://localhost/api/v2/healthz 2>/dev/null)" || return 1
+		body="$(curl --unix-socket "$FERRO_APID_SOCK" -sf --max-time 3 http://localhost/api/healthz 2>/dev/null)" || return 1
 		healthz_json_is_healthy "$body"
 		return $?
 	fi
 
 	if command -v socat >/dev/null 2>&1; then
-		raw="$(printf 'GET /api/v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | \
+		raw="$(printf 'GET /api/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | \
 			socat -T 3 - "UNIX-CONNECT:$FERRO_APID_SOCK" 2>/dev/null)" || return 1
 		status_line="$(printf '%s\n' "$raw" | head -n 1 | tr -d '\r')"
 		case "$status_line" in
@@ -158,7 +158,7 @@ control_plane_healthy() {
 		fi
 	fi
 
-	# 2. FerroOS 4.0 primary control plane: probe ferro-apid UDS /api/v2/healthz first,
+	# 2. FerroOS 4.0 primary control plane: probe ferro-apid UDS /api/healthz first,
 	#    then local ready marker. Never silently fall back to legacy uhttpd when ferro-apid
 	#    is deployed on the image.
 	if ferro_control_plane_present; then

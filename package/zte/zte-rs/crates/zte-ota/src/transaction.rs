@@ -40,7 +40,7 @@ const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 /// Primary FerroOS 4.0 control-plane Unix Domain Socket path.
 pub const FERRO_APID_SOCKET_PATH: &str = "/run/ferro/apid.sock";
 /// Primary FerroOS 4.0 control-plane HTTP healthz endpoint over UDS.
-pub const FERRO_APID_HEALTHZ_PATH: &str = "/api/v2/healthz";
+pub const FERRO_APID_HEALTHZ_PATH: &str = "/api/healthz";
 /// Local control-plane readiness marker (used when UDS is unavailable or during early init).
 pub const FERRO_CONTROL_PLANE_READY_FLAG: &str = "/run/ferro/control-plane.ready";
 /// Legacy 3.x rpcd/LuCI ubus objects (compatibility fallback ONLY).
@@ -77,7 +77,7 @@ impl ProbeBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPlaneProbePolicy {
     /// FerroOS 4.0 default transition policy:
-    /// 1. Probe `ferro-apid` over UDS `/run/ferro/apid.sock` `GET /api/v2/healthz`
+    /// 1. Probe `ferro-apid` over UDS `/run/ferro/apid.sock` `GET /api/healthz`
     /// 2. Else probe local control-plane marker `/run/ferro/control-plane.ready`
     /// 3. Else (only when neither 4.0 control-plane endpoint is present) fall back to
     ///    legacy `ubus` (`luci.zte-ota` + `zte.pon`) for 3.x compatibility.
@@ -246,7 +246,7 @@ impl DefaultControlPlaneHealthProbe {
     }
 }
 
-/// Probe `ferro-apid` over HTTP/1.1 Unix Domain Socket (`GET /api/v2/healthz`).
+/// Probe `ferro-apid` over HTTP/1.1 Unix Domain Socket (`GET /api/healthz`).
 /// Never requires WAN internet connectivity (`wan_internet_required_for_confirm = false`).
 pub fn probe_ferro_apid_uds(
     socket_path: &Path,
@@ -441,7 +441,7 @@ impl ControlPlaneHealthProbe for DefaultControlPlaneHealthProbe {
         let marker = self.resolve_marker(root);
         let marker_exists = fs::symlink_metadata(&marker).is_ok();
 
-        // 1. Primary FerroOS 4.0 probe: `ferro-apid` UDS `/run/ferro/apid.sock` `/api/v2/healthz`
+        // 1. Primary FerroOS 4.0 probe: `ferro-apid` UDS `/run/ferro/apid.sock` `/api/healthz`
         if sock_exists {
             match probe_ferro_apid_uds(&sock, current_boot_id) {
                 Ok(report) => return Ok(report),

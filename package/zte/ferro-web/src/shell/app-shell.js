@@ -157,7 +157,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     const localDone = readSetupDone();
     if (localDone) showSetupPill = false;
     try {
-      const res = await api.get('/api/v2/system/setup/audit');
+      const res = await api.get('/api/system/setup/audit');
       if (setupDismissedInSession) return;
       if (res && typeof res === 'object') {
         if (res.setup_completed === true) {
@@ -758,7 +758,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
               type: 'button',
               class: 'btn btn-sm btn-primary',
               onClick: async () => {
-                await api.post('/api/v2/tx/confirm', {});
+                await api.post('/api/tx/confirm', {});
                 store.toast('配置已确认生效', 'ok');
                 await store.refreshTxStatus();
               },
@@ -767,7 +767,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
               type: 'button',
               class: 'btn btn-sm btn-danger',
               onClick: async () => {
-                await api.post('/api/v2/tx/rollback', {});
+                await api.post('/api/tx/rollback', {});
                 store.toast('已撤销并恢复原配置', 'warn');
                 await store.refreshTxStatus();
               },

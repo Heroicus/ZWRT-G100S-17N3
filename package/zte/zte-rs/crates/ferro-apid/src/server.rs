@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Concurrent HTTP/1.1-over-UDS server, event-driven zero-busy-wait accept loop,
-//! Condvar-paced 1 Hz RAM-only blackbox recorder, WHATWG SSE stream broadcaster,
-//! atomic `/run/ferro/control-plane.ready` anti-brick marker, and full OpenAPI v2
-//! deterministic REST router for `ferro-apid`.
+//! Concurrent HTTP/1.1 server over UDS and optional dual-stack TCP (`[::]:80`),
+//! zero-recompression `/www/ferro/` static file hosting, event-driven zero-busy-wait
+//! accept loops, Condvar-paced 1 Hz RAM-only blackbox recorder, WHATWG SSE stream
+//! broadcaster, atomic `/run/ferro/control-plane.ready` anti-brick marker, and full
+//! deterministic `/api/...` REST router (with transparent `/api/v2/...` compatibility).
 
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -62,8 +67,8 @@ use crate::domains_ops::{
     handle_tx_ledger, handle_upnp_get, handle_upnp_post,
 };
 use crate::http::{
-    extract_json_string, next_request_id, read_http_request, HttpRequest, HttpResponse,
-    ReadHttpError,
+    extract_json_string, next_request_id, normalize_api_path, read_http_request, HttpRequest,
+    HttpResponse, ReadHttpError,
 };
 use crate::receipt::EvidenceLevel;
 use crate::setup_wizard::{handle_setup_audit, handle_setup_optimize};
@@ -78,13 +83,15 @@ use crate::sse::{
 
 pub const DEFAULT_UNIX_SOCK_PATH: &str = "/run/ferro/apid.sock";
 pub const DEFAULT_READY_MARKER_PATH: &str = "/run/ferro/control-plane.ready";
+pub const DEFAULT_WWW_ROOT: &str = "/www";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const OVERVIEW_SSE_INTERVAL_MS: u64 = 3_000;
 const CLIENTS_SSE_INTERVAL_MS: u64 = 6_000;
+const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Build the canonical `/api/v2/overview` JSON payload shared identically by REST
-/// (`GET /api/v2/overview`, `GET /api/v2/xray`) and SSE (`event: overview.delta`).
+/// Build the canonical `/api/overview` JSON payload shared identically by REST
+/// (`GET /api/overview`, `GET /api/xray`) and SSE (`event: overview.delta`).
 /// All live hardware collectors invoked when `sysroot.is_none()` are 100% zero-fork in-process.
 fn build_overview_payload_json(
     shared: &SharedState,
@@ -202,6 +209,8 @@ static UMASK_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Debug)]
 pub struct ApidConfig {
     pub socket_path: PathBuf,
+    pub listen_http: Option<String>,
+    pub www_root: PathBuf,
     pub ready_marker_path: Option<PathBuf>,
     pub sysroot: Option<PathBuf>,
     pub tx_state_dir: Option<PathBuf>,
@@ -254,6 +263,8 @@ impl Default for ApidConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_UNIX_SOCK_PATH),
+            listen_http: None,
+            www_root: PathBuf::from(DEFAULT_WWW_ROOT),
             ready_marker_path: None,
             sysroot: None,
             tx_state_dir: None,
@@ -289,7 +300,7 @@ fn should_tighten_parent_dir(parent: &Path) -> bool {
     )
 }
 
-/// Build the canonical healthz JSON payload shared by `GET /api/v2/healthz` AND
+/// Build the canonical healthz JSON payload shared by `GET /api/healthz` AND
 /// `/run/ferro/control-plane.ready` so `zte_ota::probe_ferro_apid_uds` and
 /// `zte_ota::probe_local_control_plane_marker` evaluate identical authoritative facts.
 fn build_healthz_payload(
@@ -336,7 +347,7 @@ fn build_healthz_payload(
 }
 
 /// Inject top-level `"board_id"` and `"compatible"` into a JSON object string emitted by `zwrt-flight`
-/// so `/api/v2/blackbox/frames`, `/api/v2/flight/timeline`, and `/api/v2/blackbox/export?format=json`
+/// so `/api/blackbox/frames`, `/api/flight/timeline`, and `/api/blackbox/export?format=json`
 /// match `openapi.yaml#BlackboxJsonExport` strictly without modifying `zwrt-flight`.
 fn inject_board_into_json_obj(raw_json: String, board: &BoardCapabilities) -> String {
     let trimmed = raw_json.trim_start();
@@ -373,15 +384,21 @@ struct SharedState {
 /// Running handle for a bound `ApidServer`.
 pub struct ApidHandle {
     socket_path: PathBuf,
+    tcp_local_addr: Option<SocketAddr>,
     ready_marker_path: PathBuf,
     shared: Arc<SharedState>,
     accept_thread: Option<JoinHandle<()>>,
+    tcp_accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
 }
 
 impl ApidHandle {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn tcp_local_addr(&self) -> Option<SocketAddr> {
+        self.tcp_local_addr
     }
 
     pub fn ready_marker_path(&self) -> &Path {
@@ -438,7 +455,28 @@ impl ApidHandle {
         self.shared.sse.shutdown_all();
         // Wake blocking UnixListener::accept() immediately via self-connect
         let _ = UnixStream::connect(&self.socket_path);
+        // Wake blocking TcpListener::accept() immediately via loopback connect
+        if let Some(addr) = self.tcp_local_addr {
+            let wake_addr = match addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+                }
+                IpAddr::V6(ip) if ip.is_unspecified() => {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+                }
+                _ => addr,
+            };
+            if TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200)).is_err()
+                && matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unspecified())
+            {
+                let v4_wake = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+                let _ = TcpStream::connect_timeout(&v4_wake, Duration::from_millis(200));
+            }
+        }
         if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tcp_accept_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.sampler_thread.take() {
@@ -491,6 +529,22 @@ impl ApidServer {
         // Strictly blocking accept() -> 0.00 Hz idle CPU wakeups!
         listener.set_nonblocking(false)?;
 
+        // Bind optional native HTTP TCP listener (dual-stack `[::]:80` with IPv4 fallback)
+        // before spawning worker threads so bind errors clean up cleanly without orphaned threads.
+        let tcp_bound = match cfg.listen_http.as_deref() {
+            Some(addr) => match bind_http_listener(addr) {
+                Ok(tl) => {
+                    let local = tl.local_addr().ok();
+                    Some((tl, local))
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&cfg.socket_path);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
         let tx_state_dir = cfg.resolved_tx_state_dir();
         let tx_config_path = cfg.resolved_tx_config_path();
         let ready_marker_path = cfg.resolved_ready_marker_path();
@@ -531,6 +585,19 @@ impl ApidServer {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || run_accept_loop(listener, accept_shared))?;
 
+        // 2b. Optional blocking native HTTP TCP accept loop (0 idle wakeups/sec)
+        let (tcp_local_addr, tcp_accept_thread) = if let Some((tcp_listener, local_addr)) = tcp_bound
+        {
+            let tcp_shared = Arc::clone(&shared);
+            let h = thread::Builder::new()
+                .name("ferro-tcp-acc".to_string())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || run_tcp_accept_loop(tcp_listener, tcp_shared))?;
+            (local_addr, Some(h))
+        } else {
+            (None, None)
+        };
+
         // 3. Anti-brick P1 #6: atomically publish `/run/ferro/control-plane.ready` after UDS bind
         // and worker threads are live, using the exact healthz JSON payload consumed by `zte-ota`.
         if let Some(parent) = ready_marker_path.parent() {
@@ -556,9 +623,11 @@ impl ApidServer {
 
         Ok(ApidHandle {
             socket_path: cfg.socket_path,
+            tcp_local_addr,
             ready_marker_path,
             shared,
             accept_thread: Some(accept_thread),
+            tcp_accept_thread,
             sampler_thread: Some(sampler_thread),
         })
     }
@@ -668,6 +737,177 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     }
 }
 
+enum ConnStream {
+    Uds(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl ConnStream {
+    fn is_direct_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
+    fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        match self {
+            Self::Uds(s) => s.set_nonblocking(nb),
+            Self::Tcp(s) => s.set_nonblocking(nb),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Uds(s) => s.set_read_timeout(dur),
+            Self::Tcp(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Uds(s) => s.set_write_timeout(dur),
+            Self::Tcp(s) => s.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Uds(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Uds(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Uds(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_dual_stack_v6_any(port: u16) -> io::Result<TcpListener> {
+    use std::mem::size_of;
+    use std::os::raw::{c_int, c_void};
+    use zte_sys::libc_ffi::{
+        bind, close, in6_addr, listen, setsockopt, sockaddr_in6, socket, socklen_t, AF_INET6,
+        IPPROTO_IPV6, IPV6_V6ONLY, SOCK_CLOEXEC, SOCK_STREAM, SOL_SOCKET, SO_REUSEADDR,
+    };
+
+    let fd = unsafe { socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let one: c_int = 1;
+    if unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (&one as *const c_int).cast::<c_void>(),
+            size_of::<c_int>() as socklen_t,
+        )
+    } < 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(err);
+    }
+    let zero: c_int = 0;
+    if unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&zero as *const c_int).cast::<c_void>(),
+            size_of::<c_int>() as socklen_t,
+        )
+    } < 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(err);
+    }
+
+    let sa = sockaddr_in6 {
+        sin6_family: AF_INET6 as u16,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: in6_addr { s6_addr: [0u8; 16] },
+        sin6_scope_id: 0,
+    };
+    if unsafe {
+        bind(
+            fd,
+            (&sa as *const sockaddr_in6).cast::<c_void>(),
+            size_of::<sockaddr_in6>() as socklen_t,
+        )
+    } < 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(err);
+    }
+    if unsafe { listen(fd, 128) } < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(fd);
+        }
+        return Err(err);
+    }
+    Ok(unsafe { TcpListener::from_raw_fd(fd) })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_dual_stack_v6_any(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
+}
+
+fn bind_http_listener(addr: &str) -> io::Result<TcpListener> {
+    let sock_addr: SocketAddr = addr.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --listen-http address '{addr}': {e}"),
+        )
+    })?;
+
+    if let SocketAddr::V6(v6) = sock_addr {
+        if v6.ip().is_unspecified() {
+            match bind_dual_stack_v6_any(v6.port()) {
+                Ok(l) => {
+                    l.set_nonblocking(false)?;
+                    return Ok(l);
+                }
+                Err(_) => {
+                    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v6.port());
+                    let l = TcpListener::bind(v4)?;
+                    l.set_nonblocking(false)?;
+                    return Ok(l);
+                }
+            }
+        }
+    }
+
+    let l = TcpListener::bind(sock_addr)?;
+    l.set_nonblocking(false)?;
+    Ok(l)
+}
+
 fn run_accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
     while !shared.stop.load(Ordering::Acquire) {
         match listener.accept() {
@@ -701,7 +941,7 @@ fn run_accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
                     .name("ferro-uds-conn".to_string())
                     .stack_size(WORKER_STACK_BYTES)
                     .spawn(move || {
-                        handle_connection(stream, &conn_shared);
+                        handle_connection(ConnStream::Uds(stream), &conn_shared);
                         conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
                     })
                     .is_err()
@@ -739,12 +979,296 @@ fn run_accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
     }
 }
 
-fn handle_connection(mut stream: UnixStream, shared: &Arc<SharedState>) {
+fn run_tcp_accept_loop(listener: TcpListener, shared: Arc<SharedState>) {
+    while !shared.stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nodelay(true);
+                let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNS {
+                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let mut s = stream;
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+                    let req_id = next_request_id();
+                    let resp = HttpResponse::error_json_reason(
+                        503,
+                        "RESOURCE_GUARD_REJECTED",
+                        "ferro-apid concurrent connection limit reached",
+                        &req_id,
+                        "too_many_connections",
+                    );
+                    let _ = resp.write_to(&mut s);
+                    continue;
+                }
+
+                let fallback_stream = stream.try_clone().ok();
+                let conn_shared = Arc::clone(&shared);
+                if thread::Builder::new()
+                    .name("ferro-tcp-conn".to_string())
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn(move || {
+                        handle_connection(ConnStream::Tcp(stream), &conn_shared);
+                        conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    })
+                    .is_err()
+                {
+                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    if let Some(mut fs) = fallback_stream {
+                        let _ = fs.set_nonblocking(false);
+                        let _ = fs.set_write_timeout(Some(Duration::from_secs(1)));
+                        let req_id = next_request_id();
+                        let resp = HttpResponse::error_json_reason(
+                            503,
+                            "RESOURCE_GUARD_REJECTED",
+                            "failed to allocate worker thread for request",
+                            &req_id,
+                            "thread_spawn_failed",
+                        );
+                        let _ = resp.write_to(&mut fs);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let (lock, cvar) = &shared.stop_signal;
+                let guard = lock.lock().unwrap();
+                if *guard {
+                    break;
+                }
+                let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn accepts_gzip(header: Option<&str>) -> bool {
+    let Some(val) = header else {
+        return false;
+    };
+    for part in val.split(',') {
+        let mut iter = part.split(';');
+        let coding = iter.next().unwrap_or("").trim();
+        if !coding.eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut q_zero = false;
+        for param in iter {
+            let p = param.trim();
+            if let Some(qval) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                if let Ok(q) = qval.trim().parse::<f32>() {
+                    if q <= 0.0 {
+                        q_zero = true;
+                    }
+                }
+            }
+        }
+        if !q_zero {
+            return true;
+        }
+    }
+    false
+}
+
+fn mime_type_for_path(rel_path: &str) -> &'static str {
+    let ext = rel_path
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "txt" => "text/plain; charset=utf-8",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn ferro_redirect_location(target: &str) -> String {
+    if let Some((_, raw_q)) = target.split_once('?') {
+        if !raw_q.is_empty() && !raw_q.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return format!("/ferro/?{raw_q}");
+        }
+    }
+    "/ferro/".to_string()
+}
+
+fn read_static_file_response(
+    canon_file: &Path,
+    content_type: &'static str,
+    is_html: bool,
+    is_gzip: bool,
+    req_id: &str,
+) -> HttpResponse {
+    let meta = match fs::metadata(canon_file) {
+        Ok(m) if m.is_file() => m,
+        _ => return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id),
+    };
+    if meta.len() > MAX_STATIC_FILE_BYTES {
+        return HttpResponse::error_json(413, "PAYLOAD_TOO_LARGE", "static file exceeds limit", req_id);
+    }
+    let bytes = match fs::read(canon_file) {
+        Ok(b) => b,
+        Err(_) => return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id),
+    };
+    let cache_ctrl = if is_html {
+        "no-cache"
+    } else {
+        "public, max-age=300"
+    };
+    let mut resp = HttpResponse::binary_with_type(200, content_type, bytes)
+        .with_header("Cache-Control", cache_ctrl)
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("X-Content-Type-Options", "nosniff");
+    if is_gzip {
+        resp = resp.with_header("Content-Encoding", "gzip");
+    }
+    resp
+}
+
+/// Hardened zero-recompression static file server for `/www/ferro/`.
+/// Enforces canonical containment inside `<www_root>/ferro`, blocks `..`, hidden files,
+/// backslash/NUL/percent-encoded traversal, directory reads, and symlink escapes.
+fn serve_static_www(req: &HttpRequest, www_root: &Path, req_id: &str) -> HttpResponse {
+    if req.method != "GET" && req.method != "HEAD" {
+        return HttpResponse::error_json(
+            405,
+            "METHOD_NOT_ALLOWED",
+            "static resources only accept GET or HEAD",
+            req_id,
+        )
+        .with_header("Allow", "GET, HEAD");
+    }
+
+    if req.path == "/" || req.path == "/index.html" || req.path == "/ferro" {
+        return HttpResponse::redirect(302, &ferro_redirect_location(&req.target));
+    }
+
+    let Some(rel_raw) = req.path.strip_prefix("/ferro/") else {
+        return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id);
+    };
+
+    if rel_raw
+        .bytes()
+        .any(|b| b == b'\\' || b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return HttpResponse::error_json_reason(
+            403,
+            "FORBIDDEN",
+            "invalid characters in static path",
+            req_id,
+            "static_path_traversal",
+        );
+    }
+    let lower = rel_raw.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return HttpResponse::error_json_reason(
+            403,
+            "FORBIDDEN",
+            "encoded path traversal sequence rejected",
+            req_id,
+            "static_path_traversal",
+        );
+    }
+
+    let rel = if rel_raw.is_empty() {
+        "index.html"
+    } else {
+        rel_raw
+    };
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id);
+        }
+        if seg == "." || seg == ".." || seg.starts_with('.') {
+            return HttpResponse::error_json_reason(
+                403,
+                "FORBIDDEN",
+                "hidden or parent path segment rejected",
+                req_id,
+                "static_path_traversal",
+            );
+        }
+    }
+
+    let ferro_root = www_root.join("ferro");
+    let Ok(canon_root) = fs::canonicalize(&ferro_root) else {
+        return HttpResponse::error_json(404, "NOT_FOUND", "static root unavailable", req_id);
+    };
+
+    let raw_target = canon_root.join(rel);
+    let content_type = mime_type_for_path(rel);
+    let is_html = rel.ends_with(".html") || rel.ends_with(".htm");
+
+    // Zero-recompression pre-compressed `.gz` negotiation when client accepts gzip
+    if !rel.ends_with(".gz") && accepts_gzip(req.header("accept-encoding")) {
+        let mut gz_os = OsString::from(raw_target.as_os_str());
+        gz_os.push(".gz");
+        let gz_target = PathBuf::from(gz_os);
+        if fs::symlink_metadata(&gz_target).is_ok() {
+            if let Ok(canon_gz) = fs::canonicalize(&gz_target) {
+                if !canon_gz.starts_with(&canon_root) {
+                    return HttpResponse::error_json_reason(
+                        403,
+                        "FORBIDDEN",
+                        "symlink escape outside /www/ferro rejected",
+                        req_id,
+                        "static_symlink_escape",
+                    );
+                }
+                if canon_gz.is_file() {
+                    return read_static_file_response(&canon_gz, content_type, is_html, true, req_id);
+                }
+            }
+        }
+    }
+
+    let canon = match fs::canonicalize(&raw_target) {
+        Ok(p) => p,
+        Err(_) => return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id),
+    };
+    if !canon.starts_with(&canon_root) {
+        return HttpResponse::error_json_reason(
+            403,
+            "FORBIDDEN",
+            "symlink escape outside /www/ferro rejected",
+            req_id,
+            "static_symlink_escape",
+        );
+    }
+    if !canon.is_file() {
+        return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id);
+    }
+    read_static_file_response(&canon, content_type, is_html, false, req_id)
+}
+
+fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let req = match read_http_request(&mut stream) {
+    let mut req = match read_http_request(&mut stream) {
         Ok(r) => r,
         Err(ReadHttpError::Http(status, code, msg)) => {
             let req_id = next_request_id();
@@ -753,6 +1277,15 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<SharedState>) {
         }
         Err(ReadHttpError::Io(_)) => return,
     };
+
+    if stream.is_direct_tcp() {
+        // Security Red Line #1: direct TCP peers MUST NEVER spoof reverse-proxy headers;
+        // only local UDS connections reverse-proxied by uhttpd may supply X-Forwarded-*.
+        req.headers.remove("x-forwarded-for");
+        req.headers.remove("x-forwarded-proto");
+        req.headers.remove("x-forwarded-host");
+        req.headers.remove("x-real-ip");
+    }
 
     let req_id = req.request_id();
 
@@ -769,18 +1302,37 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<SharedState>) {
         return;
     }
 
-    // SSE long-lived streaming endpoint
-    if req.method == "GET" && req.path == "/api/v2/stream" {
+    // 1-line transparent legacy `/api/v2/...` -> canonical `/api/...` compatibility
+    req.path = normalize_api_path(&req.path);
+
+    // Non-API requests serve hardened `/www/ferro/` static assets (enabling native HTTP :80)
+    if !req.path.starts_with("/api/") && req.path != "/api" {
+        let resp = serve_static_www(&req, &shared.cfg.www_root, &req_id);
+        let _ = if req.method == "HEAD" {
+            resp.write_head_to(&mut stream)
+        } else {
+            resp.write_to(&mut stream)
+        };
+        return;
+    }
+
+    // SSE long-lived streaming endpoint (over both UDS and direct TCP)
+    if req.method == "GET" && req.path == "/api/stream" {
+        let _ = stream.set_read_timeout(None);
         handle_sse_stream(stream, &req, &req_id, shared);
         return;
     }
 
     let resp = dispatch_rest(&req, &req_id, shared);
-    let _ = resp.write_to(&mut stream);
+    let _ = if req.method == "HEAD" {
+        resp.write_head_to(&mut stream)
+    } else {
+        resp.write_to(&mut stream)
+    };
 }
 
 fn handle_sse_stream(
-    mut stream: UnixStream,
+    mut stream: ConnStream,
     req: &HttpRequest,
     req_id: &str,
     shared: &Arc<SharedState>,
@@ -793,7 +1345,7 @@ fn handle_sse_stream(
                 let _ = HttpResponse::error_json_reason(
                     err.status_code(),
                     err.code_str(),
-                    "valid session cookie required for /api/v2/stream",
+                    "valid session cookie required for /api/stream",
                     req_id,
                     err.reason_str(),
                 )
@@ -924,7 +1476,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     let sysroot = shared.snapshots.sysroot();
 
     // 1. Unauthenticated liveness/readiness probe (consumed by P0-09 `zte-ota` ControlPlaneHealthProbe)
-    if req.method == "GET" && (req.path == "/api/v2/healthz" || req.path == "/api/v2/health") {
+    if req.method == "GET" && (req.path == "/api/healthz" || req.path == "/api/health") {
         let bb_len = shared.blackbox.lock().unwrap().ring().len();
         let payload = build_healthz_payload(
             sysroot,
@@ -939,7 +1491,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     // 2. Authentication endpoints
-    if req.method == "POST" && req.path == "/api/v2/auth/login" {
+    if req.method == "POST" && req.path == "/api/auth/login" {
         if let Err(err) = validate_same_origin(
             req.effective_host(),
             expected_https,
@@ -981,9 +1533,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         };
     }
 
-    if req.method == "GET"
-        && (req.path == "/api/v2/auth/status" || req.path == "/api/v2/auth/session")
-    {
+    if req.method == "GET" && (req.path == "/api/auth/status" || req.path == "/api/auth/session") {
         let password_empty = shared.auth.is_password_empty();
         let mut w = JsonWriter::with_capacity(256);
         w.begin_obj();
@@ -1005,7 +1555,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         return HttpResponse::json(200, w.into_string());
     }
 
-    // 3. Enforce session authentication for all protected /api/v2/* routes
+    // 3. Enforce session authentication for all protected /api/* routes
     let session_opt = if shared.auth.config().require_auth {
         match shared.auth.validate_cookie(req.header("cookie"), now_sec) {
             Ok(s) => Some(s),
@@ -1056,7 +1606,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     // 5. Logout (revokes session AND immediately terminates all SSE streams with `auth.revoked`)
-    if req.method == "POST" && req.path == "/api/v2/auth/logout" {
+    if req.method == "POST" && req.path == "/api/auth/logout" {
         let mut disconnected_sse = 0usize;
         if let Some(ref session) = session_opt {
             shared.auth.revoke_session(&session.session_id);
@@ -1072,7 +1622,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     // 5b. Set / change admin password (requires valid session + Origin + CSRF + non-replay)
-    if req.method == "POST" && req.path == "/api/v2/auth/password" {
+    if req.method == "POST" && req.path == "/api/auth/password" {
         let body_str = std::str::from_utf8(&req.body).unwrap_or("");
         let new_password = extract_json_string(body_str, "new_password").unwrap_or_default();
         let current_password =
@@ -1123,7 +1673,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     let board = BoardCapabilities::detect(sysroot);
 
     // 6. Dynamic parameterized routes
-    if let Some(rest) = req.path.strip_prefix("/api/v2/clients/") {
+    if let Some(rest) = req.path.strip_prefix("/api/clients/") {
         if req.method == "POST" {
             if let Some(mac_seg) = rest.strip_suffix("/action") {
                 if !mac_seg.is_empty() && !mac_seg.contains('/') {
@@ -1159,7 +1709,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     if req.method == "DELETE" {
-        if let Some(sid) = req.path.strip_prefix("/api/v2/security/sessions/") {
+        if let Some(sid) = req.path.strip_prefix("/api/security/sessions/") {
             if !sid.is_empty() && !sid.contains('/') {
                 return handle_security_session_revoke(
                     sid,
@@ -1173,14 +1723,14 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     if req.method == "POST" {
-        if let Some(rest) = req.path.strip_prefix("/api/v2/system/services/") {
+        if let Some(rest) = req.path.strip_prefix("/api/system/services/") {
             if let Some((svc, action)) = rest.split_once('/') {
                 if !svc.is_empty() && !action.is_empty() && !action.contains('/') {
                     return handle_system_service_action(svc, action, sysroot, &board, req_id);
                 }
             }
         }
-        if let Some(rest) = req.path.strip_prefix("/api/v2/lab/experiments/") {
+        if let Some(rest) = req.path.strip_prefix("/api/lab/experiments/") {
             if let Some(exp_id) = rest.strip_suffix("/abort") {
                 if !exp_id.is_empty() && !exp_id.contains('/') {
                     return handle_lab_experiment_abort(
@@ -1192,7 +1742,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                 }
             }
         }
-        if let Some(rest) = req.path.strip_prefix("/api/v2/tasks/") {
+        if let Some(rest) = req.path.strip_prefix("/api/tasks/") {
             if let Some(task_id) = rest.strip_suffix("/cancel") {
                 if !task_id.is_empty() && !task_id.contains('/') {
                     return handle_task_cancel(task_id, &shared.tx_state_dir, &board, req_id);
@@ -1202,33 +1752,31 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     }
 
     if req.method == "GET" {
-        if let Some(task_id) = req.path.strip_prefix("/api/v2/tasks/") {
+        if let Some(task_id) = req.path.strip_prefix("/api/tasks/") {
             if !task_id.is_empty() && !task_id.contains('/') {
                 return handle_task_get(task_id, &shared.tx_state_dir, &board, req_id);
             }
         }
     }
 
-    // 7. Full OpenAPI v2 deterministic static routes
+    // 7. Full deterministic static `/api/...` routes
     match (req.method.as_str(), req.path.as_str()) {
         // --- Overview & Capabilities & Blackbox/Flight ---
-        ("GET", "/api/v2/overview") | ("GET", "/api/v2/xray") => {
+        ("GET", "/api/overview") | ("GET", "/api/xray") => {
             HttpResponse::json(200, build_overview_payload_json(shared, sysroot, now_ms))
         }
-        ("GET", "/api/v2/overview/radar") => {
+        ("GET", "/api/overview/radar") => {
             HttpResponse::json(200, crate::live_hw::fetch_latency_radar_json(sysroot))
         }
-        ("GET", "/api/v2/overview/connections") => {
-            handle_overview_connections(req, sysroot, &board)
-        }
-        ("GET", "/api/v2/capabilities") => {
+        ("GET", "/api/overview/connections") => handle_overview_connections(req, sysroot, &board),
+        ("GET", "/api/capabilities") => {
             let mut w = JsonWriter::with_capacity(1024);
             board.write_json(&mut w);
             HttpResponse::json(200, w.into_string())
         }
-        ("GET", "/api/v2/blackbox/frames")
-        | ("GET", "/api/v2/flight/timeline")
-        | ("GET", "/api/v2/flight/window") => {
+        ("GET", "/api/blackbox/frames")
+        | ("GET", "/api/flight/timeline")
+        | ("GET", "/api/flight/window") => {
             let since_seq = req
                 .query_param("since_seq")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -1245,10 +1793,10 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                 .export_json(since_seq, limit);
             HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
         }
-        ("GET", "/api/v2/flight/events") => handle_flight_events(&shared.blackbox, &board),
-        ("POST", "/api/v2/blackbox/freeze")
-        | ("POST", "/api/v2/flight/freeze")
-        | ("POST", "/api/v2/flight/plan") => {
+        ("GET", "/api/flight/events") => handle_flight_events(&shared.blackbox, &board),
+        ("POST", "/api/blackbox/freeze")
+        | ("POST", "/api/flight/freeze")
+        | ("POST", "/api/flight/plan") => {
             let body_str = std::str::from_utf8(&req.body).unwrap_or("");
             let reason = extract_json_string(body_str, "reason")
                 .unwrap_or_else(|| "manual_freeze".to_string());
@@ -1266,7 +1814,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
-        ("GET", "/api/v2/blackbox/export") => {
+        ("GET", "/api/blackbox/export") => {
             if req.query_param("format") == Some("json") {
                 let raw = shared.blackbox.lock().unwrap().export_json(0, 1024);
                 HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
@@ -1277,13 +1825,13 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         }
 
         // --- Transactional Config & Artifacts (`zwrt-txcfg`) ---
-        ("GET", "/api/v2/tx/status") => {
+        ("GET", "/api/tx/status") => {
             handle_tx_status(&shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
-        ("POST", "/api/v2/tx/diff") | ("POST", "/api/v2/tx/preview") => {
+        ("POST", "/api/tx/diff") | ("POST", "/api/tx/preview") => {
             handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
         }
-        ("POST", "/api/v2/tx/commit") => handle_tx_commit(
+        ("POST", "/api/tx/commit") => handle_tx_commit(
             req,
             &shared.tx_state_dir,
             &shared.tx_config_path,
@@ -1291,331 +1839,331 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
             &board,
             req_id,
         ),
-        ("POST", "/api/v2/tx/confirm") => {
+        ("POST", "/api/tx/confirm") => {
             handle_tx_confirm(&shared.tx_state_dir, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/v2/tx/rollback") => {
+        ("POST", "/api/tx/rollback") => {
             handle_tx_rollback(req, &shared.tx_state_dir, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/v2/tx/recover") => handle_tx_recover(&shared.tx_state_dir, &board, req_id),
-        ("GET", "/api/v2/tx/drift") => {
+        ("POST", "/api/tx/recover") => handle_tx_recover(&shared.tx_state_dir, &board, req_id),
+        ("GET", "/api/tx/drift") => {
             handle_tx_drift(&shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
-        ("POST", "/api/v2/tx/drift-resolve") => {
+        ("POST", "/api/tx/drift-resolve") => {
             handle_tx_drift_resolve(req, &shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
-        ("GET", "/api/v2/tx/ledger") | ("GET", "/api/v2/tx/import-report") => {
+        ("GET", "/api/tx/ledger") | ("GET", "/api/tx/import-report") => {
             handle_tx_ledger(&shared.tx_state_dir, &shared.tx_config_path, &board)
         }
-        ("GET", "/api/v2/artifacts/ferrofile") | ("GET", "/api/v2/system/backup") => {
+        ("GET", "/api/artifacts/ferrofile") | ("GET", "/api/system/backup") => {
             handle_artifacts_export(false, &shared.tx_config_path, &board)
         }
-        ("GET", "/api/v2/system/backup/archive") => {
+        ("GET", "/api/system/backup/archive") => {
             crate::domains_ops::handle_system_backup_archive(&board, req_id)
         }
-        ("POST", "/api/v2/system/backup/restore") => {
+        ("POST", "/api/system/backup/restore") => {
             crate::domains_ops::handle_system_backup_restore(req, &board, req_id)
         }
-        ("GET", "/api/v2/artifacts/ferroprofile") => {
+        ("GET", "/api/artifacts/ferroprofile") => {
             handle_artifacts_export(true, &shared.tx_config_path, &board)
         }
-        ("POST", "/api/v2/artifacts/recovery")
-        | ("POST", "/api/v2/artifacts/migrate-plan")
-        | ("POST", "/api/v2/system/backup") => {
+        ("POST", "/api/artifacts/recovery")
+        | ("POST", "/api/artifacts/migrate-plan")
+        | ("POST", "/api/system/backup") => {
             handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
         }
 
         // --- M2 WAN (`zte-npu-ctl` + `zwrt-netd` + OpenWrt UCI) ---
-        ("GET", "/api/v2/wan/multiwan") | ("GET", "/api/v2/wan/lines") => {
+        ("GET", "/api/wan/multiwan") | ("GET", "/api/wan/lines") => {
             handle_wan_multiwan(sysroot, &board)
         }
-        ("POST", "/api/v2/wan/multiwan") => {
+        ("POST", "/api/wan/multiwan") => {
             handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("POST", "/api/v2/wan/flush") => handle_wan_flush(req, sysroot, &board, req_id),
-        ("POST", "/api/v2/wan/multiwan/redial") => {
+        ("POST", "/api/wan/flush") => handle_wan_flush(req, sysroot, &board, req_id),
+        ("POST", "/api/wan/multiwan/redial") => {
             handle_wan_multiwan_redial(req, sysroot, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wan/dial-log") => handle_wan_dial_log(req, sysroot, &board),
-        ("GET", "/api/v2/wan/mode") => crate::wan_mode::handle_wan_mode_get(sysroot, &board),
-        ("POST", "/api/v2/wan/mode") => {
+        ("GET", "/api/wan/dial-log") => handle_wan_dial_log(req, sysroot, &board),
+        ("GET", "/api/wan/mode") => crate::wan_mode::handle_wan_mode_get(sysroot, &board),
+        ("POST", "/api/wan/mode") => {
             crate::wan_mode::handle_wan_mode_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/wan/pon") => handle_wan_pon_get(sysroot, &shared.tx_state_dir, &board),
-        ("POST", "/api/v2/wan/pon") => {
+        ("GET", "/api/wan/pon") => handle_wan_pon_get(sysroot, &shared.tx_state_dir, &board),
+        ("POST", "/api/wan/pon") => {
             handle_wan_pon_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wan/interfaces") => handle_wan_interfaces_get(sysroot, &board),
-        ("POST", "/api/v2/wan/interfaces") => {
+        ("GET", "/api/wan/interfaces") => handle_wan_interfaces_get(sysroot, &board),
+        ("POST", "/api/wan/interfaces") => {
             handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wan/ipv6") => handle_wan_ipv6(sysroot, &board),
-        ("GET", "/api/v2/wan/iptv") => handle_wan_iptv_get(sysroot, &shared.tx_state_dir, &board),
-        ("POST", "/api/v2/wan/iptv") => {
+        ("GET", "/api/wan/ipv6") => handle_wan_ipv6(sysroot, &board),
+        ("GET", "/api/wan/iptv") => handle_wan_iptv_get(sysroot, &shared.tx_state_dir, &board),
+        ("POST", "/api/wan/iptv") => {
             handle_wan_iptv_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wan/tunnels") => handle_wan_tunnels(sysroot, &board),
+        ("GET", "/api/wan/tunnels") => handle_wan_tunnels(sysroot, &board),
 
         // --- M3 Clients ---
-        ("GET", "/api/v2/clients") | ("GET", "/api/v2/clients/list") => {
+        ("GET", "/api/clients") | ("GET", "/api/clients/list") => {
             handle_clients_list(sysroot, &shared.tx_state_dir, &shared.hw_slots, &board)
         }
-        ("GET", "/api/v2/clients/policy") => handle_clients_policy(sysroot, &board),
-        ("GET", "/api/v2/clients/groups") => handle_clients_groups(sysroot, &board),
+        ("GET", "/api/clients/policy") => handle_clients_policy(sysroot, &board),
+        ("GET", "/api/clients/groups") => handle_clients_groups(sysroot, &board),
 
         // --- M4 Traffic (32-Slot HW Rate Limits, QoS, Apps Override, Lowlat, Routing) ---
-        ("GET", "/api/v2/traffic/limits") => handle_traffic_limits_get(&shared.hw_slots, &board),
-        ("POST", "/api/v2/traffic/limits") => {
+        ("GET", "/api/traffic/limits") => handle_traffic_limits_get(&shared.hw_slots, &board),
+        ("POST", "/api/traffic/limits") => {
             handle_traffic_limits_set(req, &shared.hw_slots, &board, None, req_id)
         }
-        ("DELETE", "/api/v2/traffic/limits") => {
+        ("DELETE", "/api/traffic/limits") => {
             handle_traffic_limits_delete(req, &shared.hw_slots, req_id)
         }
-        ("GET", "/api/v2/traffic/routing") => {
+        ("GET", "/api/traffic/routing") => {
             let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
             handle_policy_metadata(gen, &board)
         }
-        ("POST", "/api/v2/traffic/routing") => {
+        ("POST", "/api/traffic/routing") => {
             handle_traffic_routing_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/traffic/qos") => {
+        ("GET", "/api/traffic/qos") => {
             handle_traffic_qos_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/traffic/qos") => {
+        ("POST", "/api/traffic/qos") => {
             handle_traffic_qos_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/traffic/apps") => {
+        ("GET", "/api/traffic/apps") => {
             handle_traffic_apps_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/traffic/apps/override") => {
+        ("POST", "/api/traffic/apps/override") => {
             handle_traffic_apps_override(req, &shared.tx_state_dir, &board, false, req_id)
         }
-        ("DELETE", "/api/v2/traffic/apps/override") => {
+        ("DELETE", "/api/traffic/apps/override") => {
             handle_traffic_apps_override(req, &shared.tx_state_dir, &board, true, req_id)
         }
-        ("GET", "/api/v2/traffic/lowlat") => handle_traffic_lowlat(sysroot, &board),
+        ("GET", "/api/traffic/lowlat") => handle_traffic_lowlat(sysroot, &board),
 
         // --- M5 Wireless & FTTR ---
-        ("GET", "/api/v2/wireless/radios") | ("GET", "/api/v2/wireless/wifi7") => {
+        ("GET", "/api/wireless/radios") | ("GET", "/api/wireless/wifi7") => {
             handle_wireless_radios_get(sysroot, &board)
         }
-        ("POST", "/api/v2/wireless/radios") | ("POST", "/api/v2/wireless/radios/reload") => {
+        ("POST", "/api/wireless/radios") | ("POST", "/api/wireless/radios/reload") => {
             handle_wireless_state_post("radios", req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wireless/ssids") => handle_wireless_ssids_get(sysroot, &board),
-        ("POST", "/api/v2/wireless/ssids") => {
+        ("GET", "/api/wireless/ssids") => handle_wireless_ssids_get(sysroot, &board),
+        ("POST", "/api/wireless/ssids") => {
             handle_wireless_state_post("ssids", req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wireless/mesh") => handle_wireless_mesh_get(sysroot, &board),
-        ("POST", "/api/v2/wireless/mesh") => {
+        ("GET", "/api/wireless/mesh") => handle_wireless_mesh_get(sysroot, &board),
+        ("POST", "/api/wireless/mesh") => {
             handle_wireless_state_post("mesh", req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wireless/roaming") | ("GET", "/api/v2/wireless/roam") => {
+        ("GET", "/api/wireless/roaming") | ("GET", "/api/wireless/roam") => {
             handle_wireless_roaming_get(sysroot, &board)
         }
-        ("POST", "/api/v2/wireless/roaming") => {
+        ("POST", "/api/wireless/roaming") => {
             handle_wireless_state_post("roaming", req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
-        ("GET", "/api/v2/wireless/fttr") => handle_fttr_status(sysroot, &board),
-        ("POST", "/api/v2/wireless/fttr/laser") => handle_fttr_laser_req(req, sysroot, &board, req_id),
+        ("GET", "/api/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
+        ("GET", "/api/wireless/fttr") => handle_fttr_status(sysroot, &board),
+        ("POST", "/api/wireless/fttr/laser") => handle_fttr_laser_req(req, sysroot, &board, req_id),
 
         // --- M6 Security & VPN ---
-        ("GET", "/api/v2/security/firewall") => {
+        ("GET", "/api/security/firewall") => {
             let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
             handle_security_firewall_get(sysroot, gen, &board)
         }
-        ("POST", "/api/v2/security/firewall") => {
+        ("POST", "/api/security/firewall") => {
             handle_security_firewall_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/security/nat") => {
+        ("GET", "/api/security/nat") => {
             handle_security_nat_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/security/nat") => {
+        ("POST", "/api/security/nat") => {
             handle_security_nat_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/security/rules") => {
+        ("GET", "/api/security/rules") => {
             handle_security_rules_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/security/rules") => {
+        ("POST", "/api/security/rules") => {
             handle_security_rules_mut(req, &shared.tx_state_dir, &board, false, req_id)
         }
-        ("DELETE", "/api/v2/security/rules") => {
+        ("DELETE", "/api/security/rules") => {
             handle_security_rules_mut(req, &shared.tx_state_dir, &board, true, req_id)
         }
-        ("GET", "/api/v2/security/ipsets") => handle_security_ipsets(sysroot, &board),
-        ("GET", "/api/v2/security/nftables") => {
+        ("GET", "/api/security/ipsets") => handle_security_ipsets(sysroot, &board),
+        ("GET", "/api/security/nftables") => {
             let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
             handle_security_nftables(sysroot, gen, &board)
         }
-        ("GET", "/api/v2/security/ipsec") | ("GET", "/api/v2/security/vpn") => {
+        ("GET", "/api/security/ipsec") | ("GET", "/api/security/vpn") => {
             handle_security_ipsec_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/security/ipsec") => {
+        ("POST", "/api/security/ipsec") => {
             handle_security_ipsec_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/security/ipsec-gw") => {
+        ("GET", "/api/security/ipsec-gw") => {
             crate::ipsec_gw::handle_security_ipsec_gw_get(sysroot, &board)
         }
-        ("POST", "/api/v2/security/ipsec-gw") => {
+        ("POST", "/api/security/ipsec-gw") => {
             crate::ipsec_gw::handle_security_ipsec_gw_post(req, sysroot, &board, req_id)
         }
-        ("POST", "/api/v2/security/vpn/pd0-reclaim") => {
+        ("POST", "/api/security/vpn/pd0-reclaim") => {
             handle_security_pd0_reclaim(&shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/security/wireguard") => {
+        ("GET", "/api/security/wireguard") => {
             crate::wireguard::handle_security_wireguard_get(sysroot, &board)
         }
-        ("POST", "/api/v2/security/wireguard") => {
+        ("POST", "/api/security/wireguard") => {
             crate::wireguard::handle_security_wireguard_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/security/ddnsto") => {
+        ("GET", "/api/security/ddnsto") => {
             crate::ddnsto::handle_security_ddnsto_get(sysroot, &board)
         }
-        ("POST", "/api/v2/security/ddnsto") => {
+        ("POST", "/api/security/ddnsto") => {
             crate::ddnsto::handle_security_ddnsto_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/security/ddnsto/logs") => {
+        ("GET", "/api/security/ddnsto/logs") => {
             crate::ddnsto::handle_security_ddnsto_logs(sysroot, &board)
         }
-        ("GET", "/api/v2/security/access") | ("GET", "/api/v2/security/ssh") => {
+        ("GET", "/api/security/access") | ("GET", "/api/security/ssh") => {
             handle_security_access_get(sysroot, &shared.auth, &board)
         }
-        ("POST", "/api/v2/security/access") | ("POST", "/api/v2/security/ssh") => {
+        ("POST", "/api/security/access") | ("POST", "/api/security/ssh") => {
             handle_security_access_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/security/sessions") => handle_security_sessions_get(
+        ("GET", "/api/security/sessions") => handle_security_sessions_get(
             &shared.auth,
             now_sec,
             session_opt.as_ref().map(|s| s.session_id.as_str()),
             &board,
         ),
-        ("GET", "/api/v2/security/upnp") | ("GET", "/api/v2/services/upnp") => {
+        ("GET", "/api/security/upnp") | ("GET", "/api/services/upnp") => {
             handle_upnp_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/services/upnp") => {
+        ("POST", "/api/services/upnp") => {
             handle_upnp_post(req, &shared.tx_state_dir, &board, req_id)
         }
 
         // --- M7 Services & Storage ---
-        ("GET", "/api/v2/services/lan") => handle_services_lan(sysroot, &board),
-        ("GET", "/api/v2/services/dhcp") => {
+        ("GET", "/api/services/lan") => handle_services_lan(sysroot, &board),
+        ("GET", "/api/services/dhcp") => {
             handle_services_dhcp_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/services/dhcp") => {
+        ("POST", "/api/services/dhcp") => {
             handle_services_dhcp_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/services/dns") => {
+        ("GET", "/api/services/dns") => {
             handle_services_dns_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/services/dns") => {
+        ("POST", "/api/services/dns") => {
             handle_services_dns_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/services/routes") => {
+        ("GET", "/api/services/routes") => {
             handle_services_routes_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/services/routes") => {
+        ("POST", "/api/services/routes") => {
             handle_services_routes_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/services/devices") | ("GET", "/api/v2/services/netports") => {
+        ("GET", "/api/services/devices") | ("GET", "/api/services/netports") => {
             handle_services_netports(sysroot, &board)
         }
-        ("GET", "/api/v2/services/ddns") | ("GET", "/api/v2/services/apps") => {
+        ("GET", "/api/services/ddns") | ("GET", "/api/services/apps") => {
             handle_services_ddns_get(sysroot, &board)
         }
-        ("POST", "/api/v2/services/ddns") => {
+        ("POST", "/api/services/ddns") => {
             handle_services_ddns_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/services/storage")
-        | ("GET", "/api/v2/storage/disks")
-        | ("GET", "/api/v2/storage/mounts")
-        | ("GET", "/api/v2/storage/cifs")
-        | ("GET", "/api/v2/storage/smart")
-        | ("GET", "/api/v2/storage/raid") => {
+        ("GET", "/api/services/storage")
+        | ("GET", "/api/storage/disks")
+        | ("GET", "/api/storage/mounts")
+        | ("GET", "/api/storage/cifs")
+        | ("GET", "/api/storage/smart")
+        | ("GET", "/api/storage/raid") => {
             crate::storage_ksmbd::handle_services_storage_get(sysroot, &board)
         }
-        ("POST", "/api/v2/services/storage") | ("POST", "/api/v2/storage/tasks") => {
+        ("POST", "/api/services/storage") | ("POST", "/api/storage/tasks") => {
             crate::storage_ksmbd::handle_services_storage_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/services/filetransfer") => {
+        ("GET", "/api/services/filetransfer") => {
             crate::storage_ksmbd::handle_services_filetransfer_get(req, sysroot, &board, req_id)
         }
-        ("POST", "/api/v2/services/filetransfer") => {
+        ("POST", "/api/services/filetransfer") => {
             crate::storage_ksmbd::handle_services_filetransfer_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/services/tools") | ("GET", "/api/v2/services/ttyd") => {
+        ("GET", "/api/services/tools") | ("GET", "/api/services/ttyd") => {
             handle_services_tools_get(sysroot, &shared.tx_state_dir, &board)
         }
-        ("POST", "/api/v2/services/tools")
-        | ("POST", "/api/v2/services/tools/run")
-        | ("POST", "/api/v2/services/wol") => {
+        ("POST", "/api/services/tools")
+        | ("POST", "/api/services/tools/run")
+        | ("POST", "/api/services/wol") => {
             handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/services/files") => handle_services_files(sysroot, &board),
+        ("GET", "/api/services/files") => handle_services_files(sysroot, &board),
 
         // --- M8 Ferro Lab (Statistical Non-AI Experiments & HW Diagnostics) ---
-        ("GET", "/api/v2/lab/ab")
-        | ("GET", "/api/v2/lab/experiments")
-        | ("GET", "/api/v2/lab/probe")
-        | ("GET", "/api/v2/lab/verdicts") => handle_lab_ab_get(&shared.tx_state_dir, &board),
-        ("POST", "/api/v2/lab/ab") | ("POST", "/api/v2/lab/probe/report") => {
+        ("GET", "/api/lab/ab")
+        | ("GET", "/api/lab/experiments")
+        | ("GET", "/api/lab/probe")
+        | ("GET", "/api/lab/verdicts") => handle_lab_ab_get(&shared.tx_state_dir, &board),
+        ("POST", "/api/lab/ab") | ("POST", "/api/lab/probe/report") => {
             handle_lab_ab_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/lab/hwdiag") => {
+        ("GET", "/api/lab/hwdiag") => {
             handle_lab_hwdiag(sysroot, &shared.hw_slots, &shared.snapshots, &board)
         }
 
         // --- M9 System Maintenance & Single-UBI OTA (`zte-ota`) ---
-        ("GET", "/api/v2/system/setup/audit") => handle_setup_audit(sysroot, &board),
-        ("POST", "/api/v2/system/setup/optimize") => {
+        ("GET", "/api/system/setup/audit") => handle_setup_audit(sysroot, &board),
+        ("POST", "/api/system/setup/optimize") => {
             handle_setup_optimize(req, sysroot, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/system/general")
-        | ("GET", "/api/v2/system/setup")
-        | ("GET", "/api/v2/system/resources")
-        | ("GET", "/api/v2/system/maintenance") => handle_system_general_get(sysroot, &board),
-        ("POST", "/api/v2/system/general") => {
+        ("GET", "/api/system/general")
+        | ("GET", "/api/system/setup")
+        | ("GET", "/api/system/resources")
+        | ("GET", "/api/system/maintenance") => handle_system_general_get(sysroot, &board),
+        ("POST", "/api/system/general") => {
             handle_system_general_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/system/services") => handle_system_services_get(sysroot, &board),
-        ("POST", "/api/v2/system/services") => {
+        ("GET", "/api/system/services") => handle_system_services_get(sysroot, &board),
+        ("POST", "/api/system/services") => {
             handle_system_general_post(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/system/cron") => handle_system_cron_get(sysroot, &board),
-        ("POST", "/api/v2/system/cron") => {
+        ("GET", "/api/system/cron") => handle_system_cron_get(sysroot, &board),
+        ("POST", "/api/system/cron") => {
             handle_system_cron_post(req, sysroot, &board, req_id)
         }
-        ("GET", "/api/v2/system/processes") => handle_system_processes(sysroot, &board),
-        ("POST", "/api/v2/system/processes") => {
+        ("GET", "/api/system/processes") => handle_system_processes(sysroot, &board),
+        ("POST", "/api/system/processes") => {
             handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/system/logs") => handle_system_logs(sysroot, false, &board),
-        ("POST", "/api/v2/system/logs") => {
+        ("GET", "/api/system/logs") => handle_system_logs(sysroot, false, &board),
+        ("POST", "/api/system/logs") => {
             handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/system/dmesg") => handle_system_logs(sysroot, true, &board),
-        ("GET", "/api/v2/system/packages")
-        | ("GET", "/api/v2/system/repos")
-        | ("GET", "/api/v2/system/compat")
-        | ("GET", "/api/v2/system/extensions") => {
+        ("GET", "/api/system/dmesg") => handle_system_logs(sysroot, true, &board),
+        ("GET", "/api/system/packages")
+        | ("GET", "/api/system/repos")
+        | ("GET", "/api/system/compat")
+        | ("GET", "/api/system/extensions") => {
             crate::pkg_mgr::handle_system_packages_get(sysroot, &board)
         }
-        ("POST", "/api/v2/system/packages") | ("POST", "/api/v2/system/extensions") => {
+        ("POST", "/api/system/packages") | ("POST", "/api/system/extensions") => {
             crate::pkg_mgr::handle_system_packages_post(req, sysroot, &board, req_id)
         }
-        ("POST", "/api/v2/system/reboot") => {
+        ("POST", "/api/system/reboot") => {
             handle_system_power_action("reboot", req, &board, req_id)
         }
-        ("POST", "/api/v2/system/factory-reset") => {
+        ("POST", "/api/system/factory-reset") => {
             handle_system_power_action("factory-reset", req, &board, req_id)
         }
-        ("GET", "/api/v2/system/ota") | ("GET", "/api/v2/ota/status") => {
+        ("GET", "/api/system/ota") | ("GET", "/api/ota/status") => {
             handle_ota_status_req(req, sysroot, &board)
         }
-        ("POST", "/api/v2/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
-        ("POST", "/api/v2/system/ota/upload") => handle_system_ota_upload(req, &board, req_id),
-        ("DELETE", "/api/v2/system/ota/upload") => handle_system_ota_upload_clear(req_id),
-        ("POST", "/api/v2/system/ota/flash") => handle_system_ota_flash(req, &board, req_id),
+        ("POST", "/api/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
+        ("POST", "/api/system/ota/upload") => handle_system_ota_upload(req, &board, req_id),
+        ("DELETE", "/api/system/ota/upload") => handle_system_ota_upload_clear(req_id),
+        ("POST", "/api/system/ota/flash") => handle_system_ota_flash(req, &board, req_id),
 
         _ => HttpResponse::error_json(404, "NOT_FOUND", "endpoint not registered", req_id),
     }
@@ -1691,7 +2239,7 @@ mod tests {
         // 2. Login and connect 1 SSE viewer -> immediately receives overview.delta & clients.delta!
         let login_body = "{\"username\":\"root\",\"password\":\"SsePushPass!\"}";
         let login_req = format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
             login_body.len(),
             login_body
         );
@@ -1717,7 +2265,7 @@ mod tests {
         let mut s = UnixStream::connect(&sock).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let req = format!(
-            "GET /api/v2/stream HTTP/1.1\r\nHost: 192.168.10.1\r\nAccept: text/event-stream\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/stream HTTP/1.1\r\nHost: 192.168.10.1\r\nAccept: text/event-stream\r\nCookie: {cookie}\r\n\r\n"
         );
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
@@ -1796,8 +2344,8 @@ mod tests {
             resp
         };
 
-        // 1. Unauthenticated /api/v2/auth/status & /api/v2/auth/session report password_empty: true
-        for ep in ["/api/v2/auth/status", "/api/v2/auth/session"] {
+        // 1. Unauthenticated /api/auth/status & /api/auth/session report password_empty: true
+        for ep in ["/api/auth/status", "/api/auth/session"] {
             let r = send(&format!("GET {ep} HTTP/1.1\r\nHost: 192.168.10.1\r\n\r\n"));
             assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
             assert!(r.contains(r#""password_empty":true"#), "{r}");
@@ -1808,7 +2356,7 @@ mod tests {
         // 2. Non-empty wrong password rejected even when shadow hash is empty
         let bad_body = r#"{"username":"root","password":"wrong"}"#;
         let bad_login = send(&format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
             bad_body.len(),
             bad_body
         ));
@@ -1817,7 +2365,7 @@ mod tests {
         // 3. Empty password login succeeds and returns password_empty: true + cookie + csrf
         let ok_body = r#"{"username":"root","password":""}"#;
         let ok_login = send(&format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
             ok_body.len(),
             ok_body
         ));
@@ -1838,18 +2386,18 @@ mod tests {
             .to_string();
         let csrf = extract_json_string(&ok_login, "csrf_token").unwrap();
 
-        // 4. POST /api/v2/auth/password without CSRF rejected (403)
+        // 4. POST /api/auth/password without CSRF rejected (403)
         let pw_body = r#"{"new_password":"FerroAdmin2026!","current_password":""}"#;
         let no_csrf = send(&format!(
-            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{}",
             pw_body.len(),
             pw_body
         ));
         assert!(no_csrf.starts_with("HTTP/1.1 403"), "{no_csrf}");
 
-        // 5. POST /api/v2/auth/password with CSRF succeeds, sets shadow hash, keeps session alive, never echoes password
+        // 5. POST /api/auth/password with CSRF succeeds, sets shadow hash, keeps session alive, never echoes password
         let set_pw = send(&format!(
-            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
             pw_body.len(),
             pw_body
         ));
@@ -1858,9 +2406,9 @@ mod tests {
         assert!(set_pw.contains(r#""password_empty":false"#), "{set_pw}");
         assert!(!set_pw.contains("FerroAdmin2026!"), "plaintext password echoed!");
 
-        // 6. Existing session still works for /api/v2/wan/dial-log & /api/v2/wan/multiwan/redial
+        // 6. Existing session still works for /api/wan/dial-log & /api/wan/multiwan/redial
         let dl = send(&format!(
-            "GET /api/v2/wan/dial-log HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/wan/dial-log HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(dl.starts_with("HTTP/1.1 200 OK"), "{dl}");
         assert!(dl.contains("[REDACTED]"), "{dl}");
@@ -1868,7 +2416,7 @@ mod tests {
 
         let rd_body = r#"{"logical_wan":"wan"}"#;
         let rd = send(&format!(
-            "POST /api/v2/wan/multiwan/redial HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/wan/multiwan/redial HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
             rd_body.len(),
             rd_body
         ));
@@ -1876,29 +2424,29 @@ mod tests {
         assert!(rd.contains(r#""redial_ok":true"#), "{rd}");
 
         let wm = send(&format!(
-            "GET /api/v2/wan/mode HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/wan/mode HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(wm.starts_with("HTTP/1.1 200 OK"), "{wm}");
         assert!(wm.contains(r#""mode":"router""#), "{wm}");
 
         let dd = send(&format!(
-            "GET /api/v2/security/ddnsto HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/security/ddnsto HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(dd.starts_with("HTTP/1.1 200 OK"), "{dd}");
         assert!(dd.contains(r#""installed":false"#), "{dd}");
 
         let igw = send(&format!(
-            "GET /api/v2/security/ipsec-gw HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/security/ipsec-gw HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
         ));
         assert!(igw.starts_with("HTTP/1.1 200 OK"), "{igw}");
         assert!(igw.contains(r#""installed":false"#), "{igw}");
 
         for ep in [
-            "/api/v2/services/storage",
-            "/api/v2/services/filetransfer",
-            "/api/v2/system/packages",
-            "/api/v2/system/extensions",
-            "/api/v2/security/wireguard",
+            "/api/services/storage",
+            "/api/services/filetransfer",
+            "/api/system/packages",
+            "/api/system/extensions",
+            "/api/security/wireguard",
         ] {
             let r = send(&format!(
                 "GET {ep} HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
@@ -1908,7 +2456,7 @@ mod tests {
 
         // 7. Old empty password login is now rejected; new password succeeds; subsequent password change requires current_password
         let empty_again = send(&format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
             ok_body.len(),
             ok_body
         ));
@@ -1916,7 +2464,7 @@ mod tests {
 
         let wrong_cur = r#"{"new_password":"NextPass2027!","current_password":"bad"}"#;
         let ch_bad = send(&format!(
-            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
             wrong_cur.len(),
             wrong_cur
         ));
@@ -1924,12 +2472,218 @@ mod tests {
 
         let new_login_body = r#"{"username":"root","password":"FerroAdmin2026!"}"#;
         let new_login = send(&format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
             new_login_body.len(),
             new_login_body
         ));
         assert!(new_login.starts_with("HTTP/1.1 200 OK"), "{new_login}");
         assert!(new_login.contains(r#""password_empty":false"#), "{new_login}");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_http_static_gz_traversal_guard_api_v2_compat_and_anti_spoof_xfp() {
+        use std::os::unix::fs::symlink;
+
+        let dir = PathBuf::from(format!("/tmp/fa4_tcp_http_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        let www = dir.join("www");
+        let ferro = www.join("ferro");
+        fs::create_dir_all(sys.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(sys.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(ferro.join("sub")).unwrap();
+        fs::write(sys.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(sys.join("proc/sys/kernel/random/boot_id"), "boot-tcp-test\n").unwrap();
+        fs::write(
+            sys.join("proc/meminfo"),
+            "MemTotal:        405504 kB\nMemAvailable:    256000 kB\n",
+        )
+        .unwrap();
+
+        // Static fixture + pre-compressed `.gz` + outside secret + symlinks
+        fs::write(ferro.join("index.html"), "<!doctype html><title>Ferro</title>").unwrap();
+        fs::write(ferro.join("main.js"), "console.log('plain');").unwrap();
+        let fake_gz: &[u8] = b"\x1f\x8b\x08\x00FAKE_PRECOMPRESSED_GZ";
+        fs::write(ferro.join("main.js.gz"), fake_gz).unwrap();
+        fs::write(ferro.join(".env"), "SECRET=1").unwrap();
+        fs::write(www.join("outside.txt"), "TOP_SECRET_OUTSIDE").unwrap();
+        symlink(www.join("outside.txt"), ferro.join("escape.txt")).unwrap();
+        fs::write(ferro.join("escape_gz.js"), "console.log('ok');").unwrap();
+        symlink(www.join("outside.txt"), ferro.join("escape_gz.js.gz")).unwrap();
+
+        let mut auth = AuthConfig::for_test_only("root", "TcpHttpPass!");
+        auth.secure_cookie = false; // simulates `--allow-http` on direct TCP :80
+
+        let sock = dir.join("apid.sock");
+        let cfg = ApidConfig {
+            socket_path: sock,
+            listen_http: Some("127.0.0.1:0".to_string()),
+            www_root: www.clone(),
+            sysroot: Some(sys),
+            auth,
+            blackbox_interval_ms: 100,
+            sse_heartbeat_ms: 500,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start tcp+uds server");
+        let tcp_addr = handle.tcp_local_addr().expect("tcp listener bound");
+
+        let send_tcp_bytes = |raw_req: &str| -> Vec<u8> {
+            let mut s = TcpStream::connect(tcp_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            resp
+        };
+        let send_tcp = |raw_req: &str| -> String {
+            String::from_utf8_lossy(&send_tcp_bytes(raw_req)).into_owned()
+        };
+
+        // 1. Redirects `/`, `/index.html`, `/ferro`, and query preservation
+        for path in ["/", "/index.html", "/ferro"] {
+            let r = send_tcp(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 302 Found"), "{path}: {r}");
+            assert!(r.contains("\r\nLocation: /ferro/\r\n"), "{path}: {r}");
+        }
+        let rq = send_tcp("GET /?tab=wan HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(rq.starts_with("HTTP/1.1 302 Found"), "{rq}");
+        assert!(rq.contains("\r\nLocation: /ferro/?tab=wan\r\n"), "{rq}");
+
+        // 2. `/ferro/` HTML + `.gz` zero-recompression negotiation + HEAD + 405
+        let idx = send_tcp("GET /ferro/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(idx.starts_with("HTTP/1.1 200 OK"), "{idx}");
+        assert!(idx.contains("Content-Type: text/html; charset=utf-8\r\n"), "{idx}");
+        assert!(idx.contains("Cache-Control: no-cache\r\n"), "{idx}");
+        assert!(idx.contains("<title>Ferro</title>"), "{idx}");
+
+        let js_gz = send_tcp_bytes(
+            "GET /ferro/main.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        );
+        let split_pos = js_gz.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let gz_head = std::str::from_utf8(&js_gz[..split_pos]).unwrap();
+        let gz_body = &js_gz[split_pos + 4..];
+        assert!(gz_head.starts_with("HTTP/1.1 200 OK"), "{gz_head}");
+        assert!(
+            gz_head.contains("Content-Type: application/javascript; charset=utf-8"),
+            "{gz_head}"
+        );
+        assert!(gz_head.contains("Content-Encoding: gzip"), "{gz_head}");
+        assert!(gz_head.contains("Vary: Accept-Encoding"), "{gz_head}");
+        assert_eq!(gz_body, fake_gz);
+
+        let js_plain = send_tcp(
+            "GET /ferro/main.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip;q=0\r\n\r\n",
+        );
+        assert!(js_plain.starts_with("HTTP/1.1 200 OK"), "{js_plain}");
+        assert!(!js_plain.contains("Content-Encoding: gzip"), "{js_plain}");
+        assert!(js_plain.ends_with("console.log('plain');"), "{js_plain}");
+
+        let js_head = send_tcp("HEAD /ferro/main.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(js_head.starts_with("HTTP/1.1 200 OK"), "{js_head}");
+        assert!(js_head.contains("Content-Length: 21\r\n"), "{js_head}");
+        assert!(js_head.ends_with("\r\n\r\n"), "HEAD must omit body: {js_head}");
+
+        let post_static = send_tcp("POST /ferro/main.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(post_static.starts_with("HTTP/1.1 405"), "{post_static}");
+
+        // 3. Traversal, encoded traversal, hidden files, directory, and symlink escapes rejected
+        let dir_req = send_tcp("GET /ferro/sub HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(dir_req.starts_with("HTTP/1.1 404"), "{dir_req}");
+
+        for bad_path in [
+            "/ferro/../outside.txt",
+            "/ferro/%2e%2e/outside.txt",
+            "/ferro/.env",
+            "/ferro/escape.txt",
+        ] {
+            let r = send_tcp(&format!("GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 403"), "{bad_path}: {r}");
+            assert!(!r.contains("TOP_SECRET"), "{bad_path} leaked content!");
+            assert!(!r.contains("SECRET=1"), "{bad_path} leaked hidden file!");
+        }
+        let gz_esc = send_tcp(
+            "GET /ferro/escape_gz.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n",
+        );
+        assert!(gz_esc.starts_with("HTTP/1.1 403"), "{gz_esc}");
+        assert!(!gz_esc.contains("TOP_SECRET"), "gzip symlink leaked content!");
+
+        // 4. Canonical `/api/healthz` AND legacy `/api/v2/healthz` both work over TCP
+        for ep in ["/api/healthz", "/api/v2/healthz"] {
+            let r = send_tcp(&format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "{ep}: {r}");
+            assert!(r.contains(r#""service":"ferro-apid""#), "{ep}: {r}");
+        }
+
+        // 5. Security Red Line #1: Direct TCP strips spoofed `X-Forwarded-Proto: https` &
+        //    `X-Forwarded-Host: evil.invalid` so login validates against real `Host` + `http`
+        //    and does NOT set `; Secure` on the session cookie!
+        let login_body = r#"{"username":"root","password":"TcpHttpPass!"}"#;
+        let login_resp = send_tcp(&format!(
+            "POST /api/auth/login HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Origin: http://127.0.0.1\r\n\
+             X-Forwarded-Proto: https\r\n\
+             X-Forwarded-Host: evil.invalid\r\n\
+             X-Forwarded-For: 1.2.3.4\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        assert!(login_resp.starts_with("HTTP/1.1 200 OK"), "{login_resp}");
+        let set_cookie_line = login_resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("Set-Cookie header");
+        assert!(
+            !set_cookie_line.contains("; Secure"),
+            "direct TCP must ignore spoofed X-Forwarded-Proto: https -> {set_cookie_line}"
+        );
+        let cookie = set_cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // 6. Legacy `/api/v2/stream` SSE works seamlessly over direct TCP
+        let mut sse_s = TcpStream::connect(tcp_addr).unwrap();
+        sse_s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sse_s
+            .write_all(
+                format!(
+                    "GET /api/v2/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nCookie: {cookie}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        sse_s.flush().unwrap();
+        let mut reader = BufReader::new(sse_s);
+        let mut saw_sse_hdr = false;
+        let mut saw_overview = false;
+        let mut line = String::new();
+        for _ in 0..30 {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.contains("text/event-stream") {
+                saw_sse_hdr = true;
+            }
+            if line.contains("event: overview.delta") {
+                saw_overview = true;
+                break;
+            }
+        }
+        assert!(saw_sse_hdr, "TCP SSE must return text/event-stream");
+        assert!(saw_overview, "TCP SSE must push bootstrap overview.delta");
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);

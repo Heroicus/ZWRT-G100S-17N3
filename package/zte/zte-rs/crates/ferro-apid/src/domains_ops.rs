@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Real sysroot-parameterized OpenWrt operations domain adapters for `ferro-apid`:
-//! - M6 Security & VPN (`/api/v2/security/*`, `/api/v2/services/upnp`)
-//! - M7 Services, Storage & Tasks (`/api/v2/services/*`, `/api/v2/storage/*`, `/api/v2/tasks/*`)
-//! - M8 Ferro Lab & Flight (`/api/v2/lab/*`, `/api/v2/flight/*`)
-//! - M9 System, Artifacts & Tx Ledger (`/api/v2/system/*`, `/api/v2/artifacts/*`, `/api/v2/tx/{ledger,import-report}`)
+//! - M6 Security & VPN (`/api/security/*`, `/api/services/upnp`)
+//! - M7 Services, Storage & Tasks (`/api/services/*`, `/api/storage/*`, `/api/tasks/*`)
+//! - M8 Ferro Lab & Flight (`/api/lab/*`, `/api/flight/*`)
+//! - M9 System, Artifacts & Tx Ledger (`/api/system/*`, `/api/artifacts/*`, `/api/tx/{ledger,import-report}`)
 //!
 //! Strict invariants:
 //! - Zero external crates, zero AI / zero MCP, zero hardcoded fake data
@@ -295,7 +295,7 @@ fn uci_add_section(pkg: &str, stype: &str) -> Result<String, String> {
 }
 
 // ============================================================================
-// M6 Security & VPN (`/api/v2/security/*`, `/api/v2/services/upnp`)
+// M6 Security & VPN (`/api/security/*`, `/api/services/upnp`)
 // ============================================================================
 
 fn is_valid_ipv4_or_cidr(s: &str) -> bool {
@@ -1096,7 +1096,7 @@ pub fn handle_security_nat_post(
         if let Err(e) = apply {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
-        // Keep TSV clean on live router so `GET /api/v2/security/nat` never duplicates UCI entries.
+        // Keep TSV clean on live router so `GET /api/security/nat` never duplicates UCI entries.
         let _ = save_tsv_rows(&path, &rows);
     } else {
         if action != "delete" {
@@ -1988,7 +1988,7 @@ pub fn handle_upnp_post(
 }
 
 // ============================================================================
-// M7 Services, Storage & Tasks (`/api/v2/services/*`, `/api/v2/storage/*`, `/api/v2/tasks/*`)
+// M7 Services, Storage & Tasks (`/api/services/*`, `/api/storage/*`, `/api/tasks/*`)
 // ============================================================================
 
 pub fn handle_services_dhcp_get(
@@ -2422,7 +2422,7 @@ pub fn handle_services_dhcp_post(
         if let Err(e) = apply {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
-        // Keep TSV clean on live hardware to prevent duplicate entries in `GET /api/v2/services/dhcp`.
+        // Keep TSV clean on live hardware to prevent duplicate entries in `GET /api/services/dhcp`.
         let _ = save_tsv_rows(&path, &rows);
     } else {
         if !is_delete {
@@ -3647,7 +3647,7 @@ pub fn handle_task_cancel(
 }
 
 // ============================================================================
-// M8 Ferro Lab & Flight (`/api/v2/lab/*`, `/api/v2/flight/*`)
+// M8 Ferro Lab & Flight (`/api/lab/*`, `/api/flight/*`)
 // ============================================================================
 
 pub fn handle_lab_ab_get(tx_state_dir: &Path, board: &BoardCapabilities) -> HttpResponse {
@@ -3834,7 +3834,7 @@ pub fn handle_flight_events(
 }
 
 // ============================================================================
-// M9 System, Artifacts & Tx Ledger (`/api/v2/system/*`, `/api/v2/artifacts/*`, `/api/v2/tx/*`)
+// M9 System, Artifacts & Tx Ledger (`/api/system/*`, `/api/artifacts/*`, `/api/tx/*`)
 // ============================================================================
 
 fn parse_meminfo_map(sysroot: Option<&Path>) -> BTreeMap<String, u64> {
@@ -4927,7 +4927,7 @@ pub fn handle_system_power_action(
 
 // ============================================================================
 // Manual Local Firmware Upload, `sysupgrade --test`, and Safe Flash
-// (`/api/v2/system/ota/upload`, `/api/v2/system/ota/flash`)
+// (`/api/system/ota/upload`, `/api/system/ota/flash`)
 // ============================================================================
 
 const OTA_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -5461,7 +5461,7 @@ fn ota_flash_impl(
     HttpResponse::json(200, w.into_string())
 }
 
-/// `POST /api/v2/system/ota/upload?offset=<n>&total=<n>&filename=<name>&final=<0|1>`
+/// `POST /api/system/ota/upload?offset=<n>&total=<n>&filename=<name>&final=<0|1>`
 pub fn handle_system_ota_upload(
     req: &HttpRequest,
     board: &BoardCapabilities,
@@ -5477,12 +5477,12 @@ pub fn handle_system_ota_upload(
     )
 }
 
-/// `DELETE /api/v2/system/ota/upload`
+/// `DELETE /api/system/ota/upload`
 pub fn handle_system_ota_upload_clear(request_id: &str) -> HttpResponse {
     ota_upload_clear_impl(request_id, Path::new("/tmp"))
 }
 
-/// `POST /api/v2/system/ota/flash`
+/// `POST /api/system/ota/flash`
 pub fn handle_system_ota_flash(
     req: &HttpRequest,
     board: &BoardCapabilities,
@@ -5501,7 +5501,7 @@ pub fn handle_system_ota_flash(
 
 // ============================================================================
 // Full OpenWrt `.tar.gz` System Backup & Upload Restore
-// (`GET /api/v2/system/backup/archive`, `POST /api/v2/system/backup/restore`)
+// (`GET /api/system/backup/archive`, `POST /api/system/backup/restore`)
 // ============================================================================
 
 const BACKUP_ARCHIVE_TMP_NAME: &str = "ferro-backup.tar.gz";
@@ -5804,7 +5804,7 @@ fn backup_restore_impl(
     HttpResponse::json(200, w.into_string())
 }
 
-/// `GET /api/v2/system/backup/archive`
+/// `GET /api/system/backup/archive`
 pub fn handle_system_backup_archive(
     _board: &BoardCapabilities,
     request_id: &str,
@@ -5812,7 +5812,7 @@ pub fn handle_system_backup_archive(
     backup_archive_impl(request_id, Path::new("/tmp"), run_live_sysupgrade_backup)
 }
 
-/// `POST /api/v2/system/backup/restore`
+/// `POST /api/system/backup/restore`
 pub fn handle_system_backup_restore(
     req: &HttpRequest,
     board: &BoardCapabilities,
@@ -5892,7 +5892,7 @@ mod tests {
 
         let board = BoardCapabilities::g100s_17n3();
 
-        // 1. Real `/etc/rc.d/S*<name>` detection for `GET /api/v2/system/services`
+        // 1. Real `/etc/rc.d/S*<name>` detection for `GET /api/system/services`
         fs::write(sysroot.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
         fs::write(sysroot.join("etc/init.d/dropbear"), "#!/bin/sh\n").unwrap();
         fs::write(sysroot.join("etc/rc.d/S19dnsmasq"), "").unwrap();
@@ -5904,7 +5904,7 @@ mod tests {
 
         // 2. Firewall defaults + zone edit + invalid policy rejection
         let fw_bad = handle_security_firewall_post(
-            &make_post("/api/v2/security/firewall", r#"{"input":"ALLOW"}"#),
+            &make_post("/api/security/firewall", r#"{"input":"ALLOW"}"#),
             &state,
             &board,
             "req-1",
@@ -5912,7 +5912,7 @@ mod tests {
         assert_eq!(fw_bad.status, 400);
         let fw_zone = handle_security_firewall_post(
             &make_post(
-                "/api/v2/security/firewall",
+                "/api/security/firewall",
                 r#"{"action":"edit_zone","zone":"wan","input":"DROP","masq":true}"#,
             ),
             &state,
@@ -5925,7 +5925,7 @@ mod tests {
         // 3. NAT add/edit/delete & Rules add/delete
         let nat_add = handle_security_nat_post(
             &make_post(
-                "/api/v2/security/nat",
+                "/api/security/nat",
                 r#"{"action":"add","name":"web","proto":"tcp","src_dport":"8443","dest_ip":"192.168.10.20","dest_port":"443"}"#,
             ),
             &state,
@@ -5934,7 +5934,7 @@ mod tests {
         );
         assert_eq!(nat_add.status, 200);
         let nat_del = handle_security_nat_post(
-            &make_post("/api/v2/security/nat", r#"{"action":"delete","name":"web"}"#),
+            &make_post("/api/security/nat", r#"{"action":"delete","name":"web"}"#),
             &state,
             &board,
             "req-4",
@@ -5944,7 +5944,7 @@ mod tests {
 
         let rule_add = handle_security_rules_mut(
             &make_post(
-                "/api/v2/security/rules",
+                "/api/security/rules",
                 r#"{"action":"add","name":"allow-wg","src":"wan","proto":"udp","dest_port":"51820","target":"ACCEPT"}"#,
             ),
             &state,
@@ -5957,7 +5957,7 @@ mod tests {
         // 4. DHCP static add/edit/delete + pool edit + invalid MAC rejection
         let dhcp_bad = handle_services_dhcp_post(
             &make_post(
-                "/api/v2/services/dhcp",
+                "/api/services/dhcp",
                 r#"{"action":"add_static","mac":"not-a-mac","ip":"192.168.10.50"}"#,
             ),
             &state,
@@ -5967,7 +5967,7 @@ mod tests {
         assert_eq!(dhcp_bad.status, 400);
         let dhcp_ok = handle_services_dhcp_post(
             &make_post(
-                "/api/v2/services/dhcp",
+                "/api/services/dhcp",
                 r#"{"action":"add_static","name":"nas","mac":"aa:bb:cc:dd:ee:01","ip":"192.168.10.50"}"#,
             ),
             &state,
@@ -5977,7 +5977,7 @@ mod tests {
         assert_eq!(dhcp_ok.status, 200);
         let dhcp_pool = handle_services_dhcp_post(
             &make_post(
-                "/api/v2/services/dhcp",
+                "/api/services/dhcp",
                 r#"{"action":"edit_pool","name":"lan","start":"100","limit":"150","leasetime":"12h"}"#,
             ),
             &state,
@@ -5989,7 +5989,7 @@ mod tests {
         // 5. DNS servers array + quoted cachesize + custom host
         let dns_set = handle_services_dns_post(
             &make_post(
-                "/api/v2/services/dns",
+                "/api/services/dns",
                 r#"{"cachesize":"8000","rebind_protection":true,"servers":["223.5.5.5","119.29.29.29"]}"#,
             ),
             &state,
@@ -5999,7 +5999,7 @@ mod tests {
         assert_eq!(dns_set.status, 200);
         let dns_host = handle_services_dns_post(
             &make_post(
-                "/api/v2/services/dns",
+                "/api/services/dns",
                 r#"{"action":"add_host","domain":"nas.lan","ip":"192.168.10.50"}"#,
             ),
             &state,
@@ -6011,7 +6011,7 @@ mod tests {
         // 6. Routes CIDR split + dual target/destination fields + DDNS dual services/entries
         let rt_add = handle_services_routes_post(
             &make_post(
-                "/api/v2/services/routes",
+                "/api/services/routes",
                 r#"{"action":"add_route","interface":"lan","target":"10.20.0.0/24","gateway":"192.168.10.2"}"#,
             ),
             &state,
@@ -6031,7 +6031,7 @@ mod tests {
 
         // 7. Access settings validation + SSH key add/delete + System general + Power action RESET
         let acc_bad = handle_security_access_post(
-            &make_post("/api/v2/security/access", r#"{"action":"save_settings","port":70000}"#),
+            &make_post("/api/security/access", r#"{"action":"save_settings","port":70000}"#),
             Some(&sysroot),
             &board,
             "req-12",
@@ -6039,7 +6039,7 @@ mod tests {
         assert_eq!(acc_bad.status, 400);
         let acc_ok = handle_security_access_post(
             &make_post(
-                "/api/v2/security/access",
+                "/api/security/access",
                 r#"{"action":"save_settings","port":2222,"password_auth":false,"redirect_https":true}"#,
             ),
             Some(&sysroot),
@@ -6050,7 +6050,7 @@ mod tests {
 
         let sys_ok = handle_system_general_post(
             &make_post(
-                "/api/v2/system/general",
+                "/api/system/general",
                 r#"{"hostname":"Ferro-G100S","timezone":"CST-8","zonename":"Asia/Shanghai"}"#,
             ),
             &state,
@@ -6061,7 +6061,7 @@ mod tests {
 
         let reset_ok = handle_system_power_action(
             "factory-reset",
-            &make_post("/api/v2/system/factory-reset", r#"{"confirm_phrase":"RESET"}"#),
+            &make_post("/api/system/factory-reset", r#"{"confirm_phrase":"RESET"}"#),
             &board,
             "req-15",
         );
@@ -6122,7 +6122,7 @@ mod tests {
         // Over 1200 MHz ceiling MUST fail with 400
         let over_max = handle_system_general_post(
             &make_post(
-                "/api/v2/system/general",
+                "/api/system/general",
                 r#"{"action":"set_cpufreq","governor":"performance","min_freq_khz":688128,"max_freq_khz":1300000}"#,
             ),
             &state,
@@ -6135,7 +6135,7 @@ mod tests {
         // min > max MUST fail with 400
         let bad_range = handle_system_general_post(
             &make_post(
-                "/api/v2/system/general",
+                "/api/system/general",
                 r#"{"action":"set_cpufreq","governor":"schedutil","min_freq_khz":1100000,"max_freq_khz":900000}"#,
             ),
             &state,
@@ -6147,7 +6147,7 @@ mod tests {
         // Unknown governor MUST fail with 400
         let bad_gov = handle_system_general_post(
             &make_post(
-                "/api/v2/system/general",
+                "/api/system/general",
                 r#"{"action":"set_cpufreq","governor":"turbo","min_freq_khz":500000,"max_freq_khz":1200000}"#,
             ),
             &state,
@@ -6159,7 +6159,7 @@ mod tests {
         // Valid request MUST succeed and return updated cpufreq snapshot
         let ok_resp = handle_system_general_post(
             &make_post(
-                "/api/v2/system/general",
+                "/api/system/general",
                 r#"{"action":"set_cpufreq","governor":"schedutil","min_freq_khz":500000,"max_freq_khz":1200000}"#,
             ),
             &state,
@@ -6190,8 +6190,8 @@ mod tests {
 
         let make_chunk = |query: &str, data: Vec<u8>| HttpRequest {
             method: "POST".to_string(),
-            target: format!("/api/v2/system/ota/upload?{query}"),
-            path: "/api/v2/system/ota/upload".to_string(),
+            target: format!("/api/system/ota/upload?{query}"),
+            path: "/api/system/ota/upload".to_string(),
             query: query.to_string(),
             headers: BTreeMap::new(),
             body: data,
@@ -6308,7 +6308,7 @@ mod tests {
         // 5. Flash rejects mismatched SHA-256 (409)
         let bad_sha = ota_flash_impl(
             &make_post(
-                "/api/v2/system/ota/flash",
+                "/api/system/ota/flash",
                 &format!(r#"{{"expected_sha256":"{}","keep_config":true}}"#, "0".repeat(64)),
             ),
             &board,
@@ -6322,7 +6322,7 @@ mod tests {
         // 6. Flash rejects when sysupgrade --test fails (anti-brick redline, 409)
         let bad_compat = ota_flash_impl(
             &make_post(
-                "/api/v2/system/ota/flash",
+                "/api/system/ota/flash",
                 &format!(r#"{{"expected_sha256":"{expected_sha}","keep_config":true}}"#),
             ),
             &board,
@@ -6337,7 +6337,7 @@ mod tests {
         // 7. Flash succeeds when SHA-256 & sysupgrade --test both pass
         let ok_flash = ota_flash_impl(
             &make_post(
-                "/api/v2/system/ota/flash",
+                "/api/system/ota/flash",
                 &format!(r#"{{"expected_sha256":"{expected_sha}","keep_config":false}}"#),
             ),
             &board,
@@ -6392,7 +6392,7 @@ mod tests {
         assert_eq!(power_action_shell_cmd("factory-reset", &ro_board), None);
         let ro_reset = handle_system_power_action(
             "factory-reset",
-            &make_post("/api/v2/system/factory-reset", r#"{"confirm_phrase":"RESET"}"#),
+            &make_post("/api/system/factory-reset", r#"{"confirm_phrase":"RESET"}"#),
             &ro_board,
             "rst-ro",
         );
@@ -6461,8 +6461,8 @@ mod tests {
         // 4. Reject non-gzip payload (400), empty payload (400), and read-only NAND board (403)
         let mk_restore = |bytes: Vec<u8>| HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/system/backup/restore".to_string(),
-            path: "/api/v2/system/backup/restore".to_string(),
+            target: "/api/system/backup/restore".to_string(),
+            path: "/api/system/backup/restore".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: bytes,
@@ -6546,11 +6546,11 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         let board = BoardCapabilities::g100s_17n3();
 
-        // 1. DMZ host (`GET/POST /api/v2/security/nat`)
+        // 1. DMZ host (`GET/POST /api/security/nat`)
         assert_eq!(
             handle_security_nat_post(
                 &make_post(
-                    "/api/v2/security/nat",
+                    "/api/security/nat",
                     r#"{"action":"set_dmz","enabled":true,"dest_ip":"not-an-ip"}"#,
                 ),
                 &state,
@@ -6562,7 +6562,7 @@ mod tests {
         );
         let dmz_ok = handle_security_nat_post(
             &make_post(
-                "/api/v2/security/nat",
+                "/api/security/nat",
                 r#"{"action":"set_dmz","enabled":true,"dest_ip":"192.168.10.88","src_zone":"wan"}"#,
             ),
             &state,
@@ -6577,7 +6577,7 @@ mod tests {
             "{nat_body}"
         );
 
-        // 2. Firewall SNAT (`GET/POST /api/v2/security/firewall`)
+        // 2. Firewall SNAT (`GET/POST /api/security/firewall`)
         fs::write(
             sysroot.join("etc/config/firewall"),
             "config defaults\n\toption input 'ACCEPT'\n\nconfig nat 'snat_lab'\n\toption name 'Lab SNAT'\n\toption src 'wan'\n\toption proto 'all'\n\toption src_ip '192.168.10.0/24'\n\toption target 'SNAT'\n\toption snat_ip '203.0.113.10'\n\toption snat_port '10000-20000'\n\toption enabled '1'\n",
@@ -6590,7 +6590,7 @@ mod tests {
         assert_eq!(
             handle_security_firewall_post(
                 &make_post(
-                    "/api/v2/security/firewall",
+                    "/api/security/firewall",
                     r#"{"action":"add_snat","name":"bad","src":"wan","target":"SNAT","snat_ip":"bad"}"#,
                 ),
                 &state,
@@ -6602,7 +6602,7 @@ mod tests {
         );
         let snat_add = handle_security_firewall_post(
             &make_post(
-                "/api/v2/security/firewall",
+                "/api/security/firewall",
                 r#"{"action":"add_snat","name":"office_snat","src":"wan","src_ip":"192.168.10.0/24","target":"SNAT","snat_ip":"198.51.100.7","snat_port":"20000-30000","enabled":true}"#,
             ),
             &state,
@@ -6613,7 +6613,7 @@ mod tests {
         assert!(resp_body(&snat_add).contains(r#""snat_count":1"#));
         let snat_del = handle_security_firewall_post(
             &make_post(
-                "/api/v2/security/firewall",
+                "/api/security/firewall",
                 r#"{"action":"del_snat","name":"office_snat"}"#,
             ),
             &state,
@@ -6623,7 +6623,7 @@ mod tests {
         assert_eq!(snat_del.status, 200);
         assert!(resp_body(&snat_del).contains(r#""snat_count":0"#));
 
-        // 3. IPv6 static routes `route6` (`GET/POST /api/v2/services/routes` + `GET /api/v2/services/lan`)
+        // 3. IPv6 static routes `route6` (`GET/POST /api/services/routes` + `GET /api/services/lan`)
         fs::write(
             sysroot.join("etc/config/network"),
             "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n\nconfig route6 'r6_uci'\n\toption interface 'lan'\n\toption target '2001:db8:1::/64'\n\toption gateway 'fe80::1'\n\toption metric '50'\n",
@@ -6632,7 +6632,7 @@ mod tests {
         assert_eq!(
             handle_services_routes_post(
                 &make_post(
-                    "/api/v2/services/routes",
+                    "/api/services/routes",
                     r#"{"action":"add_route6","interface":"lan","target":"not-v6"}"#,
                 ),
                 &state,
@@ -6644,7 +6644,7 @@ mod tests {
         );
         let r6_add = handle_services_routes_post(
             &make_post(
-                "/api/v2/services/routes",
+                "/api/services/routes",
                 r#"{"action":"add_route6","interface":"lan","target":"2001:db8:2::/64","gateway":"fe80::2","metric":100}"#,
             ),
             &state,
@@ -6661,7 +6661,7 @@ mod tests {
         assert!(lan_get.contains("2001:db8:1::/64"), "{lan_get}");
         let r6_del = handle_services_routes_post(
             &make_post(
-                "/api/v2/services/routes",
+                "/api/services/routes",
                 r#"{"action":"delete_route6","target":"2001:db8:2::/64"}"#,
             ),
             &state,
@@ -6671,7 +6671,7 @@ mod tests {
         assert_eq!(r6_del.status, 200);
         assert!(resp_body(&r6_del).contains(r#""staged_count":0"#));
 
-        // 4. DHCPv6 / RA / NDP fine-grained options (`GET/POST /api/v2/services/dhcp`)
+        // 4. DHCPv6 / RA / NDP fine-grained options (`GET/POST /api/services/dhcp`)
         fs::write(
             sysroot.join("etc/config/dhcp"),
             "config dhcp 'lan'\n\toption interface 'lan'\n\toption dhcpv6 'server'\n\toption ra 'server'\n\toption ra_slaac '1'\n\tlist ra_flags 'managed-config'\n\toption ndp 'disabled'\n\toption ra_default '0'\n",
@@ -6680,7 +6680,7 @@ mod tests {
         assert_eq!(
             handle_services_dhcp_post(
                 &make_post(
-                    "/api/v2/services/dhcp",
+                    "/api/services/dhcp",
                     r#"{"action":"edit_pool","name":"lan","ndp":"bogus"}"#,
                 ),
                 &state,
@@ -6692,7 +6692,7 @@ mod tests {
         );
         let dhcp_edit = handle_services_dhcp_post(
             &make_post(
-                "/api/v2/services/dhcp",
+                "/api/services/dhcp",
                 r#"{"action":"edit_pool","name":"lan","ra_slaac":false,"ra_flags":["managed-config","other-config"],"ndp":"hybrid","ra_default":"1"}"#,
             ),
             &state,

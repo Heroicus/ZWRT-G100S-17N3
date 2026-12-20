@@ -44,7 +44,7 @@ export async function renderIptvTab(ctx) {
   async function paint() {
     let iptv;
     try {
-      iptv = await ctx.api.get('/api/v2/wan/iptv');
+      iptv = await ctx.api.get('/api/wan/iptv');
     } catch (err) {
       clearEl(wrap);
       wrap.appendChild(renderErrorBox('无法读取 IPTV 配置', err));
@@ -253,7 +253,7 @@ export async function renderIptvTab(ctx) {
 
           saveBtn.disabled = true;
           try {
-            await ctx.api.post('/api/v2/wan/iptv', payload);
+            await ctx.api.post('/api/wan/iptv', payload);
             ctx.store.toast('IPTV 设置已保存', 'ok');
             await paint();
           } catch (err) {

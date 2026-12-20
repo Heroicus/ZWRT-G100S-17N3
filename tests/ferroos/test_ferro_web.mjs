@@ -141,7 +141,7 @@ test('api client enforces CSRF, forbids query tokens, and blocks writes in repla
     store,
     fetchImpl: async (url, init) => {
       seenHeaders = init.headers;
-      if (url === '/api/v2/traffic/limits') {
+      if (url === '/api/traffic/limits') {
         return {
           ok: false,
           status: 409,
@@ -166,12 +166,12 @@ test('api client enforces CSRF, forbids query tokens, and blocks writes in repla
   api.setCsrf('csrf-test-token-0123456789abcdef0123456789');
 
   await assert.rejects(
-    () => api.get('/api/v2/stream?token=leaked'),
+    () => api.get('/api/stream?token=leaked'),
     (err) => err instanceof ApiError && err.status === 401 && err.code === 'UNAUTHORIZED'
   );
 
   await assert.rejects(
-    () => api.post('/api/v2/traffic/limits', { mac: 'AA:BB:CC:DD:EE:FF', upload_bit_s: 1000000, download_bit_s: 2000000 }),
+    () => api.post('/api/traffic/limits', { mac: 'AA:BB:CC:DD:EE:FF', upload_bit_s: 1000000, download_bit_s: 2000000 }),
     (err) => err instanceof ApiError && err.isSlotExhausted() && err.details.max === 32
   );
   assert.equal(seenHeaders['X-Ferro-CSRF'], 'csrf-test-token-0123456789abcdef0123456789');
@@ -180,11 +180,11 @@ test('api client enforces CSRF, forbids query tokens, and blocks writes in repla
   store.enterReplay({ seq: 42, ts_sec: 1700000000 });
   assert.equal(api.isReplayMode(), true);
   await assert.rejects(
-    () => api.post('/api/v2/tx/commit', {}),
+    () => api.post('/api/tx/commit', {}),
     (err) => err instanceof ApiError && err.isReplayReadOnly() && err.status === 409
   );
   // Read queries still succeed in replay mode with X-Ferro-View-Mode: replay
-  const okRead = await api.get('/api/v2/overview');
+  const okRead = await api.get('/api/overview');
   assert.equal(okRead.ok, true);
   assert.equal(seenHeaders['X-Ferro-View-Mode'], 'replay');
 });
@@ -213,7 +213,7 @@ test('SSE client connects cookie-only and handles auth.revoked, tx.state, blackb
   });
 
   sse.connect('snapshot,tx,blackbox');
-  assert.ok(capturedUrl.startsWith('/api/v2/stream'));
+  assert.ok(capturedUrl.startsWith('/api/stream'));
   assert.ok(!capturedUrl.includes('token='));
 
   listeners.get('tx.state')({ lastEventId: '5', data: JSON.stringify({ state: 'Pending', head_gen: 1, pending_gen: 2, deadline_remaining_s: 45 }) });
@@ -246,14 +246,14 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
     const api = {
       isReplayMode: () => store.getState().viewMode === 'replay',
       get: async (url) => {
-        if (url.startsWith('/api/v2/overview')) return store.getState().overview;
-        if (url.startsWith('/api/v2/blackbox/frames')) {
+        if (url.startsWith('/api/overview')) return store.getState().overview;
+        if (url.startsWith('/api/blackbox/frames')) {
           return { frames: [{ seq: 10, ts_sec: 1700000100, cpu_softirq_pct: 2.4, mem_avail_kb: 266240, conntrack_complete: true, ct_total: 40, ct_hw_offload: 0, zcam_used: 0, optical_rx_dbm: null }] };
         }
-        if (url.startsWith('/api/v2/clients/list')) {
+        if (url.startsWith('/api/clients/list')) {
           return { clients: [{ mac: 'AA:BB:CC:11:22:33', hostname: 'Workstation', ip: '192.168.100.12', access: 'MLO', rx_bit_s: 12000000, tx_bit_s: 3000000, online: true }] };
         }
-        if (url.startsWith('/api/v2/traffic/limits')) {
+        if (url.startsWith('/api/traffic/limits')) {
           return { used: 1, max: 32, online: 1, offline: 0, programmed: 1, entries: [{ mac: 'AA:BB:CC:11:22:33', download_bit_s: 100000000, upload_bit_s: 50000000, state: 'hw_programmed' }] };
         }
         return {};
@@ -302,7 +302,7 @@ test('ferro-web core sources have zero AI/MCP artifacts and zero external CDN/fo
     /\bAnthropic\b/i,
     /\bChatGPT\b/i,
     /智能体|大模型/,
-    /\/api\/v2\/mcp/i,
+    /\/api\/mcp/i,
     /\bMcpHandler\b/,
     /\bMCP_TOOLS\b/,
   ];

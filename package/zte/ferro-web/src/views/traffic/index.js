@@ -277,7 +277,7 @@ function parsePbrRule(raw) {
 // ── Tab 1: 智能 QoS ───────────────────────────────────────────────────────
 
 async function renderQosTab(ctx, reload, readOnly = false) {
-  const data = await ctx.api.get('/api/v2/traffic/qos');
+  const data = await ctx.api.get('/api/traffic/qos');
   const { upMbps, downMbps } = resolveBandwidthMbps(data);
   const sqmLive = data.sqm_live || {};
   const ar = sqmLive.autorate || {};
@@ -338,7 +338,7 @@ async function renderQosTab(ctx, reload, readOnly = false) {
       activeScenarioId = sc.id;
       scenarioDesc.textContent = sc.desc;
 
-      await ctx.api.post('/api/v2/traffic/qos', {
+      await ctx.api.post('/api/traffic/qos', {
         enabled: sc.enabled,
         profile: sc.id,
         upload_bit_s: Math.round(curUp * 1_000_000),
@@ -421,7 +421,7 @@ async function renderQosTab(ctx, reload, readOnly = false) {
         }
         saveBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/traffic/qos', {
+          await ctx.api.post('/api/traffic/qos', {
             enabled: enChk.checked,
             profile: activeScenarioId,
             upload_bit_s: Math.round(upVal * 1_000_000),
@@ -735,7 +735,7 @@ function openAppOverrideModal(ctx, { app, existing, detectedApps, onDone }) {
       const downMbps = Math.max(0, Number(downIn.value || 0));
       submitBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/traffic/apps/override', {
+        await ctx.api.post('/api/traffic/apps/override', {
           app_id: targetId,
           action,
           queue: queueSel.value,
@@ -761,7 +761,7 @@ function openAppOverrideModal(ctx, { app, existing, detectedApps, onDone }) {
       class: 'btn btn-danger',
       onClick: async () => {
         try {
-          await ctx.api.post('/api/v2/traffic/apps/override', { app_id: existing.app_id, action: 'clear' });
+          await ctx.api.post('/api/traffic/apps/override', { app_id: existing.app_id, action: 'clear' });
           ctx.store.closeModal();
           ctx.store.toast(`已恢复「${existing.app_id}」默认策略`, 'ok');
           if (onDone) await onDone();
@@ -778,7 +778,7 @@ function openAppOverrideModal(ctx, { app, existing, detectedApps, onDone }) {
 }
 
 async function renderAppsTab(ctx, reload, readOnly = false) {
-  const data = await ctx.api.get('/api/v2/traffic/apps');
+  const data = await ctx.api.get('/api/traffic/apps');
   const apps = aggregateAppHits(data.sqm_live, data.apps);
   const overrides = Array.isArray(data.overrides) ? data.overrides : [];
 
@@ -970,7 +970,7 @@ async function renderAppsTab(ctx, reload, readOnly = false) {
             disabled: readOnly,
             onClick: async () => {
               try {
-                await ctx.api.post('/api/v2/traffic/apps/override', { app_id: r.app_id, action: 'clear' });
+                await ctx.api.post('/api/traffic/apps/override', { app_id: r.app_id, action: 'clear' });
                 ctx.store.toast(`已删除「${r.app_id}」自定义规则`, 'ok');
                 await reload();
               } catch (err) {
@@ -1180,7 +1180,7 @@ function openLimitRuleModal(ctx, { mode, entry, clients, limitedMacs, onDone }) 
       }
       submitBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/traffic/limits', {
+        await ctx.api.post('/api/traffic/limits', {
           mac,
           upload_bit_s: Math.round(upMbps * 1_000_000),
           download_bit_s: Math.round(downMbps * 1_000_000),
@@ -1211,8 +1211,8 @@ function openLimitRuleModal(ctx, { mode, entry, clients, limitedMacs, onDone }) 
 
 async function renderLimitsTab(ctx, reload, readOnly = false) {
   const [data, cliRes] = await Promise.all([
-    ctx.api.get('/api/v2/traffic/limits'),
-    ctx.api.get('/api/v2/clients/list').catch(() => ({ clients: [] })),
+    ctx.api.get('/api/traffic/limits'),
+    ctx.api.get('/api/clients/list').catch(() => ({ clients: [] })),
   ]);
 
   const entries = data.entries || data.slots || [];
@@ -1312,7 +1312,7 @@ async function renderLimitsTab(ctx, reload, readOnly = false) {
                 onClick: async () => {
                   const cleanMac = normalizeMac(r.mac) || cleanField(r.mac);
                   try {
-                    await ctx.api.del(`/api/v2/traffic/limits?mac=${cleanMac}`, { mac: cleanMac });
+                    await ctx.api.del(`/api/traffic/limits?mac=${cleanMac}`, { mac: cleanMac });
                     ctx.store.toast('已移除终端硬件限速', 'ok');
                     await reload();
                   } catch (err) {
@@ -1370,7 +1370,7 @@ function openRoutingRuleModal(ctx, wanOptions, existingRules, onDone) {
       const matchExpr = src && dst ? `${src} -> ${dst}` : (src ? `src:${src}` : dst);
       submitBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/traffic/routing', {
+        await ctx.api.post('/api/traffic/routing', {
           name,
           src,
           dst,
@@ -1404,9 +1404,9 @@ function openRoutingRuleModal(ctx, wanOptions, existingRules, onDone) {
 
 async function renderRoutingTab(ctx, reload, readOnly = false) {
   const [data, mwRes, ifRes] = await Promise.all([
-    ctx.api.get('/api/v2/traffic/routing'),
-    ctx.api.get('/api/v2/wan/multiwan').catch(() => ({ lines: [] })),
-    ctx.api.get('/api/v2/wan/interfaces').catch(() => ({ interfaces: [] })),
+    ctx.api.get('/api/traffic/routing'),
+    ctx.api.get('/api/wan/multiwan').catch(() => ({ lines: [] })),
+    ctx.api.get('/api/wan/interfaces').catch(() => ({ interfaces: [] })),
   ]);
 
   const wanMap = new Map();
@@ -1488,7 +1488,7 @@ async function renderRoutingTab(ctx, reload, readOnly = false) {
               disabled: readOnly,
               onClick: async () => {
                 try {
-                  await ctx.api.del(`/api/v2/traffic/routing?name=${encodeURIComponent(r.name)}`, { name: r.name });
+                  await ctx.api.del(`/api/traffic/routing?name=${encodeURIComponent(r.name)}`, { name: r.name });
                 } catch (err) {
                   if (err?.status !== 404 && err?.status !== 405) {
                     ctx.store.toast(`删除失败：${err?.message || err}`, 'danger');

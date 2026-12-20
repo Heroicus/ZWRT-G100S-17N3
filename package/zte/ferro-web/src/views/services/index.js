@@ -92,10 +92,27 @@ function field(label, control, hint) {
   );
 }
 
+function modalFooter(ctx, primaryBtn) {
+  return h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), primaryBtn);
+}
+
+function switchRow(title, subtitle, chk) {
+  return h(
+    'div',
+    { class: 'switch-row' },
+    h(
+      'div',
+      null,
+      h('div', { style: { fontWeight: 600 } }, title),
+      subtitle ? h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, subtitle) : null
+    ),
+    chk
+  );
+}
+
 function openConfirmModal(ctx, title, message, confirmLabel, onConfirm) {
   if (!guardWrite(ctx)) return;
   const confirmBtn = h('button', { type: 'button', class: 'btn btn-danger' }, confirmLabel || '确认删除');
-  const cancelBtn = h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消');
   confirmBtn.addEventListener('click', async () => {
     confirmBtn.disabled = true;
     try {
@@ -109,7 +126,7 @@ function openConfirmModal(ctx, title, message, confirmLabel, onConfirm) {
   ctx.store.openModal(
     title,
     renderAlert('warn', '请确认操作', message),
-    h('div', { class: 'row' }, cancelBtn, confirmBtn)
+    modalFooter(ctx, confirmBtn)
   );
 }
 
@@ -188,7 +205,7 @@ function cardHeadRow(titleText, rightNode) {
 // Tab 1: DHCP & Neighbors
 // ============================================================================
 async function renderDhcpTab(ctx, reload) {
-  const data = await ctx.api.get('/api/v2/services/dhcp');
+  const data = await ctx.api.get('/api/services/dhcp');
   const pools = data.pools || [];
   const leases = data.leases || [];
   const statics = data.static_leases || [];
@@ -235,7 +252,7 @@ async function renderDhcpTab(ctx, reload) {
       if (flagMChk.checked) ra_flags.push('managed-config');
       if (flagOChk.checked) ra_flags.push('other-config');
       try {
-        await ctx.api.post('/api/v2/services/dhcp', {
+        await ctx.api.post('/api/services/dhcp', {
           action: 'edit_pool',
           name: pool.name || pool.interface,
           interface: pool.interface || pool.name,
@@ -273,56 +290,16 @@ async function renderDhcpTab(ctx, reload) {
         field('NDP 代理 (ndp)', ndpSel),
         field('RA 默认路由策略 (ra_default)', raDefSel)
       ),
-      h(
-        'div',
-        { class: 'switch-row' },
-        h(
-          'div',
-          null,
-          h('div', { style: { fontWeight: 600 } }, '启用 SLAAC 无状态地址分配 (ra_slaac)'),
-          h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '允许 Android / iOS 等终端通过 RA 前缀自动生成 IPv6 地址')
-        ),
-        slaacChk
-      ),
-      h(
-        'div',
-        { class: 'switch-row' },
-        h(
-          'div',
-          null,
-          h('div', { style: { fontWeight: 600 } }, 'RA 标志：有状态地址分配 (managed-config)'),
-          h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '设置 M 标志，指示终端向 DHCPv6 服务器请求地址')
-        ),
-        flagMChk
-      ),
-      h(
-        'div',
-        { class: 'switch-row' },
-        h(
-          'div',
-          null,
-          h('div', { style: { fontWeight: 600 } }, 'RA 标志：下发 DNS 等配置 (other-config)'),
-          h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '设置 O 标志，指示终端向 DHCPv6 获取 DNS 等辅助配置')
-        ),
-        flagOChk
-      ),
-      h(
-        'div',
-        { class: 'switch-row' },
-        h(
-          'div',
-          null,
-          h('div', { style: { fontWeight: 600 } }, '启用此接口 DHCP 服务'),
-          h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '关闭后路由器不再向该接口分配 IP 地址')
-        ),
-        enabledChk
-      )
+      switchRow('启用 SLAAC 无状态地址分配 (ra_slaac)', '允许 Android / iOS 等终端通过 RA 前缀自动生成 IPv6 地址', slaacChk),
+      switchRow('RA 标志：有状态地址分配 (managed-config)', '设置 M 标志，指示终端向 DHCPv6 服务器请求地址', flagMChk),
+      switchRow('RA 标志：下发 DNS 等配置 (other-config)', '设置 O 标志，指示终端向 DHCPv6 获取 DNS 等辅助配置', flagOChk),
+      switchRow('启用此接口 DHCP 服务', '关闭后路由器不再向该接口分配 IP 地址', enabledChk)
     );
 
     ctx.store.openModal(
       `编辑 DHCP / IPv6 地址池 — ${pool.interface || pool.name}`,
       body,
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -376,7 +353,7 @@ async function renderDhcpTab(ctx, reload) {
       }
       saveBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/services/dhcp', {
+        await ctx.api.post('/api/services/dhcp', {
           action: isEdit ? 'edit_static' : 'add_static',
           name,
           mac,
@@ -410,7 +387,7 @@ async function renderDhcpTab(ctx, reload) {
     ctx.store.openModal(
       isEdit ? `编辑静态 IP 绑定 — ${existing.name || existing.ip}` : '新增静态 IP 绑定',
       body,
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -419,7 +396,7 @@ async function renderDhcpTab(ctx, reload) {
     const btn = ev?.currentTarget;
     if (btn) btn.disabled = true;
     try {
-      await ctx.api.post('/api/v2/services/dhcp', {
+      await ctx.api.post('/api/services/dhcp', {
         action: 'add_static',
         name: lease.hostname || `host-${String(lease.ip || '').split('.').pop() || 'dev'}`,
         mac: String(lease.mac || '').toUpperCase(),
@@ -576,7 +553,7 @@ async function renderDhcpTab(ctx, reload) {
                       `确定删除设备「${r.name || r.mac}」(${r.ip}) 的静态 IP 绑定吗？`,
                       '确认删除',
                       async () => {
-                        await ctx.api.post('/api/v2/services/dhcp', {
+                        await ctx.api.post('/api/services/dhcp', {
                           action: 'delete_static',
                           mac: r.mac,
                           ip: r.ip,
@@ -638,7 +615,7 @@ async function renderDhcpTab(ctx, reload) {
 // Tab 2: DNS Settings & Custom Hosts
 // ============================================================================
 async function renderDnsTab(ctx, reload) {
-  const data = await ctx.api.get('/api/v2/services/dns');
+  const data = await ctx.api.get('/api/services/dns');
   const hosts = data.hosts || data.custom_hosts || data.domains || [];
   let servers = Array.isArray(data.servers) ? [...data.servers] : [];
 
@@ -713,7 +690,7 @@ async function renderDnsTab(ctx, reload) {
         }
         saveBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/services/dns', {
+          await ctx.api.post('/api/services/dns', {
             action: 'update_dns',
             cachesize: String(cacheIn.value || '8000'),
             rebind_protection: rebindChk.checked,
@@ -758,17 +735,7 @@ async function renderDnsTab(ctx, reload) {
       )
     ),
     h('div', { class: 'form-grid' }, field('DNS 缓存条目数', cacheIn, '建议 1500 ~ 10000')),
-    h(
-      'div',
-      { class: 'switch-row' },
-      h(
-        'div',
-        null,
-        h('div', { style: { fontWeight: 600 } }, '防 DNS 重绑定保护'),
-        h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '丢弃指向内网私有地址的异常上游解析，防止内网重绑定攻击')
-      ),
-      rebindChk
-    ),
+    switchRow('防 DNS 重绑定保护', '丢弃指向内网私有地址的异常上游解析，防止内网重绑定攻击', rebindChk),
     h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, saveBtn)
   );
 
@@ -789,9 +756,9 @@ async function renderDnsTab(ctx, reload) {
       submitBtn.disabled = true;
       try {
         if (isEdit && existing.domain && existing.domain !== domain) {
-          await ctx.api.post('/api/v2/services/dns', { action: 'delete_host', domain: existing.domain, ip: existing.ip });
+          await ctx.api.post('/api/services/dns', { action: 'delete_host', domain: existing.domain, ip: existing.ip });
         }
-        await ctx.api.post('/api/v2/services/dns', { action: 'add_host', domain, ip });
+        await ctx.api.post('/api/services/dns', { action: 'add_host', domain, ip });
         ctx.store.closeModal();
         notify(ctx, `域名解析 ${domain} → ${ip} 已生效`, 'ok');
         await reload();
@@ -809,7 +776,7 @@ async function renderDnsTab(ctx, reload) {
         field('域名', domainIn, '局域网客户端解析此域名时直接返回下方 IP'),
         field('目标 IP 地址', ipIn, '支持 IPv4 (A) 或 IPv6 (AAAA)')
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), submitBtn)
+      modalFooter(ctx, submitBtn)
     );
   }
 
@@ -853,7 +820,7 @@ async function renderDnsTab(ctx, reload) {
                       `确定删除域名「${r.domain || r.name}」(${r.ip}) 的解析记录吗？`,
                       '确认删除',
                       async () => {
-                        await ctx.api.post('/api/v2/services/dns', {
+                        await ctx.api.post('/api/services/dns', {
                           action: 'delete_host',
                           domain: r.domain || r.name,
                           ip: r.ip,
@@ -879,8 +846,8 @@ async function renderDnsTab(ctx, reload) {
 // ============================================================================
 async function renderLanTab(ctx, reload) {
   const [lan, routesData] = await Promise.all([
-    ctx.api.get('/api/v2/services/lan').catch(() => ({})),
-    ctx.api.get('/api/v2/services/routes').catch(() => ({ routes: [], static_routes: [] })),
+    ctx.api.get('/api/services/lan').catch(() => ({})),
+    ctx.api.get('/api/services/routes').catch(() => ({ routes: [], static_routes: [] })),
   ]);
   const kernelRoutes = routesData.routes || [];
   const allStatic = Array.isArray(routesData.static_routes) ? routesData.static_routes : [];
@@ -914,7 +881,7 @@ async function renderLanTab(ctx, reload) {
       }
       saveBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/wan/interfaces', {
+        await ctx.api.post('/api/wan/interfaces', {
           action: 'save',
           name: 'lan',
           proto: 'static',
@@ -950,7 +917,7 @@ async function renderLanTab(ctx, reload) {
           field('IPv6 分配前缀长度', v6Sel)
         )
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -1004,7 +971,7 @@ async function renderLanTab(ctx, reload) {
       }
       saveBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/services/routes', {
+        await ctx.api.post('/api/services/routes', {
           action: isV6 ? 'add_route6' : 'add_route',
           family: isV6 ? 'ipv6' : 'ipv4',
           interface: ifaceIn.value,
@@ -1034,7 +1001,7 @@ async function renderLanTab(ctx, reload) {
         field('下一跳网关', gwIn),
         field('跃点 (Metric)', metricIn)
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -1065,7 +1032,7 @@ async function renderLanTab(ctx, reload) {
                 `确定删除前往「${r.target || r.destination}」的${isV6 ? ' IPv6 ' : ' '}静态路由吗？`,
                 '确认删除',
                 async () => {
-                  await ctx.api.post('/api/v2/services/routes', {
+                  await ctx.api.post('/api/services/routes', {
                     action: isV6 ? 'delete_route6' : 'delete_route',
                     family: isV6 ? 'ipv6' : 'ipv4',
                     id: r.id || r.target,
@@ -1162,8 +1129,8 @@ async function renderLanTab(ctx, reload) {
 // ============================================================================
 async function renderDdnsTab(ctx, reload) {
   const [ddns, upnp] = await Promise.all([
-    ctx.api.get('/api/v2/services/ddns').catch(() => ({ services: [] })),
-    ctx.api.get('/api/v2/services/upnp').catch(() => ({ enabled: false, leases: [] })),
+    ctx.api.get('/api/services/ddns').catch(() => ({ services: [] })),
+    ctx.api.get('/api/services/upnp').catch(() => ({ enabled: false, leases: [] })),
   ]);
   const ddnsList = ddns.services || ddns.entries || [];
   const leases = upnp.leases || [];
@@ -1228,7 +1195,7 @@ async function renderDdnsTab(ctx, reload) {
           enabled: enabledChk.checked,
         };
         if (passIn.value) payload.password = passIn.value;
-        await ctx.api.post('/api/v2/services/ddns', payload);
+        await ctx.api.post('/api/services/ddns', payload);
         ctx.store.closeModal();
         notify(ctx, isEdit ? `DDNS 配置 ${name} 已更新` : `DDNS 配置 ${name} 已创建`, 'ok');
         await reload();
@@ -1253,21 +1220,16 @@ async function renderDdnsTab(ctx, reload) {
           field('账号 / AccessKey ID', userIn),
           field('密钥 / Token', h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, passIn, showPassBtn))
         ),
-        h(
-          'div',
-          { class: 'switch-row' },
-          h('div', null, h('div', { style: { fontWeight: 600 } }, '启用此 DDNS 自动更新')),
-          enabledChk
-        )
+        switchRow('启用此 DDNS 自动更新', '', enabledChk)
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
   async function toggleUpnp() {
     if (!guardWrite(ctx)) return;
     try {
-      await ctx.api.post('/api/v2/services/upnp', { enabled: !upnpEnabled });
+      await ctx.api.post('/api/services/upnp', { enabled: !upnpEnabled });
       notify(ctx, !upnpEnabled ? 'UPnP 端口自动映射已启用' : 'UPnP 端口自动映射已停用', 'ok');
       await reload();
     } catch (err) {
@@ -1304,7 +1266,7 @@ async function renderDdnsTab(ctx, reload) {
                 { class: 'row', style: { justifyContent: 'flex-end' } },
                 actionBtn(ctx, '立即更新', async () => {
                   try {
-                    await ctx.api.post('/api/v2/services/ddns', { action: 'force_update', name: r.name });
+                    await ctx.api.post('/api/services/ddns', { action: 'force_update', name: r.name });
                     notify(ctx, `已触发 ${r.name} 立即刷新解析`, 'ok');
                   } catch (err) {
                     notify(ctx, `刷新失败：${err?.message || err}`, 'danger');
@@ -1321,7 +1283,7 @@ async function renderDdnsTab(ctx, reload) {
                       `确定删除 DDNS 配置「${r.name}」(${r.domain || '--'}) 吗？`,
                       '确认删除',
                       async () => {
-                        await ctx.api.post('/api/v2/services/ddns', { action: 'delete', name: r.name });
+                        await ctx.api.post('/api/services/ddns', { action: 'delete', name: r.name });
                         notify(ctx, `已删除 DDNS 配置 ${r.name}`, 'ok');
                         await reload();
                       }
@@ -1368,8 +1330,8 @@ async function renderDdnsTab(ctx, reload) {
 // ============================================================================
 async function renderToolsTab(ctx, reload) {
   const [lan, toolsInfo] = await Promise.all([
-    ctx.api.get('/api/v2/services/lan').catch(() => ({})),
-    ctx.api.get('/api/v2/services/tools').catch(() => ({ recent_tasks: [] })),
+    ctx.api.get('/api/services/lan').catch(() => ({})),
+    ctx.api.get('/api/services/tools').catch(() => ({ recent_tasks: [] })),
   ]);
 
   const gatewayIp = lan.ipaddr || '192.168.10.1';
@@ -1462,7 +1424,7 @@ async function renderToolsTab(ctx, reload) {
     clearBtn.style.display = 'inline-flex';
     outPre.textContent = tool === 'wol' ? `正在向 ${cleanTarget} 发送唤醒魔术包…` : `正在执行 ${tool} ${cleanTarget}，请稍候…`;
     try {
-      const res = await ctx.api.post('/api/v2/services/tools/run', { tool, target: cleanTarget });
+      const res = await ctx.api.post('/api/services/tools/run', { tool, target: cleanTarget });
       outPre.textContent =
         res.output ||
         res.stdout ||
@@ -1555,7 +1517,7 @@ async function renderToolsTab(ctx, reload) {
     const btn = ev?.currentTarget;
     if (btn) btn.disabled = true;
     try {
-      await ctx.api.post(`/api/v2/system/services/ttyd/${action}`, {});
+      await ctx.api.post(`/api/system/services/ttyd/${action}`, {});
       notify(ctx, `Web 终端服务（ttyd）已${label}`, 'ok');
       if (typeof reload === 'function') await reload();
     } catch (err) {
@@ -1565,28 +1527,103 @@ async function renderToolsTab(ctx, reload) {
     }
   }
 
+  async function openWebTerminal(ev) {
+    if (ttydRunning === true) {
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(ttydUrl, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    if (!guardWrite(ctx)) return;
+    const btn = ev?.currentTarget;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在启动终端…';
+    }
+    let popup = null;
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      try {
+        popup = window.open('about:blank', '_blank');
+      } catch (_) {}
+    }
+    let targetUrl = ttydUrl;
+    try {
+      await ctx.api.post('/api/system/services/ttyd/start', {});
+      let ready = false;
+      const deadline = Date.now() + 3000;
+      for (let i = 0; i < 6; i++) {
+        const latest = await ctx.api.get('/api/services/tools').catch(() => null);
+        if (latest?.ttyd?.port) {
+          targetUrl = `${proto}//${host}:${String(latest.ttyd.port)}/`;
+        }
+        if (latest?.ttyd?.running === true) {
+          ready = true;
+          break;
+        }
+        const remain = deadline - Date.now();
+        if (remain <= 0) break;
+        await new Promise((r) => setTimeout(r, Math.min(500, remain)));
+      }
+      if (popup) {
+        try { popup.opener = null; } catch (_) {}
+        popup.location.href = targetUrl;
+      } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      }
+      notify(ctx, ready ? 'Web 终端已按需启动并打开' : '已发送启动指令并打开 Web 终端', 'ok');
+      if (typeof reload === 'function') await reload();
+    } catch (err) {
+      if (popup) {
+        try { popup.close(); } catch (_) {}
+      }
+      notify(ctx, `启动 Web 终端失败：${err?.message || err}`, 'danger');
+      if (btn) {
+        btn.disabled = isReplay(ctx);
+        btn.textContent = '打开 Web 终端 ↗';
+      }
+    }
+  }
+
   const ttydKvItems = [
     h('dt', null, '监听端口'), h('dd', { class: 'mono' }, ttydPort),
     h('dt', null, '绑定接口'), h('dd', { class: 'mono' }, ttydIface),
     h('dt', null, '终端地址'), h('dd', { class: 'mono' }, ttydUrl),
   ];
   if (ttydEnabled !== null) {
-    ttydKvItems.push(h('dt', null, '配置开关'), h('dd', null, ttydEnabled ? '已启用' : '已停用'));
+    ttydKvItems.push(h('dt', null, '配置开关'), h('dd', null, ttydEnabled ? '已启用' : '按需休眠'));
   }
+
+  const openTtydBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-primary btn-sm',
+      disabled: isReplay(ctx) && ttydRunning !== true,
+      ...(ttydRunning === true ? {} : { 'data-mutates-hw': 'true' }),
+      onClick: (ev) => openWebTerminal(ev),
+    },
+    '打开 Web 终端 ↗'
+  );
 
   const ttydCard = renderCard(
     cardHeadRow('Web 终端 (ttyd)', ttydBadge),
     h(
       'div',
       { class: 'stack' },
+      h(
+        'div',
+        { style: { fontSize: '12.5px', color: 'var(--muted)' } },
+        ttydRunning === true
+          ? '终端服务正在运行，使用完毕后可点击「停止终端省内存」释放约 4 MB 常驻内存。'
+          : '默认按需休眠以节省约 4 MB 内存；点击「打开 Web 终端」将自动拉起并打开新窗口。'
+      ),
       h('dl', { class: 'kv-list' }, ...ttydKvItems),
       h(
         'div',
         { class: 'row' },
-        h('a', { class: 'btn btn-primary btn-sm', href: ttydUrl, target: '_blank', rel: 'noopener noreferrer' }, '打开 Web 终端 ↗'),
-        actionBtn(ctx, '启动', (ev) => controlTtyd('start', '启动', ev)),
+        openTtydBtn,
         actionBtn(ctx, '重启', (ev) => controlTtyd('restart', '重启', ev)),
-        actionBtn(ctx, '停止', (ev) => controlTtyd('stop', '停止', ev), { className: 'btn btn-danger btn-sm' })
+        actionBtn(ctx, '停止终端省内存', (ev) => controlTtyd('stop', '停止', ev), { className: 'btn btn-danger btn-sm' })
       )
     )
   );
@@ -1629,8 +1666,8 @@ async function renderToolsTab(ctx, reload) {
 // ============================================================================
 async function renderStorageTab(ctx, reload) {
   const [data, ftData] = await Promise.all([
-    ctx.api.get('/api/v2/services/storage'),
-    ctx.api.get('/api/v2/services/filetransfer').catch(() => ({ files: [] })),
+    ctx.api.get('/api/services/storage'),
+    ctx.api.get('/api/services/filetransfer').catch(() => ({ files: [] })),
   ]);
   const rawDisks = data.disks || data.partitions || [];
   const mounts = data.mounts || [];
@@ -1690,7 +1727,7 @@ async function renderStorageTab(ctx, reload) {
       }
       okBtn.disabled = true;
       try {
-        await ctx.api.post('/api/v2/services/storage', {
+        await ctx.api.post('/api/services/storage', {
           action: 'mount',
           device: disk.device,
           mountpoint,
@@ -1706,7 +1743,7 @@ async function renderStorageTab(ctx, reload) {
     ctx.store.openModal(
       `挂载存储分区 — ${disk.device}`,
       field('挂载目录路径', mpIn, '挂载至 /mnt/ 下子目录，可供下方 SMB 共享选择'),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), okBtn)
+      modalFooter(ctx, okBtn)
     );
   }
 
@@ -1721,7 +1758,7 @@ async function renderStorageTab(ctx, reload) {
       h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭'))
     );
     ctx.api
-      .post('/api/v2/services/storage', { action: 'smart_info', device: baseDev })
+      .post('/api/services/storage', { action: 'smart_info', device: baseDev })
       .then((res) => {
         const info = res?.smart && typeof res.smart === 'object' ? { ...res, ...res.smart } : res || {};
         const health = info.health || info.health_status || (info.passed === true ? 'PASSED（健康）' : info.passed === false ? 'FAILED（异常）' : info.status || '--');
@@ -1764,7 +1801,7 @@ async function renderStorageTab(ctx, reload) {
       goBtn.disabled = true;
       goBtn.textContent = '正在格式化…';
       try {
-        await ctx.api.post('/api/v2/services/storage', {
+        await ctx.api.post('/api/services/storage', {
           action: 'format_part',
           device: disk.device,
           fstype: fsSel.value,
@@ -1787,7 +1824,7 @@ async function renderStorageTab(ctx, reload) {
         renderAlert('danger', '高危操作：分区数据将永久清空', `即将对未挂载的外接分区 ${disk.device} 执行 mkfs，原有全部文件无法恢复。`),
         h('div', { class: 'form-grid' }, field('目标文件系统', fsSel), field('二次确认（输入 FORMAT）', confirmIn))
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), goBtn)
+      modalFooter(ctx, goBtn)
     );
   }
 
@@ -1851,7 +1888,7 @@ async function renderStorageTab(ctx, reload) {
         if (existing?.id) payload.id = existing.id;
         if (passIn.value) payload.password = passIn.value;
         else if (clearPwdChk?.checked) payload.clear_password = true;
-        await ctx.api.post('/api/v2/services/storage', payload);
+        await ctx.api.post('/api/services/storage', payload);
         ctx.store.closeModal();
         notify(ctx, `远程共享 //${server}/${share} 已保存`, 'ok');
         await reload();
@@ -1877,11 +1914,9 @@ async function renderStorageTab(ctx, reload) {
           field('用户名（可选）', userIn),
           field('访问密码', h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, passIn, eyeBtn))
         ),
-        clearPwdChk
-          ? h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 600 } }, '清空已保存密码')), clearPwdChk)
-          : null
+        clearPwdChk ? switchRow('清空已保存密码', '', clearPwdChk) : null
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -1944,7 +1979,7 @@ async function renderStorageTab(ctx, reload) {
           browseable: browseChk.checked,
         };
         if (users) payload.users = users;
-        await ctx.api.post('/api/v2/services/storage', payload);
+        await ctx.api.post('/api/services/storage', payload);
         ctx.store.closeModal();
         notify(ctx, `共享目录「${name}」已添加`, 'ok');
         await reload();
@@ -1967,11 +2002,11 @@ async function renderStorageTab(ctx, reload) {
           field('本地目录路径', pathIn),
           field('允许用户（可选）', usersIn)
         ),
-        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 600 } }, '只读访问')), roChk),
-        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 600 } }, '允许访客免密访问')), guestChk),
-        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 600 } }, '在网络邻居中可见')), browseChk)
+        switchRow('只读访问', '', roChk),
+        switchRow('允许访客免密访问', '', guestChk),
+        switchRow('在网络邻居中可见', '', browseChk)
       ),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), saveBtn)
+      modalFooter(ctx, saveBtn)
     );
   }
 
@@ -1993,7 +2028,7 @@ async function renderStorageTab(ctx, reload) {
         if (!guardWrite(ctx)) return;
         saveGlobalBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/services/storage', {
+          await ctx.api.post('/api/services/storage', {
             action: 'set_global',
             enabled: enabledChk.checked,
             workgroup: wgIn.value.trim() || 'WORKGROUP',
@@ -2010,17 +2045,7 @@ async function renderStorageTab(ctx, reload) {
         }
       },
     },
-    h(
-      'div',
-      { class: 'switch-row' },
-      h(
-        'div',
-        null,
-        h('div', { style: { fontWeight: 600 } }, '启用 ksmbd 内核级 SMB 文件共享'),
-        h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '无 USB 磁盘挂载时建议停用，节省常驻内存')
-      ),
-      enabledChk
-    ),
+    switchRow('启用 ksmbd 内核级 SMB 文件共享', '无 USB 磁盘挂载时建议停用，节省常驻内存', enabledChk),
     h(
       'div',
       { class: 'form-grid' },
@@ -2077,7 +2102,7 @@ async function renderStorageTab(ctx, reload) {
                         `确定卸载「${r.device}」(${r.mountpoint}) 吗？请确保局域网无设备正在读写文件。`,
                         '确认卸载',
                         async () => {
-                          await ctx.api.post('/api/v2/services/storage', {
+                          await ctx.api.post('/api/services/storage', {
                             action: 'umount',
                             device: r.device,
                             mountpoint: r.mountpoint,
@@ -2117,7 +2142,7 @@ async function renderStorageTab(ctx, reload) {
             const btn = ev?.currentTarget;
             if (btn) btn.disabled = true;
             try {
-              await ctx.api.post('/api/v2/services/storage', { action: 'restart' });
+              await ctx.api.post('/api/services/storage', { action: 'restart' });
               notify(ctx, 'ksmbd 服务已重启', 'ok');
               await reload();
             } catch (err) {
@@ -2166,7 +2191,7 @@ async function renderStorageTab(ctx, reload) {
                     `确定移除共享目录「${r.name}」(${r.path}) 吗？（不会删除磁盘上的原始文件）`,
                     '确认删除',
                     async () => {
-                      await ctx.api.post('/api/v2/services/storage', {
+                      await ctx.api.post('/api/services/storage', {
                         action: 'del_share',
                         name: r.name,
                         path: r.path,
@@ -2230,7 +2255,7 @@ async function renderStorageTab(ctx, reload) {
                       const btn = ev?.currentTarget;
                       if (btn) btn.disabled = true;
                       try {
-                        await ctx.api.post('/api/v2/services/storage', {
+                        await ctx.api.post('/api/services/storage', {
                           action: isMnt ? 'cifs_umount' : 'cifs_mount',
                           id: r.id,
                           mountpoint: r.mountpoint,
@@ -2255,7 +2280,7 @@ async function renderStorageTab(ctx, reload) {
                         `确定删除远程共享「//${r.server}/${r.share}」(${r.mountpoint}) 吗？`,
                         '确认删除',
                         async () => {
-                          await ctx.api.post('/api/v2/services/storage', {
+                          await ctx.api.post('/api/services/storage', {
                             action: 'cifs_del',
                             id: r.id,
                             mountpoint: r.mountpoint,
@@ -2297,7 +2322,7 @@ async function renderStorageTab(ctx, reload) {
         uploadBtn.disabled = true;
         uploadBtn.textContent = '上传中…';
         try {
-          await uploadBinary(ctx, `/api/v2/services/filetransfer?filename=${encodeURIComponent(name)}`, file);
+          await uploadBinary(ctx, `/api/services/filetransfer?filename=${encodeURIComponent(name)}`, file);
           notify(ctx, `已上传 ${name} 至 /tmp/upload`, 'ok');
           await reload();
         } catch (err) {
@@ -2351,7 +2376,7 @@ async function renderStorageTab(ctx, reload) {
                 align: 'right',
                 render: (r) => {
                   const isApk = Boolean(r.is_apk) || /\.apk$/i.test(String(r.name || ''));
-                  const dlHref = `/api/v2/services/filetransfer?download=${encodeURIComponent(r.name || '')}`;
+                  const dlHref = `/api/services/filetransfer?download=${encodeURIComponent(r.name || '')}`;
                   return h(
                     'div',
                     { class: 'row', style: { justifyContent: 'flex-end' } },
@@ -2367,7 +2392,7 @@ async function renderStorageTab(ctx, reload) {
                               `确定通过 apk add --allow-untrusted 安装「${r.name}」吗？请确保软件包来源可信。`,
                               '确认安装',
                               async () => {
-                                const res = await ctx.api.post('/api/v2/services/filetransfer', {
+                                const res = await ctx.api.post('/api/services/filetransfer', {
                                   action: 'install_apk',
                                   name: r.name,
                                 });
@@ -2390,7 +2415,7 @@ async function renderStorageTab(ctx, reload) {
                           `确定从 /tmp/upload 删除「${r.name}」吗？`,
                           '确认删除',
                           async () => {
-                            await ctx.api.post('/api/v2/services/filetransfer', { action: 'delete', name: r.name });
+                            await ctx.api.post('/api/services/filetransfer', { action: 'delete', name: r.name });
                             notify(ctx, `已删除文件 ${r.name}`, 'ok');
                             await reload();
                           }

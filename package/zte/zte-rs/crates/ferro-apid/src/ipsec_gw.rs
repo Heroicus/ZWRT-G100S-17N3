@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Hardware-accelerated IPsec split-routing gateway backend
-//! (`GET/POST /api/v2/security/ipsec-gw`).
+//! (`GET/POST /api/security/ipsec-gw`).
 //!
 //! Security & privacy invariants:
 //! - ZERO hardcoded private VPS IPs, domains, PSKs, or certificates.
@@ -793,7 +793,7 @@ fn collect_ipsec_gw_json(
     w.into_string()
 }
 
-/// `GET /api/v2/security/ipsec-gw` — inspect live hardware IPsec gateway state & telemetry.
+/// `GET /api/security/ipsec-gw` — inspect live hardware IPsec gateway state & telemetry.
 pub fn handle_security_ipsec_gw_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -801,7 +801,7 @@ pub fn handle_security_ipsec_gw_get(
     HttpResponse::json(200, collect_ipsec_gw_json(sysroot, board, None, None, None))
 }
 
-/// `POST /api/v2/security/ipsec-gw` — control tunnel (`up`/`down`/`restart`/`update_rules`)
+/// `POST /api/security/ipsec-gw` — control tunnel (`up`/`down`/`restart`/`update_rules`)
 /// or save generic `/etc/config/ipsec_gw` parameters without touching existing `swanctl` files.
 pub fn handle_security_ipsec_gw_post(
     req: &HttpRequest,
@@ -1164,8 +1164,8 @@ table inet ipsec_gw {
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/security/ipsec-gw".to_string(),
-            path: "/api/v2/security/ipsec-gw".to_string(),
+            target: "/api/security/ipsec-gw".to_string(),
+            path: "/api/security/ipsec-gw".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),

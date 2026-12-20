@@ -2,8 +2,8 @@
 //! Guided setup audit and one-click optimal performance configurator for FerroOS 4.0.
 //!
 //! Exposes two public HTTP handlers for `server.rs` integration:
-//! - `handle_setup_audit`    (`GET  /api/v2/system/setup/audit`)
-//! - `handle_setup_optimize` (`POST /api/v2/system/setup/optimize`)
+//! - `handle_setup_audit`    (`GET  /api/system/setup/audit`)
+//! - `handle_setup_optimize` (`POST /api/system/setup/optimize`)
 //!
 //! Invariants:
 //! - Zero external crates (pure `std`, `zte_sys::json::JsonWriter`, and `crate::*`)
@@ -1624,7 +1624,7 @@ fn spawn_delayed_wifi_full_restart() {
 // Public HTTP Handlers
 // ============================================================================
 
-/// `GET /api/v2/system/setup/audit`
+/// `GET /api/system/setup/audit`
 ///
 /// Inspects real UCI configurations (`/etc/config/{network,firewall,wireless,sqm-npu,dhcp,lowlat}`)
 /// and live ZX279133 hardware telemetry (`pon home`, `npu-status`, `wifi7`, `sqm`, `ponctl`)
@@ -1738,7 +1738,7 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     HttpResponse::json(200, w.into_string())
 }
 
-/// `POST /api/v2/system/setup/optimize`
+/// `POST /api/system/setup/optimize`
 ///
 /// Applies validated optimal configuration across WAN, hardware NAT offload & multi-core RPS,
 /// SQM QoS / BBR / AQL, Wi-Fi 7 (160MHz + CN + MLO), and DNS cache/upstreams.
@@ -2740,8 +2740,8 @@ mod tests {
     fn post_req(json_body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/system/setup/optimize".to_string(),
-            path: "/api/v2/system/setup/optimize".to_string(),
+            target: "/api/system/setup/optimize".to_string(),
+            path: "/api/system/setup/optimize".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: json_body.as_bytes().to_vec(),

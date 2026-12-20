@@ -359,7 +359,7 @@ async function openSpectrumModal(ctx) {
     h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
   );
   try {
-    const spec = await ctx.api.get('/api/v2/wireless/spectrum');
+    const spec = await ctx.api.get('/api/wireless/spectrum');
     const rows = spec?.channels || [];
     const topUnsupported = spec?.telemetry_state === 'unsupported';
     const anyUnsupported = topUnsupported || (rows.length > 0 && rows.every((r) => r.telemetry_state === 'unsupported'));
@@ -448,7 +448,7 @@ function openMloConfirmModal(ctx, { nextVal, mlo, onConfirmed }) {
     confirmBtn.disabled = true;
     confirmBtn.textContent = '正在下发…';
     try {
-      await ctx.api.post('/api/v2/wireless/ssids', {
+      await ctx.api.post('/api/wireless/ssids', {
         action: 'set_mlo',
         mlo: nextVal,
         enabled: nextVal,
@@ -805,7 +805,7 @@ function openSsidModal(
     submitBtn.disabled = true;
     submitBtn.textContent = isEdit ? '保存中…' : '创建中…';
     try {
-      await ctx.api.post('/api/v2/wireless/ssids', payload);
+      await ctx.api.post('/api/wireless/ssids', payload);
       ctx.store.closeModal();
       ctx.store.toast(isEdit ? `无线网络「${ssid}」已保存生效` : `已新建无线网络「${ssid}」`, 'ok');
       if (onDone) await onDone();
@@ -870,7 +870,7 @@ function openDeleteSsidModal(ctx, item, totalCount, radioMap, onDone) {
     delBtn.disabled = true;
     delBtn.textContent = '删除中…';
     try {
-      await ctx.api.post('/api/v2/wireless/ssids', {
+      await ctx.api.post('/api/wireless/ssids', {
         action: 'delete',
         name: item.name,
         section: sectionRef(item),
@@ -959,7 +959,7 @@ function renderUnifiedMloCard(
       const nextDisabled = !nextEnabled;
       broadcastChk.disabled = true;
       try {
-        await ctx.api.post('/api/v2/wireless/ssids', {
+        await ctx.api.post('/api/wireless/ssids', {
           action: 'save',
           name: primaryMlo.name,
           section: sectionRef(primaryMlo),
@@ -1179,7 +1179,7 @@ function renderUnifiedMloCard(
         saveAllBtn.textContent = '正在保存双频…';
         try {
           if (radio2g) {
-            await ctx.api.post('/api/v2/wireless/radios', {
+            await ctx.api.post('/api/wireless/radios', {
               name: radio2g.name,
               device: radio2g.name,
               band: '2g',
@@ -1192,7 +1192,7 @@ function renderUnifiedMloCard(
             });
           }
           if (radio5g) {
-            await ctx.api.post('/api/v2/wireless/radios', {
+            await ctx.api.post('/api/wireless/radios', {
               name: radio5g.name,
               device: radio5g.name,
               band: '5g',
@@ -1421,7 +1421,7 @@ function renderSplitBandCard(
         saveBtn.disabled = true;
         saveBtn.textContent = '保存生效中…';
         try {
-          await ctx.api.post('/api/v2/wireless/radios', {
+          await ctx.api.post('/api/wireless/radios', {
             name: radio.name,
             device: radio.name,
             band: radio.band,
@@ -1534,8 +1534,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
     let ssidsData = { ssids: [] };
     try {
       const [radioRes, ssidRes] = await Promise.all([
-        ctx.api.get('/api/v2/wireless/radios'),
-        ctx.api.get('/api/v2/wireless/ssids').catch(() => ({ ssids: [] })),
+        ctx.api.get('/api/wireless/radios'),
+        ctx.api.get('/api/wireless/ssids').catch(() => ({ ssids: [] })),
       ]);
       data = radioRes;
       ssidsData = ssidRes || { ssids: [] };
@@ -1750,7 +1750,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       mruChk.disabled = true;
       mruStatusText.textContent = '应用中…';
       try {
-        await ctx.api.post('/api/v2/wireless/radios', {
+        await ctx.api.post('/api/wireless/radios', {
           action: 'set_mru',
           enabled: nextVal,
           mru: nextVal,
@@ -2009,7 +2009,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
                     btn.disabled = true;
                     const nextDisabled = !r.disabled;
                     try {
-                      await ctx.api.post('/api/v2/wireless/ssids', {
+                      await ctx.api.post('/api/wireless/ssids', {
                         action: 'save',
                         name: r.name,
                         section: sectionRef(r),

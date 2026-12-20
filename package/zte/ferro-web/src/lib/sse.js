@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 Native WHATWG EventSource SSE Client (/api/v2/stream)
+// FerroOS 4.0 Native WHATWG EventSource SSE Client (/api/stream)
 // Cookie-only auth (zero URL query tokens), dot-separated event contract,
 // automatic visibility throttling, and immediate auth.revoked disconnect.
 
@@ -179,7 +179,7 @@ export function createSseClient({
     closeRaw();
 
     store?.setState({ sseStatus: 'connecting' });
-    const url = `/api/v2/stream?topics=${encodeURIComponent(topics)}`;
+    const url = `/api/stream?topics=${encodeURIComponent(topics)}`;
     es = new ES(url, { withCredentials: true });
 
     es.onopen = () => {

@@ -2362,7 +2362,7 @@ mod tests {
         let (tx_id, new_boot, receipt) =
             setup_post_reboot_receipt(&fx, "4.0.0", "zte,g100s-17n3", "2.0");
 
-        // Real ferro-apid UDS serving /api/v2/healthz — NO LuCI, NO ubus, NO WAN internet!
+        // Real ferro-apid UDS serving /api/healthz — NO LuCI, NO ubus, NO WAN internet!
         let body = format!(
             r#"{{"ok":true,"status":"ok","boot_id":"{new_boot}","control_plane_ready":true,"head_valid":true,"management_lan_ready":true,"pon_interface_ready":true}}"#
         );

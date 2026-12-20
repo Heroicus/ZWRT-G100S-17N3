@@ -175,7 +175,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
         errObj.request_id || '',
         errObj.details || null
       );
-      if (res.status === 401 && url !== '/api/v2/auth/login' && !opts.skipAuthRedirect) {
+      if (res.status === 401 && url !== '/api/auth/login' && !opts.skipAuthRedirect) {
         setCsrf('');
         if (typeof onUnauthorized === 'function') {
           onUnauthorized(apiErr);
@@ -206,10 +206,10 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     setCsrf,
     isReplayMode,
     async authStatus() {
-      return request('GET', '/api/v2/auth/status', undefined, { skipAuthRedirect: true });
+      return request('GET', '/api/auth/status', undefined, { skipAuthRedirect: true });
     },
     async setPassword(newPassword, currentPassword = '') {
-      return request('POST', '/api/v2/auth/password', {
+      return request('POST', '/api/auth/password', {
         new_password: String(newPassword ?? ''),
         current_password: String(currentPassword ?? ''),
       });
@@ -217,7 +217,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     async login(username, password) {
       const data = await request(
         'POST',
-        '/api/v2/auth/login',
+        '/api/auth/login',
         { username, password },
         { allowInReplay: true, skipAuthRedirect: true }
       );
@@ -226,7 +226,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     },
     async logout() {
       try {
-        await request('POST', '/api/v2/auth/logout', {}, { allowInReplay: true, skipAuthRedirect: true });
+        await request('POST', '/api/auth/logout', {}, { allowInReplay: true, skipAuthRedirect: true });
       } finally {
         setCsrf('');
       }

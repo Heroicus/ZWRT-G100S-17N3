@@ -15,12 +15,23 @@ use zte_sys::json::JsonWriter;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
-/// Maximum raw binary chunk size accepted exclusively on `POST /api/v2/system/ota/upload`.
+/// Maximum raw binary chunk size accepted exclusively on `POST /api/system/ota/upload`.
 pub const MAX_OTA_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum `.tar.gz` config archive size accepted exclusively on `POST /api/v2/system/backup/restore`.
+/// Maximum `.tar.gz` config archive size accepted exclusively on `POST /api/system/backup/restore`.
 pub const MAX_BACKUP_RESTORE_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum raw file size accepted exclusively on `POST /api/v2/services/filetransfer`.
+/// Maximum raw file size accepted exclusively on `POST /api/services/filetransfer`.
 pub const MAX_FILETRANSFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Normalize legacy `/api/v2/...` paths transparently to canonical `/api/...`.
+pub fn normalize_api_path(path: &str) -> String {
+    if path == "/api/v2" {
+        "/api".to_string()
+    } else if let Some(rest) = path.strip_prefix("/api/v2/") {
+        format!("/api/{rest}")
+    } else {
+        path.to_string()
+    }
+}
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -260,25 +271,51 @@ impl HttpResponse {
         }
     }
 
+    pub fn redirect(status: u16, location: &str) -> Self {
+        Self {
+            status,
+            reason: status_reason(status),
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![("Location".to_string(), location.to_string())],
+            body: Vec::new(),
+        }
+    }
+
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.push((name.into(), value.into()));
         self
     }
 
     pub fn write_to<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        self.write_with_body_mode(out, true)
+    }
+
+    pub fn write_head_to<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        self.write_with_body_mode(out, false)
+    }
+
+    fn write_with_body_mode<W: Write>(&self, out: &mut W, include_body: bool) -> io::Result<()> {
+        let has_cache_ctrl = self
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         write!(
             out,
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
             self.status,
             self.reason,
             self.content_type,
             self.body.len()
         )?;
+        if !has_cache_ctrl {
+            out.write_all(b"Cache-Control: no-store\r\n")?;
+        }
+        out.write_all(b"Connection: close\r\n")?;
         for (k, v) in &self.extra_headers {
             write!(out, "{k}: {v}\r\n")?;
         }
         out.write_all(b"\r\n")?;
-        if !self.body.is_empty() {
+        if include_body && !self.body.is_empty() {
             out.write_all(&self.body)?;
         }
         out.flush()
@@ -291,6 +328,8 @@ pub const fn status_reason(code: u16) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -302,7 +341,9 @@ pub const fn status_reason(code: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Error",
     }
 }
@@ -395,9 +436,10 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     let mut headers = BTreeMap::new();
     let mut content_length: usize = 0;
     let mut seen_content_length = false;
-    let is_ota_upload = method == "POST" && path == "/api/v2/system/ota/upload";
-    let is_backup_restore = method == "POST" && path == "/api/v2/system/backup/restore";
-    let is_filetransfer = method == "POST" && path == "/api/v2/services/filetransfer";
+    let norm_path = normalize_api_path(&path);
+    let is_ota_upload = method == "POST" && norm_path == "/api/system/ota/upload";
+    let is_backup_restore = method == "POST" && norm_path == "/api/system/backup/restore";
+    let is_filetransfer = method == "POST" && norm_path == "/api/services/filetransfer";
     let max_body_bytes = if is_filetransfer {
         MAX_FILETRANSFER_BYTES
     } else if is_backup_restore {
@@ -601,17 +643,19 @@ mod tests {
     #[test]
     fn percent_decode_handles_mac_in_path_and_query_safely() {
         assert_eq!(
-            percent_decode_path_safe("/api/v2/clients/aa%3Abb%3Acc%3Add%3Aee%3Aff/action"),
-            "/api/v2/clients/aa:bb:cc:dd:ee:ff/action"
+            percent_decode_path_safe("/api/clients/aa%3Abb%3Acc%3Add%3Aee%3Aff/action"),
+            "/api/clients/aa:bb:cc:dd:ee:ff/action"
         );
         // Traversal bytes stay encoded
-        assert_eq!(percent_decode_path_safe("/api/v2/%2e%2e%2fetc"), "/api/v2/%2e%2e%2fetc");
+        assert_eq!(percent_decode_path_safe("/api/%2e%2e%2fetc"), "/api/%2e%2e%2fetc");
         // Query decodes %3A without breaking & or =
         assert_eq!(
             percent_decode_query_safe("mac=AA%3ABB%3ACC%3ADD%3AEE%3AFF&note=a%26b%3Dc"),
             "mac=AA:BB:CC:DD:EE:FF&note=a%26b%3Dc"
         );
         assert_eq!(percent_decode("a%26b%3Dc"), "a&b=c");
+        assert_eq!(normalize_api_path("/api/v2/overview"), "/api/overview");
+        assert_eq!(normalize_api_path("/api/overview"), "/api/overview");
     }
 
     #[test]
@@ -625,7 +669,7 @@ mod tests {
     fn ota_upload_route_allows_2mib_chunk_while_other_routes_enforce_1mib() {
         let ok_len = 1_572_864usize; // 1.5 MiB
         let mut raw_ok = format!(
-            "POST /api/v2/system/ota/upload?offset=0&total={ok_len}&filename=fw.bin&final=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_len}\r\n\r\n"
+            "POST /api/system/ota/upload?offset=0&total={ok_len}&filename=fw.bin&final=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_len}\r\n\r\n"
         )
         .into_bytes();
         raw_ok.extend(std::iter::repeat_n(0x5Au8, ok_len));
@@ -636,7 +680,7 @@ mod tests {
         // > 2 MiB on OTA upload MUST be rejected with 413
         let over_2m = MAX_OTA_UPLOAD_CHUNK_BYTES + 1;
         let raw_over = format!(
-            "POST /api/v2/system/ota/upload?offset=0&total={over_2m}&filename=fw.bin&final=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_2m}\r\n\r\n"
+            "POST /api/system/ota/upload?offset=0&total={over_2m}&filename=fw.bin&final=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_2m}\r\n\r\n"
         );
         let mut cur2 = std::io::Cursor::new(raw_over.into_bytes());
         match read_http_request(&mut cur2) {
@@ -647,7 +691,7 @@ mod tests {
         // > 1 MiB on non-upload route MUST still be rejected with 413
         let over_1m = MAX_BODY_BYTES + 1;
         let raw_other = format!(
-            "POST /api/v2/system/general HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_1m}\r\n\r\n"
+            "POST /api/system/general HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_1m}\r\n\r\n"
         );
         let mut cur3 = std::io::Cursor::new(raw_other.into_bytes());
         match read_http_request(&mut cur3) {
@@ -655,10 +699,10 @@ mod tests {
             other => panic!("expected 413 for >1MiB regular route, got {other:?}"),
         }
 
-        // POST /api/v2/system/backup/restore allows up to 8 MiB and rejects > 8 MiB with 413
+        // POST /api/system/backup/restore allows up to 8 MiB and rejects > 8 MiB with 413
         let ok_bak = 2_621_440usize; // 2.5 MiB
         let mut raw_bak = format!(
-            "POST /api/v2/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_bak}\r\n\r\n"
+            "POST /api/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_bak}\r\n\r\n"
         )
         .into_bytes();
         raw_bak.extend(std::iter::repeat_n(0x1Fu8, ok_bak));
@@ -669,7 +713,7 @@ mod tests {
 
         let over_8m = MAX_BACKUP_RESTORE_BYTES + 1;
         let raw_bak_over = format!(
-            "POST /api/v2/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_8m}\r\n\r\n"
+            "POST /api/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_8m}\r\n\r\n"
         );
         let mut cur5 = std::io::Cursor::new(raw_bak_over.into_bytes());
         match read_http_request(&mut cur5) {
@@ -677,10 +721,10 @@ mod tests {
             other => panic!("expected 413 for >8MiB backup restore, got {other:?}"),
         }
 
-        // POST /api/v2/services/filetransfer allows up to 16 MiB and rejects > 16 MiB with 413
+        // POST /api/services/filetransfer (and legacy /api/v2/services/filetransfer) allows up to 16 MiB
         let ok_ft = 9 * 1024 * 1024usize;
         let mut raw_ft = format!(
-            "POST /api/v2/services/filetransfer?filename=pkg.apk HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_ft}\r\n\r\n"
+            "POST /api/services/filetransfer?filename=pkg.apk HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_ft}\r\n\r\n"
         )
         .into_bytes();
         raw_ft.extend(std::iter::repeat_n(0x41u8, ok_ft));

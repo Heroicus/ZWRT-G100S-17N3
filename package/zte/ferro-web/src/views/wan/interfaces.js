@@ -200,7 +200,7 @@ function mkChoiceCard(selected, dis, onClick, leftSlot, title, desc, rightBadge)
 }
 
 function openDialLogModal(ctx, ifaceName = '') {
-  const url = ifaceName ? `/api/v2/wan/dial-log?name=${encodeURIComponent(ifaceName)}` : '/api/v2/wan/dial-log';
+  const url = ifaceName ? `/api/wan/dial-log?name=${encodeURIComponent(ifaceName)}` : '/api/wan/dial-log';
   const host = h('div', { class: 'stack', style: { gap: '10px' } });
   async function loadLog() {
     clearEl(host);
@@ -386,7 +386,7 @@ function openEditModal(ctx, iface, data, devices, onReload) {
       run: async () => {
         const ve = validateDraft(d, []);
         if (ve) { errHost.appendChild(renderAlert('warn', '参数校验未通过', ve)); return false; }
-        await ctx.api.post('/api/v2/wan/interfaces', buildPayload('save', d));
+        await ctx.api.post('/api/wan/interfaces', buildPayload('save', d));
         ctx.store.closeModal(); ctx.store.toast(`接口 ${d.name.toUpperCase()} 配置已保存并应用`, 'ok'); await onReload();
       },
     }));
@@ -411,7 +411,7 @@ function openCreateModal(ctx, data, devices, onReload) {
     run: async () => {
       const ve = validateDraft(d, existing);
       if (ve) { errHost.appendChild(renderAlert('warn', '无法创建接口', ve)); return false; }
-      await ctx.api.post('/api/v2/wan/interfaces', buildPayload('create', d));
+      await ctx.api.post('/api/wan/interfaces', buildPayload('create', d));
       ctx.store.closeModal(); ctx.store.toast(`新接口 ${d.name.toUpperCase()} 已创建`, 'ok'); await onReload();
     },
   }));
@@ -425,7 +425,7 @@ function openDeleteModal(ctx, iface, onReload) {
     mkActionFoot(ctx, {
       label: '确认删除', busyLabel: '删除中…', cls: 'btn btn-danger', dis, errHost, errTitle: '删除接口失败',
       run: async () => {
-        await ctx.api.post('/api/v2/wan/interfaces', { action: 'delete', name: iface.name });
+        await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name });
         ctx.store.closeModal(); ctx.store.toast(`接口 ${iface.name.toUpperCase()} 已删除`, 'ok'); await onReload();
       },
     }));
@@ -462,7 +462,7 @@ function openConfigDeviceModal(ctx, dev, allDevices, onReload) {
       if (dev.section) payload.section = dev.section;
       if (d.mtu !== '') payload.mtu = Number(d.mtu);
       if (isBr) Object.assign(payload, { ports: [...new Set([...selPorts, ...parseList(d.extra)])], igmp_snooping: Boolean(d.igmp_snooping), bridge_empty: Boolean(d.bridge_empty), vlan_filtering: Boolean(d.vlan_filtering) });
-      await ctx.api.post('/api/v2/wan/interfaces', payload);
+      await ctx.api.post('/api/wan/interfaces', payload);
       ctx.store.closeModal(); ctx.store.toast(`设备 ${dev.name} 配置已保存`, 'ok'); await onReload();
     },
   }));
@@ -499,7 +499,7 @@ function renderInterfaceCard(ctx, iface, data, devices, devMap, onReload) {
     for (const ms of [1200, 2000, 2400, 3000]) {
       await new Promise((r) => setTimeout(r, ms));
       if (cardEl && cardEl.isConnected === false) return;
-      try { last = await ctx.api.get('/api/v2/wan/interfaces'); } catch { continue; }
+      try { last = await ctx.api.get('/api/wan/interfaces'); } catch { continue; }
       const cur = (last?.interfaces || []).find((x) => x?.name === iface.name);
       if (!cur) continue;
       const cUp = isUp(cur), cErr = parseErrors(cur.errors);
@@ -521,7 +521,7 @@ function renderInterfaceCard(ctx, iface, data, devices, devMap, onReload) {
     restartBtn.disabled = toggleBtn.disabled = true;
     btn.textContent = act === 'redial' ? '重拨中…' : act === 'restart' ? '重启中…' : act === 'stop' ? '停止中…' : '启动中…';
     try {
-      const res = await ctx.api.post('/api/v2/wan/interfaces', { action: act, name: iface.name });
+      const res = await ctx.api.post('/api/wan/interfaces', { action: act, name: iface.name });
       if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '控制面返回失败');
       if (isPri && res?.applied_live !== false && cardEl?.isConnected === true) {
         ctx.store.toast(res?.message || `接口 ${iface.name.toUpperCase()} 已发起${act === 'redial' ? '重拨' : '重启'}，正在等待恢复…`, 'info');
@@ -661,7 +661,7 @@ function renderGlobalsPanel(ctx, data, onReload) {
       const p = { action: 'save_globals', ula_prefix: d.ula_prefix, packet_steering: d.packet_steering, dhcp_default_duid: d.dhcp_default_duid };
       if (d.steering_flows !== '') p.steering_flows = Number(d.steering_flows);
       saveBtn.disabled = true; saveBtn.textContent = '保存中…';
-      try { await ctx.api.post('/api/v2/wan/interfaces', p); ctx.store.toast('全局网络选项已保存并应用', 'ok'); await onReload(); }
+      try { await ctx.api.post('/api/wan/interfaces', p); ctx.store.toast('全局网络选项已保存并应用', 'ok'); await onReload(); }
       catch (err) { errHost.appendChild(renderErrorBox('保存全局网络选项失败', err)); saveBtn.disabled = dis; saveBtn.textContent = '保存全局网络选项'; }
     },
   }, '保存全局网络选项');
@@ -725,7 +725,7 @@ function openWanModeModal(ctx, targetMode, wm, onReload) {
   ctx.store.openModal(toBr ? '切换为光猫桥接模式' : '切回路由拨号模式', body, mkActionFoot(ctx, {
     label: toBr ? '确认切换为桥接模式' : '确认切回路由拨号', busyLabel: '切换中…', dis, errHost, errTitle: '切换工作模式失败',
     run: async () => {
-      const res = await ctx.api.post('/api/v2/wan/mode', toBr ? { mode: 'bridge', bridge_port: bPort, bridge_vlan_mode: bVlan } : { mode: 'router' });
+      const res = await ctx.api.post('/api/wan/mode', toBr ? { mode: 'bridge', bridge_port: bPort, bridge_vlan_mode: bVlan } : { mode: 'router' });
       if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '模式切换失败');
       ctx.store.closeModal();
       ctx.store.toast(toBr ? `已切换为光猫桥接模式（${portShort(bPort)}）` : '已切回路由拨号模式并恢复宽带拨号', 'ok');
@@ -767,7 +767,7 @@ export async function renderInterfacesTab(ctx) {
       data = prefetched;
       if (!wanMode) wanMode = inferWanModeFallback(data);
     } else {
-      const [ifRes, modeRes] = await Promise.allSettled([ctx.api.get('/api/v2/wan/interfaces'), ctx.api.get('/api/v2/wan/mode')]);
+      const [ifRes, modeRes] = await Promise.allSettled([ctx.api.get('/api/wan/interfaces'), ctx.api.get('/api/wan/mode')]);
       if (ifRes.status === 'rejected') { wrap.appendChild(renderErrorBox('无法获取网络接口信息', ifRes.reason)); return; }
       data = ifRes.value;
       wanMode = modeRes.status === 'fulfilled' && modeRes.value?.mode ? modeRes.value : inferWanModeFallback(data);

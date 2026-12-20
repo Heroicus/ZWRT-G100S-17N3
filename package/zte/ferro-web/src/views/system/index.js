@@ -214,7 +214,7 @@ function openGeneralModal(ctx, cur, onSaved) {
     saveBtn.disabled = true;
     saveBtn.textContent = '正在保存…';
     try {
-      await ctx.api.post('/api/v2/system/general', { hostname, timezone, zonename });
+      await ctx.api.post('/api/system/general', { hostname, timezone, zonename });
       generalPatch = { prevH: curH, prevT: curT, prevZ: curZ, hostname, timezone, zonename };
       ctx.store.closeModal();
       ctx.store.toast(`常规设置已保存（${hostname} · ${zonename}）`, 'ok');
@@ -341,7 +341,7 @@ function renderCpuFreqCard(ctx, general, reload) {
     applyBtn.disabled = true;
     applyBtn.textContent = '正在应用…';
     try {
-      const res = await ctx.api.post('/api/v2/system/general', { action: 'set_cpufreq', governor: selGov, min_freq_khz: minKhz, max_freq_khz: maxKhz });
+      const res = await ctx.api.post('/api/system/general', { action: 'set_cpufreq', governor: selGov, min_freq_khz: minKhz, max_freq_khz: maxKhz });
       ctx.store.toast(`处理器调频已生效：${fmtGov(res?.cpufreq?.governor || selGov)} (${fmtMhz(minKhz)} ~ ${fmtMhz(maxKhz)})`, 'ok');
       if (reload) await reload();
     } catch (err) {
@@ -407,7 +407,7 @@ function mountRebootProbe(ctx, host, getCard, { waitSec = 60, title, detail, onB
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const tm = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
     try {
-      const res = await fetch('/api/v2/auth/status', { method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      const res = await fetch('/api/auth/status', { method: 'GET', credentials: 'same-origin', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
       if (tm) clearTimeout(tm);
       if (res && (res.ok || res.status === 401)) {
         if (seenDown || sec >= 25 || manual) {
@@ -465,7 +465,7 @@ function renderFirmwareUploadCard(ctx, ota, general) {
   const host = h('div', { class: 'stack', style: { gap: '12px' } });
   const fileIn = h('input', { type: 'file', accept: '.bin', style: { display: 'none' } });
   const setBadge = (t, s) => { badge.className = `badge badge-${t}`; badge.textContent = s; };
-  const clearServer = async () => { try { await ctx.api.del('/api/v2/system/ota/upload'); } catch (_) {} };
+  const clearServer = async () => { try { await ctx.api.del('/api/system/ota/upload'); } catch (_) {} };
 
   async function cancelUp() {
     if (abortCtrl) { try { abortCtrl.abort(); } catch (_) {} abortCtrl = null; }
@@ -505,7 +505,7 @@ function renderFirmwareUploadCard(ctx, ota, general) {
         const sl = file.slice(off, end);
         const buf = typeof sl.arrayBuffer === 'function' ? await sl.arrayBuffer() : sl;
         if (fin) { doneB = end; upNote = '分片上传完毕，正在计算 SHA-256 并执行 sysupgrade --test…'; paint(); }
-        const url = `/api/v2/system/ota/upload?offset=${off}&total=${total}&filename=${encodeURIComponent(name)}&final=${fin}`;
+        const url = `/api/system/ota/upload?offset=${off}&total=${total}&filename=${encodeURIComponent(name)}&final=${fin}`;
         last = await uploadChunk(ctx, url, buf, abortCtrl ? abortCtrl.signal : undefined);
         doneB = end;
         if (!fin) paint();
@@ -540,7 +540,7 @@ function renderFirmwareUploadCard(ctx, ota, general) {
     const goBtn = mkBtn('确认立即刷写', 'btn-danger', async () => {
       clr(errBox); goBtn.disabled = true; goBtn.textContent = '正在下发刷写…';
       try {
-        const res = await ctx.api.post('/api/v2/system/ota/flash', { expected_sha256: staged.sha256, keep_config: Boolean(keepCfg) });
+        const res = await ctx.api.post('/api/system/ota/flash', { expected_sha256: staged.sha256, keep_config: Boolean(keepCfg) });
         ctx.store.closeModal();
         startFlashing({ keep_config: res?.keep_config ?? keepCfg, sha256: res?.sha256 || staged.sha256 });
       } catch (err) {
@@ -636,7 +636,7 @@ function renderFirmwareUploadCard(ctx, ota, general) {
 }
 
 async function renderOtaTab(ctx, reload) {
-  const [otaRes, genRes] = await Promise.all([ctx.api.get('/api/v2/system/ota'), ctx.api.get('/api/v2/system/general').catch(() => ({}))]);
+  const [otaRes, genRes] = await Promise.all([ctx.api.get('/api/system/ota'), ctx.api.get('/api/system/general').catch(() => ({}))]);
   const ota = otaRes || {};
   const rawG = { hostname: genRes?.hostname || 'FerroOS', timezone: genRes?.timezone || 'CST-8', zonename: genRes?.zonename || 'Asia/Shanghai' };
   let ov = null;
@@ -669,7 +669,7 @@ async function renderOtaTab(ctx, reload) {
   const checkBtn = mkBtn('检查系统更新', 'btn-primary', async () => {
     checkBtn.disabled = true; checkBtn.textContent = '正在检查…'; clr(upBanner); upBanner.style.display = 'none';
     try {
-      const res = await ctx.api.get('/api/v2/system/ota?check=1');
+      const res = await ctx.api.get('/api/system/ota?check=1');
       const vL = fmtVer(res?.current_version || ota.current_version);
       const bT = res?.boot_confirmed ? '引导已确认稳定' : '引导待确认';
       const at = nowClock();
@@ -759,7 +759,7 @@ async function renderOtaTab(ctx, reload) {
 // ---------------------------------------------------------------------------
 
 async function renderServicesTab(ctx, reload, stateRef) {
-  const data = await ctx.api.get('/api/v2/system/services');
+  const data = await ctx.api.get('/api/system/services');
   const list = Array.isArray(data?.services) ? data.services : [];
   const enCnt = list.filter((s) => s.enabled).length;
   const coreCnt = list.filter((s) => s.protected_core).length;
@@ -773,7 +773,7 @@ async function renderServicesTab(ctx, reload, stateRef) {
     const orig = btn.textContent;
     btn.disabled = true; btn.textContent = '执行中…';
     try {
-      const res = await ctx.api.post(`/api/v2/system/services/${encodeURIComponent(name)}/${op}`, {});
+      const res = await ctx.api.post(`/api/system/services/${encodeURIComponent(name)}/${op}`, {});
       if (res && ((res.exit_code != null && Number(res.exit_code) !== 0) || res.ok === false || res.accepted === false)) {
         ctx.store.toast(`服务 ${name} 执行异常：${res.output || res.stderr || res.message || `退出码 ${res.exit_code}`}`, 'danger');
       } else {
@@ -978,13 +978,13 @@ async function renderLogsTab(ctx, initialMode = 'syslog') {
       clr(bodyHost); bodyHost.appendChild(h('div', { class: 'empty-box' }, '正在拉取实时数据…'));
       try {
         if (mode === 'syslog') {
-          const r = await ctx.api.get('/api/v2/system/logs');
+          const r = await ctx.api.get('/api/system/logs');
           cache.syslog = Array.isArray(r?.lines) ? r.lines : (r?.logs ? String(r.logs).split(/\r?\n/) : []);
         } else if (mode === 'dmesg') {
-          const r = await ctx.api.get('/api/v2/system/dmesg');
+          const r = await ctx.api.get('/api/system/dmesg');
           cache.dmesg = Array.isArray(r?.lines) ? r.lines : (r?.dmesg ? String(r.dmesg).split(/\r?\n/) : []);
         } else {
-          const r = await ctx.api.get('/api/v2/system/processes');
+          const r = await ctx.api.get('/api/system/processes');
           cache.processes = Array.isArray(r?.processes) ? r.processes : [];
         }
       } catch (err) {
@@ -1054,7 +1054,7 @@ function openImportModal(ctx, curToml, onImported) {
     if (!c) { clr(resHost); resHost.appendChild(renderAlert('warn', '请输入或导入配置内容', '请先选择 .toml 文件或粘贴快照。')); return; }
     checkBtn.disabled = true; checkBtn.textContent = '正在预检…'; reset();
     try {
-      const res = await ctx.api.post('/api/v2/system/backup', { config_toml: c });
+      const res = await ctx.api.post('/api/system/backup', { config_toml: c });
       clr(resHost);
       const ok = Boolean(res?.preflight_ok);
       const chg = Array.isArray(res?.normalized_changes) ? res.normalized_changes : [];
@@ -1079,7 +1079,7 @@ function openImportModal(ctx, curToml, onImported) {
     if (!okToml || ta.value.trim() !== okToml) { ctx.store.toast('配置已变动，请重新检查', 'warn'); reset(); return; }
     applyBtn.disabled = true; applyBtn.textContent = '正在导入…';
     try {
-      const res = await ctx.api.post('/api/v2/tx/commit', { config_toml: okToml });
+      const res = await ctx.api.post('/api/tx/commit', { config_toml: okToml });
       ctx.store.closeModal();
       ctx.store.toast(res?.confirmation_required ? '配置已导入，请在顶部确认保留' : '配置快照已安全导入并生效', res?.confirmation_required ? 'warn' : 'ok');
       await ctx.store.refreshTxStatus();
@@ -1120,12 +1120,12 @@ function renderArchiveBackupCard(ctx) {
   const dlBtn = mkBtn('下载完整备份 (.tar.gz)', 'btn-primary', async () => {
     clr(errHost);
     if (typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') {
-      h('a', { href: '/api/v2/system/backup/archive', download: `ferroos-backup-${nowStamp()}.tar.gz` }).click();
+      h('a', { href: '/api/system/backup/archive', download: `ferroos-backup-${nowStamp()}.tar.gz` }).click();
       return;
     }
     dlBtn.disabled = true; dlBtn.textContent = '正在打包…';
     try {
-      const res = await fetch('/api/v2/system/backup/archive', { method: 'GET', credentials: 'same-origin' });
+      const res = await fetch('/api/system/backup/archive', { method: 'GET', credentials: 'same-origin' });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
         let j = null; try { j = JSON.parse(txt); } catch (_) {}
@@ -1163,7 +1163,7 @@ function renderArchiveBackupCard(ctx) {
     const goBtn = mkBtn('确认恢复并重启', 'btn-danger', async () => {
       clr(mErr); goBtn.disabled = true; goBtn.textContent = '正在上传恢复…';
       try {
-        await uploadChunk(ctx, '/api/v2/system/backup/restore', file, undefined, 'application/gzip');
+        await uploadChunk(ctx, '/api/system/backup/restore', file, undefined, 'application/gzip');
         ctx.store.closeModal();
         ctx.store.toast('完整配置已恢复，设备正在重启…', 'warn');
         mountRebootProbe(ctx, host, () => cardEl, {
@@ -1212,7 +1212,7 @@ function renderArchiveBackupCard(ctx) {
 }
 
 async function renderBackupTab(ctx, reload) {
-  const [bk, led] = await Promise.all([ctx.api.get('/api/v2/system/backup'), ctx.api.get('/api/v2/tx/ledger').catch(() => null)]);
+  const [bk, led] = await Promise.all([ctx.api.get('/api/system/backup'), ctx.api.get('/api/tx/ledger').catch(() => null)]);
   const toml = String(bk?.toml || '');
   const lines = toml ? toml.split(/\r?\n/).length : 0;
   const bytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(toml).length : toml.length;
@@ -1281,7 +1281,7 @@ function openCronModal(ctx, raw, onSaved) {
     if (err) { errHost.appendChild(renderAlert('warn', '计划任务语法错误', err)); return; }
     saveBtn.disabled = true; saveBtn.textContent = '正在保存…';
     try {
-      await ctx.api.post('/api/v2/system/cron', { content: ta.value });
+      await ctx.api.post('/api/system/cron', { content: ta.value });
       ctx.store.closeModal();
       ctx.store.toast('计划任务已保存并生效', 'ok');
       if (onSaved) await onSaved();
@@ -1313,7 +1313,7 @@ function openRebootModal(ctx) {
   const goBtn = mkBtn('确认立即重启', 'btn-danger', async () => {
     goBtn.disabled = true; goBtn.textContent = '正在下发重启…';
     try {
-      await ctx.api.post('/api/v2/system/reboot', { confirm: true });
+      await ctx.api.post('/api/system/reboot', { confirm: true });
       ctx.store.closeModal();
       ctx.store.toast('设备正在安全重启，约 60 秒后恢复联网…', 'warn');
     } catch (err) {
@@ -1337,7 +1337,7 @@ function openResetModal(ctx, nandRo) {
     if (phIn.value.trim() !== 'RESET') { errHost.appendChild(renderAlert('warn', '确认词不匹配', '请完整输入大写 RESET 后提交。')); return; }
     goBtn.disabled = true; goBtn.textContent = '正在执行重置…';
     try {
-      await ctx.api.post('/api/v2/system/factory-reset', { confirm_phrase: 'FACTORY-RESET' });
+      await ctx.api.post('/api/system/factory-reset', { confirm_phrase: 'FACTORY-RESET' });
       ctx.store.closeModal();
       ctx.store.toast('已受理恢复出厂设置请求，设备即将重置并重启…', 'warn');
     } catch (err) {
@@ -1360,7 +1360,7 @@ function openResetModal(ctx, nandRo) {
 }
 
 async function renderMaintenanceTab(ctx, reload) {
-  const [cronData, genData] = await Promise.all([ctx.api.get('/api/v2/system/cron').catch(() => ({ content: '' })), ctx.api.get('/api/v2/system/general').catch(() => ({}))]);
+  const [cronData, genData] = await Promise.all([ctx.api.get('/api/system/cron').catch(() => ({ content: '' })), ctx.api.get('/api/system/general').catch(() => ({}))]);
   const raw = String(cronData?.content || '');
   const rows = parseCron(raw);
   const rb = rows.find((e) => e.isReboot) || null;
@@ -1396,7 +1396,7 @@ async function renderMaintenanceTab(ctx, reload) {
 // ---------------------------------------------------------------------------
 
 async function renderPackagesTab(ctx, reload, stateRef) {
-  const data = await ctx.api.get('/api/v2/system/packages');
+  const data = await ctx.api.get('/api/system/packages');
   const pkgs = Array.isArray(data?.packages) ? data.packages : [];
   const repos = Array.isArray(data?.repositories) ? data.repositories : [];
   const locked = isReplay(ctx);
@@ -1428,7 +1428,7 @@ async function renderPackagesTab(ctx, reload, stateRef) {
     btn.disabled = true; btn.textContent = '执行中…';
     try {
       const payload = pkgName ? { action, package: pkgName, name: pkgName } : { action };
-      const res = await ctx.api.post('/api/v2/system/packages', payload);
+      const res = await ctx.api.post('/api/system/packages', payload);
       const out = res?.output || res?.stdout || res?.stderr || '';
       if (res?.ok === false || (res?.exit_code != null && Number(res.exit_code) !== 0)) {
         const msg = res?.message || res?.error || out || `退出码 ${res.exit_code}`;
@@ -1455,7 +1455,7 @@ async function renderPackagesTab(ctx, reload, stateRef) {
     const goBtn = mkBtn('确认卸载', 'btn-danger', async () => {
       clr(errBox); goBtn.disabled = true; goBtn.textContent = '正在卸载…';
       try {
-        const res = await ctx.api.post('/api/v2/system/packages', { action: 'remove', package: pkg.name, name: pkg.name });
+        const res = await ctx.api.post('/api/system/packages', { action: 'remove', package: pkg.name, name: pkg.name });
         if (res?.ok === false || (res?.exit_code != null && Number(res.exit_code) !== 0)) {
           throw new Error(res?.message || res?.error || res?.output || `退出码 ${res.exit_code}`);
         }
@@ -1527,7 +1527,7 @@ async function renderPackagesTab(ctx, reload, stateRef) {
     searchBtn.disabled = true; searchBtn.textContent = '搜索中…';
     clr(searchHost);
     try {
-      const res = await ctx.api.post('/api/v2/system/packages', { action: 'search', query: q, keyword: q, package: q });
+      const res = await ctx.api.post('/api/system/packages', { action: 'search', query: q, keyword: q, package: q });
       const raw = Array.isArray(res?.results) ? res.results : Array.isArray(res?.packages) ? res.packages : [];
       const normRows = raw.map((it) => {
         if (typeof it === 'string') return { name: it, version: '--', description: '' };

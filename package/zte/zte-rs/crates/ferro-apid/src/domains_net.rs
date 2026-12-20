@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Real sysroot-parameterized OpenWrt network domain adapters for `ferro-apid`:
-//! - Overview active connections (`/api/v2/overview/connections`)
-//! - M2 WAN (`/api/v2/wan/{pon,interfaces,ipv6,iptv,tunnels}`)
-//! - M3 Clients (`/api/v2/clients{,/list,/policy,/groups,/{mac}/detail,/{mac}/woe,/{mac}/action}`)
-//! - M4 Traffic (`/api/v2/traffic/{qos,apps,apps/override,lowlat,routing}`)
-//! - M5 Wireless (`/api/v2/wireless/{radios,wifi7,ssids,mesh,roam,roaming,spectrum}`)
+//! - Overview active connections (`/api/overview/connections`)
+//! - M2 WAN (`/api/wan/{pon,interfaces,ipv6,iptv,tunnels}`)
+//! - M3 Clients (`/api/clients{,/list,/policy,/groups,/{mac}/detail,/{mac}/woe,/{mac}/action}`)
+//! - M4 Traffic (`/api/traffic/{qos,apps,apps/override,lowlat,routing}`)
+//! - M5 Wireless (`/api/wireless/{radios,wifi7,ssids,mesh,roam,roaming,spectrum}`)
 //!
 //! Strict invariants:
 //! - Zero external crates, zero AI / zero MCP, zero hardcoded fake data
 //! - Every path resolves under optional `sysroot` for offline & integration testing
 //! - Every payload includes top-level `board_id`, `compatible`, and flat `Receipt5D`
 //! - Real Issue #24 `hostapd` `AP-ENABLED` readiness probe on wireless interfaces
-//! - Real Issue #25 false-positive app override store (`POST`/`DELETE /api/v2/traffic/apps/override`)
+//! - Real Issue #25 false-positive app override store (`POST`/`DELETE /api/traffic/apps/override`)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1039,7 +1039,7 @@ fn device_section_ports(sec: &UciSection) -> Vec<String> {
 }
 
 // ============================================================================
-// Overview Connections (`/api/v2/overview/connections`)
+// Overview Connections (`/api/overview/connections`)
 // ============================================================================
 
 struct ConnRow {
@@ -1196,7 +1196,7 @@ pub fn handle_overview_connections(
 }
 
 // ============================================================================
-// M3 Clients (`/api/v2/clients*`)
+// M3 Clients (`/api/clients*`)
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -2089,7 +2089,7 @@ pub fn handle_client_action(
 }
 
 // ============================================================================
-// M4 Traffic (`/api/v2/traffic/{qos,apps,lowlat,routing}`)
+// M4 Traffic (`/api/traffic/{qos,apps,lowlat,routing}`)
 // ============================================================================
 
 const DEFAULT_QOS_WEIGHTS: [u64; 8] = [0, 64, 48, 32, 24, 16, 8, 4];
@@ -2898,7 +2898,7 @@ pub fn handle_traffic_routing_set(
 }
 
 // ============================================================================
-// M2 WAN (`/api/v2/wan/{pon,interfaces,ipv6,iptv,tunnels}`)
+// M2 WAN (`/api/wan/{pon,interfaces,ipv6,iptv,tunnels}`)
 // ============================================================================
 
 pub fn has_pon_hardware_node(sysroot: Option<&Path>) -> bool {
@@ -5154,7 +5154,7 @@ pub(crate) fn execute_wan_redial(
     HttpResponse::json(200, w.into_string())
 }
 
-/// `GET /api/v2/wan/dial-log` — return filtered, credential-redacted PPPoE/netifd/DHCP dial log lines.
+/// `GET /api/wan/dial-log` — return filtered, credential-redacted PPPoE/netifd/DHCP dial log lines.
 pub fn handle_wan_dial_log(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -6642,7 +6642,7 @@ pub fn handle_wan_tunnels(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
 }
 
 // ============================================================================
-// M5 Wireless (`/api/v2/wireless/*` — with real Issue #24 hostapd AP-ENABLED check!)
+// M5 Wireless (`/api/wireless/*` — with real Issue #24 hostapd AP-ENABLED check!)
 // ============================================================================
 
 /// Probe real `hostapd` `AP-ENABLED` readiness for a wireless interface (Issue #24 + #27-2).
@@ -8809,7 +8809,7 @@ mod tests {
 
         let board = BoardCapabilities::g100s_17n3();
 
-        // Mark 5018 ignored via POST /api/v2/traffic/apps/override
+        // Mark 5018 ignored via POST /api/traffic/apps/override
         let ov_ign = handle_traffic_apps_override(
             &make_req("{\"app_id\":\"5018\",\"action\":\"ignore\",\"reason\":\"iot_false_positive\"}"),
             &tx,
@@ -8820,7 +8820,7 @@ mod tests {
         assert_eq!(ov_ign.status, 200, "{}", resp_body(&ov_ign));
         assert!(resp_body(&ov_ign).contains("\"ignored\":true"));
 
-        // GET /api/v2/traffic/apps must annotate 5018 as ignored, surface ignored_apps, and merge UCI rules
+        // GET /api/traffic/apps must annotate 5018 as ignored, surface ignored_apps, and merge UCI rules
         let apps = resp_body(&handle_traffic_apps_get(Some(&sys), &tx, &board));
         assert!(apps.contains("\"app_id\":\"5018\""), "{apps}");
         assert!(apps.contains("\"ignored\":true"), "{apps}");
@@ -9020,7 +9020,7 @@ mod tests {
 
         let board = BoardCapabilities::g100s_17n3();
 
-        // 1. GET /api/v2/wan/interfaces exposes PPPoE fields + pending + errors
+        // 1. GET /api/wan/interfaces exposes PPPoE fields + pending + errors
         let iface_get = resp_body(&handle_wan_interfaces_get(Some(&sys), &board));
         assert!(iface_get.contains(r#""ipv6":"auto""#), "{iface_get}");
         assert!(iface_get.contains(r#""keepalive":"5 5""#), "{iface_get}");
@@ -9030,7 +9030,7 @@ mod tests {
         assert!(iface_get.contains(r#""pending":false"#), "{iface_get}");
         assert!(iface_get.contains(r#""errors":[]"#), "{iface_get}");
 
-        // 2. POST /api/v2/wan/interfaces accepts DNS as JSON Array + PPPoE options + clears
+        // 2. POST /api/wan/interfaces accepts DNS as JSON Array + PPPoE options + clears
         let save_arr = handle_wan_interfaces_set(
             &make_req(
                 r#"{"action":"save","name":"wan","proto":"pppoe","device":"pon.41",
@@ -9062,11 +9062,11 @@ mod tests {
         assert_eq!(wan_st.errors[0].subsystem, "pppoe");
         assert_eq!(wan_st.errors[0].code, "AUTH_FAILED");
 
-        // 4. GET /api/v2/wan/dial-log filters dial lines & redacts passwords
+        // 4. GET /api/wan/dial-log filters dial lines & redacts passwords
         let dl_req = HttpRequest {
             method: "GET".to_string(),
-            target: "/api/v2/wan/dial-log?lines=50".to_string(),
-            path: "/api/v2/wan/dial-log".to_string(),
+            target: "/api/wan/dial-log?lines=50".to_string(),
+            path: "/api/wan/dial-log".to_string(),
             query: "lines=50".to_string(),
             headers: BTreeMap::new(),
             body: Vec::new(),

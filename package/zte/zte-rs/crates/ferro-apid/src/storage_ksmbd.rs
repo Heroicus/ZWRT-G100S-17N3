@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! USB storage mount management & `ksmbd` SMB share backend
-//! (`GET/POST /api/v2/services/storage`).
+//! (`GET/POST /api/services/storage`).
 //!
 //! Security & architecture invariants:
 //! - Strictly validates block devices (`/dev/sd*`, `/dev/nvme*`, `/dev/mmcblk*`) and mount
@@ -1308,7 +1308,7 @@ fn render_storage_json(
     w.into_string()
 }
 
-/// `GET /api/v2/services/storage` — live USB storage disks, mounts, and `ksmbd` share config.
+/// `GET /api/services/storage` — live USB storage disks, mounts, and `ksmbd` share config.
 pub fn handle_services_storage_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -1316,7 +1316,7 @@ pub fn handle_services_storage_get(
     HttpResponse::json(200, render_storage_json(sysroot, board, None, None, None))
 }
 
-/// `POST /api/v2/services/storage` — mount/umount USB partitions & manage `ksmbd` shares.
+/// `POST /api/services/storage` — mount/umount USB partitions & manage `ksmbd` shares.
 pub fn handle_services_storage_post(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -2329,7 +2329,7 @@ fn render_filetransfer_list_json(
     w.into_string()
 }
 
-/// `GET /api/v2/services/filetransfer` — list `/tmp/upload` files or download `?download=<name>`.
+/// `GET /api/services/filetransfer` — list `/tmp/upload` files or download `?download=<name>`.
 pub fn handle_services_filetransfer_get(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -2391,7 +2391,7 @@ pub fn handle_services_filetransfer_get(
     )
 }
 
-/// `POST /api/v2/services/filetransfer` — upload raw binary (`?filename=<name>`, `<= 16 MiB`),
+/// `POST /api/services/filetransfer` — upload raw binary (`?filename=<name>`, `<= 16 MiB`),
 /// delete (`{ action: "delete", name }`), or install local APK (`{ action: "install_apk", name }`).
 pub fn handle_services_filetransfer_post(
     req: &HttpRequest,
@@ -2595,8 +2595,8 @@ mod tests {
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/storage".to_string(),
-            path: "/api/v2/services/storage".to_string(),
+            target: "/api/services/storage".to_string(),
+            path: "/api/services/storage".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),
@@ -2849,8 +2849,8 @@ mod tests {
         // 1. Traversal / hidden filename rejected.
         let bad_up = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer?filename=../evil.apk".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer?filename=../evil.apk".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: "filename=../evil.apk".to_string(),
             headers: BTreeMap::new(),
             body: b"bad".to_vec(),
@@ -2863,8 +2863,8 @@ mod tests {
         // 2. Upload valid .apk file.
         let ok_up = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer?filename=demo-tool.apk".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer?filename=demo-tool.apk".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: "filename=demo-tool.apk".to_string(),
             headers: BTreeMap::new(),
             body: b"APK_TEST_BYTES_12345".to_vec(),
@@ -2879,8 +2879,8 @@ mod tests {
         // 3. List & download return exact uploaded bytes.
         let dl_req = HttpRequest {
             method: "GET".to_string(),
-            target: "/api/v2/services/filetransfer?download=demo-tool.apk".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer?download=demo-tool.apk".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: "download=demo-tool.apk".to_string(),
             headers: BTreeMap::new(),
             body: Vec::new(),
@@ -2892,8 +2892,8 @@ mod tests {
         // 4. Install local .apk succeeds in offline sysroot; non-.apk & symlink rejected.
         let inst_req = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: b"{\"action\":\"install_apk\",\"name\":\"demo-tool.apk\"}".to_vec(),
@@ -2904,8 +2904,8 @@ mod tests {
 
         let bad_ext_req = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: b"{\"action\":\"install_apk\",\"name\":\"not-an-apk.txt\"}".to_vec(),
@@ -2922,8 +2922,8 @@ mod tests {
         .unwrap();
         let sym_dl = HttpRequest {
             method: "GET".to_string(),
-            target: "/api/v2/services/filetransfer?download=evil-link.apk".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer?download=evil-link.apk".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: "download=evil-link.apk".to_string(),
             headers: BTreeMap::new(),
             body: Vec::new(),
@@ -2934,8 +2934,8 @@ mod tests {
         );
         let sym_inst = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: b"{\"action\":\"install_apk\",\"name\":\"evil-link.apk\"}".to_vec(),
@@ -2948,8 +2948,8 @@ mod tests {
         // 5. Delete removes uploaded file cleanly.
         let del_req = HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/services/filetransfer".to_string(),
-            path: "/api/v2/services/filetransfer".to_string(),
+            target: "/api/services/filetransfer".to_string(),
+            path: "/api/services/filetransfer".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: b"{\"action\":\"delete\",\"name\":\"demo-tool.apk\"}".to_vec(),

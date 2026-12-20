@@ -271,7 +271,7 @@ function openDialLogModal(ctx) {
     refreshBtn.disabled = true;
     drawLogs();
     try {
-      const res = await ctx.api.get('/api/v2/wan/dial-log');
+      const res = await ctx.api.get('/api/wan/dial-log');
       allLines = extractDialLogLines(res);
     } catch (err) {
       loadError = err;
@@ -608,7 +608,7 @@ function openLineModal(ctx, { mode, line, physPorts, existingIds, onSaved }) {
 
         submitBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/wan/multiwan', payload);
+          await ctx.api.post('/api/wan/multiwan', payload);
           ctx.store.closeModal();
           ctx.store.toast(isEdit ? `线路 ${lineName} 配置已保存` : `已新增线路 ${lineName}（已加入 WAN 防火墙区域）`, 'ok');
           if (onSaved) await onSaved();
@@ -642,7 +642,7 @@ function openDeleteLineModal(ctx, line, onDeleted) {
       onClick: async () => {
         confirmBtn.disabled = true;
         try {
-          await ctx.api.post('/api/v2/wan/multiwan', {
+          await ctx.api.post('/api/wan/multiwan', {
             action: 'delete',
             name: line.logical_wan_id,
             logical_wan_id: line.logical_wan_id,
@@ -721,7 +721,7 @@ export async function renderMultiwanTab(ctx) {
       }
       let fresh;
       try {
-        fresh = await ctx.api.get('/api/v2/wan/multiwan');
+        fresh = await ctx.api.get('/api/wan/multiwan');
       } catch {
         if (tick < REDIAL_POLL_MAX_TICKS) {
           scheduleRedialPoll(id, prev, tick + 1);
@@ -787,7 +787,7 @@ export async function renderMultiwanTab(ctx) {
     try {
       const payload = { logical_wan: id, logical_wan_id: id, name: id };
       if (line?.pppoe_session_id > 0) payload.pppoe_sid = line.pppoe_session_id;
-      const resp = await ctx.api.post('/api/v2/wan/multiwan/redial', payload);
+      const resp = await ctx.api.post('/api/wan/multiwan/redial', payload);
 
       if (resp && (resp.ok === false || resp.redial_ok === false || resp.error)) {
         redialingIds.delete(id);
@@ -830,7 +830,7 @@ export async function renderMultiwanTab(ctx) {
 
   async function fetchData() {
     try {
-      const data = await ctx.api.get('/api/v2/wan/multiwan');
+      const data = await ctx.api.get('/api/wan/multiwan');
       lastData = data;
       return data;
     } catch (err) {

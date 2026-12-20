@@ -42,6 +42,8 @@ load_cfg() {
 	[ -n "$CFG_MTU" ] || CFG_MTU="1360"
 	CFG_OVERSEAS_DNS="$(uci_get overseas_dns)"
 	[ -n "$CFG_OVERSEAS_DNS" ] || CFG_OVERSEAS_DNS="1.1.1.1 8.8.8.8 2606:4700:4700::1111"
+	CFG_DNS_MODE="$(uci_get dns_mode)"
+	[ -n "$CFG_DNS_MODE" ] || CFG_DNS_MODE="compact"
 	CFG_WAN_DEV="$(uci_get wan_dev)"
 	if [ -z "$CFG_WAN_DEV" ]; then
 		if ip link show pppoe-wan >/dev/null 2>&1; then
@@ -250,6 +252,9 @@ cmd_up() {
 	discover_remotes_from_conf "$conf"
 
 	mkdir -p "$STATE_DIR/dnsmasq.d"
+	if [ ! -s "$STATE_DIR/dnsmasq.d/10-cn-domains.conf" ] && [ -x /usr/sbin/ipsec-gw-update ]; then
+		/usr/sbin/ipsec-gw-update --dns-only --no-restart >/dev/null 2>&1 || true
+	fi
 	touch "$FLAG"
 	uci -q set ipsec_gw.main.enabled='1' 2>/dev/null && uci -q commit ipsec_gw 2>/dev/null || true
 
@@ -265,6 +270,7 @@ cmd_up() {
 	done
 	uci set dhcp.@dnsmasq[0].confdir="$STATE_DIR/dnsmasq.d"
 	uci set dhcp.@dnsmasq[0].dns_redirect='1'
+	uci set dhcp.@dnsmasq[0].cachesize='2000'
 	uci set dhcp.@dnsmasq[0].min_cache_ttl='60'
 	uci set dhcp.@dnsmasq[0].use_stale_cache='300'
 	uci commit dhcp

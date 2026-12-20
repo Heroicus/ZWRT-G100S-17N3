@@ -22,7 +22,7 @@ export async function renderRoamingTab(ctx) {
     clearEl(host);
     let data;
     try {
-      data = await ctx.api.get('/api/v2/wireless/roaming');
+      data = await ctx.api.get('/api/wireless/roaming');
     } catch (err) {
       host.appendChild(renderAlert('danger', '无法读取无线漫游设置', String(err?.message || err)));
       return;
@@ -139,7 +139,7 @@ export async function renderRoamingTab(ctx) {
           saveBtn.disabled = true;
           saveBtn.textContent = '保存中…';
           try {
-            await ctx.api.post('/api/v2/wireless/roaming', {
+            await ctx.api.post('/api/wireless/roaming', {
               enabled: enChk.checked,
               ieee80211k: kChk.checked,
               ieee80211v: vChk.checked,

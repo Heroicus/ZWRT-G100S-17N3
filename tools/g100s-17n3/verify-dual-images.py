@@ -22,8 +22,8 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.0.1"
-SEQUENCE = 401
+VERSION = "4.0.2"
+SEQUENCE = 402
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -451,7 +451,7 @@ def manifest(path):
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 13), ("zte-iptv-omcproxy", 6),
                           ("sqm-npu-policy", 29), ("zte-iptv-msd", 6), ("zte-meshd", 19),
-                          ("zte-fttrd", 15), ("ddnsto", 2), ("ferro-ipsec-gw", 1),
+                          ("zte-fttrd", 15), ("ddnsto", 2), ("ferro-ipsec-gw", 2),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
@@ -529,8 +529,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.0.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.0.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.0.2/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.0.2 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -568,9 +568,9 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.0.1)")
+            "Missing or unexpected etc/zwrt_version (expected 4.0.2)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
-    require(b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96 and
+    require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,
             "Missing FerroOS 4.0 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
     root_idx = read("www/index.html")

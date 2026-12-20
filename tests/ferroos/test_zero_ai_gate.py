@@ -39,7 +39,7 @@ FORBIDDEN_CODE_PATTERNS = [
     re.compile(r"\bMcpServer\b"),
     re.compile(r"\bMCP_TOOLS\b"),
     re.compile(r"mcp-session-id", re.IGNORECASE),
-    re.compile(r"/api/v2/mcp\b", re.IGNORECASE),
+    re.compile(r"/api(?:/v2)?/mcp\b", re.IGNORECASE),
     re.compile(r"\bopenai\b", re.IGNORECASE),
     re.compile(r"\banthropic\b", re.IGNORECASE),
     re.compile(r"\bchat_completion\b", re.IGNORECASE),
@@ -47,7 +47,7 @@ FORBIDDEN_CODE_PATTERNS = [
 ]
 
 FORBIDDEN_CONTRACT_PATTERNS = [
-    re.compile(r"/api/v2/mcp\b", re.IGNORECASE),
+    re.compile(r"/api(?:/v2)?/mcp\b", re.IGNORECASE),
     re.compile(r"\bmcp-session-id\b", re.IGNORECASE),
     re.compile(r"\bMcpHandler\b"),
     re.compile(r"\bMcpConfig\b"),

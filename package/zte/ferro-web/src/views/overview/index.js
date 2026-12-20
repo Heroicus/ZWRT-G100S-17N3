@@ -816,10 +816,10 @@ function openClientQuickModal(ctx, client, onUpdated) {
         saveBtn.textContent = '正在下发…';
         try {
           if (dlMbps === 0 && ulMbps === 0) {
-            await ctx.api.del(`/api/v2/traffic/limits?mac=${encodeURIComponent(client.mac)}`);
+            await ctx.api.del(`/api/traffic/limits?mac=${encodeURIComponent(client.mac)}`);
             ctx.store.toast(`已取消 ${displayName} 的硬件限速`, 'ok');
           } else {
-            await ctx.api.post('/api/v2/traffic/limits', {
+            await ctx.api.post('/api/traffic/limits', {
               mac: client.mac,
               download_bit_s: Math.round(dlMbps * 1_000_000),
               upload_bit_s: Math.round(ulMbps * 1_000_000),
@@ -948,7 +948,7 @@ function renderCompactScenarioSwitcher(ctx, activeId, onChanged) {
               return;
             }
             try {
-              await ctx.api.post('/api/v2/traffic/qos', sc.payload);
+              await ctx.api.post('/api/traffic/qos', sc.payload);
               cachedScenario = sc.id;
               ctx.store.toast(`已切换至「${sc.label}」并同步至硬件队列`, 'ok');
               if (typeof onChanged === 'function') onChanged(sc.id);
@@ -1471,7 +1471,7 @@ function renderClientsListBody(ctx, clients, onRefreshClients) {
 async function renderConnectionsSub(ctx) {
   let data = {};
   try {
-    data = await ctx.api.get('/api/v2/overview/connections?limit=100');
+    data = await ctx.api.get('/api/overview/connections?limit=100');
   } catch (_) {}
   const rows = Array.isArray(data?.connections) ? data.connections : [];
   const hwCnt = rows.filter((r) => r.hw_offload).length;
@@ -1605,7 +1605,7 @@ function renderResourcesSub(ctx, ov) {
 async function renderTimemachineSub(ctx) {
   let data = {};
   try {
-    data = await ctx.api.get('/api/v2/blackbox/frames?limit=120');
+    data = await ctx.api.get('/api/blackbox/frames?limit=120');
   } catch (_) {}
   const frames = Array.isArray(data?.frames) ? data.frames : [];
   const isReplay = ctx.api.isReplayMode();
@@ -1709,7 +1709,7 @@ export async function renderView(ctx, subRoute) {
 
   let ov = ctx.store.getState().overview || {};
   try {
-    const fresh = await ctx.api.get('/api/v2/overview');
+    const fresh = await ctx.api.get('/api/overview');
     if (fresh && typeof fresh === 'object') {
       ov = fresh;
       ctx.store.setState({ overview: fresh });
@@ -1816,7 +1816,7 @@ export async function renderView(ctx, subRoute) {
     radarState.loading = true;
     paintRadar();
     try {
-      const res = await ctx.api.get('/api/v2/overview/radar');
+      const res = await ctx.api.get('/api/overview/radar');
       if (typeof document === 'undefined') return;
       if (Array.isArray(res?.targets)) {
         radarState.targets = res.targets;
@@ -1834,7 +1834,7 @@ export async function renderView(ctx, subRoute) {
   async function fetchClients() {
     if (typeof document === 'undefined') return;
     try {
-      const res = await ctx.api.get('/api/v2/clients/list');
+      const res = await ctx.api.get('/api/clients/list');
       if (typeof document === 'undefined') return;
       if (Array.isArray(res?.clients)) {
         clientRows = res.clients;
@@ -1847,7 +1847,7 @@ export async function renderView(ctx, subRoute) {
   async function fetchActiveScenario() {
     if (typeof document === 'undefined') return;
     try {
-      const qos = await ctx.api.get('/api/v2/traffic/qos');
+      const qos = await ctx.api.get('/api/traffic/qos');
       if (typeof document === 'undefined') return;
       if (qos?.profile && SCENARIOS.some((s) => s.id === qos.profile)) {
         currentScenario = qos.profile;
@@ -1860,7 +1860,7 @@ export async function renderView(ctx, subRoute) {
   async function fetchFttr() {
     if (typeof document === 'undefined') return;
     try {
-      const res = await ctx.api.get('/api/v2/wireless/fttr');
+      const res = await ctx.api.get('/api/wireless/fttr');
       if (typeof document === 'undefined') return;
       if (res && typeof res === 'object') {
         fttrState = res;

@@ -104,6 +104,7 @@ define Package/ferro-base-defaults/install
 	$(INSTALL_DATA) ./files/etc/uci-defaults/09_istoreos $(1)/etc/uci-defaults/09_istoreos
 	$(INSTALL_DATA) ./files/etc/uci-defaults/41_upnp_force $(1)/etc/uci-defaults/41_upnp_force
 	$(INSTALL_BIN) ./files/etc/uci-defaults/94-ferro-cpufreq-defaults $(1)/etc/uci-defaults/94-ferro-cpufreq-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/95-ferro-mem-slim $(1)/etc/uci-defaults/95-ferro-mem-slim
 	$(INSTALL_BIN) ./files/etc/uci-defaults/99_fullcone_nat_fw4 $(1)/etc/uci-defaults/99_fullcone_nat_fw4
 	$(INSTALL_DATA) ./files/lib/preinit/99_11_failsafe_dropbear_quick $(1)/lib/preinit/99_11_failsafe_dropbear_quick
 	$(INSTALL_BIN) ./files/usr/libexec/blockmount.sh $(1)/usr/libexec/blockmount.sh
@@ -111,7 +112,7 @@ define Package/ferro-base-defaults/install
 	$(INSTALL_BIN) ./files/usr/sbin/curl $(1)/usr/sbin/curl
 endef
 
-# P0-02: istoreos-files installs only legacy branding/LuCI glue; all 23 headless runtime
+# P0-02: istoreos-files installs only legacy branding/LuCI glue; all 24 headless runtime
 # files are owned exclusively by ferro-base-defaults (zero file collision).
 define Package/$(PKG_NAME)/install
 	$(CP) ./files/* $(1)/
@@ -134,6 +135,7 @@ define Package/$(PKG_NAME)/install
 		$(1)/etc/uci-defaults/09_istoreos \
 		$(1)/etc/uci-defaults/41_upnp_force \
 		$(1)/etc/uci-defaults/94-ferro-cpufreq-defaults \
+		$(1)/etc/uci-defaults/95-ferro-mem-slim \
 		$(1)/etc/uci-defaults/99_fullcone_nat_fw4 \
 		$(1)/lib/preinit/99_11_failsafe_dropbear_quick \
 		$(1)/usr/libexec/blockmount.sh \

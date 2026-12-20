@@ -140,13 +140,13 @@ function openPairWindowModal(ctx, cfg, isReplay, onUpdated) {
       renderAlert('info', isPair ? '正在开启 Mesh 配对窗口…' : '正在向全部子节点下发最新无线配置…', '请保持子节点通电并等待数秒。')
     );
     try {
-      await ctx.api.post('/api/v2/wireless/mesh', {
+      await ctx.api.post('/api/wireless/mesh', {
         action: actionName,
         enabled: true,
         role: cfg.role === 'agent' ? 'controller' : cfg.role || 'controller',
         backhaul: mode === 'wired' ? cfg.backhaul || 'auto' : 'auto',
       });
-      const latest = await ctx.api.get('/api/v2/wireless/mesh').catch(() => null);
+      const latest = await ctx.api.get('/api/wireless/mesh').catch(() => null);
       const nodes = latest?.nodes || [];
       const childCnt = nodes.filter((n) => !isControllerNode(n)).length;
       clearEl(statusBox);
@@ -214,7 +214,7 @@ export async function renderMeshTab(ctx) {
     clearEl(host);
     let data;
     try {
-      data = await ctx.api.get('/api/v2/wireless/mesh');
+      data = await ctx.api.get('/api/wireless/mesh');
     } catch (err) {
       host.appendChild(renderAlert('danger', '无法读取 Mesh 状态', String(err?.message || err)));
       return;
@@ -279,7 +279,7 @@ export async function renderMeshTab(ctx) {
           saveBtn.disabled = true;
           saveBtn.textContent = '保存中…';
           try {
-            await ctx.api.post('/api/v2/wireless/mesh', {
+            await ctx.api.post('/api/wireless/mesh', {
               action: 'save',
               enabled: enChk.checked,
               role: roleSel.value,
@@ -331,7 +331,7 @@ export async function renderMeshTab(ctx) {
           quickSyncBtn.disabled = true;
           quickSyncBtn.textContent = '同步中…';
           try {
-            await ctx.api.post('/api/v2/wireless/mesh', {
+            await ctx.api.post('/api/wireless/mesh', {
               action: 'sync_all',
               enabled: true,
               role: roleSel.value,

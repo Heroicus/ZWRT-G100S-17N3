@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Pure-Rust DDNSTO remote-control backend (`GET/POST /api/v2/security/ddnsto`,
-//! `GET /api/v2/security/ddnsto/logs`).
+//! Pure-Rust DDNSTO remote-control backend (`GET/POST /api/security/ddnsto`,
+//! `GET /api/security/ddnsto/logs`).
 //!
 //! Security & architecture invariants:
 //! - Strictly headless (talks directly to `/etc/config/ddnsto`, `/usr/sbin/ddnstod`,
@@ -647,7 +647,7 @@ pub fn sanitize_ddnsto_log_line(line: &str, secrets: &[&str]) -> String {
     out_tokens.join(" ")
 }
 
-/// `GET /api/v2/security/ddnsto` — inspect live `ddnstod` installation, process status,
+/// `GET /api/security/ddnsto` — inspect live `ddnstod` installation, process status,
 /// cached `device_id`/`version`, and redacted `/etc/config/ddnsto` configuration.
 pub fn handle_security_ddnsto_get(
     sysroot: Option<&Path>,
@@ -680,7 +680,7 @@ pub fn handle_security_ddnsto_get(
     )
 }
 
-/// `POST /api/v2/security/ddnsto` — control service (`start`/`stop`/`restart`) or save
+/// `POST /api/security/ddnsto` — control service (`start`/`stop`/`restart`) or save
 /// whitelisted `/etc/config/ddnsto` options and apply live.
 pub fn handle_security_ddnsto_post(
     req: &HttpRequest,
@@ -1043,7 +1043,7 @@ pub fn handle_security_ddnsto_post(
     )
 }
 
-/// `GET /api/v2/security/ddnsto/logs` — return the last 60 `ddnsto`/`ddnstod` log lines
+/// `GET /api/security/ddnsto/logs` — return the last 60 `ddnsto`/`ddnstod` log lines
 /// with strict secret redaction (never exposes configured token or password).
 pub fn handle_security_ddnsto_logs(
     sysroot: Option<&Path>,
@@ -1112,8 +1112,8 @@ config ddnsto
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
-            target: "/api/v2/security/ddnsto".to_string(),
-            path: "/api/v2/security/ddnsto".to_string(),
+            target: "/api/security/ddnsto".to_string(),
+            path: "/api/security/ddnsto".to_string(),
             query: String::new(),
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),

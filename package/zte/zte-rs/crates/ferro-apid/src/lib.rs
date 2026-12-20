@@ -6,7 +6,7 @@
 //! - Blocking `accept()` + Condvar-paced 1 Hz blackbox loop (zero busy-wait wakeups)
 //! - `HttpOnly; SameSite=Strict; Secure` cookie auth + `/etc/shadow` verification
 //!   + exact-scheme Origin/Host & CSRF write guard
-//! - WHATWG EventSource SSE bus (`/api/v2/stream`) aligned 1:1 with `events.yaml`
+//! - WHATWG EventSource SSE bus (`/api/stream`) aligned 1:1 with `events.yaml`
 //! - Unified TTL-shared truth snapshot with strict `hw=0` anti-fake-green-light guard
 //! - Flat five-dimensional deterministic execution receipts (`Receipt5D`)
 //! - Real backend wiring to `zwrt-txcfg`, `zte-sqm-ctl`, `zte-npu-ctl`, `zwrt-fw`,
@@ -179,7 +179,7 @@ mod tests {
     fn login_helper(sock: &Path, password: &str) -> (String, String, String) {
         let body = format!("{{\"username\":\"root\",\"password\":\"{password}\"}}");
         let req = format!(
-            "POST /api/v2/auth/login HTTP/1.1\r\n\
+            "POST /api/auth/login HTTP/1.1\r\n\
              Host: 192.168.100.1\r\n\
              Origin: https://192.168.100.1\r\n\
              X-Forwarded-Proto: https\r\n\
@@ -328,7 +328,7 @@ mod tests {
     fn http_parser_blocks_transfer_encoding_and_duplicate_content_length_smuggling() {
         // 1. Transfer-Encoding: chunked MUST be rejected with 501
         let mut te_req = io::Cursor::new(
-            b"POST /api/v2/tx/commit HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/tx/commit HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
         );
         match http::read_http_request(&mut te_req) {
             Err(http::ReadHttpError::Http(501, "VALIDATION_ERROR", _)) => {}
@@ -337,7 +337,7 @@ mod tests {
 
         // 2. Duplicate conflicting Content-Length MUST be rejected with 400
         let mut cl_dup = io::Cursor::new(
-            b"POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}".as_slice(),
+            b"POST /api/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}".as_slice(),
         );
         match http::read_http_request(&mut cl_dup) {
             Err(http::ReadHttpError::Http(400, "VALIDATION_ERROR", _)) => {}
@@ -346,7 +346,7 @@ mod tests {
 
         // 3. Duplicate identical Content-Length MUST also be rejected with 400
         let mut cl_same = io::Cursor::new(
-            b"POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"POST /api/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
         );
         match http::read_http_request(&mut cl_same) {
             Err(http::ReadHttpError::Http(400, "VALIDATION_ERROR", _)) => {}
@@ -524,7 +524,6 @@ mod tests {
 
         let cfg = ApidConfig {
             socket_path: sock.clone(),
-            ready_marker_path: None,
             sysroot: Some(sysroot.clone()),
             tx_state_dir: None,
             tx_config_path: None,
@@ -536,6 +535,7 @@ mod tests {
             max_sse_clients: 8,
             sse_client_queue: 6,
             boot_id: "test-boot-e2e".to_string(),
+            ..ApidConfig::default()
         };
 
         let handle = ApidServer::start(cfg.clone()).expect("start ferro-apid");
@@ -556,12 +556,12 @@ mod tests {
 
         // 1. Unauthenticated healthz verified directly by REAL `zte_ota::probe_ferro_apid_uds`!
         let ota_probe = zte_ota::probe_ferro_apid_uds(&sock, "test-boot-e2e")
-            .expect("zte-ota ControlPlaneHealthProbe must verify ferro-apid /api/v2/healthz");
+            .expect("zte-ota ControlPlaneHealthProbe must verify ferro-apid /api/healthz");
         assert!(ota_probe.healthy);
         assert!(ota_probe.control_plane_ready);
         assert_eq!(ota_probe.head_valid, Some(true));
 
-        let unauth_ov = send_raw_uds(&sock, "GET /api/v2/overview HTTP/1.1\r\nHost: router\r\n\r\n");
+        let unauth_ov = send_raw_uds(&sock, "GET /api/overview HTTP/1.1\r\nHost: router\r\n\r\n");
         assert!(unauth_ov.starts_with("HTTP/1.1 401 "));
         assert!(unauth_ov.contains("\"code\":\"UNAUTHORIZED\""));
         assert!(unauth_ov.contains("\"request_id\":\"req-"));
@@ -569,7 +569,7 @@ mod tests {
         // Query-string token auth MUST be rejected with 401 QUERY_TOKEN_FORBIDDEN (openapi.yaml)
         let query_tok = send_raw_uds(
             &sock,
-            "GET /api/v2/stream?token=leaked123 HTTP/1.1\r\nHost: router\r\n\r\n",
+            "GET /api/stream?token=leaked123 HTTP/1.1\r\nHost: router\r\n\r\n",
         );
         assert!(query_tok.starts_with("HTTP/1.1 401 "));
         assert!(query_tok.contains("\"code\":\"QUERY_TOKEN_FORBIDDEN\""));
@@ -586,7 +586,7 @@ mod tests {
         let downgrade_login = send_raw_uds(
             &sock,
             &format!(
-                "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: http://192.168.100.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: http://192.168.100.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
                 downgrade_body.len(),
                 downgrade_body
             ),
@@ -597,7 +597,7 @@ mod tests {
         let (_login_b, cookie_b, _csrf_b) = login_helper(&sock, "S3cretFerro!");
 
         // Zero AI / MCP route verification
-        let mcp_404 = get_authed(&sock, "/api/v2/mcp", &cookie_a);
+        let mcp_404 = get_authed(&sock, "/api/mcp", &cookie_a);
         assert!(mcp_404.starts_with("HTTP/1.1 404 "));
         assert!(mcp_404.contains("\"code\":\"NOT_FOUND\""));
 
@@ -606,7 +606,7 @@ mod tests {
         let no_csrf = send_raw_uds(
             &sock,
             &format!(
-                "POST /api/v2/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://192.168.100.1\r\nCookie: {cookie_a}\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /api/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://192.168.100.1\r\nCookie: {cookie_a}\r\nContent-Length: {}\r\n\r\n{}",
                 body_freeze.len(),
                 body_freeze
             ),
@@ -617,7 +617,7 @@ mod tests {
         let bad_origin = send_raw_uds(
             &sock,
             &format!(
-                "POST /api/v2/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://evil.example\r\nCookie: {cookie_a}\r\nX-Ferro-CSRF: {csrf_a}\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /api/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://evil.example\r\nCookie: {cookie_a}\r\nX-Ferro-CSRF: {csrf_a}\r\nContent-Length: {}\r\n\r\n{}",
                 body_freeze.len(),
                 body_freeze
             ),
@@ -628,7 +628,7 @@ mod tests {
         let replay_write = send_raw_uds(
             &sock,
             &format!(
-                "POST /api/v2/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://192.168.100.1\r\nCookie: {cookie_a}\r\nX-Ferro-CSRF: {csrf_a}\r\nX-Ferro-View-Mode: replay\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /api/blackbox/freeze HTTP/1.1\r\nHost: 192.168.100.1\r\nOrigin: https://192.168.100.1\r\nCookie: {cookie_a}\r\nX-Ferro-CSRF: {csrf_a}\r\nX-Ferro-View-Mode: replay\r\nContent-Length: {}\r\n\r\n{}",
                 body_freeze.len(),
                 body_freeze
             ),
@@ -636,11 +636,11 @@ mod tests {
         assert!(replay_write.starts_with("HTTP/1.1 409 "));
         assert!(replay_write.contains("\"code\":\"REPLAY_READ_ONLY\""));
 
-        let ok_freeze = post_authed(&sock, "/api/v2/blackbox/freeze", &cookie_a, &csrf_a, body_freeze);
+        let ok_freeze = post_authed(&sock, "/api/blackbox/freeze", &cookie_a, &csrf_a, body_freeze);
         assert!(ok_freeze.starts_with("HTTP/1.1 200 OK"), "freeze failed: {ok_freeze}");
 
         // 4. Capabilities honesty for 17N6: dual board_id + compatible + OpenAPI string enums
-        let caps = get_authed(&sock, "/api/v2/capabilities", &cookie_a);
+        let caps = get_authed(&sock, "/api/capabilities", &cookie_a);
         assert!(caps.starts_with("HTTP/1.1 200 OK"));
         assert!(caps.contains("\"board_id\":\"g100p-17n6\""));
         assert!(caps.contains("\"compatible\":\"zte,g100p-17n6\""));
@@ -665,7 +665,7 @@ mod tests {
                 let mut s = UnixStream::connect(&sock_c).expect("sse connect");
                 s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
                 let req = format!(
-                    "GET /api/v2/stream HTTP/1.1\r\nHost: 192.168.100.1\r\nAccept: text/event-stream\r\nCookie: {ck}\r\n\r\n"
+                    "GET /api/stream HTTP/1.1\r\nHost: 192.168.100.1\r\nAccept: text/event-stream\r\nCookie: {ck}\r\n\r\n"
                 );
                 s.write_all(req.as_bytes()).unwrap();
                 s.flush().unwrap();
@@ -730,7 +730,7 @@ mod tests {
             let sock_c = sock.clone();
             let ck = cookie_a.clone();
             rest_threads.push(thread::spawn(move || {
-                let r = get_authed(&sock_c, "/api/v2/overview", &ck);
+                let r = get_authed(&sock_c, "/api/overview", &ck);
                 assert!(r.starts_with("HTTP/1.1 200 OK"));
                 assert!(r.contains("\"hw_offload_pct\":50.00"));
             }));
@@ -755,7 +755,7 @@ mod tests {
             let mut s = UnixStream::connect(&sock).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let req = format!(
-                "GET /api/v2/stream HTTP/1.1\r\nHost: 192.168.100.1\r\nCookie: {cookie_b}\r\nLast-Event-ID: {ev_id}\r\n\r\n"
+                "GET /api/stream HTTP/1.1\r\nHost: 192.168.100.1\r\nCookie: {cookie_b}\r\nLast-Event-ID: {ev_id}\r\n\r\n"
             );
             s.write_all(req.as_bytes()).unwrap();
             s.flush().unwrap();
@@ -776,11 +776,11 @@ mod tests {
         }
 
         // 8. Logout session A -> immediately emits `event: auth.revoked` & drops its 3 SSE streams
-        let logout_resp = post_authed(&sock, "/api/v2/auth/logout", &cookie_a, &csrf_a, "");
+        let logout_resp = post_authed(&sock, "/api/auth/logout", &cookie_a, &csrf_a, "");
         assert!(logout_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(logout_resp.contains("\"disconnected_sse\":3"));
 
-        let after_logout = get_authed(&sock, "/api/v2/overview", &cookie_a);
+        let after_logout = get_authed(&sock, "/api/overview", &cookie_a);
         assert!(after_logout.starts_with("HTTP/1.1 401 "));
 
         // 9. Graceful stop & clean restart on the SAME socket path (instant Condvar + blocking accept wakeup)
@@ -803,8 +803,14 @@ mod tests {
         }
 
         let handle2 = ApidServer::start(cfg).expect("restart ferro-apid cleanly");
-        let h2 = send_raw_uds(&sock, "GET /api/v2/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
+        let h2 = send_raw_uds(&sock, "GET /api/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
         assert!(h2.starts_with("HTTP/1.1 200 OK"));
+        // Explicit backward-compatibility check: legacy `/api/v2/healthz` transparently routes to `/api/healthz`.
+        let h2_legacy = send_raw_uds(&sock, "GET /api/v2/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
+        assert!(
+            h2_legacy.starts_with("HTTP/1.1 200 OK"),
+            "legacy /api/v2/healthz compat must return 200 OK: {h2_legacy}"
+        );
         handle2.stop();
 
         let _ = fs::remove_dir_all(&dir);
@@ -833,7 +839,7 @@ mod tests {
         // 1. Real `zwrt-txcfg`: diff -> commit -> confirm -> healthz reports real config_gen=1
         let diff_resp = post_authed(
             &sock,
-            "/api/v2/tx/diff",
+            "/api/tx/diff",
             &cookie,
             &csrf,
             "{\"hostname\":\"Ferro-Wave2\"}",
@@ -844,7 +850,7 @@ mod tests {
         // External sandbox mutation via declarative tx/diff MUST be rejected (409 AUTHORITY_VIOLATION)
         let ext_resp = post_authed(
             &sock,
-            "/api/v2/tx/diff",
+            "/api/tx/diff",
             &cookie,
             &csrf,
             "{\"external_sandbox_app\":\"mihomo\"}",
@@ -854,7 +860,7 @@ mod tests {
 
         let commit_resp = post_authed(
             &sock,
-            "/api/v2/tx/commit",
+            "/api/tx/commit",
             &cookie,
             &csrf,
             "{\"hostname\":\"Ferro-Wave2\"}",
@@ -863,11 +869,11 @@ mod tests {
         assert!(commit_resp.contains("\"generation\":1"));
         assert!(commit_resp.contains("\"top_status\":\"Experimental\"")); // 17N6 board_maturity=Experimental
 
-        let confirm_resp = post_authed(&sock, "/api/v2/tx/confirm", &cookie, &csrf, "{}");
+        let confirm_resp = post_authed(&sock, "/api/tx/confirm", &cookie, &csrf, "{}");
         assert!(confirm_resp.starts_with("HTTP/1.1 200 OK"), "confirm: {confirm_resp}");
         assert!(confirm_resp.contains("\"phase\":\"confirmed\""));
 
-        let health_after = send_raw_uds(&sock, "GET /api/v2/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
+        let health_after = send_raw_uds(&sock, "GET /api/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
         assert!(health_after.contains("\"config_gen\":1"));
         assert!(health_after.contains("\"head_valid\":true"));
 
@@ -877,13 +883,13 @@ mod tests {
         raw_cfg.push_str("\n# external script edit\n");
         fs::write(&active_cfg, raw_cfg).unwrap();
 
-        let drift_get = get_authed(&sock, "/api/v2/tx/drift", &cookie);
+        let drift_get = get_authed(&sock, "/api/tx/drift", &cookie);
         assert!(drift_get.starts_with("HTTP/1.1 200 OK"));
         assert!(drift_get.contains("\"has_drift\":true"));
 
         let drift_blocked = post_authed(
             &sock,
-            "/api/v2/tx/commit",
+            "/api/tx/commit",
             &cookie,
             &csrf,
             "{\"hostname\":\"ShouldBlock\"}",
@@ -894,7 +900,7 @@ mod tests {
         // Adopt external drift -> gen=2
         let resolved = post_authed(
             &sock,
-            "/api/v2/tx/drift-resolve",
+            "/api/tx/drift-resolve",
             &cookie,
             &csrf,
             "{\"action\":\"import\"}",
@@ -908,14 +914,14 @@ mod tests {
                 "{{\"mac\":\"02:00:00:00:00:{idx:02x}\",\"upload_bit_s\":10000000,\"download_bit_s\":50000000,\"online\":{}}}",
                 if idx <= 20 { "true" } else { "false" }
             );
-            let r = post_authed(&sock, "/api/v2/traffic/limits", &cookie, &csrf, &body);
+            let r = post_authed(&sock, "/api/traffic/limits", &cookie, &csrf, &body);
             assert!(r.starts_with("HTTP/1.1 200 OK"), "slot {idx} failed: {r}");
         }
 
         // 33rd distinct MAC MUST return 409 HARDWARE_SLOTS_EXHAUSTED with exact SlotAllocationErrorDetails
         let slot33 = post_authed(
             &sock,
-            "/api/v2/traffic/limits",
+            "/api/traffic/limits",
             &cookie,
             &csrf,
             "{\"mac\":\"02:00:00:00:00:21\",\"upload_bit_s\":10000000,\"download_bit_s\":50000000}",
@@ -931,7 +937,7 @@ mod tests {
         // Updating an already-allocated MAC succeeds even at 32/32
         let update_existing = post_authed(
             &sock,
-            "/api/v2/clients/02:00:00:00:00:01/action",
+            "/api/clients/02:00:00:00:00:01/action",
             &cookie,
             &csrf,
             "{\"upload_bit_s\":20000000,\"download_bit_s\":80000000}",
@@ -941,7 +947,7 @@ mod tests {
 
         // Explicit release frees 1 slot -> 33rd MAC now succeeds
         let del_req = format!(
-            "DELETE /api/v2/traffic/limits?mac=02:00:00:00:00:20 HTTP/1.1\r\n\
+            "DELETE /api/traffic/limits?mac=02:00:00:00:00:20 HTTP/1.1\r\n\
              Host: 192.168.100.1\r\nOrigin: https://192.168.100.1\r\nX-Forwarded-Proto: https\r\n\
              Cookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: 0\r\n\r\n"
         );
@@ -951,7 +957,7 @@ mod tests {
 
         let slot33_now = post_authed(
             &sock,
-            "/api/v2/traffic/limits",
+            "/api/traffic/limits",
             &cookie,
             &csrf,
             "{\"mac\":\"02:00:00:00:00:21\",\"upload_bit_s\":10000000,\"download_bit_s\":50000000}",
@@ -959,22 +965,22 @@ mod tests {
         assert!(slot33_now.starts_with("HTTP/1.1 200 OK"));
 
         // 3. Real `zwrt-fw` PolicyMetadataContract
-        let routing = get_authed(&sock, "/api/v2/traffic/routing", &cookie);
+        let routing = get_authed(&sock, "/api/traffic/routing", &cookie);
         assert!(routing.starts_with("HTTP/1.1 200 OK"));
         assert!(routing.contains("\"ct_mark_exclusive_sqm\":true"));
 
         // 4. Real `zte-npu-ctl` Multi-WAN + USB-WAN D-22 + FTTR laser guard on 17N6
-        let mw = get_authed(&sock, "/api/v2/wan/multiwan", &cookie);
+        let mw = get_authed(&sock, "/api/wan/multiwan", &cookie);
         assert!(mw.starts_with("HTTP/1.1 200 OK"));
         assert!(mw.contains("\"multiwan_fwmark_mask\":\"0x000000ff\""));
         assert!(mw.contains("\"unsupported_smac0_in_use\""));
 
-        let fttr_laser = post_authed(&sock, "/api/v2/wireless/fttr/laser", &cookie, &csrf, "{}");
+        let fttr_laser = post_authed(&sock, "/api/wireless/fttr/laser", &cookie, &csrf, "{}");
         assert!(fttr_laser.starts_with("HTTP/1.1 409 "), "fttr_laser: {fttr_laser}");
         assert!(fttr_laser.contains("\"code\":\"BOARD_CAPABILITY_UNSUPPORTED\""));
 
         // 5. Real `zte-ota` single-UBI status & transit .itb rejection
-        let ota_st = get_authed(&sock, "/api/v2/system/ota", &cookie);
+        let ota_st = get_authed(&sock, "/api/system/ota", &cookie);
         assert!(ota_st.starts_with("HTTP/1.1 200 OK"));
         assert!(ota_st.contains("\"flash_topology\":\"single_ubi_no_rescue\""));
         assert!(ota_st.contains("\"supports_automatic_slot_rollback\":false"));
@@ -982,7 +988,7 @@ mod tests {
 
         let ota_transit = post_authed(
             &sock,
-            "/api/v2/system/ota/apply",
+            "/api/system/ota/apply",
             &cookie,
             &csrf,
             "{\"filename\":\"zwrt-g100p-17n6-transit.itb\"}",
@@ -1048,7 +1054,7 @@ mod tests {
         thread::sleep(Duration::from_millis(120));
 
         let (_resp, cookie, _csrf) = login_helper(&sock, "Pass123!");
-        let frames_resp = get_authed(&sock, "/api/v2/blackbox/frames?limit=10", &cookie);
+        let frames_resp = get_authed(&sock, "/api/blackbox/frames?limit=10", &cookie);
         assert!(frames_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(frames_resp.contains("\"frame_bytes\":128"));
         assert!(frames_resp.contains("\"nand_writes\":0"));
@@ -1057,7 +1063,7 @@ mod tests {
         let mut s = UnixStream::connect(&sock).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let req = format!(
-            "GET /api/v2/blackbox/export HTTP/1.1\r\nHost: 192.168.100.1\r\nCookie: {cookie}\r\n\r\n"
+            "GET /api/blackbox/export HTTP/1.1\r\nHost: 192.168.100.1\r\nCookie: {cookie}\r\n\r\n"
         );
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
@@ -1154,14 +1160,14 @@ mod tests {
             "Ethernet-only WAN board MUST emit pon_interface_ready: null, never false"
         );
 
-        // 2. REAL zte-ota UDS /api/v2/healthz probe MUST also report pon_interface_ready: null & healthy!
+        // 2. REAL zte-ota UDS /api/healthz probe MUST also report pon_interface_ready: null & healthy!
         let uds_probe = zte_ota::probe_ferro_apid_uds(&sock, "w3-eth-boot-999")
             .expect("zte_ota::probe_ferro_apid_uds must succeed on Ethernet-only WAN");
         assert!(uds_probe.healthy);
         assert_eq!(uds_probe.management_lan_ready, Some(true));
         assert_eq!(uds_probe.pon_interface_ready, None);
 
-        let raw_hz = send_raw_uds(&sock, "GET /api/v2/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
+        let raw_hz = send_raw_uds(&sock, "GET /api/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
         assert!(raw_hz.contains("\"pon_interface_ready\":null"), "raw_hz: {raw_hz}");
 
         // 3. Shutdown MUST remove control-plane.ready cleanly!
@@ -1193,7 +1199,7 @@ mod tests {
         // 1. Real evaluate_tx_diff full OpenAPI TxDiffResponse fields
         let diff = post_authed(
             &sock,
-            "/api/v2/tx/diff",
+            "/api/tx/diff",
             &cookie,
             &csrf,
             "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
@@ -1209,7 +1215,7 @@ mod tests {
         // 2. Commit via Mode A SecretVault -> ZERO plaintext secrets written to flash!
         let commit = post_authed(
             &sock,
-            "/api/v2/tx/commit",
+            "/api/tx/commit",
             &cookie,
             &csrf,
             "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
@@ -1228,7 +1234,7 @@ mod tests {
         assert!(!vault_toml.contains("WifiSecretKey#88"), "plaintext leaked into vault.toml!");
 
         // 3. Ferrofile / FerroProfile export also contains ZERO plaintext secrets
-        let ff = get_authed(&sock, "/api/v2/artifacts/ferrofile", &cookie);
+        let ff = get_authed(&sock, "/api/artifacts/ferrofile", &cookie);
         assert!(ff.starts_with("HTTP/1.1 200 OK"));
         assert!(!ff.contains("SuperSecretPppoe99!"));
         assert!(!ff.contains("WifiSecretKey#88"));
@@ -1271,13 +1277,13 @@ mod tests {
         }
 
         // 5. Blackbox JSON export includes top-level board_id & compatible (OpenAPI BlackboxJsonExport)
-        let bb_json = get_authed(&sock, "/api/v2/blackbox/frames?limit=5", &cookie);
+        let bb_json = get_authed(&sock, "/api/blackbox/frames?limit=5", &cookie);
         assert!(bb_json.starts_with("HTTP/1.1 200 OK"));
         assert!(bb_json.contains("\"board_id\":\"g100s-17n3\""));
         assert!(bb_json.contains("\"compatible\":\"zte,g100s-17n3\""));
 
         // 6. Overview includes top-level board_id, compatible, config_gen, receipt
-        let ov = get_authed(&sock, "/api/v2/overview", &cookie);
+        let ov = get_authed(&sock, "/api/overview", &cookie);
         assert!(ov.starts_with("HTTP/1.1 200 OK"));
         assert!(ov.contains("\"board_id\":\"g100s-17n3\""));
         assert!(ov.contains("\"config_gen\":1"));
@@ -1362,14 +1368,14 @@ mod tests {
         let (_resp, cookie, csrf) = login_helper(&sock, "DomainPass!");
 
         // Clients joined from dhcp + arp + conntrack
-        let clients = get_authed(&sock, "/api/v2/clients", &cookie);
+        let clients = get_authed(&sock, "/api/clients", &cookie);
         assert!(clients.starts_with("HTTP/1.1 200 OK"), "clients: {clients}");
         assert!(clients.contains("\"02:11:22:33:44:55\""));
         assert!(clients.contains("\"workstation\""));
         assert!(clients.contains("\"hw_offload_conns\":1"));
 
         // Issue #24: Wireless radios report phy0-ap0 AP-ENABLED and phy1-ap0 DEGRADED_NOT_ENABLED
-        let radios = get_authed(&sock, "/api/v2/wireless/radios", &cookie);
+        let radios = get_authed(&sock, "/api/wireless/radios", &cookie);
         assert!(radios.starts_with("HTTP/1.1 200 OK"), "radios: {radios}");
         assert!(radios.contains("\"ready_state\":\"AP-ENABLED\""));
         assert!(radios.contains("\"ready_state\":\"DEGRADED_NOT_ENABLED\""));
@@ -1378,81 +1384,81 @@ mod tests {
         // Issue #25: Traffic app override POST + GET + DELETE
         let ov_set = post_authed(
             &sock,
-            "/api/v2/traffic/apps/override",
+            "/api/traffic/apps/override",
             &cookie,
             &csrf,
             "{\"app_id\":\"5002\",\"action\":\"ignore\",\"reason\":\"issue_25_false_positive\"}",
         );
         assert!(ov_set.starts_with("HTTP/1.1 200 OK"), "ov_set: {ov_set}");
-        let apps = get_authed(&sock, "/api/v2/traffic/apps", &cookie);
+        let apps = get_authed(&sock, "/api/traffic/apps", &cookie);
         assert!(apps.contains("\"app_id\":\"5002\""));
         assert!(apps.contains("\"heavy_software_dpi_enabled\":false"));
 
         // Security: IPsec INV-03 separation + WireGuard private_key redaction + SSH fingerprint
-        let ipsec = get_authed(&sock, "/api/v2/security/ipsec", &cookie);
+        let ipsec = get_authed(&sock, "/api/security/ipsec", &cookie);
         assert!(ipsec.contains("\"sec_crypto_offload\":\"Supported\""));
         assert!(ipsec.contains("\"forwarding_path\":\"cpu_kernel_xfrm\""));
         assert!(ipsec.contains("\"end_to_end_hw_bypass\":false"));
 
-        let wg = get_authed(&sock, "/api/v2/security/wireguard", &cookie);
+        let wg = get_authed(&sock, "/api/security/wireguard", &cookie);
         assert!(wg.contains("\"***REDACTED***\""));
         assert!(!wg.contains("SUPER_SECRET_WG_PRIVKEY"));
 
-        let access = get_authed(&sock, "/api/v2/security/access", &cookie);
+        let access = get_authed(&sock, "/api/security/access", &cookie);
         assert!(access.contains("\"fingerprint\":\"SHA256:"));
 
         // System: CPU OPP 1200 MHz ceiling + protected core service AUTHORITY_VIOLATION + APK inventory
-        let sys_gen = get_authed(&sock, "/api/v2/system/general", &cookie);
+        let sys_gen = get_authed(&sock, "/api/system/general", &cookie);
         assert!(sys_gen.contains("\"cpu_opp_max_mhz\":1200"));
 
-        let stop_core = post_authed(&sock, "/api/v2/system/services/ferro-apid/stop", &cookie, &csrf, "{}");
+        let stop_core = post_authed(&sock, "/api/system/services/ferro-apid/stop", &cookie, &csrf, "{}");
         assert!(stop_core.starts_with("HTTP/1.1 409 "), "stop_core: {stop_core}");
         assert!(stop_core.contains("\"code\":\"AUTHORITY_VIOLATION\""));
 
-        let pkgs = get_authed(&sock, "/api/v2/system/packages", &cookie);
+        let pkgs = get_authed(&sock, "/api/system/packages", &cookie);
         assert!(pkgs.contains("\"zte-core\""));
 
         // Smoke-check all major GET routes return 200 OK with flat Receipt5D
         for path in [
-            "/api/v2/overview/connections",
-            "/api/v2/wan/pon",
-            "/api/v2/wan/interfaces",
-            "/api/v2/wan/ipv6",
-            "/api/v2/wan/iptv",
-            "/api/v2/wan/tunnels",
-            "/api/v2/clients/policy",
-            "/api/v2/clients/groups",
-            "/api/v2/traffic/qos",
-            "/api/v2/traffic/lowlat",
-            "/api/v2/wireless/ssids",
-            "/api/v2/wireless/mesh",
-            "/api/v2/wireless/roaming",
-            "/api/v2/wireless/spectrum",
-            "/api/v2/security/firewall",
-            "/api/v2/security/nat",
-            "/api/v2/security/rules",
-            "/api/v2/security/ipsets",
-            "/api/v2/security/nftables",
-            "/api/v2/security/sessions",
-            "/api/v2/security/upnp",
-            "/api/v2/services/lan",
-            "/api/v2/services/dhcp",
-            "/api/v2/services/dns",
-            "/api/v2/services/routes",
-            "/api/v2/services/netports",
-            "/api/v2/services/ddns",
-            "/api/v2/services/storage",
-            "/api/v2/services/tools",
-            "/api/v2/services/files",
-            "/api/v2/lab/ab",
-            "/api/v2/lab/hwdiag",
-            "/api/v2/flight/events",
-            "/api/v2/tx/ledger",
-            "/api/v2/system/services",
-            "/api/v2/system/cron",
-            "/api/v2/system/processes",
-            "/api/v2/system/logs",
-            "/api/v2/system/dmesg",
+            "/api/overview/connections",
+            "/api/wan/pon",
+            "/api/wan/interfaces",
+            "/api/wan/ipv6",
+            "/api/wan/iptv",
+            "/api/wan/tunnels",
+            "/api/clients/policy",
+            "/api/clients/groups",
+            "/api/traffic/qos",
+            "/api/traffic/lowlat",
+            "/api/wireless/ssids",
+            "/api/wireless/mesh",
+            "/api/wireless/roaming",
+            "/api/wireless/spectrum",
+            "/api/security/firewall",
+            "/api/security/nat",
+            "/api/security/rules",
+            "/api/security/ipsets",
+            "/api/security/nftables",
+            "/api/security/sessions",
+            "/api/security/upnp",
+            "/api/services/lan",
+            "/api/services/dhcp",
+            "/api/services/dns",
+            "/api/services/routes",
+            "/api/services/netports",
+            "/api/services/ddns",
+            "/api/services/storage",
+            "/api/services/tools",
+            "/api/services/files",
+            "/api/lab/ab",
+            "/api/lab/hwdiag",
+            "/api/flight/events",
+            "/api/tx/ledger",
+            "/api/system/services",
+            "/api/system/cron",
+            "/api/system/processes",
+            "/api/system/logs",
+            "/api/system/dmesg",
         ] {
             let r = get_authed(&sock, path, &cookie);
             assert!(r.starts_with("HTTP/1.1 200 OK"), "route {path} failed: {r}");
@@ -1463,7 +1469,7 @@ mod tests {
         // Tools run -> Task GET -> Task cancel lifecycle
         let run_resp = post_authed(
             &sock,
-            "/api/v2/services/tools/run",
+            "/api/services/tools/run",
             &cookie,
             &csrf,
             "{\"tool\":\"ping\",\"target\":\"223.5.5.5\",\"duration_s\":10}",
@@ -1471,9 +1477,9 @@ mod tests {
         assert!(run_resp.starts_with("HTTP/1.1 202 "), "run_resp: {run_resp}");
         let body = run_resp.split_once("\r\n\r\n").unwrap().1;
         let tid = extract_json_string(body, "task_id").unwrap();
-        let t_get = get_authed(&sock, &format!("/api/v2/tasks/{tid}"), &cookie);
+        let t_get = get_authed(&sock, &format!("/api/tasks/{tid}"), &cookie);
         assert!(t_get.starts_with("HTTP/1.1 200 OK"));
-        let t_can = post_authed(&sock, &format!("/api/v2/tasks/{tid}/cancel"), &cookie, &csrf, "{}");
+        let t_can = post_authed(&sock, &format!("/api/tasks/{tid}/cancel"), &cookie, &csrf, "{}");
         assert!(t_can.contains("\"status\":\"cancelled\""));
 
         handle.stop();

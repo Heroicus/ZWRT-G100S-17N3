@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ferro-ipsec-gw
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -39,15 +39,17 @@ define Build/Compile
 endef
 
 define Package/ferro-ipsec-gw/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/hotplug.d/iface
-	$(INSTALL_DIR) $(1)/etc/ipsec-gw $(1)/etc/ipsec-gw/dnsmasq.d $(1)/lib/upgrade/keep.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/etc/ipsec-gw $(1)/etc/ipsec-gw/dnsmasq.d $(1)/lib/upgrade/keep.d $(1)/usr/share/ferro-ipsec-gw
 	$(INSTALL_BIN) ./files/ipsec-gw-ctl $(1)/usr/sbin/ipsec-gw-ctl
 	$(INSTALL_BIN) ./files/ipsec-gw-update $(1)/usr/sbin/ipsec-gw-update
 	$(INSTALL_BIN) ./files/98-ipsec-gw.hotplug $(1)/etc/hotplug.d/iface/98-ipsec-gw
+	$(INSTALL_BIN) ./files/95-ferro-ipsec-gw-dns-compact $(1)/etc/uci-defaults/95-ferro-ipsec-gw-dns-compact
 	$(INSTALL_BIN) ./files/fw-hook.sh $(1)/etc/ipsec-gw/fw-hook.sh
 	$(INSTALL_DATA) ./files/ipsec_gw.nft $(1)/etc/ipsec-gw/ipsec_gw.nft
 	$(INSTALL_DATA) ./files/geoip_cn.nft $(1)/etc/ipsec-gw/geoip_cn.nft
 	$(INSTALL_DATA) ./files/geoip6_cn.nft $(1)/etc/ipsec-gw/geoip6_cn.nft
+	$(INSTALL_DATA) ./files/cn-domains-compact.list $(1)/usr/share/ferro-ipsec-gw/cn-domains-compact.list
 	$(INSTALL_DATA) ./files/ferro-ipsec-gw.keep $(1)/lib/upgrade/keep.d/ferro-ipsec-gw
 	$(INSTALL_CONF) ./files/ipsec_gw.config $(1)/etc/config/ipsec_gw
 	chmod 0600 $(1)/etc/config/ipsec_gw
