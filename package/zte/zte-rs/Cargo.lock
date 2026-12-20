@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "ferro-apid"
+version = "3.3.1"
+dependencies = [
+ "zte-hal",
+ "zte-npu-ctl",
+ "zte-ota",
+ "zte-sqm-ctl",
+ "zte-sys",
+ "zwrt-flight",
+ "zwrt-fw",
+ "zwrt-netd",
+ "zwrt-txcfg",
+]
+
+[[package]]
 name = "zte-agentd"
 version = "3.3.1"
 dependencies = [
@@ -14,6 +29,7 @@ dependencies = [
 name = "zte-core-bin"
 version = "3.3.1"
 dependencies = [
+ "ferro-apid",
  "zte-agentd",
  "zte-hal",
  "zte-hw-utils",

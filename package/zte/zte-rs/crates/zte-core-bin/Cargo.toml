@@ -27,6 +27,7 @@ zte-mesh = { optional = true, path = "../zte-mesh" }
 zte-miniolt = { optional = true, path = "../zte-miniolt" }
 zte-agentd = { optional = true, path = "../zte-agentd" }
 zte-mcp = { optional = true, path = "../zte-mcp" }
+ferro-apid = { optional = true, path = "../ferro-apid" }
 zwrt-cockpit = { optional = true, path = "../zwrt-cockpit" }
 zte-ota = { path = "../zte-ota" }
 zwrt-olt = { path = "../zwrt-olt" }
@@ -44,6 +45,7 @@ zte-pon-mgr = { path = "../zte-pon-mgr" }
 [features]
 default = ["production"]
 production = []
+ferro-api = ["production", "dep:ferro-apid", "dep:zwrt-flight", "dep:zwrt-txcfg", "dep:zwrt-fw", "dep:zwrt-netd", "dep:zte-hal"]
 native-os = ["production", "dep:zte-hal", "dep:zwrt-txcfg", "dep:zwrt-flight", "dep:zwrt-init", "dep:zwrt-sandbox", "dep:zwrt-sysupgrade", "dep:zwrt-netd", "dep:zwrt-dnsdhcp", "dep:zwrt-fw", "dep:zwrt-wifid", "dep:zte-mesh", "dep:zte-miniolt"]
 cockpit = ["native-os", "dep:zte-agentd", "dep:zte-mcp", "dep:zwrt-cockpit"]
 experimental = ["cockpit"]
