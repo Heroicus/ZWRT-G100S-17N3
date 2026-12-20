@@ -540,6 +540,23 @@ fn write_atomic_0600(path: &Path, content: &str) -> Result<(), String> {
     })
 }
 
+fn ddnsto_service_action_cmds(action: &str) -> &'static [&'static str] {
+    match action {
+        "stop" => &["stop", "disable"],
+        "start" => &["enable", "start"],
+        "restart" => &["enable", "restart"],
+        _ => &[],
+    }
+}
+
+fn ddnsto_save_apply_cmds(enabled: bool, has_token: bool) -> &'static [&'static str] {
+    if !enabled || !has_token {
+        &["stop", "disable"]
+    } else {
+        &["enable", "restart"]
+    }
+}
+
 fn run_clean_status(bin: &str, args: &[&str]) -> Result<(), String> {
     let out = Command::new(bin)
         .args(args)
@@ -733,8 +750,17 @@ pub fn handle_security_ddnsto_post(
                         request_id,
                     );
                 }
-                if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[action.as_str()]) {
-                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
+                for &cmd in ddnsto_service_action_cmds(action.as_str()) {
+                    if matches!(cmd, "enable" | "disable") {
+                        let _ = run_clean_status("/etc/init.d/ddnsto", &[cmd]);
+                    } else if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd]) {
+                        return HttpResponse::error_json(
+                            500,
+                            "SERVICE_CONTROL_ERROR",
+                            &e,
+                            request_id,
+                        );
+                    }
                 }
                 thread::sleep(Duration::from_millis(200));
                 true
@@ -1005,10 +1031,13 @@ pub fn handle_security_ddnsto_post(
         }
         let init = Path::new("/etc/init.d/ddnsto");
         if init.exists() {
-            if !new_cfg.enabled || !new_cfg.has_token {
-                let _ = run_clean_status("/etc/init.d/ddnsto", &["stop"]);
-            } else if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &["restart"]) {
-                return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
+            let cmds = ddnsto_save_apply_cmds(new_cfg.enabled, new_cfg.has_token);
+            for &cmd in cmds {
+                if !new_cfg.enabled || !new_cfg.has_token || matches!(cmd, "enable" | "disable") {
+                    let _ = run_clean_status("/etc/init.d/ddnsto", &[cmd]);
+                } else if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd]) {
+                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
+                }
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -1144,6 +1173,12 @@ config ddnsto
         assert_eq!(parse_ddnsto_device_id("device_id abc123def\n"), "abc123def");
         assert_eq!(parse_ddnsto_device_id("  onlyone  "), "onlyone");
         assert_eq!(parse_ddnsto_device_id("   "), "");
+        assert_eq!(ddnsto_service_action_cmds("stop"), &["stop", "disable"]);
+        assert_eq!(ddnsto_service_action_cmds("start"), &["enable", "start"]);
+        assert_eq!(ddnsto_service_action_cmds("restart"), &["enable", "restart"]);
+        assert_eq!(ddnsto_save_apply_cmds(false, true), &["stop", "disable"]);
+        assert_eq!(ddnsto_save_apply_cmds(true, false), &["stop", "disable"]);
+        assert_eq!(ddnsto_save_apply_cmds(true, true), &["enable", "restart"]);
 
         // 1. Initial GET reports installed, running PID 4321, device_id, version, default config.
         let g0 = handle_security_ddnsto_get(Some(&dir), &board);

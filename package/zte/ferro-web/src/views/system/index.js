@@ -18,6 +18,18 @@ const CORE_PKGS = new Set([
   'base-files', 'zte-core', 'ferro-web', 'uhttpd', 'netifd', 'busybox',
   'dropbear', 'kernel', 'procd', 'ubus', 'uci', 'dnsmasq', 'dnsmasq-full', 'firewall4',
 ]);
+const OPT_PLUGINS = [
+  ['ddnsto', 'DDNSTO 远程控制'],
+  ['swanctl', 'IPsec / VPN 网关'],
+  ['ttyd', '网页终端'],
+  ['ksmbd', 'SMB 文件共享'],
+  ['miniupnpd', 'UPnP 端口映射'],
+  ['ddns', '动态域名'],
+  ['usteer', 'Wi-Fi 无缝漫游'],
+  ['zte-fttrd', 'FTTR 从光猫'],
+  ['sqm-npu', '智能流控 SQM'],
+  ['g100s-lowlat', '低延迟加速'],
+];
 const PKG_NAME_RE = /^[a-zA-Z0-9._+-]+$/;
 const TIMEZONES = [
   ['Asia/Shanghai', 'CST-8', '中国标准时间 (UTC+8)'],
@@ -59,6 +71,24 @@ const isReplay = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getSta
 const mkBtn = (txt, cls, onClick, attrs) => h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', onClick, ...attrs }, txt);
 const mkField = (label, ...kids) => h('div', { class: 'field' }, h('label', null, label), ...kids);
 const mkHint = (txt) => h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, txt);
+const stk = (gap, ...kids) => h('div', { class: 'stack', style: { gap: `${gap}px` } }, ...kids);
+const row = (gap, ...kids) => h('div', { class: 'row', style: { gap: `${gap}px` } }, ...kids);
+const headRow = (left, right) => h('div', { class: 'spread', style: { width: '100%' } }, left, right);
+const modalFoot = (ctx, ...btns) => h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), ...btns);
+const mkPills = (items, cur, onPick) => {
+  const map = new Map();
+  return h('div', { class: 'scenario-pills' }, ...items.map(([id, lbl]) => {
+    const b = h('button', {
+      type: 'button', class: `scenario-pill ${cur === id ? 'active' : ''}`.trim(),
+      onClick: () => {
+        for (const [k, n] of map.entries()) n.className = `scenario-pill ${k === id ? 'active' : ''}`.trim();
+        onPick(id);
+      },
+    }, lbl);
+    map.set(id, b);
+    return b;
+  }));
+};
 const mkSel = (opts, val, cls = 'select', attrs) => {
   const s = h('select', { class: cls, ...attrs }, ...opts.map(([v, l]) => h('option', { value: String(v), selected: String(v) === String(val) }, l)));
   s.value = String(val);
@@ -73,12 +103,12 @@ const nearFreq = (arr, t) => (!arr.length || arr.includes(t) ? t : arr.reduce((b
 const nowClock = () => { const d = new Date(); return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`; };
 const nowStamp = () => { const d = new Date(); return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`; };
 const dictLbl = (m, v, fb) => m[String(v || '').toLowerCase()] || fb;
-const fmtTopo = (t) => (t === 'single_ubi_no_rescue' ? '单系统 UBI（无独立救援分区）' : t === 'single_ubi_with_rescue' ? '单系统 UBI（含独立救援分区）' : '标准 UBI 闪存布局');
-const fmtOtaPhase = (p) => dictLbl({ idle: '空闲就绪', checking: '检查中', downloading: '下载中', verifying: '校验中', applying: '刷写中', flashing: '刷写中', pending_reboot: '等待重启生效', completed: '已完成', failed: '校验异常' }, p, '空闲就绪');
+const fmtTopo = (t) => (t === 'single_ubi_no_rescue' ? '单系统 UBI（无救援分区）' : t === 'single_ubi_with_rescue' ? '单系统 UBI（含救援分区）' : '标准 UBI 布局');
+const fmtOtaPhase = (p) => dictLbl({ idle: '就绪', checking: '检查中', downloading: '下载中', verifying: '校验中', applying: '刷写中', flashing: '刷写中', pending_reboot: '待重启', completed: '已完成', failed: '异常' }, p, '就绪');
 const fmtTxPhase = (p) => dictLbl({ idle: '已就绪', applied: '待确认', pending_confirm: '待确认', confirmed: '已确认', staging: '提交中', journaled: '提交中', rolled_back: '已回退' }, p, '已就绪');
 const fmtVer = (r) => { const v = String(r || '').trim(); return !v || v.toLowerCase() === 'n/a' ? '待采集' : v; };
-const fmtDisrupt = (v) => dictLbl({ none: '无业务中断', minimal: '极低（短暂重连）', moderate: '中等（服务重载）', high: '较高（链路重建）', reboot: '需重启设备' }, v, v ? String(v) : '低影响');
-const fmtRbCls = (v) => dictLbl({ automatic: '支持自动回退', confirmed_tx: '支持确认超时自动回退', manual: '需手动回退', none: '无自动回退' }, v, v ? String(v) : '标准事务保护');
+const fmtDisrupt = (v) => dictLbl({ none: '无中断', minimal: '极低', moderate: '中等', high: '较高', reboot: '需重启' }, v, v ? String(v) : '低影响');
+const fmtRbCls = (v) => dictLbl({ automatic: '自动回退', confirmed_tx: '超时自动回退', manual: '手动回退', none: '无自动回退' }, v, v ? String(v) : '事务保护');
 const fmtProcSt = (r) => {
   const s = String(r || '').trim();
   return { R: ['ok', '运行中 (R)'], S: ['muted', '休眠 (S)'], I: ['muted', '空闲 (I)'], D: ['warn', '磁盘等待 (D)'], T: ['warn', '已暂停 (T)'], Z: ['danger', '僵尸 (Z)'] }[s.charAt(0).toUpperCase()] || ['muted', s || '常规'];
@@ -174,7 +204,7 @@ function checkCrontab(content) {
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
     if (t && !t.startsWith('#') && t.split(/\s+/).length < 6) {
-      return `第 ${i + 1} 行格式无效：需 5 个时间字段加执行命令（分 时 日 月 周 命令）`;
+      return `第 ${i + 1} 行格式无效（需 5 个时间字段加命令）`;
     }
   }
   return '';
@@ -228,13 +258,13 @@ function openGeneralModal(ctx, cur, onSaved) {
 
   ctx.store.openModal(
     '常规设置',
-    h('div', { class: 'stack', style: { gap: '14px' } },
+    stk(14,
       errHost,
-      mkField('路由器主机名', hostIn, mkHint('显示于局域网标识、系统日志与终端提示符。')),
+      mkField('路由器主机名', hostIn, mkHint('用于局域网与日志标识。')),
       mkField('地区与时区', zoneSel),
-      mkField('POSIX 时区字串', tzIn, mkHint('切换地区时自动同步，也可自定义。'))
+      mkField('POSIX 时区', tzIn, mkHint('切换地区自动同步，可自定义。'))
     ),
-    h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), saveBtn)
+    modalFoot(ctx, saveBtn)
   );
 }
 
@@ -354,19 +384,19 @@ function renderCpuFreqCard(ctx, general, reload) {
   }, { disabled: locked });
 
   return renderCard(
-    h('div', { class: 'spread', style: { width: '100%' } },
+    headRow(
       h('h3', null, '处理器调频设置'),
-      h('div', { class: 'row', style: { gap: '8px' } },
-        renderBadge(curKhz > 0 ? 'info' : 'muted', curKhz > 0 ? `当前 ${fmtMhz(curKhz)}` : '主频未采集'),
+      row(8,
+        renderBadge(curKhz > 0 ? 'info' : 'muted', curKhz > 0 ? `当前 ${fmtMhz(curKhz)}` : '未采集'),
         renderBadge(curGov === 'performance' ? 'ok' : curGov ? 'info' : 'muted', fmtGov(curGov))
       )
     ),
-    h('div', { class: 'stack', style: { gap: '14px' } },
+    stk(14,
       errHost,
       segBar,
-      h('div', { class: 'form-grid' }, mkField('最小频率', minSel), mkField('最大频率（硬件安全上限 1200 MHz）', maxSel)),
+      h('div', { class: 'form-grid' }, mkField('最小频率', minSel), mkField('最大频率（安全上限 1200 MHz）', maxSel)),
       h('div', { class: 'spread', style: { gap: '12px' } },
-        mkHint(locked ? '只读回放模式下已锁定处理器调频修改' : `严格受限于 ${fmtMhz(safeMax)} 硬件稳定上限，修改后点击右侧应用生效`),
+        mkHint(locked ? '回放模式下已锁定修改' : `硬件上限 ${fmtMhz(safeMax)}，点击应用生效`),
         applyBtn
       )
     )
@@ -482,12 +512,12 @@ function renderFirmwareUploadCard(ctx, ota, general) {
     const lo = name.toLowerCase();
     if (!name) { errMsg = '无法读取文件名。'; paint(); return; }
     if (lo.endsWith('.itb') || lo.includes('transit')) {
-      errMsg = '已拦截：临时内存引导镜像 (.itb / transit) 不能用于常规刷写，请选择正式 *-sysupgrade.bin。';
-      ctx.store.toast('已拦截临时引导镜像 (.itb)', 'danger');
+      errMsg = '已拦截 .itb 临时引导镜像，请选择正式 *-sysupgrade.bin。';
+      ctx.store.toast('已拦截临时镜像 (.itb)', 'danger');
       paint();
       return;
     }
-    if (!lo.endsWith('.bin')) { errMsg = '仅支持 .bin 格式的 sysupgrade 固件文件。'; paint(); return; }
+    if (!lo.endsWith('.bin')) { errMsg = '仅支持 .bin 固件文件。'; paint(); return; }
     const total = Number(file.size || 0);
     if (total <= 0) { errMsg = '固件文件为空。'; paint(); return; }
     if (total > OTA_MAX) { errMsg = `固件体积 ${fmtBytes(total)} 超过 64 MiB 上限。`; paint(); return; }
@@ -551,17 +581,17 @@ function renderFirmwareUploadCard(ctx, ota, general) {
 
     ctx.store.openModal(
       '确认刷写本地固件',
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        renderAlert('danger', '高风险操作 · 刷写期间严禁断电', '2 秒后执行 sysupgrade 刷写并自动重启（约 90 秒），期间网络中断。'),
+      stk(12,
+        renderAlert('danger', '高风险 · 刷写期间严禁断电', '即将执行 sysupgrade 并自动重启（约 90 秒）。'),
         errBox,
         kvList([
           ['固件文件', staged.filename || fName, { class: 'mono', style: { wordBreak: 'break-all' } }],
           ['文件大小', fmtBytes(staged.size_bytes || totalB), { class: 'mono' }],
           ['SHA-256', staged.sha256 || '--', { class: 'mono', style: { wordBreak: 'break-all', fontSize: '12px' } }],
-          ['配置策略', keepCfg ? '保留当前配置' : '清除配置恢复出厂默认'],
+          ['配置策略', keepCfg ? '保留配置' : '清除配置'],
         ])
       ),
-      h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), goBtn)
+      modalFoot(ctx, goBtn)
     );
   }
 
@@ -593,32 +623,32 @@ function renderFirmwareUploadCard(ctx, ota, general) {
       chk.checked = keepCfg;
       chk.addEventListener('change', () => { keepCfg = Boolean(chk.checked); });
 
-      host.appendChild(renderAlert(ok ? 'ok' : 'danger', ok ? 'sysupgrade --test 兼容性校验通过' : 'sysupgrade --test 兼容性校验未通过（已禁止刷写）', ok ? '固件与主板兼容版本核验无误，确认后即可刷写。' : '未通过兼容性校验的固件禁止强制刷写。'));
+      host.appendChild(renderAlert(ok ? 'ok' : 'danger', ok ? 'sysupgrade --test 校验通过' : 'sysupgrade --test 校验未通过', ok ? '固件兼容校验无误，可安全刷写。' : '未通过校验，禁止刷写。'));
       host.appendChild(kvList([
         ['固件文件名', staged.filename || fName, { class: 'mono', style: { wordBreak: 'break-all' } }],
         ['固件大小', fmtBytes(staged.size_bytes || totalB), { class: 'mono' }],
         ['SHA-256', staged.sha256 || '--', { class: 'mono', style: { wordBreak: 'break-all', fontSize: '12px' } }],
-        ['目标设备 / 兼容', `${staged.board || ota.compatible || '--'} · 兼容 ${staged.compat_version || ota.compat_version || '--'}`, { class: 'mono' }],
+        ['目标 / 兼容', `${staged.board || ota.compatible || '--'} · ${staged.compat_version || ota.compat_version || '--'}`, { class: 'mono' }],
       ]));
       if (staged.test_output && String(staged.test_output).trim()) {
         host.appendChild(h('pre', { class: 'code-block', style: { maxHeight: '110px' } }, String(staged.test_output).trim()));
       }
-      host.appendChild(h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620, fontSize: '13.5px' } }, '保留当前配置'), mkHint('开启保留网络、Wi-Fi 与防火墙设置；关闭则恢复出厂默认')), chk));
+      host.appendChild(h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620, fontSize: '13.5px' } }, '保留当前配置'), mkHint('保留网络、Wi-Fi 与防火墙设置')), chk));
       host.appendChild(h('div', { class: 'spread', style: { gap: '10px' } },
-        mkBtn('清除并重选', '', async () => { await clearServer(); staged = null; phase = 'idle'; errMsg = ''; ctx.store.toast('已清除待刷写固件', 'info'); paint(); }),
+        mkBtn('清除重选', '', async () => { await clearServer(); staged = null; phase = 'idle'; errMsg = ''; ctx.store.toast('已清除待刷写固件', 'info'); paint(); }),
         mkBtn('立即刷写固件', 'btn-danger', confirmFlash, { disabled: !ok || locked || nandRo })
       ));
       return;
     }
 
-    setBadge(locked || nandRo ? 'muted' : 'info', locked ? '回放只读' : nandRo ? '闪存只读保护' : '支持 .bin 刷写');
-    if (errMsg) host.appendChild(renderAlert('danger', '固件上传校验异常', errMsg));
+    setBadge(locked || nandRo ? 'muted' : 'info', locked ? '回放只读' : nandRo ? '只读保护' : '支持 .bin');
+    if (errMsg) host.appendChild(renderAlert('danger', '固件校验异常', errMsg));
     const dis = locked || nandRo;
     const dz = h(
       'div',
       { style: { padding: '20px 16px', borderRadius: '14px', border: '1.5px dashed var(--border-strong)', background: 'var(--soft)', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: '10px' } },
-      h('div', { style: { fontWeight: 620, fontSize: '14px', color: 'var(--ink)' } }, dis ? (locked ? '只读回放模式已锁定固件刷写' : 'NAND 只读守卫已锁定写盘') : '拖放 *-sysupgrade.bin 固件至此，或点击选择本地文件'),
-      h('div', { style: { fontSize: '12.5px', color: 'var(--muted)', maxWidth: '520px' } }, '1 MiB 流式分片上传，自动计算 SHA-256 并运行 sysupgrade --test 防砖校验（自动拦截 .itb 临时引导镜像）。'),
+      h('div', { style: { fontWeight: 620, fontSize: '14px', color: 'var(--ink)' } }, dis ? (locked ? '回放模式已锁定刷写' : 'NAND 只读保护已锁定') : '拖放 .bin 固件至此，或点击选择'),
+      h('div', { style: { fontSize: '12.5px', color: 'var(--muted)', maxWidth: '520px' } }, '分片上传并自动校验 SHA-256 与 sysupgrade --test（自动拦截 .itb）。'),
       mkBtn('选择本地固件 (.bin)', 'btn-primary', () => { if (!dis) fileIn.click(); }, { disabled: dis })
     );
     if (!dis) {
@@ -675,16 +705,16 @@ async function renderOtaTab(ctx, reload) {
       const at = nowClock();
       if (res?.update_available) {
         const nv = res.latest_version || res.target_version || '新版本';
-        upBanner.appendChild(renderAlert('info', `发现可用更新 · ${nv}（检查于 ${at}）`, res.release_notes || res.message || `当前版本 ${vL}，主板 ${res.board_label || ota.board_label || '--'} · 兼容 ${res.compat_version || ota.compat_version || '--'}。`));
-        ctx.store.toast(`发现可用更新：${nv}`, 'info');
+        upBanner.appendChild(renderAlert('info', `发现更新 · ${nv}（${at}）`, res.release_notes || res.message || `当前 ${vL} · 兼容 ${res.compat_version || ota.compat_version || '--'}`));
+        ctx.store.toast(`发现更新：${nv}`, 'info');
       } else if (res?.check_error || res?.error) {
         const r = String(res.check_error || res.error);
         upBanner.appendChild(renderAlert('warn', `更新检查异常（${at}）`, r));
         ctx.store.toast(`检查更新异常：${r}`, 'warn');
       } else {
-        const d = res?.check_message || res?.message || `设备 ${res?.board_label || ota.board_label || '--'} · 兼容版本 ${res?.compat_version || ota.compat_version || '--'} · ${bT}。当前已是最新签名版本，亦可使用下方「手动上传固件刷写」。`;
-        upBanner.appendChild(renderAlert(res?.boot_confirmed ? 'ok' : 'warn', `当前版本 ${vL} · 已完成校验（${at}）`, d));
-        ctx.store.toast(`检查完成：当前版本 ${vL}`, 'ok');
+        const d = res?.check_message || res?.message || `${bT}，当前已是最新签名版本。`;
+        upBanner.appendChild(renderAlert(res?.boot_confirmed ? 'ok' : 'warn', `当前版本 ${vL}（${at}）`, d));
+        ctx.store.toast(`检查完成：${vL}`, 'ok');
       }
       upBanner.style.display = 'block';
     } catch (err) {
@@ -763,11 +793,67 @@ async function renderServicesTab(ctx, reload, stateRef) {
   const list = Array.isArray(data?.services) ? data.services : [];
   const enCnt = list.filter((s) => s.enabled).length;
   const coreCnt = list.filter((s) => s.protected_core).length;
+  const locked = isReplay(ctx);
   let kw = stateRef.serviceKeyword || '';
   let scope = stateRef.serviceScope || 'all';
 
   const cntBadge = renderBadge('info', `${list.length} 项`);
   const tableHost = h('div', null);
+  const byName = new Map(list.map((s) => [s.name, s]));
+  const plugins = OPT_PLUGINS.filter(([id]) => byName.has(id));
+  const fmtMb = (kb) => (Number(kb) > 0 ? `${(Number(kb) / 1024).toFixed(1)} MB` : '0 MB');
+  let plugOn = 0;
+  let plugRss = 0;
+  const plugRows = plugins.map(([id, label]) => {
+    const s = byName.get(id);
+    const active = s.running != null ? Boolean(s.running) : Boolean(s.enabled);
+    if (active) plugOn++;
+    plugRss += Number(s.rss_kb || 0);
+    const stTxt = s.running === true ? '运行中' : s.running === false ? (s.enabled ? '未运行' : '已关闭') : (s.enabled ? '已启用' : '已关闭');
+    const chk = h('input', {
+      type: 'checkbox',
+      class: 'apple-switch',
+      checked: active,
+      disabled: locked,
+      'data-mutates-hw': 'true',
+      onChange: async () => {
+        const want = chk.checked;
+        chk.disabled = true;
+        try {
+          const res = await ctx.api.post(`/api/system/services/${encodeURIComponent(id)}/${want ? 'on' : 'off'}`, {});
+          if (res && ((res.exit_code != null && Number(res.exit_code) !== 0) || res.ok === false || res.accepted === false)) {
+            chk.checked = !want;
+            ctx.store.toast(`${label} 切换失败：${res.output || res.stderr || res.message || `退出码 ${res.exit_code}`}`, 'danger');
+          } else {
+            ctx.store.toast(`${label} 已${want ? '开启' : '关闭'}`, want ? 'ok' : 'warn');
+            await reload();
+          }
+        } catch (err) {
+          chk.checked = !want;
+          ctx.store.toast(`${label} 切换失败：${err?.message || err}`, 'danger');
+        } finally {
+          chk.disabled = locked;
+        }
+      },
+    });
+    return h(
+      'div',
+      { class: 'switch-row' },
+      h(
+        'div',
+        null,
+        h('div', { class: 'row', style: { gap: '8px' } }, h('strong', null, label), h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, id)),
+        h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, `${stTxt} · ${fmtMb(s.rss_kb)}`)
+      ),
+      chk
+    );
+  });
+  const pluginCard = plugins.length
+    ? renderCard(
+        headRow(h('h3', null, '可选插件按需开关'), renderBadge(plugOn ? 'ok' : 'muted', `已开启 ${plugOn}/${plugins.length} · ${fmtMb(plugRss)}`)),
+        stk(10, mkHint('关闭后立即停用并释放内存，重启保持关闭。'), h('div', { class: 'form-grid' }, ...plugRows))
+      )
+    : null;
 
   async function act(btn, name, op, lbl, tone = 'ok', doReload = false) {
     const orig = btn.textContent;
@@ -807,51 +893,40 @@ async function renderServicesTab(ctx, reload, stateRef) {
         label: '操作',
         align: 'right',
         render: (r) => {
-          const bStart = mkBtn('启动', 'btn-sm', () => act(bStart, r.name, 'start', '已启动服务'));
-          const bRest = mkBtn('重启', 'btn-sm', () => act(bRest, r.name, 'restart', '已重启服务'));
+          const bStart = mkBtn('启动', 'btn-sm', () => act(bStart, r.name, 'start', '已启动服务'), { disabled: locked, 'data-mutates-hw': 'true' });
+          const bRest = mkBtn('重启', 'btn-sm', () => act(bRest, r.name, 'restart', '已重启服务'), { disabled: locked, 'data-mutates-hw': 'true' });
           const bStop = r.protected_core
-            ? h('span', { title: '核心控制面与基础网络服务受保护，禁止直接停止' }, renderBadge('info', '保护中'))
-            : mkBtn('停止', 'btn-sm btn-danger', () => act(bStop, r.name, 'stop', '已停止服务', 'warn', true));
+            ? h('span', { title: '核心服务受保护' }, renderBadge('info', '保护中'))
+            : mkBtn('停止', 'btn-sm btn-danger', () => act(bStop, r.name, 'stop', '已停止服务', 'warn', true), { disabled: locked, 'data-mutates-hw': 'true' });
           return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } }, bStart, bRest, bStop);
         },
       },
-    ], rows, q ? `未找到包含「${kw}」的服务` : '暂无系统服务'));
+    ], rows, q ? `未找到「${kw}」` : '暂无系统服务'));
   }
 
   const searchIn = h('input', {
-    class: 'input', type: 'search', style: { width: '260px', height: '34px' }, placeholder: '实时搜索服务名称…', value: kw,
+    class: 'input', type: 'search', style: { width: '260px', height: '34px' }, placeholder: '搜索服务名称…', value: kw,
     onInput: (e) => { kw = e.target.value; stateRef.serviceKeyword = kw; repaint(); },
   });
   searchIn.value = kw;
 
-  const pills = new Map();
-  const scopeBar = h('div', { class: 'scenario-pills' }, ...[
+  const scopeBar = mkPills([
     ['all', `全部 (${list.length})`],
     ['core', `核心保护 (${coreCnt})`],
     ['normal', `常规服务 (${list.length - coreCnt})`],
-  ].map(([id, lbl]) => {
-    const b = h('button', {
-      type: 'button', class: `scenario-pill ${scope === id ? 'active' : ''}`.trim(),
-      onClick: () => {
-        scope = id; stateRef.serviceScope = id;
-        for (const [k, n] of pills.entries()) n.className = `scenario-pill ${k === id ? 'active' : ''}`.trim();
-        repaint();
-      },
-    }, lbl);
-    pills.set(id, b);
-    return b;
-  }));
+  ], scope, (id) => { scope = id; stateRef.serviceScope = id; repaint(); });
 
   repaint();
   return h('div', { class: 'stack' },
     h('div', { class: 'stat-grid' },
-      renderStatTile('系统服务总数', String(list.length), 'init.d 后台托管服务', 'info'),
-      renderStatTile('开机自启', String(enCnt), '系统引导自动拉起', 'ok'),
-      renderStatTile('核心保护服务', String(coreCnt), '控制面与关键网络防误停保护', 'neutral')
+      renderStatTile('系统服务总数', String(list.length), 'init.d 托管服务', 'info'),
+      renderStatTile('开机自启', String(enCnt), '开机自动拉起', 'ok'),
+      renderStatTile('核心保护服务', String(coreCnt), '防误停保护', 'neutral')
     ),
+    pluginCard,
     renderCard(
-      h('div', { class: 'spread', style: { width: '100%' } }, h('div', { class: 'row', style: { gap: '10px' } }, h('h3', null, '后台服务管理'), cntBadge), h('div', { class: 'row', style: { gap: '8px' } }, searchIn, mkBtn('刷新', 'btn-sm', reload))),
-      h('div', { class: 'stack', style: { gap: '14px' } }, scopeBar, tableHost)
+      headRow(row(10, h('h3', null, '后台服务管理'), cntBadge), row(8, searchIn, mkBtn('刷新', 'btn-sm', reload))),
+      stk(14, scopeBar, tableHost)
     )
   );
 }
@@ -929,33 +1004,33 @@ async function renderLogsTab(ctx, initialMode = 'syslog') {
     clr(bodyHost);
     if (mode === 'processes') {
       titleEl.textContent = '运行进程列表';
-      searchIn.setAttribute('placeholder', '按进程名、PID 或状态搜索…');
+      searchIn.setAttribute('placeholder', '搜索进程名或 PID…');
       const all = cache.processes || [];
       const rows = filterProcs(all);
       const rss = all.reduce((a, p) => a + Number(p.rss_kib || 0), 0);
       const rCnt = all.filter((p) => String(p.state || '').trim().charAt(0).toUpperCase() === 'R').length;
       cntBadge.textContent = rows.length === all.length ? `${all.length} 个进程` : `匹配 ${rows.length} / ${all.length}`;
       bodyHost.appendChild(h('div', { class: 'stat-grid' },
-        renderStatTile('活跃进程总数', String(all.length), '内核 /proc 实时快照', 'info'),
-        renderStatTile('正在运行 (R)', String(rCnt), '当前占用 CPU 调度', 'ok'),
-        renderStatTile('用户态常驻内存', fmtBytes(rss * 1024), '进程 VmRSS 合计', 'neutral')
+        renderStatTile('活跃进程', String(all.length), '/proc 实时快照', 'info'),
+        renderStatTile('运行中 (R)', String(rCnt), '占用 CPU 调度', 'ok'),
+        renderStatTile('常驻内存', fmtBytes(rss * 1024), '进程 RSS 合计', 'neutral')
       ));
       bodyHost.appendChild(renderDataTable([
         { key: 'pid', label: 'PID', mono: true },
         { key: 'name', label: '进程名称', render: (r) => h('strong', { class: 'mono' }, r.name || '--') },
         { key: 'state', label: '状态', render: (r) => { const [t, l] = fmtProcSt(r.state); return renderBadge(t, l); } },
         { key: 'rss_kib', label: '常驻内存 (RSS)', align: 'right', render: (r) => h('span', { class: 'mono' }, Number(r.rss_kib || 0) > 0 ? fmtBytes(Number(r.rss_kib) * 1024) : '内核线程') },
-      ], rows, kw ? `未找到包含「${kw}」的进程` : '暂无进程记录'));
+      ], rows, kw ? `未找到「${kw}」` : '暂无进程'));
       return;
     }
 
     titleEl.textContent = mode === 'dmesg' ? '内核日志 (dmesg)' : '系统运行日志';
-    searchIn.setAttribute('placeholder', mode === 'dmesg' ? '按关键词搜索内核 dmesg 日志…' : '按关键词搜索系统日志…');
+    searchIn.setAttribute('placeholder', '搜索日志关键词…');
     const raw = mode === 'dmesg' ? (cache.dmesg || []) : (cache.syslog || []);
     const hits = filterLines(raw);
     cntBadge.textContent = hits.length === raw.length ? `${raw.length} 行` : `匹配 ${hits.length} / ${raw.length}`;
     if (!hits.length) {
-      bodyHost.appendChild(h('div', { class: 'empty-box' }, raw.length ? '没有匹配当前筛选条件的日志记录' : '当前暂无日志输出'));
+      bodyHost.appendChild(h('div', { class: 'empty-box' }, raw.length ? '无匹配日志' : '暂无日志'));
       return;
     }
     bodyHost.appendChild(h('div', { class: 'code-block', style: { maxHeight: '520px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '2px' } },
@@ -1018,8 +1093,8 @@ async function renderLogsTab(ctx, initialMode = 'syslog') {
   )));
 
   root.appendChild(renderCard(
-    h('div', { class: 'spread', style: { width: '100%' } }, h('div', { class: 'row', style: { gap: '10px' } }, titleEl, cntBadge), searchIn),
-    h('div', { class: 'stack', style: { gap: '14px' } }, filterHost, bodyHost)
+    headRow(row(10, titleEl, cntBadge), searchIn),
+    stk(14, filterHost, bodyHost)
   ));
 
   await loadMode(mode, true);
@@ -1032,9 +1107,9 @@ async function renderLogsTab(ctx, initialMode = 'syslog') {
 
 function openImportModal(ctx, curToml, onImported) {
   let okToml = null;
-  const ta = h('textarea', { class: 'textarea mono', rows: 11, placeholder: '粘贴 TOML 配置快照，或点击上方选择本地文件…' });
+  const ta = h('textarea', { class: 'textarea mono', rows: 11, placeholder: '粘贴或导入 TOML 配置…' });
   ta.value = '';
-  const resHost = h('div', { class: 'stack', style: { gap: '10px' } });
+  const resHost = stk(10);
   const reset = () => { okToml = null; applyBtn.disabled = true; };
   ta.addEventListener('input', reset);
 
@@ -1045,14 +1120,14 @@ function openImportModal(ctx, curToml, onImported) {
     try {
       const c = typeof f.text === 'function' ? await f.text() : '';
       ta.value = c; reset(); clr(resHost);
-      resHost.appendChild(renderAlert('info', `已读取 ${f.name}`, `共 ${c.split(/\r?\n/).length} 行，请点击「检查配置」执行差异预检。`));
+      resHost.appendChild(renderAlert('info', `已读取 ${f.name}`, `共 ${c.split(/\r?\n/).length} 行，点击「检查配置」预检。`));
     } catch (err) { ctx.store.toast(`读取失败：${err?.message || err}`, 'danger'); }
   });
 
   const checkBtn = mkBtn('检查配置', 'btn-primary', async () => {
     const c = ta.value.trim();
-    if (!c) { clr(resHost); resHost.appendChild(renderAlert('warn', '请输入或导入配置内容', '请先选择 .toml 文件或粘贴快照。')); return; }
-    checkBtn.disabled = true; checkBtn.textContent = '正在预检…'; reset();
+    if (!c) { clr(resHost); resHost.appendChild(renderAlert('warn', '请输入配置内容', '请选择 .toml 或粘贴配置。')); return; }
+    checkBtn.disabled = true; checkBtn.textContent = '预检中…'; reset();
     try {
       const res = await ctx.api.post('/api/system/backup', { config_toml: c });
       clr(resHost);
@@ -1061,50 +1136,50 @@ function openImportModal(ctx, curToml, onImported) {
       const warns = [...(Array.isArray(res?.warnings) ? res.warnings : []), ...(Array.isArray(res?.impact?.shared_fault_domain_warnings) ? res.impact.shared_fault_domain_warnings : [])];
       const confs = Array.isArray(res?.conflicts) ? res.conflicts : [];
       const doms = Array.isArray(res?.impact?.affected_domains) ? res.impact.affected_domains : [];
-      resHost.appendChild(renderAlert(ok ? 'ok' : 'danger', ok ? '配置格式与兼容性预检通过' : '预检发现冲突，请修正后再导入', `检测到 ${chg.length} 项变更 · 影响域：${doms.length ? doms.join('、') : '无变更'} · ${fmtDisrupt(res?.estimated_disruption)} · ${fmtRbCls(res?.rollback_class)}`));
+      resHost.appendChild(renderAlert(ok ? 'ok' : 'danger', ok ? '配置预检通过' : '预检发现冲突', `${chg.length} 项变更 · ${doms.length ? doms.join('、') : '无变更'} · ${fmtDisrupt(res?.estimated_disruption)} · ${fmtRbCls(res?.rollback_class)}`));
       if (warns.length) resHost.appendChild(renderAlert('warn', `注意事项 (${warns.length})`, warns.map((w) => (typeof w === 'string' ? w : (w?.message || JSON.stringify(w)))).join('；')));
       if (confs.length) resHost.appendChild(renderAlert('danger', `配置冲突 (${confs.length})`, confs.map((x) => (typeof x === 'string' ? x : `${x.path || ''}: ${x.message || x.code || ''}`)).join('；')));
       if (chg.length) {
         const lines = chg.slice(0, 12).map((x) => (typeof x === 'string' ? x : `${x.op || x.action || '变更'}: ${x.path || x.key || '配置项'}`));
-        if (chg.length > 12) lines.push(`… 以及其余 ${chg.length - 12} 项变更`);
+        if (chg.length > 12) lines.push(`… 其余 ${chg.length - 12} 项`);
         resHost.appendChild(h('pre', { class: 'code-block', style: { maxHeight: '140px' } }, lines.join('\n')));
       }
       if (ok) { okToml = c; applyBtn.disabled = false; }
     } catch (err) {
-      clr(resHost); resHost.appendChild(renderAlert('danger', '配置校验未通过', String(err?.message || err)));
+      clr(resHost); resHost.appendChild(renderAlert('danger', '校验未通过', String(err?.message || err)));
     } finally { checkBtn.disabled = false; checkBtn.textContent = '检查配置'; }
   });
 
-  const applyBtn = mkBtn('确认导入并应用', 'btn-danger', async () => {
+  const applyBtn = mkBtn('确认导入', 'btn-danger', async () => {
     if (!okToml || ta.value.trim() !== okToml) { ctx.store.toast('配置已变动，请重新检查', 'warn'); reset(); return; }
-    applyBtn.disabled = true; applyBtn.textContent = '正在导入…';
+    applyBtn.disabled = true; applyBtn.textContent = '导入中…';
     try {
       const res = await ctx.api.post('/api/tx/commit', { config_toml: okToml });
       ctx.store.closeModal();
-      ctx.store.toast(res?.confirmation_required ? '配置已导入，请在顶部确认保留' : '配置快照已安全导入并生效', res?.confirmation_required ? 'warn' : 'ok');
+      ctx.store.toast(res?.confirmation_required ? '配置已导入，请在顶部确认保留' : '配置快照已导入生效', res?.confirmation_required ? 'warn' : 'ok');
       await ctx.store.refreshTxStatus();
       if (onImported) await onImported();
     } catch (err) {
-      clr(resHost); resHost.appendChild(renderAlert('danger', '导入应用失败', String(err?.message || err)));
-      applyBtn.disabled = false; applyBtn.textContent = '确认导入并应用';
+      clr(resHost); resHost.appendChild(renderAlert('danger', '导入失败', String(err?.message || err)));
+      applyBtn.disabled = false; applyBtn.textContent = '确认导入';
     }
   }, { disabled: true });
 
   ctx.store.openModal(
     '导入 / 检查配置',
-    h('div', { class: 'stack', style: { gap: '12px' } },
+    stk(12,
       fileIn,
       h('div', { class: 'spread' },
-        h('div', { class: 'row', style: { gap: '8px' } },
-          mkBtn('选择本地配置文件 (.toml)', 'btn-sm', () => fileIn.click()),
-          mkBtn('载入当前快照作为模板', 'btn-sm btn-ghost', () => { ta.value = curToml || ''; reset(); clr(resHost); resHost.appendChild(renderAlert('info', '已填入当前脱敏配置', '修改后点击「检查配置」可预览差异。')); })
+        row(8,
+          mkBtn('选择本地文件 (.toml)', 'btn-sm', () => fileIn.click()),
+          mkBtn('载入当前模板', 'btn-sm btn-ghost', () => { ta.value = curToml || ''; reset(); clr(resHost); resHost.appendChild(renderAlert('info', '已载入模板', '修改后点击「检查配置」预检。')); })
         ),
-        renderBadge('muted', 'TOML 格式')
+        renderBadge('muted', 'TOML')
       ),
       mkField('配置快照内容', ta),
       resHost
     ),
-    h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), checkBtn, applyBtn)
+    modalFoot(ctx, checkBtn, applyBtn)
   );
 }
 
@@ -1180,12 +1255,12 @@ function renderArchiveBackupCard(ctx) {
 
     ctx.store.openModal(
       '确认恢复完整系统配置',
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        renderAlert('danger', '将覆盖当前全部系统配置并自动重启', '包含 /etc/config/*、SSH 公钥、IPsec 与 DDNSTO 配置，重启期间连接短暂中断。'),
+      stk(12,
+        renderAlert('danger', '将覆盖全部系统配置并自动重启', '包含 /etc/config、SSH、IPsec 与 DDNSTO，重启期间连接短暂中断。'),
         mErr,
         kvList([['备份文件', name, { class: 'mono', style: { wordBreak: 'break-all' } }], ['文件大小', fmtBytes(sz), { class: 'mono' }]])
       ),
-      h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), goBtn)
+      modalFoot(ctx, goBtn)
     );
   }
 
@@ -1197,16 +1272,16 @@ function renderArchiveBackupCard(ctx) {
 
   host.appendChild(errHost);
   host.appendChild(h('div', { class: 'spread', style: { gap: '12px' } },
-    mkHint(locked ? '只读回放模式下仅支持下载，已锁定配置恢复。' : '完整打包或恢复 /etc/config/*、dropbear SSH 公钥、swanctl IPsec 与 ddnsto 全部配置。'),
-    h('div', { class: 'row', style: { gap: '8px' } },
+    mkHint(locked ? '回放模式下仅支持下载，已锁定恢复。' : '打包或恢复 /etc/config、SSH、IPsec 与 DDNSTO 配置。'),
+    row(8,
       dlBtn,
       mkBtn('上传 .tar.gz 恢复配置', '', () => { if (!locked) fileIn.click(); }, { disabled: locked })
     )
   ));
 
   cardEl = renderCard(
-    h('div', { class: 'spread', style: { width: '100%' } }, h('h3', null, '完整系统配置备份与恢复（OpenWrt .tar.gz）'), badge),
-    h('div', { class: 'stack', style: { gap: '12px' } }, fileIn, host)
+    headRow(h('h3', null, '完整配置备份与恢复 (.tar.gz)'), badge),
+    stk(12, fileIn, host)
   );
   return cardEl;
 }
@@ -1226,16 +1301,16 @@ async function renderBackupTab(ctx, reload) {
       renderStatTile('配置事务状态', gen > 0 ? `版本 #${gen}` : '初始基线', `当前状态：${fmtTxPhase(led?.current_phase)}`, 'neutral')
     ),
     renderCard(
-      h('div', { class: 'spread', style: { width: '100%' } },
-        h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '当前配置快照（已自动脱敏）'), renderBadge('ok', '零明文导出')),
-        h('div', { class: 'row', style: { gap: '8px' } },
+      headRow(
+        row(8, h('h3', null, '当前配置快照（已脱敏）'), renderBadge('ok', '零明文')),
+        row(8,
           mkBtn('复制配置', 'btn-sm', async () => { const ok = await copyText(toml); ctx.store.toast(ok ? '已复制脱敏配置' : '复制失败', ok ? 'ok' : 'warn'); }),
           mkBtn('导入 / 检查配置', 'btn-sm', () => openImportModal(ctx, toml, reload)),
-          mkBtn('一键下载配置快照', 'btn-sm btn-primary', () => { const fn = `ferroos-config-${nowStamp()}.toml`; const ok = saveTextFile(fn, toml); ctx.store.toast(ok ? `已下载 ${fn}` : '当前浏览器不支持下载', ok ? 'ok' : 'warn'); })
+          mkBtn('下载配置快照', 'btn-sm btn-primary', () => { const fn = `ferroos-config-${nowStamp()}.toml`; const ok = saveTextFile(fn, toml); ctx.store.toast(ok ? `已下载 ${fn}` : '不支持下载', ok ? 'ok' : 'warn'); })
         )
       ),
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        renderAlert('info', '备份与恢复说明', '快照已自动隐藏宽带口令与 Wi-Fi 密码。点击「导入 / 检查配置」可在写入前执行差异预检。'),
+      stk(12,
+        renderAlert('info', '脱敏说明', '已隐藏宽带与 Wi-Fi 密码；导入前支持差异预检。'),
         h('pre', { class: 'code-block', style: { maxHeight: '460px' } }, toml || '暂无配置内容')
       )
     )
@@ -1293,19 +1368,19 @@ function openCronModal(ctx, raw, onSaved) {
 
   ctx.store.openModal(
     '编辑定时重启与计划任务',
-    h('div', { class: 'stack', style: { gap: '14px' } },
+    stk(14,
       errHost,
       h('div', { class: 'stack', style: { gap: '12px', padding: '14px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)' } },
-        h('div', { class: 'spread' }, h('strong', { style: { fontSize: '13.5px' } }, '定时重启快捷生成'), mkBtn('应用到下方计划列表', 'btn-sm', () => {
+        h('div', { class: 'spread' }, h('strong', { style: { fontSize: '13.5px' } }, '定时重启快捷生成'), mkBtn('应用到计划列表', 'btn-sm', () => {
           clr(errHost);
           ta.value = upsertRebootCron(ta.value, modeSel.value, dowSel.value, hourSel.value, minSel.value);
           ctx.store.toast(modeSel.value === 'off' ? '已移除定时重启规则' : '已同步定时重启规则', 'info');
         })),
         h('div', { class: 'form-grid' }, mkField('重启周期', modeSel), dowF, hrF, mnF)
       ),
-      mkField('完整计划任务 (/etc/crontabs/root)', ta, mkHint('每条有效规则需含 5 个时间字段与执行命令（# 注释行将保留）。'))
+      mkField('计划任务 (/etc/crontabs/root)', ta, mkHint('每行 5 个时间字段加命令（# 注释保留）。'))
     ),
-    h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), saveBtn)
+    modalFoot(ctx, saveBtn)
   );
 }
 
@@ -1315,16 +1390,16 @@ function openRebootModal(ctx) {
     try {
       await ctx.api.post('/api/system/reboot', { confirm: true });
       ctx.store.closeModal();
-      ctx.store.toast('设备正在安全重启，约 60 秒后恢复联网…', 'warn');
+      ctx.store.toast('设备正在安全重启，约 60 秒后恢复…', 'warn');
     } catch (err) {
       ctx.store.toast(`重启失败：${err?.message || err}`, 'danger');
       goBtn.disabled = false; goBtn.textContent = '确认立即重启';
     }
   });
   ctx.store.openModal(
-    '确认安全重启路由器',
-    h('div', { class: 'stack', style: { gap: '12px' } }, renderAlert('warn', '连接将短暂中断', '重启期间有线与无线连接暂停约 60 秒，已保存配置不会丢失。'), h('p', { style: { fontSize: '13.5px', color: 'var(--ink-2)' } }, '确认要立即安全重启设备吗？')),
-    h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), goBtn)
+    '确认安全重启',
+    stk(12, renderAlert('warn', '连接将短暂中断', '重启约需 60 秒，已保存配置不丢失。')),
+    modalFoot(ctx, goBtn)
   );
 }
 
@@ -1334,28 +1409,28 @@ function openResetModal(ctx, nandRo) {
   phIn.value = '';
   const goBtn = mkBtn('确认恢复出厂设置', 'btn-danger', async () => {
     clr(errHost);
-    if (phIn.value.trim() !== 'RESET') { errHost.appendChild(renderAlert('warn', '确认词不匹配', '请完整输入大写 RESET 后提交。')); return; }
+    if (phIn.value.trim() !== 'RESET') { errHost.appendChild(renderAlert('warn', '确认词不匹配', '请输入大写 RESET。')); return; }
     goBtn.disabled = true; goBtn.textContent = '正在执行重置…';
     try {
       await ctx.api.post('/api/system/factory-reset', { confirm_phrase: 'FACTORY-RESET' });
       ctx.store.closeModal();
-      ctx.store.toast('已受理恢复出厂设置请求，设备即将重置并重启…', 'warn');
+      ctx.store.toast('已受理恢复出厂设置，设备即将重启…', 'warn');
     } catch (err) {
-      errHost.appendChild(renderAlert('danger', '恢复出厂设置失败', String(err?.message || err)));
+      errHost.appendChild(renderAlert('danger', '恢复出厂失败', String(err?.message || err)));
       goBtn.disabled = false; goBtn.textContent = '确认恢复出厂设置';
     }
   }, { disabled: true });
   phIn.addEventListener('input', () => { clr(errHost); goBtn.disabled = phIn.value.trim() !== 'RESET'; });
 
   ctx.store.openModal(
-    '恢复出厂设置二次确认',
-    h('div', { class: 'stack', style: { gap: '14px' } },
-      renderAlert('danger', '高风险不可逆操作', '将清除宽带拨号、Wi-Fi、端口转发、防火墙与计划任务配置，并自动重启恢复出厂状态。'),
-      nandRo ? renderAlert('info', '硬件只读守卫提示', 'NAND 闪存只读保护已启用，本次仅安全清理用户配置层。') : null,
+    '恢复出厂设置确认',
+    stk(14,
+      renderAlert('danger', '不可逆操作', '将清除全部用户配置并重启恢复出厂默认。'),
+      nandRo ? renderAlert('info', '只读守卫提示', '仅安全清理用户配置层。') : null,
       errHost,
-      mkField('请输入确认词 RESET 以解锁操作', phIn)
+      mkField('输入确认词 RESET 解锁', phIn)
     ),
-    h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), goBtn)
+    modalFoot(ctx, goBtn)
   );
 }
 
@@ -1368,24 +1443,24 @@ async function renderMaintenanceTab(ctx, reload) {
 
   return h('div', { class: 'stack' },
     renderCard(
-      h('div', { class: 'spread', style: { width: '100%' } },
-        h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '定时重启与计划任务'), renderBadge(rb ? 'ok' : 'muted', rb ? '已开启定时重启' : '未开启定时重启')),
+      headRow(
+        row(8, h('h3', null, '定时重启与计划任务'), renderBadge(rb ? 'ok' : 'muted', rb ? '已开启' : '未开启')),
         mkBtn('编辑计划任务', 'btn-sm btn-primary', () => openCronModal(ctx, raw, reload))
       ),
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        rb ? renderAlert('ok', '定时重启策略已生效', `${fmtRebootDesc(rb)}（表达式：${rb.schedule}）`) : null,
+      stk(12,
+        rb ? renderAlert('ok', '定时重启已生效', `${fmtRebootDesc(rb)}（${rb.schedule}）`) : null,
         renderDataTable([
-          { key: 'schedule', label: '计划周期 (分 时 日 月 周)', mono: true },
+          { key: 'schedule', label: '计划周期', mono: true },
           { key: 'command', label: '执行命令', mono: true },
-          { key: 'isReboot', label: '任务类型', align: 'right', render: (r) => renderBadge(r.isReboot ? 'info' : 'muted', r.isReboot ? '定时重启' : '自定义任务') },
-        ], rows, '当前未配置定时重启或自定义计划任务，点击右上角「编辑计划任务」即可设置')
+          { key: 'isReboot', label: '类型', align: 'right', render: (r) => renderBadge(r.isReboot ? 'info' : 'muted', r.isReboot ? '定时重启' : '自定义') },
+        ], rows, '暂无定时重启或计划任务')
       )
     ),
     renderCard(
-      '设备电源与出厂恢复',
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620 } }, '重新启动路由器'), mkHint('安全重启设备并重新初始化系统服务，约需 60 秒恢复联网')), mkBtn('安全重启', 'btn-danger', () => openRebootModal(ctx))),
-        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620, color: 'var(--red)' } }, '恢复出厂设置'), mkHint('清空全部用户配置并恢复默认设置（需二次输入确认词 RESET）')), mkBtn('恢复出厂设置', 'btn-danger', () => openResetModal(ctx, nandRo)))
+      '电源与出厂恢复',
+      stk(12,
+        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620 } }, '重新启动路由器'), mkHint('安全重启设备，约 60 秒恢复')), mkBtn('安全重启', 'btn-danger', () => openRebootModal(ctx))),
+        h('div', { class: 'switch-row' }, h('div', null, h('div', { style: { fontWeight: 620, color: 'var(--red)' } }, '恢复出厂设置'), mkHint('清空全部用户配置（需输入 RESET）')), mkBtn('恢复出厂设置', 'btn-danger', () => openResetModal(ctx, nandRo)))
       )
     )
   );
@@ -1469,11 +1544,11 @@ async function renderPackagesTab(ctx, reload, stateRef) {
     });
     ctx.store.openModal(
       '确认卸载软件包',
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        renderAlert('warn', '卸载确认', `确定卸载 ${pkg.name} (${pkg.version || '--'}) 吗？卸载后依赖它的服务可能停止工作。`),
+      stk(12,
+        renderAlert('warn', '卸载确认', `确定卸载 ${pkg.name} (${pkg.version || '--'}) 吗？`),
         errBox
       ),
-      h('div', { class: 'row' }, mkBtn('取消', '', () => ctx.store.closeModal()), goBtn)
+      modalFoot(ctx, goBtn)
     );
   }
 
@@ -1509,13 +1584,13 @@ async function renderPackagesTab(ctx, reload, stateRef) {
         label: '操作',
         align: 'right',
         render: (r) => (isCore(r)
-          ? h('span', { title: '系统核心软件包受保护，禁止卸载防砖' }, renderBadge('info', '已锁定'))
+          ? h('span', { title: '核心包防误删锁定' }, renderBadge('info', '已锁定'))
           : mkBtn('卸载', 'btn-sm btn-danger', () => confirmRemove(r), { disabled: locked })),
       },
-    ], rows, q ? `未找到匹配「${filterKw}」的已装软件包` : '暂无已安装软件包'));
+    ], rows, q ? `未找到「${filterKw}」` : '暂无已安装软件包'));
   }
 
-  const queryIn = h('input', { class: 'input mono', type: 'search', style: { flex: '1', minWidth: '210px', height: '36px' }, placeholder: '输入包名搜索软件源或直接安装，例如 curl、htop、iperf3…' });
+  const queryIn = h('input', { class: 'input mono', type: 'search', style: { flex: '1', minWidth: '210px', height: '36px' }, placeholder: '输入包名搜索或直接安装（如 curl、iperf3）…' });
 
   const searchBtn = mkBtn('搜索软件源', 'btn-primary', async () => {
     if (locked) return;
@@ -1578,50 +1653,35 @@ async function renderPackagesTab(ctx, reload, stateRef) {
   });
   filterIn.value = filterKw;
 
-  const pills = new Map();
-  const scopeBar = h('div', { class: 'scenario-pills' }, ...[
+  const scopeBar = mkPills([
     ['all', `全部 (${pkgs.length})`],
     ['removable', `可卸载 (${pkgs.length - coreCnt})`],
     ['core', `核心保护 (${coreCnt})`],
-  ].map(([id, lbl]) => {
-    const b = h('button', {
-      type: 'button', class: `scenario-pill ${scope === id ? 'active' : ''}`.trim(),
-      onClick: () => {
-        scope = id; stateRef.pkgScope = id;
-        for (const [k, n] of pills.entries()) n.className = `scenario-pill ${k === id ? 'active' : ''}`.trim();
-        renderInstalledTable();
-      },
-    }, lbl);
-    pills.set(id, b);
-    return b;
-  }));
+  ], scope, (id) => { scope = id; stateRef.pkgScope = id; renderInstalledTable(); });
 
   renderInstalledTable();
 
   return h('div', { class: 'stack' },
     h('div', { class: 'stat-grid' },
-      renderStatTile('已安装软件包', String(pkgs.length), 'OpenWrt APK 软件包管理', 'info'),
-      renderStatTile('核心保护包', String(coreCnt), '防误卸载安全锁定', 'ok'),
-      renderStatTile('软件源仓库', String(repos.length), repos[0] ? '已配置本地/在线源' : 'APK 仓库索引', 'neutral')
+      renderStatTile('已安装软件包', String(pkgs.length), 'APK 软件包管理', 'info'),
+      renderStatTile('核心保护包', String(coreCnt), '防误卸载锁定', 'ok'),
+      renderStatTile('软件源仓库', String(repos.length), 'APK 仓库索引', 'neutral')
     ),
     renderCard(
-      h('div', { class: 'spread', style: { width: '100%' } },
-        h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '软件源与在线安装'), renderBadge('info', String(data?.package_manager || 'apk').toUpperCase())),
-        h('div', { class: 'row', style: { gap: '8px' } }, updateBtn, mkBtn('刷新列表', 'btn-sm', reload))
+      headRow(
+        row(8, h('h3', null, '软件源与在线安装'), renderBadge('info', String(data?.package_manager || 'apk').toUpperCase())),
+        row(8, updateBtn, mkBtn('刷新列表', 'btn-sm', reload))
       ),
-      h('div', { class: 'stack', style: { gap: '12px' } },
-        locked ? renderAlert('info', '只读回放模式', '当前处于回放态，已锁定软件包安装、更新与卸载。') : null,
-        h('div', { class: 'row', style: { gap: '8px' } }, queryIn, searchBtn, installDirectBtn),
+      stk(12,
+        locked ? renderAlert('info', '只读回放模式', '已锁定软件包安装、更新与卸载。') : null,
+        row(8, queryIn, searchBtn, installDirectBtn),
         searchHost,
         cmdOutHost
       )
     ),
     renderCard(
-      h('div', { class: 'spread', style: { width: '100%' } },
-        h('div', { class: 'row', style: { gap: '10px' } }, h('h3', null, '已安装软件包'), cntBadge),
-        filterIn
-      ),
-      h('div', { class: 'stack', style: { gap: '14px' } }, scopeBar, tableHost)
+      headRow(row(10, h('h3', null, '已安装软件包'), cntBadge), filterIn),
+      stk(14, scopeBar, tableHost)
     )
   );
 }

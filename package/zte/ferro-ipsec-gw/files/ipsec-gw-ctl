@@ -336,6 +336,7 @@ cmd_down() {
 	[ -n "$ike" ] && swanctl --terminate --ike "$ike" >/dev/null 2>&1 || true
 	swanctl --terminate --ike vps >/dev/null 2>&1 || true
 	/etc/init.d/swanctl stop >/dev/null 2>&1 || true
+	/etc/init.d/swanctl disable >/dev/null 2>&1 || true
 
 	if [ -f "$STATE_DIR/dhcp.pre.bak" ]; then
 		cp -p "$STATE_DIR/dhcp.pre.bak" /etc/config/dhcp
@@ -358,10 +359,10 @@ cmd_status() {
 }
 
 case "${1:-status}" in
-	up) cmd_up ;;
-	down) cmd_down ;;
+	up|enable) cmd_up ;;
+	down|disable) cmd_down ;;
 	restart) cmd_down; sleep 1; cmd_up ;;
 	boot) cmd_boot ;;
 	status) cmd_status ;;
-	*) echo "Usage: $0 {up|down|restart|boot|status}" >&2; exit 1 ;;
+	*) echo "Usage: $0 {up|down|enable|disable|restart|boot|status}" >&2; exit 1 ;;
 esac
