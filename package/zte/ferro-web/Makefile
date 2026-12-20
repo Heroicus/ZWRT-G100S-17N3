@@ -42,6 +42,8 @@ define Package/ferro-web/install
 	$(INSTALL_DIR) $(1)/www $(1)/www/ferro
 	$(INSTALL_DATA) ./files/www-root-index.html $(1)/www/index.html
 	$(CP) $(PKG_BUILD_DIR)/dist/. $(1)/www/ferro/
+	$(INSTALL_DIR) $(1)/www/ferro/help
+	$(INSTALL_DATA) $(CURDIR)/files/wizard-help.json $(1)/www/ferro/help/wizard-help.json
 	rm -f $(1)/www/ferro/build-manifest.json
 endef
 

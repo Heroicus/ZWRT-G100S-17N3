@@ -19,6 +19,7 @@ import {
   renderAppIconSvg,
   renderPortVisualSvg,
 } from '../../lib/icons.js';
+import { applyWanFallback } from '../../lib/net-fallback.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let svgUid = 0;
@@ -975,6 +976,11 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
   const netUp = home.internet?.up ?? Boolean(wan.up);
   const pi = ponInfo(pon);
   const ponRxTxt = fmtDbm(pon.rx_dbm, '未采集');
+  const nonPonWan = !pon.present && !pi.online;
+  const wanPortCap = (home.ports || []).find((p) => p && p.name === wan.ifname)?.cap || '';
+  const wanNodeText = nonPonWan
+    ? `${wan.ifname || '--'}${wanPortCap ? ` · ${wanPortCap}` : ''} · ${wan.up ? '已连接' : '未连接'}`
+    : '';
   const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
   const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
   const ddrFlows = offload.hw_flows ?? hwFlows;
@@ -986,9 +992,11 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
   const hasClients = Number(wirelessCount) + Number(wiredCount) > 0;
 
   return renderCard(
-    cardHead('全光网络拓扑', h('div', { class: 'row' },
+    cardHead(nonPonWan ? '网络拓扑' : '全光网络拓扑', h('div', { class: 'row' },
       renderBadge(netUp ? 'ok' : 'danger', netUp ? '宽带在线' : '宽带断开'),
-      pi.online ? renderBadge('info', `${pi.short} ${pi.stateTag} · ${ponRxTxt}`) : renderBadge('warn', pon.state || '等待光路注册'),
+      nonPonWan
+        ? renderBadge(wan.up ? 'info' : 'warn', `WAN 网口 ${wan.ifname || '--'} ${wan.up ? '已接入' : '未连接'}`)
+        : pi.online ? renderBadge('info', `${pi.short} ${pi.stateTag} · ${ponRxTxt}`) : renderBadge('warn', pon.state || '等待光路注册'),
       wifi7.active ? renderBadge('ok', 'Wi-Fi 7 MLO') : null,
       scenarioSlotEl || null
     )),
@@ -1013,18 +1021,20 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
           ),
           pulseConnector(wan.ifname || 'PPPoE', netUp, 'var(--blue)')
         ),
-        // Node 2: Mode-Aware PON Optical
+        // Node 2: Mode-Aware WAN Port (external router mode) or PON Optical
         h(
           'button',
-          { type: 'button', class: 'topo-node', onClick: () => openNodeModal(ctx, 'pon', ov) },
-          h('div', { class: 'topo-tile' }, topoSvg('fiber')),
-          h('span', { class: 'topo-k' }, `${pi.short} ${pi.online ? pi.stateTag : '光路'}`),
+          { type: 'button', class: 'topo-node', onClick: () => openNodeModal(ctx, nonPonWan ? 'internet' : 'pon', ov) },
+          h('div', { class: 'topo-tile' }, topoSvg(nonPonWan ? 'globe' : 'fiber')),
+          h('span', { class: 'topo-k' }, nonPonWan ? 'WAN 网口' : `${pi.short} ${pi.online ? pi.stateTag : '光路'}`),
           h(
             'span',
             { class: 'topo-v' },
-            pi.online ? `${ponRxTxt}${pon.olt_vendor ? ` · ${pon.olt_vendor}` : ''}` : pon.state || '等待注册'
+            nonPonWan ? wanNodeText : (pi.online ? `${ponRxTxt}${pon.olt_vendor ? ` · ${pon.olt_vendor}` : ''}` : pon.state || '等待注册')
           ),
-          pulseConnector(pi.online ? pi.cap : '光路', pi.online, '#10b981')
+          nonPonWan
+            ? pulseConnector(wan.ifname || 'WAN', Boolean(wan.up), 'var(--blue)')
+            : pulseConnector(pi.online ? pi.cap : '光路', pi.online, '#10b981')
         ),
         // Node 3: Gateway Core
         h(
@@ -1709,10 +1719,14 @@ export async function renderView(ctx, subRoute) {
 
   let ov = ctx.store.getState().overview || {};
   try {
-    const fresh = await ctx.api.get('/api/v2/overview');
+    const [fresh, lines] = await Promise.all([
+      ctx.api.get('/api/v2/overview'),
+      ctx.api.get('/api/v2/wan/lines').catch(() => ctx.store.getState().wanLines || null),
+    ]);
     if (fresh && typeof fresh === 'object') {
-      ov = fresh;
-      ctx.store.setState({ overview: fresh });
+      const wanLines = lines || ctx.store.getState().wanLines || null;
+      ov = applyWanFallback(fresh, wanLines);
+      ctx.store.setState({ overview: ov, wanLines });
     }
   } catch (_) {}
 

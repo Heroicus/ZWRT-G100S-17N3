@@ -1096,9 +1096,80 @@ impl HomeWanRateState {
     }
 }
 
+/// Extract physical WAN device(s) from UCI `/etc/config/network` (`config interface 'wan'`).
+fn parse_uci_wan_devices(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_wan = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+        if toks.first() == Some(&"config") {
+            let sname = toks
+                .get(2)
+                .map(|v| v.trim_matches(|c| c == '\'' || c == '"'))
+                .unwrap_or("");
+            in_wan = toks.get(1) == Some(&"interface") && sname == "wan";
+            continue;
+        }
+        if !in_wan || toks.len() < 3 {
+            continue;
+        }
+        if toks[0] != "option" && toks[0] != "list" {
+            continue;
+        }
+        if toks[1] != "device" && toks[1] != "ifname" {
+            continue;
+        }
+        for part in &toks[2..] {
+            let dev = part.trim_matches(|c| c == '\'' || c == '"');
+            if !dev.is_empty() && !out.iter().any(|d| d == dev) {
+                out.push(dev.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn read_uci_wan_devices() -> Vec<String> {
+    fs::read_to_string("/etc/config/network")
+        .map(|text| parse_uci_wan_devices(&text))
+        .unwrap_or_default()
+}
+
+/// True when `name` is a physical WAN port (e.g. 2.5G LAN1 used as WAN with built-in PON off).
+fn is_physical_wan(name: &str, uci_wan_devs: &[String], default_route_devs: &[String]) -> bool {
+    if name.starts_with("pon") || name.starts_with("pppoe") || name.starts_with("mdial") {
+        return false;
+    }
+    uci_wan_devs.iter().any(|d| d == name) || default_route_devs.iter().any(|d| d == name)
+}
+
 fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String, bool, bool, u64, u64, u64, u64, Option<f64>) {
     let mut cands: Vec<WanCand> = Vec::new();
     let mut has_logical = false;
+    let uci_wan_devs = read_uci_wan_devices();
+    let mut default_route_devs: Vec<String> = Vec::new();
+    if let Ok(rt_text) = fs::read_to_string("/proc/net/route") {
+        for line in rt_text.lines().skip(1) {
+            let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+            if toks.len() < 8 {
+                continue;
+            }
+            let dest = u64::from_str_radix(toks[1], 16).unwrap_or(1);
+            let flags = u64::from_str_radix(toks[3], 16).unwrap_or(0);
+            let mask = u64::from_str_radix(toks[7], 16).unwrap_or(1);
+            if dest == 0
+                && mask == 0
+                && (flags & 0x1) != 0
+                && !default_route_devs.iter().any(|d| d == toks[0])
+            {
+                default_route_devs.push(toks[0].to_string());
+            }
+        }
+    }
 
     if let Ok(dev_text) = fs::read_to_string("/proc/net/dev") {
         for line in dev_text.lines() {
@@ -1121,7 +1192,11 @@ fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String, bool, bool
                     Ok(idx) => (2u8, idx),
                     Err(_) => continue,
                 }
-            } else if name.starts_with("pon.") || name == "pon" || name == "eth0" {
+            } else if name.starts_with("pon.")
+                || name == "pon"
+                || name == "eth0"
+                || is_physical_wan(name, &uci_wan_devs, &default_route_devs)
+            {
                 (0u8, 0u32)
             } else {
                 continue;
@@ -1136,7 +1211,9 @@ fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String, bool, bool
             }
             let up = netdev_is_up(name, true);
             let legacy_rank = if kind == 0 {
-                if name.starts_with("pon.") {
+                if is_physical_wan(name, &uci_wan_devs, &default_route_devs) {
+                    if up { 7 } else { 6 }
+                } else if name.starts_with("pon.") {
                     if up { 6 } else { 2 }
                 } else if name == "pon" {
                     if up { 5 } else { 1 }
@@ -3546,6 +3623,17 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use zwrt_netd::netlink::NlMsgBuilder;
+
+    #[test]
+    fn home_wan_physical_port_fallback_parsing() {
+        let uci = "config interface 'lan'\n\toption device 'br-lan'\n\nconfig interface 'wan'\n\toption device 'lan1'\n\toption proto 'dhcp'\n\nconfig interface 'wan6'\n\toption device 'lan1'\n";
+        let devs = parse_uci_wan_devices(uci);
+        assert_eq!(devs, vec!["lan1".to_string()]);
+        assert!(is_physical_wan("lan1", &devs, &[]));
+        assert!(!is_physical_wan("pon", &devs, &[]));
+        assert!(!is_physical_wan("pppoe-wan", &devs, &["pppoe-wan".to_string()]));
+        assert!(is_physical_wan("lan4", &[], &["lan4".to_string()]));
+    }
 
     #[test]
     fn parse_real_ponctl_output_extracts_o5_ddm_and_omci() {

@@ -4,6 +4,7 @@
 import { createStore } from './lib/store.js';
 import { createApiClient } from './lib/api.js';
 import { createSseClient } from './lib/sse.js';
+import { applyWanFallback } from './lib/net-fallback.js';
 import { parseHash } from './lib/router.js';
 import { mountAppShell } from './shell/app-shell.js';
 
@@ -29,9 +30,14 @@ async function bootstrap() {
 
   async function refreshOverview() {
     try {
-      const ov = await api.get('/api/v2/overview');
-      store.setState({ overview: ov });
-      return ov;
+      const [ov, lines] = await Promise.all([
+        api.get('/api/v2/overview'),
+        api.get('/api/v2/wan/lines').catch(() => store.getState().wanLines || null),
+      ]);
+      const wanLines = lines || store.getState().wanLines || null;
+      const merged = applyWanFallback(ov, wanLines);
+      store.setState({ overview: merged, wanLines });
+      return merged;
     } catch (_) {
       return null;
     }
@@ -48,15 +54,19 @@ async function bootstrap() {
   }
 
   async function loadAuthenticatedBootstrap() {
-    const [capRes, ovRes, txRes, bbRes] = await Promise.allSettled([
+    const [capRes, ovRes, txRes, bbRes, wlRes] = await Promise.allSettled([
       api.get('/api/v2/capabilities'),
       api.get('/api/v2/overview'),
       api.get('/api/v2/tx/status'),
       api.get('/api/v2/blackbox/frames?limit=180'),
+      api.get('/api/v2/wan/lines'),
     ]);
+    const wanLines = wlRes.status === 'fulfilled' ? wlRes.value : store.getState().wanLines || null;
+    const ovRaw = ovRes.status === 'fulfilled' ? ovRes.value : store.getState().overview;
     store.setState({
       capabilities: capRes.status === 'fulfilled' ? capRes.value : store.getState().capabilities,
-      overview: ovRes.status === 'fulfilled' ? ovRes.value : store.getState().overview,
+      overview: applyWanFallback(ovRaw, wanLines),
+      wanLines,
       txStatus: txRes.status === 'fulfilled' ? txRes.value : store.getState().txStatus,
       blackboxFrames: bbRes.status === 'fulfilled' && Array.isArray(bbRes.value?.frames) ? bbRes.value.frames : store.getState().blackboxFrames,
     });

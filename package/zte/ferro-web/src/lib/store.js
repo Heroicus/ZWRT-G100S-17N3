@@ -48,6 +48,7 @@ export function createStore(initial = {}) {
     health: null,
     capabilities: null,
     overview: null,
+    wanLines: null,
     clients: null,
     txStatus: null,
     recentEvents: [],

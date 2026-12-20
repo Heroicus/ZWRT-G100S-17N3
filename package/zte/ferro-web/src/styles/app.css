@@ -1738,3 +1738,9 @@ svg { display: block; flex: none; }
   .res-kpis, .res-bgrid, .res-meta { grid-template-columns: 1fr; }
   .res-tgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 }
+
+.wizard-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 320px); gap: 12px; align-items: start; }
+@media (max-width: 960px) { .wizard-layout { grid-template-columns: minmax(0, 1fr); } }
+
+.wizard-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 320px); gap: 12px; align-items: start; }
+@media (max-width: 960px) { .wizard-layout { grid-template-columns: minmax(0, 1fr); } }

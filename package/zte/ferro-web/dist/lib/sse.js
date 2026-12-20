@@ -1,4 +1,4 @@
-const CANONICAL_EVENTS=['snapshot.delta','hud.delta','overview.delta','clients.delta','client.woe','tx.state','task.progress','blackbox.event','lab.progress','auth.revoked','stream.resync','stream.closed'];function parseJsonSafe(raw){if(!raw||typeof raw!=='string')return null;try{return JSON.parse(raw);}catch(_){return null}}
+import{applyWanFallback}from'./net-fallback.js';const CANONICAL_EVENTS=['snapshot.delta','hud.delta','overview.delta','clients.delta','client.woe','tx.state','task.progress','blackbox.event','lab.progress','auth.revoked','stream.resync','stream.closed'];function parseJsonSafe(raw){if(!raw||typeof raw!=='string')return null;try{return JSON.parse(raw);}catch(_){return null}}
 export function createSseClient({store,onResync=null,onAuthRevoked=null,onEvent=null,EventSourceImpl=null}={}){let es=null;let topics='snapshot,hud,overview,clients,tx,blackbox';let manualClosed=true;let reconnectTimer=null;let reconnectDelayMs=2000;let visBound=false;function getES(){if(EventSourceImpl)return EventSourceImpl;if(typeof EventSource!=='undefined')return EventSource;return null}
 function clearReconnect(){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}}
 function scheduleReconnect(){if(manualClosed)return;clearReconnect();const delay=reconnectDelayMs;reconnectDelayMs=Math.min(15000,Math.round(reconnectDelayMs*1.5));store?.setState({sseStatus:'reconnecting'});reconnectTimer=setTimeout(()=>{if(!manualClosed)connect(topics);},delay);}
@@ -10,7 +10,7 @@ if(eventName==='tx.state'&&payload){store?.setState({txStatus:payload});}else if
 if(payload.mem_available_kib!==undefined){nextOv.memory={...(nextOv.memory||prevOv.memory||{}),available_kb:payload.mem_available_kib}}
 if(payload.zcam_used!==undefined){nextOv.npu={...(nextOv.npu||prevOv.npu||{}),zcam_used:payload.zcam_used}}
 if(payload.hw_offload_conn_pct_or_unknown!==undefined){const val=payload.hw_offload_conn_pct_or_unknown;nextOv.npu={...(nextOv.npu||prevOv.npu||{}),hw_offload_pct:typeof val==='number'?val:null}}
-return{overview:nextOv}});}else if(eventName==='clients.delta'&&payload){const list=Array.isArray(payload)?payload:Array.isArray(payload.clients)?payload.clients:null;if(list){store?.setState({clients:list});}}
+return{overview:applyWanFallback(nextOv,cur.wanLines||null)}});}else if(eventName==='clients.delta'&&payload){const list=Array.isArray(payload)?payload:Array.isArray(payload.clients)?payload.clients:null;if(list){store?.setState({clients:list});}}
 if(typeof onEvent==='function'){onEvent(eventName,payload,seq);}}
 function closeRaw(){if(es){try{es.close();}catch(_){}
 es=null}}

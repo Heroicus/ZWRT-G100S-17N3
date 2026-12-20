@@ -3,6 +3,8 @@
 // Cookie-only auth (zero URL query tokens), dot-separated event contract,
 // automatic visibility throttling, and immediate auth.revoked disconnect.
 
+import { applyWanFallback } from './net-fallback.js';
+
 const CANONICAL_EVENTS = [
   'snapshot.delta',
   'hud.delta',
@@ -135,7 +137,7 @@ export function createSseClient({
             hw_offload_pct: typeof val === 'number' ? val : null,
           };
         }
-        return { overview: nextOv };
+        return { overview: applyWanFallback(nextOv, cur.wanLines || null) };
       });
     } else if (eventName === 'clients.delta' && payload) {
       const list = Array.isArray(payload)

@@ -126,7 +126,7 @@ export const NAV_DOMAINS = [
     group: 'sys',
     defaultSub: 'ota',
     routes: [
-      { id: 'setup', route: 'system/setup', title: '初始化设置' },
+      { id: 'setup', route: 'system/setup', title: '初始化向导' },
       { id: 'general', route: 'system/general', title: '常规设置' },
       { id: 'ledger', route: 'system/ledger', title: '配置记录' },
       { id: 'artifacts', route: 'system/artifacts', title: '备份恢复' },
@@ -202,7 +202,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'services/tools', title: '网络工具箱' },
   ],
   system: [
-    { route: 'system/setup', title: '一键满速向导' },
+    { route: 'system/setup', title: '初始化向导（光猫/路由）' },
     { route: 'system/ota', title: '常规与固件' },
     { route: 'system/extensions', title: '软件包管理' },
     { route: 'system/services', title: '系统服务' },
@@ -281,7 +281,7 @@ export function getAllCanonicalRoutes() {
 }
 
 const EXTRA_SEARCH_ENTRIES = [
-  { domain: 'system', domainTitle: '系统设置', route: 'system/setup', title: '新手一键满速配置向导', keywords: '新手 向导 一键 优化 满速 提速 跑不满 千兆 2.5g 初始化' },
+  { domain: 'system', domainTitle: '系统设置', route: 'system/setup', title: '初始化设置向导（光猫模式 / 路由模式）', keywords: '初始化 设置 向导 光猫 路由 pon loid sn 注册 wan 2.5g pppoe dhcp 宽带 设置' },
   { domain: 'traffic', domainTitle: '流控与加速', route: 'traffic/limits', title: '单机硬件限速', keywords: '限速 速率 上行 下行 配额' },
   { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/interfaces', title: '网络接口 / 设备 / 全局网络选项', keywords: '接口 设备 网桥 lan wan wan6 pppoe ipv6 pd' },
   { domain: 'wan', domainTitle: '宽带与光口', route: 'wan/multiwan', title: 'PPPoE 拨号与多线负载', keywords: '宽带 拨号 pppoe 多拨 重拨 账号 密码' },
