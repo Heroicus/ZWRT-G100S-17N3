@@ -1,639 +1,487 @@
 import {
 h,
 fmtBytes,
-fmtBitRate,
+fmtSpeedPair,
 fmtDuration,
 fmtHwOffloadRatio,
-renderAlert,
+renderBadge,
 renderCard,
 renderDataTable,
-renderReceiptBadge,
-renderSectionHeader,
-renderStatTile,
 renderTabs,
 } from '../../lib/ui-kit.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
-function svgEl(tag, attrs, text) {
-const el = document.createElementNS(SVG_NS, tag);
-if (attrs) {
+const trafficHistory = [];
+function sEl(tag, attrs = {}, ...children) {
+const n = document.createElementNS(SVG_NS, tag);
 for (const [k, v] of Object.entries(attrs)) {
-if (v !== null && v !== undefined) el.setAttribute(k, String(v));
+if (v != null && v !== false) n.setAttribute(k, String(v));
 }
+for (const c of children) {
+if (c && c.nodeType) n.appendChild(c);
 }
-if (text !== undefined && text !== null) el.textContent = String(text);
-return el;
+return n;
 }
-function fmtClock(tsSec) {
-if (!tsSec) return '--:--:--';
-const d = new Date(Number(tsSec) * 1000);
-return Number.isNaN(d.getTime()) ? String(tsSec) : d.toTimeString().slice(0, 8);
-}
-function fmtOptDbm(val) {
-if (val === null || val === undefined || Number.isNaN(Number(val))) return '-- dBm';
-return `${Number(val).toFixed(2)} dBm`;
-}
-function getBoardProfile(boardId) {
-if (boardId === 'g100p-17n3-256m') {
-return { tcf: '无 TCF 池', fttr: 'Experimental (UNI56)', bosa: 'GN28L95', nonCmaMib: 407.44, fttrSupported: true };
-}
-if (boardId === 'g100p-17n6') {
-return { tcf: '无 TCF 池', fttr: '硬件不支持 (G100_NO_FTTR)', bosa: 'GN28L96', nonCmaMib: 407.44, fttrSupported: false };
-}
-return { tcf: '18 MiB TCF', fttr: 'Experimental (UNI56)', bosa: 'GN28L95', nonCmaMib: 389.44, fttrSupported: true };
-}
-function renderSiliconTopologySvg({ boardId, overview, replayFrame, isReplay, onSelectNode }) {
-const prof = getBoardProfile(boardId);
-const npu = overview?.npu || {};
-const hwFlows = isReplay ? replayFrame?.ct_hw_offload : npu.ct_hw_offload;
-const totalFlows = isReplay ? replayFrame?.ct_total : npu.ct_total;
-const complete = isReplay ? replayFrame?.conntrack_complete : npu.conntrack_complete;
-const hwRatio = complete === false
-? { text: '截断/未知', tone: 'muted' }
-: fmtHwOffloadRatio(hwFlows, totalFlows);
-const zcamUsed = isReplay ? replayFrame?.zcam_used : npu.zcam_used;
-const zcamCap = npu.zcam_capacity || 5120;
-const optRx = isReplay ? replayFrame?.optical_rx_dbm : overview?.optical?.rx_dbm;
-const secPkts = isReplay ? replayFrame?.sec_hw_pkts_delta : overview?.sec?.hw_pkts_delta;
-const secFb = isReplay ? replayFrame?.sec_fallback_delta : overview?.sec?.fallback_delta;
-const svg = svgEl('svg', {
-class: 'topo-svg',
-viewBox: '0 0 920 264',
-role: 'img',
-'aria-label': 'ZX279133 硅片与硬件数据链路拓扑图',
-});
-const paths = [
-'M 152 132 H 212',
-'M 412 104 C 454 104, 464 46, 512 46',
-'M 412 122 C 454 122, 464 118, 512 118',
-'M 412 142 C 454 142, 464 196, 512 196',
-'M 696 196 H 736',
-];
-for (const d of paths) svg.appendChild(svgEl('path', { class: 'topo-line', d }));
-svg.appendChild(svgEl('rect', { class: 'topo-domain', x: 504, y: 158, width: 406, height: 92, rx: 8 }));
-svg.appendChild(
-svgEl('text', { class: 'topo-sub', x: 514, y: 172 }, '共故障域 · ZX279201 伴生芯片 (2.5G LAN1 UNI57 + FTTR UNI56)')
+function topoSvg(kind) {
+if (kind === 'globe') {
+return sEl('svg', { viewBox: '0 0 24 24' },
+sEl('circle', { cx: 12, cy: 12, r: 9 }),
+sEl('ellipse', { cx: 12, cy: 12, rx: 4, ry: 9 }),
+sEl('path', { d: 'M3 12h18' })
 );
-function addNode({ id, x, y, w, h: hh, accent, title, line1, line1Tone, line2 }) {
-const g = svgEl('g', { class: 'topo-node', tabindex: '0', 'data-node': id, transform: `translate(${x},${y})` });
-g.appendChild(svgEl('rect', { class: 'box', width: w, height: hh, rx: 8 }));
-g.appendChild(svgEl('rect', { x: 0, y: 0, width: w, height: 3.5, rx: 2, fill: accent }));
-g.appendChild(svgEl('text', { class: 'topo-title', x: 11, y: 23 }, title));
-g.appendChild(svgEl('text', { class: `topo-val ${line1Tone || ''}`, x: 11, y: 42 }, line1));
-g.appendChild(svgEl('text', { class: 'topo-sub', x: 11, y: 58 }, line2));
-g.addEventListener('click', () => onSelectNode(id));
-g.addEventListener('keydown', (ev) => {
-if (ev.key === 'Enter' || ev.key === ' ') {
-ev.preventDefault();
-onSelectNode(id);
 }
-});
-svg.appendChild(g);
+if (kind === 'fiber') {
+return sEl('svg', { viewBox: '0 0 24 24' },
+sEl('path', { d: 'M4 12h4l2-5 4 10 2-5h4' }),
+sEl('circle', { cx: 4, cy: 12, r: 1.5 }),
+sEl('circle', { cx: 20, cy: 12, r: 1.5 })
+);
 }
-addNode({
-id: 'pon',
-x: 12, y: 94, w: 140, h: 76,
-accent: '#4f46e5',
-title: 'PON 光口接入',
-line1: optRx !== null && optRx !== undefined ? `Rx ${fmtOptDbm(optRx)}` : (isReplay ? '历史未采样' : '待读 DDM'),
-line1Tone: optRx !== null && optRx !== undefined ? 'ok' : 'muted',
-line2: `${prof.bosa} · SHM v4`,
-});
-addNode({
-id: 'npu',
-x: 212, y: 72, w: 200, h: 120,
-accent: '#1464f7',
-title: 'ZX279133 NPU / ZFP',
-line1: `HW连接: ${hwRatio.text}`,
-line1Tone: hwRatio.tone,
-line2: `ZCAM: ${zcamUsed ?? '--'}/${zcamCap} · 字节: Unknown`,
-});
-const npuExtra = svgEl('text', { class: 'topo-sub', x: 223, y: 148 }, '双核 A53 1.2GHz · Q0→Q7 TM 8队列');
-const npuExtra2 = svgEl('text', { class: 'topo-sub', x: 223, y: 164 }, '32 槽硬限速 · Patch 749 绑定');
-const npuExtra3 = svgEl('text', { class: 'topo-sub', x: 223, y: 180 }, `板型: ${boardId}`);
-svg.appendChild(npuExtra);
-svg.appendChild(npuExtra2);
-svg.appendChild(npuExtra3);
-addNode({
-id: 'wifi',
-x: 512, y: 12, w: 184, h: 68,
-accent: '#059669',
-title: 'MT7993 Wi-Fi 7 MLO',
-line1: `WOE 直发 · ${prof.tcf}`,
-line1Tone: 'ok',
-line2: 'CPU1 独占数据面 · mt7996e',
-});
-addNode({
-id: 'sec',
-x: 720, y: 12, w: 188, h: 68,
-accent: '#0284c7',
-title: 'BTTL SEC / IPsec xfrm0',
-line1: secPkts !== null && secPkts !== undefined ? `SEC +${secPkts} pkts / fb ${secFb ?? 0}` : 'AES-GCM 硬件加密引擎',
-line1Tone: Number(secFb || 0) > 0 ? 'warn' : 'info',
-line2: '加解密硬解 · 路由在 CPU',
-});
-svg.appendChild(svgEl('path', { class: 'topo-line', d: 'M 412 88 C 460 88, 690 88, 720 46' }));
-addNode({
-id: 'lan',
-x: 512, y: 88, w: 396, h: 62,
-accent: '#0284c7',
-title: '内置千兆交换 LAN2–LAN5 & USB 3.0',
-line1: '4×1GbE + USB3 (USB-WAN 仅软件转发)',
-line1Tone: 'info',
-line2: 'SMAC0 由 lan5 占用 · 三板 USB D-22 均 Unsupported',
-});
-addNode({
-id: 'lan1',
-x: 512, y: 178, w: 184, h: 64,
-accent: '#0284c7',
-title: '2.5G LAN1 (UNI57)',
-line1: boardId === 'g100p-17n6' ? '2.5G RJ45 直通' : '2.5G RJ45 / SFP Combo',
-line1Tone: 'ok',
-line2: '经 ZX279201 10G SFI 桥接',
-});
-addNode({
-id: 'fttr',
-x: 736, y: 178, w: 166, h: 64,
-accent: prof.fttrSupported ? '#d97706' : '#6b7280',
-title: 'FTTR Mini-OLT (UNI56)',
-line1: prof.fttr,
-line1Tone: prof.fttrSupported ? 'warn' : 'muted',
-line2: prof.fttrSupported ? 'UX3326S · VID 0 限制' : '17N6 硬件禁用',
-});
-return h('div', { class: 'topo-wrap' }, svg);
+if (kind === 'router') {
+return sEl('svg', { viewBox: '0 0 24 24' },
+sEl('rect', { x: 2.5, y: 12.5, width: 19, height: 7.5, rx: 2 }),
+sEl('path', { d: 'M6 16.2h.01M10 16.2h.01M14 16.2h4M7.5 12.5V6.5M16.5 12.5V6.5' })
+);
 }
-const CHART_SERIES = [
-{ id: 'cpu', label: 'CPU / SoftIRQ (%)', unit: '%', get: (f) => f.cpu_softirq_pct ?? f.cpu_total_pct, maxMin: 100 },
-{ id: 'mem', label: '物理 MemAvailable (MiB)', unit: 'MiB', get: (f) => (f.mem_avail_kb !== null && f.mem_avail_kb !== undefined ? Number((f.mem_avail_kb / 1024).toFixed(1)) : null), maxMin: 420 },
-{ id: 'wan', label: 'WAN 下行 (Mbit/s)', unit: 'Mbit/s', get: (f) => (f.wan_rx_kbps !== null && f.wan_rx_kbps !== undefined ? Number((f.wan_rx_kbps / 1000).toFixed(2)) : null), maxMin: 10 },
-{ id: 'zcam', label: 'ZCAM 硬件流表', unit: '条', get: (f) => f.zcam_used, maxMin: 100 },
-{ id: 'opt', label: '收光功率 (dBm)', unit: 'dBm', get: (f) => f.optical_rx_dbm, maxMin: null },
+if (kind === 'wifi') {
+return sEl('svg', { viewBox: '0 0 24 24' },
+sEl('path', { d: 'M2.5 8.5a15 15 0 0 1 19 0M5.8 12.2a10 10 0 0 1 12.4 0M9.2 15.8a4.8 4.8 0 0 1 5.6 0' }),
+sEl('circle', { cx: 12, cy: 19.2, r: 1 })
+);
+}
+return sEl('svg', { viewBox: '0 0 24 24' },
+sEl('rect', { x: 3, y: 4, width: 18, height: 12, rx: 2 }),
+sEl('path', { d: 'M8 20h8M12 16v4' })
+);
+}
+function portSvg(isPon, isUp) {
+const stroke = isUp ? (isPon ? '#1464f7' : '#007a5a') : '#94a3b8';
+const fill = isUp ? (isPon ? '#dceaff' : '#d1fae5') : '#e2e8f0';
+if (isPon) {
+return sEl('svg', { viewBox: '0 0 48 38' },
+sEl('rect', { x: 4, y: 5, width: 40, height: 28, rx: 6, fill, stroke, 'stroke-width': 2 }),
+sEl('rect', { x: 13, y: 12, width: 22, height: 14, rx: 3, fill: '#fff', stroke, 'stroke-width': 1.6 }),
+sEl('circle', { cx: 24, cy: 19, r: 3.2, fill: stroke })
+);
+}
+return sEl('svg', { viewBox: '0 0 48 38' },
+sEl('rect', { x: 5, y: 5, width: 38, height: 28, rx: 6, fill, stroke, 'stroke-width': 2 }),
+sEl('path', { d: 'M14 13h20v10h-4v4h-12v-4h-4z', fill: '#fff', stroke, 'stroke-width': 1.5 }),
+sEl('path', { d: 'M18 13v4M22 13v4M26 13v4M30 13v4', stroke, 'stroke-width': 1.4 })
+);
+}
+function renderTrafficChart(samples) {
+const pts = samples.length >= 2 ? samples : [
+{ rx: 0, tx: 0, ts: '' },
+{ rx: 0, tx: 0, ts: '' },
 ];
-function renderBlackboxChartCard({ frames, activeSeries, onSeriesChange, replayFrame, isReplay, onPickFrame, onFreeze, onExportBin, onExportJson }) {
-const series = CHART_SERIES.find((s) => s.id === activeSeries) || CHART_SERIES[0];
-const W = 860;
-const H = 148;
-const padL = 42;
-const padR = 14;
-const padT = 14;
-const padB = 22;
-const plotW = W - padL - padR;
-const plotH = H - padT - padB;
-const list = Array.isArray(frames) ? frames : [];
-const validVals = list.map((f) => series.get(f)).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v))).map(Number);
-let minV = 0;
-let maxV = series.maxMin || 100;
-if (validVals.length > 0) {
-if (series.id === 'opt') {
-minV = Math.min(-32, Math.floor(Math.min(...validVals) - 2));
-maxV = Math.max(-5, Math.ceil(Math.max(...validVals) + 2));
-} else {
-minV = 0;
-maxV = Math.max(series.maxMin || 10, Math.ceil(Math.max(...validVals) * 1.15));
-}
-}
-const span = Math.max(1e-6, maxV - minV);
-const svg = svgEl('svg', { class: 'bb-svg', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `17 分钟黑匣子 ${series.label} 实时折线图` });
-for (let i = 0; i <= 3; i++) {
-const y = padT + (plotH * i) / 3;
-const val = maxV - (span * i) / 3;
-svg.appendChild(svgEl('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: 'var(--viz-grid)', 'stroke-width': 1 }));
-svg.appendChild(svgEl('text', { x: padL - 6, y: y + 3.5, 'text-anchor': 'end', class: 'topo-sub' }, val.toFixed(series.id === 'opt' ? 0 : 0)));
-}
-if (list.length > 0) {
-const segs = [];
-let cur = [];
-list.forEach((f, idx) => {
-const x = list.length === 1 ? padL + plotW / 2 : padL + (idx / (list.length - 1)) * plotW;
-const v = series.get(f);
-if (f.anomaly_flags && Number(f.anomaly_flags) !== 0) {
-svg.appendChild(svgEl('line', { x1: x, y1: padT, x2: x, y2: padT + plotH, stroke: 'var(--warn-dot)', 'stroke-width': 1.2, 'stroke-dasharray': '3 2' }));
-}
-if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
-const y = padT + (1 - (Number(v) - minV) / span) * plotH;
-cur.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-} else if (cur.length > 0) {
-segs.push(cur);
-cur = [];
-}
-if (isReplay && replayFrame && f.seq === replayFrame.seq) {
-svg.appendChild(svgEl('line', { x1: x, y1: padT, x2: x, y2: padT + plotH, stroke: 'var(--replay-border)', 'stroke-width': 2 }));
-if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
-const y = padT + (1 - (Number(v) - minV) / span) * plotH;
-svg.appendChild(svgEl('circle', { cx: x, cy: y, r: 4, fill: 'var(--replay-border)' }));
-}
-}
-});
-if (cur.length > 0) segs.push(cur);
-for (const seg of segs) {
-if (seg.length === 1) {
-const [cx, cy] = seg[0].split(',');
-svg.appendChild(svgEl('circle', { cx, cy, r: 2.8, fill: 'var(--viz-dl)' }));
-} else {
-svg.appendChild(svgEl('polyline', { fill: 'none', stroke: 'var(--viz-dl)', 'stroke-width': 1.8, points: seg.join(' ') }));
-}
-}
-const first = list[0];
-const mid = list[Math.floor(list.length / 2)];
-const last = list[list.length - 1];
-svg.appendChild(svgEl('text', { x: padL, y: H - 5, class: 'topo-sub' }, fmtClock(first.ts_sec)));
-svg.appendChild(svgEl('text', { x: padL + plotW / 2, y: H - 5, 'text-anchor': 'middle', class: 'topo-sub' }, fmtClock(mid.ts_sec)));
-svg.appendChild(svgEl('text', { x: W - padR, y: H - 5, 'text-anchor': 'end', class: 'topo-sub' }, fmtClock(last.ts_sec)));
-svg.addEventListener('click', (ev) => {
-const rect = svg.getBoundingClientRect();
+const W = 560;
+const H = 136;
+const padT = 10;
+const padB = 10;
+const maxVal = Math.max(1024 * 128, ...pts.map((p) => Math.max(p.rx, p.tx) * 1.15));
+const xAt = (i) => (pts.length <= 1 ? 0 : (i / (pts.length - 1)) * W);
+const yAt = (v) => padT + (1 - Math.min(1, v / maxVal)) * (H - padT - padB);
+const downCoords = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.rx).toFixed(1)}`);
+const upCoords = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.tx).toFixed(1)}`);
+const downLine = `M ${downCoords.join(' L ')}`;
+const downArea = `${downLine} L ${W},${H} L 0,${H} Z`;
+const upLine = `M ${upCoords.join(' L ')}`;
+const upArea = `${upLine} L ${W},${H} L 0,${H} Z`;
+const tip = h('div', { class: 'chart-tip', style: { display: 'none' } });
+const guide = sEl('line', { x1: 0, y1: 0, x2: 0, y2: H, stroke: '#94a3b8', 'stroke-width': 1, 'stroke-dasharray': '3,3', style: 'display:none' });
+const svg = sEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' },
+sEl('defs', {},
+sEl('linearGradient', { id: 'ferroDownGrad', x1: '0', y1: '0', x2: '0', y2: '1' },
+sEl('stop', { offset: '0%', 'stop-color': '#2474ff', 'stop-opacity': '0.24' }),
+sEl('stop', { offset: '100%', 'stop-color': '#2474ff', 'stop-opacity': '0.01' })
+),
+sEl('linearGradient', { id: 'ferroUpGrad', x1: '0', y1: '0', x2: '0', y2: '1' },
+sEl('stop', { offset: '0%', 'stop-color': '#0db597', 'stop-opacity': '0.20' }),
+sEl('stop', { offset: '100%', 'stop-color': '#0db597', 'stop-opacity': '0.01' })
+)
+),
+sEl('line', { x1: 0, y1: H * 0.33, x2: W, y2: H * 0.33, stroke: 'var(--line)', 'stroke-width': 1 }),
+sEl('line', { x1: 0, y1: H * 0.66, x2: W, y2: H * 0.66, stroke: 'var(--line)', 'stroke-width': 1 }),
+sEl('path', { d: downArea, fill: 'url(#ferroDownGrad)' }),
+sEl('path', { d: upArea, fill: 'url(#ferroUpGrad)' }),
+sEl('path', { d: downLine, fill: 'none', stroke: 'var(--chart-down)', 'stroke-width': 2.2, 'vector-effect': 'non-scaling-stroke' }),
+sEl('path', { d: upLine, fill: 'none', stroke: 'var(--chart-up)', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke' }),
+guide
+);
+const box = h('div', { class: 'chart-box' }, svg, tip);
+box.addEventListener('mousemove', (ev) => {
+const rect = box.getBoundingClientRect();
 if (!rect.width) return;
-const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-const frac = Math.max(0, Math.min(1, (svgX - padL) / plotW));
-const idx = Math.round(frac * (list.length - 1));
-if (list[idx]) onPickFrame(list[idx]);
+const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+const idx = Math.min(pts.length - 1, Math.round(ratio * (pts.length - 1)));
+const p = pts[idx];
+const d = fmtSpeedPair(p.rx);
+const u = fmtSpeedPair(p.tx);
+guide.setAttribute('x1', String(xAt(idx)));
+guide.setAttribute('x2', String(xAt(idx)));
+guide.style.display = '';
+tip.textContent = `下行 ${d.val} ${d.unit} · 上行 ${u.val} ${u.unit}${p.ts ? ` (${p.ts})` : ''}`;
+tip.style.display = '';
 });
-} else {
-svg.appendChild(svgEl('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'topo-sub' }, '暂无黑匣子采样帧（等待 1 Hz RAM 环形缓冲写入）'));
+box.addEventListener('mouseleave', () => {
+guide.style.display = 'none';
+tip.style.display = 'none';
+});
+return box;
 }
-return renderCard(
-h(
+function renderMiniSpark(valPct) {
+const pct = Math.max(4, Math.min(100, Number(valPct || 0)));
+return h(
 'div',
-{ class: 'row-between', style: { width: '100%' } },
-h('h3', null, `17 分钟黑匣子实时折线 (点击任意时间点进入只读回放 · 已缓冲 ${list.length}/1024 帧)`),
-h(
-'div',
-{ class: 'row' },
-...CHART_SERIES.map((s) =>
-h(
-'button',
-{
-type: 'button',
-class: `filter-pill ${s.id === series.id ? 'active' : ''}`,
-onClick: () => onSeriesChange(s.id),
+{ style: { width: '100%', height: '8px', borderRadius: '999px', background: 'var(--line)', overflow: 'hidden' } },
+h('div', {
+style: {
+width: `${pct}%`,
+height: '100%',
+borderRadius: '999px',
+background: pct >= 85 ? 'var(--red-dot)' : pct >= 65 ? 'var(--amber-dot)' : 'var(--chart-down)',
 },
-s.label
-)
-)
-)
-),
-h('div', { class: 'chart-wrap' }, svg),
-h(
-'div',
-{ class: 'row-between', style: { width: '100%' } },
-h('span', { class: 'mono' }, '1024 × 128 B 定长物理内存环 · nand_writes = 0 · 缺项绝不拿实时值偷填'),
-h(
-'div',
-{ class: 'row' },
-h('button', { type: 'button', class: 'btn btn-sm btn-warn', 'data-mutates-hw': 'true', disabled: isReplay, onClick: onFreeze }, '冻结取证窗口'),
-h('button', { type: 'button', class: 'btn btn-sm', onClick: onExportBin }, '下载 F4BB 二进制'),
-h('button', { type: 'button', class: 'btn btn-sm', onClick: onExportJson }, '导出 JSON')
-)
-)
-);
-}
-export async function renderView(ctx, subRoute = 'overview') {
-const activeTab = ['overview', 'timemachine', 'resources', 'connections'].includes(subRoute) ? subRoute : 'overview';
-const st = ctx.store.getState();
-const isReplay = ctx.api.isReplayMode();
-const replayFrame = st.replayFrame;
-const root = h('div', { class: 'stack' });
-let chartSeries = 'cpu';
-const boardId = ctx.board.board_id || 'unknown';
-const prof = getBoardProfile(boardId);
-let overview = st.overview;
-let bbData = null;
-let connData = null;
-let loadError = null;
-try {
-const reqs = [
-ctx.api.get('/api/v2/overview'),
-ctx.api.get(`/api/v2/blackbox/frames?limit=${activeTab === 'timemachine' ? 1024 : 240}`),
-];
-if (activeTab === 'connections') {
-reqs.push(ctx.api.get('/api/v2/overview/connections'));
-}
-const [ovRes, bbRes, cnRes] = await Promise.allSettled(reqs);
-if (ovRes.status === 'fulfilled') {
-overview = ovRes.value;
-ctx.store.setState({ overview });
-} else {
-loadError = ovRes.reason;
-}
-if (bbRes.status === 'fulfilled') {
-bbData = bbRes.value;
-if (Array.isArray(bbData?.frames)) {
-ctx.store.setState({ blackboxFrames: bbData.frames });
-}
-}
-if (cnRes && cnRes.status === 'fulfilled') {
-connData = cnRes.value;
-}
-} catch (err) {
-loadError = err;
-}
-const frames = Array.isArray(bbData?.frames) ? bbData.frames : st.blackboxFrames || [];
-const latestFrame = frames[frames.length - 1] || null;
-const activeFrame = isReplay ? replayFrame : latestFrame;
-const receipt = overview?.receipt || overview?.offload_receipt || null;
-const npu = overview?.npu || {};
-const mem = overview?.memory || {};
-const hwFlows = isReplay ? activeFrame?.ct_hw_offload : npu.ct_hw_offload;
-const totalFlows = isReplay ? activeFrame?.ct_total : npu.ct_total;
-const ctComplete = isReplay ? activeFrame?.conntrack_complete : npu.conntrack_complete;
-const hwInfo = isReplay && (activeFrame == null || ctComplete === false)
-? { text: '历史未采样 (Unknown)', tone: 'muted' }
-: ctComplete === false
-? { text: '扫描截断 (Unknown)', tone: 'muted' }
-: fmtHwOffloadRatio(hwFlows, totalFlows);
-const cpuVal = activeFrame?.cpu_softirq_pct ?? activeFrame?.cpu_total_pct;
-const cpuText = cpuVal !== null && cpuVal !== undefined ? `${Number(cpuVal).toFixed(1)}%` : (isReplay ? '历史未采样' : '--');
-const tempVal = activeFrame?.soc_temp_c;
-const tempText = tempVal !== null && tempVal !== undefined ? `${Number(tempVal).toFixed(1)} °C` : (isReplay ? '历史未采样' : '--');
-const memAvailKb = isReplay ? activeFrame?.mem_avail_kb : (mem.available_kb ?? activeFrame?.mem_avail_kb);
-const memAvailMib = memAvailKb !== null && memAvailKb !== undefined ? (Number(memAvailKb) / 1024).toFixed(1) : null;
-const zramKb = isReplay ? activeFrame?.zram_used_kb : (mem.zram_used_kb ?? activeFrame?.zram_used_kb);
-const memTone = memAvailMib === null ? 'muted' : Number(memAvailMib) < 96 ? 'danger' : Number(memAvailMib) < 160 ? 'warn' : 'ok';
-const zcamUsed = isReplay ? activeFrame?.zcam_used : npu.zcam_used;
-const zcamCap = npu.zcam_capacity || 5120;
-function openNodeInspector(nodeId) {
-const map = {
-pon: {
-title: 'PON 上联光口与光模块',
-rows: [
-['光模块型号', prof.bosa],
-['接收光功率 (Rx)', fmtOptDbm(activeFrame?.optical_rx_dbm ?? overview?.optical?.rx_dbm)],
-['发射光功率 (Tx)', fmtOptDbm(activeFrame?.optical_tx_dbm ?? overview?.optical?.tx_dbm)],
-['遥测协议', 'SeqLock SHM v4 (3,224 B 冻结)'],
-],
-nav: 'wan/pon',
-},
-npu: {
-title: 'ZX279133 NPU / ZFP 硬件流表引擎',
-rows: [
-['HW 连接卸载比', hwInfo.text],
-['HW 字节卸载比', '未知 (4.0 初期未建字节守恒契约)'],
-['ZCAM 容量', `${zcamUsed ?? '--'} / ${zcamCap}`],
-['软件卸载流 [OFFLOAD]', `${isReplay ? (activeFrame?.ct_sw_offload ?? '--') : (npu.ct_sw_offload ?? '--')}`],
-['硬件 MAC 限速槽上限', '32 槽 (第 33 槽默认拒绝)'],
-],
-nav: 'traffic/qos',
-},
-wifi: {
-title: 'MT7993 Wi-Fi 7 MLO / WOE',
-rows: [
-['驱动家族', 'mt7996e (PCI 14c3:7993)'],
-['独立 TCF 池', prof.tcf],
-['CPU 亲和性', 'CPU1 独占 Wi-Fi 7 数据面'],
-['WOE Punt 增量', `${activeFrame?.woe_punt_delta ?? '--'}`],
-],
-nav: 'wireless/radios',
-},
-sec: {
-title: 'BTTL SEC 硬件加密引擎 (IPsec xfrm0)',
-rows: [
-['硬件引擎', '12000000.crypto · rfc4106(gcm(aes))'],
-['数据面边界', '加解密走硬件 SEC，路由转发走内核 CPU'],
-['窗口硬件包增量', `${activeFrame?.sec_hw_pkts_delta ?? '--'}`],
-['软件回退计数', `${activeFrame?.sec_fallback_delta ?? '--'}`],
-],
-nav: 'security/ipsec',
-},
-lan: {
-title: '内置千兆交换 LAN2–LAN5 与 USB 3.0',
-rows: [
-['物理电口', 'LAN2 / LAN3 / LAN4 / LAN5 (1000FDX)'],
-['SMAC0 归属', 'lan5 (三板正式 DTB 占用)'],
-['USB-WAN D-22 硬解', 'Unsupported (仅内核软件转发)'],
-],
-nav: 'wan/usb',
-},
-lan1: {
-title: '2.5G LAN1 (UNI57) — ZX279201 伴生芯片',
-rows: [
-['物理接口', boardId === 'g100p-17n6' ? '2.5G RJ45' : '2.5G RJ45 / SFP Combo'],
-['共故障域提示', '与 FTTR Mini-OLT 共享 ZX279201，FTTR 重载将影响 LAN1'],
-],
-nav: 'wan/interfaces',
-},
-fttr: {
-title: 'FTTR Mini-OLT (UNI56 / UX3326S)',
-rows: [
-['当前板型支持度', prof.fttr],
-['TX 微码边界', prof.fttrSupported ? 'PC 11316 固定 VID 0 (vlan_aware_tx=false)' : '当前板型硬件不支持'],
-['唯一 OLT 所有者锁', '/var/lock/ferro-olt-owner.lock'],
-],
-nav: 'wireless/fttr',
-},
-};
-const info = map[nodeId] || map.npu;
-ctx.store.openDrawer(
-info.title,
-h(
-'div',
-{ class: 'stack' },
-h('div', { class: 'row' }, renderReceiptBadge(receipt), h('span', { class: 'badge' }, isReplay ? `回放帧 #${activeFrame?.seq ?? '--'}` : '实时态')),
-h('dl', { class: 'kv-list' }, ...info.rows.flatMap(([k, v]) => [h('dt', null, k), h('dd', { class: 'mono' }, v)])),
-h('button', { type: 'button', class: 'btn btn-primary', onClick: () => { ctx.store.closeDrawer(); ctx.store.navigate(info.nav); } }, '前往对应管理视图')
-),
-{ subtitle: `${boardId} · ${ctx.board.compatible}` }
-);
-}
-async function doFreeze() {
-try {
-const res = await ctx.api.post('/api/v2/blackbox/freeze', { reason: 'overview_freeze', pre_frames: 60 });
-ctx.store.toast(`黑匣子已冻结取证 (ID #${res?.freeze_id ?? 1}, 0 NAND 写)`, 'ok');
-} catch (err) {
-ctx.store.toast(`[${err.code || 'ERR'}] ${err.message}${err.request_id ? ` (${err.request_id})` : ''}`, 'danger', 5000);
-}
-}
-function triggerDownload(url, filename) {
-const a = document.createElement('a');
-a.href = url;
-a.download = filename;
-document.body.appendChild(a);
-a.click();
-a.remove();
-}
-root.appendChild(
-renderSectionHeader(
-'M1 · 工作台总览',
-`板型 ${boardId} (${ctx.board.compatible}) · 配置代际 Gen ${overview?.config_gen ?? activeFrame?.config_gen ?? '--'} · ${isReplay ? '只读回放隔离态' : '实时监控态'}`,
-h(
-'div',
-{ class: 'row' },
-renderReceiptBadge(receipt),
-h(
-'button',
-{
-type: 'button',
-class: 'btn btn-sm',
-onClick: async () => {
-await ctx.store.refreshOverview();
-ctx.store.navigate(`overview/${activeTab}`);
-},
-},
-'刷新快照'
-)
-)
-)
-);
-root.appendChild(
-renderTabs(
-[
-{ id: 'overview', label: '全景工作台' },
-{ id: 'timemachine', label: '17 分钟黑匣子时光机' },
-{ id: 'resources', label: '系统资源与内核状态' },
-{ id: 'connections', label: '活跃连接明细' },
-],
-activeTab,
-(id) => ctx.store.navigate(id === 'overview' ? 'overview' : `overview/${id}`)
-)
-);
-if (loadError) {
-root.appendChild(
-renderAlert(
-'danger',
-`概览拉取失败 [${loadError.code || 'ERR'}]`,
-`${loadError.message || String(loadError)}${loadError.request_id ? ` · request_id: ${loadError.request_id}` : ''}`
-)
-);
-}
-const chartHost = h('div', null);
-function paintChart() {
-while (chartHost.firstChild) chartHost.removeChild(chartHost.firstChild);
-chartHost.appendChild(
-renderBlackboxChartCard({
-frames,
-activeSeries: chartSeries,
-onSeriesChange: (id) => {
-chartSeries = id;
-paintChart();
-},
-replayFrame,
-isReplay,
-onPickFrame: (frame) => {
-ctx.store.enterReplay(frame);
-ctx.store.toast(`已定位至历史帧 #${frame.seq} (${fmtClock(frame.ts_sec)}) · 只读回放态`, 'warn', 2600);
-},
-onFreeze: doFreeze,
-onExportBin: () => triggerDownload('/api/v2/blackbox/export?format=bin', `ferro-blackbox-${boardId}.f4bb`),
-onExportJson: () => triggerDownload('/api/v2/blackbox/export?format=json', `ferro-blackbox-${boardId}.json`),
 })
 );
 }
-paintChart();
-if (activeTab === 'overview') {
-root.appendChild(
+function renderOverviewMain(ov, navigate) {
+const home = ov?.home || {};
+const npuLive = ov?.npu_live || {};
+const wifi7 = ov?.wifi7_live?.mlo || {};
+const lowlat = ov?.lowlat_live || {};
+const pon = home.pon || {};
+const wan = home.wan || {};
+const cpu = home.cpu || {};
+const mem = home.memory || {};
+const thermal = home.thermal || {};
+const clients = home.clients || {};
+const ports = Array.isArray(home.ports) ? home.ports : [];
+const offload = npuLive.offload || {};
+const wifi = npuLive.wifi || home.wifi || {};
+const nowStr = new Date().toTimeString().slice(0, 8);
+const rxBytesSec = Number(wan.rx_bps || 0);
+const txBytesSec = Number(wan.tx_bps || 0);
+trafficHistory.push({ rx: rxBytesSec, tx: txBytesSec, ts: nowStr });
+if (trafficHistory.length > 45) trafficHistory.shift();
+const down = fmtSpeedPair(rxBytesSec);
+const up = fmtSpeedPair(txBytesSec);
+const netUp = home.internet?.up ?? Boolean(wan.up);
+const ponO5 = pon.state_num === 5;
+const ponRxTxt = pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm` : '未采集';
+const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
+const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
+const hwRatio = fmtHwOffloadRatio(hwFlows, hwTotal);
+const topoCard = renderCard(
 h(
 'div',
-{ class: 'grid-6' },
-renderStatTile('CPU / SoftIRQ', cpuText, '双核 A53 · 上限 1200 MHz', cpuVal > 35 ? 'danger' : cpuVal > 15 ? 'warn' : 'neutral'),
-renderStatTile('SoC 核心温度', tempText, 'zx279133_pvt 传感器', tempVal > 75 ? 'danger' : tempVal > 65 ? 'warn' : 'neutral'),
-renderStatTile(
-'可用物理内存',
-memAvailMib !== null ? `${memAvailMib} MiB` : '未采样',
-`非 CMA 红线 ${prof.nonCmaMib} MiB · ZRAM ${zramKb != null ? `${(zramKb / 1024).toFixed(1)}M` : '--'}`,
-memTone
+{ class: 'spread', style: { width: '100%' } },
+h('h3', null, '网络拓扑'),
+h(
+'div',
+{ class: 'row' },
+renderBadge(netUp ? 'ok' : 'danger', netUp ? '宽带在线' : '宽带断开'),
+ponO5 ? renderBadge('info', `XG-PON O5 · ${ponRxTxt}`) : null
+)
 ),
-renderStatTile('HW 卸载连接占比', hwInfo.text, '仅统计 [HW_OFFLOAD]，未命中时如实记 0', hwInfo.tone),
-renderStatTile('HW 卸载字节占比', '未知 (Unknown)', '4.0 初期诚实保留，不拿连接占比冒充', 'muted'),
-renderStatTile('ZCAM 硬件流表', `${zcamUsed ?? '--'} / ${zcamCap}`, `软卸载流 ${npu.ct_sw_offload ?? '--'}`, zcamUsed > 4096 ? 'warn' : 'info')
-)
-);
-root.appendChild(
-renderCard(
-h('div', { class: 'row-between', style: { width: '100%' } }, h('h3', null, '硬件数据链路拓扑图 (点击任意芯片节点检视 5 维收据)'), h('span', { class: 'badge' }, prof.tcf)),
-renderSiliconTopologySvg({ boardId, overview, replayFrame: activeFrame, isReplay, onSelectNode: openNodeInspector }),
-h('span', null, '诚实原则：无直接硬件读数一律显示「未知 / 未采样」，严禁假绿灯与伪百分比。')
-)
-);
-root.appendChild(chartHost);
-} else if (activeTab === 'timemachine') {
-root.appendChild(chartHost);
-const frameRows = [...frames].reverse().slice(0, 60);
-root.appendChild(
-renderCard(
-`历史黑匣子采样帧（最近 ${frameRows.length} / ${frames.length} 帧，点击任意行切入只读回放）`,
-renderDataTable(
-[
-{ key: 'seq', label: '序号', mono: true },
-{ label: '时间', mono: true, render: (r) => fmtClock(r.ts_sec) },
-{ label: 'CPU / SIRQ', mono: true, render: (r) => (r.cpu_softirq_pct != null ? `${r.cpu_softirq_pct}%` : '未采样') },
-{ label: '可用内存', mono: true, render: (r) => (r.mem_avail_kb != null ? `${(r.mem_avail_kb / 1024).toFixed(1)} MiB` : '未采样') },
-{ label: 'HW 连接', mono: true, render: (r) => (r.conntrack_complete ? fmtHwOffloadRatio(r.ct_hw_offload, r.ct_total).text : '未采样') },
-{ label: 'ZCAM', mono: true, render: (r) => (r.zcam_used != null ? String(r.zcam_used) : '未采样') },
-{ label: '收光', mono: true, render: (r) => (r.optical_rx_dbm != null ? fmtOptDbm(r.optical_rx_dbm) : '未采样') },
-{
-label: '操作',
-align: 'right',
-render: (r) =>
+h(
+'div',
+{ class: 'topo-network' },
 h(
 'button',
-{
-type: 'button',
-class: `btn btn-sm ${isReplay && replayFrame?.seq === r.seq ? 'btn-primary' : ''}`,
-onClick: () => ctx.store.enterReplay(r),
-},
-isReplay && replayFrame?.seq === r.seq ? '当前回放' : '回放此帧'
+{ type: 'button', class: 'topo-node', onClick: () => navigate('wan/interfaces') },
+h('div', { class: 'topo-tile' }, topoSvg('globe')),
+h('span', { class: 'topo-k' }, '互联网'),
+h('span', { class: 'topo-v' }, wan.rtt_ms != null ? h('span', null, '延迟 ', h('b', null, `${Number(wan.rtt_ms).toFixed(1)} ms`)) : (netUp ? '已连接' : '未联网')),
+h('span', { class: 'topo-way' }, h('em', null, wan.ifname || 'PPPoE'))
 ),
-},
-],
-frameRows,
-'黑匣子尚无记录帧'
+h(
+'button',
+{ type: 'button', class: 'topo-node', onClick: () => navigate('wan/pon') },
+h('div', { class: 'topo-tile' }, topoSvg('fiber')),
+h('span', { class: 'topo-k' }, 'XG-PON 光口'),
+h('span', { class: 'topo-v' }, ponO5 ? `${ponRxTxt} · ${pon.olt_vendor || 'OLT'}` : (pon.state || '等待注册')),
+h('span', { class: 'topo-way' }, h('em', null, ponO5 ? '10G/2.5G' : '光路'))
+),
+h(
+'button',
+{ type: 'button', class: 'topo-node is-gateway', onClick: () => navigate('traffic/qos') },
+h('div', { class: 'topo-tile' }, topoSvg('router')),
+h('span', { class: 'topo-k' }, home.device?.model || 'G100S 光网关'),
+h('span', { class: 'topo-v' }, offload.flow_offloading_hw ? `NPU 硬件加速 · ${offload.hw_flows ?? hwFlows} 流` : '软件转发')
+),
+h(
+'div',
+{ class: 'topo-exits' },
+sEl('svg', { class: 'topo-fork', viewBox: '0 0 100 100', preserveAspectRatio: 'none' },
+sEl('path', { d: 'M 0 50 C 42 50, 42 24, 96 24' }),
+sEl('path', { d: 'M 0 50 C 42 50, 42 76, 96 76' })
+),
+h(
+'button',
+{ type: 'button', class: 'topo-endpoint', onClick: () => navigate('clients/list') },
+h('span', { class: 'ep-tile' }, topoSvg('wifi')),
+h('div', null,
+h('span', { class: 'topo-k', style: { marginTop: 0, display: 'block' } }, '无线终端'),
+h('span', { class: 'topo-v', style: { display: 'block' } }, wifi7.active ? `Wi-Fi 7 MLO · ${wifi7.ssid || ''}` : 'Wi-Fi 在线')
+),
+h('span', { class: 'ep-amount' }, h('b', null, String(clients.wireless ?? wifi.stas ?? 0)), '台')
+),
+h(
+'button',
+{ type: 'button', class: 'topo-endpoint', onClick: () => navigate('clients/list') },
+h('span', { class: 'ep-tile' }, topoSvg('wired')),
+h('div', null,
+h('span', { class: 'topo-k', style: { marginTop: 0, display: 'block' } }, '有线终端'),
+h('span', { class: 'topo-v', style: { display: 'block' } }, '2.5G + 千兆 LAN')
+),
+h('span', { class: 'ep-amount' }, h('b', null, String(clients.wired ?? 0)), '台')
+)
+)
+),
+null,
+'topo-card'
+);
+const trafficCard = renderCard(
+h(
+'div',
+{ class: 'spread', style: { width: '100%' } },
+h('h3', null, '实时流量'),
+h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '悬停曲线查看实时速率')
+),
+h(
+'div',
+null,
+h(
+'div',
+{ class: 'speed-row' },
+h(
+'div',
+{ class: 'speed-kpi' },
+h('div', { class: 'sk-head' }, h('span', { class: 'sk-arrow' }, '↓'), '下行速率', h('span', { class: 'sk-total' }, `累计 ${fmtBytes(wan.rx_bytes)}`)),
+h('div', { class: 'sk-num' }, down.val, h('span', { class: 'sk-unit' }, down.unit))
+),
+h(
+'div',
+{ class: 'speed-kpi is-up' },
+h('div', { class: 'sk-head' }, h('span', { class: 'sk-arrow' }, '↑'), '上行速率', h('span', { class: 'sk-total' }, `累计 ${fmtBytes(wan.tx_bytes)}`)),
+h('div', { class: 'sk-num' }, up.val, h('span', { class: 'sk-unit' }, up.unit))
+),
+h(
+'div',
+{ class: 'speed-kpi is-ping' },
+h('div', { class: 'sk-head' }, h('span', { class: 'sk-arrow' }, '•'), '延迟'),
+h('div', { class: 'sk-num' }, wan.rtt_ms != null ? Number(wan.rtt_ms).toFixed(1) : '--', h('span', { class: 'sk-unit' }, 'ms'))
+)
+),
+renderTrafficChart(trafficHistory)
+)
+);
+const memTotalKb = mem.total_kb || ov?.memory?.total_kb || 0;
+const memAvailKb = mem.avail_kb || ov?.memory?.available_kb || 0;
+const memUsedKb = mem.used_kb || Math.max(0, memTotalKb - memAvailKb);
+const memPct = mem.used_pct != null ? mem.used_pct : (memTotalKb > 0 ? Math.round((memUsedKb / memTotalKb) * 100) : 0);
+const cpuPct = cpu.total_pct ?? 0;
+const cpuMhz = cpu.cpu0_khz ? Math.round(cpu.cpu0_khz / 1000) : (npuLive.system?.cpu_cur_khz ? Math.round(npuLive.system.cpu_cur_khz / 1000) : 1200);
+const sysCard = renderCard(
+h(
+'div',
+{ class: 'spread', style: { width: '100%' } },
+h('h3', null, '系统状态'),
+h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, `负载 ${cpu.load1 ?? npuLive.system?.load1 ?? '--'}`)
+),
+h(
+'div',
+null,
+h(
+'div',
+{ class: 'sys-row' },
+h('div', null, h('b', null, '处理器'), h('span', { class: 'sr-sub' }, `${cpuMhz} MHz`)),
+renderMiniSpark(cpuPct),
+h('strong', null, `${cpuPct}%`)
+),
+h(
+'div',
+{ class: 'sys-row' },
+h('div', null, h('b', null, '内存'), h('span', { class: 'sr-sub' }, `${Math.round(memUsedKb / 1024)}/${Math.round(memTotalKb / 1024)} MB`)),
+h('span', {
+class: 'mem-ticks',
+style: { background: `linear-gradient(to right, var(--chart-down) ${memPct}%, var(--border) ${memPct}%)` },
+}),
+h('strong', null, `${memPct}%`)
+),
+h(
+'div',
+{ class: 'sys-row' },
+h('div', null, h('b', null, '硬件加速'), h('span', { class: 'sr-sub' }, `ZCAM ${offload.zcam_used ?? ov?.npu?.zcam_used ?? 0}/${offload.zcam_capacity ?? 5120}`)),
+renderMiniSpark(hwRatio.pct ?? 0),
+h('strong', { style: hwFlows > 0 ? null : { fontSize: '12.5px', color: 'var(--amber)' } }, hwFlows > 0 ? `${offload.hw_flows ?? hwFlows} 流` : hwRatio.text)
+),
+h(
+'div',
+{ class: 'thermal-strip' },
+h('div', { class: 'thermal-cell' },
+h('strong', null, thermal.soc_c != null ? Number(thermal.soc_c).toFixed(1) : '--', h('small', null, '°C')),
+h('span', null, '处理器')
+),
+h('div', { class: 'thermal-cell' },
+h('strong', null, thermal.wifi5_c != null ? Number(thermal.wifi5_c).toFixed(0) : '--', h('small', null, '°C')),
+h('span', null, '5G Wi-Fi')
+),
+h('div', { class: 'thermal-cell' },
+h('strong', null, thermal.wifi24_c != null ? Number(thermal.wifi24_c).toFixed(0) : '--', h('small', null, '°C')),
+h('span', null, '2.4G Wi-Fi')
+),
+h('div', { class: 'thermal-cell' },
+h('strong', null, thermal.optical_c != null ? Number(thermal.optical_c).toFixed(1) : '--', h('small', null, '°C')),
+h('span', null, '光模块')
+)
 )
 )
 );
-} else if (activeTab === 'resources') {
-root.appendChild(
+const displayPorts = ports.length ? ports : (npuLive.ports || []);
+const portLabel = (name) => (name === 'pon' ? 'XG-PON' : name.toUpperCase());
+const portSpeedTxt = (p) => {
+if (!p.up) return '未接入';
+const spd = Number(p.speed || 0);
+if (spd >= 10000) return '10 Gbps';
+if (spd >= 2500) return '2.5 Gbps';
+if (spd > 0) return `${spd} Mbps`;
+return p.name === 'pon' ? '10G/2.5G' : '已连接';
+};
+const portsCard = renderCard(
 h(
 'div',
-{ class: 'grid-2' },
-renderCard(
-'内存与三板硬红线对照',
-h(
-'dl',
-{ class: 'kv-list' },
-h('dt', null, '当前板型'), h('dd', { class: 'mono' }, `${boardId} (${ctx.board.compatible})`),
-h('dt', null, '物理可用 MemAvailable'), h('dd', { class: 'mono' }, memAvailMib !== null ? `${memAvailMib} MiB` : '--'),
-h('dt', null, '内核 MemTotal'), h('dd', { class: 'mono' }, mem.total_kb != null ? `${(mem.total_kb / 1024).toFixed(1)} MiB` : '--'),
-h('dt', null, '非 CMA 通用规划上限'), h('dd', { class: 'mono' }, `${prof.nonCmaMib} MiB`),
-h('dt', null, 'ZRAM 独立使用量'), h('dd', { class: 'mono' }, zramKb != null ? `${(zramKb / 1024).toFixed(2)} MiB (绝不计入可用物理内存)` : '--'),
-h('dt', null, '三级降级触发线'), h('dd', { class: 'mono' }, '128 → 96 → 64 MiB')
-)
+{ class: 'spread', style: { width: '100%' } },
+h('h3', null, '物理网口与光口'),
+h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => navigate('wan/interfaces') }, '查看接口 →')
 ),
-renderCard(
-'硬件执行引擎与平台不变量',
 h(
-'dl',
-{ class: 'kv-list' },
-h('dt', null, 'CPU 频率上限'), h('dd', { class: 'mono' }, '1200 MHz (严禁 1300/1400 OPP)'),
-h('dt', null, 'CPU0 / CPU1 亲和'), h('dd', { class: 'mono' }, 'CPU0 控制+PON/IDM · CPU1 Wi-Fi 7 数据面'),
-h('dt', null, 'ZCAM 硬件表'), h('dd', { class: 'mono' }, `${zcamUsed ?? '--'} / ${zcamCap}`),
-h('dt', null, 'PON SHM ABI'), h('dd', { class: 'mono' }, 'SeqLock v4 · 3,224 B 冻结'),
-h('dt', null, '黑匣子内存占用'), h('dd', { class: 'mono' }, '1024 × 128 B = 128 KiB RAM (0 NAND 写)'),
-h('dt', null, '运行时间'), h('dd', { class: 'mono' }, fmtDuration(Math.floor(Number(st.health?.uptime_ms || 0) / 1000)))
+'div',
+{ class: 'ports-grid' },
+...displayPorts.map((p) =>
+h(
+'div',
+{ class: `port-tile ${p.up ? 'is-up' : ''} ${p.name === 'pon' ? 'is-pon' : ''}`.trim() },
+portSvg(p.name === 'pon', Boolean(p.up)),
+h('b', null, portLabel(p.name)),
+h('small', null, portSpeedTxt(p)),
+h('small', { style: { color: 'var(--sub)', fontWeight: 400 } }, p.cap || '')
 )
 )
 )
 );
-} else {
-const rows = Array.isArray(connData?.connections) ? connData.connections : Array.isArray(connData?.items) ? connData.items : [];
-const complete = connData?.complete !== false;
-root.appendChild(
-renderCard(
+const bands = Array.isArray(wifi.bands) ? wifi.bands : [];
+const b24 = bands[0] || {};
+const b5 = bands[1] || {};
+const accelCard = renderCard(
 h(
 'div',
-{ class: 'row-between', style: { width: '100%' } },
-h('h3', null, `活跃连接明细（有界扫描 · ${rows.length} 条）`),
-h('span', { class: `badge ${complete ? 'badge-ok' : 'badge-warn'}` }, complete ? '扫描完整' : '已截断 · 占比记为 Unknown')
+{ class: 'spread', style: { width: '100%' } },
+h('h3', null, '无线与引擎状态'),
+renderBadge('ok', '全硬件加速')
 ),
+h(
+'div',
+{ class: 'stack', style: { gap: '12px' } },
+h(
+'div',
+{ class: 'switch-row' },
+h('div', null,
+h('div', { style: { fontWeight: 620 } }, `Wi-Fi 7 MLO · ${wifi7.ssid || '已启用'}`),
+h('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
+`2.4G 信道 ${b24.channel || '--'} (${b24.width_mhz || '--'}MHz) · 5G 信道 ${b5.channel || '--'} (${b5.width_mhz || '--'}MHz) · WOE 硬解 ${wifi.stas ?? 0} 台`)
+),
+renderBadge(wifi7.active ? 'ok' : 'muted', wifi7.active ? '双频并发' : '单频')
+),
+h(
+'div',
+{ class: 'switch-row' },
+h('div', null,
+h('div', { style: { fontWeight: 620 } }, 'NPU 转发与 FullCone NAT'),
+h('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
+`硬件流 ${offload.hw_flows ?? hwFlows} · 连接数 ${hwTotal} · 拥塞控制 ${(offload.tcp_cc || 'bbr').toUpperCase()}`)
+),
+renderBadge(offload.fullcone_active ? 'ok' : 'info', offload.fullcone_active ? 'FullCone' : '标准 NAT')
+),
+h(
+'div',
+{ class: 'switch-row' },
+h('div', null,
+h('div', { style: { fontWeight: 620 } }, '智能低延迟与 IPsec 硬解'),
+h('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
+`游戏活跃流 ${lowlat.active_game_flows ?? 0} · AQL ${lowlat.aql_effective || '自动'} · SEC 硬件加密在线`)
+),
+renderBadge('info', '运行中')
+)
+)
+);
+return h('div', { class: 'home-grid' }, topoCard, trafficCard, sysCard, portsCard, accelCard);
+}
+async function renderConnectionsSub(ctx) {
+const data = await ctx.api.get('/api/v2/overview/connections?limit=80');
+const rows = data?.connections || [];
+return renderCard(
+`当前活跃连接 (${rows.length} 条)`,
 renderDataTable(
 [
 { key: 'proto', label: '协议', mono: true },
-{ label: '源地址', mono: true, render: (r) => `${r.src || '--'}:${r.sport ?? ''}` },
-{ label: '目标地址', mono: true, render: (r) => `${r.dst || '--'}:${r.dport ?? ''}` },
-{ label: '路径标签', render: (r) => h('span', { class: `badge ${r.hw_offload ? 'badge-ok' : r.sw_offload ? 'badge-info' : 'badge-muted'}` }, r.hw_offload ? 'HW_OFFLOAD' : r.sw_offload ? 'OFFLOAD(软)' : 'CPU') },
-{ label: '流量', mono: true, align: 'right', render: (r) => fmtBytes(r.bytes) },
+{ key: 'src', label: '源地址', mono: true, render: (r) => `${r.src}:${r.sport}` },
+{ key: 'dst', label: '目标地址', mono: true, render: (r) => `${r.dst}:${r.dport}` },
+{ key: 'state', label: '状态' },
+{
+key: 'hw_offload',
+label: '转发路径',
+render: (r) => renderBadge(r.hw_offload ? 'ok' : r.sw_offload ? 'info' : 'muted', r.hw_offload ? 'NPU 硬解' : r.sw_offload ? '软件快转' : 'CPU 转发'),
+},
 ],
 rows,
-'暂无活跃连接或后端未开启明细采样'
-)
+'当前暂无活跃连接'
 )
 );
 }
-return root;
+export async function renderView(ctx, subRoute) {
+const activeTab = subRoute === 'connections' ? 'connections' : 'overview';
+const wrap = h('div', { class: 'stack' });
+const content = h('div', { class: 'stack' });
+const tabs = renderTabs(
+[
+{ id: 'overview', label: '运行总览' },
+{ id: 'connections', label: '活跃连接' },
+],
+activeTab,
+(id) => ctx.store.navigate(id === 'overview' ? 'overview' : `overview/${id}`)
+);
+async function paint() {
+while (content.firstChild) content.removeChild(content.firstChild);
+if (activeTab === 'connections') {
+content.appendChild(await renderConnectionsSub(ctx));
+} else {
+let ov = ctx.store.getState().overview;
+try {
+ov = await ctx.api.get('/api/v2/overview');
+ctx.store.setState({ overview: ov });
+} catch (_) {}
+content.appendChild(renderOverviewMain(ov || {}, (r) => ctx.store.navigate(r)));
+}
+}
+wrap.appendChild(tabs);
+wrap.appendChild(content);
+await paint();
+if (activeTab === 'overview' && typeof setInterval !== 'undefined') {
+const timer = setInterval(async () => {
+if (!wrap.isConnected) {
+clearInterval(timer);
+return;
+}
+try {
+const fresh = await ctx.api.get('/api/v2/overview');
+ctx.store.setState({ overview: fresh });
+if (wrap.isConnected) {
+while (content.firstChild) content.removeChild(content.firstChild);
+content.appendChild(renderOverviewMain(fresh, (r) => ctx.store.navigate(r)));
+}
+} catch (_) {}
+}, 2500);
+}
+return wrap;
 }

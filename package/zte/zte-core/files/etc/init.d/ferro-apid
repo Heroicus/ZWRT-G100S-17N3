@@ -40,7 +40,7 @@ service_triggers() {
 }
 
 stop_service() {
-	rm -f "$READY_FLAG" "$SOCK_PATH"
+	rm -f "$READY_FLAG"
 }
 
 reload_service() {

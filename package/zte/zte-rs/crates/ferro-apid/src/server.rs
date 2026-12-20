@@ -979,7 +979,32 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("GET", "/api/v2/overview") | ("GET", "/api/v2/xray") => {
             let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
             let (snap, hits) = shared.snapshots.get_or_refresh();
-            HttpResponse::json(200, snap.to_json_with_gen(hits, now_ms, config_gen))
+            let mut body = snap.to_json_with_gen(hits, now_ms, config_gen);
+            if sysroot.is_none() && body.ends_with('}') {
+                let mut extras = String::new();
+                if let Some(home_json) = crate::live_hw::fetch_pon_home_json(sysroot) {
+                    extras.push_str(",\"home\":");
+                    extras.push_str(&home_json);
+                }
+                if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
+                    extras.push_str(",\"npu_live\":");
+                    extras.push_str(&npu_json);
+                }
+                if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
+                    extras.push_str(",\"wifi7_live\":");
+                    extras.push_str(&wifi7_json);
+                }
+                if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
+                    extras.push_str(",\"lowlat_live\":");
+                    extras.push_str(&lowlat_json);
+                }
+                if !extras.is_empty() {
+                    body.pop();
+                    body.push_str(&extras);
+                    body.push('}');
+                }
+            }
+            HttpResponse::json(200, body)
         }
         ("GET", "/api/v2/overview/connections") => {
             handle_overview_connections(req, sysroot, &board)

@@ -1,70 +1,27 @@
 import { h, renderTabs } from '../../lib/ui-kit.js';
-import { clearNode, isReplay, renderReplayBanner } from './common.js';
-import { renderRadiosSubView } from './radios.js';
-import { renderSsidsSubView } from './ssids.js';
-import { renderMeshSubView } from './mesh.js';
-import { renderRoamingSubView } from './roaming.js';
-import { renderFttrSubView } from './fttr.js';
+import { renderRadiosTab } from './radios.js';
+import { renderSsidsTab } from './ssids.js';
+import { renderRoamingTab } from './roaming.js';
+import { renderMeshTab } from './mesh.js';
+import { renderFttrTab } from './fttr.js';
 const TABS = [
-{ id: 'radios', label: '射频与 MLO' },
-{ id: 'ssids', label: 'SSID 与访客' },
-{ id: 'mesh', label: 'Mesh 5 节点' },
-{ id: 'roaming', label: '802.11r/k/v 漫游' },
-{ id: 'fttr', label: 'FTTR 全光从猫' },
+{ id: 'radios', label: 'Wi-Fi 7 与射频' },
+{ id: 'ssids', label: '无线网络 (SSID)' },
+{ id: 'roaming', label: '无缝漫游' },
+{ id: 'mesh', label: 'Mesh 组网' },
+{ id: 'fttr', label: 'FTTR 从光猫' },
 ];
-const ROUTE_ALIAS = {
-'': 'radios',
-radios: 'radios',
-wifi7: 'radios',
-spectrum: 'radios',
-ssids: 'ssids',
-mesh: 'mesh',
-roaming: 'roaming',
-roam: 'roaming',
-fttr: 'fttr',
-};
-function resolveTab(subRoute) {
-const raw = String(subRoute || '')
-.replace(/^#?\/?/, '')
-.replace(/^wireless\/?/, '')
-.split('/')[0]
-.toLowerCase();
-return ROUTE_ALIAS[raw] || 'radios';
-}
 export async function renderView(ctx, subRoute) {
-let active = resolveTab(subRoute);
-const container = h('div', { class: 'domain-view domain-wireless', style: { display: 'grid', gap: '12px' } });
-const navHost = h('div');
-const bodyHost = h('div');
-async function mountSub(tabId) {
-active = tabId;
-clearNode(navHost);
-navHost.appendChild(
-renderTabs(TABS, active, (nextId) => {
-if (nextId === active) return;
-if (typeof ctx?.store?.navigate === 'function' && typeof location !== 'undefined') {
-ctx.store.navigate(`wireless/${nextId}`);
-} else {
-mountSub(nextId);
-ctx?.store?.navigate?.(`wireless/${nextId}`);
+const norm = subRoute === 'wifi7' ? 'radios' : subRoute === 'roam' ? 'roaming' : subRoute;
+const active = TABS.some((t) => t.id === norm) ? norm : 'radios';
+const wrap = h('div', { class: 'stack' });
+wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`wireless/${id}`)));
+let body;
+if (active === 'radios') body = await renderRadiosTab(ctx);
+else if (active === 'ssids') body = await renderSsidsTab(ctx);
+else if (active === 'roaming') body = await renderRoamingTab(ctx);
+else if (active === 'mesh') body = await renderMeshTab(ctx);
+else body = await renderFttrTab(ctx);
+wrap.appendChild(body);
+return wrap;
 }
-})
-);
-let viewEl;
-if (active === 'radios') viewEl = await renderRadiosSubView(ctx);
-else if (active === 'ssids') viewEl = await renderSsidsSubView(ctx);
-else if (active === 'mesh') viewEl = await renderMeshSubView(ctx);
-else if (active === 'roaming') viewEl = await renderRoamingSubView(ctx);
-else viewEl = await renderFttrSubView(ctx);
-clearNode(bodyHost);
-bodyHost.appendChild(viewEl);
-}
-if (isReplay(ctx)) {
-container.appendChild(renderReplayBanner());
-}
-container.appendChild(navHost);
-container.appendChild(bodyHost);
-await mountSub(active);
-return container;
-}
-export default renderView;

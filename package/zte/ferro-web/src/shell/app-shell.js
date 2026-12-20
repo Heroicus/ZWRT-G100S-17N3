@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 Iron-Core Workbench Shell
-// Top 48px HUD + Conditional Tx/Replay Banners + 9-Domain Collapsible Sidebar
-// + Main View Host + 440px Right Drawer + Modal + Cmd+K + Bottom 17m Blackbox Bar + Login.
+// FerroOS 4.0 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
 
-import { h, renderAlert, renderReceiptBadge, fmtDuration } from '../lib/ui-kit.js';
-import { NAV_DOMAINS, getAllCanonicalRoutes, renderDomainRoute } from '../lib/router.js';
+import { h, renderAlert, fmtDuration } from '../lib/ui-kit.js';
+import { NAV_DOMAINS, findDomain, getAllCanonicalRoutes, renderDomainRoute } from '../lib/router.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -19,6 +17,11 @@ const ICONS = {
   settings: [['circle', { cx: 12, cy: 12, r: 3 }], ['path', { d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z' }]],
   flask: [['path', { d: 'M9 3h6M10 3v5.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 8.5V3' }], ['path', { d: 'M7.5 15h9' }]],
   menu: [['path', { d: 'M3 6h18M3 12h18M3 18h18' }]],
+  search: [['circle', { cx: 11, cy: 11, r: 7 }], ['path', { d: 'm20 20-3.5-3.5' }]],
+  sun: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4' }]],
+  moon: [['path', { d: 'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z' }]],
+  logout: [['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9' }]],
+  router: [['rect', { x: 2.5, y: 13, width: 19, height: 7, rx: 2 }], ['path', { d: 'M6 16.5h.01M10 16.5h.01M14 16.5h4M7 13V7M17 13V7' }]],
 };
 
 function svgIcon(name, cls = 'nav-ic') {
@@ -38,7 +41,7 @@ function svgIcon(name, cls = 'nav-ic') {
 function brandLogoSvg() {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 38 38');
-  svg.setAttribute('class', 'hud-logo');
+  svg.setAttribute('class', 'sb-logo');
   svg.setAttribute('aria-hidden', 'true');
   const p1 = document.createElementNS(SVG_NS, 'path');
   p1.setAttribute('fill', '#1464f7');
@@ -59,65 +62,25 @@ function extractBoardIdentity(state) {
   const ov = state.overview || {};
   const cap = state.capabilities || {};
   const hl = state.health || {};
-  const boardId = ov.board_id || ov.board?.board_id || cap.board_id || hl.board_id || 'unknown';
-  const compatible = ov.compatible || ov.board?.compatible || cap.compatible || hl.compatible || 'unknown';
-  return { board_id: boardId, compatible, capabilities: cap };
+  const homeDev = ov.home?.device || {};
+  const boardId = ov.board_id || cap.board_id || hl.board_id || 'g100s-17n3';
+  const compatible = ov.compatible || cap.compatible || hl.compatible || 'zte,g100s-17n3';
+  const model = homeDev.model || cap.model || boardId.toUpperCase();
+  return { board_id: boardId, compatible, model, capabilities: cap };
 }
 
-function extractTopReceipt(state) {
-  const ov = state.overview || {};
-  return ov.receipt || ov.offload_receipt || state.capabilities?.receipt || null;
-}
-
-function formatTs(tsSec) {
-  if (!tsSec) return '--:--:--';
-  const d = new Date(Number(tsSec) * 1000);
-  return Number.isNaN(d.getTime()) ? String(tsSec) : d.toTimeString().slice(0, 8);
-}
-
-function renderReceiptDetails(receipt) {
-  if (!receipt) {
-    return renderAlert('info', '暂无执行收据', '尚未接收到控制面 Receipt5D 快照。');
-  }
-  return h(
-    'div',
-    { class: 'stack' },
-    h('div', { class: 'row' }, renderReceiptBadge(receipt), h('span', { class: 'mono' }, receipt.top_status || '--')),
-    h(
-      'dl',
-      { class: 'kv-list' },
-      h('dt', null, '执行阶段 (stage)'), h('dd', { class: 'mono' }, receipt.stage || '--'),
-      h('dt', null, '运行健康 (health)'), h('dd', { class: 'mono' }, receipt.health || '--'),
-      h('dt', null, '证据级别 (evidence)'), h('dd', { class: 'mono' }, receipt.evidence || '--'),
-      h('dt', null, '数据新鲜度 (freshness)'), h('dd', { class: 'mono' }, receipt.freshness || '--'),
-      h('dt', null, '板型支持度 (support)'), h('dd', { class: 'mono' }, receipt.support || '--'),
-      h('dt', null, '配置落盘 (config_saved)'), h('dd', { class: 'mono' }, String(Boolean(receipt.config_saved))),
-      h('dt', null, '执行面应用 (runtime_applied)'), h('dd', { class: 'mono' }, String(Boolean(receipt.runtime_applied))),
-      h('dt', null, '硬件编程回读 (hw_programmed)'), h('dd', { class: 'mono' }, String(receipt.hw_programmed ?? 'unknown')),
-      h('dt', null, '独立遥测核验 (evidence_verified)'), h('dd', { class: 'mono' }, String(receipt.evidence_verified ?? 'unknown')),
-      h('dt', null, '可安全回滚 (rollback_ready)'), h('dd', { class: 'mono' }, String(Boolean(receipt.rollback_ready))),
-      h('dt', null, '采样时间 (mono_ms / ttl)'), h('dd', { class: 'mono' }, `${receipt.sampled_mono_ms ?? '--'} ms / ${receipt.ttl_ms ?? '--'} ms`)
-    ),
-    receipt.summary ? renderAlert('info', '收据摘要', receipt.summary) : null
-  );
-}
-
-export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogout }) {
-  let txTickTimer = null;
-  let txRemainingLocal = 0;
+export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) {
   let lastRenderRouteKey = '';
   let renderSeq = 0;
   let shellMounted = false;
+  let txTickTimer = null;
+  let txRemainingLocal = 0;
 
-  let hudHost, bannerHost, sidebarHost, viewHost, drawerHost, modalHost, cmdkHost, toastHost, scrubberHost;
+  let sidebarHost, topbarHost, bannerHost, viewHost, drawerHost, modalHost, cmdkHost, toastHost, veilHost;
 
   function buildCtx() {
     const st = store.getState();
-    return {
-      api,
-      store,
-      board: extractBoardIdentity(st),
-    };
+    return { api, store, board: extractBoardIdentity(st) };
   }
 
   function renderLoginScreen() {
@@ -125,6 +88,7 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
     clear(rootEl);
     const st = store.getState();
     const board = extractBoardIdentity(st);
+
     const userInput = h('input', {
       id: 'ferro-login-user',
       class: 'input',
@@ -137,14 +101,14 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
       id: 'ferro-login-pass',
       class: 'input',
       type: 'password',
-      placeholder: '请输入管理员口令',
+      placeholder: '请输入管理密码',
       autocomplete: 'current-password',
       required: true,
     });
     const errBox = h('div', { style: { display: st.auth.error ? 'block' : 'none' } },
       st.auth.error ? renderAlert('danger', '登录失败', st.auth.error) : null
     );
-    const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary', style: { width: '100%', height: '34px' } }, '登录铁核工作台');
+    const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary', style: { width: '100%', height: '42px', fontSize: '14.5px' } }, '登录管理控制台');
 
     const form = h(
       'form',
@@ -153,7 +117,7 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
         onSubmit: async (ev) => {
           ev.preventDefault();
           submitBtn.disabled = true;
-          submitBtn.textContent = '验证会话中…';
+          submitBtn.textContent = '正在登录…';
           clear(errBox);
           errBox.style.display = 'none';
           try {
@@ -169,11 +133,11 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
             });
             if (typeof onLoginSuccess === 'function') await onLoginSuccess();
           } catch (err) {
-            const detail = err?.code ? `[${err.code}] ${err.message}${err.request_id ? ` (req: ${err.request_id})` : ''}` : String(err?.message || err);
-            errBox.appendChild(renderAlert('danger', '认证未通过', detail));
+            const msg = err?.code === 'UNAUTHORIZED' ? '用户名或密码不正确，请重试。' : String(err?.message || err);
+            errBox.appendChild(renderAlert('danger', '无法登录', msg));
             errBox.style.display = 'block';
             submitBtn.disabled = false;
-            submitBtn.textContent = '登录铁核工作台';
+            submitBtn.textContent = '登录管理控制台';
           }
         },
       },
@@ -181,13 +145,12 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
         'div',
         { class: 'login-brand' },
         brandLogoSvg(),
-        h('div', null, h('h1', null, 'FerroOS 4.0 · 铁核工作台'), h('p', { class: 'mono' }, `${board.board_id} · ${board.compatible}`))
+        h('div', null, h('h1', null, 'FerroOS'), h('p', null, `${board.model} · 路由器管理中心`))
       ),
       errBox,
       h('div', { class: 'field' }, h('label', { for: 'ferro-login-user' }, '管理员账号'), userInput),
-      h('div', { class: 'field' }, h('label', { for: 'ferro-login-pass' }, '管理员口令'), passInput),
-      submitBtn,
-      h('div', { style: { fontSize: '11px', color: 'var(--ink-2)', textAlign: 'center' } }, '同源 HttpOnly + SameSite=Strict Cookie · 零查询参数凭据')
+      h('div', { class: 'field' }, h('label', { for: 'ferro-login-pass' }, '管理密码'), passInput),
+      submitBtn
     );
 
     rootEl.appendChild(h('div', { class: 'login-page' }, form));
@@ -197,20 +160,19 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
   function ensureShellDom() {
     if (shellMounted) return;
     clear(rootEl);
-    hudHost = h('header', { class: 'wb-hud' });
+    sidebarHost = h('aside', { class: 'wb-sidebar', 'aria-label': '主导航' });
+    topbarHost = h('header', { class: 'wb-topbar' });
     bannerHost = h('div', null);
-    sidebarHost = h('aside', { class: 'wb-sidebar', 'aria-label': '9 域主导航' });
-    viewHost = h('div', { class: 'view-host' });
-    const mainEl = h('main', { class: 'wb-main' }, viewHost);
-    const bodyEl = h('div', { class: 'wb-body' }, sidebarHost, mainEl);
+    viewHost = h('main', { class: 'view-host' });
+    const mainCol = h('div', { class: 'wb-main-col' }, topbarHost, bannerHost, viewHost);
+    veilHost = h('div', null);
     drawerHost = h('div', null);
     modalHost = h('div', null);
     cmdkHost = h('div', null);
     toastHost = h('div', { class: 'toast-stack', 'aria-live': 'polite' });
-    scrubberHost = h('footer', { class: 'scrubber-bar' });
 
-    const rootWrap = h('div', { class: 'wb-root' }, hudHost, bannerHost, bodyEl, scrubberHost);
-    rootEl.appendChild(rootWrap);
+    rootEl.appendChild(h('div', { class: 'wb-root' }, sidebarHost, mainCol));
+    rootEl.appendChild(veilHost);
     rootEl.appendChild(drawerHost);
     rootEl.appendChild(modalHost);
     rootEl.appendChild(cmdkHost);
@@ -218,134 +180,167 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
     shellMounted = true;
   }
 
-  function renderHud() {
-    if (!hudHost) return;
-    clear(hudHost);
+  function renderSidebar() {
+    if (!sidebarHost) return;
+    clear(sidebarHost);
     const st = store.getState();
     const board = extractBoardIdentity(st);
-    const receipt = extractTopReceipt(st);
-    const isReplay = st.viewMode === 'replay';
+    const home = st.overview?.home || null;
+    const activeDomain = st.route.domain || 'overview';
+    const clientTotal = home?.clients?.total;
+    const uptime = home?.device?.uptime_sec;
 
-    const receiptBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: 'hud-pill',
-        title: '点击检视 5 维执行收据明细',
-        onClick: () => store.openDrawer('全局执行收据 (Receipt5D)', renderReceiptDetails(receipt), { subtitle: `${board.board_id} · ${board.compatible}` }),
-      },
-      renderReceiptBadge(receipt)
+    sidebarHost.className = `wb-sidebar${st.mobileNavOpen ? ' mobile-open' : ''}`;
+
+    const brand = h(
+      'div',
+      { class: 'sb-brand' },
+      brandLogoSvg(),
+      h('strong', null, 'FerroOS'),
+      h('span', { class: 'sb-ver' }, '4.0')
     );
 
-    const modeBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: `hud-pill ${isReplay ? 'active-replay' : ''}`,
-        title: '切换实时态与 17 分钟黑匣子只读回放态',
-        onClick: async () => {
-          if (isReplay) {
-            store.exitReplay();
-            store.toast('已返回实时监控态 (LIVE)', 'ok', 2200);
-          } else {
-            let frames = st.blackboxFrames;
-            if (!frames || frames.length === 0) {
-              try {
-                const res = await api.get('/api/v2/blackbox/frames?limit=180');
-                frames = Array.isArray(res?.frames) ? res.frames : [];
-                store.setState({ blackboxFrames: frames });
-              } catch (_) {
-                frames = [];
-              }
-            }
-            store.enterReplay(frames[frames.length - 1] || null);
-            store.toast('已切入黑匣子只读回放态，所有写入操作已锁定', 'warn', 3000);
-          }
-        },
-      },
-      h('span', { class: `dot ${isReplay ? 'dot-warn' : 'dot-ok'}` }),
-      isReplay ? '只读回放 REPLAY' : '实时 LIVE'
-    );
+    const groups = [
+      { id: 'main', label: null },
+      { id: 'net', label: '网络与接入' },
+      { id: 'sys', label: '系统与维护' },
+    ];
 
-    const sseDotCls = st.sseStatus === 'connected' ? 'dot-ok' : st.sseStatus === 'reconnecting' || st.sseStatus === 'connecting' ? 'dot-warn' : 'dot-danger';
-    const sseText = st.sseStatus === 'connected' ? 'SSE 实时' : st.sseStatus === 'reconnecting' ? 'SSE 重连中' : st.sseStatus === 'connecting' ? 'SSE 连接中' : 'SSE 离线';
-
-    hudHost.appendChild(
-      h(
-        'div',
-        { class: 'hud-left' },
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'hud-pill hud-menu-btn',
-            'aria-label': '展开导航菜单',
-            onClick: () => store.setMobileNav(!st.mobileNavOpen),
-          },
-          svgIcon('menu')
-        ),
-        h('div', { class: 'hud-brand' }, brandLogoSvg(), h('span', null, 'FerroOS 4.0')),
-        h(
-          'span',
-          { class: 'hud-board', title: `compatible: ${board.compatible}` },
-          board.board_id,
-          board.board_id === 'g100p-17n6' ? h('span', { class: 'badge badge-warn', style: { padding: '0 4px', fontSize: '9.5px' } }, 'Exp') : null
-        ),
-        receiptBtn
-      )
-    );
-
-    hudHost.appendChild(
-      h(
-        'div',
-        { class: 'hud-right' },
-        modeBtn,
-        h('span', { class: 'hud-pill hud-hide-sm', title: `最后事件序号 #${st.sseLastSeq}` }, h('span', { class: `dot ${sseDotCls}` }), sseText),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'hud-pill hud-hide-sm',
-            title: '全局快速路由跳转 (⌘K / Ctrl+K)',
-            onClick: () => store.setCmdkOpen(true),
-          },
-          '跳转 ',
-          h('kbd', { class: 'mono', style: { fontSize: '10px', opacity: 0.75 } }, '⌘K')
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'hud-pill',
-            title: '切换浅色/深色主题',
-            onClick: () => store.setTheme(st.theme === 'light' ? 'dark' : 'light'),
-          },
-          st.theme === 'light' ? '深色' : '浅色'
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'hud-pill hud-hide-sm',
-            title: '切换标准/紧凑表格密度',
-            onClick: () => store.setDensity(st.density === 'standard' ? 'compact' : 'standard'),
-          },
-          st.density === 'standard' ? '紧凑' : '标准'
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'hud-pill',
-            title: `退出登录 (${st.auth.username || 'root'})`,
-            onClick: async () => {
-              if (typeof onLogout === 'function') await onLogout();
+    const nav = h('nav', { class: 'sb-nav' });
+    for (const grp of groups) {
+      if (grp.label) nav.appendChild(h('div', { class: 'sb-group' }, grp.label));
+      for (const dom of NAV_DOMAINS.filter((d) => d.group === grp.id)) {
+        const isActive = dom.key === activeDomain;
+        const badge = dom.key === 'clients' && clientTotal != null
+          ? h('span', { class: 'sb-count' }, String(clientTotal))
+          : null;
+        nav.appendChild(
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `sb-link ${isActive ? 'active' : ''}`.trim(),
+              onClick: () => {
+                store.setMobileNav(false);
+                store.navigate(dom.key === 'overview' ? 'overview' : `${dom.key}/${dom.defaultSub}`);
+              },
             },
+            svgIcon(dom.icon),
+            h('span', null, dom.title),
+            badge
+          )
+        );
+      }
+    }
+
+    const deviceCard = h(
+      'div',
+      { class: 'sb-device-wrap' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'sb-device',
+          onClick: () => {
+            store.setMobileNav(false);
+            store.navigate('system/ota');
           },
-          '注销'
+        },
+        h('span', { class: 'sb-device-ic' }, svgIcon('router', 'nav-ic')),
+        h(
+          'div',
+          { style: { minWidth: 0 } },
+          h('b', null, board.model),
+          h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.0')
         )
       )
     );
+
+    sidebarHost.appendChild(brand);
+    sidebarHost.appendChild(nav);
+    sidebarHost.appendChild(deviceCard);
+
+    clear(veilHost);
+    if (st.mobileNavOpen) {
+      veilHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.setMobileNav(false) }));
+    }
+  }
+
+  function renderTopbar() {
+    if (!topbarHost) return;
+    clear(topbarHost);
+    const st = store.getState();
+    const dom = findDomain(st.route.domain);
+    const home = st.overview?.home || null;
+    const netUp = home ? Boolean(home.internet?.up) : true;
+    const ponState = home?.pon?.state_num === 5 ? 'XG-PON 在线' : home?.pon?.state || '';
+    const rtt = home?.wan?.rtt_ms;
+    const uptime = home?.device?.uptime_sec;
+
+    const statusText = home
+      ? (netUp ? `已联网${rtt != null ? ` · ${Number(rtt).toFixed(1)} ms` : ''}` : '外网未连接')
+      : '运行中';
+    const statusCls = home ? (netUp ? '' : 'is-err') : '';
+
+    topbarHost.appendChild(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'wb-menu-btn',
+          'aria-label': '展开菜单',
+          onClick: () => store.setMobileNav(!st.mobileNavOpen),
+        },
+        svgIcon('menu')
+      )
+    );
+    topbarHost.appendChild(h('h1', { class: 'tb-title' }, dom.title));
+    topbarHost.appendChild(
+      h('span', { class: `tb-status ${statusCls}`.trim() }, h('i', { class: 'tb-dot' }), statusText)
+    );
+    if (ponState || uptime != null) {
+      topbarHost.appendChild(h('span', { class: 'tb-sep' }));
+      topbarHost.appendChild(
+        h('span', { class: 'tb-uptime' }, [ponState, uptime != null ? `运行 ${fmtDuration(uptime)}` : ''].filter(Boolean).join(' · '))
+      );
+    }
+
+    const tools = h(
+      'div',
+      { class: 'tb-tools' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'tb-search',
+          onClick: () => store.setCmdkOpen(true),
+        },
+        svgIcon('search', 'nav-ic'),
+        h('span', null, '快速跳转…'),
+        h('kbd', null, '⌘K')
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'icon-btn',
+          title: st.theme === 'dark' ? '切换浅色外观' : '切换深色外观',
+          onClick: () => store.setTheme(st.theme === 'dark' ? 'light' : 'dark'),
+        },
+        svgIcon(st.theme === 'dark' ? 'sun' : 'moon')
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'icon-btn',
+          title: '退出登录',
+          onClick: async () => { if (typeof onLogout === 'function') await onLogout(); },
+        },
+        svgIcon('logout')
+      )
+    );
+    topbarHost.appendChild(tools);
   }
 
   function renderBanners() {
@@ -353,236 +348,66 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
     clear(bannerHost);
     const st = store.getState();
     const tx = st.txStatus;
-    const txPhase = String(tx?.phase || tx?.state || '').toLowerCase();
-    const isPending = Boolean(tx && (txPhase === 'pending' || txPhase === 'observing' || txPhase === 'applied' || tx.pending === true || Number(tx.deadline_remaining_s || 0) > 0));
-    const isDrift = Boolean(tx?.drift_detected);
-
-    if (isPending || isDrift) {
-      const rem = txRemainingLocal > 0 ? txRemainingLocal : Number(tx?.deadline_remaining_s || 60);
-      const total = Number(tx?.timeout_s || tx?.total_secs || 60);
-      const pct = Math.max(0, Math.min(100, Math.round((rem / Math.max(1, total)) * 100)));
-      const headGen = tx?.head_gen ?? tx?.head_generation ?? '--';
-      const pendGen = tx?.pending_gen ?? tx?.generation ?? '--';
-      const domains = Array.isArray(tx?.affected_domains) && tx.affected_domains.length ? tx.affected_domains.join(', ') : '托管配置域';
-
-      bannerHost.appendChild(
-        h(
-          'div',
-          { class: 'tx-banner', role: 'alert' },
-          h(
-            'div',
-            { class: 'row' },
-            h('span', { class: 'badge badge-warn' }, isDrift ? '外部配置漂移' : '事务待确认 Commit Confirmed'),
-            isPending ? h('span', { class: 'tx-countdown mono' }, `${fmtDuration(rem)}`) : null,
-            h('strong', null, isDrift ? '检测到外部修改，已禁止静默覆盖' : `Gen ${headGen} → Gen ${pendGen} · 影响域: ${domains}`)
-          ),
-          h(
-            'div',
-            { class: 'row' },
-            isPending
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-sm btn-ok',
-                    'data-mutates-hw': 'true',
-                    onClick: async () => {
-                      try {
-                        await api.post('/api/v2/tx/confirm', { tx_id: tx?.tx_id || '' });
-                        store.toast('事务已原子提交为新 HEAD', 'ok');
-                        await store.refreshTxStatus();
-                        await store.refreshOverview();
-                      } catch (err) {
-                        store.toast(`[${err.code || 'ERR'}] ${err.message}`, 'danger', 5000);
-                      }
-                    },
-                  },
-                  '确认保留'
-                )
-              : null,
-            isPending
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-sm btn-danger',
-                    'data-mutates-hw': 'true',
-                    onClick: async () => {
-                      try {
-                        await api.post('/api/v2/tx/rollback', { tx_id: tx?.tx_id || '', reason: 'operator_banner_rollback' });
-                        store.toast('已安全回滚至上一个已确认代际', 'warn');
-                        await store.refreshTxStatus();
-                        await store.refreshOverview();
-                      } catch (err) {
-                        store.toast(`[${err.code || 'ERR'}] ${err.message}`, 'danger', 5000);
-                      }
-                    },
-                  },
-                  '立即回滚'
-                )
-              : null,
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm',
-                onClick: () => store.navigate('system/ledger'),
-              },
-              isDrift ? '查看三方漂移' : '事务账本'
-            )
-          ),
-          isPending ? h('div', { class: 'tx-banner-progress', style: { width: `${pct}%` } }) : null
-        )
-      );
-    }
-
-    if (st.viewMode === 'replay') {
-      const f = st.replayFrame;
-      bannerHost.appendChild(
-        h(
-          'div',
-          { class: 'replay-banner', role: 'status' },
-          h(
-            'div',
-            { class: 'row' },
-            h('span', { class: 'badge badge-warn' }, '只读回放隔离态'),
-            h(
-              'strong',
-              null,
-              f
-                ? `正在回放帧 #${f.seq} (${formatTs(f.ts_sec)}) · 冻结代际 Gen ${f.config_gen ?? '--'} · 所有硬件写入已物理锁定`
-                : '黑匣子只读回放态已激活 · 所有硬件写入已物理锁定'
-            )
-          ),
-          h(
-            'div',
-            { class: 'row' },
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.navigate('overview/timemachine') }, '选择时间点'),
-            h('button', { type: 'button', class: 'btn btn-sm btn-primary', onClick: () => store.exitReplay() }, '返回实时态 LIVE')
-          )
-        )
-      );
-    }
-  }
-
-  function renderSidebar() {
-    if (!sidebarHost) return;
-    clear(sidebarHost);
-    const st = store.getState();
-    sidebarHost.className = `wb-sidebar${st.sidebarCollapsed ? ' collapsed' : ''}${st.mobileNavOpen ? ' mobile-open' : ''}`;
-
-    for (const dom of NAV_DOMAINS) {
-      const active = st.route.domain === dom.key;
-      sidebarHost.appendChild(
-        h(
-          'button',
-          {
-            type: 'button',
-            class: `nav-item ${active ? 'active' : ''}`,
-            title: `${dom.menuId} ${dom.title}`,
-            onClick: () => {
-              store.setMobileNav(false);
-              store.navigate(`${dom.key}/${dom.defaultSub}`);
-            },
-          },
-          svgIcon(dom.icon),
-          h('span', { class: 'nav-label' }, dom.title),
-          h('span', { class: 'nav-code' }, dom.menuId)
-        )
-      );
-      if (active && dom.routes.length > 1) {
-        sidebarHost.appendChild(
-          h(
-            'div',
-            { class: 'nav-sublist' },
-            ...dom.routes.map((r) => {
-              const subActive = st.route.subRoute === r.id || `${dom.key}/${st.route.subRoute}` === r.route;
-              return h(
-                'button',
-                {
-                  type: 'button',
-                  class: `nav-subitem ${subActive ? 'active' : ''}`,
-                  onClick: () => {
-                    store.setMobileNav(false);
-                    store.navigate(r.route);
-                  },
-                },
-                r.title
-              );
-            })
-          )
-        );
+    if (tx && tx.phase === 'pending_confirm') {
+      txRemainingLocal = Number(tx.deadline_remaining_s || tx.remaining_secs || txRemainingLocal || 60);
+      if (!txTickTimer) {
+        txTickTimer = setInterval(() => {
+          if (txRemainingLocal > 0) txRemainingLocal -= 1;
+          renderBanners();
+        }, 1000);
       }
-    }
-
-    sidebarHost.appendChild(
-      h(
-        'div',
-        { class: 'sidebar-foot' },
+      bannerHost.appendChild(
         h(
-          'button',
-          {
-            type: 'button',
-            class: 'nav-item',
-            title: st.sidebarCollapsed ? '展开侧栏' : '收起侧栏',
-            onClick: () => store.toggleSidebar(),
-          },
-          h('span', { class: 'mono', style: { width: '16px', textAlign: 'center' } }, st.sidebarCollapsed ? '»' : '«'),
-          h('span', { class: 'nav-label' }, '收起导航栏')
+          'div',
+          { class: 'tx-banner' },
+          h('span', null, `新配置正在生效确认期（剩余 ${txRemainingLocal} 秒），如网络正常请点击确认，否则将自动恢复。`),
+          h(
+            'div',
+            { class: 'row' },
+            h('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              onClick: async () => {
+                await api.post('/api/v2/tx/confirm', {});
+                store.toast('配置已确认生效', 'ok');
+                await store.refreshTxStatus();
+              },
+            }, '确认保留'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              onClick: async () => {
+                await api.post('/api/v2/tx/rollback', {});
+                store.toast('已撤销并恢复原配置', 'warn');
+                await store.refreshTxStatus();
+              },
+            }, '立即恢复')
+          )
         )
-      )
-    );
-  }
-
-  async function renderActiveView(force = false) {
-    if (!viewHost) return;
-    const st = store.getState();
-    const routeKey = `${st.route.domain}|${st.route.subRoute}|${st.viewMode}|${st.replayFrame?.seq ?? 'live'}`;
-    if (!force && routeKey === lastRenderRouteKey) return;
-    lastRenderRouteKey = routeKey;
-    const mySeq = ++renderSeq;
-
-    clear(viewHost);
-    viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载工作台视图…'));
-
-    const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
-    if (mySeq !== renderSeq) return;
-    clear(viewHost);
-    if (node && node.nodeType) {
-      viewHost.appendChild(node);
-    } else {
-      viewHost.appendChild(h('div', { class: 'empty-box' }, '视图返回空节点'));
+      );
+    } else if (txTickTimer) {
+      clearInterval(txTickTimer);
+      txTickTimer = null;
     }
   }
 
   function renderDrawer() {
     if (!drawerHost) return;
     clear(drawerHost);
-    const { drawer } = store.getState();
-    if (!drawer.open) return;
-
-    const panel = h(
-      'div',
-      { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': drawer.title },
-      h(
-        'div',
-        { class: 'drawer-head' },
-        h('div', null, h('h3', null, drawer.title), drawer.subtitle ? h('div', { style: { fontSize: '11.5px', color: 'var(--ink-2)' }, class: 'mono' }, drawer.subtitle) : null),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
-      ),
-      h('div', { class: 'drawer-body' }, drawer.content)
-    );
-
+    const d = store.getState().drawer;
+    if (!d.open) return;
+    drawerHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeDrawer() }));
     drawerHost.appendChild(
       h(
-        'div',
-        {
-          class: 'backdrop',
-          onClick: (ev) => {
-            if (ev.target === ev.currentTarget) store.closeDrawer();
-          },
-        },
-        panel
+        'aside',
+        { class: 'drawer' },
+        h(
+          'div',
+          { class: 'drawer-head' },
+          h('div', null, h('h3', null, d.title), d.subtitle ? h('p', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, d.subtitle) : null),
+          h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
+        ),
+        h('div', { class: 'drawer-body' }, d.content)
       )
     );
   }
@@ -590,32 +415,25 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
   function renderModal() {
     if (!modalHost) return;
     clear(modalHost);
-    const { modal } = store.getState();
-    if (!modal.open) return;
-
-    const box = h(
-      'div',
-      { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': modal.title },
-      h(
-        'div',
-        { class: 'modal-head' },
-        h('h3', null, modal.title),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeModal() }, '关闭')
-      ),
-      h('div', { class: 'modal-body' }, modal.content),
-      modal.footer ? h('div', { class: 'modal-foot' }, modal.footer) : null
-    );
-
+    const m = store.getState().modal;
+    if (!m.open) return;
+    modalHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeModal() }));
     modalHost.appendChild(
       h(
         'div',
-        {
-          class: 'modal-backdrop',
-          onClick: (ev) => {
-            if (ev.target === ev.currentTarget) store.closeModal();
-          },
-        },
-        box
+        { class: 'modal-wrap', onClick: (ev) => { if (ev.target === ev.currentTarget) store.closeModal(); } },
+        h(
+          'div',
+          { class: 'modal-card' },
+          h(
+            'div',
+            { class: 'modal-head' },
+            h('h3', null, m.title),
+            h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeModal() }, '关闭')
+          ),
+          h('div', { class: 'modal-body' }, m.content),
+          m.footer ? h('div', { class: 'modal-foot' }, m.footer) : null
+        )
       )
     );
   }
@@ -623,81 +441,53 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
   function renderCmdk() {
     if (!cmdkHost) return;
     clear(cmdkHost);
-    const st = store.getState();
-    if (!st.cmdkOpen) return;
-
+    if (!store.getState().cmdkOpen) return;
     const allRoutes = getAllCanonicalRoutes();
-    const listEl = h('div', { class: 'stack', style: { gap: '4px', maxHeight: '320px', overflowY: 'auto' } });
-    const inputEl = h('input', {
-      class: 'input',
+    const listEl = h('div', { class: 'cmdk-list' });
+    const input = h('input', {
       type: 'text',
-      placeholder: '输入路由/功能关键词跳转（如：限速、光口、FTTR、IPsec、黑匣子、OTA）…',
-      style: { width: '100%' },
+      class: 'cmdk-input',
+      placeholder: '输入功能名称快速跳转，例如：光模块、Wi-Fi、DHCP、限速、重启…',
+      onInput: () => populate(input.value),
     });
 
-    function paintHits(q) {
+    function populate(q) {
       clear(listEl);
       const kw = String(q || '').trim().toLowerCase();
-      const hits = allRoutes.filter(
-        (r) =>
-          !kw ||
-          r.title.toLowerCase().includes(kw) ||
-          r.domainTitle.toLowerCase().includes(kw) ||
-          r.route.toLowerCase().includes(kw) ||
-          r.menuId.toLowerCase().includes(kw)
-      );
-      if (hits.length === 0) {
-        listEl.appendChild(h('div', { class: 'empty-box' }, '无匹配路由'));
+      const hits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route}`.toLowerCase().includes(kw)).slice(0, 18);
+      if (!hits.length) {
+        listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能'));
         return;
       }
-      for (const r of hits.slice(0, 14)) {
+      for (const r of hits) {
         listEl.appendChild(
           h(
             'button',
             {
               type: 'button',
-              class: 'nav-item',
+              class: 'cmdk-item',
               onClick: () => {
                 store.setCmdkOpen(false);
                 store.navigate(r.route);
               },
             },
-            h('span', { class: 'badge' }, r.menuId),
-            h('span', null, `${r.domainTitle} · ${r.title}`),
-            h('span', { class: 'nav-code' }, r.route)
+            h('span', null, r.title),
+            h('small', null, r.domainTitle)
           )
         );
       }
     }
+    populate('');
 
-    inputEl.addEventListener('input', () => paintHits(inputEl.value));
-    paintHits('');
-
-    const box = h(
-      'div',
-      { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': '快速路由跳转' },
-      h(
-        'div',
-        { class: 'modal-head' },
-        h('h3', null, '全局快速跳转 (45 条规范路由)'),
-        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.setCmdkOpen(false) }, 'ESC')
-      ),
-      h('div', { class: 'modal-body' }, inputEl, listEl)
-    );
-
+    cmdkHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.setCmdkOpen(false) }));
     cmdkHost.appendChild(
       h(
         'div',
-        {
-          class: 'modal-backdrop',
-          onClick: (ev) => {
-            if (ev.target === ev.currentTarget) store.setCmdkOpen(false);
-          },
-        },
-        box
+        { class: 'modal-wrap', style: { alignItems: 'start', paddingTop: '12vh' }, onClick: (ev) => { if (ev.target === ev.currentTarget) store.setCmdkOpen(false); } },
+        h('div', { class: 'cmdk-box' }, input, listEl)
       )
     );
-    setTimeout(() => { try { inputEl.focus(); } catch (_) {} }, 10);
+    setTimeout(() => { try { input.focus(); } catch (_) {} }, 20);
   }
 
   function renderToasts() {
@@ -708,133 +498,74 @@ export function mountAppShell({ rootEl, store, api, sse, onLoginSuccess, onLogou
     }
   }
 
-  function renderScrubber() {
-    if (!scrubberHost) return;
-    clear(scrubberHost);
+  async function renderActiveView(force = false) {
+    if (!viewHost) return;
     const st = store.getState();
-    const count = st.blackboxFrames?.length || st.health?.blackbox_frames || 0;
-    const isReplay = st.viewMode === 'replay';
-
-    scrubberHost.appendChild(
-      h(
-        'div',
-        { class: 'row' },
-        h('span', { class: `dot ${isReplay ? 'dot-warn' : 'dot-ok'}` }),
-        h('span', { class: 'mono' }, `17m 黑匣子 RAM 环 (${count}/1024 帧 · 0 NAND 写)`),
-        st.recentEvents.length > 0
-          ? h('span', { class: 'badge badge-warn hud-hide-sm' }, `最近事件: ${st.recentEvents[0].kind || 'event'}`)
-          : null
-      )
-    );
-
-    scrubberHost.appendChild(
-      h(
-        'div',
-        { class: 'row' },
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm btn-warn',
-            'data-mutates-hw': 'true',
-            disabled: isReplay,
-            title: '冻结当前已捕获的 17 分钟黑匣子证据窗口',
-            onClick: async () => {
-              try {
-                await api.post('/api/v2/blackbox/freeze', { reason: 'operator_quick_freeze', pre_frames: 60 });
-                store.toast('已冻结黑匣子证据窗口 (0 NAND 写入)', 'ok');
-                store.navigate('overview/timemachine');
-              } catch (err) {
-                store.toast(`[${err.code || 'ERR'}] ${err.message}`, 'danger', 4500);
-              }
-            },
-          },
-          '刚才为什么卡了？(冻结取证)'
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm',
-            onClick: () => store.navigate('overview/timemachine'),
-          },
-          '打开时光机'
-        )
-      )
-    );
+    const key = `${st.route.domain}/${st.route.subRoute}`;
+    if (!force && key === lastRenderRouteKey) return;
+    lastRenderRouteKey = key;
+    const seq = ++renderSeq;
+    clear(viewHost);
+    viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载…'));
+    const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
+    if (seq !== renderSeq) return;
+    clear(viewHost);
+    if (node) viewHost.appendChild(node);
   }
 
-  function syncTxTimer(txStatus) {
-    if (txTickTimer) {
-      clearInterval(txTickTimer);
-      txTickTimer = null;
-    }
-    const rem = Number(txStatus?.deadline_remaining_s || 0);
-    txRemainingLocal = rem;
-    if (rem > 0) {
-      txTickTimer = setInterval(() => {
-        txRemainingLocal = Math.max(0, txRemainingLocal - 1);
-        renderBanners();
-        if (txRemainingLocal === 0) {
-          clearInterval(txTickTimer);
-          txTickTimer = null;
-          store.refreshTxStatus();
-        }
-      }, 1000);
+  function onKeyDown(ev) {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+      ev.preventDefault();
+      if (store.getState().auth.authenticated) store.setCmdkOpen(!store.getState().cmdkOpen);
+    } else if (ev.key === 'Escape') {
+      const st = store.getState();
+      if (st.cmdkOpen) store.setCmdkOpen(false);
+      else if (st.modal.open) store.closeModal();
+      else if (st.drawer.open) store.closeDrawer();
+      else if (st.mobileNavOpen) store.setMobileNav(false);
     }
   }
+  if (typeof window !== 'undefined') window.addEventListener('keydown', onKeyDown);
 
-  const unsubscribe = store.subscribe((st, changedKeys) => {
-    if (!st.auth.checked) return;
+  const unsub = store.subscribe((st, changed) => {
     if (!st.auth.authenticated) {
-      renderLoginScreen();
+      if (changed.includes('auth')) renderLoginScreen();
       return;
     }
+    const wasUnmounted = !shellMounted;
     ensureShellDom();
-    const has = (...ks) => ks.some((k) => changedKeys.includes(k));
-    if (has('auth', 'health', 'capabilities', 'overview', 'viewMode', 'sseStatus', 'sseLastSeq', 'theme', 'density')) {
-      renderHud();
-    }
-    if (has('txStatus')) {
-      syncTxTimer(st.txStatus);
-      renderBanners();
-    } else if (has('viewMode', 'replayFrame')) {
-      renderBanners();
-    }
-    if (has('route', 'sidebarCollapsed', 'mobileNavOpen', 'auth')) {
+    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'capabilities', 'mobileNavOpen'].includes(k))) {
       renderSidebar();
     }
-    if (has('route', 'viewMode', 'replayFrame', 'auth')) {
-      renderActiveView(false);
+    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'theme', 'mobileNavOpen'].includes(k))) {
+      renderTopbar();
     }
-    if (has('drawer')) renderDrawer();
-    if (has('modal')) renderModal();
-    if (has('cmdkOpen')) renderCmdk();
-    if (has('toasts')) renderToasts();
-    if (has('blackboxFrames', 'health', 'viewMode', 'recentEvents', 'auth')) renderScrubber();
+    if (wasUnmounted || changed.includes('txStatus')) renderBanners();
+    if (wasUnmounted || changed.includes('drawer')) renderDrawer();
+    if (wasUnmounted || changed.includes('modal')) renderModal();
+    if (wasUnmounted || changed.includes('cmdkOpen')) renderCmdk();
+    if (wasUnmounted || changed.includes('toasts')) renderToasts();
+    if (wasUnmounted || changed.includes('route')) {
+      renderActiveView(wasUnmounted);
+    }
   });
 
-  if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('keydown', (ev) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
-        ev.preventDefault();
-        if (store.getState().auth.authenticated) {
-          store.setCmdkOpen(!store.getState().cmdkOpen);
-        }
-      } else if (ev.key === 'Escape') {
-        const st = store.getState();
-        if (st.cmdkOpen) store.setCmdkOpen(false);
-        else if (st.modal.open) store.closeModal();
-        else if (st.drawer.open) store.closeDrawer();
-      }
-    });
+  if (store.getState().auth.authenticated) {
+    ensureShellDom();
+    renderSidebar();
+    renderTopbar();
+    renderBanners();
+    renderActiveView(true);
+  } else if (store.getState().auth.checked) {
+    renderLoginScreen();
   }
 
   return {
-    forceRenderView: () => renderActiveView(true),
+    refreshView: () => renderActiveView(true),
     destroy: () => {
-      unsubscribe();
+      unsub();
       if (txTickTimer) clearInterval(txTickTimer);
+      if (typeof window !== 'undefined') window.removeEventListener('keydown', onKeyDown);
     },
   };
 }

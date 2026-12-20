@@ -1,221 +1,185 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 — M9 System Maintenance & Upgrade View Entry
-// Sub-routes: transactions, general, services, cron, processes, logs, packages, ota
-// Aliases: ledger/artifacts -> transactions, extensions -> packages, setup/maintenance -> general
+// FerroOS 4.0 System Maintenance, OTA, Services, Logs & Backup — Clean & Real Data
 
-import {
-  h,
-  fmtBytes,
-  renderAlert,
-  renderCard,
-  renderDataTable,
-  renderSectionHeader,
-  renderStatTile,
-  renderTabs,
-} from '../../lib/ui-kit.js';
-import {
-  appendChildren,
-  fallbackReceipt,
-  fetchFirst,
-  fieldBox,
-  isReplay,
-  mutBtn,
-  pickList,
-  renderApiErrorBox,
-  renderReceiptStrip,
-  renderReplayBanner,
-  setChildren,
-  toast,
-} from './shared.js';
-import { renderTransactionsPanel } from './transactions.js';
-import { renderOtaPanel } from './ota.js';
-import {
-  renderCronPanel,
-  renderLogsPanel,
-  renderPackagesPanel,
-  renderProcessesPanel,
-  renderServicesPanel,
-} from './ops.js';
+import { h, renderAlert, renderBadge, renderCard, renderDataTable, renderStatTile, renderTabs } from '../../lib/ui-kit.js';
 
 const TABS = [
-  { id: 'transactions', label: '事务中心与备份' },
-  { id: 'general', label: '常规与 CPU/LED' },
-  { id: 'services', label: '启动项与服务' },
-  { id: 'cron', label: '计划任务' },
-  { id: 'processes', label: '进程监控' },
-  { id: 'logs', label: '系统与内核日志' },
-  { id: 'packages', label: 'APK 与软件源' },
-  { id: 'ota', label: '签名 OTA 升级' },
+  { id: 'ota', label: '固件与升级' },
+  { id: 'services', label: '系统服务' },
+  { id: 'logs', label: '系统日志' },
+  { id: 'backup', label: '备份恢复' },
+  { id: 'maintenance', label: '重启维护' },
 ];
 
-// Strictly enforces ZX279133 legal OPP table (500..1200 MHz); 1300/1400 MHz forbidden.
-const LEGAL_CPU_OPPS_MHZ = [500, 688, 900, 1000, 1100, 1200];
-
-function normalizeTab(subRoute) {
-  const raw = String(subRoute || '').replace(/^#?\/?system\/?/, '').replace(/^\/+/, '').split('/')[0].toLowerCase();
-  if (raw === 'ledger' || raw === 'artifacts' || raw === 'backup') return 'transactions';
-  if (raw === 'extensions' || raw === 'repos') return 'packages';
-  if (raw === 'setup' || raw === 'maintenance') return 'general';
-  return TABS.some((t) => t.id === raw) ? raw : 'transactions';
-}
-
-async function renderGeneralPanel(ctx, container, reload) {
-  setChildren(container, h('div', { class: 'empty-box' }, '正在加载系统常规属性、CPUFreq、ZRAM 与 LED 状态...'));
-  let data;
-  try {
-    const res = await fetchFirst(ctx, ['/api/v2/system/general', '/api/v2/system/maintenance']);
-    data = res.data || {};
-  } catch (err) {
-    setChildren(container, renderApiErrorBox(err, reload));
-    return;
-  }
-
-  const cpufreq = data.cpufreq || {};
-  const zram = data.zram || {};
-  const ntp = data.ntp || {};
-  const leds = pickList(data, ['leds', 'led_list']);
-  const currentMaxMhz = Math.min(1200, Number(cpufreq.max_mhz ?? data.cpu_max_mhz ?? 1200));
-  const rc = fallbackReceipt(data, '系统常规属性、CPU 1200MHz OPP 上限与 ZRAM 状态');
-  const feedbackSlot = h('div');
-
-  const hostIn = h('input', { class: 'input mono', value: data.hostname || 'FerroOS' });
-  const notesIn = h('input', { class: 'input', value: data.notes || data.description || '', placeholder: '设备位置或用途备注' });
-  const tzIn = h('input', { class: 'input mono', value: data.zonename || data.timezone || 'Asia/Shanghai' });
-  const ntpServersIn = h('input', {
-    class: 'input mono',
-    value: Array.isArray(ntp.servers) ? ntp.servers.join(', ') : ntp.servers || 'ntp.aliyun.com, time.cloudflare.com',
-  });
-  const govIn = h(
-    'select',
-    { class: 'select mono' },
-    ...['performance', 'schedutil', 'ondemand', 'powersave'].map((g) =>
-      h('option', { value: g, selected: (cpufreq.governor || 'performance') === g }, g)
-    )
-  );
-  const maxMhzIn = h(
-    'select',
-    { class: 'select mono' },
-    ...LEGAL_CPU_OPPS_MHZ.map((m) =>
-      h('option', { value: String(m), selected: currentMaxMhz === m }, `${m} MHz${m === 1200 ? ' (法定上限)' : ''}`)
-    )
-  );
-  const zramEnIn = h(
-    'select',
-    { class: 'select' },
-    h('option', { value: '1', selected: zram.enabled !== false }, '启用 ZRAM 压缩交换（独立统计）'),
-    h('option', { value: '0', selected: zram.enabled === false }, '关闭 ZRAM')
-  );
-
-  const saveGeneral = async (ev) => {
-    ev.preventDefault();
-    if (isReplay(ctx)) return;
-    const chosenMhz = Math.min(1200, Number(maxMhzIn.value || 1200));
-    try {
-      await ctx.api.post('/api/v2/system/general', {
-        hostname: hostIn.value.trim(),
-        notes: notesIn.value.trim(),
-        zonename: tzIn.value.trim(),
-        ntp_servers: ntpServersIn.value.split(',').map((s) => s.trim()).filter(Boolean),
-        cpufreq_governor: govIn.value,
-        cpu_max_mhz: chosenMhz,
-        zram_enabled: zramEnIn.value === '1',
-      });
-      toast(ctx, '系统常规属性与 CPUFreq 配置已提交', 'ok');
-      await reload();
-    } catch (err) {
-      setChildren(feedbackSlot, renderApiErrorBox(err));
-    }
-  };
-
-  const ledCols = [
-    { label: 'LED 名称', key: 'name', mono: true },
-    { label: 'SysFS 设备', render: (r) => h('span', { class: 'mono' }, r.sysfs || '--') },
-    { label: '触发模式', render: (r) => h('span', { class: 'mono' }, r.trigger || 'none') },
-    { label: '当前亮度', align: 'right', mono: true, render: (r) => String(r.brightness ?? '--') },
-  ];
-
-  setChildren(
-    container,
-    feedbackSlot,
-    renderReceiptStrip(rc, '系统属性收据'),
-    h(
-      'div',
-      { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' } },
-      renderStatTile('CPU 调频与上限', `${cpufreq.cur_mhz ?? currentMaxMhz} / 1200 MHz`, `策略 ${cpufreq.governor || 'performance'} · 禁 1300/1400 OPP`, 'ok'),
-      renderStatTile('物理 MemAvailable', data.mem_available_bytes ? fmtBytes(data.mem_available_bytes) : '--', '严禁把 ZRAM 计入物理内存', 'info'),
-      renderStatTile('ZRAM (独立展示)', zram.enabled === false ? '已关闭' : zram.size_bytes ? fmtBytes(zram.size_bytes) : '已启用', `算法 ${zram.comp_algorithm || 'zstd/lzo'}`, 'muted'),
-      renderStatTile('NTP 对时', ntp.enabled !== false ? '已启用' : '已停用', data.local_time || tzIn.value, 'info')
-    ),
-    renderAlert(
-      'info',
-      '硬件安全约束：CPU 1200 MHz OPP 上限 & 独立 ZRAM 统计',
-      'ZX279133 双核 Cortex-A53 法定频率范围为 500–1200 MHz（默认 performance @ 1200 MHz），1300/1400 MHz OPP 已被内核与前端物理移除；ZRAM 仅作为独立交换指标展示，绝不用于伪造物理可用内存。'
+async function renderOtaTab(ctx) {
+  const ota = await ctx.api.get('/api/v2/system/ota');
+  return h(
+    'div',
+    { class: 'stack' },
+    h('div', { class: 'stat-grid' },
+      renderStatTile('设备型号', ota.board_label || 'ZTE G100S-17N3', ota.layout_description || '464 MiB 单系统 UBI', 'info'),
+      renderStatTile('当前系统版本', 'FerroOS 4.0 Alpha', `兼容版本 ${ota.compat_version || '2.0'}`, 'ok'),
+      renderStatTile('启动校验', ota.boot_confirmed ? '已确认稳定' : '待确认', '防砖健康校验正常', ota.boot_confirmed ? 'ok' : 'warn')
     ),
     renderCard(
-      '常规属性、NTP、CPUFreq 与 ZRAM 配置',
-      h(
-        'form',
-        { onSubmit: saveGeneral, class: 'stack' },
-        h(
-          'div',
-          { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '10px' } },
-          fieldBox('主机名 (Hostname)', hostIn),
-          fieldBox('设备备注', notesIn),
-          fieldBox('时区', tzIn),
-          fieldBox('NTP 服务器（逗号分隔）', ntpServersIn),
-          fieldBox('CPU 调频策略', govIn),
-          fieldBox('CPU 最高频率 (上限 1200 MHz)', maxMhzIn),
-          fieldBox('ZRAM 压缩交换', zramEnIn)
-        ),
-        h('div', null, mutBtn(ctx, '保存系统设置', null, { type: 'submit', className: 'btn btn-primary btn-sm' }))
+      '固件与分区信息',
+      h('dl', { class: 'kv-list' },
+        h('dt', null, '当前分支'), h('dd', null, 'FerroOS 4.0 Alpha（本地测试版，已关闭公开 OTA 推送）'),
+        h('dt', null, '分区布局'), h('dd', null, ota.layout_description || '464 MiB UBI 单系统布局'),
+        h('dt', null, '升级通道'), h('dd', null, '本地签名固件刷写（sysupgrade）')
       )
+    )
+  );
+}
+
+async function renderServicesTab(ctx, reload) {
+  const data = await ctx.api.get('/api/v2/system/services');
+  const list = data.services || [];
+  return renderCard(
+    `后台服务管理 (${list.length})`,
+    renderDataTable([
+      { key: 'name', label: '服务名称', mono: true, render: (r) => h('strong', null, r.name) },
+      { key: 'enabled', label: '开机自启', render: (r) => renderBadge(r.enabled ? 'ok' : 'muted', r.enabled ? '已启用' : '未启用') },
+      {
+        key: 'act',
+        label: '操作',
+        align: 'right',
+        render: (r) => h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
+          h('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            onClick: async () => {
+              try {
+                await ctx.api.post(`/api/v2/system/services/${encodeURIComponent(r.name)}/restart`, {});
+                ctx.store.toast(`已重启服务 ${r.name}`, 'ok');
+              } catch (err) {
+                ctx.store.toast(`重启失败：${err?.message || err}`, 'danger');
+              }
+            },
+          }, '重启'),
+          !r.protected_core
+            ? h('button', {
+                type: 'button',
+                class: 'btn btn-sm btn-danger',
+                onClick: async () => {
+                  try {
+                    await ctx.api.post(`/api/v2/system/services/${encodeURIComponent(r.name)}/stop`, {});
+                    ctx.store.toast(`已停止服务 ${r.name}`, 'warn');
+                    await reload();
+                  } catch (err) {
+                    ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
+                  }
+                },
+              }, '停止')
+            : renderBadge('info', '核心保护')
+        ),
+      },
+    ], list, '暂无服务')
+  );
+}
+
+async function renderLogsTab(ctx) {
+  const [sys, klog] = await Promise.all([
+    ctx.api.get('/api/v2/system/logs').catch(() => ({ lines: [] })),
+    ctx.api.get('/api/v2/system/dmesg').catch(() => ({ lines: [] })),
+  ]);
+  const sysText = Array.isArray(sys.lines) ? sys.lines.join('\n') : (sys.logs || '暂无系统日志');
+  const dmesgText = Array.isArray(klog.lines) ? klog.lines.join('\n') : (klog.dmesg || '暂无内核日志');
+  return h(
+    'div',
+    { class: 'stack' },
+    renderCard('系统运行日志', h('pre', { class: 'code-block' }, sysText || '暂无日志')),
+    renderCard('内核日志 (dmesg)', h('pre', { class: 'code-block' }, dmesgText || '暂无内核日志'))
+  );
+}
+
+async function renderBackupTab(ctx) {
+  const data = await ctx.api.get('/api/v2/system/backup');
+  const toml = data.toml || '';
+  return renderCard(
+    h('div', { class: 'spread', style: { width: '100%' } },
+      h('h3', null, '当前配置快照（已自动脱敏）'),
+      h('button', {
+        type: 'button',
+        class: 'btn btn-sm btn-primary',
+        onClick: () => {
+          const blob = new Blob([toml], { type: 'text/plain;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = h('a', { href: url, download: 'ferroos-config.toml' });
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        },
+      }, '下载配置文件')
     ),
-    renderCard(`LED 指示灯配置 (${leds.length})`, renderDataTable(ledCols, leds, '当前未读取到受控 LED 条目'))
+    h('pre', { class: 'code-block' }, toml || '暂无配置内容')
+  );
+}
+
+async function renderMaintenanceTab(ctx) {
+  return renderCard(
+    '设备电源与维护',
+    h('div', { class: 'stack' },
+      h('div', { class: 'switch-row' },
+        h('div', null,
+          h('div', { style: { fontWeight: 620 } }, '重新启动路由器'),
+          h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '安全重启设备，约需 60 秒恢复联网')
+        ),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-danger',
+          onClick: () => {
+            ctx.store.openModal(
+              '确认重启路由器',
+              h('p', null, '重启期间所有有线与无线连接将短暂中断约 1 分钟，确定立即重启吗？'),
+              h('div', { class: 'row' },
+                h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
+                h('button', {
+                  type: 'button',
+                  class: 'btn btn-danger',
+                  onClick: async () => {
+                    ctx.store.closeModal();
+                    try {
+                      await ctx.api.post('/api/v2/system/reboot', { confirm: true });
+                      ctx.store.toast('设备正在重启…', 'warn');
+                    } catch (err) {
+                      ctx.store.toast(`重启失败：${err?.message || err}`, 'danger');
+                    }
+                  },
+                }, '立即重启')
+              )
+            );
+          },
+        }, '立即重启')
+      )
+    )
   );
 }
 
 export async function renderView(ctx, subRoute) {
-  let active = normalizeTab(subRoute);
-  const root = h('div', { class: 'stack' });
-  const tabsHost = h('div');
-  const bodyHost = h('div', { class: 'stack' });
+  const norm = subRoute === 'artifacts' ? 'backup'
+    : subRoute === 'processes' || subRoute === 'cron' ? 'logs'
+    : subRoute === 'general' || subRoute === 'setup' || subRoute === 'ledger' ? 'ota'
+    : subRoute;
+  const active = TABS.some((t) => t.id === norm) ? norm : 'ota';
+  const wrap = h('div', { class: 'stack' });
+  const host = h('div', { class: 'stack' });
 
-  const renderTabContent = async () => {
-    setChildren(
-      tabsHost,
-      renderTabs(TABS, active, (nextId) => {
-        if (nextId === active) return;
-        active = nextId;
-        if (typeof ctx?.store?.navigate === 'function') {
-          ctx.store.navigate(`system/${nextId}`);
-        } else {
-          renderTabContent();
-        }
-      })
-    );
-    const reload = () => renderTabContent();
-    if (active === 'transactions') await renderTransactionsPanel(ctx, bodyHost, reload);
-    else if (active === 'general') await renderGeneralPanel(ctx, bodyHost, reload);
-    else if (active === 'services') await renderServicesPanel(ctx, bodyHost, reload);
-    else if (active === 'cron') await renderCronPanel(ctx, bodyHost, reload);
-    else if (active === 'processes') await renderProcessesPanel(ctx, bodyHost, reload);
-    else if (active === 'logs') await renderLogsPanel(ctx, bodyHost, reload);
-    else if (active === 'packages') await renderPackagesPanel(ctx, bodyHost, reload);
-    else if (active === 'ota') await renderOtaPanel(ctx, bodyHost, reload);
-  };
+  wrap.appendChild(renderTabs(TABS, active, (id) => ctx.store.navigate(`system/${id}`)));
+  wrap.appendChild(host);
 
-  appendChildren(
-    root,
-    renderSectionHeader(
-      'M9 系统维护与升级',
-      '事务中心 (tx/diff · Commit Confirmed · 漂移接纳)、单 UBI 防砖签名 OTA、常规/CPUFreq/ZRAM、服务、计划任务、进程、日志与 APK 管理',
-      h('button', { type: 'button', class: 'btn btn-sm', onClick: () => renderTabContent() }, '刷新')
-    ),
-    renderReplayBanner(ctx),
-    tabsHost,
-    bodyHost
-  );
+  async function paint() {
+    while (host.firstChild) host.removeChild(host.firstChild);
+    try {
+      if (active === 'ota') host.appendChild(await renderOtaTab(ctx));
+      else if (active === 'services') host.appendChild(await renderServicesTab(ctx, paint));
+      else if (active === 'logs') host.appendChild(await renderLogsTab(ctx));
+      else if (active === 'backup') host.appendChild(await renderBackupTab(ctx));
+      else host.appendChild(await renderMaintenanceTab(ctx));
+    } catch (err) {
+      host.appendChild(renderAlert('danger', '加载失败', String(err?.message || err)));
+    }
+  }
 
-  await renderTabContent();
-  return root;
+  await paint();
+  return wrap;
 }

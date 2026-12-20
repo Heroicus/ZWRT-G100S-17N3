@@ -478,6 +478,13 @@ struct ClientEntry {
     download_bit_s: u64,
     hw_slot_index: Option<u8>,
     blocked: bool,
+    signal_dbm: Option<i32>,
+    noise_dbm: Option<i32>,
+    snr: Option<i32>,
+    rx_rate_mbps: Option<f64>,
+    tx_rate_mbps: Option<f64>,
+    wifi_standard: String,
+    mld_sta: bool,
 }
 
 fn collect_clients(
@@ -524,6 +531,13 @@ fn collect_clients(
                     download_bit_s: 0,
                     hw_slot_index: None,
                     blocked: false,
+                    signal_dbm: None,
+                    noise_dbm: None,
+                    snr: None,
+                    rx_rate_mbps: None,
+                    tx_rate_mbps: None,
+                    wifi_standard: String::new(),
+                    mld_sta: false,
                 },
             );
         }
@@ -567,6 +581,13 @@ fn collect_clients(
                 download_bit_s: 0,
                 hw_slot_index: None,
                 blocked: false,
+                signal_dbm: None,
+                noise_dbm: None,
+                snr: None,
+                rx_rate_mbps: None,
+                tx_rate_mbps: None,
+                wifi_standard: String::new(),
+                mld_sta: false,
             });
             if entry.ip.is_empty() {
                 entry.ip = toks[0].to_string();
@@ -621,6 +642,13 @@ fn collect_clients(
                 download_bit_s: 0,
                 hw_slot_index: None,
                 blocked: false,
+                signal_dbm: None,
+                noise_dbm: None,
+                snr: None,
+                rx_rate_mbps: None,
+                tx_rate_mbps: None,
+                wifi_standard: String::new(),
+                mld_sta: false,
             });
             entry.upload_bit_s = kbps_to_bit_s(slot.up_kbps);
             entry.download_bit_s = kbps_to_bit_s(slot.down_kbps);
@@ -635,6 +663,33 @@ fn collect_clients(
         if flag == "blocked" {
             if let Some(e) = by_mac.get_mut(mac) {
                 e.blocked = true;
+            }
+        }
+    }
+
+    // 6. Join live Wi-Fi telemetry (iwinfo + hostapd MLD + zte.pon home) so bridged wireless
+    //    stations are accurately classified as "wifi" with real RSSI, SNR, PHY rate & MLO state.
+    let wifi_map = crate::live_hw::fetch_wifi_clients_map(sysroot);
+    if !wifi_map.is_empty() {
+        any_source = true;
+        for (mac, winfo) in wifi_map {
+            if let Some(e) = by_mac.get_mut(&mac) {
+                if winfo.is_wireless {
+                    e.access_type = "wifi".to_string();
+                    if !winfo.ifname.is_empty() {
+                        e.interface = winfo.ifname;
+                    }
+                    e.online = true;
+                }
+                e.signal_dbm = winfo.signal_dbm;
+                e.noise_dbm = winfo.noise_dbm;
+                e.snr = winfo.snr;
+                e.rx_rate_mbps = winfo.rx_rate_mbps;
+                e.tx_rate_mbps = winfo.tx_rate_mbps;
+                if !winfo.wifi_standard.is_empty() {
+                    e.wifi_standard = winfo.wifi_standard;
+                }
+                e.mld_sta = winfo.mld_sta;
             }
         }
     }
@@ -666,6 +721,28 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
         }
     }
     w.kv_bool("blocked", c.blocked);
+    match c.signal_dbm {
+        Some(v) => w.kv_i64("signal_dbm", v as i64),
+        None => w.kv_null("signal_dbm"),
+    }
+    match c.noise_dbm {
+        Some(v) => w.kv_i64("noise_dbm", v as i64),
+        None => w.kv_null("noise_dbm"),
+    }
+    match c.snr {
+        Some(v) => w.kv_i64("snr", v as i64),
+        None => w.kv_null("snr"),
+    }
+    match c.rx_rate_mbps {
+        Some(v) => w.kv_f64("rx_rate_mbps", v, 1),
+        None => w.kv_null("rx_rate_mbps"),
+    }
+    match c.tx_rate_mbps {
+        Some(v) => w.kv_f64("tx_rate_mbps", v, 1),
+        None => w.kv_null("tx_rate_mbps"),
+    }
+    w.kv_str("wifi_standard", &c.wifi_standard);
+    w.kv_bool("mld_sta", c.mld_sta);
     w.end_obj();
 }
 
@@ -1360,20 +1437,25 @@ pub fn handle_wan_pon_get(
     let sec = uci.first();
     let pon_hw = has_pon_hardware_node(sysroot);
     let runtime_json = fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte_pon_status.json")).ok();
+    let live_pon = crate::live_hw::fetch_pon_detail(sysroot);
 
-    let mode = persisted
-        .get("mode")
-        .cloned()
+    let mode = live_pon
+        .as_ref()
+        .filter(|p| !p.mode.is_empty())
+        .map(|p| p.mode.clone())
+        .or_else(|| persisted.get("mode").cloned())
         .or_else(|| sec.and_then(|s| s.opt("mode").map(|v| v.to_string())))
         .unwrap_or_else(|| "auto".to_string());
     let loid = persisted
         .get("loid")
         .cloned()
+        .or_else(|| live_pon.as_ref().filter(|p| !p.active_loid.is_empty()).map(|p| p.active_loid.clone()))
         .or_else(|| sec.and_then(|s| s.opt("loid").map(|v| v.to_string())))
         .unwrap_or_default();
     let sn = persisted
         .get("serial_number")
         .cloned()
+        .or_else(|| live_pon.as_ref().filter(|p| !p.active_sn.is_empty()).map(|p| p.active_sn.clone()))
         .or_else(|| sec.and_then(|s| s.opt("sn").or_else(|| s.opt("serial_number")).map(|v| v.to_string())))
         .unwrap_or_default();
     let macaddr = persisted
@@ -1381,28 +1463,44 @@ pub fn handle_wan_pon_get(
         .cloned()
         .or_else(|| sec.and_then(|s| s.opt("macaddr").map(|v| v.to_string())))
         .unwrap_or_default();
-    let o_state = runtime_json
-        .as_deref()
-        .and_then(|j| extract_json_string(j, "o_state"))
+    let o_state = live_pon
+        .as_ref()
+        .filter(|p| !p.o_state.is_empty())
+        .map(|p| p.o_state.clone())
+        .or_else(|| runtime_json.as_deref().and_then(|j| extract_json_string(j, "o_state")))
         .unwrap_or_else(|| if pon_hw { "O1".to_string() } else { "NOT_PRESENT".to_string() });
+    let o_state_label = live_pon
+        .as_ref()
+        .filter(|p| !p.o_state_label.is_empty())
+        .map(|p| p.o_state_label.clone())
+        .unwrap_or_else(|| o_state.clone());
+
+    let has_direct = live_pon.as_ref().and_then(|p| p.rx_dbm).is_some() || runtime_json.is_some();
+    let is_o5 = o_state == "O5";
 
     let receipt = Receipt5D {
         config_saved: !uci.is_empty() || !persisted.is_empty(),
-        runtime_applied: pon_hw && runtime_json.is_some(),
-        hw_programmed: if pon_hw {
+        runtime_applied: pon_hw && has_direct,
+        hw_programmed: if pon_hw && is_o5 {
+            HwProgrammed::True
+        } else if pon_hw {
             HwProgrammed::Unknown
         } else {
             HwProgrammed::NotApplicable
         },
-        evidence_verified: if runtime_json.is_some() {
+        evidence_verified: if has_direct {
             EvidenceLevel::Direct
         } else {
             EvidenceLevel::Unknown
         },
         rollback_ready: true,
-        stage: ExecutionStage::Observed,
+        stage: if is_o5 && has_direct {
+            ExecutionStage::Proven
+        } else {
+            ExecutionStage::Observed
+        },
         health: HealthStatus::Healthy,
-        evidence: if runtime_json.is_some() {
+        evidence: if has_direct {
             EvidenceLevel::Direct
         } else {
             EvidenceLevel::Unknown
@@ -1416,27 +1514,79 @@ pub fn handle_wan_pon_get(
         sampled_mono_ms: monotonic_ms(),
         ttl_ms: 2000,
         summary: if pon_hw {
-            "PON optical/auth status inspected".to_string()
+            format!("PON {mode} {o_state_label}")
         } else {
             "no PON hardware node present on this board/sysroot".to_string()
         },
     };
 
-    let mut w = JsonWriter::with_capacity(1024);
+    let mut w = JsonWriter::with_capacity(2560);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("pon_hardware_present", pon_hw);
     w.kv_str("mode", &mode);
     w.kv_str("o_state", &o_state);
+    w.kv_str("o_state_label", &o_state_label);
     w.kv_str("loid", &loid);
     w.kv_str("serial_number", &sn);
     w.kv_str("macaddr", &macaddr);
+    w.kv_str("operator", sec.and_then(|s| s.opt("operator")).unwrap_or("ctc"));
+    w.kv_str("vendor_id", sec.and_then(|s| s.opt("vendor_id")).unwrap_or(""));
+    w.kv_str("equipment_id", sec.and_then(|s| s.opt("equipment_id")).unwrap_or(""));
+    if let Some(ref lp) = live_pon {
+        match lp.onu_id {
+            Some(v) => w.kv_u64("onu_id", v),
+            None => w.kv_null("onu_id"),
+        }
+        match lp.eqd {
+            Some(v) => w.kv_u64("eqd", v),
+            None => w.kv_null("eqd"),
+        }
+        match lp.los {
+            Some(v) => w.kv_bool("los", v),
+            None => w.kv_null("los"),
+        }
+        match lp.tx_laser {
+            Some(v) => w.kv_bool("tx_laser", v),
+            None => w.kv_null("tx_laser"),
+        }
+        w.kv_str("auth_status", &lp.auth_status);
+        w.kv_str("bosa_model", &lp.bosa_model);
+        w.kv_str("pon_mac", &lp.pon_mac);
+        if let Some(v) = lp.pon_rx_pkts {
+            w.kv_u64("pon_rx_pkts", v);
+        }
+        if let Some(v) = lp.pon_tx_pkts {
+            w.kv_u64("pon_tx_pkts", v);
+        }
+        if let Some(ref omci_j) = lp.daemon_status_json {
+            w.kv_raw("omci", omci_j);
+        }
+        if let Some(ref dp_j) = lp.daemon_datapath_json {
+            w.kv_raw("datapath", dp_j);
+        }
+    }
     w.key_obj("optical_ddm");
-    w.kv_null("rx_dbm");
-    w.kv_null("tx_dbm");
-    w.kv_null("temp_c");
-    w.kv_null("voltage_v");
-    w.kv_null("bias_ma");
+    match live_pon.as_ref().and_then(|p| p.rx_dbm) {
+        Some(v) => w.kv_f64("rx_dbm", v, 2),
+        None => w.kv_null("rx_dbm"),
+    }
+    match live_pon.as_ref().and_then(|p| p.tx_dbm) {
+        Some(v) => w.kv_f64("tx_dbm", v, 2),
+        None => w.kv_null("tx_dbm"),
+    }
+    match live_pon.as_ref().and_then(|p| p.temp_c) {
+        Some(v) => w.kv_f64("temp_c", v, 2),
+        None => w.kv_null("temp_c"),
+    }
+    match live_pon.as_ref().and_then(|p| p.voltage_v) {
+        Some(v) => w.kv_f64("voltage_v", v, 3),
+        None => w.kv_null("voltage_v"),
+    }
+    match live_pon.as_ref().and_then(|p| p.bias_ma) {
+        Some(v) => w.kv_f64("bias_ma", v, 2),
+        None => w.kv_null("bias_ma"),
+    }
     w.end_obj();
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -1482,6 +1632,7 @@ pub fn handle_wan_interfaces_get(
 ) -> HttpResponse {
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "interface").collect();
+    let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
     let receipt = build_read_receipt(
         board,
         !uci.is_empty(),
@@ -1489,28 +1640,69 @@ pub fn handle_wan_interfaces_get(
         "network interfaces parsed from /etc/config/network + /sys/class/net",
     );
 
-    let mut w = JsonWriter::with_capacity(2048);
+    let mut w = JsonWriter::with_capacity(2560);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("interfaces");
     for sec in &ifaces {
-        let dev = sec
+        let proto = sec.opt("proto").unwrap_or("none");
+        let cfg_dev = sec
             .opt("device")
             .or_else(|| sec.opt("ifname"))
             .unwrap_or(&sec.name);
-        let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dev}"));
-        let operstate = read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
+        let live_dev = if proto == "pppoe" {
+            let ppp_name = format!("pppoe-{}", sec.name);
+            if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{ppp_name}")).exists() {
+                ppp_name
+            } else {
+                cfg_dev.to_string()
+            }
+        } else if cfg_dev == "@wan" {
+            if resolve_in_sysroot(sysroot, "/sys/class/net/pppoe-wan").exists() {
+                "pppoe-wan".to_string()
+            } else {
+                cfg_dev.to_string()
+            }
+        } else {
+            cfg_dev.to_string()
+        };
+        let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{live_dev}"));
+        let mut operstate = read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
         let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
         let mtu = read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok());
-        let mac = read_sys_str(&net_dir.join("address")).unwrap_or_default();
+        let mac = read_sys_str(&net_dir.join("address"))
+            .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, &format!("/sys/class/net/{cfg_dev}/address"))))
+            .unwrap_or_default();
+        let rx_bytes = read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
+        let tx_bytes = read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
+
+        let live_addr = live_addrs.get(&live_dev);
+        let ipaddr = sec
+            .opt("ipaddr")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| live_addr.map(|a| a.ipv4.clone()))
+            .unwrap_or_default();
+        let ipv6addr = live_addr.map(|a| a.ipv6.clone()).unwrap_or_default();
+        let gateway = sec
+            .opt("gateway")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| live_addr.map(|a| a.gateway.clone()))
+            .unwrap_or_default();
+        if operstate == "unknown" && (!ipaddr.is_empty() || !ipv6addr.is_empty() || carrier == Some(true)) {
+            operstate = "up".to_string();
+        }
 
         w.begin_obj();
         w.kv_str("name", &sec.name);
-        w.kv_str("proto", sec.opt("proto").unwrap_or("none"));
-        w.kv_str("device", dev);
-        w.kv_str("ipaddr", sec.opt("ipaddr").unwrap_or(""));
+        w.kv_str("proto", proto);
+        w.kv_str("device", &live_dev);
+        w.kv_str("config_device", cfg_dev);
+        w.kv_str("ipaddr", &ipaddr);
+        w.kv_str("ipv6addr", &ipv6addr);
         w.kv_str("netmask", sec.opt("netmask").unwrap_or(""));
-        w.kv_str("gateway", sec.opt("gateway").unwrap_or(""));
+        w.kv_str("gateway", &gateway);
         w.kv_str("operstate", &operstate);
         match carrier {
             Some(c) => w.kv_bool("carrier", c),
@@ -1521,6 +1713,14 @@ pub fn handle_wan_interfaces_get(
             None => w.kv_null("mtu"),
         }
         w.kv_str("mac", &mac);
+        match rx_bytes {
+            Some(v) => w.kv_u64("rx_bytes", v),
+            None => w.kv_null("rx_bytes"),
+        }
+        match tx_bytes {
+            Some(v) => w.kv_u64("tx_bytes", v),
+            None => w.kv_null("tx_bytes"),
+        }
         w.end_obj();
     }
     w.end_arr();
@@ -1806,23 +2006,39 @@ pub fn handle_wireless_radios_get(
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     let radios: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-device").collect();
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-iface").collect();
+    let live_bands = crate::live_hw::fetch_live_wifi_bands(sysroot);
+    let wifi7_json = crate::live_hw::fetch_wifi7_status_json(sysroot);
 
     let mut any_degraded = false;
     let mut enabled_radios = 0usize;
     let mut ready_aps = 0usize;
 
-    let mut w = JsonWriter::with_capacity(2048);
+    let mut w = JsonWriter::with_capacity(2560);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("radios");
     for (idx, r) in radios.iter().enumerate() {
         let disabled = r.opt_bool("disabled", false);
-        let ifname = ifaces
-            .iter()
-            .find(|i| i.opt("device") == Some(r.name.as_str()))
+        let matched_iface = ifaces.iter().find(|i| {
+            i.opt("device") == Some(r.name.as_str())
+                || i.lists
+                    .get("device")
+                    .map(|l| l.iter().any(|d| d == &r.name))
+                    .unwrap_or(false)
+        });
+        let ifname = matched_iface
             .and_then(|i| i.opt("ifname").map(|s| s.to_string()))
             .unwrap_or_else(|| format!("phy{idx}-ap0"));
-        let (ap_enabled, ready_state) = probe_hostapd_ap_enabled(sysroot, &ifname, disabled);
+        let live_band = live_bands.get(idx);
+        let (mut ap_enabled, mut ready_state) = probe_hostapd_ap_enabled(sysroot, &ifname, disabled);
+        if !disabled && !ap_enabled {
+            if let Some(lb) = live_band {
+                if lb.enabled && lb.ap_state == "ENABLED" {
+                    ap_enabled = true;
+                    ready_state = "AP-ENABLED";
+                }
+            }
+        }
         if !disabled {
             enabled_radios += 1;
             if ap_enabled {
@@ -1831,10 +2047,22 @@ pub fn handle_wireless_radios_get(
                 any_degraded = true;
             }
         }
+        let cfg_channel = r.opt("channel").unwrap_or("auto");
+        let active_channel = live_band
+            .filter(|lb| lb.channel > 0)
+            .map(|lb| lb.channel.to_string())
+            .unwrap_or_else(|| cfg_channel.to_string());
+        let active_width = live_band.filter(|lb| lb.width_mhz > 0).map(|lb| lb.width_mhz);
+
         w.begin_obj();
         w.kv_str("name", &r.name);
         w.kv_str("band", r.opt("band").unwrap_or("2g"));
-        w.kv_str("channel", r.opt("channel").unwrap_or("auto"));
+        w.kv_str("channel", cfg_channel);
+        w.kv_str("active_channel", &active_channel);
+        match active_width {
+            Some(wm) => w.kv_u64("active_width_mhz", wm),
+            None => w.kv_null("active_width_mhz"),
+        }
         w.kv_str("htmode", r.opt("htmode").unwrap_or("EHT80"));
         w.kv_str("country", r.opt("country").unwrap_or("CN"));
         w.kv_str("txpower", r.opt("txpower").unwrap_or("auto"));
@@ -1843,20 +2071,32 @@ pub fn handle_wireless_radios_get(
         w.kv_bool("ap_enabled", ap_enabled);
         w.kv_str("ready_state", ready_state);
         w.kv_bool("mlo_capable", r.opt("htmode").map(|m| m.starts_with("EHT")).unwrap_or(true));
+        if let Some(lb) = live_band {
+            w.kv_u64("woe_hw_free", lb.hw_free);
+            w.kv_u64("woe_batches", lb.batches);
+        }
         w.end_obj();
     }
     w.end_arr();
 
-    let mlo_groups: BTreeSet<String> = ifaces
+    let mut mlo_groups: BTreeSet<String> = ifaces
         .iter()
         .filter_map(|i| i.opt("mld").map(|s| s.to_string()))
         .collect();
+    for i in &ifaces {
+        if i.opt_bool("mlo", false) {
+            mlo_groups.insert(i.opt("ifname").unwrap_or(&i.name).to_string());
+        }
+    }
     w.kv_bool("mlo_enabled", !mlo_groups.is_empty());
     w.key_arr("mld_groups");
     for g in &mlo_groups {
         w.val_str(g);
     }
     w.end_arr();
+    if let Some(ref w7) = wifi7_json {
+        w.kv_raw("wifi7_live", w7);
+    }
     w.kv_u64("enabled_radios", enabled_radios as u64);
     w.kv_u64("ap_enabled_count", ready_aps as u64);
 
@@ -1934,16 +2174,32 @@ pub fn handle_wireless_ssids_get(
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("phy{idx}-ap0"));
         let (ap_enabled, ready_state) = probe_hostapd_ap_enabled(sysroot, &ifname, disabled);
+        let device_str = iface
+            .opt("device")
+            .map(|s| s.to_string())
+            .or_else(|| iface.lists.get("device").map(|l| l.join(",")))
+            .unwrap_or_else(|| "radio0".to_string());
+        let mld_str = iface
+            .opt("mld")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if iface.opt_bool("mlo", false) {
+                    ifname.clone()
+                } else {
+                    String::new()
+                }
+            });
         w.begin_obj();
         w.kv_str("name", &iface.name);
-        w.kv_str("device", iface.opt("device").unwrap_or("radio0"));
+        w.kv_str("device", &device_str);
         w.kv_str("ifname", &ifname);
         w.kv_str("ssid", iface.opt("ssid").unwrap_or(""));
         w.kv_str("mode", iface.opt("mode").unwrap_or("ap"));
         w.kv_str("network", iface.opt("network").unwrap_or("lan"));
         w.kv_str("encryption", iface.opt("encryption").unwrap_or("sae-mixed"));
         w.kv_bool("has_key", iface.opt("key").map(|k| !k.is_empty()).unwrap_or(false));
-        w.kv_str("mld", iface.opt("mld").unwrap_or(""));
+        w.kv_str("mld", &mld_str);
+        w.kv_bool("mlo", iface.opt_bool("mlo", false) || !mld_str.is_empty());
         w.kv_bool("disabled", disabled);
         w.kv_bool("ap_enabled", ap_enabled);
         w.kv_str("ready_state", ready_state);

@@ -18,6 +18,7 @@ pub mod crypto;
 pub mod domains_net;
 pub mod domains_ops;
 pub mod http;
+pub mod live_hw;
 pub mod receipt;
 pub mod server;
 pub mod snapshot;

@@ -800,27 +800,30 @@ fn read_offload_summary(sysroot: Option<&Path>) -> (Option<bool>, Option<u32>, u
         sysroot,
         "/sys/devices/platform/19000000.ethernet/offload_summary",
     );
-    let Ok(text) = fs::read_to_string(path) else {
-        return (None, None, 5120);
-    };
-    let mut ready = None;
-    let mut used = None;
-    let mut cap = 5120u32;
-    for tok in text.split_ascii_whitespace() {
-        if let Some((k, v)) = tok.split_once('=') {
-            match k {
-                "ready" => ready = Some(v == "1"),
-                "zcam_used" => used = v.parse::<u32>().ok(),
-                "zcam_capacity" => {
-                    if let Ok(c) = v.parse::<u32>() {
-                        if c > 0 {
-                            cap = c;
+    if let Ok(text) = fs::read_to_string(path) {
+        let mut ready = None;
+        let mut used = None;
+        let mut cap = 5120u32;
+        for tok in text.split_ascii_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                match k {
+                    "ready" => ready = Some(v == "1"),
+                    "zcam_used" => used = v.parse::<u32>().ok(),
+                    "zcam_capacity" => {
+                        if let Ok(c) = v.parse::<u32>() {
+                            if c > 0 {
+                                cap = c;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        return (ready, used, cap);
     }
-    (ready, used, cap)
+    if let Some(live) = crate::live_hw::fetch_npu_offload_summary(sysroot) {
+        return live;
+    }
+    (None, None, 5120)
 }

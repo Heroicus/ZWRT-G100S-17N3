@@ -930,9 +930,18 @@ pub fn handle_services_dhcp_get(
         "DHCP pools, active leases & static MAC/IP bindings",
     );
 
-    let mut w = JsonWriter::with_capacity(2048);
+    let net_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
+    let lan_ip = net_uci
+        .iter()
+        .find(|s| s.stype == "interface" && s.name == "lan")
+        .and_then(|s| s.opt("ipaddr"))
+        .unwrap_or("192.168.10.1");
+    let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
+
+    let mut w = JsonWriter::with_capacity(3072);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_str("lan_ip", lan_ip);
     w.key_arr("pools");
     for p in &pools {
         w.begin_obj();
@@ -941,6 +950,8 @@ pub fn handle_services_dhcp_get(
         w.kv_str("start", p.opt("start").unwrap_or("100"));
         w.kv_str("limit", p.opt("limit").unwrap_or("150"));
         w.kv_str("leasetime", p.opt("leasetime").unwrap_or("12h"));
+        w.kv_str("dhcpv6", p.opt("dhcpv6").unwrap_or("server"));
+        w.kv_str("ra", p.opt("ra").unwrap_or("server"));
         w.kv_bool("ignore", p.opt_bool("ignore", false));
         w.end_obj();
     }
@@ -960,10 +971,15 @@ pub fn handle_services_dhcp_get(
     w.end_arr();
     w.key_arr("static_leases");
     for h in &hosts {
+        let mac = h
+            .opt("mac")
+            .or_else(|| h.lists.get("mac").and_then(|l| l.first()).map(|s| s.as_str()))
+            .unwrap_or("");
         w.begin_obj();
         w.kv_str("name", h.opt("name").unwrap_or(&h.name));
-        w.kv_str("mac", h.opt("mac").unwrap_or(""));
+        w.kv_str("mac", mac);
         w.kv_str("ip", h.opt("ip").unwrap_or(""));
+        w.kv_str("hostid", h.opt("hostid").unwrap_or(""));
         w.end_obj();
     }
     for row in &staged_hosts {
@@ -972,8 +988,20 @@ pub fn handle_services_dhcp_get(
             w.kv_str("name", &row[2]);
             w.kv_str("mac", &row[0]);
             w.kv_str("ip", &row[1]);
+            w.kv_str("hostid", "");
             w.end_obj();
         }
+    }
+    w.end_arr();
+    w.key_arr("neighbors");
+    for n in &neighbors {
+        w.begin_obj();
+        w.kv_str("ip", &n.ip);
+        w.kv_str("mac", &n.mac);
+        w.kv_str("device", &n.device);
+        w.kv_str("state", &n.state);
+        w.kv_str("family", n.family);
+        w.end_obj();
     }
     w.end_arr();
     w.key("receipt");

@@ -1320,12 +1320,15 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
         ttl_ms: 5000,
         summary: matrix.user_facing_note.clone(),
     };
-    let mut w = JsonWriter::with_capacity(1536);
+    let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     w.kv_str("board_id", &board.board_id);
     w.kv_str("compatible", &board.compatible);
     w.kv_raw("capabilities", &matrix.to_json());
     w.kv_raw("ownership", &ownership.to_json());
+    if let Some(olt_json) = crate::live_hw::fetch_fttr_olt_json(sysroot) {
+        w.kv_raw("olt_live", &olt_json);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
