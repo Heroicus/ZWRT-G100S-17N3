@@ -15,6 +15,7 @@ pub mod policy;
 pub mod topology;
 pub mod uci;
 
+pub use json_views::{build_status_json, status_json_linux};
 pub use hw_slots::{
     kbps_to_npu_bytes_per_sec, npu_bytes_per_sec_to_kbps, HwRateSlotEntry, HwRateSlotManager,
     HwSlotCounts, HwSlotState, SlotAllocationError, SlotMutationOutcome, MAX_HW_RATE_SLOTS,

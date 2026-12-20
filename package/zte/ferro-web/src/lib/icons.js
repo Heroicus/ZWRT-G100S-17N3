@@ -231,91 +231,98 @@ export function renderDeviceIconSvg(hostname, accessType, mldSta) {
   return svg;
 }
 
-function bag({ r, l }) {
-  r(9, 14, 20, 16, 4);
-  l('M14 15V13a5 5 0 0 1 10 0v2', W, 2.6);
+const shield = 'M19 6L30 10V18Q30 27 19 32Q8 27 8 18V10Z';
+
+// Apple SF Symbols-style crisp 24x24 line UI icon registry (zero external links)
+export const UI_ICONS = {
+  latency: 'M2.5 12h4l2.2-6 3.6 12 2.4-6h6.8',
+  stopwatch: 'M10 2h4M12 14l3-3M12 6a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Z',
+  down: 'M12 4v15m0 0-5.5-5.5M12 19l5.5-5.5',
+  up: 'M12 20V5m0 0-5.5 5.5M12 5l5.5 5.5',
+  clock: 'M12 7v5l3.5 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z',
+  wifi: 'M2.5 8.5a15 15 0 0 1 19 0M5.8 12.2a10 10 0 0 1 12.4 0M9.2 15.8a4.8 4.8 0 0 1 5.6 0M12 19.2h.01',
+  globe: 'M3 12h18M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 0c2.5 2.6 4 5.7 4 9s-1.5 6.4-4 9c-2.5-2.6-4-5.7-4-9s1.5-6.4 4-9Z',
+  router: 'M4.5 13h15a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6.5 16.5h.01M10 16.5h.01M14 16.5h3.5M7 13V7M17 13V7',
+  shield: 'M12 2.5 20 6v5.5c0 4.8-3.4 8.6-8 10-4.6-1.4-8-5.2-8-10V6l8-3.5Z',
+  bolt: 'M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z',
+  cpu: 'M7 7h10v10H7ZM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4',
+  thermometer: 'M14 14.8V5a2 2 0 1 0-4 0v9.8a3.5 3.5 0 1 0 4 0Z',
+  signal: 'M4 18v-2M9 18v-5M14 18v-8M19 18V7',
+  refresh: 'M20 12a8 8 0 1 1-2.3-5.7L20 8.5M20 4v4.5h-4.5',
+  check: 'M5 12.5 9.5 17 19 7.5',
+  warn: 'M12 4 2.5 20h19L12 4Zm0 6v4.5M12 17.5h.01',
+  info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 8v5M12 8h.01',
+  devices: 'M4 5h11a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 15 15H4a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 4 5Zm4.5 10v3.5M6 18.5h5M17 9.5h3a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-3a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 17 9.5Z',
+};
+const UI_ICON_ALIASES = { ping: 'latency', pulse: 'latency', rtt: 'latency', download: 'down', upload: 'up', timer: 'stopwatch' };
+
+export function renderUiIconSvg(name, size = 14, cls = '') {
+  const key = UI_ICON_ALIASES[name] || name;
+  const d = UI_ICONS[key] || UI_ICONS.info;
+  const svg = node('svg', {
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': 2,
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  });
+  if (cls) svg.setAttribute('class', cls);
+  node('path', { d }, svg);
+  return svg;
 }
 
-const shield = 'M19 6L30 10V18Q30 27 19 32Q8 27 8 18V10Z';
+// Category & system-protocol vector fallback tiles for non-consumer-app flows (all 12 sqm-npu categories covered)
 const apps = [
-  [/微信|wechat|weixin/i, '#4e8 #0b6', ({ p, c }) => {
-    p('M9 20L8 24L13 22A10 8 0 1 0 9 20');
-    for (const x of [12, 19]) c(x, 14, 1.3, '#0b6');
-    const d = 'M29 26L30 30L25 28A8 7 0 1 1 29 26';
-    p(d, '#0b6').setAttribute('transform', 'translate(-1 -1)');
-    p(d, '#eff');
-    for (const x of [21, 27]) c(x, 21, 1.2, '#0b6');
-  }],
-  [/抖音|douyin|tiktok/i, '#223 #001', ({ p }) => {
-    const d = 'M19 7h4q0 6 6 6v4q-4 0-6-2v8a8 8 0 1 1-9-8v4a4 4 0 1 0 5 4Z';
-    p(d, '#0ff').setAttribute('transform', 'translate(-1 -1)');
-    p(d, '#f15').setAttribute('transform', 'translate(1 1)');
-    p(d);
-  }],
-  [/deepseek/i, '#3bf #23d', ({ p, c, l }) => {
-    p('M5 17Q13 7 21 17Q26 22 27 16Q23 15 24 10Q28 10 29 13Q31 10 34 11Q34 16 30 17C26 33 8 30 5 17');
-    c(11, 18, 1.4, B);
-    l('M14 16q5 8 10 6', B, 1.6);
-  }],
-  [/豆包|doubao/i, '#adf #75f', ({ p, c, paint }) => {
-    c(19, 19, 13, paint('#fff #9ef #97f #fcf', true));
-    p('M7 21Q18 19 25 8Q37 25 15 30Q24 22 7 21', W, 0.6);
-    c(14, 12, 2);
-  }],
-  [/百度|baidu/i, '#58f #13d', ({ c, p }) => {
-    for (const [x, y] of [[9, 17], [15, 11], [23, 11], [29, 17]]) c(x, y, 3);
-    p('M19 16Q23 16 27 23Q30 31 19 28Q8 31 11 23Q15 16 19 16');
-    p('M19 19l1 3 3 1-3 1-1 3-1-3-3-1 3-1Z', B);
-  }],
-  [/拼多多|pinduoduo|pdd/i, '#f76 #e24', (a) => {
-    bag(a);
-    a.r(7, 13, 24, 5, 2, '#fee');
-    a.l('M19 13v17M9 19h20', '#f43', 2.5);
-  }],
-  [/淘宝|天猫|taobao|tmall/i, '#fa3 #f40', (a) => {
-    bag(a);
-    a.l('M13 21q6 9 12 0', '#f60', 2.5);
-  }],
-  [/支付宝|alipay/i, '#4cf #07e', ({ l, p }) => {
-    p(shield, W, 0.18);
-    l('M10 12H28M19 8V16M12 16H25C19 34 5 30 8 23S25 26 35 28', W, 2.6);
-  }],
-  [/小米|xiaomi|miui/i, '#f93 #f50', ({ p }) => p('M7 11h12q6 0 6 6v10h-4V17q0-2-2-2h-8v12H7ZM14 18h4v9h-4ZM28 11h4v16h-4Z')],
-  [/钉钉|dingtalk/i, '#4df #16f', ({ p }) => p('M6 7L32 12L23 22H27L15 33L18 24Q12 24 11 20L19 19Q10 19 9 15L21 16Q7 13 6 7')],
-  [/腾讯文档|tencent.?doc|docs\.qq/i, '#6cf #25e', ({ r, l, p }) => {
+  [/加速|游戏|电竞|主机联机|game/i, '#b7f #52c', pad, 1],
+  [/通话|实时音视频|语音|rtc|voip/i, '#2dc #099', ({ r }) => [6, 14, 22, 12, 18, 8].forEach((ht, i) => r(7 + 4.3 * i, 19 - ht / 2, 2.6, ht, 2)), 2],
+  [/直播|推拉流|live|rtmp/i, '#f68 #d25', ({ c, l }) => {
+    c(19, 19, 3);
+    l('M13.5 13.5a7.8 7.8 0 0 0 0 11M24.5 13.5a7.8 7.8 0 0 1 0 11M9.5 10a12.8 12.8 0 0 0 0 18M28.5 10a12.8 12.8 0 0 1 0 18', W, 2.1);
+  }, 3],
+  [/影音|视频|流媒|音乐|media/i, '#78f #43c', ({ r, p }) => {
+    r(7, 9, 24, 20, 5, W, 0.22);
+    p('M15 13L26 19L15 25Z');
+  }, 4],
+  [/社交|通讯|chat|im/i, '#4d8 #0a6', ({ p }) => {
+    p('M11 22l-2 4 4.5-1.5A8.5 7 0 1 0 11 22');
+    p('M27 25.5l1.5 3.5-4-1.2A7 5.8 0 1 1 27 25.5', '#dff');
+  }, 5],
+  [/网页|浏览|搜索|https|http|quic/i, '#4df #26e', ({ c, l }) => {
+    c(19, 19, 11, W, 0.16);
+    l('M8 19h22M19 8a11 11 0 1 0 0 22 11 11 0 0 0 0-22Zm0 0c3 3 4.6 6.8 4.6 11s-1.6 8-4.6 11c-3-3-4.6-6.8-4.6-11S16 11 19 8Z', W, 1.8);
+  }, 6],
+  [/文档|办公|协作|ssh|远程桌面/i, '#6cf #25e', ({ r, l, p }) => {
     r(8, 10, 18, 21, 3, A, 0.8);
     p('M12 7H23L30 14V28H12Z');
     p('M23 7V14H30Z', '#bef');
     l('M16 18h10M16 22h7', B);
   }, 7],
-  [/哔哩|bili|B站/i, '#f9b #e58', ({ r, l }) => {
-    r(6, 12, 26, 18, 5);
-    r(9, 15, 20, 12, 3, '#f69');
-    l('M13 7l5 5h2l5-5M13 21l2-2M23 19l2 2', W, 2.5);
-  }],
-  [/youtube/i, '#f54 #d02', ({ r, p }) => {
-    r(5, 10, 28, 18, 5);
-    p('M16 14L25 19L16 24Z', '#e12');
-  }],
-  [/apple|icloud|苹果/i, '#fff #bdf', ({ p }) => p('M12 28a6 6 0 0 1-1-12a9 9 0 0 1 17 1a5.6 5.6 0 0 1-1 11Z', '#6df #16f'), 8],
-  [/github|开发/i, '#446 #112', ({ l }) => {
-    l('M13 13l-6 6 6 6M25 13l6 6-6 6', W, 2.6);
-    l('M22 9l-6 20', A, 2.6);
-  }],
-  [/通话|实时音视频|rtc|voip/i, '#2dc #099', ({ r }) => [6, 14, 22, 12, 18, 8].forEach((ht, i) => r(7 + 4.3 * i, 19 - ht / 2, 2.6, ht, 2)), 2],
-  [/加速|游戏|电竞|game/i, '#b7f #52c', pad, 1],
-  [/ntp|系统控制/i, '#9bc #346', ({ c, l }) => {
-    c(19, 19, 12);
-    c(19, 19, 10, '#468');
-    l('M19 12v7l5 3');
-    c(19, 19, 1.6, A);
-  }, 12],
-  [/vpn|加密|隧道|tunnel/i, '#fc5 #d80', ({ p, r, l, c }) => {
+  [/云盘|云同步|nas|同步|cloud/i, '#eff #bde', ({ p }) => p('M12 28a6 6 0 0 1-1-12a9 9 0 0 1 17 1a5.6 5.6 0 0 1-1 11Z', '#5cf #16f'), 8],
+  [/高速下载|下载|更新|ftp|cdn|download/i, '#3cf #07d', ({ l }) => {
+    l('M19 9v14m0 0-5.5-5.5M19 23l5.5-5.5M9 27h20', W, 2.5);
+  }, 9],
+  [/vpn|加密组网|异地组网|代理|隧道|tunnel/i, '#fc5 #d80', ({ p, r, l, c }) => {
     p(shield);
     r(13, 17, 12, 9, 2, '#d81');
     l('M16 17v-2a3 3 0 0 1 6 0v2', '#d81');
     c(19, 21, 1.4);
   }, 10],
+  [/bt|p2p|pcdn|电驴|种子|bittorrent|ed2k/i, '#f95 #d43', ({ c, l }) => {
+    l('M13 13l12 0M13 13l6 12M25 13l-6 12', W, 2.2);
+    c(13, 13, 3.2);
+    c(25, 13, 3.2);
+    c(19, 25, 3.6);
+  }, 11],
+  [/ntp|dns|tcp|dhcp|系统控制/i, '#9bc #346', ({ c, l }) => {
+    c(19, 19, 12);
+    c(19, 19, 10, '#468');
+    l('M19 12v7l5 3');
+    c(19, 19, 1.6, A);
+  }, 12],
 ];
 
 const APP_ICON_SIZE = 38;
@@ -340,14 +347,8 @@ export function renderAppIconSvg(appName, catId) {
     return el;
   }
   const name = String(appName || '');
-  const hit = apps.find((x) => x[0].test(name)) || apps.find((x) => x[3] === Number(catId));
-  const a = tile(APP_ICON_SIZE, hit?.[1] || '#4df #35e');
-  if (hit) hit[2](a);
-  else {
-    a.c(19, 19, 12, W);
-    a.c(19, 19, 10, '#58f');
-    a.l('M19 8Q7 19 19 30M8 19H13', W, 1.5);
-    a.p('M17 12L28 19L17 26Z');
-  }
+  const hit = apps.find((x) => x[0].test(name)) || apps.find((x) => x[3] === Number(catId)) || apps[5];
+  const a = tile(APP_ICON_SIZE, hit[1]);
+  hit[2](a);
   return a.svg;
 }

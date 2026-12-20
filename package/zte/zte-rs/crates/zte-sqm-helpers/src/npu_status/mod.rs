@@ -200,6 +200,12 @@ pub fn render_status_json(st: &StatusSnapshot) -> String {
     w.into_string()
 }
 
+/// In-process status JSON collector for `ferro-apid` (avoids spawning a `zte-npu-status` child).
+pub fn status_json() -> String {
+    let st = collect_status();
+    render_status_json(&st)
+}
+
 pub fn run(cli_args: &[String]) -> i32 {
     let sub = cli_args.first().map(|s| s.as_str()).unwrap_or("status");
     let a1 = cli_args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -208,8 +214,7 @@ pub fn run(cli_args: &[String]) -> i32 {
 
     match sub {
         "status" => {
-            let st = collect_status();
-            println!("{}", render_status_json(&st));
+            println!("{}", status_json());
             0
         }
         "set-offload" => cmd_set_offload(a1),

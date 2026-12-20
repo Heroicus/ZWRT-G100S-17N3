@@ -1404,12 +1404,12 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
     w.end_obj();
 }
 
-pub fn handle_clients_list(
+pub fn build_clients_list_json(
     sysroot: Option<&Path>,
     tx_state_dir: &Path,
     hw_slots: &Mutex<HwRateSlotManager>,
     board: &BoardCapabilities,
-) -> HttpResponse {
+) -> String {
     let (clients, present) = collect_clients(sysroot, tx_state_dir, hw_slots);
     let online = clients.iter().filter(|c| c.online).count();
     let hw_limited = clients.iter().filter(|c| c.hw_slot_index.is_some()).count();
@@ -1448,7 +1448,19 @@ pub fn handle_clients_list(
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
-    HttpResponse::json(200, w.into_string())
+    w.into_string()
+}
+
+pub fn handle_clients_list(
+    sysroot: Option<&Path>,
+    tx_state_dir: &Path,
+    hw_slots: &Mutex<HwRateSlotManager>,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        build_clients_list_json(sysroot, tx_state_dir, hw_slots, board),
+    )
 }
 
 pub fn handle_client_detail(
@@ -4677,20 +4689,7 @@ pub fn probe_hostapd_ap_enabled(sysroot: Option<&Path>, ifname: &str, disabled: 
 }
 
 fn fetch_mru_status_json(sysroot: Option<&Path>) -> Option<String> {
-    if sysroot.is_some() {
-        return None;
-    }
-    let (code, stdout, _) =
-        crate::live_hw::run_cmd_capture_timeout("/usr/sbin/zte-mru", &["status"], 2000).ok()?;
-    if code != 0 {
-        return None;
-    }
-    let s = stdout.trim();
-    if s.starts_with('{') && s.ends_with('}') {
-        Some(s.to_string())
-    } else {
-        None
-    }
+    crate::live_hw::fetch_mru_status_json(sysroot)
 }
 
 fn apply_live_wireless_mru(enabled: bool) -> Result<Option<String>, String> {
@@ -4706,6 +4705,7 @@ fn apply_live_wireless_mru(enabled: bool) -> Result<Option<String>, String> {
             .unwrap_or_else(|| format!("zte-mru set {arg} exited {code}"));
         return Err(detail);
     }
+    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     if out_trim.starts_with('{') && out_trim.ends_with('}') {
         Ok(Some(out_trim.to_string()))
     } else {

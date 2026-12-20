@@ -724,6 +724,43 @@ fn supervised_laser(marker: Option<&str>, status: &Path, owner: &Path) -> bool {
     matches!(parent, Some(pid) if pid > 1 && Some(pid) == supervisor)
 }
 
+/// In-process zero-fork passive FTTR OLT status JSON collector for `ferro-apid`.
+///
+/// Mirrors `zwrt-olt status` (passive filesystem-only calibration + I2C/SPI read-only probe;
+/// never scans MTD flash, never takes the serve owner lock, and never alters laser state).
+pub fn status_json() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let linux_bus = Arc::new(LinuxSpiBus::open_default());
+    let bus: Arc<dyn Zx279201Bus> = linux_bus.clone();
+    let bwmap_keeper = gpon::BwmapKeeper::new();
+    let hal = build_hal(bus.clone(), PonFamily::Gpon, Some(bwmap_keeper.clone())).ok()?;
+    let policy = MonitoringPolicy::new(PolicyConfig::transparent(), Box::new(LinuxFttrSysfs::default()));
+    let mut engine = OltEngine::new(
+        0,
+        hal,
+        Box::new(
+            LinuxOmciTransport::new("mini-olt")
+                .with_cancel_flag(&SERVE_STOP_FLAG)
+                .with_bwmap_keeper(bwmap_keeper.clone()),
+        ),
+        policy,
+    )
+    .with_spi_bus(bus.clone())
+    .with_bwmap_keeper(bwmap_keeper);
+
+    let cal = Ux3326Calibration::load_from_filesystem_only();
+    if let Some(i2c) = LinuxUx3326I2c::discover() {
+        let xcvr = Ux3326Transceiver::new(Arc::new(i2c), cal).with_fttr_sysfs(
+            linux_bus.fttr_ctrl_path().map(Path::to_path_buf),
+            linux_bus.fttr_status_path().map(Path::to_path_buf),
+        );
+        engine = engine.with_ux3326(xcvr, Some(bus));
+    }
+    engine.execute_cli(&["status"]).ok()
+}
+
 /// 按需 CLI 主入口（0 常驻后台线程，既可供独立 `zwrt-olt` 调用也可复用为 `zte-core` 多调用子命令）。
 pub fn run_cli(args: &[String]) -> i32 {
     let args = match args.first().map(String::as_str) {

@@ -239,6 +239,14 @@ fn read_state(node: Option<&PathBuf>) -> (String, MruPolicy) {
     (running, policy)
 }
 
+/// In-process zero-fork MRU status JSON collector for `ferro-apid`.
+pub fn status_json() -> String {
+    let node = find_unique_mru_node();
+    let (running, policy) = read_state(node.as_ref());
+    let st = evaluate_mru_status(&running, policy);
+    render_mru_status_json(&st)
+}
+
 fn print_status(node: Option<&PathBuf>) {
     let (running, policy) = read_state(node);
     let st = evaluate_mru_status(&running, policy);

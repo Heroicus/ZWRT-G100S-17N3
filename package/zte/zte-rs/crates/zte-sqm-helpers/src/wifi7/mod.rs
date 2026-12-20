@@ -11,8 +11,8 @@ use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{
-    close, flock, open, signal, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT, O_RDWR, O_WRONLY, SIGHUP,
-    SIG_IGN,
+    close, flock, open, signal, LOCK_EX, LOCK_NB, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY,
+    SIGHUP, SIG_IGN,
 };
 
 use crate::common::{read_first_line, resolve_path, UmaskGuard};
@@ -53,6 +53,51 @@ fn print_reply(st: &MloState, err: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{out}");
     let _ = stdout.flush();
+}
+
+/// Thread-safe, zero-fork Wi-Fi 7 MLO status JSON collector for `ferro-apid`.
+///
+/// Strictly avoids `UmaskGuard::set` (must never mutate process-global umask across
+/// multithreaded `ferro-apid` workers). Performs a non-blocking `flock` probe on the
+/// existing lock file when present, runs read-only `ctx.prepare()`, and inspects `result`.
+pub fn status_json() -> String {
+    let mut ctx = Wifi7Context::new();
+    let state_dir = resolve_path(STATE_DIR);
+    let lock_path = state_dir.join("lock");
+
+    let mut lock_fd: c_int = -1;
+    if lock_path.exists() {
+        if let Ok(c_lock) = CString::new(lock_path.as_os_str().as_bytes()) {
+            let fd = unsafe { open(c_lock.as_ptr(), O_RDONLY | O_CLOEXEC, 0) };
+            if fd >= 0 {
+                let locked = unsafe { flock(fd, LOCK_EX | LOCK_NB) == 0 };
+                if !locked {
+                    ctx.state.pending = true;
+                }
+                lock_fd = fd;
+            }
+        }
+    }
+
+    ctx.prepare();
+    if !ctx.state.pending {
+        let res_path = state_dir.join("result");
+        if let Ok(meta) = fs::metadata(&res_path) {
+            if meta.len() > 0 {
+                if let Some(line) = read_first_line(&res_path) {
+                    ctx.state.last_error = line;
+                }
+            }
+        }
+    }
+
+    let out = render_reply_json(&ctx.state, "");
+    if lock_fd >= 0 {
+        unsafe {
+            close(lock_fd);
+        }
+    }
+    out
 }
 
 /// Execution strategy for `set-mlo` background work (`Fork` in production CLI, `Sync` in unit tests).
@@ -214,4 +259,32 @@ pub fn run_with_mode(cli_args: &[String], mode: ApplyMode) -> i32 {
         close(lock_fd);
     }
     exit_code
+}
+
+#[cfg(test)]
+mod status_json_tests {
+    use super::*;
+
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+
+    #[test]
+    fn wifi7_status_json_returns_valid_json_without_mutating_process_umask() {
+        let before = unsafe {
+            let cur = umask(0o022);
+            umask(cur);
+            cur
+        };
+        let out = status_json();
+        let after = unsafe {
+            let cur = umask(0o022);
+            umask(cur);
+            cur
+        };
+        assert_eq!(before, after, "wifi7::status_json must never alter process umask");
+        assert!(out.starts_with("{\"ok\":true,"), "{out}");
+        assert!(out.contains("\"mlo\":{"), "{out}");
+        assert!(out.ends_with('}'), "{out}");
+    }
 }

@@ -24,7 +24,7 @@ use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
 
-pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 2000;
+pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 5000;
 pub const DEFAULT_CONNTRACK_SCAN_CAP: usize = 65_536;
 pub const MAX_HW_RATE_SLOTS: u32 = SQM_MAX_HW_RATE_SLOTS as u32;
 
@@ -750,6 +750,11 @@ impl SharedSnapshotCache {
         self.inner.lock().unwrap().cache_hits
     }
 
+    pub fn invalidate(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot = None;
+    }
+
     pub fn sysroot(&self) -> Option<&Path> {
         self.sysroot.as_deref()
     }
@@ -826,4 +831,46 @@ fn read_offload_summary(sysroot: Option<&Path>) -> (Option<bool>, Option<u32>, u
         return live;
     }
     (None, None, 5120)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_cache_uses_5s_default_ttl_and_supports_invalidation() {
+        assert_eq!(DEFAULT_SNAPSHOT_TTL_MS, 5000);
+        let dir = std::env::temp_dir().join(format!("fa4_snap_ttl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.100.2 dst=1.1.1.1 sport=12345 dport=443 packets=10 bytes=1024\n",
+        )
+        .unwrap();
+
+        let cache = SharedSnapshotCache::new(
+            Some(dir.clone()),
+            DEFAULT_SNAPSHOT_TTL_MS,
+            DEFAULT_CONNTRACK_SCAN_CAP,
+        );
+        let (s1, h1) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 1);
+        assert_eq!(h1, 0);
+        assert_eq!(s1.ttl_ms, 5000);
+        // hw=0 anti-fake-green invariant preserved
+        assert_eq!(s1.conntrack.hw_offload, 0);
+        assert_eq!(s1.hw_offload_pct, Some(0.0));
+        assert_eq!(s1.offload_receipt.hw_programmed, HwProgrammed::False);
+
+        let (_s2, h2) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 1);
+        assert_eq!(h2, 1);
+
+        cache.invalidate();
+        let (_s3, _h3) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

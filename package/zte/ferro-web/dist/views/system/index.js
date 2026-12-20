@@ -35,7 +35,40 @@ const WEEKDAYS = [
 ];
 const REBOOT_CRON_MARKER = '# ferro-scheduled-reboot';
 const REBOOT_CRON_CMD = 'sleep 70 && touch /etc/banner && reboot';
+const CPU_SAFE_MAX_KHZ = 1200000;
+const DEFAULT_CPU_FREQS_KHZ = [500000, 688128, 900000, 1000000, 1100000, 1200000];
+const CPU_GOV_LABELS = {
+performance: '满速运行',
+schedutil: '自动调频',
+ondemand: '按需调频',
+powersave: '节能模式',
+conservative: '保守调频',
+userspace: '手动定频',
+};
 let savedGeneralOverride = null;
+function fmtFreqMhz(khz) {
+const n = Number(khz);
+if (!Number.isFinite(n) || n <= 0) return '--';
+return `${Math.round(n / 1000)} MHz`;
+}
+function fmtGovernorLabel(gov) {
+const g = String(gov || '').trim().toLowerCase();
+return CPU_GOV_LABELS[g] || (g || '未采集');
+}
+function pickClosestFreq(freqs, targetKhz) {
+if (!freqs.length) return targetKhz;
+if (freqs.includes(targetKhz)) return targetKhz;
+let best = freqs[0];
+let bestDiff = Math.abs(best - targetKhz);
+for (const f of freqs) {
+const d = Math.abs(f - targetKhz);
+if (d < bestDiff) {
+best = f;
+bestDiff = d;
+}
+}
+return best;
+}
 function clearNode(el) {
 while (el && el.firstChild) el.removeChild(el.firstChild);
 }
@@ -389,6 +422,201 @@ checkBtn
 );
 ctx.store.openModal('本地固件包兼容性预检', body, footer);
 }
+function renderCpuFreqCard(ctx, general, reload) {
+const cpufreq = general.cpufreq && typeof general.cpufreq === 'object' ? general.cpufreq : {};
+const safeMaxKhz = Math.min(
+CPU_SAFE_MAX_KHZ,
+Number(cpufreq.safe_max_khz || (general.cpu_opp_max_mhz || 1200) * 1000) || CPU_SAFE_MAX_KHZ
+);
+const rawFreqs = Array.isArray(cpufreq.available_freqs_khz) ? cpufreq.available_freqs_khz : [];
+const freqSet = new Set();
+for (const f of rawFreqs) {
+const n = Number(f);
+if (Number.isFinite(n) && n > 0 && n <= safeMaxKhz) freqSet.add(Math.round(n));
+}
+if (freqSet.size === 0) {
+for (const f of DEFAULT_CPU_FREQS_KHZ) {
+if (f <= safeMaxKhz) freqSet.add(f);
+}
+}
+const freqs = [...freqSet].sort((a, b) => a - b);
+const lowestFreq = freqs[0] || 500000;
+const secondLowestFreq = freqs.includes(688128) ? 688128 : (freqs[1] || lowestFreq);
+const highestFreq = freqs[freqs.length - 1] || safeMaxKhz;
+const availGovs = Array.isArray(cpufreq.available_governors)
+? cpufreq.available_governors.map((g) => String(g || '').trim().toLowerCase()).filter(Boolean)
+: [];
+const hasPowersave = availGovs.includes('powersave');
+const curKhz = Number(cpufreq.cur_freq_khz || 0) || (general.cpu_cur_mhz != null ? Number(general.cpu_cur_mhz) * 1000 : 0);
+const curGov = String(cpufreq.governor || cpufreq.saved_governor || '').trim().toLowerCase();
+const isReplay = Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
+const initMin = pickClosestFreq(freqs, Number(cpufreq.min_freq_khz || cpufreq.saved_min_khz || lowestFreq));
+const initMax = Math.max(initMin, pickClosestFreq(freqs, Number(cpufreq.max_freq_khz || cpufreq.saved_max_khz || highestFreq)));
+const ecoGov = hasPowersave ? 'powersave' : (availGovs.includes('schedutil') || !availGovs.length ? 'schedutil' : (availGovs[0] || 'schedutil'));
+const ecoMaxFreq = hasPowersave ? highestFreq : secondLowestFreq;
+const presets = [
+{ id: 'perf', gov: 'performance', label: '满速运行（推荐）', min: pickClosestFreq(freqs, 688128), max: highestFreq },
+{ id: 'auto', gov: 'schedutil', label: '自动调频', min: pickClosestFreq(freqs, 500000), max: highestFreq },
+{ id: 'eco', gov: ecoGov, label: '节能模式', min: lowestFreq, max: ecoMaxFreq },
+];
+function detectPresetId(gov, maxKhz) {
+if (gov === 'performance') return 'perf';
+if (gov === 'powersave') return 'eco';
+if (gov === 'schedutil') {
+if (!hasPowersave && Number(maxKhz) <= ecoMaxFreq) return 'eco';
+return 'auto';
+}
+return '';
+}
+let selectedGov = curGov || 'performance';
+let activePresetId = detectPresetId(curGov, initMax);
+const minSel = h(
+'select',
+{ class: 'select mono', disabled: isReplay },
+...freqs.map((f) => h('option', { value: String(f), selected: f === initMin }, fmtFreqMhz(f)))
+);
+minSel.value = String(initMin);
+const maxSel = h(
+'select',
+{ class: 'select mono', disabled: isReplay },
+...freqs.map((f) =>
+h(
+'option',
+{ value: String(f), selected: f === initMax },
+f === highestFreq ? `${fmtFreqMhz(f)}（安全上限）` : fmtFreqMhz(f)
+)
+)
+);
+maxSel.value = String(initMax);
+const segBtns = new Map();
+function syncSegmentStyles() {
+for (const [id, btn] of segBtns.entries()) {
+const active = activePresetId === id;
+btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+Object.assign(btn.style, {
+background: active ? 'var(--paper)' : 'transparent',
+color: active ? 'var(--blue)' : 'var(--ink-2)',
+fontWeight: active ? '640' : '520',
+border: active ? '1px solid var(--hl-border)' : '1px solid transparent',
+boxShadow: active ? '0 1px 4px rgba(15, 23, 42, 0.08)' : 'none',
+});
+}
+}
+minSel.addEventListener('change', () => {
+if (Number(minSel.value) > Number(maxSel.value)) maxSel.value = minSel.value;
+activePresetId = detectPresetId(selectedGov, Number(maxSel.value));
+syncSegmentStyles();
+});
+maxSel.addEventListener('change', () => {
+if (Number(maxSel.value) < Number(minSel.value)) minSel.value = maxSel.value;
+activePresetId = detectPresetId(selectedGov, Number(maxSel.value));
+syncSegmentStyles();
+});
+const segBar = h(
+'div',
+{
+role: 'group',
+'aria-label': '处理器调频快捷模式',
+style: {
+display: 'grid',
+gridTemplateColumns: 'repeat(auto-fit, minmax(118px, 1fr))',
+gap: '4px',
+padding: '4px',
+borderRadius: '12px',
+background: 'var(--soft)',
+border: '1px solid var(--line)',
+},
+},
+...presets.map((p) => {
+const btn = h('button', {
+type: 'button',
+disabled: isReplay,
+style: {
+minHeight: '36px',
+padding: '6px 10px',
+borderRadius: '9px',
+fontSize: '13px',
+lineHeight: '1.3',
+cursor: isReplay ? 'not-allowed' : 'pointer',
+transition: 'background-color 0.15s, color 0.15s, box-shadow 0.15s',
+},
+onClick: () => {
+if (isReplay) return;
+selectedGov = p.gov;
+activePresetId = p.id;
+minSel.value = String(p.min);
+maxSel.value = String(Math.max(p.min, p.max));
+syncSegmentStyles();
+},
+}, p.label);
+segBtns.set(p.id, btn);
+return btn;
+})
+);
+syncSegmentStyles();
+const errHost = h('div', null);
+const applyBtn = h('button', {
+type: 'button',
+class: 'btn btn-primary',
+disabled: isReplay,
+}, '应用处理器设置');
+applyBtn.addEventListener('click', async () => {
+if (isReplay) return;
+clearNode(errHost);
+const minKhz = Number(minSel.value);
+const maxKhz = Number(maxSel.value);
+if (!Number.isFinite(minKhz) || !Number.isFinite(maxKhz) || minKhz <= 0 || minKhz > maxKhz || maxKhz > safeMaxKhz) {
+errHost.appendChild(renderAlert('warn', '频率范围无效', `需满足 最小频率 <= 最大频率 <= ${fmtFreqMhz(safeMaxKhz)}。`));
+return;
+}
+applyBtn.disabled = true;
+applyBtn.textContent = '正在应用…';
+try {
+const res = await ctx.api.post('/api/v2/system/general', {
+action: 'set_cpufreq',
+governor: selectedGov,
+min_freq_khz: minKhz,
+max_freq_khz: maxKhz,
+});
+const appliedGov = res?.cpufreq?.governor || selectedGov;
+ctx.store.toast(`处理器调频已生效：${fmtGovernorLabel(appliedGov)} (${fmtFreqMhz(minKhz)} ~ ${fmtFreqMhz(maxKhz)})`, 'ok');
+if (reload) await reload();
+} catch (err) {
+const msg = String(err?.message || err);
+errHost.appendChild(renderAlert('danger', '应用处理器设置失败', msg));
+ctx.store.toast(`处理器调频失败：${msg}`, 'danger');
+applyBtn.disabled = false;
+applyBtn.textContent = '应用处理器设置';
+}
+});
+return renderCard(
+h('div', { class: 'spread', style: { width: '100%' } },
+h('h3', null, '处理器调频设置'),
+h('div', { class: 'row', style: { gap: '8px' } },
+renderBadge(curKhz > 0 ? 'info' : 'muted', curKhz > 0 ? `当前 ${fmtFreqMhz(curKhz)}` : '主频未采集'),
+renderBadge(curGov === 'performance' ? 'ok' : curGov ? 'info' : 'muted', fmtGovernorLabel(curGov))
+)
+),
+h('div', { class: 'stack', style: { gap: '14px' } },
+errHost,
+segBar,
+h('div', { class: 'form-grid' },
+h('div', { class: 'field' }, h('label', null, '最小频率'), minSel),
+h('div', { class: 'field' }, h('label', null, '最大频率（硬件安全上限 1200 MHz）'), maxSel)
+),
+h('div', { class: 'spread', style: { gap: '12px' } },
+h(
+'span',
+{ style: { fontSize: '12.5px', color: 'var(--muted)' } },
+isReplay
+? '只读回放模式下已锁定处理器调频修改'
+: `严格受限于 ${fmtFreqMhz(safeMaxKhz)} 硬件稳定上限，修改后点击右侧按钮立即生效`
+),
+applyBtn
+)
+)
+);
+}
 async function renderOtaTab(ctx, reload) {
 const [otaRes, genRes] = await Promise.all([
 ctx.api.get('/api/v2/system/ota'),
@@ -425,6 +653,7 @@ mem_available_kib: genRes?.mem_available_kib,
 cpu_opp_max_mhz: genRes?.cpu_opp_max_mhz || 1200,
 cpu_cur_mhz: genRes?.cpu_cur_mhz,
 soc_temp_millic: genRes?.soc_temp_millic,
+cpufreq: genRes?.cpufreq || null,
 heyang_nand_read_only_guard: Boolean(genRes?.heyang_nand_read_only_guard || ota.heyang_read_only_guard),
 ...(overlay || {}),
 };
@@ -586,7 +815,8 @@ h('dt', null, '升级通道'), h('dd', null, '本地签名固件刷写（sysupgr
 )
 )
 );
-return h('div', { class: 'stack' }, heroCard, stats, h('div', { class: 'grid-2' }, deviceCard, partitionCard));
+const cpufreqCard = renderCpuFreqCard(ctx, general, reload);
+return h('div', { class: 'stack' }, heroCard, stats, cpufreqCard, h('div', { class: 'grid-2' }, deviceCard, partitionCard));
 }
 async function renderServicesTab(ctx, reload, stateRef) {
 const data = await ctx.api.get('/api/v2/system/services');

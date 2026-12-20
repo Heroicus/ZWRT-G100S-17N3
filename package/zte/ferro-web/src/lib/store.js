@@ -48,6 +48,7 @@ export function createStore(initial = {}) {
     health: null,
     capabilities: null,
     overview: null,
+    clients: null,
     txStatus: null,
     recentEvents: [],
     drawer: { open: false, title: '', subtitle: '', content: null, onClose: null },

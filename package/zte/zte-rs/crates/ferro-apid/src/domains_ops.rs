@@ -3103,6 +3103,152 @@ fn parse_meminfo_map(sysroot: Option<&Path>) -> BTreeMap<String, u64> {
     map
 }
 
+const CPUFREQ_SAFE_MAX_KHZ: u64 = 1_200_000;
+const CPUFREQ_ALLOWED_GOVERNORS: [&str; 6] = [
+    "performance",
+    "schedutil",
+    "ondemand",
+    "powersave",
+    "conservative",
+    "userspace",
+];
+
+#[derive(Clone, Debug)]
+struct CpufreqSnapshot {
+    governor: String,
+    cur_freq_khz: Option<u64>,
+    min_freq_khz: Option<u64>,
+    max_freq_khz: Option<u64>,
+    safe_max_khz: u64,
+    available_governors: Vec<String>,
+    available_freqs_khz: Vec<u64>,
+    saved_governor: String,
+    saved_min_khz: Option<u64>,
+    saved_max_khz: Option<u64>,
+}
+
+fn read_cpufreq_sysfs(sysroot: Option<&Path>, leaf: &str) -> Option<String> {
+    let p_cpu0 = resolve_in_sysroot(
+        sysroot,
+        &format!("/sys/devices/system/cpu/cpu0/cpufreq/{leaf}"),
+    );
+    if let Some(v) = read_sys_str(&p_cpu0) {
+        return Some(v);
+    }
+    let p_pol0 = resolve_in_sysroot(
+        sysroot,
+        &format!("/sys/devices/system/cpu/cpufreq/policy0/{leaf}"),
+    );
+    read_sys_str(&p_pol0)
+}
+
+fn read_cpufreq_snapshot(sysroot: Option<&Path>) -> CpufreqSnapshot {
+    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/cpufreq"));
+    let sec = uci
+        .iter()
+        .find(|s| s.stype == "cpufreq" || s.stype == "settings")
+        .or_else(|| uci.first());
+    let saved_governor = sec
+        .and_then(|s| s.opt("governor"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let saved_min_khz = sec
+        .and_then(|s| s.opt("minfreq"))
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let saved_max_khz = sec
+        .and_then(|s| s.opt("maxfreq"))
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
+    let governor = read_cpufreq_sysfs(sysroot, "scaling_governor")
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!saved_governor.is_empty()).then_some(saved_governor.clone()))
+        .unwrap_or_else(|| "performance".to_string());
+    let cur_freq_khz =
+        read_cpufreq_sysfs(sysroot, "scaling_cur_freq").and_then(|v| v.parse::<u64>().ok());
+    let min_freq_khz = read_cpufreq_sysfs(sysroot, "scaling_min_freq")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(saved_min_khz);
+    let max_freq_khz = read_cpufreq_sysfs(sysroot, "scaling_max_freq")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(saved_max_khz);
+
+    let mut available_governors: Vec<String> = Vec::new();
+    if let Some(raw) = read_cpufreq_sysfs(sysroot, "scaling_available_governors") {
+        for tok in raw.split_ascii_whitespace() {
+            if CPUFREQ_ALLOWED_GOVERNORS.contains(&tok)
+                && !available_governors.iter().any(|g| g == tok)
+            {
+                available_governors.push(tok.to_string());
+            }
+        }
+    }
+
+    let mut available_freqs_khz: Vec<u64> = Vec::new();
+    if let Some(raw) = read_cpufreq_sysfs(sysroot, "scaling_available_frequencies") {
+        for tok in raw.split_ascii_whitespace() {
+            if let Ok(khz) = tok.parse::<u64>() {
+                if khz > 0 && khz <= CPUFREQ_SAFE_MAX_KHZ {
+                    available_freqs_khz.push(khz);
+                }
+            }
+        }
+        available_freqs_khz.sort_unstable();
+        available_freqs_khz.dedup();
+    }
+
+    CpufreqSnapshot {
+        governor,
+        cur_freq_khz,
+        min_freq_khz,
+        max_freq_khz,
+        safe_max_khz: CPUFREQ_SAFE_MAX_KHZ,
+        available_governors,
+        available_freqs_khz,
+        saved_governor,
+        saved_min_khz,
+        saved_max_khz,
+    }
+}
+
+fn write_cpufreq_json(w: &mut JsonWriter, cf: &CpufreqSnapshot) {
+    w.begin_obj();
+    w.kv_str("governor", &cf.governor);
+    match cf.cur_freq_khz {
+        Some(v) => w.kv_u64("cur_freq_khz", v),
+        None => w.kv_null("cur_freq_khz"),
+    }
+    match cf.min_freq_khz {
+        Some(v) => w.kv_u64("min_freq_khz", v),
+        None => w.kv_null("min_freq_khz"),
+    }
+    match cf.max_freq_khz {
+        Some(v) => w.kv_u64("max_freq_khz", v),
+        None => w.kv_null("max_freq_khz"),
+    }
+    w.kv_u64("safe_max_khz", cf.safe_max_khz);
+    w.key_arr("available_governors");
+    for g in &cf.available_governors {
+        w.val_str(g);
+    }
+    w.end_arr();
+    w.key_arr("available_freqs_khz");
+    for &f in &cf.available_freqs_khz {
+        w.val_u64(f);
+    }
+    w.end_arr();
+    w.kv_str("saved_governor", &cf.saved_governor);
+    match cf.saved_min_khz {
+        Some(v) => w.kv_u64("saved_min_khz", v),
+        None => w.kv_null("saved_min_khz"),
+    }
+    match cf.saved_max_khz {
+        Some(v) => w.kv_u64("saved_max_khz", v),
+        None => w.kv_null("saved_max_khz"),
+    }
+    w.end_obj();
+}
+
 pub fn handle_system_general_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -3118,11 +3264,8 @@ pub fn handle_system_general_get(
         .unwrap_or(0);
     let loadavg = read_sys_str(&resolve_in_sysroot(sysroot, "/proc/loadavg")).unwrap_or_default();
     let mem = parse_meminfo_map(sysroot);
-    let cur_khz = read_sys_str(&resolve_in_sysroot(
-        sysroot,
-        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
-    ))
-    .and_then(|v| v.parse::<u64>().ok());
+    let cpufreq = read_cpufreq_snapshot(sysroot);
+    let cur_khz = cpufreq.cur_freq_khz;
     let temp_mc = read_sys_str(&resolve_in_sysroot(
         sysroot,
         "/sys/class/thermal/thermal_zone0/temp",
@@ -3136,7 +3279,7 @@ pub fn handle_system_general_get(
         "system hostname, timezone, uptime, memory, thermal & 1200 MHz CPU OPP ceiling",
     );
 
-    let mut w = JsonWriter::with_capacity(1024);
+    let mut w = JsonWriter::with_capacity(1280);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("hostname", sys_sec.and_then(|s| s.opt("hostname")).unwrap_or("FerroOS"));
@@ -3151,11 +3294,204 @@ pub fn handle_system_general_get(
         Some(k) => w.kv_u64("cpu_cur_mhz", k / 1000),
         None => w.kv_null("cpu_cur_mhz"),
     }
+    w.key("cpufreq");
+    write_cpufreq_json(&mut w, &cpufreq);
     match temp_mc {
         Some(t) => w.kv_i64("soc_temp_millic", t),
         None => w.kv_null("soc_temp_millic"),
     }
     w.kv_bool("heyang_nand_read_only_guard", board.nand_read_only_guard);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+fn handle_system_set_cpufreq(
+    body: &str,
+    tx_state_dir: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let governor = extract_json_string(body, "governor")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !CPUFREQ_ALLOWED_GOVERNORS.contains(&governor.as_str()) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "governor must be one of performance, schedutil, ondemand, powersave, conservative, userspace",
+            request_id,
+        );
+    }
+
+    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let current = if live {
+        Some(read_cpufreq_snapshot(None))
+    } else {
+        None
+    };
+
+    if let Some(ref cur) = current {
+        if !cur.available_governors.is_empty()
+            && !cur.available_governors.iter().any(|g| g == &governor)
+        {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                &format!(
+                    "governor '{governor}' is not supported by kernel (available: {})",
+                    cur.available_governors.join(", ")
+                ),
+                request_id,
+            );
+        }
+    }
+
+    let min_khz = extract_json_u64_flex(body, "min_freq_khz")
+        .or_else(|| current.as_ref().and_then(|c| c.min_freq_khz))
+        .unwrap_or(500_000);
+    let max_khz = extract_json_u64_flex(body, "max_freq_khz")
+        .or_else(|| current.as_ref().and_then(|c| c.max_freq_khz))
+        .unwrap_or(CPUFREQ_SAFE_MAX_KHZ);
+
+    if min_khz == 0 || max_khz == 0 {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "min_freq_khz and max_freq_khz must be positive integers",
+            request_id,
+        );
+    }
+    if min_khz > CPUFREQ_SAFE_MAX_KHZ || max_khz > CPUFREQ_SAFE_MAX_KHZ {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "frequency exceeds 1200 MHz (1200000 kHz) hardware OPP safety ceiling",
+            request_id,
+        );
+    }
+    if min_khz > max_khz {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "min_freq_khz must be less than or equal to max_freq_khz",
+            request_id,
+        );
+    }
+    if let Some(ref cur) = current {
+        if !cur.available_freqs_khz.is_empty() {
+            if !cur.available_freqs_khz.contains(&min_khz) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("min_freq_khz {min_khz} is not an available kernel frequency step"),
+                    request_id,
+                );
+            }
+            if !cur.available_freqs_khz.contains(&max_khz) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("max_freq_khz {max_khz} is not an available kernel frequency step"),
+                    request_id,
+                );
+            }
+        }
+    }
+
+    let after = if live {
+        let apply = (|| -> Result<(), String> {
+            let sec_ref = find_live_uci_section_ref("cpufreq", "cpufreq", |_| true)
+                .or_else(|| find_live_uci_section_ref("cpufreq", "settings", |_| true))
+                .or_else(|| {
+                    let secs = parse_uci_file(Path::new("/etc/config/cpufreq"));
+                    secs.first().map(|s| {
+                        if !s.name.is_empty() && !s.name.starts_with('@') {
+                            format!("cpufreq.{}", s.name)
+                        } else {
+                            format!("cpufreq.@{}[0]", s.stype)
+                        }
+                    })
+                })
+                .map(Ok)
+                .unwrap_or_else(|| uci_add_section("cpufreq", "cpufreq"))?;
+
+            uci_set(&format!("{sec_ref}.governor"), &governor)?;
+            uci_set(&format!("{sec_ref}.minfreq"), &min_khz.to_string())?;
+            uci_set(&format!("{sec_ref}.maxfreq"), &max_khz.to_string())?;
+            uci_set(&format!("{sec_ref}.ferro40_gov_migrated"), "1")?;
+            if governor == "userspace" {
+                uci_set(&format!("{sec_ref}.speed"), &max_khz.to_string())?;
+            }
+            run_uci_cmd(&["commit", "cpufreq"])?;
+
+            if Path::new("/etc/init.d/cpufreq").exists() {
+                let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                    "/etc/init.d/cpufreq",
+                    &["restart"],
+                    4000,
+                )?;
+                if code != 0 {
+                    let msg = stderr.trim();
+                    return Err(if msg.is_empty() {
+                        format!("/etc/init.d/cpufreq restart exited with code {code}")
+                    } else {
+                        format!("/etc/init.d/cpufreq restart failed: {msg}")
+                    });
+                }
+            }
+            crate::live_hw::invalidate_all_live_caches();
+            Ok(())
+        })();
+        if let Err(e) = apply {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        read_cpufreq_snapshot(None)
+    } else {
+        let path = tx_state_dir.join("cpufreq.tsv");
+        let mut map = load_tsv_map(&path);
+        map.insert("governor".to_string(), governor.clone());
+        map.insert("minfreq".to_string(), min_khz.to_string());
+        map.insert("maxfreq".to_string(), max_khz.to_string());
+        map.insert("ferro40_gov_migrated".to_string(), "1".to_string());
+        if let Err(e) = save_tsv_map(&path, &map) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        CpufreqSnapshot {
+            governor: governor.clone(),
+            cur_freq_khz: Some(max_khz),
+            min_freq_khz: Some(min_khz),
+            max_freq_khz: Some(max_khz),
+            safe_max_khz: CPUFREQ_SAFE_MAX_KHZ,
+            available_governors: vec![
+                "userspace".to_string(),
+                "performance".to_string(),
+                "schedutil".to_string(),
+            ],
+            available_freqs_khz: vec![500_000, 688_128, 900_000, 1_000_000, 1_100_000, 1_200_000],
+            saved_governor: governor,
+            saved_min_khz: Some(min_khz),
+            saved_max_khz: Some(max_khz),
+        }
+    };
+
+    let receipt = build_write_receipt(
+        board,
+        if live {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::NotApplicable
+        },
+        "CPU governor and 1200 MHz OPP ceiling policy applied",
+    );
+    let mut w = JsonWriter::with_capacity(768);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("saved", true);
+    w.kv_bool("applied_live", live);
+    w.key("cpufreq");
+    write_cpufreq_json(&mut w, &after);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -3169,6 +3505,9 @@ pub fn handle_system_general_post(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
+    if extract_json_string(body, "action").as_deref() == Some("set_cpufreq") {
+        return handle_system_set_cpufreq(body, tx_state_dir, board, request_id);
+    }
     let hostname = extract_json_string(body, "hostname");
     let timezone = extract_json_string(body, "timezone");
     let zonename = extract_json_string(body, "zonename");
@@ -4023,6 +4362,112 @@ mod tests {
             "req-15",
         );
         assert_eq!(reset_ok.status, 202);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_general_cpufreq_get_and_post_enforce_1200mhz_ceiling() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_cpufreq_test_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let sysroot = dir.join("sysroot");
+        let state = dir.join("state");
+        let cf_sys = sysroot.join("sys/devices/system/cpu/cpu0/cpufreq");
+        fs::create_dir_all(&cf_sys).unwrap();
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        fs::write(cf_sys.join("scaling_governor"), "performance\n").unwrap();
+        fs::write(cf_sys.join("scaling_cur_freq"), "1200000\n").unwrap();
+        fs::write(cf_sys.join("scaling_min_freq"), "688128\n").unwrap();
+        fs::write(cf_sys.join("scaling_max_freq"), "1200000\n").unwrap();
+        fs::write(
+            cf_sys.join("scaling_available_governors"),
+            "userspace performance schedutil\n",
+        )
+        .unwrap();
+        // Deliberately include 1300000 and 1500000 to verify strict <= 1200000 filter
+        fs::write(
+            cf_sys.join("scaling_available_frequencies"),
+            "500000 688128 900000 1000000 1100000 1200000 1300000 1500000\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'performance'\n\toption minfreq '688128'\n\toption maxfreq '1200000'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::detect(Some(&sysroot));
+        let get_resp = handle_system_general_get(Some(&sysroot), &board);
+        assert_eq!(get_resp.status, 200);
+        let get_body = resp_body(&get_resp);
+        assert!(get_body.contains(r#""safe_max_khz":1200000"#), "{get_body}");
+        assert!(get_body.contains(r#""governor":"performance""#), "{get_body}");
+        assert!(get_body.contains(r#""cur_freq_khz":1200000"#), "{get_body}");
+        assert!(
+            get_body.contains(r#""available_freqs_khz":[500000,688128,900000,1000000,1100000,1200000]"#),
+            "{get_body}"
+        );
+        assert!(!get_body.contains("1300000"), "must filter >1200MHz: {get_body}");
+        assert!(!get_body.contains("1500000"), "must filter >1200MHz: {get_body}");
+
+        // Over 1200 MHz ceiling MUST fail with 400
+        let over_max = handle_system_general_post(
+            &make_post(
+                "/api/v2/system/general",
+                r#"{"action":"set_cpufreq","governor":"performance","min_freq_khz":688128,"max_freq_khz":1300000}"#,
+            ),
+            &state,
+            &board,
+            "cf-1",
+        );
+        assert_eq!(over_max.status, 400);
+        assert!(resp_body(&over_max).contains("1200 MHz"));
+
+        // min > max MUST fail with 400
+        let bad_range = handle_system_general_post(
+            &make_post(
+                "/api/v2/system/general",
+                r#"{"action":"set_cpufreq","governor":"schedutil","min_freq_khz":1100000,"max_freq_khz":900000}"#,
+            ),
+            &state,
+            &board,
+            "cf-2",
+        );
+        assert_eq!(bad_range.status, 400);
+
+        // Unknown governor MUST fail with 400
+        let bad_gov = handle_system_general_post(
+            &make_post(
+                "/api/v2/system/general",
+                r#"{"action":"set_cpufreq","governor":"turbo","min_freq_khz":500000,"max_freq_khz":1200000}"#,
+            ),
+            &state,
+            &board,
+            "cf-3",
+        );
+        assert_eq!(bad_gov.status, 400);
+
+        // Valid request MUST succeed and return updated cpufreq snapshot
+        let ok_resp = handle_system_general_post(
+            &make_post(
+                "/api/v2/system/general",
+                r#"{"action":"set_cpufreq","governor":"schedutil","min_freq_khz":500000,"max_freq_khz":1200000}"#,
+            ),
+            &state,
+            &board,
+            "cf-4",
+        );
+        assert_eq!(ok_resp.status, 200);
+        let ok_body = resp_body(&ok_resp);
+        assert!(ok_body.contains(r#""saved":true"#), "{ok_body}");
+        assert!(ok_body.contains(r#""governor":"schedutil""#), "{ok_body}");
+        assert!(ok_body.contains(r#""min_freq_khz":500000"#), "{ok_body}");
+        assert!(ok_body.contains(r#""max_freq_khz":1200000"#), "{ok_body}");
 
         let _ = fs::remove_dir_all(&dir);
     }

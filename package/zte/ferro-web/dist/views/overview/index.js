@@ -51,16 +51,6 @@ desc: '降低轻载突发整形开销，保持平稳温和运行',
 payload: { enabled: true, profile: 'eco', aql_mode: 'balanced', tcp_cc: 'bbr' },
 },
 ];
-const QUEUE_META = [
-{ short: 'Q0 控流', name: 'Q0 严格控制 / 语音', tone: 'danger' },
-{ short: 'Q1 电竞', name: 'Q1 实时游戏加速', tone: 'info' },
-{ short: 'Q2 交互', name: 'Q2 网页交互 / DNS', tone: 'info' },
-{ short: 'Q3 音视', name: 'Q3 音视频通话', tone: 'ok' },
-{ short: 'Q4 默认', name: 'Q4 默认均衡', tone: 'muted' },
-{ short: 'Q5 影音', name: 'Q5 流媒体影音', tone: 'ok' },
-{ short: 'Q6 下载', name: 'Q6 常规下载', tone: 'warn' },
-{ short: 'Q7 后台', name: 'Q7 后台传输 / P2P', tone: 'muted' },
-];
 const DEFAULT_PORTS = [
 { name: 'pon', cap: '10G/2.5G', up: false, speed: 0 },
 { name: 'lan1', cap: '2.5G', up: false, speed: 0 },
@@ -89,11 +79,6 @@ if (!tsSec) return '';
 const d = new Date(Number(tsSec) * 1000);
 if (Number.isNaN(d.getTime())) return '';
 return d.toTimeString().slice(0, 8);
-}
-function fmtCount(n) {
-const v = Number(n || 0);
-if (v >= 10000) return `${(v / 10000).toFixed(1)} 万`;
-return String(Math.round(v));
 }
 function kvRow(label, value, mono = false) {
 return [
@@ -455,48 +440,116 @@ opacity: num != null ? '0.85' : '0.45',
 })
 );
 }
-function aggregateActiveApps(ov) {
-const raw = Array.isArray(ov?.sqm_live?.app_hits) ? ov.sqm_live.app_hits : [];
-const byName = new Map();
-for (const item of raw) {
-const full = String(item?.name || '').trim();
-if (!full) continue;
+function splitAppName(rawName, explicitAppName) {
+const full = String(rawName || '').trim();
+const explicit = String(explicitAppName || '').trim();
 let catName = '';
-let appName = full;
+let appName = explicit || full;
 const sepIdx = full.indexOf(' · ');
 if (sepIdx > 0) {
 catName = full.slice(0, sepIdx).trim();
-appName = full.slice(sepIdx + 3).trim() || full;
+if (!explicit) appName = full.slice(sepIdx + 3).trim() || full;
 }
-const hits = Number(item.hits || 0);
-const queue = Math.max(0, Math.min(7, Number(item.queue ?? 4)));
-const catId = Number(item.cat_id || 0);
-const kind = String(item.kind || 'sni');
+return { appName: appName.trim(), catName: catName || '网络应用' };
+}
+function normalizeAppDevices(rawDevices) {
+if (!Array.isArray(rawDevices)) return [];
+const out = [];
+for (const d of rawDevices) {
+if (!d || typeof d !== 'object') continue;
+const name = String(d.name || d.hostname || d.ip || d.mac || '').trim();
+if (!name) continue;
+out.push({
+name,
+ip: String(d.ip || '').trim(),
+mac: String(d.mac || '').trim(),
+bytes: Math.max(0, Number(d.bytes || 0)),
+hits: Math.max(0, Number(d.hits || 0)),
+activeSec: Math.max(0, Number(d.active_sec || 0)),
+});
+}
+return out;
+}
+function aggregateActiveApps(ov) {
+const rich = Array.isArray(ov?.sqm_live?.active_apps) ? ov.sqm_live.active_apps : [];
+if (rich.length > 0) {
+const out = [];
+for (const item of rich) {
+const { appName, catName } = splitAppName(item?.name, item?.app_name);
+if (!appName) continue;
+const devices = normalizeAppDevices(item?.devices);
+const deviceCount = item?.device_count != null ? Math.max(0, Number(item.device_count)) : devices.length;
+const primaryDevice = String(item?.primary_device || devices[0]?.name || '').trim();
+out.push({
+name: appName,
+catName,
+catId: Number(item?.cat_id || 0),
+appId: Number(item?.app_id || 0),
+hits: Math.max(0, Number(item?.hits || 0)),
+bytes: Math.max(0, Number(item?.bytes || 0)),
+activeSec: Math.max(0, Number(item?.active_sec || 0)),
+primaryDevice,
+deviceCount,
+devices,
+});
+}
+return out.slice(0, 12);
+}
+const raw = Array.isArray(ov?.sqm_live?.app_hits) ? ov.sqm_live.app_hits : [];
+const byName = new Map();
+for (const item of raw) {
+const { appName, catName } = splitAppName(item?.name, item?.app_name);
+if (!appName) continue;
+const hits = Math.max(0, Number(item?.hits || 0));
+const bytes = Math.max(0, Number(item?.bytes || 0));
+const catId = Number(item?.cat_id || 0);
+const devices = normalizeAppDevices(item?.devices);
 const prev = byName.get(appName);
 if (prev) {
 prev.hits += hits;
-prev.queue = Math.min(prev.queue, queue);
+prev.bytes += bytes;
 if (!prev.catId && catId) prev.catId = catId;
-if (!prev.catName && catName) prev.catName = catName;
-prev.kinds.add(kind);
+if (prev.catName === '网络应用' && catName !== '网络应用') prev.catName = catName;
 } else {
+const deviceCount = item?.device_count != null ? Math.max(0, Number(item.device_count)) : devices.length;
+const primaryDevice = String(item?.primary_device || devices[0]?.name || '').trim();
 byName.set(appName, {
 name: appName,
-catName: catName || '网络应用',
+catName,
 catId,
-appId: Number(item.app_id || 0),
-queue,
+appId: Number(item?.app_id || 0),
 hits,
-kinds: new Set([kind]),
+bytes,
+activeSec: Math.max(0, Number(item?.active_sec || 0)),
+primaryDevice,
+deviceCount,
+devices,
 });
 }
 }
-return [...byName.values()].sort((a, b) => b.hits - a.hits).slice(0, 12);
+return [...byName.values()].sort((a, b) => (b.bytes - a.bytes) || (b.hits - a.hits)).slice(0, 12);
 }
-function kindLabel(kind) {
-if (kind === 'hw_dpi') return '硬件流识别';
-if (kind === 'sig') return '特征签名';
-return '域名特征';
+function formatAppDeviceLabel(app) {
+if (!app || app.deviceCount <= 0 || !app.primaryDevice) return '本机网关';
+if (app.deviceCount === 1) return app.primaryDevice;
+return `${app.primaryDevice} 等 ${app.deviceCount} 台`;
+}
+function formatAppTooltip(app) {
+if (!app || app.deviceCount <= 0) return `${app?.name || '应用'} · 本机网关`;
+const names = (app.devices || []).map((d) => d.name || d.ip).filter(Boolean);
+if (names.length > 1) return `${app.name} · 使用设备（${app.deviceCount} 台）：${names.join('、')}`;
+return `${app.name} · ${names[0] || app.primaryDevice}`;
+}
+function pingPulseSvg() {
+return sEl(
+'svg',
+{
+viewBox: '0 0 16 16',
+style:
+'width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;display:block',
+},
+sEl('path', { d: 'M1.5 8.5h2.7l1.7-4.5 2.4 8 1.9-3.5h4.3' })
+);
 }
 function portDisplayName(name) {
 if (name === 'pon') return '上联 XG-PON';
@@ -870,10 +923,41 @@ h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal(
 );
 }
 function openAppModal(ctx, app) {
-const qm = QUEUE_META[app.queue] || QUEUE_META[4];
-const methods = [...app.kinds].map(kindLabel).join(' / ');
+const devs = Array.isArray(app.devices) ? app.devices : [];
+const devSummary = app.deviceCount > 0 ? `${app.deviceCount} 台活跃设备` : '本机网关';
+const subTxt = `${app.catName} · ${devSummary}${app.bytes > 0 ? ` · ${fmtBytes(app.bytes)}` : ''}`;
+const devSection = devs.length
+? h(
+'div',
+{ class: 'app-dev-list' },
+...devs.map((d) =>
+h(
+'div',
+{ class: 'app-dev-row' },
+h(
+'div',
+{ class: 'adr-main' },
+renderDeviceIconSvg(d.name, 'wifi', false),
+h(
+'div',
+{ style: { minWidth: 0 } },
+h('div', { class: 'adr-name' }, d.name),
+d.ip || d.mac
+? h('div', { class: 'adr-sub mono' }, [d.ip, d.mac].filter(Boolean).join(' · '))
+: null
+)
+),
+h('span', { class: 'adr-stat mono' }, d.bytes > 0 ? fmtBytes(d.bytes) : '活跃中')
+)
+)
+)
+: h(
+'div',
+{ class: 'empty-box' },
+'当前由本机网关发起或暂未归属到具体局域网终端'
+);
 ctx.store.openModal(
-`活跃应用详情 · ${app.name}`,
+`活跃应用 · ${app.name}`,
 h(
 'div',
 { class: 'stack' },
@@ -885,17 +969,10 @@ h(
 'div',
 null,
 h('div', { style: { fontSize: '16px', fontWeight: 700 } }, app.name),
-h('div', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, `${app.catName} · 累计命中 ${fmtCount(app.hits)} 次`)
-),
-renderBadge(qm.tone, qm.short)
-),
-h(
-'dl',
-{ class: 'kv-list' },
-...kvRow('当前调度队列', qm.name),
-...kvRow('识别方式', methods || '硬件流识别'),
-...kvRow('累计命中次数', `${app.hits} 次`, true)
+h('div', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, subTxt)
 )
+),
+devSection
 ),
 h(
 'div',
@@ -910,19 +987,7 @@ ctx.store.closeModal();
 ctx.store.navigate('traffic/apps');
 },
 },
-'应用限速与优先级 →'
-),
-h(
-'button',
-{
-type: 'button',
-class: 'btn',
-onClick: () => {
-ctx.store.closeModal();
-ctx.store.navigate('traffic/qos');
-},
-},
-'智能 QoS →'
+'应用流控管理 →'
 ),
 h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
 )
@@ -1299,7 +1364,7 @@ h('div', { class: 'sk-num' }, up.val, h('span', { class: 'sk-unit' }, up.unit))
 h(
 'div',
 { class: 'speed-kpi is-ping' },
-h('div', { class: 'sk-head' }, h('span', { class: 'sk-arrow' }, '•'), '延迟'),
+h('div', { class: 'sk-head' }, h('span', { class: 'sk-arrow' }, pingPulseSvg()), '延迟'),
 h('div', { class: 'sk-num' }, wan.rtt_ms != null ? Number(wan.rtt_ms).toFixed(1) : '--', h('span', { class: 'sk-unit' }, 'ms'))
 )
 ),
@@ -1531,23 +1596,22 @@ const body = apps.length
 ? h(
 'div',
 { class: 'apps-wall' },
-...apps.map((app) => {
-const qm = QUEUE_META[app.queue] || QUEUE_META[4];
-return h(
+...apps.map((app) =>
+h(
 'button',
 {
 type: 'button',
 class: 'app-tile',
+title: formatAppTooltip(app),
 onClick: () => openAppModal(ctx, app),
 },
 renderAppIconSvg(app.name, app.catId),
 h('b', null, app.name),
-h('small', { class: 'mono' }, `命中 ${fmtCount(app.hits)}`),
-renderBadge(qm.tone, qm.short)
-);
-})
+h('span', { class: `app-dev${app.deviceCount <= 0 ? ' is-gw' : ''}` }, formatAppDeviceLabel(app))
 )
-: h('div', { class: 'empty-box' }, '当前暂无活跃应用命中记录，有业务流量通过智能流控引擎后将自动展示');
+)
+)
+: h('div', { class: 'empty-box' }, '当前暂无活跃应用记录，有业务流量经过路由器后将自动展示');
 return renderCard(
 h(
 'div',
@@ -1929,7 +1993,13 @@ const radarState = {
 loading: !cachedRadar,
 targets: cachedRadar || [],
 };
-let clientRows = Array.isArray(ov?.home?.clients?.list) ? ov.home.clients.list : [];
+const initStoreClients = ctx.store.getState().clients;
+let clientRows = Array.isArray(initStoreClients)
+? initStoreClients
+: Array.isArray(ov?.home?.clients?.list)
+? ov.home.clients.list
+: [];
+let lastPaintedClients = null;
 let fttrState = cachedFttr;
 let latestOverview = ov;
 const scenarioInlineSlot = h('div', { style: { display: 'inline-flex' } });
@@ -1989,6 +2059,7 @@ renderRadarCardBody(radarState)
 );
 }
 function paintClients() {
+lastPaintedClients = clientRows;
 clearEl(clientsSlot);
 const onlineCnt = clientRows.filter((c) => c && c.online !== false).length;
 clientsSlot.appendChild(
@@ -2049,7 +2120,8 @@ const res = await ctx.api.get('/api/v2/clients/list');
 if (typeof document === 'undefined') return;
 if (Array.isArray(res?.clients)) {
 clientRows = res.clients;
-paintClients();
+ctx.store.setState({ clients: res.clients });
+if (lastPaintedClients !== clientRows) paintClients();
 }
 } catch (_) {}
 }
@@ -2097,27 +2169,45 @@ content.appendChild(grid);
 if (typeof window !== 'undefined') {
 fetchActiveScenario();
 fetchRadar(false);
-fetchClients();
+if (!Array.isArray(initStoreClients)) fetchClients();
 fetchFttr();
-if (typeof setInterval !== 'undefined') {
-let tick = 0;
-const timer = setInterval(async () => {
-if (!wrap.isConnected) {
-clearInterval(timer);
+if (typeof ctx.store?.subscribe === 'function') {
+let wasConnected = Boolean(wrap.isConnected);
+let unsubStore = null;
+const detach = () => {
+if (unsubStore) {
+unsubStore();
+unsubStore = null;
+}
+};
+unsubStore = ctx.store.subscribe((st, changed) => {
+const leftRoute =
+st.route && (st.route.domain !== 'overview' || (st.route.subRoute && st.route.subRoute !== 'overview'));
+const loggedOut = Boolean(st.auth?.checked && st.auth?.authenticated === false);
+if (wrap.isConnected) {
+wasConnected = true;
+} else if (wasConnected) {
+detach();
+return;
+} else if (leftRoute || loggedOut) {
+detach();
+return;
+} else {
 return;
 }
-tick += 1;
-try {
-const fresh = await ctx.api.get('/api/v2/overview');
-if (fresh && typeof fresh === 'object' && wrap.isConnected) {
-ctx.store.setState({ overview: fresh });
-paintTelemetry(fresh);
+if (!Array.isArray(changed)) return;
+if (loggedOut || (changed.includes('route') && leftRoute)) {
+detach();
+return;
 }
-} catch (_) {}
-if (tick % 2 === 0 && wrap.isConnected) {
-fetchClients();
+if (changed.includes('overview') && st.overview && st.overview !== latestOverview) {
+paintTelemetry(st.overview);
 }
-}, 2500);
+if (changed.includes('clients') && Array.isArray(st.clients) && st.clients !== lastPaintedClients) {
+clientRows = st.clients;
+paintClients();
+}
+});
 }
 }
 return wrap;

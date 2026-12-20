@@ -104,6 +104,7 @@ headless_runtime_subpackages:
         - "/etc/sysctl.d/30-quic-go-buffer-size.conf"
         - "/etc/uci-defaults/09_istoreos"
         - "/etc/uci-defaults/41_upnp_force"
+        - "/etc/uci-defaults/94-ferro-cpufreq-defaults"
         - "/etc/uci-defaults/99_fullcone_nat_fw4"
         - "/lib/preinit/99_11_failsafe_dropbear_quick"
         - "/usr/libexec/blockmount.sh"

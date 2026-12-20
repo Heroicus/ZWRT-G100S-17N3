@@ -2,6 +2,7 @@
 //! Exact RFC 8259 JSON views consumed by LuCI (`zte-sqm.js`, `status/apps.js`, `zte_apps_card.lua`):
 //! `status`, `mac-snap`, `connections`, and `app-limit list`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -31,13 +32,16 @@ use crate::hist::{
     SQM_HIST_MAX_MACS,
 };
 use crate::io_adapter::{box_zeroed, vec_zeroed, write_atomic, CtlIo};
+#[cfg(target_os = "linux")]
+use crate::io_adapter::LinuxCtlIo;
 use crate::oaf::{load_oaf_catalog_tmpfs, oaf_cat_name, OafCatalog, ZTE_CUSTOM_OAF_DEFAULT_PATH};
 use crate::parse::{
     audit_event_str, build_npu_tuple_key, count_custom_oaf_lines_text, decode_sqm_ct_mark,
     fnv1a_conn_hash, format_family_addr, format_ipv4_be, format_mac_str, is_private_lan_addr,
     learn_reason_str, mac_pol_state_str, parse_arp_text, parse_autorate_state,
-    parse_dhcp_leases_text, parse_ipv6_neigh_text, parse_nft_rule_hits, parse_weights_str,
-    valid_ifname, ArpEntry, LeaseEntry, RuleHit, AF_INET6_U8, COUNTER_KEYS, DEFAULT_WEIGHTS,
+    parse_dhcp_leases_text, parse_ipv6_neigh_text, parse_mac_str, parse_nft_rule_hits,
+    parse_weights_str, valid_ifname, ArpEntry, LeaseEntry, RuleHit, AF_INET6_U8, COUNTER_KEYS,
+    DEFAULT_WEIGHTS,
 };
 use crate::policy::{collect_uci_app_limits, collect_uci_mac_policies_all_with_leases};
 use crate::topology::collect_wan_phys_ports;
@@ -47,6 +51,326 @@ pub const AUTORATE_STATE_PATH: &str = "/var/run/sqm-npu-autorate.state";
 pub const CONN_PREV_PATH: &str = "/tmp/sqm-npu-conn.prev";
 pub const DHCP_LEASES_PATH: &str = "/tmp/dhcp.leases";
 pub const SQM_UCI_PATH: &str = "/etc/config/sqm-npu";
+pub const CLIENT_NAMES_TSV_PATH: &str = "/etc/zwrt/client_names.tsv";
+
+#[derive(Clone, Debug, Default)]
+struct ActiveAppDevice {
+    name: String,
+    ip: String,
+    mac: String,
+    bytes: u64,
+    hits: u64,
+    active_sec: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveAppAgg {
+    app_id: u16,
+    cat_id: u8,
+    app_name: String,
+    full_label: String,
+    queue: u8,
+    best_q_weight: (u64, u64),
+    hits: u64,
+    bytes: u64,
+    active_sec: u64,
+    devices: BTreeMap<[u8; 6], ActiveAppDevice>,
+}
+
+fn load_client_alias_maps(
+    io: &dyn CtlIo,
+    sqm_uci_doc: &UciDoc,
+) -> (
+    BTreeMap<[u8; 6], String>,
+    BTreeMap<[u8; 6], String>,
+    BTreeMap<[u8; 6], String>,
+) {
+    let mut tsv_names = BTreeMap::new();
+    if let Ok(raw) = fs::read_to_string(io.resolve_path(CLIENT_NAMES_TSV_PATH)) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((mac_s, name_s)) = trimmed.split_once('\t') {
+                let name = name_s.trim();
+                if !name.is_empty() {
+                    if let Some(mb) = parse_mac_str(mac_s.trim()) {
+                        tsv_names.insert(mb, name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dhcp_names = BTreeMap::new();
+    if let Ok(dhcp_doc) = UciDoc::load(io, "/etc/config/dhcp") {
+        for sec in &dhcp_doc.secs {
+            if sec.stype != "host" {
+                continue;
+            }
+            let Some(name) = sec.get_opt("name").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            for opt in &sec.opts {
+                if opt.key != "mac" {
+                    continue;
+                }
+                for tok in opt.val.split_ascii_whitespace() {
+                    if let Some(mb) = parse_mac_str(tok) {
+                        dhcp_names.insert(mb, name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sqm_names = BTreeMap::new();
+    for sec in &sqm_uci_doc.secs {
+        if sec.stype != "mac_policy" {
+            continue;
+        }
+        let Some(name) = sec.get_opt("name").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(mb) = sec.get_opt("mac").and_then(parse_mac_str) {
+            sqm_names.insert(mb, name.to_string());
+        }
+    }
+
+    (tsv_names, dhcp_names, sqm_names)
+}
+
+fn append_active_apps_json(
+    jw: &mut JsonWriter,
+    io: &dyn CtlIo,
+    app_cat: &OafCatalog,
+    sqm_uci_doc: &UciDoc,
+    leases: &[LeaseEntry],
+    global_hits: &[zte_npu_sqm_app_hit],
+) {
+    const MAX_ACTIVE_APPS: usize = 24;
+
+    let mut macs = vec_zeroed::<zte_npu_sqm_mac_rec>(SQM_HIST_MAX_MACS);
+    let mut mreq = zte_npu_sqm_mac_snap_req {
+        version: ZTE_NPU_CTL_VERSION,
+        max_macs: SQM_HIST_MAX_MACS as u32,
+        macs_ptr: macs.as_mut_ptr() as u64,
+        ..Default::default()
+    };
+    let mac_ok = io
+        .ctl_call(
+            ZTE_NPU_CTL_IOC_SQM_MAC_SNAP,
+            &mut mreq as *mut _ as *mut c_void,
+            false,
+        )
+        .is_ok();
+    let live_cnt = if mac_ok {
+        (mreq.out_macs as usize).min(SQM_HIST_MAX_MACS)
+    } else {
+        0
+    };
+
+    let (tsv_names, dhcp_names, sqm_names) = load_client_alias_maps(io, sqm_uci_doc);
+    let arps = if live_cnt > 0 {
+        load_arp_table(io, 256)
+    } else {
+        Vec::new()
+    };
+
+    let mut apps: BTreeMap<u16, ActiveAppAgg> = BTreeMap::new();
+
+    for mr in &macs[..live_cnt] {
+        let mac_s = format_mac_str(&mr.mac);
+        let mut ip_s = format_ipv4_be(mr.ipv4_be);
+        let mut lease_host = String::new();
+        for l in leases {
+            if l.mac == mr.mac {
+                if ip_s.is_empty() {
+                    ip_s = l.ip.clone();
+                }
+                if !l.hostname.is_empty() && l.hostname != "*" {
+                    lease_host = l.hostname.clone();
+                }
+                break;
+            }
+        }
+        if ip_s.is_empty() {
+            if let Some(a) = arps.iter().find(|a| a.mac == mr.mac) {
+                ip_s = a.ip.clone();
+            }
+        }
+
+        // Strict display-name priority:
+        // 1) /etc/zwrt/client_names.tsv custom alias
+        // 2) /etc/config/dhcp static host name (persistent client rename target)
+        // 3) /etc/config/sqm-npu mac_policy name
+        // 4) /tmp/dhcp.leases hostname
+        // 5) LAN IP fallback -> MAC fallback
+        let dev_name = tsv_names
+            .get(&mr.mac)
+            .or_else(|| dhcp_names.get(&mr.mac))
+            .or_else(|| sqm_names.get(&mr.mac))
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!lease_host.is_empty()).then_some(lease_host))
+            .or_else(|| (!ip_s.is_empty()).then(|| ip_s.clone()))
+            .unwrap_or_else(|| mac_s.clone());
+
+        for a in &mr.apps {
+            if a.app_id == 0 || (a.hits == 0 && a.bytes == 0 && a.active_sec == 0) {
+                continue;
+            }
+            let res = app_cat.resolve_label(a.app_id, a.cat_id, None);
+            let cat_id = if res.cat_id > 0 { res.cat_id } else { a.cat_id };
+            let app_name = if !res.app_name.is_empty() {
+                res.app_name
+            } else {
+                res.full_label
+                    .split(" · ")
+                    .last()
+                    .unwrap_or(&res.full_label)
+                    .to_string()
+            };
+            let full_label = if !res.full_label.is_empty() {
+                res.full_label
+            } else {
+                app_name.clone()
+            };
+            let q = a.queue & 7;
+            let weight = (a.bytes, a.hits as u64);
+
+            let entry = apps.entry(a.app_id).or_insert_with(|| ActiveAppAgg {
+                app_id: a.app_id,
+                cat_id,
+                app_name: app_name.clone(),
+                full_label: full_label.clone(),
+                queue: q,
+                best_q_weight: weight,
+                ..Default::default()
+            });
+            if weight > entry.best_q_weight {
+                entry.best_q_weight = weight;
+                entry.queue = q;
+            }
+            entry.hits = entry.hits.saturating_add(a.hits as u64);
+            entry.bytes = entry.bytes.saturating_add(a.bytes);
+            entry.active_sec = entry.active_sec.saturating_add(a.active_sec as u64);
+
+            let dev = entry
+                .devices
+                .entry(mr.mac)
+                .or_insert_with(|| ActiveAppDevice {
+                    name: dev_name.clone(),
+                    ip: ip_s.clone(),
+                    mac: mac_s.clone(),
+                    bytes: 0,
+                    hits: 0,
+                    active_sec: 0,
+                });
+            dev.bytes = dev.bytes.saturating_add(a.bytes);
+            dev.hits = dev.hits.saturating_add(a.hits as u64);
+            dev.active_sec = dev.active_sec.saturating_add(a.active_sec as u64);
+        }
+    }
+
+    // Fold global SNI/DPI hits (e.g. gateway-originated NTP with zero LAN MACs)
+    let mut global_by_app: BTreeMap<u16, (u64, u8, u8, String, String)> = BTreeMap::new();
+    for h in global_hits {
+        if h.app_id == 0 || h.hits == 0 {
+            continue;
+        }
+        let raw_n = cstr_from_buf(&h.name);
+        let res = app_cat.resolve_label(h.app_id, 0, Some(raw_n));
+        let app_name = if !res.app_name.is_empty() {
+            res.app_name
+        } else {
+            res.full_label
+                .split(" · ")
+                .last()
+                .unwrap_or(&res.full_label)
+                .to_string()
+        };
+        let full_label = if !res.full_label.is_empty() {
+            res.full_label
+        } else {
+            app_name.clone()
+        };
+        let ent = global_by_app
+            .entry(h.app_id)
+            .or_insert_with(|| (0, h.queue & 7, res.cat_id, app_name, full_label));
+        ent.0 = ent.0.saturating_add(h.hits as u64);
+    }
+
+    for (app_id, (ghits, gq, gcat, gapp_name, gfull)) in global_by_app {
+        if let Some(existing) = apps.get_mut(&app_id) {
+            existing.hits = existing.hits.max(ghits);
+        } else {
+            apps.insert(
+                app_id,
+                ActiveAppAgg {
+                    app_id,
+                    cat_id: gcat,
+                    app_name: gapp_name,
+                    full_label: gfull,
+                    queue: gq,
+                    best_q_weight: (0, ghits),
+                    hits: ghits,
+                    bytes: 0,
+                    active_sec: 0,
+                    devices: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    let mut ranked: Vec<ActiveAppAgg> = apps.into_values().collect();
+    ranked.sort_by(|a, b| {
+        (!b.devices.is_empty())
+            .cmp(&(!a.devices.is_empty()))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+
+    jw.begin_arr();
+    for app in ranked.into_iter().take(MAX_ACTIVE_APPS) {
+        let mut devs: Vec<ActiveAppDevice> = app.devices.into_values().collect();
+        devs.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| b.hits.cmp(&a.hits))
+                .then_with(|| b.active_sec.cmp(&a.active_sec))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let primary = devs.first().map(|d| d.name.as_str()).unwrap_or("");
+        jw.begin_obj();
+        jw.kv_u64("app_id", app.app_id as u64);
+        jw.kv_u64("cat_id", app.cat_id as u64);
+        jw.kv_str("app_name", &app.app_name);
+        jw.kv_str("name", &app.full_label);
+        jw.kv_u64("queue", app.queue as u64);
+        jw.kv_u64("hits", app.hits);
+        jw.kv_u64("bytes", app.bytes);
+        jw.kv_u64("active_sec", app.active_sec);
+        jw.kv_str("primary_device", primary);
+        jw.kv_u64("device_count", devs.len() as u64);
+        jw.key_arr("devices");
+        for d in &devs {
+            jw.begin_obj();
+            jw.kv_str("name", &d.name);
+            jw.kv_str("ip", &d.ip);
+            jw.kv_str("mac", &d.mac);
+            jw.kv_u64("bytes", d.bytes);
+            jw.kv_u64("hits", d.hits);
+            jw.kv_u64("active_sec", d.active_sec);
+            jw.end_obj();
+        }
+        jw.end_arr();
+        jw.end_obj();
+    }
+    jw.end_arr();
+}
 
 pub fn load_arp_table(io: &dyn CtlIo, cap: usize) -> Vec<ArpEntry> {
     let p = io.resolve_path("/proc/net/arp");
@@ -282,7 +606,39 @@ pub fn append_app_limits_json(
     jw.end_arr();
 }
 
+/// Build the complete SQM status JSON in-process with zero `fork+exec` (skips `nft` CLI scan),
+/// including per-device `active_apps` attribution via `ZTE_NPU_CTL_IOC_SQM_MAC_SNAP`.
+pub fn build_status_json(io: &dyn CtlIo) -> String {
+    build_status_json_inner(io, false)
+}
+
+/// Zero-fork in-process SQM status JSON collector for Linux (`ferro-apid` hot path).
+#[cfg(target_os = "linux")]
+pub fn status_json_linux() -> Option<String> {
+    let io = LinuxCtlIo::new();
+    let json = build_status_json(&io);
+    let trimmed = json.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        Some(json)
+    } else {
+        None
+    }
+}
+
+/// Non-Linux stub (macOS/host tests without live ZX279133 ioctl device return `None`).
+#[cfg(not(target_os = "linux"))]
+pub fn status_json_linux() -> Option<String> {
+    None
+}
+
 pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
+    let mut out = build_status_json_inner(io, true);
+    out.push('\n');
+    io.write_stdout(&out);
+    0
+}
+
+fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     const WL_CAP: usize = 128;
     const FCAP_CAP: usize = 256;
     const CLI_CAP: usize = 128;
@@ -396,7 +752,11 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     let custom_lines = fs::read_to_string(io.resolve_path(ZTE_CUSTOM_OAF_DEFAULT_PATH))
         .map(|t| count_custom_oaf_lines_text(&t))
         .unwrap_or(0);
-    let rhits = collect_nft_rule_hits(io, 64);
+    let rhits = if include_nft_rules {
+        collect_nft_rule_hits(io, 64)
+    } else {
+        Vec::new()
+    };
 
     let ar = fs::read_to_string(io.resolve_path(AUTORATE_STATE_PATH))
         .map(|t| parse_autorate_state(&t))
@@ -640,11 +1000,19 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     jw.end_arr();
     jw.end_obj();
 
+    // Zero-fork per-device active app attribution via ZTE_NPU_CTL_IOC_SQM_MAC_SNAP
+    jw.key("active_apps");
+    append_active_apps_json(
+        &mut jw,
+        io,
+        &app_cat,
+        &status_uci_doc,
+        &status_leases,
+        &hits[..out_ah],
+    );
+
     jw.end_obj();
-    let mut out = jw.into_string();
-    out.push('\n');
-    io.write_stdout(&out);
-    0
+    jw.into_string()
 }
 
 pub fn cmd_mac_snap_json(io: &dyn CtlIo, args: &[String]) -> i32 {
@@ -1456,4 +1824,273 @@ pub fn cmd_connections_json(io: &dyn CtlIo) -> i32 {
     out.push('\n');
     io.write_stdout(&out);
     0
+}
+
+#[cfg(test)]
+mod active_apps_tests {
+    use super::*;
+    use std::os::raw::c_ulong;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zte_sys::uapi_npu::zte_npu_sqm_mac_app;
+
+    use crate::io_adapter::LocalTime;
+
+    struct ActiveAppsMockIo {
+        root: PathBuf,
+        macs: Vec<zte_npu_sqm_mac_rec>,
+        global_hits: Vec<zte_npu_sqm_app_hit>,
+        exec_calls: AtomicUsize,
+    }
+
+    impl CtlIo for ActiveAppsMockIo {
+        fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+            if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                let q = unsafe { &mut *(arg as *mut zte_npu_qos_status) };
+                q.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_QUEUE_SPLIT;
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_SQM_SNAP {
+                let s = unsafe { &mut *(arg as *mut zte_npu_sqm_snap_req) };
+                s.enabled = 1;
+                let n = self.global_hits.len().min(s.max_app_hits as usize);
+                let ptr = s.app_hits_ptr as *mut zte_npu_sqm_app_hit;
+                for (i, h) in self.global_hits.iter().take(n).enumerate() {
+                    unsafe {
+                        *ptr.add(i) = *h;
+                    }
+                }
+                s.out_app_hits = n as u32;
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_SQM_MAC_SNAP {
+                let m = unsafe { &mut *(arg as *mut zte_npu_sqm_mac_snap_req) };
+                let n = self.macs.len().min(m.max_macs as usize);
+                let ptr = m.macs_ptr as *mut zte_npu_sqm_mac_rec;
+                for (i, rec) in self.macs.iter().take(n).enumerate() {
+                    unsafe {
+                        *ptr.add(i) = *rec;
+                    }
+                }
+                m.out_macs = n as u32;
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_GET_CLIENTS {
+                return Ok(());
+            }
+            Err(zte_sys::libc_ffi::EIO)
+        }
+
+        fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+            self.exec_calls.fetch_add(1, Ordering::Relaxed);
+            Err(zte_sys::libc_ffi::EIO)
+        }
+
+        fn exec_capture(&self, _argv: &[&str]) -> Result<String, i32> {
+            self.exec_calls.fetch_add(1, Ordering::Relaxed);
+            Err(zte_sys::libc_ffi::EIO)
+        }
+
+        fn exec_capture_env(
+            &self,
+            _argv: &[&str],
+            _env_key: &str,
+            _env_val: &str,
+        ) -> Result<String, i32> {
+            self.exec_calls.fetch_add(1, Ordering::Relaxed);
+            Err(zte_sys::libc_ffi::EIO)
+        }
+
+        fn path_executable(&self, _abs_path: &str) -> bool {
+            false
+        }
+
+        fn root_prefix(&self) -> Option<&str> {
+            self.root.to_str()
+        }
+
+        fn now_epoch(&self) -> i64 {
+            1_700_000_000
+        }
+
+        fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+            Some(LocalTime::default())
+        }
+
+        fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+            (480, LocalTime::default())
+        }
+
+        fn mono_ns(&self) -> u64 {
+            1_000_000
+        }
+
+        fn clock_synced(&self) -> bool {
+            true
+        }
+
+        fn write_stdout(&self, _text: &str) {}
+        fn write_stderr(&self, _text: &str) {}
+    }
+
+    fn make_hit(app_id: u16, queue: u8, hits: u32, label: &str) -> zte_npu_sqm_app_hit {
+        let mut h = zte_npu_sqm_app_hit {
+            kind: 0,
+            queue,
+            app_id,
+            hits,
+            name: [0; 64],
+        };
+        let bytes = label.as_bytes();
+        let n = bytes.len().min(63);
+        h.name[..n].copy_from_slice(&bytes[..n]);
+        h
+    }
+
+    #[test]
+    fn build_status_json_zero_fork_emits_device_attributed_active_apps_with_alias_priority() {
+        let root = PathBuf::from(format!("/tmp/zsc_active_apps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/zwrt")).unwrap();
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(root.join("tmp/run")).unwrap();
+
+        // OAF catalog map (aid\tcid\tcustom\tname): 5201=抖音, 5413=DeepSeek, 1022=NTP时间同步
+        fs::write(
+            root.join("tmp/run/sqm-npu-apps.map"),
+            "5201\t4\t0\t抖音\n5413\t7\t0\tDeepSeek\n1022\t12\t0\tNTP时间同步\n",
+        )
+        .unwrap();
+
+        // Priority 1: /etc/zwrt/client_names.tsv overrides dhcp/lease for MAC A
+        fs::write(
+            root.join("etc/zwrt/client_names.tsv"),
+            "aa:bb:cc:dd:ee:01\t客厅手机\n",
+        )
+        .unwrap();
+        // Priority 2: /etc/config/dhcp static host overrides lease for MAC B
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config host\n\toption name '书房Mac'\n\tlist mac 'aa:bb:cc:dd:ee:02'\n",
+        )
+        .unwrap();
+        // Priority 4: /tmp/dhcp.leases provides hostname for MAC C (and lower-prio names for A/B)
+        fs::write(
+            root.join("tmp/dhcp.leases"),
+            "1799999999 aa:bb:cc:dd:ee:01 192.168.10.101 LeasePhone 01:aa\n\
+             1799999999 aa:bb:cc:dd:ee:02 192.168.10.102 LeaseMac 01:bb\n\
+             1799999999 aa:bb:cc:dd:ee:03 192.168.10.103 iPhone-16 01:cc\n\
+             1799999999 aa:bb:cc:dd:ee:04 192.168.10.104 * *\n",
+        )
+        .unwrap();
+
+        let mut rec_a = zte_npu_sqm_mac_rec {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            ipv4_be: u32::from_ne_bytes([192, 168, 10, 101]),
+            ..Default::default()
+        };
+        rec_a.apps[0] = zte_npu_sqm_mac_app {
+            cat_id: 4,
+            queue: 4,
+            app_id: 5201,
+            hits: 500,
+            active_sec: 1200,
+            pad: 0,
+            bytes: 500_000_000,
+        };
+        // Generic app_id == 0 bucket must be excluded from active_apps
+        rec_a.apps[1] = zte_npu_sqm_mac_app {
+            cat_id: 4,
+            queue: 4,
+            app_id: 0,
+            hits: 0,
+            active_sec: 999,
+            pad: 0,
+            bytes: 999_999_999,
+        };
+
+        let mut rec_b = zte_npu_sqm_mac_rec {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02],
+            ipv4_be: u32::from_ne_bytes([192, 168, 10, 102]),
+            ..Default::default()
+        };
+        rec_b.apps[0] = zte_npu_sqm_mac_app {
+            cat_id: 7,
+            queue: 2,
+            app_id: 5413,
+            hits: 40,
+            active_sec: 300,
+            pad: 0,
+            bytes: 40_000_000,
+        };
+
+        let mut rec_c = zte_npu_sqm_mac_rec {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x03],
+            ipv4_be: u32::from_ne_bytes([192, 168, 10, 103]),
+            ..Default::default()
+        };
+        rec_c.apps[0] = zte_npu_sqm_mac_app {
+            cat_id: 4,
+            queue: 4,
+            app_id: 5201,
+            hits: 200,
+            active_sec: 800,
+            pad: 0,
+            bytes: 60_000_000,
+        };
+
+        // MAC D has "*" hostname -> falls back cleanly to LAN IP 192.168.10.104
+        let mut rec_d = zte_npu_sqm_mac_rec {
+            mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x04],
+            ipv4_be: u32::from_ne_bytes([192, 168, 10, 104]),
+            ..Default::default()
+        };
+        rec_d.apps[0] = zte_npu_sqm_mac_app {
+            cat_id: 7,
+            queue: 2,
+            app_id: 5413,
+            hits: 5,
+            active_sec: 20,
+            pad: 0,
+            bytes: 1_000_000,
+        };
+
+        let io = ActiveAppsMockIo {
+            root: root.clone(),
+            macs: vec![rec_a, rec_b, rec_c, rec_d],
+            global_hits: vec![
+                make_hit(5201, 4, 750, "抖音"),
+                make_hit(1022, 0, 15, "NTP时间同步"),
+            ],
+            exec_calls: AtomicUsize::new(0),
+        };
+
+        let json = build_status_json(&io);
+        assert_eq!(io.exec_calls.load(Ordering::Relaxed), 0, "build_status_json must never fork");
+        assert!(json.contains("\"app_hits\":["), "{json}");
+        assert!(json.contains("\"active_apps\":["), "{json}");
+        // Multi-device 抖音: 客厅手机 (TSV alias, 500MB) is primary over iPhone-16 (60MB)
+        assert!(
+            json.contains("\"app_id\":5201,\"cat_id\":4,\"app_name\":\"抖音\",\"name\":\"影音流媒 · 抖音\",\"queue\":4,\"hits\":750,\"bytes\":560000000,\"active_sec\":2000,\"primary_device\":\"客厅手机\",\"device_count\":2"),
+            "{json}"
+        );
+        assert!(json.contains("\"name\":\"iPhone-16\",\"ip\":\"192.168.10.103\""), "{json}");
+        // DeepSeek: 书房Mac (DHCP static host alias) primary + IP fallback 192.168.10.104 second
+        assert!(
+            json.contains("\"app_id\":5413,\"cat_id\":7,\"app_name\":\"DeepSeek\",\"name\":\"办公协作 · DeepSeek\",\"queue\":2,\"hits\":45,\"bytes\":41000000,\"active_sec\":320,\"primary_device\":\"书房Mac\",\"device_count\":2"),
+            "{json}"
+        );
+        assert!(json.contains("\"name\":\"192.168.10.104\",\"ip\":\"192.168.10.104\""), "{json}");
+        // Gateway-only NTP (app_id=1022, no LAN MAC) -> honest device_count=0 & primary_device=""
+        assert!(
+            json.contains("\"app_id\":1022,\"cat_id\":12,\"app_name\":\"NTP时间同步\",\"name\":\"系统控制 · NTP时间同步\",\"queue\":0,\"hits\":15,\"bytes\":0,\"active_sec\":0,\"primary_device\":\"\",\"device_count\":0,\"devices\":[]"),
+            "{json}"
+        );
+        // app_id=0 generic bucket must not appear in active_apps
+        let after_active = json.split("\"active_apps\":[").nth(1).unwrap();
+        assert!(!after_active.contains("\"app_id\":0"), "{after_active}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -189,8 +189,50 @@ load_zte_roam_overlay() {
 	ubus call usteer update_config "$(json_dump)"
 }
 
+_usteer_active_check_cb() {
+	local cfg="$1"
+	local val opt
+
+	for opt in \
+		assoc_steering probe_steering load_kick_enabled \
+		mld_band_steering fttr_roam_enabled mld_sta_roam legacy_sta_roam
+	do
+		config_get_bool val "$cfg" "$opt" 0
+		[ "$val" = "1" ] && USTEER_ACTIVE_ROLE=1
+	done
+
+	for opt in \
+		min_snr min_connect_snr roam_scan_snr roam_trigger_snr \
+		load_balancing_threshold
+	do
+		config_get val "$cfg" "$opt" ""
+		if [ -n "$val" ] && [ "$val" != "0" ]; then
+			USTEER_ACTIVE_ROLE=1
+		fi
+	done
+}
+
+# Return 0 only when seamless roaming, Mesh, or at least one active steering/roaming
+# policy in /etc/config/usteer is enabled; avoids idle 1Hz usteerd/hostapd wakeups
+# on standalone single-router deployments without touching /etc/config/usteer on disk.
+usteer_has_active_role() {
+	local roam_en mesh_en
+
+	roam_en="$(uci -q get zte_roam.global.enabled 2>/dev/null)"
+	[ "$roam_en" = "1" ] && return 0
+
+	mesh_en="$(uci -q get zte_mesh.global.enabled 2>/dev/null)"
+	[ "$mesh_en" = "1" ] && return 0
+
+	USTEER_ACTIVE_ROLE=0
+	config_load usteer
+	config_foreach _usteer_active_check_cb usteer
+	[ "$USTEER_ACTIVE_ROLE" = "1" ]
+}
+
 load_config() {
 	[ "$ENABLED" -gt 0 ] || return
+	usteer_has_active_role || return 0
 
 	ubus -t 10 wait_for usteer
 
@@ -218,7 +260,7 @@ service_started() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger usteer zte_roam
+	procd_add_reload_trigger usteer zte_roam zte_mesh
 	procd_add_raw_trigger "interface.*" 2000 /etc/init.d/usteer reload
 }
 
@@ -229,6 +271,7 @@ start_service()
 	ENABLED="${ENABLED:-1}"
 
 	[ "$ENABLED" -gt 0 ] || return
+	usteer_has_active_role || return 0
 
 	procd_open_instance
 	procd_set_param command "$PROG"

@@ -32,8 +32,8 @@ use crate::backend::{
     handle_tx_status, handle_wan_flush, handle_wan_multiwan, init_hw_slot_manager, read_tx_health,
 };
 use crate::domains_net::{
-    handle_client_action, handle_client_detail, handle_client_woe, handle_clients_groups,
-    handle_clients_list, handle_clients_policy, handle_overview_connections,
+    build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
+    handle_clients_groups, handle_clients_list, handle_clients_policy, handle_overview_connections,
     handle_traffic_apps_get, handle_traffic_apps_override, handle_traffic_lowlat,
     handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
     handle_wan_interfaces_get, handle_wan_interfaces_set, handle_wan_iptv_get, handle_wan_iptv_set,
@@ -79,6 +79,120 @@ pub const DEFAULT_UNIX_SOCK_PATH: &str = "/run/ferro/apid.sock";
 pub const DEFAULT_READY_MARKER_PATH: &str = "/run/ferro/control-plane.ready";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
+const OVERVIEW_SSE_INTERVAL_MS: u64 = 3_000;
+const CLIENTS_SSE_INTERVAL_MS: u64 = 6_000;
+
+/// Build the canonical `/api/v2/overview` JSON payload shared identically by REST
+/// (`GET /api/v2/overview`, `GET /api/v2/xray`) and SSE (`event: overview.delta`).
+/// All live hardware collectors invoked when `sysroot.is_none()` are 100% zero-fork in-process.
+fn build_overview_payload_json(
+    shared: &SharedState,
+    sysroot: Option<&Path>,
+    now_ms: u64,
+) -> String {
+    let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+    let (snap, hits) = shared.snapshots.get_or_refresh();
+    let mut body = snap.to_json_with_gen(hits, now_ms, config_gen);
+    if sysroot.is_none() && body.ends_with('}') {
+        let mut extras = String::new();
+        if let Some(home_json) = crate::live_hw::fetch_pon_home_json(sysroot) {
+            extras.push_str(",\"home\":");
+            extras.push_str(&home_json);
+        }
+        if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
+            extras.push_str(",\"npu_live\":");
+            extras.push_str(&npu_json);
+        }
+        if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
+            extras.push_str(",\"wifi7_live\":");
+            extras.push_str(&wifi7_json);
+        }
+        if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
+            extras.push_str(",\"lowlat_live\":");
+            extras.push_str(&lowlat_json);
+        }
+        if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
+            extras.push_str(",\"sqm_live\":");
+            extras.push_str(&sqm_json);
+        }
+        if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
+            extras.push_str(",\"traffic_history\":");
+            extras.push_str(&hist_json);
+        }
+        if !extras.is_empty() {
+            body.pop();
+            body.push_str(&extras);
+            body.push('}');
+        }
+    }
+    body
+}
+
+/// FNV-1a 64-bit hash over a JSON payload ignoring purely volatile timestamp/cache counters
+/// so SSE delta push skips redundant frames when no real telemetry field changed.
+fn hash_json_ignoring_volatile_ts(s: &str) -> u64 {
+    const VOLATILE_KEYS: &[&str] = &[
+        "\"mono_ms\":",
+        "\"ts_ms\":",
+        "\"age_ms\":",
+        "\"shared_cache_hits\":",
+        "\"rpc_us\":",
+        "\"sampled_mono_ms\":",
+        "\"sampled_at_ms\":",
+    ];
+    let bytes = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched_len = 0usize;
+            for key in VOLATILE_KEYS {
+                if s[i..].starts_with(key) {
+                    matched_len = key.len();
+                    break;
+                }
+            }
+            if matched_len > 0 {
+                i += matched_len;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit()
+                        || bytes[i] == b'.'
+                        || bytes[i] == b'-'
+                        || bytes[i].is_ascii_whitespace())
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// Format an immediate bootstrap SSE event frame sent only to a newly connected stream
+/// (does not enqueue into existing clients' queues).
+fn format_bootstrap_sse_frame(event: &str, data: &str, bus_head_id: u64) -> String {
+    let mut out = String::with_capacity(event.len() + data.len() + 48);
+    if bus_head_id > 0 {
+        out.push_str("id: ");
+        out.push_str(&bus_head_id.to_string());
+        out.push('\n');
+    }
+    out.push_str("event: ");
+    out.push_str(event);
+    out.push('\n');
+    for line in data.split('\n') {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        out.push_str("data: ");
+        out.push_str(clean);
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
 
 /// Process-wide mutex serializing `umask(0o117)` around `UnixListener::bind()` to eliminate
 /// UDS permission TOCTOU without racing concurrent test daemon startups.
@@ -460,12 +574,18 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     let cap_rev_str = board_caps.capability_rev_str();
 
     let (lock, cvar) = &shared.stop_signal;
+    let mut prev_viewers: usize = 0;
+    let mut last_overview_ms: u64 = 0;
+    let mut last_overview_hash: u64 = 0;
+    let mut last_clients_ms: u64 = 0;
+    let mut last_clients_hash: u64 = 0;
     let mut stopped = lock.lock().unwrap();
     while !*stopped && !shared.stop.load(Ordering::Acquire) {
         drop(stopped);
 
         let active_viewers = shared.sse.active_clients();
-        crate::live_hw::sample_wan_throughput_tick(shared.cfg.sysroot.as_deref());
+        let sysroot = shared.snapshots.sysroot();
+        crate::live_hw::sample_wan_throughput_tick(sysroot);
         let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
         let raw = sample_unattended_o1(
             &bb_paths,
@@ -476,7 +596,13 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             let mut bb = shared.blackbox.lock().unwrap();
             bb.record_raw(raw, active_viewers)
         };
-        if active_viewers > 0 {
+        if active_viewers == 0 {
+            // Unattended 0-viewer invariant: strictly ZERO overview/clients sampling,
+            // ZERO SHM viewer heartbeat touch, ZERO SSE publish.
+            prev_viewers = 0;
+            last_overview_ms = 0;
+            last_clients_ms = 0;
+        } else {
             let mut frame_json = JsonWriter::with_capacity(256);
             frame.write_json(&mut frame_json);
             let frame_raw = frame_json.into_string();
@@ -497,6 +623,39 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                 w.end_obj();
                 w.into_string()
             });
+
+            if prev_viewers == 0 {
+                // Newly connected streams already received immediate bootstrap frames in
+                // `handle_sse_stream`; start periodic 3s/6s delta cadences from this tick.
+                last_overview_ms = now_ms;
+                last_clients_ms = now_ms;
+            }
+            prev_viewers = active_viewers;
+
+            if now_ms.saturating_sub(last_overview_ms) >= OVERVIEW_SSE_INTERVAL_MS {
+                let payload = build_overview_payload_json(&shared, sysroot, now_ms);
+                let h = hash_json_ignoring_volatile_ts(&payload);
+                if h != last_overview_hash {
+                    shared.sse.publish("overview.delta", payload);
+                    last_overview_hash = h;
+                }
+                last_overview_ms = now_ms;
+            }
+
+            if now_ms.saturating_sub(last_clients_ms) >= CLIENTS_SSE_INTERVAL_MS {
+                let payload = build_clients_list_json(
+                    sysroot,
+                    &shared.tx_state_dir,
+                    &shared.hw_slots,
+                    &board_caps,
+                );
+                let h = hash_json_ignoring_volatile_ts(&payload);
+                if h != last_clients_hash {
+                    shared.sse.publish("clients.delta", payload);
+                    last_clients_hash = h;
+                }
+                last_clients_ms = now_ms;
+            }
         }
 
         stopped = lock.lock().unwrap();
@@ -678,6 +837,25 @@ fn handle_sse_stream(
     );
     if stream.write_all(prelude.as_bytes()).is_err() || stream.flush().is_err() {
         return;
+    }
+
+    // Immediate zero-fork bootstrap push for fresh EventSource sessions (skip on Last-Event-ID
+    // resume so replayed missed events are delivered first without delay).
+    if last_event_id.is_none() {
+        let sysroot = shared.snapshots.sysroot();
+        let board = BoardCapabilities::detect(sysroot);
+        let head_id = shared.sse.next_event_id().saturating_sub(1);
+        let ov_payload = build_overview_payload_json(shared, sysroot, monotonic_ms());
+        let ov_frame = format_bootstrap_sse_frame("overview.delta", &ov_payload, head_id);
+        if stream.write_all(ov_frame.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        let cl_payload =
+            build_clients_list_json(sysroot, &shared.tx_state_dir, &shared.hw_slots, &board);
+        let cl_frame = format_bootstrap_sse_frame("clients.delta", &cl_payload, head_id);
+        if stream.write_all(cl_frame.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
     }
 
     let heartbeat = Duration::from_millis(shared.cfg.sse_heartbeat_ms.max(50));
@@ -979,42 +1157,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
     match (req.method.as_str(), req.path.as_str()) {
         // --- Overview & Capabilities & Blackbox/Flight ---
         ("GET", "/api/v2/overview") | ("GET", "/api/v2/xray") => {
-            let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
-            let (snap, hits) = shared.snapshots.get_or_refresh();
-            let mut body = snap.to_json_with_gen(hits, now_ms, config_gen);
-            if sysroot.is_none() && body.ends_with('}') {
-                let mut extras = String::new();
-                if let Some(home_json) = crate::live_hw::fetch_pon_home_json(sysroot) {
-                    extras.push_str(",\"home\":");
-                    extras.push_str(&home_json);
-                }
-                if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
-                    extras.push_str(",\"npu_live\":");
-                    extras.push_str(&npu_json);
-                }
-                if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
-                    extras.push_str(",\"wifi7_live\":");
-                    extras.push_str(&wifi7_json);
-                }
-                if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
-                    extras.push_str(",\"lowlat_live\":");
-                    extras.push_str(&lowlat_json);
-                }
-                if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
-                    extras.push_str(",\"sqm_live\":");
-                    extras.push_str(&sqm_json);
-                }
-                if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
-                    extras.push_str(",\"traffic_history\":");
-                    extras.push_str(&hist_json);
-                }
-                if !extras.is_empty() {
-                    body.pop();
-                    body.push_str(&extras);
-                    body.push('}');
-                }
-            }
-            HttpResponse::json(200, body)
+            HttpResponse::json(200, build_overview_payload_json(shared, sysroot, now_ms))
         }
         ("GET", "/api/v2/overview/radar") => {
             HttpResponse::json(200, crate::live_hw::fetch_latency_radar_json(sysroot))
@@ -1377,5 +1520,143 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("POST", "/api/v2/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
 
         _ => HttpResponse::error_json(404, "NOT_FOUND", "endpoint not registered", req_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn sse_dedup_hash_ignores_volatile_timestamps_and_detects_real_changes() {
+        let a = r#"{"board_id":"g100s-17n3","mono_ms":1000,"age_ms":0,"shared_cache_hits":1,"home":{"ts_ms":1000,"rpc_us":420,"wan":{"rx_bps":50000}}}"#;
+        let b = r#"{"board_id":"g100s-17n3","mono_ms":4000,"age_ms":3000,"shared_cache_hits":9,"home":{"ts_ms":4000,"rpc_us":510,"wan":{"rx_bps":50000}}}"#;
+        let c = r#"{"board_id":"g100s-17n3","mono_ms":4000,"age_ms":3000,"shared_cache_hits":9,"home":{"ts_ms":4000,"rpc_us":510,"wan":{"rx_bps":88000}}}"#;
+        assert_eq!(
+            hash_json_ignoring_volatile_ts(a),
+            hash_json_ignoring_volatile_ts(b)
+        );
+        assert_ne!(
+            hash_json_ignoring_volatile_ts(b),
+            hash_json_ignoring_volatile_ts(c)
+        );
+    }
+
+    #[test]
+    fn sse_zero_viewers_never_samples_overview_and_connect_delivers_bootstrap_deltas() {
+        let dir = PathBuf::from(format!("/tmp/fa4_sse_push_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(sys.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::write(sys.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(sys.join("proc/sys/kernel/random/boot_id"), "boot-sse-test\n").unwrap();
+        fs::write(
+            sys.join("proc/meminfo"),
+            "MemTotal:        405504 kB\nMemAvailable:    256000 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1735000000 02:aa:bb:cc:dd:ee 192.168.10.22 iphone *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address HW type Flags HW address Mask Device\n192.168.10.22 0x1 0x2 02:aa:bb:cc:dd:ee * br-lan\n",
+        )
+        .unwrap();
+
+        let sock = dir.join("apid.sock");
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sys.clone()),
+            auth: AuthConfig::for_test_only("root", "SsePushPass!"),
+            blackbox_interval_ms: 30,
+            sse_heartbeat_ms: 500,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+
+        // 1. With 0 SSE viewers, multiple background ticks MUST NOT trigger overview snapshot sampling!
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(handle.active_sse_clients(), 0);
+        assert_eq!(
+            handle.snapshot_sample_count(),
+            0,
+            "0-viewer unattended loop must never sample overview/clients"
+        );
+
+        // 2. Login and connect 1 SSE viewer -> immediately receives overview.delta & clients.delta!
+        let login_body = "{\"username\":\"root\",\"password\":\"SsePushPass!\"}";
+        let login_req = format!(
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        );
+        let mut ls = UnixStream::connect(&sock).unwrap();
+        ls.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ls.write_all(login_req.as_bytes()).unwrap();
+        let mut lresp = String::new();
+        std::io::Read::read_to_string(&mut ls, &mut lresp).unwrap();
+        let cookie = lresp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "GET /api/v2/stream HTTP/1.1\r\nHost: 192.168.10.1\r\nAccept: text/event-stream\r\nCookie: {cookie}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+
+        let mut reader = BufReader::new(s);
+        let mut current_event = String::new();
+        let mut saw_overview = false;
+        let mut saw_clients = false;
+        let mut line = String::new();
+        for _ in 0..40 {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let t = line.trim();
+            if let Some(ev) = t.strip_prefix("event: ") {
+                current_event = ev.to_string();
+            } else if let Some(data) = t.strip_prefix("data: ") {
+                if current_event == "overview.delta" && data.contains("\"board_id\":\"g100s-17n3\"")
+                {
+                    saw_overview = true;
+                } else if current_event == "clients.delta"
+                    && data.contains("\"02:aa:bb:cc:dd:ee\"")
+                    && data.contains("\"counts\":{")
+                {
+                    saw_clients = true;
+                }
+            }
+            if saw_overview && saw_clients {
+                break;
+            }
+        }
+        assert!(saw_overview, "SSE must push immediate overview.delta");
+        assert!(saw_clients, "SSE must push immediate clients.delta");
+        assert_eq!(handle.snapshot_sample_count(), 1);
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

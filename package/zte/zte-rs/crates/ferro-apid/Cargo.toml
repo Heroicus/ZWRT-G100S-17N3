@@ -11,6 +11,9 @@ zte-hal = { path = "../zte-hal" }
 zwrt-flight = { path = "../zwrt-flight" }
 zwrt-txcfg = { path = "../zwrt-txcfg" }
 zte-sqm-ctl = { path = "../zte-sqm-ctl" }
+zte-sqm-helpers = { path = "../zte-sqm-helpers" }
+zte-pon-core = { path = "../zte-pon-core" }
+zwrt-olt = { path = "../zwrt-olt" }
 zte-npu-ctl = { path = "../zte-npu-ctl" }
 zwrt-fw = { path = "../zwrt-fw" }
 zwrt-netd = { path = "../zwrt-netd" }

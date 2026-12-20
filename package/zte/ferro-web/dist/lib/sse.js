@@ -28,7 +28,7 @@ onEvent = null,
 EventSourceImpl = null,
 } = {}) {
 let es = null;
-let topics = 'snapshot,hud,tx,blackbox';
+let topics = 'snapshot,hud,overview,clients,tx,blackbox';
 let manualClosed = true;
 let reconnectTimer = null;
 let reconnectDelayMs = 2000;
@@ -89,15 +89,29 @@ store?.toast?.(`黑匣子事件 [${payload.kind || 'event'}]: ${payload.summary 
 store?.setState((cur) => {
 const prevOv = cur.overview || {};
 const nextOv = { ...prevOv };
-if (payload.board_id) nextOv.board_id = payload.board_id;
-if (payload.compatible) nextOv.compatible = payload.compatible;
-if (payload.config_gen !== undefined) nextOv.config_gen = payload.config_gen;
-if (payload.receipt) nextOv.receipt = payload.receipt;
+const directKeys = [
+'board_id',
+'compatible',
+'config_gen',
+'receipt',
+'home',
+'npu_live',
+'wifi7_live',
+'lowlat_live',
+'sqm_live',
+'traffic_history',
+'memory',
+'npu',
+'wan',
+];
+for (const k of directKeys) {
+if (payload[k] !== undefined) nextOv[k] = payload[k];
+}
 if (payload.mem_available_kib !== undefined) {
-nextOv.memory = { ...(prevOv.memory || {}), available_kb: payload.mem_available_kib };
+nextOv.memory = { ...(nextOv.memory || prevOv.memory || {}), available_kb: payload.mem_available_kib };
 }
 if (payload.zcam_used !== undefined) {
-nextOv.npu = { ...(prevOv.npu || {}), zcam_used: payload.zcam_used };
+nextOv.npu = { ...(nextOv.npu || prevOv.npu || {}), zcam_used: payload.zcam_used };
 }
 if (payload.hw_offload_conn_pct_or_unknown !== undefined) {
 const val = payload.hw_offload_conn_pct_or_unknown;
@@ -108,6 +122,15 @@ hw_offload_pct: typeof val === 'number' ? val : null,
 }
 return { overview: nextOv };
 });
+} else if (eventName === 'clients.delta' && payload) {
+const list = Array.isArray(payload)
+? payload
+: Array.isArray(payload.clients)
+? payload.clients
+: null;
+if (list) {
+store?.setState({ clients: list });
+}
 }
 if (typeof onEvent === 'function') {
 onEvent(eventName, payload, seq);
@@ -131,7 +154,7 @@ connect(topics);
 function connect(nextTopics = topics) {
 const ES = getES();
 if (!ES) return false;
-topics = String(nextTopics || 'snapshot,hud,tx,blackbox');
+topics = String(nextTopics || 'snapshot,hud,overview,clients,tx,blackbox');
 manualClosed = false;
 clearReconnect();
 closeRaw();

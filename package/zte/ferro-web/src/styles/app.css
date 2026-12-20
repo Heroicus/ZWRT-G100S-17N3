@@ -1483,7 +1483,7 @@ svg { display: block; flex: none; }
   align-items: center;
   text-align: center;
   gap: 5px;
-  padding: 10px 6px;
+  padding: 11px 6px 10px;
   border-radius: 14px;
   background: var(--soft);
   border: 1px solid transparent;
@@ -1500,8 +1500,55 @@ svg { display: block; flex: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.app-tile small { font-size: 11px; color: var(--muted); white-space: nowrap; }
-.app-tile .badge { font-size: 11px; padding: 2px 7px; }
+.app-tile .app-dev {
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-tile .app-dev.is-gw { color: var(--sub); }
+.app-dev-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.app-dev-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+.app-dev-row .adr-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.app-dev-row .adr-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-dev-row .adr-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.app-dev-row .adr-stat {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
 
 .radar-grid {
   display: grid;
@@ -1633,7 +1680,8 @@ svg { display: block; flex: none; }
   .speed-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 }
 @media (max-width: 699px) {
-  .apps-wall { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .apps-wall { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+  .app-tile { padding: 9px 4px 8px; border-radius: 12px; gap: 4px; }
 }
 @media (max-width: 640px) {
   .wb-topbar { padding: 0 12px; height: 56px; gap: 8px; }

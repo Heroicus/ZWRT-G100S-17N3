@@ -7,10 +7,10 @@
   },
   "totals": {
     "file_count": 32,
-    "first_screen_raw_bytes": 221987,
-    "first_screen_gzip_bytes": 92699,
-    "full_site_raw_bytes": 717676,
-    "full_site_gzip_bytes": 242499,
+    "first_screen_raw_bytes": 226566,
+    "first_screen_gzip_bytes": 94033,
+    "full_site_raw_bytes": 761981,
+    "full_site_gzip_bytes": 253474,
     "first_screen_passed": true,
     "full_site_passed": true
   },
@@ -42,26 +42,26 @@
     {
       "path": "lib/icons.js",
       "first_screen": true,
-      "raw_bytes": 11833,
-      "gzip_bytes": 5589
+      "raw_bytes": 12536,
+      "gzip_bytes": 5967
     },
     {
       "path": "lib/router.js",
       "first_screen": true,
-      "raw_bytes": 12687,
-      "gzip_bytes": 3898
+      "raw_bytes": 12533,
+      "gzip_bytes": 3874
     },
     {
       "path": "lib/sse.js",
       "first_screen": true,
-      "raw_bytes": 4853,
-      "gzip_bytes": 1773
+      "raw_bytes": 5138,
+      "gzip_bytes": 1888
     },
     {
       "path": "lib/store.js",
       "first_screen": true,
-      "raw_bytes": 5137,
-      "gzip_bytes": 1720
+      "raw_bytes": 5152,
+      "gzip_bytes": 1726
     },
     {
       "path": "lib/ui-kit.js",
@@ -84,8 +84,8 @@
     {
       "path": "styles/app.css",
       "first_screen": true,
-      "raw_bytes": 42463,
-      "gzip_bytes": 9011
+      "raw_bytes": 43167,
+      "gzip_bytes": 9110
     },
     {
       "path": "views/clients/index.js",
@@ -102,8 +102,8 @@
     {
       "path": "views/overview/index.js",
       "first_screen": true,
-      "raw_bytes": 63556,
-      "gzip_bytes": 18078
+      "raw_bytes": 66582,
+      "gzip_bytes": 18838
     },
     {
       "path": "views/security/index.js",
@@ -120,8 +120,8 @@
     {
       "path": "views/system/index.js",
       "first_screen": false,
-      "raw_bytes": 57445,
-      "gzip_bytes": 16986
+      "raw_bytes": 65561,
+      "gzip_bytes": 19419
     },
     {
       "path": "views/system/setup.js",
@@ -180,8 +180,8 @@
     {
       "path": "views/wireless/index.js",
       "first_screen": false,
-      "raw_bytes": 831,
-      "gzip_bytes": 340
+      "raw_bytes": 749,
+      "gzip_bytes": 321
     },
     {
       "path": "views/wireless/mesh.js",
@@ -192,8 +192,8 @@
     {
       "path": "views/wireless/radios.js",
       "first_screen": false,
-      "raw_bytes": 21605,
-      "gzip_bytes": 6852
+      "raw_bytes": 53297,
+      "gzip_bytes": 14079
     },
     {
       "path": "views/wireless/roaming.js",

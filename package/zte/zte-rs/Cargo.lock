@@ -9,11 +9,14 @@ dependencies = [
  "zte-hal",
  "zte-npu-ctl",
  "zte-ota",
+ "zte-pon-core",
  "zte-sqm-ctl",
+ "zte-sqm-helpers",
  "zte-sys",
  "zwrt-flight",
  "zwrt-fw",
  "zwrt-netd",
+ "zwrt-olt",
  "zwrt-txcfg",
 ]
 
