@@ -216,7 +216,10 @@ function build(outDir) {
     fs.writeFileSync(dstPath, outBuf);
 
     if (ext === '.js' || ext === '.mjs') {
-      execFileSync(process.execPath, ['--check', dstPath], { stdio: 'pipe' });
+      execFileSync(process.execPath, ['--input-type=module', '--check'], {
+        input: outBuf,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
     }
 
     const gzBuf = zlib.gzipSync(outBuf, { level: 9 });
