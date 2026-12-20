@@ -10,6 +10,7 @@ pub mod diff;
 pub mod hash;
 pub mod intent;
 pub mod schema;
+pub mod secrets;
 pub mod toml;
 pub mod tx;
 pub mod uci_import;
@@ -20,7 +21,12 @@ pub use authority::{
     ExternalTaskPhase, CANONICAL_UCI_DOMAINS,
 };
 pub use cli::run_cli;
-pub use diff::{diff_configs, ConfigDiff, DiffEntry, DiffKind};
+pub use diff::{
+    diff_configs, diff_configs_redacted, evaluate_tx_diff, ConfigDiff, DiffEntry, DiffKind,
+    NormalizedChange, ProjectionDiffEntry, RollbackClass, TxChangeItem, TxChangeOp,
+    TxDiffConflict, TxDiffRequest, TxDiffResponse, TxGuardContract, TxGuardHandshake,
+    TxGuardState, TxImpactSummary,
+};
 pub use hash::{sha256_file, sha256_hex, FileFingerprint, Sha256};
 pub use intent::{compile_intent, INTENT_PRESETS};
 pub use schema::{
@@ -28,6 +34,12 @@ pub use schema::{
     FttrConfig, LanConfig, MeshConfig, PonConfig, PortForwardRule, SandboxAppConfig, SqmConfig,
     StaticLease, StorageConfig, SystemConfig, WanConfig, WifiRadioConfig, ZwrtConfig,
     DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR,
+};
+pub use secrets::{
+    collect_secret_refs, find_plaintext_secret_paths, hmac_sha256, is_sensitive_config_path,
+    redact_config, redact_value_for_path, resolve_config_secrets, seal_config_secrets,
+    write_secret_file_atomic_0600, SealedFieldMigration, SecretError, SecretRef, SecretVault,
+    VaultUnlockMode, REDACTED_PLACEHOLDER, SECRET_REF_SCHEME,
 };
 pub use toml::{flatten_toml, parse_toml, serialize_toml, TomlError, TomlTable, TomlValue};
 pub use tx::{
@@ -52,6 +64,7 @@ pub use validate::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1286,5 +1299,307 @@ config wifi-iface 'guest_radio0'
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&rt_dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 2 Tests: SecretRef Vault (0600, EtM, Mode A & B, Sealing/Redaction)
+    // and OpenAPI TxDiffRequest/TxDiffResponse + On-Demand txguard Contract
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn secret_vault_mode_a_seals_config_with_0600_permissions_versions_rollback_and_tamper_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_temp_dir("vault_mode_a");
+        let vault_dir = dir.join("vault");
+        let cfg_path = dir.join("config.toml");
+
+        let mut vault = SecretVault::open_or_init_auto(&vault_dir).expect("init Mode A vault");
+        assert_eq!(vault.unlock_mode(), VaultUnlockMode::ModeAAutoBoot);
+        assert!(vault.is_unlocked());
+
+        // Verify strict 0700 directory and 0600 files!
+        assert_eq!(
+            fs::symlink_metadata(&vault_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(vault_dir.join("vault.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(vault_dir.join("vault.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let mut cfg = ZwrtConfig::default();
+        cfg.wan.get_mut("wan0").unwrap().password = "pppoe-ultra-secret-1".to_string();
+        cfg.wifi.get_mut("radio0").unwrap().key = "wifi2g-passphrase-1".to_string();
+        cfg.wifi.get_mut("radio1").unwrap().key = "wifi5g-passphrase-1".to_string();
+        cfg.pon.loid_password = "pon-loid-secret-1".to_string();
+        cfg.mesh.cluster_key = "mesh-cluster-secret-1".to_string();
+        assert!(cfg.has_plaintext_secrets());
+        assert_eq!(cfg.plaintext_secret_paths().len(), 5);
+
+        // Seal & save atomically: ZERO plaintext secrets may ever hit config.toml!
+        let (sealed_v1, migrations) = cfg.save_atomic_sealed(&cfg_path, &mut vault, 1000).unwrap();
+        assert_eq!(migrations.len(), 5);
+        assert!(!sealed_v1.has_plaintext_secrets());
+        assert!(preflight_check(&sealed_v1).ok);
+
+        let raw_toml = fs::read_to_string(&cfg_path).unwrap();
+        for leaked in [
+            "pppoe-ultra-secret-1",
+            "wifi2g-passphrase-1",
+            "wifi5g-passphrase-1",
+            "pon-loid-secret-1",
+            "mesh-cluster-secret-1",
+        ] {
+            assert!(
+                !raw_toml.contains(leaked),
+                "plaintext secret '{leaked}' must NEVER appear in sealed TOML"
+            );
+        }
+        assert!(raw_toml.contains("secret://wan/wan0.password@v1"));
+        assert!(raw_toml.contains("secret://wifi/radio0.key@v1"));
+        assert!(raw_toml.contains("secret://pon/loid_password@v1"));
+        assert!(raw_toml.contains("secret://mesh/cluster_key@v1"));
+
+        // Reopen vault from disk & resolve back to exact plaintext in memory
+        let reopened = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        let loaded_cfg = ZwrtConfig::load_file(&cfg_path).unwrap();
+        let resolved = resolve_config_secrets(&loaded_cfg, &reopened).unwrap();
+        assert_eq!(resolved, cfg);
+
+        // Rotate PPPoE password -> v2 allocated while v1 stays resolvable for rollback!
+        let mut cfg_v2 = sealed_v1.clone();
+        cfg_v2.wan.get_mut("wan0").unwrap().password = "pppoe-rotated-secret-2".to_string();
+        let (sealed_v2, mig2) = cfg_v2.save_atomic_sealed(&cfg_path, &mut vault, 1010).unwrap();
+        assert_eq!(mig2.len(), 1);
+        assert_eq!(sealed_v2.wan["wan0"].password, "secret://wan/wan0.password@v2");
+        assert_eq!(vault.versions("wan", "wan0.password"), vec![1, 2]);
+        // Old rollback generation v1 still decrypts cleanly!
+        let old_ref = SecretRef::parse("secret://wan/wan0.password@v1").unwrap();
+        assert_eq!(vault.get(&old_ref).unwrap(), "pppoe-ultra-secret-1");
+
+        // Idempotent put with identical plaintext reuses v2 without version churn
+        let same_ref = vault.put("wan", "wan0.password", "pppoe-rotated-secret-2", 1020).unwrap();
+        assert_eq!(same_ref.version, 2);
+
+        // Prune keeping only HEAD refs drops v1 cleanly while preserving v2
+        let head_refs = collect_secret_refs(&sealed_v2);
+        let removed = vault.prune_revisions_keeping(&head_refs, 1).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(vault.versions("wan", "wan0.password"), vec![2]);
+
+        // Cross-board master key rotation re-encrypts all entries seamlessly
+        vault.rotate_master_key_auto().unwrap();
+        let after_rot = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(
+            after_rot
+                .get(&SecretRef::parse("secret://wan/wan0.password@v2").unwrap())
+                .unwrap(),
+            "pppoe-rotated-secret-2"
+        );
+
+        // Shareable profile export redacts all secrets & secret refs
+        let profile_toml = sealed_v2.to_shareable_profile_toml();
+        assert!(!profile_toml.contains("secret://wan/wan0.password@v2"));
+        assert!(profile_toml.contains(REDACTED_PLACEHOLDER));
+
+        // Tampering with ciphertext/tag in vault.toml MUST be rejected by HMAC verification!
+        let vault_file = vault_dir.join("vault.toml");
+        let orig_vault_txt = fs::read_to_string(&vault_file).unwrap();
+        let mut flipped = orig_vault_txt.clone();
+        // Inside each `[[secrets]]` BTreeMap table, keys sort alphabetically:
+        // `ciphertext_hex`, `created_at_sec`, `nonce_hex`, `ref`, `tag_hex`.
+        let ref_pos = flipped
+            .find("ref = \"secret://wan/wan0.password@v2\"")
+            .expect("wan0.password@v2 in vault.toml");
+        let sec_start = flipped[..ref_pos]
+            .rfind("[[secrets]]")
+            .expect("[[secrets]] header");
+        let ct_rel = flipped[sec_start..ref_pos]
+            .find("ciphertext_hex = \"")
+            .expect("ciphertext_hex in target [[secrets]] block");
+        let idx = sec_start + ct_rel + "ciphertext_hex = \"".len();
+        let replacement = if flipped.as_bytes()[idx] == b'0' { "1" } else { "0" };
+        flipped.replace_range(idx..idx + 1, replacement);
+        write_secret_file_atomic_0600(&vault_file, flipped.as_bytes()).unwrap();
+        let tampered_vault = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        let err = tampered_vault
+            .get(&SecretRef::parse("secret://wan/wan0.password@v2").unwrap())
+            .unwrap_err();
+        assert!(matches!(err, SecretError::IntegrityFailure(_)));
+        // Unrelated intact record must still decrypt cleanly (per-record AAD/MAC isolation)
+        assert_eq!(
+            tampered_vault
+                .get(&SecretRef::parse("secret://mesh/cluster_key@v1").unwrap())
+                .unwrap(),
+            "mesh-cluster-secret-1"
+        );
+
+        // Overly permissive file mode (0644) MUST be rejected!
+        fs::set_permissions(&vault_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = SecretVault::open_or_init_auto(&vault_dir).unwrap_err();
+        assert!(matches!(perm_err, SecretError::UnsafePermissions(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_vault_mode_b_external_unlock_enforces_locked_boot_state() {
+        let dir = make_temp_dir("vault_mode_b");
+        let vault_dir = dir.join("vault_b");
+
+        let mut vault = SecretVault::init_external_unlock(&vault_dir, "Ferro-Admin-Vault-2026!")
+            .expect("init Mode B");
+        assert_eq!(vault.unlock_mode(), VaultUnlockMode::ModeBExternalUnlock);
+        assert!(!vault_dir.join("vault.key").exists());
+
+        let sref = vault.put("vpn", "ipsec_psk", "super-strong-ikev2-psk", 2000).unwrap();
+        vault.lock();
+        assert!(!vault.is_unlocked());
+        assert!(matches!(vault.get(&sref), Err(SecretError::VaultLocked)));
+
+        // Cold boot opens in explicit locked state
+        let mut cold = SecretVault::open_locked(&vault_dir).unwrap();
+        assert!(!cold.is_unlocked());
+        assert!(matches!(
+            cold.unlock_with_passphrase("wrong-pass"),
+            Err(SecretError::InvalidPassphrase)
+        ));
+        cold.unlock_with_passphrase("Ferro-Admin-Vault-2026!").unwrap();
+        assert!(cold.is_unlocked());
+        assert_eq!(cold.get(&sref).unwrap(), "super-strong-ikev2-psk");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tx_diff_request_response_redacts_secrets_maps_executors_and_arms_txguard_on_demand() {
+        let dir = make_temp_dir("tx_diff_guard");
+        let reg = AuthorityRegistry::ferro_default();
+        let base = ZwrtConfig::default();
+
+        // 1. Managed change (LAN IP + PPPoE plaintext password + Wi-Fi 5G channel) -> txguard 90s + redacted!
+        let mut cand_managed = base.clone();
+        cand_managed.lan.ipaddr = "192.168.50.1".to_string();
+        cand_managed.lan.cidr = "192.168.50.1/24".to_string();
+        cand_managed.wan.get_mut("wan0").unwrap().password = "live-isp-secret-999".to_string();
+        cand_managed.wifi.get_mut("radio1").unwrap().channel = "149".to_string();
+
+        let req_managed = TxDiffRequest {
+            base_generation: 3,
+            capability_revision: "cap-v4-g100s".to_string(),
+            request_id: "req-diff-001".to_string(),
+            changes: vec![TxChangeItem {
+                domain: "network".to_string(),
+                object_type: "interface".to_string(),
+                object_id: "lan".to_string(),
+                operation: TxChangeOp::Update,
+                values: [("ipaddr".to_string(), "192.168.50.1".to_string())]
+                    .into_iter()
+                    .collect(),
+            }],
+        };
+
+        let resp = evaluate_tx_diff(&base, &cand_managed, &req_managed, 3, &reg);
+        assert!(!resp.has_conflicts());
+        assert!(resp.confirmation_required);
+        assert_eq!(resp.rollback_class, RollbackClass::TxguardAutoRollback);
+        assert_eq!(resp.expected_management_path, "http://192.168.50.1");
+        assert!(resp.txguard.required);
+        assert_eq!(resp.txguard.confirm_timeout_secs, 90); // wireless_core requires 90s
+        assert!(resp.impact.affected_executors.contains(&"txcfg-network".to_string()));
+        assert!(resp.impact.affected_executors.contains(&"txcfg-multiwan".to_string()));
+        assert!(resp.impact.affected_executors.contains(&"txcfg-wireless".to_string()));
+        assert!(!resp.impact.shared_fault_domain_warnings.is_empty());
+
+        // Plaintext secret MUST NEVER leak in TxDiffResponse JSON or redacted ConfigDiff!
+        let json = resp.to_json();
+        assert!(!json.contains("live-isp-secret-999"));
+        assert!(json.contains(REDACTED_PLACEHOLDER));
+        assert!(json.contains("\"rollback_class\":\"txguard_auto_rollback\""));
+        assert!(json.contains("\"plan_revision\":\"plan-"));
+        assert!(!diff_configs_redacted(&base, &cand_managed)
+            .to_text()
+            .contains("live-isp-secret-999"));
+
+        // 2. Pure Structured change (SQM upload rate only) -> NO forced 60s confirm / txguard not required!
+        let mut cand_struct = base.clone();
+        cand_struct.sqm.upload_kbps = 180_000;
+        let req_struct = TxDiffRequest {
+            base_generation: 3,
+            capability_revision: "cap-v4-g100s".to_string(),
+            request_id: "req-diff-002".to_string(),
+            changes: vec![TxChangeItem {
+                domain: "sqm-npu".to_string(),
+                object_type: "wan".to_string(),
+                object_id: "wan".to_string(),
+                operation: TxChangeOp::Update,
+                values: [("upload".to_string(), "180000".to_string())]
+                    .into_iter()
+                    .collect(),
+            }],
+        };
+        let resp_s = evaluate_tx_diff(&base, &cand_struct, &req_struct, 3, &reg);
+        assert!(!resp_s.has_conflicts());
+        assert!(!resp_s.confirmation_required);
+        assert_eq!(resp_s.rollback_class, RollbackClass::SnapshotCompensate);
+        assert!(!resp_s.txguard.required);
+        assert_eq!(resp_s.txguard.state, TxGuardState::NotRequired);
+        assert_eq!(resp_s.txguard.confirm_timeout_secs, 0);
+        assert_eq!(resp_s.impact.affected_executors, vec!["adapter-sqm"]);
+
+        // 3. Stale base_generation + External domain request produce explicit OpenAPI conflict codes
+        let req_conflict = TxDiffRequest {
+            base_generation: 1, // stale (live is 3)
+            capability_revision: "cap-v4-g100s".to_string(),
+            request_id: "req-diff-003".to_string(),
+            changes: vec![TxChangeItem {
+                domain: "mihomo".to_string(),
+                object_type: "mihomo".to_string(),
+                object_id: "config".to_string(),
+                operation: TxChangeOp::Update,
+                values: BTreeMap::new(),
+            }],
+        };
+        let resp_c = evaluate_tx_diff(&base, &base, &req_conflict, 3, &reg);
+        assert!(resp_c.has_conflicts());
+        let c_codes: Vec<&str> = resp_c.conflicts.iter().map(|c| c.code.as_str()).collect();
+        assert!(c_codes.contains(&"TX_CONFLICT"));
+        assert!(c_codes.contains(&"AUTHORITY_VIOLATION"));
+
+        // 4. On-demand TxGuardHandshake READY verification + timeout auto-rollback contract
+        let mut hs = TxGuardHandshake::arm_ready(
+            &dir,
+            "tx-g4-1000-1",
+            4,
+            4242,
+            1000,
+            resp.txguard.confirm_timeout_secs,
+            &resp.expected_management_path,
+        )
+        .unwrap();
+        hs.verify_ready_for("tx-g4-1000-1", 4).unwrap();
+        assert!(hs.verify_ready_for("tx-other", 4).is_err());
+        hs.transition(&dir, TxGuardState::Observing).unwrap();
+        assert!(!hs.should_auto_rollback(1089));
+        assert!(hs.should_auto_rollback(1090));
+        hs.transition(&dir, TxGuardState::TriggeredAutoRollback).unwrap();
+        let reloaded = TxGuardHandshake::load(&dir).unwrap().expect("txguard persisted");
+        assert_eq!(reloaded.state, TxGuardState::TriggeredAutoRollback);
+        assert_eq!(reloaded.guard_pid, 4242);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -24,7 +24,13 @@ orthogonal_dimensions:
 
 execution_receipt_5d:
   struct_name: "Receipt5D"
+  wire_layout: "flat_json_object"
+  forbidden_nested_wrapper: "dimensions"
+  top_status_field: "top_status"
+  top_status_casing: "PascalCase"
   top_status_rule: "weakest_dimension_determines_top_status"
+  required_orthogonal_fields: ["stage", "health", "evidence", "freshness", "support"]
+  board_identity_companion_fields: ["board_id", "compatible"]
   fields:
     - name: "config_saved"
       type: "bool"

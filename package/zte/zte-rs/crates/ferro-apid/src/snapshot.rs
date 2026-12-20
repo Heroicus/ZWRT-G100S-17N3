@@ -1,27 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Unified truth snapshot layer, shared TTL sampling cache, honest three-board
-//! capability matrix, and strict `hw=0` anti-fake-green-light verification.
+//! capability matrix grounded in live `zte-npu-ctl` / `zte-ota` / `zte-hal` probes,
+//! and strict `hw=0` anti-fake-green-light verification.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use zte_npu_ctl::fttr::{
+    inspect_olt_ownership_with_root, probe_fttr_capabilities_with, FttrBoardId,
+    FttrCapabilityMatrix, FttrSupportTier, OltOwnershipSnapshot,
+};
+use zte_npu_ctl::wan_ports::{
+    probe_usb_wan_offload_with, RealTopologyFs, UsbWanCapabilityReport, UsbWanOffload,
+};
+use zte_ota::board::{detect_device, FlashTopology, FIT_HARD_LIMIT_BYTES, KERNEL_PARTITION_BYTES};
+use zte_sqm_ctl::hw_slots::MAX_HW_RATE_SLOTS as SQM_MAX_HW_RATE_SLOTS;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 
-use crate::receipt::{DimStatus, EvidenceLevel, ExecutionStage, Freshness, Receipt5D, SupportLevel};
+use crate::receipt::{
+    EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
+};
 
 pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 2000;
 pub const DEFAULT_CONNTRACK_SCAN_CAP: usize = 65_536;
-pub const MAX_HW_RATE_SLOTS: u32 = 32;
+pub const MAX_HW_RATE_SLOTS: u32 = SQM_MAX_HW_RATE_SLOTS as u32;
 
 /// Honest hardware capability truth for one ZX279133 board.
+///
+/// Always carries BOTH canonical `board_id` slug (`g100s-17n3`, `g100p-17n3-256m`, `g100p-17n6`)
+/// AND DTS `compatible` (`zte,g100s-17n3`, `zte,g100p-17n3-256m`, `zte,g100p-17n6`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardCapabilities {
     pub board_id: String,
+    pub compatible: String,
     pub model: String,
+    pub board_vid: Option<u16>,
     pub compat_version: String,
+    pub flash_topology: FlashTopology,
+    pub supports_automatic_slot_rollback: bool,
     pub board_maturity: SupportLevel,
     pub non_cma_ram_mib: f64,
     pub tcf_pool_mib: u32,
@@ -29,18 +48,28 @@ pub struct BoardCapabilities {
     pub hw_rate_slots_max: u32,
     pub slot_33_policy: &'static str,
     pub usb_wan_d22: SupportLevel,
-    pub usb_wan_d22_reason: &'static str,
+    pub usb_wan_d22_status: String,
+    pub usb_wan_d22_reason: String,
     pub fttr_uni56: SupportLevel,
     pub fttr_vlan_aware_tx: bool,
     pub fttr_live_onu_verified: bool,
+    pub fttr_matrix: FttrCapabilityMatrix,
+    pub olt_ownership: Option<OltOwnershipSnapshot>,
     pub nand_read_only_guard: bool,
 }
 
 impl BoardCapabilities {
-    /// Detect board capabilities from `/proc/device-tree/compatible` (or `sysroot`).
+    /// Detect board capabilities from `/proc/device-tree/compatible` (or `sysroot`),
+    /// cross-checking live `zte-npu-ctl` USB-WAN / FTTR probes, `zte-ota` flash topology,
+    /// and `zte-hal` board registry.
     pub fn detect(sysroot: Option<&Path>) -> Self {
+        let fs_ops = match sysroot {
+            Some(r) => RealTopologyFs::with_root(r.to_path_buf()),
+            None => RealTopologyFs::new(),
+        };
+
         let dt_path = resolve_in_sysroot(sysroot, "/proc/device-tree/compatible");
-        let compat_text = fs::read(&dt_path)
+        let compat_entries = fs::read(&dt_path)
             .ok()
             .map(|b| {
                 b.split(|&c| c == 0 || c == b'\n')
@@ -51,24 +80,103 @@ impl BoardCapabilities {
             })
             .unwrap_or_default();
 
-        for entry in &compat_text {
+        let mut base = Self::unknown_board();
+        for entry in &compat_entries {
             match entry.as_str() {
-                "zte,g100s-17n3" | "zte,zxen-g100s-17n3" => return Self::g100s_17n3(),
-                "zte,g100p-17n3-256m" | "zte,zxen-g100p-17n3-256m" => {
-                    return Self::g100p_17n3_256m();
+                "zte,g100s-17n3" | "zte,zxen-g100s-17n3" => {
+                    base = Self::g100s_17n3();
+                    break;
                 }
-                "zte,g100p-17n6" | "zte,zxen-g100p-17n6" => return Self::g100p_17n6(),
+                "zte,g100p-17n3-256m" | "zte,zxen-g100p-17n3-256m" => {
+                    base = Self::g100p_17n3_256m();
+                    break;
+                }
+                "zte,g100p-17n6" | "zte,zxen-g100p-17n6" => {
+                    base = Self::g100p_17n6();
+                    break;
+                }
                 _ => {}
             }
         }
-        Self::unknown_board()
+
+        // Cross-check `zte-hal` board profile when available
+        if let Some(hal) = zte_hal::find_board(&base.compatible) {
+            base.board_vid = Some(hal.board_vid);
+            base.cpu_opp_max_mhz = hal.thermal_cpu.max_cpu_mhz;
+        }
+
+        // Cross-check live `zte-ota` flash topology / compat_version when `/proc/mtd` exists
+        let ota_dev = detect_device(sysroot);
+        if let Some(cv) = ota_dev.compat_version {
+            base.compat_version = cv;
+            base.flash_topology = ota_dev.flash_topology;
+            base.supports_automatic_slot_rollback =
+                ota_dev.flash_topology.supports_automatic_slot_rollback();
+        }
+
+        // Cross-check live `zte-npu-ctl` USB-WAN D-22 SMAC0 probe (never claims D-22 on G100)
+        let usb_probe: UsbWanCapabilityReport = probe_usb_wan_offload_with(&fs_ops);
+        match usb_probe.status {
+            UsbWanOffload::UnsupportedSmac0InUse => {
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+                base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+            }
+            UsbWanOffload::UnsupportedPlatformTopology => {
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+                base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                if base.board_id != "unknown" {
+                    // On known G100 boards without full ethernet@19000000 DTB fixture, preserve SMAC0 truth
+                    base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+                } else {
+                    base.usb_wan_d22_reason = usb_probe.reason;
+                }
+            }
+            UsbWanOffload::SupportedD22Active | UsbWanOffload::SupportedD22Available => {
+                // Only possible on non-G100 hardware with genuinely free SMAC0
+                if base.board_id == "unknown" {
+                    base.usb_wan_d22 = SupportLevel::Experimental;
+                    base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                    base.usb_wan_d22_reason = usb_probe.reason;
+                }
+            }
+            UsbWanOffload::Unknown => {
+                // Keep conservative board truth (Unsupported on all G100 boards)
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+            }
+        }
+
+        // Cross-check live `zte-npu-ctl` FTTR capability truth matrix + OLT ownership
+        let live_fttr = probe_fttr_capabilities_with(&fs_ops);
+        if live_fttr.board_id != FttrBoardId::Unknown("device-tree-unavailable".to_string()) {
+            // If DTB explicitly marks companion-fttr or board is 17N6, adopt live matrix;
+            // on minimal test sysroots lacking soc/ethernet@19000000/zte,companion-fttr,
+            // keep static board matrix for 17N3 while ALWAYS enforcing Unsupported on 17N6.
+            if matches!(live_fttr.board_id, FttrBoardId::G100p17n6)
+                || live_fttr.dt_companion_fttr_present
+            {
+                base.fttr_matrix = live_fttr;
+            }
+        }
+        base.fttr_uni56 = match base.fttr_matrix.support_tier {
+            FttrSupportTier::ExperimentalUni56 => SupportLevel::Experimental,
+            FttrSupportTier::Unsupported => SupportLevel::Unsupported,
+        };
+        base.fttr_vlan_aware_tx = base.fttr_matrix.vlan_aware_tx;
+        base.olt_ownership = Some(inspect_olt_ownership_with_root(sysroot));
+
+        base
     }
 
     pub fn g100s_17n3() -> Self {
         Self {
-            board_id: "zte,g100s-17n3".to_string(),
+            board_id: "g100s-17n3".to_string(),
+            compatible: "zte,g100s-17n3".to_string(),
             model: "ZTE ZXEN G100S-17N3".to_string(),
+            board_vid: Some(14),
             compat_version: "2.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
             board_maturity: SupportLevel::Supported,
             non_cma_ram_mib: 389.44,
             tcf_pool_mib: 18,
@@ -76,19 +184,26 @@ impl BoardCapabilities {
             hw_rate_slots_max: MAX_HW_RATE_SLOTS,
             slot_33_policy: "reject_default",
             usb_wan_d22: SupportLevel::Unsupported,
-            usb_wan_d22_reason: "smac0_occupied_by_lan5",
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
             fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3),
+            olt_ownership: None,
             nand_read_only_guard: false,
         }
     }
 
     pub fn g100p_17n3_256m() -> Self {
         Self {
-            board_id: "zte,g100p-17n3-256m".to_string(),
+            board_id: "g100p-17n3-256m".to_string(),
+            compatible: "zte,g100p-17n3-256m".to_string(),
             model: "ZTE ZXEN G100P-17N3 (256 MiB NAND)".to_string(),
+            board_vid: Some(10),
             compat_version: "1.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
             board_maturity: SupportLevel::Supported,
             non_cma_ram_mib: 407.44,
             tcf_pool_mib: 0,
@@ -96,19 +211,26 @@ impl BoardCapabilities {
             hw_rate_slots_max: MAX_HW_RATE_SLOTS,
             slot_33_policy: "reject_default",
             usb_wan_d22: SupportLevel::Unsupported,
-            usb_wan_d22_reason: "smac0_occupied_by_lan5",
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
             fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n3_256m),
+            olt_ownership: None,
             nand_read_only_guard: true,
         }
     }
 
     pub fn g100p_17n6() -> Self {
         Self {
-            board_id: "zte,g100p-17n6".to_string(),
+            board_id: "g100p-17n6".to_string(),
+            compatible: "zte,g100p-17n6".to_string(),
             model: "ZTE ZXEN G100P-17N6".to_string(),
+            board_vid: Some(11),
             compat_version: "2.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
             board_maturity: SupportLevel::Experimental,
             non_cma_ram_mib: 407.44,
             tcf_pool_mib: 0,
@@ -116,10 +238,13 @@ impl BoardCapabilities {
             hw_rate_slots_max: MAX_HW_RATE_SLOTS,
             slot_33_policy: "reject_default",
             usb_wan_d22: SupportLevel::Unsupported,
-            usb_wan_d22_reason: "smac0_occupied_by_lan5",
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
             fttr_uni56: SupportLevel::Unsupported,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n6),
+            olt_ownership: None,
             nand_read_only_guard: false,
         }
     }
@@ -127,8 +252,12 @@ impl BoardCapabilities {
     pub fn unknown_board() -> Self {
         Self {
             board_id: "unknown".to_string(),
+            compatible: "unknown".to_string(),
             model: "Unknown ZX279133 Board".to_string(),
+            board_vid: None,
             compat_version: "unknown".to_string(),
+            flash_topology: FlashTopology::Unsupported,
+            supports_automatic_slot_rollback: false,
             board_maturity: SupportLevel::Experimental,
             non_cma_ram_mib: 389.44,
             tcf_pool_mib: 0,
@@ -136,19 +265,50 @@ impl BoardCapabilities {
             hw_rate_slots_max: MAX_HW_RATE_SLOTS,
             slot_33_policy: "reject_default",
             usb_wan_d22: SupportLevel::Unsupported,
-            usb_wan_d22_reason: "unverified_board_dtb",
+            usb_wan_d22_status: UsbWanOffload::Unknown.as_str().to_string(),
+            usb_wan_d22_reason: "unverified_board_dtb".to_string(),
             fttr_uni56: SupportLevel::Unsupported,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(
+                "unknown".to_string(),
+            )),
+            olt_ownership: None,
             nand_read_only_guard: false,
+        }
+    }
+
+    /// Compact deterministic capability revision fingerprint for SSE envelopes & blackbox frames.
+    pub fn capability_rev_str(&self) -> String {
+        format!("{}:{}", self.board_id, self.compat_version)
+    }
+
+    pub fn capability_rev_u16(&self) -> u16 {
+        match self.board_id.as_str() {
+            "g100s-17n3" => 14,
+            "g100p-17n3-256m" => 10,
+            "g100p-17n6" => 11,
+            _ => 1,
         }
     }
 
     pub fn write_json(&self, w: &mut JsonWriter) {
         w.begin_obj();
         w.kv_str("board_id", &self.board_id);
+        w.kv_str("compatible", &self.compatible);
         w.kv_str("model", &self.model);
+        match self.board_vid {
+            Some(v) => w.kv_u64("board_vid", v as u64),
+            None => w.kv_null("board_vid"),
+        }
         w.kv_str("compat_version", &self.compat_version);
+        w.kv_str("flash_topology", self.flash_topology.as_str());
+        w.kv_bool(
+            "supports_automatic_slot_rollback",
+            self.supports_automatic_slot_rollback,
+        );
+        w.kv_u64("kernel_partition_bytes", KERNEL_PARTITION_BYTES);
+        w.kv_u64("fit_hard_limit_bytes", FIT_HARD_LIMIT_BYTES);
         w.kv_str("board_maturity", self.board_maturity.as_str());
         w.kv_f64("non_cma_ram_mib", self.non_cma_ram_mib, 2);
         w.kv_u64("tcf_pool_mib", self.tcf_pool_mib as u64);
@@ -157,12 +317,18 @@ impl BoardCapabilities {
         w.kv_str("slot_33_policy", self.slot_33_policy);
         w.key_obj("usb_wan_d22");
         w.kv_str("support", self.usb_wan_d22.as_str());
-        w.kv_str("reason", self.usb_wan_d22_reason);
+        w.kv_str("status", &self.usb_wan_d22_status);
+        w.kv_str("reason", &self.usb_wan_d22_reason);
         w.end_obj();
         w.key_obj("fttr_uni56");
         w.kv_str("support", self.fttr_uni56.as_str());
+        w.kv_str("support_tier", self.fttr_matrix.support_tier.as_str());
         w.kv_bool("vlan_aware_tx", self.fttr_vlan_aware_tx);
         w.kv_bool("live_onu_verified", self.fttr_live_onu_verified);
+        w.kv_raw("matrix", &self.fttr_matrix.to_json());
+        if let Some(ref olt) = self.olt_ownership {
+            w.kv_raw("olt_ownership", &olt.to_json());
+        }
         w.end_obj();
         w.kv_bool("nand_read_only_guard", self.nand_read_only_guard);
         w.end_obj();
@@ -277,24 +443,27 @@ impl TruthSnapshot {
             (None, None)
         };
 
-        // Strict `hw=0` anti-fake-green-light receipt evaluation
+        // Strict `hw=0` anti-fake-green-light receipt evaluation (receipts.yaml INV-01 & INV-02)
         let (evidence_state, offload_receipt) = if !conntrack.complete {
             (
                 EvidenceLevel::Unknown,
                 Receipt5D {
-                    config_saved: DimStatus::Ok,
-                    runtime_applied: DimStatus::Ok,
+                    config_saved: true,
+                    runtime_applied: true,
                     hw_programmed: if zcam_ready == Some(true) {
-                        DimStatus::Ok
+                        HwProgrammed::True
                     } else {
-                        DimStatus::Unknown
+                        HwProgrammed::Unknown
                     },
-                    evidence_verified: DimStatus::Unknown,
-                    rollback_ready: DimStatus::Ok,
+                    evidence_verified: EvidenceLevel::Unknown,
+                    rollback_ready: true,
                     stage: ExecutionStage::Programmed,
+                    health: HealthStatus::Healthy,
                     evidence: EvidenceLevel::Unknown,
                     freshness: Freshness::Missing,
                     support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
                     summary: "conntrack scan unavailable or truncated; offload ratio is Unknown"
                         .to_string(),
                 },
@@ -303,38 +472,44 @@ impl TruthSnapshot {
             (
                 EvidenceLevel::Unknown,
                 Receipt5D {
-                    config_saved: DimStatus::Ok,
-                    runtime_applied: DimStatus::Ok,
+                    config_saved: true,
+                    runtime_applied: true,
                     hw_programmed: if zcam_ready == Some(true) {
-                        DimStatus::Ok
+                        HwProgrammed::True
                     } else {
-                        DimStatus::Unknown
+                        HwProgrammed::Unknown
                     },
-                    evidence_verified: DimStatus::Unknown,
-                    rollback_ready: DimStatus::Ok,
+                    evidence_verified: EvidenceLevel::Unknown,
+                    rollback_ready: true,
                     stage: ExecutionStage::Programmed,
+                    health: HealthStatus::Healthy,
                     evidence: EvidenceLevel::Unknown,
                     freshness: Freshness::Fresh,
                     support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
                     summary: "no active tracked connections; hardware offload ratio is Unknown"
                         .to_string(),
                 },
             )
         } else if conntrack.hw_offload == 0 {
-            // Active connections exist, including possibly software [OFFLOAD],
+            // Active connections exist (possibly software [OFFLOAD]),
             // but hardware [HW_OFFLOAD] is strictly 0. NEVER fabricate 100% or green.
             (
                 EvidenceLevel::Direct,
                 Receipt5D {
-                    config_saved: DimStatus::Ok,
-                    runtime_applied: DimStatus::Ok,
-                    hw_programmed: DimStatus::Degraded,
-                    evidence_verified: DimStatus::Degraded,
-                    rollback_ready: DimStatus::Ok,
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: HwProgrammed::False,
+                    evidence_verified: EvidenceLevel::Direct,
+                    rollback_ready: true,
                     stage: ExecutionStage::Observed,
+                    health: HealthStatus::Degraded,
                     evidence: EvidenceLevel::Direct,
                     freshness: Freshness::Fresh,
                     support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
                     summary: format!(
                         "hw_offload=0 across {} active flows (sw_offload={}); hardware path not active",
                         conntrack.total, conntrack.sw_offload
@@ -346,19 +521,26 @@ impl TruthSnapshot {
             (
                 EvidenceLevel::Direct,
                 Receipt5D {
-                    config_saved: DimStatus::Ok,
-                    runtime_applied: DimStatus::Ok,
+                    config_saved: true,
+                    runtime_applied: true,
                     hw_programmed: if zcam_ok {
-                        DimStatus::Ok
+                        HwProgrammed::True
                     } else {
-                        DimStatus::Correlated
+                        HwProgrammed::Unknown
                     },
-                    evidence_verified: DimStatus::Ok,
-                    rollback_ready: DimStatus::Ok,
+                    evidence_verified: if zcam_ok {
+                        EvidenceLevel::Direct
+                    } else {
+                        EvidenceLevel::Correlated
+                    },
+                    rollback_ready: true,
                     stage: ExecutionStage::Observed,
+                    health: HealthStatus::Healthy,
                     evidence: EvidenceLevel::Direct,
                     freshness: Freshness::Fresh,
                     support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
                     summary: format!(
                         "direct conntrack [HW_OFFLOAD] {}/{} flows (sw_offload={})",
                         conntrack.hw_offload, conntrack.total, conntrack.sw_offload
@@ -398,10 +580,11 @@ impl TruthSnapshot {
             Freshness::Fresh
         };
 
-        let mut w = JsonWriter::with_capacity(1536);
+        let mut w = JsonWriter::with_capacity(2048);
         w.begin_obj();
         w.kv_u64("sample_seq", self.sample_seq);
         w.kv_u64("sampled_at_ms", self.sampled_at_ms);
+        w.kv_u64("mono_ms", now_ms);
         w.kv_u64("ts_sec", self.ts_sec);
         w.kv_u64("ttl_ms", self.ttl_ms);
         w.kv_u64("age_ms", age_ms);
@@ -532,7 +715,7 @@ impl SharedSnapshotCache {
     }
 }
 
-fn resolve_in_sysroot(sysroot: Option<&Path>, abs: &str) -> PathBuf {
+pub(crate) fn resolve_in_sysroot(sysroot: Option<&Path>, abs: &str) -> PathBuf {
     match sysroot {
         Some(root) => root.join(abs.trim_start_matches('/')),
         None => PathBuf::from(abs),

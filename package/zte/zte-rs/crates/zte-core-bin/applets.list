@@ -15,6 +15,7 @@ native-os zwrt-sandbox zwrt_sandbox::run_cli -
 native-os zwrt-sysupgrade zwrt_sysupgrade::run_cli -
 native-os zwrt-hal zte_hal::run_cli -
 cockpit zwrt-cockpit zwrt_cockpit::run_cli -
+ferro-api ferro-apid ferro_apid::run_cli sbin
 production zte-ota zte_ota::run_cli sbin
 production zwrt-olt zwrt_olt::run_cli sbin
 production npu-qos zte_npu_ctl::main_npu_qos -

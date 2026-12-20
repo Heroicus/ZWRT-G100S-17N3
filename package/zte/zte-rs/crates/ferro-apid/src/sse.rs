@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! WHATWG EventSource SSE broadcast bus (`/api/v2/stream`):
-//! - Standard `id:`, `event:`, `data:`, `retry:` frames + `Last-Event-ID` resume
-//! - Per-client bounded queues: slow consumers are disconnected independently
-//!   without blocking `publish()` or degrading healthy clients
-//! - Instant session-revocation disconnect on logout
-//! - Periodic keepalive comments (`: keepalive`) and clean daemon shutdown
+//! WHATWG EventSource SSE broadcast bus (`/api/v2/stream`) aligned 1:1 with
+//! `docs/ferroos/api/events.yaml`:
+//! - `retry: 2000`, `: heartbeat\n\n`, per-client bounded queue depth `64`
+//! - Standard `id:`, `event:`, `data:` frames + `Last-Event-ID` resume
+//! - Dot-separated event names (`hud.delta`, `overview.delta`, `tx.state`,
+//!   `blackbox.event`, `auth.revoked`)
+//! - Slow consumers disconnected independently without blocking `publish()`
+//! - Instant `auth.revoked` emission + disconnect on logout/session revoke
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-pub const DEFAULT_SSE_RETRY_MS: u64 = 3000;
-pub const DEFAULT_MAX_SSE_CLIENTS: usize = 8;
-pub const DEFAULT_CLIENT_QUEUE_CAP: usize = 16;
-const HISTORY_RING_CAP: usize = 64;
+/// Matches `docs/ferroos/api/events.yaml` `default_retry_ms: 2000`.
+pub const DEFAULT_SSE_RETRY_MS: u64 = 2000;
+/// Matches `docs/ferroos/api/events.yaml` `max_concurrent_verified_clients: 4`.
+pub const DEFAULT_MAX_SSE_CLIENTS: usize = 4;
+/// Matches `docs/ferroos/api/events.yaml` `per_client_bounded_queue_depth: 64`.
+pub const DEFAULT_CLIENT_QUEUE_CAP: usize = 64;
+/// Exact wire heartbeat frame per `docs/ferroos/api/events.yaml` `heartbeat_wire_format`.
+pub const SSE_HEARTBEAT_WIRE: &str = ": heartbeat\n\n";
+const HISTORY_RING_CAP: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
@@ -134,7 +141,7 @@ impl SseBus {
                     // Gap exceeded history window: instruct client to resync full snapshot
                     initial_queue.push_back(SseEvent {
                         id: st.next_event_id.saturating_sub(1),
-                        event: "resync_required".to_string(),
+                        event: "stream.resync_required".to_string(),
                         data: format!(
                             "{{\"reason\":\"last_event_id_evicted\",\"oldest_id\":{}}}",
                             oldest.id
@@ -206,7 +213,6 @@ impl SseBus {
             }
             cvar.notify_one();
         }
-        // Reclaim already-closed entries
         st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
         id
     }
@@ -251,6 +257,10 @@ impl SseBus {
         let mut st = self.state.lock().unwrap();
         st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
         st.subs.len()
+    }
+
+    pub fn next_event_id(&self) -> u64 {
+        self.state.lock().unwrap().next_event_id
     }
 
     fn unsubscribe(&self, sub_id: u64) {

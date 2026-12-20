@@ -118,6 +118,20 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
         self.assertNotIn("zte-mcp", prod_line)
         self.assertNotIn("zte-agentd", prod_line)
 
+        m_ferro = re.search(r"^ferro-api\s*=\s*\[(.*?)\]", toml_text, re.MULTILINE)
+        self.assertIsNotNone(m_ferro, "zte-core-bin/Cargo.toml must define orthogonal ferro-api feature")
+        ferro_line = m_ferro.group(1)
+        self.assertIn("dep:ferro-apid", ferro_line)
+        for forbidden in ("zte-mcp", "zte-agentd", "zwrt-cockpit", "native-os", "cockpit"):
+            self.assertNotIn(
+                forbidden,
+                ferro_line,
+                f"ferro-api feature closure must never pull in {forbidden}",
+            )
+
+        applets = (ZTE_RS / "crates" / "zte-core-bin" / "applets.list").read_text(encoding="utf-8")
+        self.assertIn("ferro-api ferro-apid ferro_apid::run_cli sbin", applets)
+
     # ------------------------------------------------------------------
     # Layer 2: Source Code Zero-AI / Zero-MCP Gate
     # ------------------------------------------------------------------
@@ -151,11 +165,25 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
             self.assertIsNone(pat.search(sample), f"{pat.pattern} falsely matched omcproxy")
 
     def test_layer2_ferro_apid_enforces_no_query_token_and_128b_blackbox_invariants(self) -> None:
-        auth_rs = (FERRO_APID / "src" / "auth.rs").read_text(encoding="utf-8")
+        auth_rs = strip_cfg_test_block((FERRO_APID / "src" / "auth.rs").read_text(encoding="utf-8"))
         self.assertIn("has_forbidden_query_token", auth_rs)
         self.assertIn("query_token_forbidden", auth_rs)
         self.assertIn("SameSite=Strict", auth_rs)
         self.assertIn("HttpOnly", auth_rs)
+        self.assertNotIn(
+            "ferro-initial-change-me",
+            auth_rs,
+            "production auth.rs must never contain a hardcoded default password",
+        )
+
+        http_rs = strip_cfg_test_block((FERRO_APID / "src" / "http.rs").read_text(encoding="utf-8"))
+        self.assertIn("transfer-encoding", http_rs)
+        self.assertIn("duplicate Content-Length", http_rs)
+
+        sse_rs = strip_cfg_test_block((FERRO_APID / "src" / "sse.rs").read_text(encoding="utf-8"))
+        self.assertIn("DEFAULT_SSE_RETRY_MS: u64 = 2000", sse_rs)
+        self.assertIn("DEFAULT_CLIENT_QUEUE_CAP: usize = 64", sse_rs)
+        self.assertIn('": heartbeat\\n\\n"', sse_rs)
 
         receipt_rs = (FERRO_APID / "src" / "receipt.rs").read_text(encoding="utf-8")
         for dim in (
@@ -164,6 +192,7 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
             "hw_programmed",
             "evidence_verified",
             "rollback_ready",
+            "top_status",
         ):
             self.assertIn(dim, receipt_rs)
 
@@ -226,6 +255,9 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
             "is_sse",
             "write_error",
             "proxy_parse_backend_addr",
+            "EAGAIN",
+            "proxy_sniff_response_sse",
+            "resp_hdr",
         ):
             self.assertIn(expected, p4_text, f"501-4 patch missing required token: {expected}")
 
@@ -273,6 +305,8 @@ class TestZeroAiFourLayerGate(unittest.TestCase):
             self.assertIn("proxy_parse_unix_backend", patched_src)
             self.assertIn("proxy_request_accepts_sse", patched_src)
             self.assertIn("proxy_response_is_sse", patched_src)
+            self.assertIn("proxy_sniff_response_sse", patched_src)
+            self.assertIn("p->target->family == AF_UNIX && errno == EAGAIN", patched_src)
 
 
 if __name__ == "__main__":

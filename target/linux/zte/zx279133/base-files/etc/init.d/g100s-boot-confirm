@@ -1,13 +1,183 @@
 #!/bin/sh /etc/rc.common
 # Bounded 2-attempt boot confirmation watchdog for ZTE ZXEN G100S-17N3 / G100P-17N3.
 # Restores bootcmd="run zwrt_arm1" ONLY after UBIFS /overlay, Dropbear SSH,
-# br-lan UP, and uhttpd are confirmed healthy. If 2 consecutive boots fail,
-# U-Boot automatically boots the permanent 16 MiB RAM rescue slot (mtd8 @ 0x2c00000).
+# br-lan UP, and the active control plane (FerroOS 4.0 ferro-apid via zte-ota
+# dual-mode probe or /run/ferro/apid.sock /api/v2/healthz, with 3.x uhttpd/LuCI
+# compatibility fallback when ferro-apid is not deployed) are confirmed healthy.
+# If 2 consecutive boots fail, U-Boot automatically boots the permanent 16 MiB
+# RAM rescue slot (mtd8 @ 0x2c00000).
 START=99
+
+FERRO_APID_SOCK="${FERRO_APID_SOCK:-/run/ferro/apid.sock}"
+FERRO_READY_FLAG="${FERRO_READY_FLAG:-/run/ferro/control-plane.ready}"
+OTA_RECEIPT="${OTA_RECEIPT:-/overlay/.zwrt/upgrade-receipt.json}"
+BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+FERRO_APID_BIN="${FERRO_APID_BIN:-/usr/sbin/ferro-apid}"
+FERRO_APID_INIT="${FERRO_APID_INIT:-/etc/init.d/ferro-apid}"
+ZTE_OTA_BIN="${ZTE_OTA_BIN:-/usr/sbin/zte-ota}"
+CP_PROBE_BACKEND="unknown"
 
 is_ram_rescue() {
 	[ -e /proc/device-tree/chosen/linux,initrd-start ] && return 0
 	grep -qE '^rootfs / rootfs |^tmpfs / tmpfs ' /proc/mounts 2>/dev/null && return 0
+	return 1
+}
+
+read_current_boot_id() {
+	if [ -r "$BOOT_ID_FILE" ]; then
+		tr -d ' \t\r\n' < "$BOOT_ID_FILE" 2>/dev/null
+	fi
+}
+
+ota_cmd() {
+	if [ -x "$ZTE_OTA_BIN" ]; then
+		echo "$ZTE_OTA_BIN"
+		return 0
+	fi
+	command -v zte-ota 2>/dev/null
+}
+
+healthz_json_is_healthy() {
+	local compact cur_boot reported_boot
+	compact="$(printf '%s' "$1" | tr -d '\r\n' | sed 's/[[:space:]]*:[[:space:]]*/:/g')"
+	[ -n "$compact" ] || return 1
+
+	# Reject explicit unhealthy or degraded indicators (mirrors zte-ota P0-09 probe).
+	case "$compact" in
+		*'"ok":false'*|*'"healthy":false'*|*'"ready":false'*|\
+		*'"control_plane_ready":false'*|*'"head_valid":false'*|\
+		*'"management_lan_ready":false'*|*'"pon_interface_ready":false'*|\
+		*'"status":"error"'*|*'"status":"unhealthy"'*|*'"status":"degraded"'*|\
+		*'"status":"starting"'*|*'"status":"down"'*|*'"status":"locked"'*)
+			return 1
+			;;
+	esac
+
+	# Require an explicit healthy indicator.
+	case "$compact" in
+		*'"ok":true'*|*'"healthy":true'*|*'"ready":true'*|\
+		*'"status":"ok"'*|*'"status":"healthy"'*|*'"status":"ready"'*)
+			;;
+		*)
+			return 1
+			;;
+	esac
+
+	# If payload carries boot_id, verify it matches the current kernel boot cycle.
+	cur_boot="$(read_current_boot_id)"
+	if [ -n "$cur_boot" ]; then
+		case "$compact" in
+			*'"boot_id":"'*)
+				reported_boot="$(printf '%s' "$compact" | sed -n 's/.*"boot_id":"\([^"]*\)".*/\1/p')"
+				if [ -n "$reported_boot" ] && [ "$reported_boot" != "$cur_boot" ]; then
+					return 1
+				fi
+				;;
+		esac
+	fi
+
+	return 0
+}
+
+probe_ferro_apid_uds() {
+	local body raw status_line
+	[ -S "$FERRO_APID_SOCK" ] || return 1
+
+	if command -v curl >/dev/null 2>&1; then
+		body="$(curl --unix-socket "$FERRO_APID_SOCK" -sf --max-time 3 http://localhost/api/v2/healthz 2>/dev/null)" || return 1
+		healthz_json_is_healthy "$body"
+		return $?
+	fi
+
+	if command -v socat >/dev/null 2>&1; then
+		raw="$(printf 'GET /api/v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | \
+			socat -T 3 - "UNIX-CONNECT:$FERRO_APID_SOCK" 2>/dev/null)" || return 1
+		status_line="$(printf '%s\n' "$raw" | head -n 1 | tr -d '\r')"
+		case "$status_line" in
+			*' 200 '*) ;;
+			*) return 1 ;;
+		esac
+		body="$(printf '%s\n' "$raw" | tr -d '\r' | sed '1,/^$/d')"
+		healthz_json_is_healthy "$body"
+		return $?
+	fi
+
+	return 1
+}
+
+probe_ferro_marker() {
+	local content cur_boot marker_boot
+	[ -f "$FERRO_READY_FLAG" ] && [ -r "$FERRO_READY_FLAG" ] || return 1
+	content="$(tr -d '\r\n' < "$FERRO_READY_FLAG" 2>/dev/null)"
+	[ -n "$content" ] || return 1
+
+	case "$content" in
+		'{'*)
+			healthz_json_is_healthy "$content"
+			return $?
+			;;
+		ok|ready)
+			return 0
+			;;
+		ok:*|ready:*)
+			marker_boot="${content#*:}"
+			cur_boot="$(read_current_boot_id)"
+			if [ -n "$cur_boot" ] && [ "$marker_boot" != "$cur_boot" ]; then
+				return 1
+			fi
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+ferro_control_plane_present() {
+	[ -S "$FERRO_APID_SOCK" ] && return 0
+	[ -f "$FERRO_READY_FLAG" ] && return 0
+	[ -x "$FERRO_APID_BIN" ] && return 0
+	[ -x "$FERRO_APID_INIT" ] && return 0
+	pidof ferro-apid >/dev/null 2>&1 && return 0
+	return 1
+}
+
+control_plane_healthy() {
+	local ota_bin
+
+	# 1. Pending post-OTA receipt: delegate to zte-ota dual-mode probe (ferro-apid UDS ->
+	#    local control-plane marker -> 3.x ubus fallback) + receipt/compat_version verification.
+	if [ -f "$OTA_RECEIPT" ]; then
+		ota_bin="$(ota_cmd)"
+		if [ -n "$ota_bin" ]; then
+			if "$ota_bin" _boot-probe >/dev/null 2>&1; then
+				CP_PROBE_BACKEND="zte-ota:_boot-probe"
+				return 0
+			fi
+			return 1
+		fi
+	fi
+
+	# 2. FerroOS 4.0 primary control plane: probe ferro-apid UDS /api/v2/healthz first,
+	#    then local ready marker. Never silently fall back to legacy uhttpd when ferro-apid
+	#    is deployed on the image.
+	if ferro_control_plane_present; then
+		if probe_ferro_apid_uds; then
+			CP_PROBE_BACKEND="ferro-apid:uds"
+			return 0
+		fi
+		if probe_ferro_marker; then
+			CP_PROBE_BACKEND="ferro-apid:ready-marker"
+			return 0
+		fi
+		return 1
+	fi
+
+	# 3. Legacy 3.x LuCI compatibility fallback (only when ferro-apid is not deployed).
+	if pidof uhttpd >/dev/null 2>&1; then
+		CP_PROBE_BACKEND="legacy:uhttpd"
+		return 0
+	fi
 	return 1
 }
 
@@ -36,8 +206,8 @@ start() {
 		while [ "$i" -lt 90 ]; do
 			if grep -q ' /overlay ubifs ' /proc/mounts 2>/dev/null && \
 			   pidof dropbear >/dev/null 2>&1 && \
-			   pidof uhttpd >/dev/null 2>&1 && \
-			   ip link show br-lan 2>/dev/null | grep -q 'UP'; then
+			   ip link show br-lan 2>/dev/null | grep -q 'UP' && \
+			   control_plane_healthy; then
 				confirmed=1
 				break
 			fi
@@ -46,6 +216,10 @@ start() {
 		done
 
 		if [ "$confirmed" -ne 1 ]; then
+			if [ -f "$OTA_RECEIPT" ]; then
+				ota_bin="$(ota_cmd)"
+				[ -n "$ota_bin" ] && "$ota_bin" boot-confirm >/dev/null 2>&1 || true
+			fi
 			logger -t g100s-boot-confirm "Boot NOT confirmed healthy (leaving bootcmd=$cur_bc for auto-rescue)"
 			exit 0
 		fi
@@ -54,7 +228,7 @@ start() {
 		[ "$perm" = "1" ] || exit 0
 
 		if fw_setenv -c "$CFG" bootcmd "$TARGET_BC" >/dev/null 2>&1; then
-			logger -t g100s-boot-confirm "Confirmed healthy (prev=$cur_bc); re-armed bootcmd=$TARGET_BC"
+			logger -t g100s-boot-confirm "Confirmed healthy via $CP_PROBE_BACKEND (prev=$cur_bc); re-armed bootcmd=$TARGET_BC"
 		else
 			logger -t g100s-boot-confirm "ERROR: fw_setenv failed while re-arming bootcmd"
 		fi

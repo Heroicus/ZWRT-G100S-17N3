@@ -28,18 +28,38 @@ x-transport-contract:
   replay_guard_header: "X-Ferro-View-Mode"
   replay_guard_scope: "per_view_context_not_global_user"
   canonical_rate_unit: "bit/s"
+  error_envelope_fields: ["code", "message", "request_id", "details"]
+  error_code_casing: "UPPER_SNAKE_CASE"
+  receipt_wire_format: "flat_Receipt5D_top_status_PascalCase_with_health"
+  board_identity_fields: ["board_id", "compatible"]
 
 x-api-classes:
   query:
     side_effects: false
-    examples: ["/api/v2/healthz", "/api/v2/overview", "/api/v2/capabilities", "/api/v2/blackbox/frames"]
+    examples:
+      - "/api/v2/healthz"
+      - "/api/v2/overview"
+      - "/api/v2/capabilities"
+      - "/api/v2/blackbox/frames"
+      - "/api/v2/blackbox/export"
+      - "/api/v2/wan/lines"
+      - "/api/v2/ota/status"
   config_transaction:
     side_effects: "governed_by_zwrt_txcfg_authority_class"
-    entry_points: ["/api/v2/tx/diff", "/api/v2/tx/commit", "/api/v2/tx/confirm", "/api/v2/tx/rollback"]
+    entry_points:
+      - "/api/v2/tx/diff"
+      - "/api/v2/tx/preview"
+      - "/api/v2/tx/commit"
+      - "/api/v2/tx/confirm"
+      - "/api/v2/tx/rollback"
+      - "/api/v2/tx/recover"
   action_task:
     side_effects: "governed_by_task_lifecycle_or_safety_state_machine"
     entry_points:
+      - "/api/v2/blackbox/freeze"
       - "/api/v2/wan/multiwan/redial"
+      - "/api/v2/wan/flush"
+      - "/api/v2/traffic/limits"
       - "/api/v2/wireless/fttr/laser"
       - "/api/v2/security/vpn/pd0-reclaim"
       - "/api/v2/clients/{mac}/action"
@@ -80,20 +100,51 @@ components:
         default: "live"
       description: "Per-tab view context. Any mutating request with X-Ferro-View-Mode: replay MUST be rejected with 409 REPLAY_READ_ONLY"
 
+  responses:
+    ErrorResponse:
+      description: "Unified deterministic error envelope ({code, message, request_id, details})"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+
   schemas:
+    BoardIdentity:
+      type: object
+      required: [board_id, compatible]
+      properties:
+        board_id:
+          type: string
+          enum: ["g100s-17n3", "g100p-17n3-256m", "g100p-17n6", "unknown"]
+          description: "Canonical FerroOS short board slug"
+        compatible:
+          type: string
+          enum: ["zte,g100s-17n3", "zte,g100p-17n3-256m", "zte,g100p-17n6", "unknown"]
+          description: "Device Tree /proc/device-tree/compatible string"
+
     ApiError:
       type: object
       required: [code, message, request_id]
       properties:
         code:
           type: string
+          description: "Canonical UPPER_SNAKE_CASE error code"
           enum:
             - UNAUTHORIZED
+            - QUERY_TOKEN_FORBIDDEN
             - CSRF_VALIDATION_FAILED
             - ORIGIN_MISMATCH
             - REPLAY_READ_ONLY
+            - METHOD_NOT_ALLOWED
+            - NOT_FOUND
+            - BAD_REQUEST
+            - PAYLOAD_TOO_LARGE
+            - RATE_LIMITED
             - TX_CONFLICT
             - EXTERNAL_DRIFT_DETECTED
+            - AUTHORITY_VIOLATION
+            - STALE_GENERATION
+            - WAL_INTEGRITY_MISMATCH
             - HARDWARE_SLOTS_EXHAUSTED
             - METADATA_MASK_CONFLICT
             - BOARD_CAPABILITY_UNSUPPORTED
@@ -102,6 +153,8 @@ components:
             - INVALID_ARTIFACT_TYPE
             - VALIDATION_ERROR
             - RESOURCE_GUARD_REJECTED
+            - SSE_CAPACITY_REACHED
+            - SERVICE_UNAVAILABLE
             - INTERNAL_ERROR
         message:
           type: string
@@ -124,6 +177,7 @@ components:
 
     Receipt5D:
       type: object
+      x-wire-format: "flat_object_no_nested_dimensions"
       required:
         - config_saved
         - runtime_applied
@@ -150,8 +204,101 @@ components:
         evidence: {type: string, enum: ["Direct", "Correlated", "Unknown"]}
         freshness: {type: string, enum: ["Fresh", "Stale", "Missing"]}
         support: {type: string, enum: ["Supported", "Experimental", "Unsupported"]}
+        summary: {type: string}
         sampled_mono_ms: {type: integer}
         ttl_ms: {type: integer}
+
+    HealthResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required: [status, service, board_id, compatible, boot_id, head_valid, config_gen, uptime_ms, active_sse_clients, blackbox_frames]
+      properties:
+        status: {type: string, enum: ["ok", "degraded"]}
+        service: {type: string, const: "ferro-apid"}
+        board_id: {type: string}
+        compatible: {type: string}
+        boot_id: {type: string}
+        head_valid: {type: boolean}
+        config_gen: {type: integer, minimum: 0}
+        uptime_ms: {type: integer, minimum: 0}
+        active_sse_clients: {type: integer, minimum: 0}
+        blackbox_frames: {type: integer, minimum: 0, maximum: 1024}
+
+    CapabilitiesResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required: [board_id, compatible, model, compat_version, usb_wan_d22, fttr_uni56, hw_rate_slots_max, nand_read_only_guard, receipt]
+      properties:
+        board_id: {type: string}
+        compatible: {type: string}
+        model: {type: string}
+        compat_version: {type: string}
+        usb_wan_d22: {type: string, enum: ["Supported", "Experimental", "Unsupported"]}
+        fttr_uni56: {type: string, enum: ["Supported", "Experimental", "Unsupported"]}
+        hw_rate_slots_max: {type: integer, const: 32}
+        nand_read_only_guard: {type: boolean}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
+
+    OverviewResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required: [board_id, compatible, config_gen, receipt]
+      properties:
+        board_id: {type: string}
+        compatible: {type: string}
+        config_gen: {type: integer, minimum: 0}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
+
+    BlackboxJsonExport:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required: [board_id, compatible, frame_bytes, ring_capacity, ring_ram_bytes, buffered_frames, nand_writes, ram_only_invariant, frames]
+      properties:
+        board_id: {type: string}
+        compatible: {type: string}
+        frame_bytes: {type: integer, const: 128}
+        ring_capacity: {type: integer, const: 1024}
+        ring_ram_bytes: {type: integer, const: 131072}
+        buffered_frames: {type: integer, minimum: 0, maximum: 1024}
+        nand_writes: {type: integer, const: 0}
+        ram_only_invariant: {type: boolean, const: true}
+        frames:
+          type: array
+          items: {type: object, additionalProperties: true}
+
+    WanFlushRequest:
+      type: object
+      required: [ifindex, vlan_id, pppoe_sid]
+      properties:
+        ifindex: {type: integer, minimum: 1}
+        vlan_id: {type: integer, minimum: 0, maximum: 4094}
+        pppoe_sid: {type: integer, minimum: 0, maximum: 65535}
+
+    WanFlushResponse:
+      type: object
+      required: [wanid_mask, matched, flushed, receipt]
+      properties:
+        wanid_mask: {type: integer}
+        matched: {type: integer}
+        flushed: {type: integer}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
+
+    OtaStatusResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required: [board_id, compatible, flash_topology, heyang_read_only_guard, boot_confirmed, receipt]
+      properties:
+        board_id: {type: string}
+        compatible: {type: string}
+        flash_topology: {type: string}
+        heyang_read_only_guard: {type: boolean}
+        boot_confirmed: {type: boolean}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
 
     TxChangeItem:
       type: object
@@ -203,6 +350,7 @@ components:
           type: object
           properties:
             affected_domains: {type: array, items: {type: string}}
+            affected_executors: {type: array, items: {type: string}}
             shared_fault_domain_warnings: {type: array, items: {type: string}}
         required_capabilities:
           type: array
@@ -264,20 +412,32 @@ paths:
       security: []
       responses:
         "200":
-          description: "Control plane healthy with board/version/boot_id/HEAD readiness"
+          description: "Control plane healthy with dual board_id/compatible, boot_id, and zwrt-txcfg HEAD readiness"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HealthResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/health:
     get:
       summary: "Alias for /api/v2/healthz"
       security: []
       responses:
-        "200": {description: "Healthy"}
+        "200":
+          description: "Healthy"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/HealthResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/auth/login:
     post:
       summary: "Authenticate admin user and issue HttpOnly/SameSite=Strict/Secure cookie plus CSRF token"
       security: []
       responses:
         "200": {description: "Authenticated"}
-        "401": {description: "Invalid credentials or rate limited"}
+        "401": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/auth/logout:
     post:
       summary: "Invalidate current session and immediately close associated SSE streams"
@@ -285,16 +445,18 @@ paths:
         - $ref: "#/components/parameters/CsrfToken"
       responses:
         "200": {description: "Session terminated"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/auth/status:
     get:
       summary: "Current session authentication and setup-completed status"
       responses:
         "200": {description: "Session status"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
 
   # --- Shared Fact Snapshot, Capabilities, SSE, Blackbox ---
   /api/v2/stream:
     get:
-      summary: "WHATWG EventSource SSE stream (cookie-authenticated only; query token forbidden)"
+      summary: "WHATWG EventSource SSE stream (cookie-authenticated only; query token forbidden; retry 2000ms; : heartbeat; queue 64)"
       parameters:
         - name: topics
           in: query
@@ -306,22 +468,100 @@ paths:
           schema: {type: string}
       responses:
         "200":
-          description: "text/event-stream incremental frames (see events.yaml)"
+          description: "text/event-stream incremental frames (see events.yaml: snapshot.delta, blackbox.event, auth.revoked, etc.)"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/overview:
     get:
-      summary: "Single-sample shared overview snapshot with 5D receipts (hw=0 never yields fake 100%)"
+      summary: "Single-sample shared overview snapshot with dual board_id+compatible and flat Receipt5D (hw=0 never yields fake 100%)"
       responses:
-        "200": {description: "Overview snapshot"}
+        "200":
+          description: "Overview snapshot"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OverviewResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+  /api/v2/xray:
+    get:
+      summary: "Alias for /api/v2/overview returning identical shared snapshot with board_id+compatible and flat Receipt5D"
+      responses:
+        "200":
+          description: "Overview snapshot"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OverviewResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/capabilities:
     get:
-      summary: "Authoritative per-board hardware capability matrix (USB D-22 Unsupported, FTTR matrix, 32 HW slots)"
+      summary: "Authoritative per-board hardware capability matrix (board_id+compatible, USB D-22 Unsupported, FTTR matrix, 32 HW slots)"
       responses:
-        "200": {description: "Board capabilities"}
+        "200":
+          description: "Board capabilities"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CapabilitiesResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/blackbox/frames:
     get:
-      summary: "Read fixed 128-byte unattended 1 Hz blackbox ring frames (1024 frames = 128 KiB RAM)"
+      summary: "Read fixed 128-byte unattended 1 Hz blackbox ring frames (1024 frames = 128 KiB RAM, 17m04s window)"
+      parameters:
+        - name: since_seq
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 1024, default: 120}
       responses:
-        "200": {description: "Blackbox frames with validity bitmaps"}
+        "200":
+          description: "Blackbox frames with validity bitmaps"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BlackboxJsonExport"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
+  /api/v2/blackbox/freeze:
+    post:
+      summary: "Freeze existing captured 1024-frame blackbox ring evidence and elevate forward sampling from trigger point"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Freeze window anchored"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/blackbox/export:
+    get:
+      summary: "Export pure in-memory blackbox ring (1024 x 128 B = 128 KiB, 17m04s) as binary F4BB archive or JSON"
+      parameters:
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["bin", "json"]
+            default: "bin"
+          description: "bin returns application/octet-stream (F4BB magic + u16 LE version + u16 LE count + N x 128 B frames); json returns BlackboxJsonExport"
+      responses:
+        "200":
+          description: "Blackbox ring export in requested format (0 NAND writes)"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+                description: "8-byte header (4B ASCII 'F4BB' + u16 LE version + u16 LE frame count) followed by N x 128 B FlightFrame128 records"
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlackboxJsonExport"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/overview/connections:
     get:
       summary: "Bounded active conntrack table inspector with explicit complete/truncated marker"
@@ -386,6 +626,27 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ApiError"}
+  /api/v2/tx/preview:
+    post:
+      summary: "Preview transactional changes and impact without committing (alias of /api/v2/tx/diff backed by zwrt-txcfg)"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TxDiffRequest"}
+      responses:
+        "200":
+          description: "Normalized diff and impact preview"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TxDiffResponse"}
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/tx/commit:
     post:
       summary: "Persist candidate WAL, arm independent txguard (if Managed), and apply projection"
@@ -393,8 +654,9 @@ paths:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
       responses:
-        "200": {description: "Applied (Observing or ReadbackVerified)"}
-        "409": {description: "Conflict or slot exhaustion"}
+        "200": {description: "Applied (Observing or ReadbackVerified) with flat Receipt5D"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/tx/confirm:
     post:
       summary: "Explicitly confirm Observing Managed transaction and atomically switch HEAD"
@@ -402,7 +664,9 @@ paths:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
       responses:
-        "200": {description: "HEAD committed"}
+        "200": {description: "HEAD committed with flat Receipt5D"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/tx/rollback:
     post:
       summary: "Abort Pending transaction or roll back to specified confirmed generation"
@@ -410,7 +674,19 @@ paths:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
       responses:
-        "200": {description: "Rolled back and verified"}
+        "200": {description: "Rolled back and verified with flat Receipt5D"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/tx/recover:
+    post:
+      summary: "Recover incomplete WAL transaction after power-loss or daemon crash via zwrt-txcfg"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "WAL recovery completed with flat Receipt5D"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/tx/drift:
     get:
       summary: "Inspect three-way drift (Last Confirmed / Current Observed / New Candidate)"
@@ -479,7 +755,34 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
-      responses: {"202": {description: "Task created"}}
+      responses:
+        "202": {description: "Task created"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/wan/lines:
+    get:
+      summary: "Logical WAN lines with 9-field multiwan_line_identity, dual board_id+compatible, and flat Receipt5D"
+      responses:
+        "200": {description: "WAN line inventory"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/wan/flush:
+    post:
+      summary: "Trigger Patch 749 precision hardware WAN flush by (ifindex, vlan_id, pppoe_sid); raw hw slot masks rejected"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WanFlushRequest"}
+      responses:
+        "200":
+          description: "Flush result with flat Receipt5D"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WanFlushResponse"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/ipv6:
     get:
       summary: "IPv6 multi-prefix PD, source-specific routes, and RA/DHCPv6 state"
@@ -538,8 +841,28 @@ paths:
       responses: {"200": {description: "OK"}}
   /api/v2/traffic/limits:
     get:
-      summary: "32-slot hardware MAC rate-limit inventory (online/offline/programmed separated) and canonical bit/s caps"
-      responses: {"200": {description: "OK"}}
+      summary: "32-slot hardware MAC rate-limit inventory (online/offline/programmed separated), canonical bit/s caps, and flat Receipt5D"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Allocate or update one hardware MAC rate-limit slot in canonical bit/s (33rd slot rejects with 409 HARDWARE_SLOTS_EXHAUSTED)"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RateLimitSpec"}
+      responses:
+        "200": {description: "Slot allocated or updated with flat Receipt5D"}
+        "409":
+          description: "HARDWARE_SLOTS_EXHAUSTED (with SlotAllocationErrorDetails in details) or REPLAY_READ_ONLY"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiError"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/traffic/lowlat:
     get:
       summary: "Auto-VIP, AQL (auto/gaming/throughput), CPU0/CPU1 affinity, FullCone 984, TCP congestion control (BBR)"
@@ -736,10 +1059,28 @@ paths:
     get:
       summary: "Hostname, timezone, NTP, ZRAM, safe LEDs, CPUFreq (500-1200 MHz)"
       responses: {"200": {description: "OK"}}
+  /api/v2/ota/status:
+    get:
+      summary: "OTA FlashTopology, Heyang read-only guard, dual board_id+compatible, and boot confirmation status"
+      responses:
+        "200":
+          description: "OTA status"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OtaStatusResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/system/ota:
     get:
       summary: "Signed OTA manifest check, single-UBI layout status, Heyang read-only guard, boot confirmation state"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200":
+          description: "OTA status"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OtaStatusResponse"}
+        default:
+          $ref: "#/components/responses/ErrorResponse"
   /api/v2/system/ota/apply:
     post:
       summary: "Execute signed OTA or local *-sysupgrade.bin flash (rejects *-transit.itb and Heyang 256M)"

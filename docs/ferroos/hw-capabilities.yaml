@@ -27,9 +27,18 @@ platform_invariants:
   flight_frame_bytes: 128
   flight_ring_frames: 1024
   flight_ring_ram_kib: 128
+  flight_window_duration_s: 1024
+  flight_window_duration_human: "17m04s"
+  flight_export_magic: "F4BB"
   flight_total_fixed_ram_bytes: 262144
   flight_zero_viewer_sampling_hz: 1
   flight_nand_writes: 0
+  board_identity_contract:
+    dual_fields_required: true
+    canonical_fields: ["board_id", "compatible"]
+    board_id_description: "Canonical FerroOS short board slug (e.g. g100s-17n3)"
+    compatible_description: "Device Tree /proc/device-tree/compatible string (e.g. zte,g100s-17n3)"
+    wire_rule: "All API capability, healthz, overview, and blackbox payloads MUST emit both board_id and compatible."
   fxs_voip_rj11_supported: false
   slic_chip_safe_reset: "Si32192 (SLIC_RST low)"
   pca9535_0x22_disabled_protect: true
@@ -183,6 +192,7 @@ memory_budget_accounting:
 
 boards:
   g100s-17n3:
+    board_id: "g100s-17n3"
     compatible: "zte,g100s-17n3"
     display_name: "G100S-17N3 (512M NAND)"
     vid: 14
@@ -212,6 +222,7 @@ boards:
     ga_board_qualification: "required"
 
   g100p-17n3-256m:
+    board_id: "g100p-17n3-256m"
     compatible: "zte,g100p-17n3-256m"
     display_name: "G100P-17N3 (256M NAND)"
     vid: 10
@@ -243,6 +254,7 @@ boards:
     ga_board_qualification: "required_winbond_only"
 
   g100p-17n6:
+    board_id: "g100p-17n6"
     compatible: "zte,g100p-17n6"
     display_name: "G100P-17N6 (512M NAND)"
     vid: 11

@@ -52,6 +52,11 @@ frame_envelope:
     ttl_ms: {type: integer, description: "Freshness TTL after which UI must mark Stale"}
 
 events:
+  - event: "snapshot.delta"
+    topic: "snapshot"
+    cadence: "up to 1 Hz on shared snapshot change when viewer connected"
+    fields: ["board_id", "compatible", "config_gen", "hw_offload_conn_pct_or_unknown", "zcam_used", "mem_available_kib", "receipt"]
+
   - event: "hud.delta"
     topic: "hud"
     cadence: "0.5 Hz when viewer connected"
@@ -96,3 +101,8 @@ events:
     topic: "system"
     cadence: "immediate_on_logout_or_revoke"
     fields: ["reason"]
+
+event_naming_contract:
+  style: "dot_separated_lowercase"
+  underscore_names_forbidden: true
+  canonical_examples: ["auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state"]

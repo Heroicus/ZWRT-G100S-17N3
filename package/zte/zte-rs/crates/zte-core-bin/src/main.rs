@@ -51,20 +51,61 @@ mod tests {
     #[cfg(feature = "cockpit")]
     use std::collections::HashSet;
 
-    #[cfg(not(feature = "native-os"))]
+    #[cfg(all(not(feature = "native-os"), not(feature = "ferro-api")))]
     #[test]
     fn production_has_no_alternate_init_or_flash_path() {
         assert_eq!(APPLETS.len(), 25);
-        for name in ["init", "sysupgrade", "zwrt-netd", "zte-agentd", "zwrt-cockpit"] {
+        for name in [
+            "init",
+            "sysupgrade",
+            "zwrt-netd",
+            "zte-agentd",
+            "zte-mcp",
+            "zwrt-cockpit",
+            "ferro-apid",
+        ] {
             assert!(dispatch::find_applet(APPLETS, name).is_none());
         }
         assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
     }
 
+    #[cfg(all(feature = "ferro-api", not(feature = "native-os")))]
+    #[test]
+    fn ferro_api_registers_ferro_apid_and_excludes_ai_mcp_and_alternate_init() {
+        assert_eq!(APPLETS.len(), 26);
+        assert!(dispatch::find_applet(APPLETS, "ferro-apid").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zte-ota").is_some());
+        for forbidden in [
+            "init",
+            "sysupgrade",
+            "zwrt-netd",
+            "zte-agentd",
+            "zte-mcp",
+            "zwrt-cockpit",
+        ] {
+            assert!(
+                dispatch::find_applet(APPLETS, forbidden).is_none(),
+                "ferro-api feature must never register {forbidden}"
+            );
+        }
+        assert_eq!(run(&["/usr/sbin/ferro-apid".into(), "--help".into()]), 0);
+        assert_eq!(run(&["/usr/sbin/ferro-apid".into(), "--version".into()]), 0);
+        assert_eq!(
+            run(&[
+                "/usr/sbin/zte-core".into(),
+                "ferro-apid".into(),
+                "--check-config".into()
+            ]),
+            0
+        );
+    }
+
     #[cfg(feature = "cockpit")]
     #[test]
     fn registers_all_41_unique_applets_and_preserves_all_legacy_symlinks() {
-        assert_eq!(APPLETS.len(), 41);
+        let expected_len = if cfg!(feature = "ferro-api") { 42 } else { 41 };
+        assert_eq!(APPLETS.len(), expected_len);
         let expected_2_0 = [
             "init",
             "zwrt-init",
@@ -111,7 +152,7 @@ mod tests {
             "zte-iptv-ctl",
         ];
         let names: HashSet<&str> = APPLETS.iter().map(|a| a.name).collect();
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), expected_len);
         for name in expected_2_0.iter().chain(expected_legacy.iter()) {
             assert!(names.contains(name), "missing applet: {name}");
         }

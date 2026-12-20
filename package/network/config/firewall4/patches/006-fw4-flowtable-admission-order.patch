@@ -1,0 +1,44 @@
+From: FerroOS 4.0 <ferroos@zwrt.local>
+Subject: [PATCH] fw4: enforce FerroOS P0-06 forward-chain flowtable admission order
+
+Standard OpenWrt fw4 emits `flow offload @ft` before
+`{% fw4.includes('chain-prepend', 'forward') %}` and without guarding
+against SQM L7 drop marks, VPN/IPsec XFRM tunnels, WireGuard, TUN-XDP
+proxy bypass marks, or explicit flowtable deny gates. As a result,
+blocked, quarantined, software-rate-limited, or `xfrm0` / IPv6 NAT66+XFRM
+flows could bypass forward filters straight into NPU hardware offload.
+
+Freeze the `chain forward` admission order in `ruleset.uc` per FerroOS 4.0
+P0-04 / P0-06:
+1. Run `chain-prepend` forward hooks (quarantine, MAC time-block, custom
+   deny rules) BEFORE `flow offload @ft`.
+2. Enforce Patch 317 SQM L7 app drop (`ct mark 0x5351fffe`) TCP RST/drop
+   BEFORE `flow offload @ft`.
+3. Guard IPv4/IPv6 unicast `flow offload @ft` rules against:
+   - `meta mark & 0x000f0000 == 0` (`VpnExemption` bits `[19:16]`: IPsec
+     XFRM, IPv6 NAT66+XFRM, WireGuard, control plane)
+   - `meta mark & 0x00100000 == 0` (`META_FT_DENY_OFFLOAD`, software
+     rate-limit / inspection gate)
+   - `meta mark & 0x0000ff00 != 0x00000100` (TUN-XDP proxy bypass mark,
+     preserving direct mark `0x0200`)
+   - `iifname != "xfrm*" oifname != "xfrm*"` and
+     `iifname != "wg*" oifname != "wg*"`
+   - Multicast exclusions (`224.0.0.0/4`, `ff00::/8`) from patch 003.
+
+---
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -135,8 +135,10 @@
+ 		type filter hook forward priority filter; policy {{ fw4.forward_policy(true) }};
+ 
++{% fw4.includes('chain-prepend', 'forward') %}
++		ct mark 0x5351fffe meta l4proto tcp counter reject with tcp reset comment "!fw4: FerroOS SQM L7 drop TCP";
++		ct mark 0x5351fffe counter drop comment "!fw4: FerroOS SQM L7 drop";
+ {% if (length(flowtable_devices) > 0): %}
+-		meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
+-		meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
++		meta mark & 0x000f0000 == 0 meta mark & 0x00100000 == 0 meta mark & 0x0000ff00 != 0x00000100 iifname != "xfrm*" oifname != "xfrm*" iifname != "wg*" oifname != "wg*" meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow offload @ft;
++		meta mark & 0x000f0000 == 0 meta mark & 0x00100000 == 0 meta mark & 0x0000ff00 != 0x00000100 iifname != "xfrm*" oifname != "xfrm*" iifname != "wg*" oifname != "wg*" meta nfproto ipv6 meta l4proto { tcp, udp } ip6 daddr != ff00::/8 flow offload @ft;
+ {% endif %}
+-{% fw4.includes('chain-prepend', 'forward') %}
+ 		ct state vmap { established : accept, related : accept{% if (fw4.default_option("drop_invalid")): %}, invalid : drop{% endif %} } comment "!fw4: Handle forwarded flows"

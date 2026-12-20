@@ -32,7 +32,7 @@ domains:
         collapsible_group: core
       - route: overview/timemachine
         title: "黑匣子时光机"
-        api_prefixes: ["/api/v2/blackbox/frames", "/api/v2/flight/timeline", "/api/v2/flight/events", "/api/v2/flight/window", "/api/v2/flight/freeze", "/api/v2/flight/plan"]
+        api_prefixes: ["/api/v2/blackbox/frames", "/api/v2/blackbox/freeze", "/api/v2/blackbox/export", "/api/v2/flight/timeline", "/api/v2/flight/events", "/api/v2/flight/window", "/api/v2/flight/freeze", "/api/v2/flight/plan"]
         stage: alpha
         collapsible_group: core
       - route: overview/resources
@@ -109,7 +109,7 @@ domains:
         collapsible_group: core
       - route: wan/multiwan
         title: "多线 WAN 与 PPPoE 多拨"
-        api_prefixes: ["/api/v2/wan/multiwan", "/api/v2/wan/multiwan/redial"]
+        api_prefixes: ["/api/v2/wan/multiwan", "/api/v2/wan/multiwan/redial", "/api/v2/wan/lines", "/api/v2/wan/flush"]
         stage: alpha
         collapsible_group: core
       - route: wan/ipv6
@@ -255,7 +255,7 @@ domains:
         collapsible_group: core
       - route: system/ledger
         title: "事务账本与配置漂移"
-        api_prefixes: ["/api/v2/tx/status", "/api/v2/tx/diff", "/api/v2/tx/commit", "/api/v2/tx/confirm", "/api/v2/tx/rollback", "/api/v2/tx/drift", "/api/v2/tx/drift-resolve", "/api/v2/tx/ledger"]
+        api_prefixes: ["/api/v2/tx/status", "/api/v2/tx/diff", "/api/v2/tx/preview", "/api/v2/tx/commit", "/api/v2/tx/confirm", "/api/v2/tx/rollback", "/api/v2/tx/recover", "/api/v2/tx/drift", "/api/v2/tx/drift-resolve", "/api/v2/tx/ledger"]
         stage: alpha
         collapsible_group: core
       - route: system/artifacts
@@ -265,7 +265,7 @@ domains:
         collapsible_group: core
       - route: system/ota
         title: "签名 OTA、本地固件升级与防砖恢复"
-        api_prefixes: ["/api/v2/system/ota"]
+        api_prefixes: ["/api/v2/system/ota", "/api/v2/ota/status"]
         stage: alpha
         collapsible_group: core
       - route: system/extensions

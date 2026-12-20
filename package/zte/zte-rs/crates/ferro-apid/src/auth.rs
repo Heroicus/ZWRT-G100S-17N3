@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Session authentication, `HttpOnly; SameSite=Strict; Secure` cookie issuance,
-//! Origin/Host same-origin verification, and per-session CSRF enforcement.
+//! exact-scheme Origin/Host same-origin verification, and per-session CSRF enforcement.
 //!
-//! Strictly forbids passing credentials via URL query tokens (including SSE).
+//! Security invariants:
+//! - Strictly forbids passing credentials via URL query tokens (including SSE).
+//! - Zero hardcoded plaintext passwords in production defaults: `AuthConfig::default()`
+//!   authenticates against `/etc/shadow` and fails closed if missing, locked (`!`/`*`),
+//!   or empty.
+//! - Same-Origin validation enforces exact `(scheme, host, port)` equality so HTTPS
+//!   deployments reject `http://` downgrade origins (`Origin: http://router` or `:443`
+//!   under `http://`).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::crypto::{ct_eq, hash_password_salted, random_hex_token, verify_password_salted};
@@ -12,35 +21,85 @@ use crate::crypto::{ct_eq, hash_password_salted, random_hex_token, verify_passwo
 pub const SESSION_COOKIE_NAME: &str = "ferro_session";
 pub const CSRF_HEADER_NAME: &str = "x-ferro-csrf";
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 12 * 3600;
+pub const DEFAULT_SHADOW_PATH: &str = "/etc/shadow";
 const MAX_ACTIVE_SESSIONS: usize = 64;
+
+/// Authoritative credential verification backend (zero hardcoded production passwords).
+#[derive(Clone, Debug)]
+pub enum CredentialSource {
+    /// Production default: verify against Linux `/etc/shadow` (or sysroot-prefixed path).
+    /// Supports `$sha256$<salt>$<hex>` on all platforms and standard POSIX `crypt_r(3)`
+    /// (`$1$`, `$5$`, `$6$`, `$2b$`) on Linux musl targets. Fails closed on missing,
+    /// empty, or locked (`!`/`*`) shadow hashes.
+    SystemShadow { shadow_path: PathBuf },
+    /// External hash file (e.g. `/etc/ferro/admin.hash`) containing a single line
+    /// `$sha256$<salt>$<hex>` or `username:$sha256$<salt>$<hex>`.
+    HashFile { path: PathBuf },
+    /// Pre-hashed `$sha256$<salt>$<hex>` credential provisioned by caller.
+    SaltedHash(String),
+    /// Explicitly unconfigured fail-closed mode: rejects all logins.
+    Unconfigured,
+}
 
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     pub require_auth: bool,
     pub username: String,
-    pub password_hash: String,
+    pub credential_source: CredentialSource,
     pub session_ttl_secs: u64,
-    /// When true, always emit `Secure` on `Set-Cookie`. Even when false (e.g.
-    /// plain local test), `X-Forwarded-Proto: https` automatically enables `Secure`.
+    /// When true, always emit `Secure` on `Set-Cookie` and require `https://` Origin.
+    /// Even when false (e.g. local HTTP dev/test), `X-Forwarded-Proto: https` automatically
+    /// enforces `Secure` cookies and `https://` Origin matching.
     pub secure_cookie: bool,
 }
 
 impl AuthConfig {
-    pub fn with_password(username: &str, plaintext_password: &str) -> Self {
-        let salt = &random_hex_token()[..16];
+    /// Production constructor reading credentials from `/etc/shadow` (or custom shadow path).
+    pub fn from_shadow(username: &str, shadow_path: PathBuf) -> Self {
         Self {
             require_auth: true,
             username: username.to_string(),
-            password_hash: hash_password_salted(plaintext_password, salt),
+            credential_source: CredentialSource::SystemShadow { shadow_path },
             session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
             secure_cookie: true,
         }
     }
+
+    /// Production constructor reading a salted hash from an external file.
+    pub fn from_hash_file(username: &str, path: PathBuf) -> Self {
+        Self {
+            require_auth: true,
+            username: username.to_string(),
+            credential_source: CredentialSource::HashFile { path },
+            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+            secure_cookie: true,
+        }
+    }
+
+    /// Production constructor accepting an already-salted `$sha256$<salt>$<hex>` hash.
+    pub fn from_salted_hash(username: &str, salted_hash: String) -> Self {
+        Self {
+            require_auth: true,
+            username: username.to_string(),
+            credential_source: CredentialSource::SaltedHash(salted_hash),
+            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+            secure_cookie: true,
+        }
+    }
+
+    /// Test-only helper hashing a plaintext password into a random-salted in-memory hash.
+    /// NEVER call this with hardcoded credentials in production code paths.
+    pub fn for_test_only(username: &str, plaintext_password: &str) -> Self {
+        let salt = &random_hex_token()[..16];
+        Self::from_salted_hash(username, hash_password_salted(plaintext_password, salt))
+    }
 }
 
 impl Default for AuthConfig {
+    /// Safe production default: authenticates `root` against `/etc/shadow` with fail-closed
+    /// semantics (zero hardcoded passwords).
     fn default() -> Self {
-        Self::with_password("root", "ferro-initial-change-me")
+        Self::from_shadow("root", PathBuf::from(DEFAULT_SHADOW_PATH))
     }
 }
 
@@ -76,15 +135,29 @@ impl AuthError {
         }
     }
 
+    /// Canonical UPPER_SNAKE_CASE `openapi.yaml#ApiError.code` enum value.
     pub const fn code_str(self) -> &'static str {
+        match self {
+            Self::InvalidCredentials
+            | Self::MissingSession
+            | Self::InvalidOrExpiredSession
+            | Self::QueryTokenForbidden => "UNAUTHORIZED",
+            Self::OriginMismatch => "ORIGIN_MISMATCH",
+            Self::CsrfInvalid => "CSRF_VALIDATION_FAILED",
+            Self::ReplayModeReadOnly => "REPLAY_READ_ONLY",
+        }
+    }
+
+    /// Fine-grained machine-readable detail reason carried in `ApiError.details.reason`.
+    pub const fn reason_str(self) -> &'static str {
         match self {
             Self::InvalidCredentials => "invalid_credentials",
             Self::MissingSession => "missing_session",
             Self::InvalidOrExpiredSession => "invalid_or_expired_session",
             Self::QueryTokenForbidden => "query_token_forbidden",
             Self::OriginMismatch => "origin_mismatch",
-            Self::CsrfInvalid => "csrf_invalid",
-            Self::ReplayModeReadOnly => "replay_mode_read_only",
+            Self::CsrfInvalid => "csrf_validation_failed",
+            Self::ReplayModeReadOnly => "replay_read_only",
         }
     }
 }
@@ -124,37 +197,73 @@ pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str>
     None
 }
 
-/// Extract the `host[:port]` authority portion from an `Origin` or `Referer` URL.
-pub fn extract_url_authority(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        None
+/// Split an HTTP host/authority (`host`, `host:port`, `[::1]`, `[::1]:8443`) into
+/// normalized lowercase `(host, effective_port)` using `default_port`.
+fn parse_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('@') || s.contains('/') || s.contains(' ') {
+        return None;
+    }
+    if let Some(after_open) = s.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = after_open[..close].to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let rest = &after_open[close + 1..];
+        let port = if rest.is_empty() {
+            default_port
+        } else if let Some(p_str) = rest.strip_prefix(':') {
+            let p = p_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        } else {
+            return None;
+        };
+        return Some((format!("[{host}]"), port));
+    }
+
+    if let Some((h, p_str)) = s.rsplit_once(':') {
+        if h.contains(':') || h.is_empty() {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((h.to_ascii_lowercase(), p))
     } else {
-        Some(authority)
+        Some((s.to_ascii_lowercase(), default_port))
     }
 }
 
-/// Strip default port (`:80` / `:443`) for clean same-origin comparison.
-fn normalize_host(raw: &str) -> String {
-    let s = raw.trim().to_ascii_lowercase();
-    if let Some(stripped) = s.strip_suffix(":443") {
-        stripped.to_string()
-    } else if let Some(stripped) = s.strip_suffix(":80") {
-        stripped.to_string()
+/// Parse `(scheme, normalized_host, effective_port)` from an `Origin` or `Referer` URL.
+/// Only strips `:443` for `https://` and `:80` for `http://` via explicit scheme defaults.
+pub fn parse_url_origin(url: &str) -> Option<(&'static str, String, u16)> {
+    let (scheme, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", 443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http", 80u16, r)
     } else {
-        s
-    }
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = parse_host_port(authority, default_port)?;
+    Some((scheme, host, port))
 }
 
-/// Validate `Origin` (or `Referer` fallback) against expected `Host` / `X-Forwarded-Host`.
-/// Missing both `Origin` and `Referer` is permitted ONLY for non-browser direct UDS CLI
-/// calls that carry an explicit Host or none; whenever `Origin` or `Referer` IS present,
-/// it MUST strictly match the effective Host.
+/// Validate `Origin` (or `Referer` fallback) against expected `(scheme, host, port)`.
+///
+/// - When `expected_https` is `true`, ONLY `https://` origins match; `http://` downgrade
+///   attempts (including `http://host:443`) are strictly rejected with `OriginMismatch`.
+/// - Only default port `:443` is normalized under `https://` and `:80` under `http://`.
+/// - Whenever `Origin` or `Referer` IS present, it MUST strictly match; missing both is
+///   permitted only when `require_origin_header == false` (non-browser direct UDS CLI calls).
 pub fn validate_same_origin(
     effective_host: Option<&str>,
+    expected_https: bool,
     origin: Option<&str>,
     referer: Option<&str>,
     require_origin_header: bool,
@@ -167,17 +276,103 @@ pub fn validate_same_origin(
             Ok(())
         };
     };
-    let Some(host) = effective_host.filter(|h| !h.trim().is_empty()) else {
+    let Some(host_raw) = effective_host.filter(|h| !h.trim().is_empty()) else {
         return Err(AuthError::OriginMismatch);
     };
-    let Some(src_auth) = extract_url_authority(src_url) else {
+    let expected_scheme = if expected_https { "https" } else { "http" };
+    let expected_default_port = if expected_https { 443 } else { 80 };
+
+    let Some((src_scheme, src_host, src_port)) = parse_url_origin(src_url) else {
         return Err(AuthError::OriginMismatch);
     };
-    if normalize_host(src_auth) == normalize_host(host) {
+    let Some((exp_host, exp_port)) = parse_host_port(host_raw, expected_default_port) else {
+        return Err(AuthError::OriginMismatch);
+    };
+
+    if src_scheme == expected_scheme && src_host == exp_host && src_port == exp_port {
         Ok(())
     } else {
         Err(AuthError::OriginMismatch)
     }
+}
+
+/// Look up a user's password hash field in a POSIX `/etc/shadow` file.
+pub fn lookup_shadow_hash(shadow_path: &std::path::Path, username: &str) -> Option<String> {
+    let content = fs::read_to_string(shadow_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let user = fields.next()?;
+        let hash = fields.next()?;
+        if user == username {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+/// Verify a plaintext password against a stored shadow/salted hash.
+/// Fails closed on empty hashes, locked accounts (`!`, `*`), or unsupported formats.
+pub fn verify_stored_hash(password: &str, stored_hash: &str) -> bool {
+    let h = stored_hash.trim();
+    if h.is_empty() || h.starts_with('!') || h.starts_with('*') || h == "x" {
+        return false;
+    }
+    if h.starts_with("$sha256$") {
+        return verify_password_salted(password, h);
+    }
+    verify_unix_crypt(password, h)
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn verify_unix_crypt(password: &str, stored_hash: &str) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+
+    #[repr(C, align(8))]
+    struct MuslCryptData {
+        initialized: c_int,
+        buf: [u8; 512],
+    }
+
+    extern "C" {
+        fn crypt_r(
+            key: *const c_char,
+            salt: *const c_char,
+            data: *mut MuslCryptData,
+        ) -> *const c_char;
+    }
+
+    let Ok(c_pass) = CString::new(password) else {
+        return false;
+    };
+    let Ok(c_salt) = CString::new(stored_hash) else {
+        return false;
+    };
+    let mut data = MuslCryptData {
+        initialized: 0,
+        buf: [0u8; 512],
+    };
+    let res = unsafe { crypt_r(c_pass.as_ptr(), c_salt.as_ptr(), &mut data) };
+    if res.is_null() {
+        return false;
+    }
+    let out = unsafe { CStr::from_ptr(res) }.to_bytes();
+    // musl returns "*" on invalid salt/failure
+    if out.is_empty() || out[0] == b'*' {
+        return false;
+    }
+    ct_eq(out, stored_hash.as_bytes())
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+fn verify_unix_crypt(_password: &str, _stored_hash: &str) -> bool {
+    // On non-musl development hosts (e.g. macOS), avoid linking external libcrypt;
+    // fail closed for non-$sha256$ hashes. Production OpenWrt aarch64-musl uses crypt_r above.
+    false
 }
 
 /// Thread-safe server-side session and CSRF manager.
@@ -198,6 +393,36 @@ impl AuthEngine {
         &self.cfg
     }
 
+    fn verify_credentials(&self, username: &str, password: &str) -> bool {
+        if !ct_eq(username.as_bytes(), self.cfg.username.as_bytes()) {
+            return false;
+        }
+        match &self.cfg.credential_source {
+            CredentialSource::SystemShadow { shadow_path } => {
+                match lookup_shadow_hash(shadow_path, username) {
+                    Some(hash) => verify_stored_hash(password, &hash),
+                    None => false,
+                }
+            }
+            CredentialSource::HashFile { path } => {
+                let Ok(raw) = fs::read_to_string(path) else {
+                    return false;
+                };
+                let line = raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+                let Some(entry) = line else {
+                    return false;
+                };
+                if let Some((u, h)) = entry.split_once(':') {
+                    ct_eq(u.as_bytes(), username.as_bytes()) && verify_stored_hash(password, h)
+                } else {
+                    verify_stored_hash(password, entry)
+                }
+            }
+            CredentialSource::SaltedHash(hash) => verify_stored_hash(password, hash),
+            CredentialSource::Unconfigured => false,
+        }
+    }
+
     /// Authenticate username/password and mint a new server-side session + CSRF token.
     pub fn login(
         &self,
@@ -205,9 +430,7 @@ impl AuthEngine {
         password: &str,
         now_sec: u64,
     ) -> Result<SessionRecord, AuthError> {
-        if !ct_eq(username.as_bytes(), self.cfg.username.as_bytes())
-            || !verify_password_salted(password, &self.cfg.password_hash)
-        {
+        if !self.verify_credentials(username, password) {
             return Err(AuthError::InvalidCredentials);
         }
 
@@ -265,11 +488,13 @@ impl AuthEngine {
         map.remove(session_id).is_some()
     }
 
-    /// Validate CSRF token and same-origin headers for a state-changing request.
+    /// Validate CSRF token, exact-scheme same-origin, and replay-mode read-only guard.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate_write_guard(
         &self,
         session: &SessionRecord,
         effective_host: Option<&str>,
+        expected_https: bool,
         origin: Option<&str>,
         referer: Option<&str>,
         csrf_header: Option<&str>,
@@ -280,7 +505,7 @@ impl AuthEngine {
                 return Err(AuthError::ReplayModeReadOnly);
             }
         }
-        validate_same_origin(effective_host, origin, referer, false)?;
+        validate_same_origin(effective_host, expected_https, origin, referer, false)?;
         let Some(tok) = csrf_header else {
             return Err(AuthError::CsrfInvalid);
         };

@@ -1,11 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Zero-dependency HTTP/1.1 parser and response formatter for HTTP-over-UDS.
+//! Zero-dependency HTTP/1.1 parser and canonical `openapi.yaml` response/error formatter
+//! for HTTP-over-UDS.
+//!
+//! Hardened against HTTP request smuggling:
+//! - Rejects `Transfer-Encoding` headers with `501 Not Implemented`.
+//! - Rejects duplicate or malformed `Content-Length` headers with `400 Bad Request`.
+//! - Enforces strict `MAX_HEADER_BYTES` (16 KiB) and `MAX_BODY_BYTES` (1 MiB) limits.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zte_sys::json::JsonWriter;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a monotonic request ID for `ApiError` envelopes and audit correlation.
+pub fn next_request_id() -> String {
+    let seq = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("req-{seq:08x}")
+}
+
+/// Sanitize an optional client-supplied `X-Request-Id` header or allocate a fresh one.
+pub fn resolve_request_id(header_val: Option<&str>) -> String {
+    if let Some(raw) = header_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return trimmed.to_string();
+        }
+    }
+    next_request_id()
+}
 
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
@@ -30,6 +63,10 @@ impl HttpRequest {
         self.header("x-forwarded-proto")
             .map(|p| p.eq_ignore_ascii_case("https"))
             .unwrap_or(false)
+    }
+
+    pub fn request_id(&self) -> String {
+        resolve_request_id(self.header("x-request-id"))
     }
 
     pub fn query_param(&self, key: &str) -> Option<&str> {
@@ -67,13 +104,50 @@ impl HttpResponse {
         }
     }
 
-    pub fn error_json(status: u16, code: &str, message: &str) -> Self {
-        let mut w = zte_sys::json::JsonWriter::with_capacity(128);
+    /// Canonical `openapi.yaml#ApiError` response: `{code, message, request_id, details}`.
+    pub fn error_json(status: u16, code: &str, message: &str, request_id: &str) -> Self {
+        let mut w = JsonWriter::with_capacity(256);
         w.begin_obj();
-        w.kv_str("error", code);
+        w.kv_str("code", code);
         w.kv_str("message", message);
+        w.kv_str("request_id", request_id);
+        w.key_obj("details");
         w.end_obj();
-        Self::json(status, w.into_string())
+        w.end_obj();
+        Self::json(status, w.into_string()).with_header("X-Request-Id", request_id)
+    }
+
+    /// Canonical `openapi.yaml#ApiError` response with structured `details` JSON object.
+    pub fn error_json_with_details(
+        status: u16,
+        code: &str,
+        message: &str,
+        request_id: &str,
+        details_json: &str,
+    ) -> Self {
+        let mut w = JsonWriter::with_capacity(256 + details_json.len());
+        w.begin_obj();
+        w.kv_str("code", code);
+        w.kv_str("message", message);
+        w.kv_str("request_id", request_id);
+        w.kv_raw("details", details_json);
+        w.end_obj();
+        Self::json(status, w.into_string()).with_header("X-Request-Id", request_id)
+    }
+
+    /// Canonical `openapi.yaml#ApiError` response carrying a single string reason in `details`.
+    pub fn error_json_reason(
+        status: u16,
+        code: &str,
+        message: &str,
+        request_id: &str,
+        reason: &str,
+    ) -> Self {
+        let mut d = JsonWriter::with_capacity(96);
+        d.begin_obj();
+        d.kv_str("reason", reason);
+        d.end_obj();
+        Self::error_json_with_details(status, code, message, request_id, &d.into_string())
     }
 
     pub fn binary(status: u16, body: Vec<u8>) -> Self {
@@ -115,6 +189,7 @@ pub const fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -126,6 +201,7 @@ pub const fn status_reason(code: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Error",
     }
@@ -134,10 +210,10 @@ pub const fn status_reason(code: u16) -> &'static str {
 #[derive(Debug)]
 pub enum ReadHttpError {
     Io(io::Error),
-    Http(u16, &'static str),
+    Http(u16, &'static str, &'static str),
 }
 
-/// Read one complete HTTP/1.1 request from `stream` with strict header & body bounds.
+/// Read one complete HTTP/1.1 request from `stream` with strict header, body, and smuggling guards.
 pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHttpError> {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -147,37 +223,69 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
             break pos;
         }
         if raw.len() > MAX_HEADER_BYTES {
-            return Err(ReadHttpError::Http(431, "request headers exceed 16 KiB"));
+            return Err(ReadHttpError::Http(
+                431,
+                "VALIDATION_ERROR",
+                "request headers exceed 16 KiB",
+            ));
         }
         let n = stream.read(&mut chunk).map_err(ReadHttpError::Io)?;
         if n == 0 {
-            return Err(ReadHttpError::Http(400, "unexpected EOF before headers"));
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "unexpected EOF before headers",
+            ));
         }
         raw.extend_from_slice(&chunk[..n]);
     };
 
     if header_end > MAX_HEADER_BYTES {
-        return Err(ReadHttpError::Http(431, "request headers exceed 16 KiB"));
+        return Err(ReadHttpError::Http(
+            431,
+            "VALIDATION_ERROR",
+            "request headers exceed 16 KiB",
+        ));
     }
 
-    let head_str = std::str::from_utf8(&raw[..header_end - 4])
-        .map_err(|_| ReadHttpError::Http(400, "invalid UTF-8 in headers"))?;
+    let head_str = std::str::from_utf8(&raw[..header_end - 4]).map_err(|_| {
+        ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid UTF-8 in headers")
+    })?;
     let mut lines = head_str.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or(ReadHttpError::Http(400, "empty request line"))?;
+    let req_line = lines.next().ok_or(ReadHttpError::Http(
+        400,
+        "VALIDATION_ERROR",
+        "empty request line",
+    ))?;
     let mut parts = req_line.split_ascii_whitespace();
     let method = parts
         .next()
-        .ok_or(ReadHttpError::Http(400, "missing HTTP method"))?
+        .ok_or(ReadHttpError::Http(
+            400,
+            "VALIDATION_ERROR",
+            "missing HTTP method",
+        ))?
         .to_string();
     let target = parts
         .next()
-        .ok_or(ReadHttpError::Http(400, "missing HTTP target"))?
+        .ok_or(ReadHttpError::Http(
+            400,
+            "VALIDATION_ERROR",
+            "missing HTTP target",
+        ))?
         .to_string();
-    let _version = parts
-        .next()
-        .ok_or(ReadHttpError::Http(400, "missing HTTP version"))?;
+    let version = parts.next().ok_or(ReadHttpError::Http(
+        400,
+        "VALIDATION_ERROR",
+        "missing HTTP version",
+    ))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(ReadHttpError::Http(
+            400,
+            "VALIDATION_ERROR",
+            "unsupported HTTP version",
+        ));
+    }
 
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -186,24 +294,61 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
 
     let mut headers = BTreeMap::new();
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
 
     for line in lines {
         if line.is_empty() {
             continue;
         }
         let Some((k, v)) = line.split_once(':') else {
-            return Err(ReadHttpError::Http(400, "malformed header"));
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "malformed HTTP header",
+            ));
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim().to_string();
-        if key == "content-length" {
-            content_length = val
-                .parse::<usize>()
-                .map_err(|_| ReadHttpError::Http(400, "invalid Content-Length"))?;
-            if content_length > MAX_BODY_BYTES {
-                return Err(ReadHttpError::Http(413, "request body exceeds 1 MiB"));
-            }
+
+        // Smuggling defense (RFC 9112 §6.3):
+        // 1. Transfer-Encoding (chunked or otherwise) is explicitly unsupported on the UDS control plane.
+        if key == "transfer-encoding" {
+            return Err(ReadHttpError::Http(
+                501,
+                "VALIDATION_ERROR",
+                "Transfer-Encoding is not supported; send explicit Content-Length",
+            ));
         }
+
+        // 2. Reject duplicate, comma-separated, or non-numeric Content-Length headers.
+        if key == "content-length" {
+            if seen_content_length {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "duplicate Content-Length header rejected",
+                ));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadHttpError::Http(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid Content-Length value",
+                ));
+            }
+            content_length = val.parse::<usize>().map_err(|_| {
+                ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid Content-Length")
+            })?;
+            if content_length > MAX_BODY_BYTES {
+                return Err(ReadHttpError::Http(
+                    413,
+                    "VALIDATION_ERROR",
+                    "request body exceeds 1 MiB",
+                ));
+            }
+            seen_content_length = true;
+        }
+
         if key == "cookie" {
             headers
                 .entry(key)
@@ -227,7 +372,11 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         let want = (content_length - body.len()).min(chunk.len());
         let n = stream.read(&mut chunk[..want]).map_err(ReadHttpError::Io)?;
         if n == 0 {
-            return Err(ReadHttpError::Http(400, "unexpected EOF in request body"));
+            return Err(ReadHttpError::Http(
+                400,
+                "VALIDATION_ERROR",
+                "unexpected EOF in request body",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -254,8 +403,8 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Extract a flat string value `"key": "value"` from a JSON object payload.
-pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
+/// Find the JSON value slice immediately following `"key" :` (skipping whitespace).
+fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
     let mut rest = json;
     while let Some(pos) = rest.find(&needle) {
@@ -264,27 +413,55 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
             rest = &rest[pos + needle.len()..];
             continue;
         };
-        let after_colon = after_colon.trim_start();
-        let Some(mut chars) = after_colon.strip_prefix('"').map(|s| s.chars()) else {
-            return None;
-        };
-        let mut out = String::new();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '"' => return Some(out),
-                '\\' => match chars.next()? {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                },
-                c => out.push(c),
-            }
-        }
-        return None;
+        return Some(after_colon.trim_start());
     }
     None
+}
+
+/// Extract a flat string value `"key": "value"` from a JSON object payload.
+pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let after_colon = find_json_value_start(json, key)?;
+    let mut chars = after_colon.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Extract a flat unsigned integer `"key": 12345` from a JSON object payload.
+pub fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let after_colon = find_json_value_start(json, key)?;
+    let end = after_colon
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if end == 0 {
+        return None;
+    }
+    after_colon[..end].parse::<u64>().ok()
+}
+
+/// Extract a flat boolean `"key": true|false` from a JSON object payload.
+pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let after_colon = find_json_value_start(json, key)?;
+    if after_colon.starts_with("true") {
+        Some(true)
+    } else if after_colon.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }

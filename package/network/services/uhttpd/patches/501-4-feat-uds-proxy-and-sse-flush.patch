@@ -5,18 +5,21 @@ Extend uhttpd raw prefix proxy (-F pfx=url) for FerroOS 4.0 HTTP-over-UDS
 control plane (/api/v2 -> unix:/run/ferro/apid.sock or unix:///run/ferro/apid.sock)
 while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 - Parse unix:/path and unix:///path targets into AF_UNIX sockaddr_un with strict
-  absolute-path, length, and traversal validation; set FD_CLOEXEC on upstream FDs.
-- Detect Server-Sent Events (Accept / Content-Type: text/event-stream), preserve
-  immediate zero-buffered ustream_write(..., false) flushing, and tear down
-  upstream sockets immediately on client EOF or write_error so disconnected SSE
-  viewers never leak file descriptors or stall ferro-apid.
+  absolute-path, length, and traversal validation; set FD_CLOEXEC on upstream FDs
+  and handle Linux non-blocking AF_UNIX connect() returning EAGAIN alongside EINPROGRESS.
+- Detect Server-Sent Events (Accept / Content-Type: text/event-stream) even across
+  split upstream response header reads (zero-alloc single-read fast path, 4 KiB
+  bounded accumulator freed on header end or proxy_free), preserve immediate
+  zero-buffered ustream_write(..., false) flushing, and tear down upstream sockets
+  immediately on client EOF or write_error so disconnected SSE viewers never leak
+  file descriptors or stall ferro-apid.
 
 ---
  client.c       |   2 +-
  main.c         |   2 +-
- proxy_prefix.c | 162 +++++++++++++++++++++++++++++++++++++++++++++++++--
- uhttpd.h       |   2 +
- 4 files changed, 164 insertions(+), 4 deletions(-)
+ proxy_prefix.c | 238 +++++++++++++++++++++++++++++++++++++++++++++++++++--
+ uhttpd.h       |   4 +
+ 4 files changed, 240 insertions(+), 6 deletions(-)
 
 --- a/client.c
 +++ b/client.c
@@ -33,13 +36,20 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 +++ b/main.c
 @@ -145,7 +145,7 @@ static int usage(const char *name)
  #endif
- 		"	-h directory    Specify the document root, default is '.'\n"
- 		"	-E string       Use given virtual URL as 404 error handler\n"
--		"	-F pfx=url      Proxy raw stream to http://IP:port, e.g. /apps=http://127.0.0.1:19290\n"
-+		"	-F pfx=url      Proxy raw stream to http://IP:port or unix:/path/to.sock\n"
- 		"	-b string       Use given charset for directory listings, default to UTF-8\n"
- 		"	-I string       Use given filename as index for directories, multiple allowed\n"
- 		"	-S              Do not follow symbolic links outside of the docroot\n"
+ 		"	-h directory    Specify the document root, default is '.'
+"
+ 		"	-E string       Use given virtual URL as 404 error handler
+"
+-		"	-F pfx=url      Proxy raw stream to http://IP:port, e.g. /apps=http://127.0.0.1:19290
+"
++		"	-F pfx=url      Proxy raw stream to http://IP:port or unix:/path/to.sock
+"
+ 		"	-b string       Use given charset for directory listings, default to UTF-8
+"
+ 		"	-I string       Use given filename as index for directories, multiple allowed
+"
+ 		"	-S              Do not follow symbolic links outside of the docroot
+"
 --- a/proxy_prefix.c
 +++ b/proxy_prefix.c
 @@ -24,7 +24,9 @@
@@ -52,12 +62,18 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  #include <fcntl.h>
  #include <unistd.h>
  #include <errno.h>
-@@ -73,6 +75,16 @@
- 		return -1;
+@@ -36,6 +38,7 @@
+ #include "uhttpd.h"
  
+ #define PROXY_PREFIX_HEADER_MAX (16 * 1024)
++#define PROXY_RESP_SNIFF_MAX 4096
+ 
+ static bool proxy_prefix_path_match(struct proxy_prefix *target,
+ 				    const char *path, size_t len)
+@@ -75,6 +78,16 @@
  	return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-+}
-+
+ }
+ 
 +static int set_cloexec(int fd)
 +{
 +	int flags = fcntl(fd, F_GETFD);
@@ -66,10 +82,22 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 +		return -1;
 +
 +	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
++}
++
+ static void proxy_close_client(struct client *cl)
+ {
+ 	cl->request.connection_close = true;
+@@ -112,6 +125,9 @@
+ 
+ 	free(p->initial);
+ 	p->initial = NULL;
++	free(p->resp_hdr);
++	p->resp_hdr = NULL;
++	p->resp_hdr_len = 0;
  }
  
- static void proxy_close_client(struct client *cl)
-@@ -492,6 +504,97 @@
+ static void proxy_close_fds(struct client *cl)
+@@ -492,8 +508,154 @@
  	}
  
  	return has_connection_upgrade && has_upgrade_websocket;
@@ -124,8 +152,8 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 +	}
 +
 +	return false;
-+}
-+
+ }
+ 
 +static bool proxy_response_is_sse(const char *buf, int len)
 +{
 +	int header_end;
@@ -164,10 +192,67 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 +	}
 +
 +	return false;
- }
- 
++}
++
++static void proxy_sniff_response_sse(struct dispatch_proxy *p,
++				     const char *buf, int len)
++{
++	int header_end, take;
++	char *grown;
++
++	if (p->response_checked || !buf || len <= 0)
++		return;
++
++	if (p->is_sse) {
++		p->response_checked = true;
++		return;
++	}
++
++	if (!p->resp_hdr) {
++		header_end = proxy_find_header_end(buf, len);
++		if (header_end > 0) {
++			if (proxy_response_is_sse(buf, header_end))
++				p->is_sse = true;
++			p->response_checked = true;
++			return;
++		}
++	}
++
++	take = PROXY_RESP_SNIFF_MAX - p->resp_hdr_len;
++	if (take > len)
++		take = len;
++
++	if (take > 0) {
++		grown = realloc(p->resp_hdr, p->resp_hdr_len + take);
++		if (!grown) {
++			free(p->resp_hdr);
++			p->resp_hdr = NULL;
++			p->resp_hdr_len = 0;
++			p->response_checked = true;
++			return;
++		}
++		p->resp_hdr = grown;
++		memcpy(p->resp_hdr + p->resp_hdr_len, buf, take);
++		p->resp_hdr_len += take;
++	}
++
++	header_end = proxy_find_header_end(p->resp_hdr, p->resp_hdr_len);
++	if (header_end > 0 || p->resp_hdr_len >= PROXY_RESP_SNIFF_MAX) {
++		int check_len = header_end > 0 ? header_end : p->resp_hdr_len;
++
++		if (proxy_response_is_sse(p->resp_hdr, check_len))
++			p->is_sse = true;
++		free(p->resp_hdr);
++		p->resp_hdr = NULL;
++		p->resp_hdr_len = 0;
++		p->response_checked = true;
++	}
++}
++
  static bool is_trusted_peer(struct uh_addr *addr)
-@@ -643,6 +746,7 @@
+ {
+ 	uint32_t a;
+@@ -643,6 +805,7 @@
  	}
  
  	p->header_complete = true;
@@ -175,16 +260,9 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	ustream_set_read_blocked(cl->us, true);
  
  	if (!proxy_rewrite_request_headers(cl, header_end)) {
-@@ -724,7 +828,18 @@
- 		if (!buf || !len)
+@@ -725,11 +888,19 @@
  			break;
  
-+		if (!p->response_checked) {
-+			p->response_checked = true;
-+			if (!p->is_sse && proxy_response_is_sse(buf, len))
-+				p->is_sse = true;
-+		}
-+
  		ret = ustream_write(cl->us, buf, len, false);
 +		if (cl->us->write_error) {
 +			p->upstream_eof = true;
@@ -194,7 +272,15 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  		if (ret <= 0) {
  			ustream_set_read_blocked(us, true);
  			break;
-@@ -825,7 +940,7 @@
+ 		}
+ 
++		if (!p->response_checked)
++			proxy_sniff_response_sse(p, buf, ret);
++
+ 		ustream_consume(us, ret);
+ 
+ 		if (ret < len) {
+@@ -825,7 +996,7 @@
  	if (fd < 0)
  		return -1;
  
@@ -203,7 +289,17 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  		goto error;
  
  	ret = connect(fd, (struct sockaddr *)&p->target->addr, p->target->addrlen);
-@@ -936,6 +1051,46 @@
+@@ -834,7 +1005,8 @@
+ 		return 0;
+ 	}
+ 
+-	if (errno == EINPROGRESS) {
++	if (errno == EINPROGRESS ||
++	    (p->target->family == AF_UNIX && errno == EAGAIN)) {
+ 		p->conn.fd = fd;
+ 		p->conn.cb = proxy_connect_cb;
+ 		p->connecting = true;
+@@ -936,6 +1108,46 @@
  		*family = AF_INET;
  		return true;
  	}
@@ -250,7 +346,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  }
  
  static struct proxy_prefix *proxy_check_request_target(char *buf, int len)
-@@ -1020,6 +1175,9 @@
+@@ -1020,6 +1232,9 @@
  		if (!strchr(backend, '/'))
  			backend_valid = proxy_parse_backend_addr(backend, &addr,
  								 &addrlen, &family);
@@ -260,7 +356,7 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	}
  
  	target = calloc(1, sizeof(*target));
-@@ -1112,7 +1270,7 @@
+@@ -1112,7 +1327,7 @@
  	p->client_eof = true;
  	ustream_set_read_blocked(cl->us, true);
  
@@ -271,10 +367,12 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
  	proxy_drain_client(cl);
 --- a/uhttpd.h
 +++ b/uhttpd.h
-@@ -257,6 +257,8 @@ struct dispatch_proxy {
+@@ -257,6 +257,10 @@ struct dispatch_proxy {
  	bool upstream_open;
  	bool upstream_eof;
  	bool upstream_write_shutdown;
++	char *resp_hdr;
++	int resp_hdr_len;
 +	bool is_sse;
 +	bool response_checked;
  };

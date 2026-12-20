@@ -1180,6 +1180,47 @@ impl ZwrtConfig {
         write_file_atomic(path, &self.to_toml())
     }
 
+    /// Return dotted paths of all non-empty plaintext credentials that should be migrated to `SecretRef`.
+    pub fn plaintext_secret_paths(&self) -> Vec<String> {
+        crate::secrets::find_plaintext_secret_paths(self)
+    }
+
+    /// True if any credential field still holds an unsealed plaintext value instead of a `SecretRef`.
+    pub fn has_plaintext_secrets(&self) -> bool {
+        !self.plaintext_secret_paths().is_empty()
+    }
+
+    /// Seal all plaintext credentials into `vault` as versioned `SecretRef` URIs and atomically
+    /// persist the resulting zero-plaintext TOML configuration (file fsync + rename + dir fsync).
+    pub fn save_atomic_sealed(
+        &self,
+        path: &Path,
+        vault: &mut crate::secrets::SecretVault,
+        now_sec: u64,
+    ) -> Result<(Self, Vec<crate::secrets::SealedFieldMigration>), crate::secrets::SecretError> {
+        let (sealed, migrations) = crate::secrets::seal_config_secrets(self, vault, now_sec)?;
+        sealed
+            .save_atomic(path)
+            .map_err(crate::secrets::SecretError::Io)?;
+        Ok((sealed, migrations))
+    }
+
+    /// Render TOML with any unsealed plaintext credentials scrubbed to `***REDACTED***`
+    /// (versioned `secret://...` references remain visible).
+    pub fn to_toml_redacted(&self) -> String {
+        crate::secrets::redact_config(self, false).to_toml()
+    }
+
+    /// Render a shareable `FerroProfile.toml` with all credentials and private `SecretRef`s scrubbed.
+    pub fn to_shareable_profile_toml(&self) -> String {
+        crate::secrets::redact_config(self, true).to_toml()
+    }
+
+    /// Render JSON with any unsealed plaintext credentials scrubbed to `***REDACTED***`.
+    pub fn to_json_redacted(&self) -> String {
+        crate::secrets::redact_config(self, false).to_json()
+    }
+
     /// Render the entire configuration as RFC 8259 JSON.
     pub fn to_json(&self) -> String {
         let tbl = self.to_toml_table();

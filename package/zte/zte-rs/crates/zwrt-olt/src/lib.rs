@@ -17,6 +17,7 @@ pub mod hal;
 #[cfg(any(test, feature = "sim"))]
 pub mod mock_ont;
 pub mod omci;
+pub mod owner_lock;
 pub mod policy;
 pub mod regs;
 pub mod ux3326;
@@ -588,6 +589,16 @@ fn run_one_shot_laser_off(
     0
 }
 
+/// Acquire the canonical `/var/lock/ferro-olt-owner.lock` single-owner mutex before
+/// `zwrt-olt serve` touches `/dev/peripheral`, I2C, or kernel `fttr_ctrl`.
+///
+/// Rejects concurrent startup when `zte-fttrd` or `zte-miniolt` owns the lock,
+/// when a competing stack is enabled in UCI or holds a legacy lock, or on `g100p-17n6`.
+pub fn acquire_serve_owner_lock(root: Option<&Path>) -> Result<owner_lock::OltOwnerGuard> {
+    owner_lock::acquire_zwrt_olt_ownership_with_root(root, std::process::id(), true)
+        .map_err(|e| OltError::SafetyInterlock(e.to_string()))
+}
+
 /// 按严格安全联锁顺序准备 `serve` 守护对象：
 /// 1. 先向 `fttr_ctrl` 写 `"enable=1\n"`（内核配置 PON SerDes 并注册 `/dev/peripheral`，
 ///    但严格保持 `tx_disable=1` / `laser_allowed=0` 关光态，绝不提前伪造 `laser_allowed=true`）；
@@ -842,6 +853,13 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     if matches!(sub_args.first().copied(), Some("reg-poke" | "reg_poke")) {
+        if let Err(e) = owner_lock::assert_no_competing_owner_with_root(
+            owner_lock::env_sysroot().as_deref(),
+            owner_lock::OltControllerStack::ZwrtOlt,
+        ) {
+            eprintln!("{}", format_olt_error_zh(&OltError::SafetyInterlock(e.to_string())));
+            return 1;
+        }
         return run_reg_poke(bus.as_ref(), &sub_args[1..]);
     }
 
@@ -902,6 +920,22 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         };
     }
+
+    // Single-owner OLT mutex (P0-07): acquire `/var/lock/ferro-olt-owner.lock` BEFORE touching
+    // I2C, MTD calibration, SPI, or `fttr_ctrl`. Declared before `engine` / `LaserSafetyGuard`
+    // so RAII Drop ALWAYS shuts down the laser first and releases the lock second.
+    let _serve_owner_guard = if let CliCommand::Serve(ref opts) = parsed_cmd {
+        match acquire_serve_owner_lock(owner_lock::env_sysroot().as_deref()) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                daemon::write_serve_fault_file(&opts.state_file, &format_olt_error_zh(&e));
+                eprintln!("{}", format_olt_error_zh(&e));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     let bwmap_keeper = gpon::BwmapKeeper::new();
     let hal = match build_hal(bus.clone(), family, Some(bwmap_keeper.clone())) {
@@ -1940,5 +1974,62 @@ mod integration_tests {
         assert_eq!(run_reg_poke(&bus, &["0x03004a"]), 2);
         assert_eq!(run_reg_poke(&bus, &["0x03004a", "not-hex"]), 2);
         assert_eq!(run_reg_poke(&bus, &["0x02000000", "0x1"]), 2);
+    }
+
+    #[test]
+    fn p007_serve_owner_lock_blocks_fttrd_and_drops_after_laser_guard() {
+        use crate::acquire_serve_owner_lock;
+        use crate::owner_lock::{OltControllerStack, OLT_OWNER_LOCK_PATH};
+
+        let root = std::env::temp_dir().join(format!(
+            "zwrt_olt_serve_mutex_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("var/lock")).unwrap();
+        let lock_file = root.join(OLT_OWNER_LOCK_PATH.trim_start_matches('/'));
+        let live_pid = std::process::id();
+
+        // 1. Live `zte-fttrd` holding `/var/lock/ferro-olt-owner.lock` MUST block `zwrt-olt serve`!
+        fs::write(
+            &lock_file,
+            format!(
+                "owner=zte-fttrd\npid={live_pid}\nperipheral=/dev/peripheral\nacquired_at=1\n"
+            ),
+        )
+        .unwrap();
+        let err = acquire_serve_owner_lock(Some(&root)).unwrap_err();
+        assert!(matches!(err, OltError::SafetyInterlock(ref m) if m.contains("zte-fttrd")));
+
+        // 2. Clear competing lock and verify drop order: LaserSafetyGuard forces tx_disable=1
+        //    BEFORE OltOwnerGuard releases `/var/lock/ferro-olt-owner.lock`.
+        fs::remove_file(&lock_file).unwrap();
+        let ctrl = root.join("fttr_ctrl");
+        let status = root.join("fttr_status");
+        fs::write(&ctrl, "tx_disable=1\n").unwrap();
+        fs::write(&status, "tx_disable=1\nlaser_allowed=0\nfttr_ctrl_active=1\n").unwrap();
+        let bus = Arc::new(InMemoryBus::new_zx279201());
+        {
+            let owner_guard = acquire_serve_owner_lock(Some(&root))
+                .expect("zwrt-olt must acquire free single-owner lock");
+            assert_eq!(owner_guard.record().owner, OltControllerStack::ZwrtOlt);
+            assert!(lock_file.exists());
+            let laser_guard = arm_serve_safety_guard(
+                bus.clone(),
+                0,
+                Some(ctrl.clone()),
+                Some(status.clone()),
+                None,
+            )
+            .expect("laser safety guard must arm under active owner lock");
+            drop(laser_guard);
+            // Lock is still held immediately after laser shutdown completes
+            assert!(lock_file.exists());
+            assert_eq!(fs::read_to_string(&ctrl).unwrap(), "disable=1\n");
+            drop(owner_guard);
+        }
+        assert!(!lock_file.exists(), "owner lock must be released after laser shutdown");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

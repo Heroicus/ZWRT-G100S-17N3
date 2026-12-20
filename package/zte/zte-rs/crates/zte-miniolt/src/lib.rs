@@ -17,6 +17,7 @@ pub mod ctsgw;
 pub mod hardware;
 pub mod onboarding;
 pub mod optical_health;
+pub mod owner_lock;
 pub mod slaves;
 pub mod state;
 
@@ -35,6 +36,7 @@ use crate::optical_health::{
 };
 use crate::slaves::SlaveOnuTracker;
 use crate::state::{format_fttr_state_json, resolve_fttr_state_path, write_atomic_json};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 use zte_sys::json::JsonWriter;
@@ -143,10 +145,40 @@ fn collect_snapshot_json(args: &[String]) -> (String, hardware::MiniOltHardwareS
 }
 
 fn cmd_daemon(args: &[String]) -> i32 {
+    let root = owner_lock::env_sysroot();
+    cmd_daemon_with_root(args, root.as_deref())
+}
+
+pub(crate) fn cmd_daemon_with_root(args: &[String], root: Option<&Path>) -> i32 {
     let paths = build_paths_from_args(args);
     let state_path = resolve_fttr_state_path(opt_value(args, "--state"));
     let once = has_flag(args, "--once");
     let as_json = has_flag(args, "--json");
+
+    // Single-owner OLT mutex (P0-07): active supervisor MUST exclusively acquire
+    // `/var/lock/ferro-olt-owner.lock` BEFORE arming `LaserSafetyGuard` or writing hardware.
+    // Declared before `guard` so RAII Drop turns laser OFF first and releases the lock second.
+    let _olt_owner_guard = if once {
+        None
+    } else {
+        match owner_lock::acquire_miniolt_ownership_with_root(root, std::process::id(), true) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                if as_json {
+                    let mut w = JsonWriter::with_capacity(256);
+                    w.begin_obj();
+                    w.kv_bool("ok", false);
+                    w.kv_str("error_code", e.error_code());
+                    w.kv_str("error", &e.to_string());
+                    w.end_obj();
+                    println!("{}", w.into_string());
+                } else {
+                    eprintln!("zte-miniolt: {e}");
+                }
+                return 1;
+            }
+        }
+    };
 
     // Arm fail-safe laser guard unless running in read-only single snapshot mode (`--once`)
     let guard = if once {
@@ -310,8 +342,32 @@ fn cmd_laser_check(args: &[String]) -> i32 {
 }
 
 fn cmd_enable_laser(args: &[String]) -> i32 {
+    let root = owner_lock::env_sysroot();
+    cmd_enable_laser_with_root(args, root.as_deref())
+}
+
+pub(crate) fn cmd_enable_laser_with_root(args: &[String], root: Option<&Path>) -> i32 {
     let as_json = has_flag(args, "--json");
     let paths = build_paths_from_args(args);
+    let _olt_owner_guard =
+        match owner_lock::acquire_for_laser_enable_with_root(root, std::process::id(), true) {
+            Ok(g) => g,
+            Err(e) => {
+                if as_json {
+                    let mut w = JsonWriter::with_capacity(256);
+                    w.begin_obj();
+                    w.kv_bool("ok", false);
+                    w.kv_bool("laser_enabled", false);
+                    w.kv_str("error_code", e.error_code());
+                    w.kv_str("error", &e.to_string());
+                    w.end_obj();
+                    println!("{}", w.into_string());
+                } else {
+                    eprintln!("zte-miniolt: {e}");
+                }
+                return 1;
+            }
+        };
     match enable_laser_verified(&paths) {
         Ok(rep) => {
             if as_json {
@@ -1232,6 +1288,99 @@ mod tests {
         assert_eq!(run_cli(&dis_args), 0);
 
         drop(writer);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p007_cli_daemon_and_enable_laser_enforce_single_owner_mutex() {
+        let root = make_temp_dir("p007-cli");
+        let sysroot = root.join("sysroot");
+        let lock_file = sysroot.join(
+            owner_lock::OLT_OWNER_LOCK_PATH.trim_start_matches('/'),
+        );
+        fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+        let live_pid = std::process::id();
+
+        // Prepare mock hardware where all optical gates pass, with tx_disable=1 initially
+        let paths = setup_mock_zx279201(&root, true, 1, 44.0);
+        let ctrl_file = root.join("spi/spi0.0/fttr_ctrl");
+
+        // 1. Live `zte-fttrd` holds `/var/lock/ferro-olt-owner.lock`
+        fs::write(
+            &lock_file,
+            format!(
+                "owner=zte-fttrd\npid={live_pid}\nperipheral=/dev/peripheral\nacquired_at=50\n"
+            ),
+        )
+        .unwrap();
+
+        let daemon_args: Vec<String> = [
+            "--spi-root",
+            paths.spi_driver_root.to_str().unwrap(),
+            "--net-root",
+            paths.net_root.to_str().unwrap(),
+            "--runtime-state",
+            paths.runtime_state_json.to_str().unwrap(),
+            "--no-i2c",
+            "--json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Active daemon MUST exit 1 immediately when `zte-fttrd` owns the lock!
+        assert_eq!(cmd_daemon_with_root(&daemon_args, Some(&sysroot)), 1);
+
+        // `enable-laser` MUST also exit 1 and NEVER write `tx_disable=0`!
+        assert_eq!(cmd_enable_laser_with_root(&daemon_args, Some(&sysroot)), 1);
+        assert_eq!(
+            fs::read_to_string(&ctrl_file).unwrap(),
+            "tx_disable=1\n",
+            "competing lock MUST prevent touching fttr_ctrl"
+        );
+
+        // 2. Live `zwrt-olt` holding `/var/lock/ferro-olt-owner.lock` also blocks both commands
+        fs::write(
+            &lock_file,
+            format!(
+                "owner=zwrt-olt\npid={live_pid}\nperipheral=/dev/peripheral\nacquired_at=51\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(cmd_daemon_with_root(&daemon_args, Some(&sysroot)), 1);
+        assert_eq!(cmd_enable_laser_with_root(&daemon_args, Some(&sysroot)), 1);
+
+        // 3. Once released on a 17N3 board (and mock hardware reflects tx_disable=0), enable-laser succeeds!
+        fs::remove_file(&lock_file).unwrap();
+        let paths_ok = setup_mock_zx279201(&root, true, 0, 44.0);
+        let enable_ok_args: Vec<String> = [
+            "--spi-root",
+            paths_ok.spi_driver_root.to_str().unwrap(),
+            "--net-root",
+            paths_ok.net_root.to_str().unwrap(),
+            "--runtime-state",
+            paths_ok.runtime_state_json.to_str().unwrap(),
+            "--no-i2c",
+            "--json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            cmd_enable_laser_with_root(&enable_ok_args, Some(&sysroot)),
+            0
+        );
+        // Scoped lock acquired by enable-laser is released cleanly on return
+        assert!(!lock_file.exists());
+
+        // 4. On `g100p-17n6`, enable-laser MUST be refused even with no competing lock!
+        let dt_dir = sysroot.join("proc/device-tree");
+        fs::create_dir_all(&dt_dir).unwrap();
+        fs::write(dt_dir.join("compatible"), b"zte,g100p-17n6\0zte,zx279133\0").unwrap();
+        assert_eq!(
+            cmd_enable_laser_with_root(&enable_ok_args, Some(&sysroot)),
+            1
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

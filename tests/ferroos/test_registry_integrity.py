@@ -316,6 +316,9 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
                 self.assertIn(rel, joined_paths, f"orphaned istoreos-files asset: {rel}")
 
     def test_06_hw_capabilities_three_board_silicon_truth(self):
+        hw_raw = (FERRO_DOCS / "hw-capabilities.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("1020", hw_raw, "stale 1020 blackbox ring capacity must not appear in hw-capabilities.yaml")
+
         hw = load_yaml("hw-capabilities.yaml")
         inv = hw["platform_invariants"]
         self.assertEqual(inv["cpu_max_mhz"], 1200)
@@ -324,10 +327,19 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertEqual(inv["shm_v4_frozen_bytes"], 3224)
         self.assertEqual(inv["flight_frame_bytes"], 128)
         self.assertEqual(inv["flight_ring_frames"], 1024)
+        self.assertEqual(inv["flight_ring_ram_kib"], 128)
+        self.assertEqual(inv["flight_window_duration_s"], 1024)
+        self.assertEqual(inv["flight_window_duration_human"], "17m04s")
+        self.assertEqual(inv["flight_export_magic"], "F4BB")
         self.assertEqual(inv["flight_total_fixed_ram_bytes"], 262144)
         self.assertEqual(inv["flight_zero_viewer_sampling_hz"], 1)
         self.assertEqual(inv["flight_nand_writes"], 0)
         self.assertFalse(inv["fxs_voip_rj11_supported"])
+
+        # Dual board identity contract (board_id + compatible)
+        bic = inv["board_identity_contract"]
+        self.assertTrue(bic["dual_fields_required"])
+        self.assertEqual(bic["canonical_fields"], ["board_id", "compatible"])
 
         # P0-05: USB-WAN D-22 must NOT be claimed supported on any of the 3 boards
         self.assertEqual(hw["usb_wan_contract"]["all_three_boards_usb_wan_d22_offload"], "unsupported")
@@ -354,6 +366,8 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         boards = hw["boards"]
         self.assertEqual(set(boards.keys()), EXPECTED_BOARDS)
         for bname, b in boards.items():
+            self.assertEqual(b["board_id"], bname, f"{bname} must explicitly declare matching board_id")
+            self.assertEqual(b["compatible"], f"zte,{bname}", f"{bname} must explicitly declare matching compatible")
             self.assertEqual(b["usb_wan_d22_offload"], "unsupported", f"{bname} falsely claims USB D-22")
             self.assertEqual(b["dtb_smac0_port0_label"], "lan5", f"{bname} SMAC0 label mismatch")
             self.assertFalse(b["fttr_vlan_aware_tx_microcode"])
@@ -376,20 +390,73 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertTrue(ct["exclusive"])
         self.assertEqual(ct["free_bits_for_multiwan"], 0)
         self.assertTrue(ct["multiwan_write_forbidden"])
+        self.assertEqual(int(ct["l7_app_drop_sentinel"], 16), 0x5351FFFE)
 
+        ct_masks = []
         ct_union = 0
         for field in ct["bit_layout"]:
             mask = int(field["mask"], 16)
+            self.assertGreater(mask, 0)
             self.assertEqual(ct_union & mask, 0, f"overlapping ct->mark mask in {field['name']}")
             ct_union |= mask
+            ct_masks.append((field["name"], mask))
         self.assertEqual(ct_union, 0xFFFFFFFF, "ct->mark layout must account for all 32 bits")
 
+        # Canonical 32-bit meta mark layout aligned 1:1 with zwrt-fw/src/metadata.rs:48-56
+        expected_meta = [
+            ("multiwan_line_slot", "7:0", "META_MASK_MULTIWAN", 0x000000FF),
+            ("proxy_bypass_plane", "15:8", "META_MASK_PROXY_BYPASS", 0x0000FF00),
+            ("vpn_exemption_flags", "19:16", "META_MASK_VPN_EXEMPT", 0x000F0000),
+            ("flowtable_gate_flags", "23:20", "META_MASK_FLOWTABLE_GATE", 0x00F00000),
+            ("policy_generation_tag", "31:24", "META_MASK_POLICY_GEN", 0xFF000000),
+        ]
+        meta_layout = pol["packet_meta_mark_contract"]["bit_layout"]
+        self.assertEqual(len(meta_layout), len(expected_meta))
+
+        meta_masks = []
         meta_union = 0
-        for field in pol["packet_meta_mark_contract"]["bit_layout"]:
+        for field, (exp_name, exp_bits, exp_const, exp_mask) in zip(meta_layout, expected_meta):
+            self.assertEqual(field["name"], exp_name)
+            self.assertEqual(field["bits"], exp_bits)
+            self.assertEqual(field["const_name"], exp_const)
             mask = int(field["mask"], 16)
-            self.assertEqual(meta_union & mask, 0, f"overlapping meta mark mask in {field['name']}")
+            self.assertEqual(mask, exp_mask, f"meta mark mask mismatch for {exp_name}")
+            self.assertEqual(meta_union & mask, 0, f"overlapping meta mark mask in {exp_name}")
             meta_union |= mask
+            meta_masks.append((exp_name, mask))
         self.assertEqual(meta_union, 0xFFFFFFFF, "meta mark layout must cover all 32 bits cleanly")
+
+        # Explicit pairwise disjointness verification across all slices
+        for i in range(len(meta_masks)):
+            for j in range(i + 1, len(meta_masks)):
+                self.assertEqual(
+                    meta_masks[i][1] & meta_masks[j][1],
+                    0,
+                    f"pairwise overlap between {meta_masks[i][0]} and {meta_masks[j][0]}",
+                )
+
+        # Preserve legacy TUN-XDP proxy bypass values 0x0100 / 0x0200 inside [15:8]
+        proxy_slice = meta_layout[1]
+        self.assertEqual(int(proxy_slice["legacy_values"]["proxy"], 16), 0x00000100)
+        self.assertEqual(int(proxy_slice["legacy_values"]["direct"], 16), 0x00000200)
+        self.assertEqual(int(proxy_slice["legacy_values"]["proxy"], 16) & ~0x0000FF00, 0)
+        self.assertEqual(int(proxy_slice["legacy_values"]["direct"], 16) & ~0x0000FF00, 0)
+
+        # Cross-verify YAML masks directly against zwrt-fw/src/metadata.rs constants
+        metadata_rs = REPO_ROOT / "package" / "zte" / "zte-rs" / "crates" / "zwrt-fw" / "src" / "metadata.rs"
+        self.assertTrue(metadata_rs.is_file(), f"missing Rust metadata contract: {metadata_rs}")
+        rs_text = metadata_rs.read_text(encoding="utf-8")
+        for _, _, const_name, exp_mask in expected_meta:
+            m = re.search(rf"pub\s+const\s+{const_name}\s*:\s*u32\s*=\s*0x([0-9A-Fa-f_]+)\s*;", rs_text)
+            self.assertIsNotNone(m, f"missing {const_name} in zwrt-fw/src/metadata.rs")
+            rs_mask = int(m.group(1).replace("_", ""), 16)
+            self.assertEqual(rs_mask, exp_mask, f"{const_name} drifted between Rust and policy-metadata.yaml")
+
+        # Verify flowtable admission order uses bit20 META_FT_DENY_OFFLOAD (not stale bit16)
+        admission_steps = "\n".join(pol["flowtable_admission_contract"]["admission_order"])
+        self.assertIn("META_FT_DENY_OFFLOAD", admission_steps)
+        self.assertIn("bit20", admission_steps)
+        self.assertNotIn("bit16 bypass_hw_and_sw_flowtable", admission_steps)
 
         self.assertEqual(pol["rate_unit_contract"]["canonical_api_unit"], "bit/s")
         self.assertEqual(
@@ -446,9 +513,13 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
     def test_10_openapi_events_and_receipts_schemas(self):
         api = load_yaml("api/openapi.yaml")
         self.assertEqual(api["openapi"], "3.1.0")
-        self.assertFalse(api["x-transport-contract"]["query_token_auth_allowed"])
-        self.assertEqual(api["x-transport-contract"]["canonical_rate_unit"], "bit/s")
-        self.assertEqual(api["x-transport-contract"]["uds_socket_path"], "/run/ferro/apid.sock")
+        tc = api["x-transport-contract"]
+        self.assertFalse(tc["query_token_auth_allowed"])
+        self.assertEqual(tc["canonical_rate_unit"], "bit/s")
+        self.assertEqual(tc["uds_socket_path"], "/run/ferro/apid.sock")
+        self.assertEqual(tc["error_envelope_fields"], ["code", "message", "request_id", "details"])
+        self.assertEqual(tc["error_code_casing"], "UPPER_SNAKE_CASE")
+        self.assertEqual(tc["board_identity_fields"], ["board_id", "compatible"])
 
         required_paths = [
             "/api/v2/healthz",
@@ -456,36 +527,126 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             "/api/v2/auth/logout",
             "/api/v2/stream",
             "/api/v2/overview",
+            "/api/v2/xray",
             "/api/v2/capabilities",
             "/api/v2/blackbox/frames",
+            "/api/v2/blackbox/freeze",
+            "/api/v2/blackbox/export",
             "/api/v2/tx/diff",
+            "/api/v2/tx/preview",
             "/api/v2/tx/commit",
             "/api/v2/tx/confirm",
             "/api/v2/tx/rollback",
+            "/api/v2/tx/recover",
             "/api/v2/tx/import-report",
+            "/api/v2/traffic/limits",
+            "/api/v2/wan/lines",
+            "/api/v2/wan/flush",
             "/api/v2/wan/multiwan/redial",
             "/api/v2/wireless/fttr/laser",
             "/api/v2/security/vpn/pd0-reclaim",
             "/api/v2/lab/probe/report",
             "/api/v2/storage/disks",
+            "/api/v2/ota/status",
             "/api/v2/system/services",
             "/api/v2/system/ota/apply",
         ]
         for p in required_paths:
             self.assertIn(p, api["paths"], f"missing OpenAPI path: {p}")
 
+        # Verify GET /api/v2/blackbox/export supports ?format=bin|json with F4BB binary + JSON
+        bb_export = api["paths"]["/api/v2/blackbox/export"]["get"]
+        fmt_params = [param for param in bb_export["parameters"] if param["name"] == "format"]
+        self.assertEqual(len(fmt_params), 1, "/api/v2/blackbox/export must declare format query parameter")
+        self.assertEqual(fmt_params[0]["in"], "query")
+        self.assertEqual(fmt_params[0]["schema"]["enum"], ["bin", "json"])
+        bb_200_content = bb_export["responses"]["200"]["content"]
+        self.assertIn("application/octet-stream", bb_200_content)
+        self.assertIn("F4BB", bb_200_content["application/octet-stream"]["schema"]["description"])
+        self.assertIn("application/json", bb_200_content)
+
+        # Verify POST /api/v2/traffic/limits registered alongside GET
+        self.assertIn("post", api["paths"]["/api/v2/traffic/limits"])
+
         schemas = api["components"]["schemas"]
-        for s in ("ApiError", "SlotAllocationErrorDetails", "Receipt5D", "TxDiffRequest", "TxDiffResponse", "TaskRecord", "ImportReport", "RateLimitSpec"):
+        for s in (
+            "BoardIdentity",
+            "ApiError",
+            "SlotAllocationErrorDetails",
+            "Receipt5D",
+            "HealthResponse",
+            "CapabilitiesResponse",
+            "OverviewResponse",
+            "BlackboxJsonExport",
+            "WanFlushRequest",
+            "WanFlushResponse",
+            "OtaStatusResponse",
+            "TxDiffRequest",
+            "TxDiffResponse",
+            "TaskRecord",
+            "ImportReport",
+            "RateLimitSpec",
+        ):
             self.assertIn(s, schemas, f"missing OpenAPI schema: {s}")
 
+        # Unified ApiError envelope check ({code, message, request_id, details}, UPPER_SNAKE_CASE)
+        err_schema = schemas["ApiError"]
+        self.assertEqual(err_schema["required"], ["code", "message", "request_id"])
+        self.assertIn("details", err_schema["properties"])
+        for code in err_schema["properties"]["code"]["enum"]:
+            self.assertRegex(code, r"^[A-Z][A-Z0-9_]+$", f"non-UPPER_SNAKE_CASE error code: {code}")
+
+        # Flat Receipt5D check (top_status PascalCase + 5 dimensions + health, no nested dimensions wrapper)
+        r5d = schemas["Receipt5D"]
+        self.assertEqual(r5d["x-wire-format"], "flat_object_no_nested_dimensions")
+        self.assertNotIn("dimensions", r5d["properties"])
+        for req_f in (
+            "config_saved",
+            "runtime_applied",
+            "hw_programmed",
+            "evidence_verified",
+            "rollback_ready",
+            "top_status",
+            "stage",
+            "health",
+            "evidence",
+            "freshness",
+            "support",
+        ):
+            self.assertIn(req_f, r5d["required"], f"Receipt5D missing required flat field {req_f}")
+        for status_val in r5d["properties"]["top_status"]["enum"]:
+            self.assertRegex(status_val, r"^[A-Z][a-zA-Z]+$", f"top_status must be PascalCase: {status_val}")
+
+        # Dual board identity check across schemas
+        self.assertEqual(schemas["BoardIdentity"]["required"], ["board_id", "compatible"])
+        for id_schema_name in ("HealthResponse", "CapabilitiesResponse", "OverviewResponse", "BlackboxJsonExport", "OtaStatusResponse"):
+            req = schemas[id_schema_name]["required"]
+            self.assertIn("board_id", req, f"{id_schema_name} missing required board_id")
+            self.assertIn("compatible", req, f"{id_schema_name} missing required compatible")
+
         ev = load_yaml("api/events.yaml")
-        self.assertTrue(ev["authentication_and_lifecycle"]["cookie_only"])
-        self.assertTrue(ev["authentication_and_lifecycle"]["query_token_forbidden"])
-        self.assertTrue(ev["authentication_and_lifecycle"]["supports_last_event_id_resume"])
+        auth_lc = ev["authentication_and_lifecycle"]
+        self.assertTrue(auth_lc["cookie_only"])
+        self.assertTrue(auth_lc["query_token_forbidden"])
+        self.assertTrue(auth_lc["supports_last_event_id_resume"])
+        self.assertEqual(auth_lc["default_retry_ms"], 2000)
+        self.assertEqual(auth_lc["heartbeat_wire_format"], ": heartbeat\\n\\n")
+        self.assertEqual(auth_lc["per_client_bounded_queue_depth"], 64)
         self.assertEqual(ev["sampling_schedule"]["zero_viewers"]["blackbox_128b_ring_hz"], 1.0)
+        event_names = {item["event"] for item in ev["events"]}
+        for required_ev in ("auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state"):
+            self.assertIn(required_ev, event_names, f"missing SSE event {required_ev}")
+        for ev_name in event_names:
+            self.assertNotIn("_", ev_name, f"SSE event name must use dot-separated lowercase, not underscore: {ev_name}")
+            self.assertRegex(ev_name, r"^[a-z0-9]+(\.[a-z0-9]+)+$")
 
         rc = load_yaml("api/receipts.yaml")
         self.assertEqual(set(rc["orthogonal_dimensions"].keys()), {"stage", "health", "evidence", "freshness", "support"})
+        self.assertEqual(rc["execution_receipt_5d"]["wire_layout"], "flat_json_object")
+        self.assertEqual(rc["execution_receipt_5d"]["top_status_field"], "top_status")
+        self.assertEqual(rc["execution_receipt_5d"]["top_status_casing"], "PascalCase")
+        self.assertEqual(rc["execution_receipt_5d"]["forbidden_nested_wrapper"], "dimensions")
+        self.assertEqual(rc["execution_receipt_5d"]["board_identity_companion_fields"], ["board_id", "compatible"])
         exec_fields = [f["name"] for f in rc["execution_receipt_5d"]["fields"]]
         self.assertEqual(
             exec_fields,
