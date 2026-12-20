@@ -21,7 +21,8 @@ KERNEL_PATCHVER:=7.3
 # v3.0.0 rebases onto upstream ZFP V4.0 (735..738/740, O(1) zcam, native mcast,
 # #228/#266) with consolidated G100S/17N6/FTTR/MLO/TCF/PS/Dual-WAN patches (742..749).
 # v3.3.1 adds CO-RE eBPF/BTF/kprobes and signed feed kmods (sched-bpf, netlink-diag, xdp-sockets-diag).
-LINUX_RELEASE:=25
+# v4.0.1 adds 759 zx279133 HW Wi-Fi BA reorder window alignment & read-only reorder debugfs (#371/#373).
+LINUX_RELEASE:=26
 
 DEVICE_TYPE:=basic
 

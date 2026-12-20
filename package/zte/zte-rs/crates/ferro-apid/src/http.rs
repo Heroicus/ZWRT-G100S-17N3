@@ -15,6 +15,12 @@ use zte_sys::json::JsonWriter;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum raw binary chunk size accepted exclusively on `POST /api/v2/system/ota/upload`.
+pub const MAX_OTA_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum `.tar.gz` config archive size accepted exclusively on `POST /api/v2/system/backup/restore`.
+pub const MAX_BACKUP_RESTORE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum raw file size accepted exclusively on `POST /api/v2/services/filetransfer`.
+pub const MAX_FILETRANSFER_BYTES: usize = 16 * 1024 * 1024;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -241,10 +247,14 @@ impl HttpResponse {
     }
 
     pub fn binary(status: u16, body: Vec<u8>) -> Self {
+        Self::binary_with_type(status, "application/octet-stream", body)
+    }
+
+    pub fn binary_with_type(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
         Self {
             status,
             reason: status_reason(status),
-            content_type: "application/octet-stream",
+            content_type,
             extra_headers: Vec::new(),
             body,
         }
@@ -385,6 +395,18 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     let mut headers = BTreeMap::new();
     let mut content_length: usize = 0;
     let mut seen_content_length = false;
+    let is_ota_upload = method == "POST" && path == "/api/v2/system/ota/upload";
+    let is_backup_restore = method == "POST" && path == "/api/v2/system/backup/restore";
+    let is_filetransfer = method == "POST" && path == "/api/v2/services/filetransfer";
+    let max_body_bytes = if is_filetransfer {
+        MAX_FILETRANSFER_BYTES
+    } else if is_backup_restore {
+        MAX_BACKUP_RESTORE_BYTES
+    } else if is_ota_upload {
+        MAX_OTA_UPLOAD_CHUNK_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
 
     for line in lines {
         if line.is_empty() {
@@ -429,11 +451,19 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
             content_length = val.parse::<usize>().map_err(|_| {
                 ReadHttpError::Http(400, "VALIDATION_ERROR", "invalid Content-Length")
             })?;
-            if content_length > MAX_BODY_BYTES {
+            if content_length > max_body_bytes {
                 return Err(ReadHttpError::Http(
                     413,
                     "VALIDATION_ERROR",
-                    "request body exceeds 1 MiB",
+                    if is_filetransfer {
+                        "file upload exceeds 16 MiB"
+                    } else if is_backup_restore {
+                        "backup archive exceeds 8 MiB"
+                    } else if is_ota_upload {
+                        "firmware upload chunk exceeds 2 MiB"
+                    } else {
+                        "request body exceeds 1 MiB"
+                    },
                 ));
             }
             seen_content_length = true;
@@ -458,9 +488,10 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         let take = extra.len().min(content_length);
         body.extend_from_slice(&extra[..take]);
     }
+    let mut body_buf = [0u8; 16 * 1024];
     while body.len() < content_length {
-        let want = (content_length - body.len()).min(chunk.len());
-        let n = stream.read(&mut chunk[..want]).map_err(ReadHttpError::Io)?;
+        let want = (content_length - body.len()).min(body_buf.len());
+        let n = stream.read(&mut body_buf[..want]).map_err(ReadHttpError::Io)?;
         if n == 0 {
             return Err(ReadHttpError::Http(
                 400,
@@ -468,7 +499,7 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
                 "unexpected EOF in request body",
             ));
         }
-        body.extend_from_slice(&chunk[..n]);
+        body.extend_from_slice(&body_buf[..n]);
     }
 
     Ok(HttpRequest {
@@ -588,5 +619,84 @@ mod tests {
         assert_eq!(extract_json_u64(r#"{"cachesize":8000}"#, "cachesize"), Some(8000));
         assert_eq!(extract_json_u64(r#"{"cachesize":"8000"}"#, "cachesize"), Some(8000));
         assert_eq!(extract_json_u64(r#"{"cachesize":"8000ms"}"#, "cachesize"), None);
+    }
+
+    #[test]
+    fn ota_upload_route_allows_2mib_chunk_while_other_routes_enforce_1mib() {
+        let ok_len = 1_572_864usize; // 1.5 MiB
+        let mut raw_ok = format!(
+            "POST /api/v2/system/ota/upload?offset=0&total={ok_len}&filename=fw.bin&final=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_len}\r\n\r\n"
+        )
+        .into_bytes();
+        raw_ok.extend(std::iter::repeat_n(0x5Au8, ok_len));
+        let mut cur = std::io::Cursor::new(raw_ok);
+        let parsed = read_http_request(&mut cur).expect("1.5 MiB OTA upload chunk must succeed");
+        assert_eq!(parsed.body.len(), ok_len);
+
+        // > 2 MiB on OTA upload MUST be rejected with 413
+        let over_2m = MAX_OTA_UPLOAD_CHUNK_BYTES + 1;
+        let raw_over = format!(
+            "POST /api/v2/system/ota/upload?offset=0&total={over_2m}&filename=fw.bin&final=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_2m}\r\n\r\n"
+        );
+        let mut cur2 = std::io::Cursor::new(raw_over.into_bytes());
+        match read_http_request(&mut cur2) {
+            Err(ReadHttpError::Http(413, _, _)) => {}
+            other => panic!("expected 413 for >2MiB OTA chunk, got {other:?}"),
+        }
+
+        // > 1 MiB on non-upload route MUST still be rejected with 413
+        let over_1m = MAX_BODY_BYTES + 1;
+        let raw_other = format!(
+            "POST /api/v2/system/general HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_1m}\r\n\r\n"
+        );
+        let mut cur3 = std::io::Cursor::new(raw_other.into_bytes());
+        match read_http_request(&mut cur3) {
+            Err(ReadHttpError::Http(413, _, msg)) => assert_eq!(msg, "request body exceeds 1 MiB"),
+            other => panic!("expected 413 for >1MiB regular route, got {other:?}"),
+        }
+
+        // POST /api/v2/system/backup/restore allows up to 8 MiB and rejects > 8 MiB with 413
+        let ok_bak = 2_621_440usize; // 2.5 MiB
+        let mut raw_bak = format!(
+            "POST /api/v2/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_bak}\r\n\r\n"
+        )
+        .into_bytes();
+        raw_bak.extend(std::iter::repeat_n(0x1Fu8, ok_bak));
+        let mut cur4 = std::io::Cursor::new(raw_bak);
+        let parsed_bak =
+            read_http_request(&mut cur4).expect("2.5 MiB backup archive restore must succeed");
+        assert_eq!(parsed_bak.body.len(), ok_bak);
+
+        let over_8m = MAX_BACKUP_RESTORE_BYTES + 1;
+        let raw_bak_over = format!(
+            "POST /api/v2/system/backup/restore HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_8m}\r\n\r\n"
+        );
+        let mut cur5 = std::io::Cursor::new(raw_bak_over.into_bytes());
+        match read_http_request(&mut cur5) {
+            Err(ReadHttpError::Http(413, _, msg)) => assert_eq!(msg, "backup archive exceeds 8 MiB"),
+            other => panic!("expected 413 for >8MiB backup restore, got {other:?}"),
+        }
+
+        // POST /api/v2/services/filetransfer allows up to 16 MiB and rejects > 16 MiB with 413
+        let ok_ft = 9 * 1024 * 1024usize;
+        let mut raw_ft = format!(
+            "POST /api/v2/services/filetransfer?filename=pkg.apk HTTP/1.1\r\nHost: localhost\r\nContent-Length: {ok_ft}\r\n\r\n"
+        )
+        .into_bytes();
+        raw_ft.extend(std::iter::repeat_n(0x41u8, ok_ft));
+        let mut cur6 = std::io::Cursor::new(raw_ft);
+        let parsed_ft =
+            read_http_request(&mut cur6).expect("9 MiB filetransfer upload must succeed");
+        assert_eq!(parsed_ft.body.len(), ok_ft);
+
+        let over_16m = MAX_FILETRANSFER_BYTES + 1;
+        let raw_ft_over = format!(
+            "POST /api/v2/services/filetransfer?filename=big.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over_16m}\r\n\r\n"
+        );
+        let mut cur7 = std::io::Cursor::new(raw_ft_over.into_bytes());
+        match read_http_request(&mut cur7) {
+            Err(ReadHttpError::Http(413, _, msg)) => assert_eq!(msg, "file upload exceeds 16 MiB"),
+            other => panic!("expected 413 for >16MiB filetransfer, got {other:?}"),
+        }
     }
 }

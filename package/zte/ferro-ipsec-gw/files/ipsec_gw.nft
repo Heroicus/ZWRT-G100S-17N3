@@ -1,0 +1,64 @@
+#!/usr/sbin/nft -f
+# FerroOS 4.0 generic IPsec split-tunnel gateway ruleset (zero private IPs).
+table inet ipsec_gw
+delete table inet ipsec_gw
+
+include "/etc/ipsec-gw/geoip_cn.nft"
+include "/etc/ipsec-gw/geoip6_cn.nft"
+
+table inet ipsec_gw {
+    set reserved_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+            169.254.0.0/16, 172.16.0.0/12, 192.0.2.0/24, 192.168.0.0/16,
+            198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255/32
+        }
+    }
+
+    set reserved_v6 {
+        type ipv6_addr
+        flags interval
+        elements = {
+            ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8
+        }
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname != "br-lan" return
+        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited
+        ip daddr @reserved_v4 return
+        ip6 daddr @reserved_v6 return
+        ip daddr @china_ip return
+        ip6 daddr @china_ip6 return
+        meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
+        meta mark set 0x42 counter
+    }
+
+    chain output {
+        type route hook output priority mangle; policy accept;
+        oifname "lo" return
+        oifname "xfrm0" return
+        meta l4proto esp return
+        udp dport { 500, 4500 } return
+        ip daddr @reserved_v4 return
+        ip6 daddr @reserved_v6 return
+        ip daddr @china_ip return
+        ip6 daddr @china_ip6 return
+        meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
+        meta mark set 0x42 counter
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "br-lan" oifname "xfrm0" tcp flags syn tcp option maxseg size set 1260
+        iifname "xfrm0" oifname "br-lan" tcp flags syn tcp option maxseg size set 1260
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "xfrm0" masquerade
+    }
+}

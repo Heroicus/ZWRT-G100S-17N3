@@ -39,6 +39,8 @@ G100_BUILTIN_PACKAGES := \
 	strongswan-mod-sha2 \
 	strongswan-mod-socket-default \
 	strongswan-mod-vici \
+	strongswan-mod-x509 \
+	ferro-ipsec-gw \
 	jq
 
 ZTE_ONU_COMMON_PACKAGES := \

@@ -79,6 +79,9 @@ function minifyCss(css) {
     .replace(/\r?\n+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .replace(/\s*([{}:;,>~])\s*/g, '$1')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/([:,\s])0px\b/g, '$10')
     .replace(/;}/g, '}')
     .trim();
 }
@@ -94,80 +97,290 @@ function minifyHtml(html) {
     .trim() + '\n';
 }
 
-// Safe JS comment/blank-line stripper that never alters string or template literals
+// Spec-safe ES2022 JS comment/whitespace minifier (zero external dependencies).
+// Preserves strings, nested template literals, regex literals, and ASI newlines.
 function minifyJs(src) {
-  const lines = src.split(/\r?\n/);
-  const out = [];
-  let inBlockComment = false;
-  let inTemplate = false;
+  const isIdent = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '$' || c.charCodeAt(0) > 127;
+  const REGEX_PREV_KEYWORDS = new Set([
+    'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+    'new', 'else', 'do', 'yield', 'await', 'export', 'default', 'extends',
+  ]);
+  const NO_NL_AFTER = new Set(['{', '(', '[', ',', ';', '?', ':', '=', '&', '|', '!', '~', '*', '%', '^']);
+  const NO_NL_BEFORE = new Set([')', ']', '}', ',', ';', '.', ':', '?']);
+  const n = src.length;
+  let i = 0;
+  let out = '';
+  let lastChar = '';
+  let lastWord = '';
+  let lastKind = 'punct'; // 'ident' | 'num' | 'str' | 'punct' | 'close' | 'incdec'
+  let pendingSpace = false;
+  let pendingNewline = false;
+  const tplBraceStack = []; // brace depth inside active ${...} template expressions
 
-  for (const rawLine of lines) {
-    if (inTemplate) {
-      out.push(rawLine);
-      // Track unescaped backtick toggles inside multiline template
-      let escaped = false;
-      for (let i = 0; i < rawLine.length; i++) {
-        const ch = rawLine[i];
-        if (escaped) {
-          escaped = false;
-          continue;
-        }
-        if (ch === '\\') {
-          escaped = true;
-          continue;
-        }
-        if (ch === '`') inTemplate = !inTemplate;
-      }
-      continue;
+  const canStartRegex = () => {
+    if (lastKind === 'ident') return REGEX_PREV_KEYWORDS.has(lastWord);
+    if (lastKind === 'num' || lastKind === 'str' || lastKind === 'close' || lastKind === 'incdec') return false;
+    return true;
+  };
+
+  const needsSpaceBetween = (prev, next) => {
+    if (!prev || !next) return false;
+    if (isIdent(prev) && isIdent(next)) return true;
+    if (isIdent(prev) && next === '/') return true;
+    if (prev >= '0' && prev <= '9' && next === '.') return true;
+    if ((prev === '+' && next === '+') || (prev === '-' && next === '-')) return true;
+    if (prev === '/' && (next === '/' || next === '*')) return true;
+    return false;
+  };
+
+  const flushSep = (nextChar) => {
+    if (!out) {
+      pendingSpace = false;
+      pendingNewline = false;
+      return;
     }
-
-    const trimmed = rawLine.trim();
-    if (inBlockComment) {
-      const end = trimmed.indexOf('*/');
-      if (end >= 0) {
-        inBlockComment = false;
-        const rest = trimmed.slice(end + 2).trim();
-        if (rest) out.push(rest);
+    if (pendingNewline) {
+      if (!NO_NL_AFTER.has(lastChar) && !NO_NL_BEFORE.has(nextChar)) {
+        out += '\n';
+        lastChar = '\n';
+      } else if (needsSpaceBetween(lastChar, nextChar)) {
+        out += ' ';
+        lastChar = ' ';
       }
-      continue;
+    } else if (pendingSpace && needsSpaceBetween(lastChar, nextChar)) {
+      out += ' ';
+      lastChar = ' ';
     }
+    pendingSpace = false;
+    pendingNewline = false;
+  };
 
-    if (!trimmed || trimmed.startsWith('//')) continue;
-    if (trimmed.startsWith('/*')) {
-      const end = trimmed.indexOf('*/', 2);
-      if (end >= 0) {
-        const rest = trimmed.slice(end + 2).trim();
-        if (rest) out.push(rest);
-      } else {
-        inBlockComment = true;
-      }
-      continue;
-    }
+  const emitRaw = (s, kind, word = '') => {
+    if (!s) return;
+    flushSep(s[0]);
+    out += s;
+    lastChar = s[s.length - 1];
+    lastKind = kind;
+    lastWord = word;
+  };
 
-    out.push(trimmed);
-    // Detect if this line opened an unclosed template literal
-    let quote = '';
-    let escaped = false;
-    for (let i = 0; i < trimmed.length; i++) {
-      const ch = trimmed[i];
-      if (escaped) {
-        escaped = false;
+  const scanTemplateChunk = () => {
+    // Assumes opening ` or closing } of ${...} already emitted at current i
+    let chunk = '';
+    while (i < n) {
+      const c = src[i];
+      if (c === '\\' && i + 1 < n) {
+        chunk += c + src[i + 1];
+        i += 2;
         continue;
       }
-      if (ch === '\\' && (quote || inTemplate)) {
-        escaped = true;
-        continue;
+      if (c === '`') {
+        chunk += '`';
+        i += 1;
+        out += chunk;
+        lastChar = '`';
+        lastKind = 'str';
+        lastWord = '';
+        return;
       }
-      if (!quote && ch === '`') {
-        inTemplate = !inTemplate;
-      } else if (!inTemplate) {
-        if (!quote && (ch === "'" || ch === '"')) quote = ch;
-        else if (quote && ch === quote) quote = '';
-        else if (!quote && ch === '/' && trimmed[i + 1] === '/') break;
+      if (c === '$' && src[i + 1] === '{') {
+        chunk += '${';
+        i += 2;
+        out += chunk;
+        lastChar = '{';
+        lastKind = 'punct';
+        lastWord = '';
+        tplBraceStack.push(0);
+        return;
+      }
+      chunk += c;
+      i += 1;
+    }
+    out += chunk;
+  };
+
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1] || '';
+
+    // Whitespace
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') {
+      pendingSpace = true;
+      i += 1;
+      continue;
+    }
+    if (c === '\n') {
+      pendingNewline = true;
+      i += 1;
+      continue;
+    }
+
+    // Line comment
+    if (c === '/' && next === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // Block comment
+    if (c === '/' && next === '*') {
+      i += 2;
+      let sawNl = false;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') sawNl = true;
+        i += 1;
+      }
+      i += 2;
+      if (sawNl) pendingNewline = true;
+      else pendingSpace = true;
+      continue;
+    }
+
+    // String literals
+    if (c === "'" || c === '"') {
+      const q = c;
+      let s = q;
+      i += 1;
+      while (i < n) {
+        const ch = src[i];
+        s += ch;
+        i += 1;
+        if (ch === '\\' && i < n) {
+          s += src[i];
+          i += 1;
+        } else if (ch === q) {
+          break;
+        }
+      }
+      emitRaw(s, 'str');
+      continue;
+    }
+
+    // Template literal start
+    if (c === '`') {
+      emitRaw('`', 'str');
+      i += 1;
+      scanTemplateChunk();
+      continue;
+    }
+
+    // Regex literal
+    if (c === '/' && canStartRegex()) {
+      let s = '/';
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const ch = src[i];
+        s += ch;
+        i += 1;
+        if (ch === '\\' && i < n) {
+          s += src[i];
+          i += 1;
+        } else if (ch === '[') {
+          inClass = true;
+        } else if (ch === ']') {
+          inClass = false;
+        } else if (ch === '/' && !inClass) {
+          break;
+        }
+      }
+      while (i < n && isIdent(src[i])) {
+        s += src[i];
+        i += 1;
+      }
+      emitRaw(s, 'str');
+      continue;
+    }
+
+    // Numbers
+    if ((c >= '0' && c <= '9') || (c === '.' && next >= '0' && next <= '9')) {
+      let s = '';
+      while (i < n && (isIdent(src[i]) || src[i] === '.')) {
+        if ((src[i] === 'e' || src[i] === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) {
+          s += src[i] + src[i + 1];
+          i += 2;
+          continue;
+        }
+        s += src[i];
+        i += 1;
+      }
+      emitRaw(s, 'num');
+      continue;
+    }
+
+    // Identifiers / keywords
+    if (isIdent(c)) {
+      let s = '';
+      while (i < n && isIdent(src[i])) {
+        s += src[i];
+        i += 1;
+      }
+      emitRaw(s, 'ident', s);
+      continue;
+    }
+
+    // Braces inside template ${...}
+    if (c === '{') {
+      if (tplBraceStack.length > 0) tplBraceStack[tplBraceStack.length - 1] += 1;
+      emitRaw('{', 'punct');
+      i += 1;
+      continue;
+    }
+    if (c === ')' || c === ']' || c === '}') {
+      if (lastChar === ',' && out.length >= 2) {
+        const beforeComma = out[out.length - 2];
+        if (beforeComma !== '[' && beforeComma !== ',') {
+          out = out.slice(0, -1);
+          lastChar = beforeComma;
+        }
+      }
+      if (c === '}' && lastChar === ';' && out.length >= 2) {
+        const beforeSemi = out[out.length - 2];
+        if (beforeSemi !== ')' && beforeSemi !== ';' && beforeSemi !== ':' && beforeSemi !== '{') {
+          out = out.slice(0, -1);
+          lastChar = beforeSemi;
+        }
       }
     }
+
+    if (c === '}') {
+      if (tplBraceStack.length > 0) {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          pendingSpace = false;
+          pendingNewline = false;
+          out += '}';
+          lastChar = '}';
+          i += 1;
+          scanTemplateChunk();
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1] -= 1;
+      }
+      emitRaw('}', 'punct');
+      i += 1;
+      continue;
+    }
+
+    // ++ / --
+    if ((c === '+' && next === '+') || (c === '-' && next === '-')) {
+      emitRaw(c + next, 'incdec');
+      i += 2;
+      continue;
+    }
+
+    // ) and ]
+    if (c === ')' || c === ']') {
+      emitRaw(c, 'close');
+      i += 1;
+      continue;
+    }
+
+    emitRaw(c, 'punct');
+    i += 1;
   }
-  return out.join('\n') + '\n';
+
+  return out + '\n';
 }
 
 function walkFiles(dir, baseDir = dir) {
@@ -225,7 +438,7 @@ function build(outDir) {
       });
     }
 
-    const gzBuf = zlib.gzipSync(outBuf, { level: 9 });
+    const gzBuf = zlib.gzipSync(outBuf, { level: 9, memLevel: 9 });
     fs.writeFileSync(`${dstPath}.gz`, gzBuf);
 
     const isFirst = FIRST_SCREEN_REL_PATHS.has(item.rel);
@@ -266,7 +479,7 @@ function build(outDir) {
     files: entries,
   };
 
-  fs.writeFileSync(path.join(outDir, 'build-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(path.join(outDir, 'build-manifest.json'), JSON.stringify(manifest) + '\n');
 
   console.log('[ferro-web] Build complete:', outDir);
   for (const e of entries) {

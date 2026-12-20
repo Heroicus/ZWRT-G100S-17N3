@@ -59,6 +59,9 @@ struct AuditCurrent {
     wan_username: String,
     wan_ipv4: String,
     pon_o_state: String,
+    pon_mode: String,
+    pon_auth_status: String,
+    pon_service_ready: Option<bool>,
     pon_rx_dbm: Option<f64>,
     ipv6_ready: bool,
 
@@ -90,6 +93,8 @@ struct AuditCurrent {
     wifi_country: String,
     wifi_mlo: bool,
     wifi_mlo_active: Option<bool>,
+    wifi_mlo_supported: Option<bool>,
+    wifi_mlo_reason: String,
 
     // DNS
     dns_servers: Vec<String>,
@@ -487,6 +492,27 @@ fn normalize_o_state(raw: &str) -> String {
         .to_string()
 }
 
+/// Truthful PON online detection covering both GPON/XGS-PON (`O5`) and EPON/10G-EPON
+/// (`EPON_LINK_UP`, `LINK_UP`, `auth_status == "authenticated"`, `service_ready == true`).
+fn is_pon_online(cur: &AuditCurrent) -> bool {
+    let st = cur.pon_o_state.trim();
+    if st.starts_with("O5")
+        || st.eq_ignore_ascii_case("EPON_LINK_UP")
+        || st.eq_ignore_ascii_case("LINK_UP")
+        || st.eq_ignore_ascii_case("ONLINE")
+        || st.eq_ignore_ascii_case("REGISTERED")
+    {
+        return true;
+    }
+    if cur.pon_auth_status.eq_ignore_ascii_case("authenticated") {
+        return true;
+    }
+    if cur.pon_service_ready == Some(true) {
+        return true;
+    }
+    false
+}
+
 // ============================================================================
 // Audit Collection & Honest Scoring
 // ============================================================================
@@ -503,6 +529,14 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_sqm"));
     }
     let dhcp_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/dhcp"));
+    let pon_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
+    if let Some(m) = pon_uci
+        .iter()
+        .find_map(|s| s.opt("mode"))
+        .filter(|m| !m.trim().is_empty())
+    {
+        cur.pon_mode = m.trim().to_string();
+    }
     let mut lowlat_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/lowlat"));
     if lowlat_uci.is_empty() {
         lowlat_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_lowlat"));
@@ -584,9 +618,13 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         .filter(|s| s.stype == "wifi-iface")
         .collect();
     let mut mlo_configured = false;
+    let mut any_ft_80211r = false;
     for iface in &wifi_ifaces {
         if iface.opt_bool("disabled", false) {
             continue;
+        }
+        if iface.opt_bool("ieee80211r", false) {
+            any_ft_80211r = true;
         }
         let has_mld = iface
             .opt("mld")
@@ -603,6 +641,10 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         }
     }
     cur.wifi_mlo = mlo_configured;
+    if !mlo_configured && any_ft_80211r {
+        cur.wifi_mlo_supported = Some(false);
+        cur.wifi_mlo_reason = "原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string();
+    }
 
     // Pick primary SSID: prefer active MLO AP -> active 5G AP -> first active AP -> any AP with SSID
     let pick_ssid = |pred: &dyn Fn(&UciSection) -> bool| -> Option<String> {
@@ -720,6 +762,19 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
                         cur.pon_o_state = normalize_o_state(&st);
                     }
                 }
+                if let Some(m) = extract_json_string(pon_obj, "mode") {
+                    if !m.trim().is_empty() {
+                        cur.pon_mode = m.trim().to_string();
+                    }
+                }
+                if let Some(auth) = extract_json_string(pon_obj, "auth_status") {
+                    if !auth.trim().is_empty() {
+                        cur.pon_auth_status = auth.trim().to_string();
+                    }
+                }
+                if let Some(sr) = extract_bool_flex(pon_obj, "service_ready") {
+                    cur.pon_service_ready = Some(sr);
+                }
                 if cur.pon_rx_dbm.is_none() {
                     cur.pon_rx_dbm = extract_json_f64(pon_obj, "rx_dbm");
                 }
@@ -802,6 +857,14 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         // Live Wi-Fi 7 MLO from `zte-wifi7 status`
         if let Some(ref w7) = wifi7_json {
             let scope = extract_json_object_slice(w7, "mlo").unwrap_or(w7.as_str());
+            if let Some(sup) = extract_json_bool(scope, "supported") {
+                cur.wifi_mlo_supported = Some(sup);
+            }
+            if let Some(reason) = extract_json_string(scope, "reason") {
+                if !reason.trim().is_empty() {
+                    cur.wifi_mlo_reason = reason;
+                }
+            }
             if let Some(cfg) = extract_json_bool(scope, "configured") {
                 cur.wifi_mlo = cur.wifi_mlo || cfg;
             }
@@ -1030,15 +1093,52 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
 
     // 4. Wi-Fi 7 MLO & WOE Hardware Offload (10 pts)
     {
-        let (status, pts, cur_desc) = if !cur.has_wireless_uci {
-            ("critical", 0, "无线配置缺失，无法启用 MLO/WOE".to_string())
+        let mlo_blocked = cur.wifi_mlo_supported == Some(false) && !cur.wifi_mlo;
+        let mlo_reason = if !cur.wifi_mlo_reason.is_empty() {
+            cur.wifi_mlo_reason.clone()
+        } else {
+            "当前无线配置暂不支持自动启用 MLO（请先在无缝漫游页关闭 802.11r 等冲突项）".to_string()
+        };
+        let (status, pts, cur_desc, recommended, auto_fixable) = if !cur.has_wireless_uci {
+            (
+                "critical",
+                0,
+                "无线配置缺失，无法启用 MLO/WOE".to_string(),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                true,
+            )
         } else if cur.woe_active == Some(false) {
-            ("critical", 0, "WOE 无线硬件卸载未开启，Wi-Fi 吞吐回退 CPU 处理".to_string())
+            (
+                "critical",
+                0,
+                "WOE 无线硬件卸载未开启，Wi-Fi 吞吐回退 CPU 处理".to_string(),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                !mlo_blocked,
+            )
+        } else if mlo_blocked {
+            let woe_txt = match cur.woe_active {
+                Some(true) => "（WOE 无线硬件卸载已活跃）",
+                _ => "",
+            };
+            let pts_val = if cur.woe_active == Some(true) { 7 } else { 5 };
+            (
+                "warn",
+                pts_val,
+                format!("MLO 暂不可自动开启：{mlo_reason}{woe_txt}"),
+                "如需开启 Wi-Fi 7 MLO，请先在「无线网络 → 无缝漫游」关闭 802.11r 等冲突配置后再手动开启".to_string(),
+                false,
+            )
         } else if cur.wifi_mlo
             && cur.wifi_mlo_active == Some(true)
             && cur.woe_active == Some(true)
         {
-            ("optimal", 10, "Wi-Fi 7 MLO 双频聚合运行中，WOE 无线硬件卸载活跃".to_string())
+            (
+                "optimal",
+                10,
+                "Wi-Fi 7 MLO 双频聚合运行中，WOE 无线硬件卸载活跃".to_string(),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                true,
+            )
         } else if cur.wifi_mlo {
             let mlo_txt = match cur.wifi_mlo_active {
                 Some(true) => "MLO 已活跃",
@@ -1050,11 +1150,29 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
                 Some(false) => "WOE 未启用",
                 None => "WOE 实机态未采集",
             };
-            ("warn", 6, format!("MLO 配置已开启（{mlo_txt}，{woe_txt}）"))
+            (
+                "warn",
+                6,
+                format!("MLO 配置已开启（{mlo_txt}，{woe_txt}）"),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                true,
+            )
         } else if cur.woe_active == Some(true) {
-            ("warn", 5, "WOE 无线卸载已开启，但 Wi-Fi 7 MLO 双频聚合未启用".to_string())
+            (
+                "warn",
+                5,
+                "WOE 无线卸载已开启，但 Wi-Fi 7 MLO 双频聚合未启用".to_string(),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                true,
+            )
         } else {
-            ("warn", 3, "Wi-Fi 7 MLO 未启用，WOE 无线卸载状态未采集".to_string())
+            (
+                "warn",
+                3,
+                "Wi-Fi 7 MLO 未启用，WOE 无线卸载状态未采集".to_string(),
+                "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+                true,
+            )
         };
         checks.push(AuditCheck {
             id: "wifi_mlo_woe",
@@ -1062,9 +1180,9 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
             title: "Wi-Fi 7 MLO 双频聚合与 WOE 卸载",
             status,
             current: cur_desc,
-            recommended: "开启 Wi-Fi 7 MLO 双频聚合且保持 WOE 无线硬件卸载活跃".to_string(),
+            recommended,
             impact: "开启 MLO 与 WOE 卸载可大幅提升 Wi-Fi 7 终端峰值速率并降低无线高负载下的 CPU 占用".to_string(),
-            auto_fixable: true,
+            auto_fixable,
             points: pts,
         });
     }
@@ -1167,7 +1285,19 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
 
     // 6. Broadband WAN & PON Optical State + IPv6 (10 pts)
     {
-        let pon_o5 = cur.pon_o_state.starts_with("O5");
+        let pon_online = is_pon_online(cur);
+        let pon_has_live = !cur.pon_o_state.is_empty()
+            || !cur.pon_auth_status.is_empty()
+            || cur.pon_service_ready.is_some();
+        let pon_state_label = if !cur.pon_o_state.is_empty() {
+            cur.pon_o_state.as_str()
+        } else if cur.pon_auth_status.eq_ignore_ascii_case("authenticated") {
+            "EPON 已认证"
+        } else if cur.pon_service_ready == Some(true) {
+            "已就绪"
+        } else {
+            "未知"
+        };
         let rx_ok = cur
             .pon_rx_dbm
             .map(|r| (-27.0..=-7.0).contains(&r))
@@ -1178,11 +1308,11 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
             .unwrap_or(false);
         let proto_ok = matches!(cur.wan_proto.as_str(), "pppoe" | "dhcp" | "static");
 
-        let (status, pts, cur_desc) = if !cur.pon_o_state.is_empty() && !pon_o5 {
+        let (status, pts, cur_desc) = if pon_has_live && !pon_online {
             (
                 "critical",
                 0,
-                format!("光口未注册成功（当前状态 {}，非 O5）", cur.pon_o_state),
+                format!("光口未注册成功（当前状态 {pon_state_label}，非 O5 / EPON_LINK_UP）"),
             )
         } else if rx_bad {
             (
@@ -1195,23 +1325,23 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
             )
         } else if !proto_ok && cur.wan_ipv4.is_empty() {
             ("critical", 0, "未配置有效的 WAN 上网协议且未获取到 IPv4 地址".to_string())
-        } else if pon_o5 && !cur.wan_ipv4.is_empty() && rx_ok && cur.ipv6_ready {
+        } else if pon_online && !cur.wan_ipv4.is_empty() && rx_ok && cur.ipv6_ready {
             (
                 "optimal",
                 10,
                 format!(
-                    "PON O5 正常（收光 {:.2} dBm），{} 已获 IP {}，IPv6 就绪",
+                    "PON {pon_state_label} 正常（收光 {:.2} dBm），{} 已获 IP {}，IPv6 就绪",
                     cur.pon_rx_dbm.unwrap_or(0.0),
                     cur.wan_proto,
                     cur.wan_ipv4
                 ),
             )
-        } else if pon_o5 && !cur.wan_ipv4.is_empty() {
+        } else if pon_online && !cur.wan_ipv4.is_empty() {
             (
                 "warn",
                 7,
                 format!(
-                    "PON O5 在线，{} 已获 IP {}，{}",
+                    "PON {pon_state_label} 在线，{} 已获 IP {}，{}",
                     cur.wan_proto,
                     cur.wan_ipv4,
                     if cur.ipv6_ready {
@@ -1227,7 +1357,7 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
                 "warn",
                 5,
                 format!(
-                    "WAN 协议已设为 {}{}，光口 O5/在线 IP 实机状态未采集",
+                    "WAN 协议已设为 {}{}，光口注册/在线 IP 实机状态未采集",
                     if cur.wan_proto.is_empty() {
                         "未配置"
                     } else {
@@ -1243,8 +1373,8 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
             title: "宽带拨号、光口注册与 IPv6",
             status,
             current: cur_desc,
-            recommended: "光口处于 O5 注册态、收光在 -27~-8 dBm，WAN 已获公网/私网 IP 且 IPv6 就绪".to_string(),
-            impact: "光衰过大、PON 未 O5 或拨号异常会直接导致丢包、限速或无法联网".to_string(),
+            recommended: "光口处于 O5 / EPON_LINK_UP 注册态、收光在 -27~-8 dBm，WAN 已获 IP 且 IPv6 就绪".to_string(),
+            impact: "光衰过大、PON 未注册上线或拨号异常会直接导致丢包、限速或无法联网".to_string(),
             auto_fixable: false,
             points: pts,
         });
@@ -1449,6 +1579,7 @@ fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
             thread::sleep(Duration::from_millis(150));
             let _ = Command::new(program)
                 .args(&args)
+                .env_remove("LD_PRELOAD")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1473,6 +1604,7 @@ fn spawn_delayed_wifi_full_restart() {
             };
             let _ = Command::new(wifi_bin)
                 .arg("down")
+                .env_remove("LD_PRELOAD")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1480,6 +1612,7 @@ fn spawn_delayed_wifi_full_restart() {
             thread::sleep(Duration::from_secs(1));
             let _ = Command::new(wifi_bin)
                 .arg("up")
+                .env_remove("LD_PRELOAD")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1535,6 +1668,8 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     w.kv_str("wan_username", &report.current.wan_username);
     w.kv_str("wan_ipv4", &report.current.wan_ipv4);
     w.kv_str("pon_o_state", &report.current.pon_o_state);
+    w.kv_str("pon_mode", &report.current.pon_mode);
+    w.kv_bool("pon_online", is_pon_online(&report.current));
     match report.current.pon_rx_dbm {
         Some(v) => w.kv_f64("pon_rx_dbm", v, 2),
         None => w.kv_null("pon_rx_dbm"),
@@ -1567,6 +1702,11 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
         Some(b) => w.kv_bool("wifi_mlo_active", b),
         None => w.kv_null("wifi_mlo_active"),
     }
+    match report.current.wifi_mlo_supported {
+        Some(b) => w.kv_bool("wifi_mlo_supported", b),
+        None => w.kv_null("wifi_mlo_supported"),
+    }
+    w.kv_str("wifi_mlo_reason", &report.current.wifi_mlo_reason);
     w.key_arr("dns_servers");
     for srv in &report.current.dns_servers {
         w.val_str(srv);
@@ -2251,9 +2391,17 @@ pub fn handle_setup_optimize(
                     }
                 }
 
+                // Never force MLO on when live status explicitly reports unsupported (e.g. 802.11r conflict)
+                let mlo_unsupported = wifi_mlo && before_cur.wifi_mlo_supported == Some(false);
+                let effective_want_mlo = if mlo_unsupported {
+                    before_cur.wifi_mlo
+                } else {
+                    wifi_mlo
+                };
+
                 // Fallback UCI mlo flag when zte-wifi7 helper is absent
                 let has_wifi7_bin = Path::new("/usr/sbin/zte-wifi7").exists();
-                if !has_wifi7_bin {
+                if !has_wifi7_bin && !mlo_unsupported {
                     if let Some(ap_ref) = find_uci_section_ref(
                         &wifi_uci,
                         "wireless",
@@ -2262,10 +2410,10 @@ pub fn handle_setup_optimize(
                     ) {
                         uci_set_live(
                             &format!("{ap_ref}.mlo"),
-                            if wifi_mlo { "1" } else { "0" },
+                            if effective_want_mlo { "1" } else { "0" },
                             false,
                         )?;
-                        if before_cur.wifi_mlo != wifi_mlo {
+                        if before_cur.wifi_mlo != effective_want_mlo {
                             uci_dirty = true;
                         }
                     }
@@ -2276,7 +2424,7 @@ pub fn handle_setup_optimize(
                     has_wifi7_bin,
                     before_cur.wifi_mlo,
                     before_cur.wifi_mlo_active,
-                    wifi_mlo,
+                    effective_want_mlo,
                     uci_dirty,
                 );
                 Ok(())
@@ -2288,12 +2436,17 @@ pub fn handle_setup_optimize(
         }
 
         if ok {
+            let mlo_unsupported = wifi_mlo && before_cur.wifi_mlo_supported == Some(false);
             projected.has_wireless_uci = true;
             projected.wifi_5g_htmode = "EHT160".to_string();
             projected.wifi_country = "CN".to_string();
             projected.wifi_5g_disabled = false;
             projected.wifi_2g_disabled = false;
-            projected.wifi_mlo = wifi_mlo;
+            projected.wifi_mlo = if mlo_unsupported {
+                before_cur.wifi_mlo
+            } else {
+                wifi_mlo
+            };
             if !wifi_ssid.is_empty() {
                 projected.wifi_ssid = wifi_ssid.clone();
             }
@@ -2301,7 +2454,16 @@ pub fn handle_setup_optimize(
             let mut parts = vec![
                 "5GHz 已设为 EHT160 (160MHz) + CN 满功率".to_string(),
                 "2.4GHz 已启用并设为 CN".to_string(),
-                if wifi_mlo {
+                if mlo_unsupported {
+                    format!(
+                        "Wi-Fi 7 MLO 暂未开启（{}）",
+                        if before_cur.wifi_mlo_reason.is_empty() {
+                            "存在 802.11r 等配置冲突"
+                        } else {
+                            before_cur.wifi_mlo_reason.as_str()
+                        }
+                    )
+                } else if wifi_mlo {
                     "Wi-Fi 7 MLO 已开启".to_string()
                 } else {
                     "Wi-Fi 7 MLO 已按需关闭".to_string()
@@ -2773,6 +2935,7 @@ mod tests {
             dns_servers: vec!["223.5.5.5".to_string()],
             dns_cachesize: 8000,
             rebind_protection: true,
+            ..Default::default()
         };
         let rep = evaluate_audit(&cur);
         assert_eq!(rep.score, 100);
@@ -3078,5 +3241,73 @@ mod tests {
             select_wifi_reload_plan(true, true, Some(true), true, false),
             WifiReloadPlan::None
         );
+    }
+
+    #[test]
+    fn issue27_epon_online_and_mlo_80211r_conflict_are_honestly_diagnosed() {
+        // 1. 10G-EPON symmetric with EPON_LINK_UP MUST score optimal (NOT critical non-O5!)
+        let mut cur = AuditCurrent {
+            has_network_uci: true,
+            has_firewall_uci: true,
+            has_wireless_uci: true,
+            has_sqm_uci: true,
+            has_dhcp_uci: true,
+            wan_proto: "pppoe".to_string(),
+            wan_ipv4: "100.64.1.2".to_string(),
+            pon_mode: "10gepon_sym".to_string(),
+            pon_o_state: "EPON_LINK_UP".to_string(),
+            pon_auth_status: "authenticated".to_string(),
+            pon_service_ready: Some(true),
+            pon_rx_dbm: Some(-18.5),
+            ipv6_ready: true,
+            down_mbps: 1000,
+            up_mbps: 100,
+            sqm_enabled: true,
+            aql_mode: "auto".to_string(),
+            tcp_cc: "bbr".to_string(),
+            flow_offloading: true,
+            flow_offloading_hw: true,
+            synflood_protect: true,
+            npu_ready: Some(true),
+            woe_active: Some(true),
+            packet_steering: 1,
+            steering_flows: 128,
+            wifi_ssid: "Ferro-7".to_string(),
+            wifi_5g_radio: "radio1".to_string(),
+            wifi_2g_radio: "radio0".to_string(),
+            wifi_5g_htmode: "EHT160".to_string(),
+            wifi_5g_channel: "149".to_string(),
+            wifi_country: "CN".to_string(),
+            wifi_mlo: false,
+            wifi_mlo_active: Some(false),
+            wifi_mlo_supported: Some(false),
+            wifi_mlo_reason: "原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string(),
+            dns_servers: vec!["223.5.5.5".to_string()],
+            dns_cachesize: 8000,
+            rebind_protection: true,
+            ..Default::default()
+        };
+        let report = evaluate_audit(&cur);
+        let wan_chk = report.checks.iter().find(|c| c.id == "wan_pon").unwrap();
+        assert_eq!(wan_chk.status, "optimal", "EPON_LINK_UP must be optimal: {wan_chk:?}");
+        assert!(wan_chk.current.contains("EPON_LINK_UP"));
+
+        // 2. MLO unsupported (802.11r conflict) MUST propagate reason verbatim and set auto_fixable=false!
+        let mlo_chk = report.checks.iter().find(|c| c.id == "wifi_mlo_woe").unwrap();
+        assert_eq!(mlo_chk.status, "warn");
+        assert!(!mlo_chk.auto_fixable, "unsupported MLO must NOT be auto_fixable");
+        assert!(
+            mlo_chk.current.contains("802.11r"),
+            "mlo reason must be surfaced verbatim: {}",
+            mlo_chk.current
+        );
+
+        // 3. EPON online solely via auth_status="authenticated" or service_ready=true also passes
+        cur.pon_o_state.clear();
+        assert!(is_pon_online(&cur));
+        cur.pon_auth_status.clear();
+        assert!(is_pon_online(&cur));
+        cur.pon_service_ready = Some(false);
+        assert!(!is_pon_online(&cur));
     }
 }

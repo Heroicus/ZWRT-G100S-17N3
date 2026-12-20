@@ -1,0 +1,79 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Refresh China split-DNS and GeoIP v4/v6 sets for FerroOS ferro-ipsec-gw.
+set -u
+
+STATE=/etc/ipsec-gw
+if [ "${1:-}" = "--if-enabled" ] && [ ! -f "$STATE/enabled" ]; then
+	exit 0
+fi
+
+mkdir -p "$STATE/dnsmasq.d"
+TMP=$(mktemp -d /tmp/ipsec-gw-update.XXXXXX) || exit 1
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+fetch() {
+	uclient-fetch -q -T 90 -O "$2" "$1" 2>/dev/null || \
+		curl -fsSL --max-time 90 -o "$2" "$1" 2>/dev/null || \
+		wget -q -T 90 -O "$2" "$1" 2>/dev/null
+}
+
+DNS="$(uci -q get ipsec_gw.main.cn_dns 2>/dev/null || true)"
+[ -n "$DNS" ] || DNS="$(cat "$STATE/cn_dns" 2>/dev/null || true)"
+[ -n "$DNS" ] || DNS="223.5.5.5"
+
+fetch "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf" "$TMP/domains.raw" || exit 1
+{
+	echo "# China domains -> domestic DNS $DNS"
+	echo "# Source: felixonmars/dnsmasq-china-list accelerated-domains.china.conf"
+	awk -F/ -v dns="$DNS" '/^server=\// { sub(/\r$/,""); print "server=/" $2 "/" dns }' "$TMP/domains.raw"
+} > "$TMP/10-cn-domains.conf"
+[ -s "$TMP/10-cn-domains.conf" ] || exit 1
+
+fetch "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt" "$TMP/v4.raw" || exit 1
+awk 'BEGIN {
+	print "#!/usr/sbin/nft -f"
+	print "table inet ipsec_gw {"
+	print "    set china_ip {"
+	print "        type ipv4_addr"
+	print "        flags interval"
+	print "        auto-merge"
+	print "        elements = {"
+} /^[0-9]/ {
+	sub(/\r$/,"")
+	print "            " $0 ","
+} END {
+	print "        }"
+	print "    }"
+	print "}"
+}' "$TMP/v4.raw" > "$TMP/geoip_cn.nft"
+
+fetch "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest" "$TMP/apnic.raw" || exit 1
+awk -F'|' 'BEGIN {
+	print "#!/usr/sbin/nft -f"
+	print "table inet ipsec_gw {"
+	print "    set china_ip6 {"
+	print "        type ipv6_addr"
+	print "        flags interval"
+	print "        auto-merge"
+	print "        elements = {"
+} $1 == "apnic" && $2 == "CN" && $3 == "ipv6" {
+	print "            " $4 "/" $5 ","
+} END {
+	print "        }"
+	print "    }"
+	print "}"
+}' "$TMP/apnic.raw" > "$TMP/geoip6_cn.nft"
+
+[ -s "$TMP/geoip_cn.nft" ] && [ -s "$TMP/geoip6_cn.nft" ] || exit 1
+mv "$TMP/10-cn-domains.conf" "$STATE/dnsmasq.d/10-cn-domains.conf"
+mv "$TMP/geoip_cn.nft" "$STATE/geoip_cn.nft"
+mv "$TMP/geoip6_cn.nft" "$STATE/geoip6_cn.nft"
+
+if [ -f "$STATE/enabled" ]; then
+	nft -f "$STATE/ipsec_gw.nft" 2>/dev/null || true
+	[ -x "$STATE/fw-hook.sh" ] && "$STATE/fw-hook.sh"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+fi
+logger -t ipsec-gw "split lists refreshed"

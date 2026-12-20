@@ -3,7 +3,7 @@
 
 export const cols = 8;
 export const rows = 8;
-export const tileSize = 64;
+export const tileSize = 32;
 export const spriteUrl = './assets/app-icons.webp';
 
 // Ordered specific-first to avoid substring collisions (e.g. 企业微信 before 微信, QQ音乐 before QQ, 百度网盘/百度地图 before 百度)

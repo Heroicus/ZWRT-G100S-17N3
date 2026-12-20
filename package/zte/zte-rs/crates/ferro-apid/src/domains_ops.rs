@@ -13,13 +13,16 @@
 //! - Managed core services protected against accidental stop/disable; factory-reset respects Heyang read-only NAND guard
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use zte_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
@@ -273,6 +276,7 @@ fn uci_commit_and_reload(pkg: &str, reload_cmds: &[(&str, &[&str])]) -> Result<(
         if Path::new(prog).exists() {
             let _ = Command::new(prog)
                 .args(*args)
+                .env_remove("LD_PRELOAD")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -294,6 +298,112 @@ fn uci_add_section(pkg: &str, stype: &str) -> Result<String, String> {
 // M6 Security & VPN (`/api/v2/security/*`, `/api/v2/services/upnp`)
 // ============================================================================
 
+fn is_valid_ipv4_or_cidr(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((ip, pfx)) = trimmed.split_once('/') {
+        ip.parse::<std::net::Ipv4Addr>().is_ok()
+            && pfx.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
+    } else {
+        trimmed.parse::<std::net::Ipv4Addr>().is_ok()
+    }
+}
+
+fn is_valid_ipv6_or_cidr(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((ip, pfx)) = trimmed.split_once('/') {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+            && pfx.parse::<u8>().map(|n| n <= 128).unwrap_or(false)
+    } else {
+        trimmed.parse::<std::net::Ipv6Addr>().is_ok()
+    }
+}
+
+fn is_valid_port_spec(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((a, b)) = trimmed.split_once('-').or_else(|| trimmed.split_once(':')) {
+        let Ok(lo) = a.parse::<u16>() else {
+            return false;
+        };
+        let Ok(hi) = b.parse::<u16>() else {
+            return false;
+        };
+        lo >= 1 && lo <= hi
+    } else {
+        trimmed.parse::<u16>().map(|p| p >= 1).unwrap_or(false)
+    }
+}
+
+fn is_safe_uci_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || matches!(b, b'\'' | b'"' | b'`' | b'$' | b';' | b'|' | b'&')
+        })
+}
+
+fn is_proc_running_in_sysroot(sysroot: Option<&Path>, proc_name: &str) -> bool {
+    let proc_dir = resolve_in_sysroot(sysroot, "/proc");
+    let Ok(entries) = fs::read_dir(&proc_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = ent.path();
+        let comm = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let mut matched = comm.trim() == proc_name;
+        if !matched {
+            if let Ok(cmd) = fs::read(pid_dir.join("cmdline")) {
+                if let Some(arg0) = cmd.split(|&b| b == 0).find(|s| !s.is_empty()) {
+                    let s0 = String::from_utf8_lossy(arg0);
+                    let base = s0.rsplit('/').next().unwrap_or(s0.as_ref());
+                    if base == proc_name {
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if matched {
+            if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
+                if status.lines().any(|l| {
+                    l.starts_with("State:") && l["State:".len()..].trim_start().starts_with('Z')
+                }) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn read_ttyd_uci_enabled(sysroot: Option<&Path>) -> Option<bool> {
+    let ttyd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/ttyd"));
+    let sec = ttyd_uci.iter().find(|s| s.stype == "ttyd")?;
+    if sec.opt("enable").is_some() {
+        Some(sec.opt_bool("enable", true))
+    } else if sec.opt("enabled").is_some() {
+        Some(sec.opt_bool("enabled", true))
+    } else {
+        // OpenWrt ttyd.init: `config_get_bool enable "$1" enable 1`
+        Some(true)
+    }
+}
+
 pub fn handle_security_firewall_get(
     sysroot: Option<&Path>,
     policy_gen: u64,
@@ -303,6 +413,7 @@ pub fn handle_security_firewall_get(
     let defaults = uci.iter().find(|s| s.stype == "defaults");
     let zones: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "zone").collect();
     let forwardings: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "forwarding").collect();
+    let snat_rules: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "nat").collect();
     let _contract = PolicyMetadataContract::ferro_v4(policy_gen);
 
     let receipt = build_read_receipt(
@@ -313,7 +424,7 @@ pub fn handle_security_firewall_get(
         } else {
             HwProgrammed::NotApplicable
         },
-        "nftables zones, forwarding policy & disjoint PolicyMetadataContract",
+        "nftables zones, forwarding policy, SNAT rules & disjoint PolicyMetadataContract",
     );
 
     let mut w = JsonWriter::with_capacity(2048);
@@ -351,6 +462,22 @@ pub fn handle_security_firewall_get(
         w.end_obj();
     }
     w.end_arr();
+    w.key_arr("snat");
+    for s in &snat_rules {
+        w.begin_obj();
+        w.kv_str("id", &s.name);
+        w.kv_str("name", s.opt("name").unwrap_or(&s.name));
+        w.kv_str("src", s.opt("src").unwrap_or("wan"));
+        w.kv_str("proto", s.opt("proto").unwrap_or("all"));
+        w.kv_str("src_ip", s.opt("src_ip").unwrap_or(""));
+        w.kv_str("dest_ip", s.opt("dest_ip").unwrap_or(""));
+        w.kv_str("target", s.opt("target").unwrap_or("SNAT"));
+        w.kv_str("snat_ip", s.opt("snat_ip").unwrap_or(""));
+        w.kv_str("snat_port", s.opt("snat_port").unwrap_or(""));
+        w.kv_bool("enabled", s.opt_bool("enabled", true));
+        w.end_obj();
+    }
+    w.end_arr();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -365,6 +492,186 @@ pub fn handle_security_firewall_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_default();
+    let live = is_live_openwrt_for_tx(tx_state_dir);
+
+    // SNAT CRUD (`add_snat` | `del_snat` | `delete_snat`) on `/etc/config/firewall` `config nat`
+    if matches!(action.as_str(), "add_snat" | "edit_snat" | "del_snat" | "delete_snat") {
+        let is_del = matches!(action.as_str(), "del_snat" | "delete_snat");
+        let id = extract_json_string(body, "id").unwrap_or_default();
+        let name = extract_json_string(body, "name")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!id.is_empty()).then(|| id.clone()))
+            .unwrap_or_else(|| next_task_id("snat"));
+        if !is_safe_uci_value(&name) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "SNAT 规则名称包含非法字符",
+                request_id,
+            );
+        }
+        let src = extract_json_string(body, "src")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "wan".to_string());
+        let proto = extract_json_string(body, "proto")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "all".to_string());
+        let src_ip = extract_json_string(body, "src_ip").unwrap_or_default();
+        let dest_ip = extract_json_string(body, "dest_ip").unwrap_or_default();
+        let target = extract_json_string(body, "target")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "SNAT".to_string())
+            .to_ascii_uppercase();
+        let snat_ip = extract_json_string(body, "snat_ip").unwrap_or_default();
+        let snat_port = extract_json_string(body, "snat_port").unwrap_or_default();
+        let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(true);
+
+        if !is_del {
+            if !is_valid_uci_ident(&src) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的出站区域 src", request_id);
+            }
+            if !matches!(proto.as_str(), "all" | "tcp" | "udp" | "tcp udp" | "icmp" | "any") {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的协议 proto", request_id);
+            }
+            if !matches!(target.as_str(), "SNAT" | "MASQUERADE" | "ACCEPT") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "SNAT target 仅支持 SNAT、MASQUERADE 或 ACCEPT",
+                    request_id,
+                );
+            }
+            if !src_ip.trim().is_empty() && !is_valid_ipv4_or_cidr(&src_ip) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的源地址 src_ip", request_id);
+            }
+            if !dest_ip.trim().is_empty() && !is_valid_ipv4_or_cidr(&dest_ip) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的目标地址 dest_ip", request_id);
+            }
+            if target == "SNAT" && snat_ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "target=SNAT 必须填写有效的 IPv4 snat_ip",
+                    request_id,
+                );
+            }
+            if !snat_ip.trim().is_empty() && snat_ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的 snat_ip 地址", request_id);
+            }
+            if !snat_port.trim().is_empty() && !is_valid_port_spec(&snat_port) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的 snat_port 端口范围", request_id);
+            }
+        }
+
+        let path = tx_state_dir.join("firewall_snat.tsv");
+        let mut rows = load_tsv_rows(&path);
+        rows.retain(|r| {
+            let first = r.first().map(|s| s.as_str());
+            let second = r.get(1).map(|s| s.as_str());
+            first != Some(name.as_str())
+                && second != Some(name.as_str())
+                && (id.is_empty() || (first != Some(id.as_str()) && second != Some(id.as_str())))
+        });
+
+        if live {
+            let find_snat = || {
+                find_live_uci_section_ref("firewall", "nat", |s| {
+                    (!id.is_empty() && (s.name == id || s.opt("name") == Some(id.as_str())))
+                        || s.name == name
+                        || s.opt("name") == Some(name.as_str())
+                })
+            };
+            let apply = (|| -> Result<(), String> {
+                if is_del {
+                    if let Some(sec_ref) = find_snat() {
+                        run_uci_cmd(&["delete", &sec_ref])?;
+                        uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+                    }
+                } else {
+                    let sec_ref = if action == "edit_snat" {
+                        match find_snat() {
+                            Some(r) => r,
+                            None => uci_add_section("firewall", "nat")?,
+                        }
+                    } else {
+                        uci_add_section("firewall", "nat")?
+                    };
+                    uci_set(&format!("{sec_ref}.name"), &name)?;
+                    uci_set(&format!("{sec_ref}.src"), &src)?;
+                    uci_set(&format!("{sec_ref}.proto"), &proto)?;
+                    uci_set(&format!("{sec_ref}.target"), &target)?;
+                    if !src_ip.trim().is_empty() {
+                        uci_set(&format!("{sec_ref}.src_ip"), src_ip.trim())?;
+                    } else {
+                        uci_delete_quiet(&format!("{sec_ref}.src_ip"));
+                    }
+                    if !dest_ip.trim().is_empty() {
+                        uci_set(&format!("{sec_ref}.dest_ip"), dest_ip.trim())?;
+                    } else {
+                        uci_delete_quiet(&format!("{sec_ref}.dest_ip"));
+                    }
+                    if !snat_ip.trim().is_empty() {
+                        uci_set(&format!("{sec_ref}.snat_ip"), snat_ip.trim())?;
+                    } else {
+                        uci_delete_quiet(&format!("{sec_ref}.snat_ip"));
+                    }
+                    if !snat_port.trim().is_empty() {
+                        uci_set(&format!("{sec_ref}.snat_port"), snat_port.trim())?;
+                    } else {
+                        uci_delete_quiet(&format!("{sec_ref}.snat_port"));
+                    }
+                    uci_set(
+                        &format!("{sec_ref}.enabled"),
+                        if enabled { "1" } else { "0" },
+                    )?;
+                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let _ = save_tsv_rows(&path, &rows);
+        } else {
+            if !is_del {
+                rows.push(vec![
+                    name.clone(),
+                    name.clone(),
+                    src,
+                    proto,
+                    src_ip.trim().to_string(),
+                    dest_ip.trim().to_string(),
+                    target,
+                    snat_ip.trim().to_string(),
+                    snat_port.trim().to_string(),
+                    if enabled { "1" } else { "0" }.to_string(),
+                ]);
+            }
+            if let Err(e) = save_tsv_rows(&path, &rows) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        }
+
+        let receipt = build_write_receipt(
+            board,
+            HwProgrammed::NotApplicable,
+            format!("firewall SNAT rule '{name}' ({action}) updated"),
+        );
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("ok", true);
+        w.kv_bool("saved", true);
+        w.kv_str("action", &action);
+        w.kv_str("id", &name);
+        w.kv_bool("applied_live", live);
+        w.kv_u64("snat_count", rows.len() as u64);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
     let zone_target = extract_json_string(body, "zone")
         .or_else(|| extract_json_string(body, "zone_name"))
         .or_else(|| {
@@ -388,7 +695,6 @@ pub fn handle_security_firewall_post(
         }
     }
 
-    let live = is_live_openwrt_for_tx(tx_state_dir);
     if let Some(zone_name) = zone_target {
         if !is_valid_uci_ident(&zone_name) {
             return HttpResponse::error_json(
@@ -524,20 +830,49 @@ pub fn handle_security_nat_get(
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/firewall"));
+    let dmz_sec = uci
+        .iter()
+        .find(|s| s.stype == "redirect" && s.name == "ferro_dmz");
+    let dmz_staged = load_tsv_map(&tx_state_dir.join("dmz.tsv"));
+    let (dmz_enabled, dmz_dest_ip, dmz_src_zone) = if let Some(s) = dmz_sec {
+        let dest_ip = s.opt("dest_ip").unwrap_or("").to_string();
+        let enabled = s.opt_bool("enabled", true) && !dest_ip.is_empty();
+        let src_zone = s.opt("src").unwrap_or("wan").to_string();
+        (enabled, dest_ip, src_zone)
+    } else if !dmz_staged.is_empty() {
+        let dest_ip = dmz_staged.get("dest_ip").cloned().unwrap_or_default();
+        let enabled = matches!(
+            dmz_staged.get("enabled").map(|s| s.as_str()),
+            Some("1" | "true")
+        ) && !dest_ip.is_empty();
+        let src_zone = dmz_staged
+            .get("src_zone")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "wan".to_string());
+        (enabled, dest_ip, src_zone)
+    } else {
+        (false, String::new(), "wan".to_string())
+    };
     let redirects: Vec<&UciSection> = uci
         .iter()
-        .filter(|s| s.stype == "redirect" || s.stype == "nat")
+        .filter(|s| s.stype == "redirect" && s.name != "ferro_dmz")
         .collect();
     let staged = load_tsv_rows(&tx_state_dir.join("nat_rules.tsv"));
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty() || !staged.is_empty(),
+        !uci.is_empty() || !staged.is_empty() || !dmz_staged.is_empty(),
         HwProgrammed::NotApplicable,
-        "NAT / port-forwarding redirects parsed from /etc/config/firewall",
+        "NAT / port-forwarding redirects & DMZ host parsed from /etc/config/firewall",
     );
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.key_obj("dmz");
+    w.kv_bool("enabled", dmz_enabled);
+    w.kv_str("dest_ip", &dmz_dest_ip);
+    w.kv_str("src_zone", &dmz_src_zone);
+    w.end_obj();
     w.key_arr("redirects");
     for r in &redirects {
         w.begin_obj();
@@ -582,6 +917,102 @@ pub fn handle_security_nat_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "add".to_string());
+    let live = is_live_openwrt_for_tx(tx_state_dir);
+
+    // DMZ host configuration (`firewall.ferro_dmz` named `redirect` section)
+    if action == "set_dmz" {
+        let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(false);
+        let dest_ip = extract_json_string(body, "dest_ip")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let src_zone = extract_json_string(body, "src_zone")
+            .or_else(|| extract_json_string(body, "src"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "wan".to_string());
+        if !is_valid_uci_ident(&src_zone) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的 DMZ 入站区域 src_zone", request_id);
+        }
+        if enabled && dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "开启 DMZ 宿主机必须填写有效的内网 IPv4 地址",
+                request_id,
+            );
+        }
+        if !dest_ip.is_empty() && dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的 DMZ 目标 IPv4 地址",
+                request_id,
+            );
+        }
+
+        let dmz_path = tx_state_dir.join("dmz.tsv");
+        if live {
+            let apply = (|| -> Result<(), String> {
+                if enabled {
+                    uci_set("firewall.ferro_dmz", "redirect")?;
+                    uci_set("firewall.ferro_dmz.name", "FerroOS DMZ")?;
+                    uci_set("firewall.ferro_dmz.src", &src_zone)?;
+                    uci_set("firewall.ferro_dmz.dest", "lan")?;
+                    uci_set("firewall.ferro_dmz.proto", "all")?;
+                    uci_set("firewall.ferro_dmz.target", "DNAT")?;
+                    uci_set("firewall.ferro_dmz.dest_ip", &dest_ip)?;
+                    uci_set("firewall.ferro_dmz.enabled", "1")?;
+                } else if !dest_ip.is_empty() {
+                    uci_set("firewall.ferro_dmz", "redirect")?;
+                    uci_set("firewall.ferro_dmz.name", "FerroOS DMZ")?;
+                    uci_set("firewall.ferro_dmz.src", &src_zone)?;
+                    uci_set("firewall.ferro_dmz.dest", "lan")?;
+                    uci_set("firewall.ferro_dmz.proto", "all")?;
+                    uci_set("firewall.ferro_dmz.target", "DNAT")?;
+                    uci_set("firewall.ferro_dmz.dest_ip", &dest_ip)?;
+                    uci_set("firewall.ferro_dmz.enabled", "0")?;
+                } else {
+                    uci_delete_quiet("firewall.ferro_dmz");
+                }
+                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let _ = fs::remove_file(&dmz_path);
+        } else {
+            let mut map = BTreeMap::new();
+            map.insert("enabled".to_string(), if enabled { "1" } else { "0" }.to_string());
+            map.insert("dest_ip".to_string(), dest_ip.clone());
+            map.insert("src_zone".to_string(), src_zone.clone());
+            if let Err(e) = save_tsv_map(&dmz_path, &map) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        }
+
+        let receipt = build_write_receipt(
+            board,
+            HwProgrammed::NotApplicable,
+            format!("DMZ host updated (enabled={enabled}, dest_ip={dest_ip})"),
+        );
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("ok", true);
+        w.kv_bool("saved", true);
+        w.kv_str("action", "set_dmz");
+        w.kv_bool("applied_live", live);
+        w.key_obj("dmz");
+        w.kv_bool("enabled", enabled && !dest_ip.is_empty());
+        w.kv_str("dest_ip", &dest_ip);
+        w.kv_str("src_zone", &src_zone);
+        w.end_obj();
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
     let id = extract_json_string(body, "id").unwrap_or_default();
     let old_name = extract_json_string(body, "old_name").unwrap_or_default();
     let name = extract_json_string(body, "name")
@@ -608,7 +1039,6 @@ pub fn handle_security_nat_post(
         );
     }
 
-    let live = is_live_openwrt_for_tx(tx_state_dir);
     let path = tx_state_dir.join("nat_rules.tsv");
     let mut rows = load_tsv_rows(&path);
     rows.retain(|r| {
@@ -1587,21 +2017,61 @@ pub fn handle_services_dhcp_get(
         .unwrap_or("192.168.10.1");
     let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
 
+    let staged_pools = load_tsv_map(&tx_state_dir.join("dhcp_pools.tsv"));
     let mut w = JsonWriter::with_capacity(3072);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("lan_ip", lan_ip);
     w.key_arr("pools");
     for p in &pools {
+        let pname = p.name.as_str();
+        let ov = |k: &str| staged_pools.get(&format!("{pname}.{k}")).map(|s| s.as_str());
+        let ra_slaac = ov("ra_slaac")
+            .map(|v| matches!(v, "1" | "true"))
+            .unwrap_or_else(|| p.opt_bool("ra_slaac", true));
+        let ra_flags: Vec<String> = if let Some(ov_flags) = ov("ra_flags") {
+            ov_flags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if let Some(list) = p.lists.get("ra_flags") {
+            list.clone()
+        } else if let Some(raw_f) = p.opt("ra_flags") {
+            raw_f
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ndp = ov("ndp")
+            .or_else(|| p.opt("ndp"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or("disabled");
+        let ra_default = ov("ra_default")
+            .or_else(|| p.opt("ra_default"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or("0");
+
         w.begin_obj();
-        w.kv_str("id", &p.name);
-        w.kv_str("name", &p.name);
-        w.kv_str("interface", p.opt("interface").unwrap_or(&p.name));
-        w.kv_str("start", p.opt("start").unwrap_or("100"));
-        w.kv_str("limit", p.opt("limit").unwrap_or("150"));
-        w.kv_str("leasetime", p.opt("leasetime").unwrap_or("12h"));
-        w.kv_str("dhcpv6", p.opt("dhcpv6").unwrap_or("server"));
-        w.kv_str("ra", p.opt("ra").unwrap_or("server"));
+        w.kv_str("id", pname);
+        w.kv_str("name", pname);
+        w.kv_str("interface", p.opt("interface").unwrap_or(pname));
+        w.kv_str("start", ov("start").or_else(|| p.opt("start")).unwrap_or("100"));
+        w.kv_str("limit", ov("limit").or_else(|| p.opt("limit")).unwrap_or("150"));
+        w.kv_str("leasetime", ov("leasetime").or_else(|| p.opt("leasetime")).unwrap_or("12h"));
+        w.kv_str("dhcpv6", ov("dhcpv6").or_else(|| p.opt("dhcpv6")).unwrap_or("server"));
+        w.kv_str("ra", ov("ra").or_else(|| p.opt("ra")).unwrap_or("server"));
+        w.kv_bool("ra_slaac", ra_slaac);
+        w.key_arr("ra_flags");
+        for fl in &ra_flags {
+            w.val_str(fl);
+        }
+        w.end_arr();
+        w.kv_str("ndp", ndp);
+        w.kv_str("ra_default", ra_default);
         w.kv_bool("ignore", p.opt_bool("ignore", false));
         w.end_obj();
     }
@@ -1689,7 +2159,48 @@ pub fn handle_services_dhcp_post(
         let leasetime = extract_json_string(body, "leasetime");
         let dhcpv6 = extract_json_string(body, "dhcpv6");
         let ra = extract_json_string(body, "ra");
+        let ra_slaac = extract_json_bool_flex(body, "ra_slaac");
+        let ra_flags = extract_json_string_list(body, "ra_flags");
+        let ndp = extract_json_string(body, "ndp");
+        let ra_default = extract_json_string(body, "ra_default")
+            .or_else(|| extract_json_u64_flex(body, "ra_default").map(|v| v.to_string()));
         let ignore = extract_json_bool_flex(body, "ignore");
+
+        if let Some(ref flags) = ra_flags {
+            for fl in flags {
+                if !matches!(
+                    fl.as_str(),
+                    "managed-config" | "other-config" | "home-agent" | "none"
+                ) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "ra_flags 仅支持 managed-config、other-config、home-agent、none",
+                        request_id,
+                    );
+                }
+            }
+        }
+        if let Some(ref v) = ndp {
+            if !v.is_empty() && !matches!(v.as_str(), "disabled" | "relay" | "hybrid") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "ndp 仅支持 disabled、relay 或 hybrid",
+                    request_id,
+                );
+            }
+        }
+        if let Some(ref v) = ra_default {
+            if !v.is_empty() && !matches!(v.as_str(), "0" | "1" | "2") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "ra_default 仅支持 0、1 或 2",
+                    request_id,
+                );
+            }
+        }
 
         if live {
             let sec_ref = find_live_uci_section_ref("dhcp", "dhcp", |s| {
@@ -1718,6 +2229,24 @@ pub fn handle_services_dhcp_post(
                         uci_set(&format!("{sec_ref}.ra"), v)?;
                     }
                 }
+                if let Some(slaac) = ra_slaac {
+                    uci_set(&format!("{sec_ref}.ra_slaac"), if slaac { "1" } else { "0" })?;
+                }
+                if let Some(ref flags) = ra_flags {
+                    uci_delete_quiet(&format!("{sec_ref}.ra_flags"));
+                    for fl in flags {
+                        uci_add_list(&format!("{sec_ref}.ra_flags"), fl)?;
+                    }
+                }
+                if let Some(ref v) = ndp {
+                    let norm = if v.is_empty() { "disabled" } else { v.as_str() };
+                    uci_set(&format!("{sec_ref}.ndp"), norm)?;
+                }
+                if let Some(ref v) = ra_default {
+                    if !v.is_empty() {
+                        uci_set(&format!("{sec_ref}.ra_default"), v)?;
+                    }
+                }
                 if let Some(ig) = ignore {
                     uci_set(&format!("{sec_ref}.ignore"), if ig { "1" } else { "0" })?;
                 }
@@ -1732,6 +2261,7 @@ pub fn handle_services_dhcp_post(
             if let Err(e) = apply {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            let _ = fs::remove_file(tx_state_dir.join("dhcp_pools.tsv"));
         } else {
             let path = tx_state_dir.join("dhcp_pools.tsv");
             let mut map = load_tsv_map(&path);
@@ -1743,6 +2273,36 @@ pub fn handle_services_dhcp_post(
             }
             if let Some(v) = leasetime {
                 map.insert(format!("{pool_name}.leasetime"), v);
+            }
+            if let Some(v) = dhcpv6 {
+                if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                    map.insert(format!("{pool_name}.dhcpv6"), v);
+                }
+            }
+            if let Some(v) = ra {
+                if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                    map.insert(format!("{pool_name}.ra"), v);
+                }
+            }
+            if let Some(slaac) = ra_slaac {
+                map.insert(
+                    format!("{pool_name}.ra_slaac"),
+                    if slaac { "1" } else { "0" }.to_string(),
+                );
+            }
+            if let Some(flags) = ra_flags {
+                map.insert(format!("{pool_name}.ra_flags"), flags.join(","));
+            }
+            if let Some(v) = ndp {
+                map.insert(
+                    format!("{pool_name}.ndp"),
+                    if v.is_empty() { "disabled".to_string() } else { v },
+                );
+            }
+            if let Some(v) = ra_default {
+                if !v.is_empty() {
+                    map.insert(format!("{pool_name}.ra_default"), v);
+                }
             }
             if let Err(e) = save_tsv_map(&path, &map) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -1893,11 +2453,12 @@ pub fn handle_services_dhcp_post(
 pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let net = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
     let lan = net.iter().find(|s| s.stype == "interface" && s.name == "lan");
+    let uci_routes6: Vec<&UciSection> = net.iter().filter(|s| s.stype == "route6").collect();
     let receipt = build_read_receipt(
         board,
         lan.is_some(),
         HwProgrammed::NotApplicable,
-        "LAN bridge & addressing parsed from /etc/config/network",
+        "LAN bridge, addressing & IPv6 static routes parsed from /etc/config/network",
     );
     let mut w = JsonWriter::with_capacity(1024);
     w.begin_obj();
@@ -1906,6 +2467,19 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or("192.168.100.1"));
     w.kv_str("netmask", lan.and_then(|s| s.opt("netmask")).unwrap_or("255.255.255.0"));
     w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or("60"));
+    w.key_arr("routes6");
+    for r in &uci_routes6 {
+        let tgt = r.opt("target").unwrap_or("");
+        w.begin_obj();
+        w.kv_str("id", &r.name);
+        w.kv_str("interface", r.opt("interface").unwrap_or("lan"));
+        w.kv_str("target", tgt);
+        w.kv_str("destination", tgt);
+        w.kv_str("gateway", r.opt("gateway").unwrap_or(""));
+        w.kv_u64("metric", r.opt("metric").and_then(|v| v.parse().ok()).unwrap_or(0));
+        w.end_obj();
+    }
+    w.end_arr();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2127,12 +2701,14 @@ pub fn handle_services_routes_get(
     let raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/net/route")).unwrap_or_default();
     let net_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
     let uci_routes: Vec<&UciSection> = net_uci.iter().filter(|s| s.stype == "route").collect();
+    let uci_routes6: Vec<&UciSection> = net_uci.iter().filter(|s| s.stype == "route6").collect();
     let staged = load_tsv_rows(&tx_state_dir.join("static_routes.tsv"));
+    let staged6 = load_tsv_rows(&tx_state_dir.join("static_routes6.tsv"));
     let receipt = build_read_receipt(
         board,
-        !raw.is_empty() || !uci_routes.is_empty(),
+        !raw.is_empty() || !uci_routes.is_empty() || !uci_routes6.is_empty() || !staged6.is_empty(),
         HwProgrammed::NotApplicable,
-        "kernel routing table parsed from /proc/net/route & static routes from /etc/config/network",
+        "kernel routing table & IPv4/IPv6 static routes parsed from /etc/config/network",
     );
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
@@ -2186,6 +2762,36 @@ pub fn handle_services_routes_get(
         }
     }
     w.end_arr();
+    for arr_key in ["routes6", "static_routes6"] {
+        w.key_arr(arr_key);
+        for r in &uci_routes6 {
+            let tgt = r.opt("target").unwrap_or("");
+            w.begin_obj();
+            w.kv_str("id", &r.name);
+            w.kv_str("interface", r.opt("interface").unwrap_or("lan"));
+            w.kv_str("target", tgt);
+            w.kv_str("destination", tgt);
+            w.kv_str("gateway", r.opt("gateway").unwrap_or(""));
+            w.kv_u64("metric", r.opt("metric").and_then(|v| v.parse().ok()).unwrap_or(0));
+            w.end_obj();
+        }
+        for row in &staged6 {
+            if row.len() >= 4 {
+                w.begin_obj();
+                w.kv_str("id", &row[0]);
+                w.kv_str("interface", &row[1]);
+                w.kv_str("target", &row[2]);
+                w.kv_str("destination", &row[2]);
+                w.kv_str("gateway", &row[3]);
+                w.kv_u64(
+                    "metric",
+                    row.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+                );
+                w.end_obj();
+            }
+        }
+        w.end_arr();
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2245,6 +2851,130 @@ pub fn handle_services_routes_post(
     let raw_target = extract_json_string(body, "target")
         .or_else(|| extract_json_string(body, "destination"))
         .unwrap_or_default();
+
+    // IPv6 static routes (`config route6` in `/etc/config/network`)
+    let is_ipv6_route = matches!(
+        action.as_str(),
+        "add_route6" | "delete_route6" | "del_route6"
+    ) || extract_json_string(body, "family")
+        .map(|f| f.eq_ignore_ascii_case("ipv6"))
+        .unwrap_or(false)
+        || extract_json_u64_flex(body, "ip_version") == Some(6)
+        || raw_target.contains(':');
+
+    if is_ipv6_route {
+        let is_delete = matches!(
+            action.as_str(),
+            "delete_route6" | "del_route6" | "delete_route" | "delete"
+        );
+        let target6 = raw_target.trim().to_string();
+        let id = extract_json_string(body, "id")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!target6.is_empty()).then(|| target6.clone()))
+            .unwrap_or_else(|| next_task_id("rt6"));
+        let iface = extract_json_string(body, "interface").unwrap_or_else(|| "lan".into());
+        let gateway = extract_json_string(body, "gateway")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let metric = extract_json_u64_flex(body, "metric");
+
+        if !is_delete {
+            if !is_valid_uci_ident(&iface) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的接口名 interface", request_id);
+            }
+            if !is_valid_ipv6_or_cidr(&target6) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "无效的 IPv6 目标地址或前缀（如 2001:db8::/64）",
+                    request_id,
+                );
+            }
+            if !gateway.is_empty() && gateway.parse::<std::net::Ipv6Addr>().is_err() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "无效的 IPv6 网关地址 gateway",
+                    request_id,
+                );
+            }
+        }
+
+        let path6 = tx_state_dir.join("static_routes6.tsv");
+        let mut rows6 = load_tsv_rows(&path6);
+        rows6.retain(|r| {
+            let first = r.first().map(|s| s.as_str());
+            let third = r.get(2).map(|s| s.as_str());
+            first != Some(id.as_str())
+                && (target6.is_empty() || (first != Some(target6.as_str()) && third != Some(target6.as_str())))
+        });
+
+        if live {
+            let find_route6 = || {
+                find_live_uci_section_ref("network", "route6", |s| {
+                    (!id.is_empty() && !id.starts_with('@') && s.name == id)
+                        || (!target6.is_empty() && s.opt("target") == Some(target6.as_str()))
+                })
+            };
+            let apply = (|| -> Result<(), String> {
+                if is_delete {
+                    if let Some(sec_ref) = find_route6() {
+                        run_uci_cmd(&["delete", &sec_ref])?;
+                        uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
+                    }
+                } else {
+                    let sec_ref = uci_add_section("network", "route6")?;
+                    uci_set(&format!("{sec_ref}.interface"), &iface)?;
+                    uci_set(&format!("{sec_ref}.target"), &target6)?;
+                    if !gateway.is_empty() {
+                        uci_set(&format!("{sec_ref}.gateway"), &gateway)?;
+                    }
+                    if let Some(m) = metric {
+                        uci_set(&format!("{sec_ref}.metric"), &m.to_string())?;
+                    }
+                    uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let _ = save_tsv_rows(&path6, &rows6);
+        } else {
+            if !is_delete {
+                rows6.push(vec![
+                    id.clone(),
+                    iface,
+                    target6,
+                    gateway,
+                    metric.unwrap_or(0).to_string(),
+                ]);
+            }
+            if let Err(e) = save_tsv_rows(&path6, &rows6) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        }
+
+        let receipt = build_write_receipt(
+            board,
+            HwProgrammed::NotApplicable,
+            format!("IPv6 static route '{id}' ({action}) updated"),
+        );
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("ok", true);
+        w.kv_str("id", &id);
+        w.kv_str("action", &action);
+        w.kv_str("family", "ipv6");
+        w.kv_bool("applied_live", live);
+        w.kv_u64("staged_count", rows6.len() as u64);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
     let id = extract_json_string(body, "id")
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!raw_target.is_empty()).then(|| raw_target.clone()))
@@ -2507,6 +3237,7 @@ pub fn handle_services_ddns_post(
                     if Path::new("/etc/init.d/ddns").exists() {
                         let _ = Command::new("/etc/init.d/ddns")
                             .arg("reload")
+                            .env_remove("LD_PRELOAD")
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -2613,6 +3344,21 @@ pub fn handle_services_tools_get(
 ) -> HttpResponse {
     let ttyd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/ttyd"));
     let ttyd_sec = ttyd_uci.iter().find(|s| s.stype == "ttyd");
+    let ttyd_uci_en = read_ttyd_uci_enabled(sysroot);
+    let ttyd_rc_en = crate::live_hw::check_init_enabled(sysroot, "ttyd");
+    let rc_dir_exists = resolve_in_sysroot(sysroot, "/etc/rc.d").is_dir();
+    let ttyd_enabled = match ttyd_uci_en {
+        Some(false) => false,
+        Some(true) => {
+            if rc_dir_exists {
+                ttyd_rc_en
+            } else {
+                true
+            }
+        }
+        None => false,
+    };
+    let ttyd_running = is_proc_running_in_sysroot(sysroot, "ttyd");
     let tasks = load_tsv_rows(&tx_state_dir.join("tasks.tsv"));
     let receipt = build_read_receipt(
         board,
@@ -2631,6 +3377,8 @@ pub fn handle_services_tools_get(
     w.end_obj();
     w.key_obj("ttyd");
     w.kv_bool("configured", ttyd_sec.is_some());
+    w.kv_bool("enabled", ttyd_enabled);
+    w.kv_bool("running", ttyd_running);
     w.kv_str("port", ttyd_sec.and_then(|s| s.opt("port")).unwrap_or("7681"));
     w.kv_str("interface", ttyd_sec.and_then(|s| s.opt("interface")).unwrap_or("@lan"));
     w.end_obj();
@@ -3619,11 +4367,19 @@ pub fn handle_system_services_get(
     w.key_arr("services");
     for name in &names {
         let protected = PROTECTED_CORE_SERVICES.contains(&name.as_str());
-        let enabled = crate::live_hw::check_init_enabled(sysroot, name);
+        let rc_enabled = crate::live_hw::check_init_enabled(sysroot, name);
+        let enabled = if name == "ttyd" {
+            rc_enabled && read_ttyd_uci_enabled(sysroot).unwrap_or(false)
+        } else {
+            rc_enabled
+        };
         w.begin_obj();
         w.kv_str("name", name);
         w.kv_bool("protected_core", protected);
         w.kv_bool("enabled", enabled);
+        if name == "ttyd" {
+            w.kv_bool("running", is_proc_running_in_sysroot(sysroot, "ttyd"));
+        }
         w.end_obj();
     }
     w.end_arr();
@@ -3662,6 +4418,17 @@ pub fn handle_system_service_action(
 
     let live = is_live_openwrt_sysroot(sysroot);
     let (exit_code, status_str, output) = if live {
+        if name == "ttyd" {
+            let ttyd_ref = find_live_uci_section_ref("ttyd", "ttyd", |_| true)
+                .unwrap_or_else(|| "ttyd.@ttyd[0]".to_string());
+            if matches!(action, "start" | "restart" | "enable") {
+                let _ = uci_set(&format!("{ttyd_ref}.enable"), "1");
+                let _ = run_uci_cmd(&["commit", "ttyd"]);
+            } else if matches!(action, "stop" | "disable") {
+                let _ = uci_set(&format!("{ttyd_ref}.enable"), "0");
+                let _ = run_uci_cmd(&["commit", "ttyd"]);
+            }
+        }
         let script_str = script.to_string_lossy().to_string();
         match crate::live_hw::run_cmd_capture_timeout(&script_str, &[action], 8000) {
             Ok((code, out, err)) => {
@@ -3759,6 +4526,7 @@ pub fn handle_system_cron_post(
     if is_live_openwrt_sysroot(sysroot) && Path::new("/etc/init.d/cron").exists() {
         let _ = Command::new("/etc/init.d/cron")
             .arg("reload")
+            .env_remove("LD_PRELOAD")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -4048,6 +4816,39 @@ pub fn handle_tx_ledger(
     HttpResponse::json(200, w.into_string())
 }
 
+fn power_action_shell_cmd(kind: &str, board: &BoardCapabilities) -> Option<&'static str> {
+    match kind {
+        "reboot" => Some("sleep 2 && /sbin/reboot"),
+        "factory-reset" if !board.nand_read_only_guard => {
+            Some("sleep 2 && /sbin/firstboot -y && /sbin/reboot")
+        }
+        _ => None,
+    }
+}
+
+/// Spawn a session-detached (`setsid`) delayed shell command without `LD_PRELOAD` so procd
+/// stopping `ferro-apid` during reboot / firstboot / sysupgrade cannot interrupt it.
+fn spawn_detached_shell_cmd(shell_cmd: &str) -> Result<(), String> {
+    extern "C" {
+        fn setsid() -> std::os::raw::c_int;
+    }
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", shell_cmd])
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动后台系统指令失败: {e}"))
+}
+
 pub fn handle_system_power_action(
     kind: &str,
     req: &HttpRequest,
@@ -4056,7 +4857,7 @@ pub fn handle_system_power_action(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     if kind == "factory-reset" {
-        if board.nand_read_only_guard && extract_json_bool(body, "erase_heyang_nand") == Some(true) {
+        if board.nand_read_only_guard {
             return HttpResponse::error_json_reason(
                 409,
                 "HEYANG_FLASH_READ_ONLY",
@@ -4086,18 +4887,17 @@ pub fn handle_system_power_action(
     let live_router = !cfg!(test)
         && cfg!(target_os = "linux")
         && Path::new("/etc/openwrt_release").exists();
-    if live_router && kind == "reboot" {
-        let _ = Command::new("sh")
-            .args(["-c", "sleep 2 && reboot"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    if live_router {
+        if let Some(shell_cmd) = power_action_shell_cmd(kind, board) {
+            if let Err(e) = spawn_detached_shell_cmd(shell_cmd) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        }
     }
 
     let receipt = Receipt5D {
         config_saved: true,
-        runtime_applied: false,
+        runtime_applied: live_router && power_action_shell_cmd(kind, board).is_some(),
         hw_programmed: HwProgrammed::NotApplicable,
         evidence_verified: EvidenceLevel::Direct,
         rollback_ready: true,
@@ -4123,6 +4923,910 @@ pub fn handle_system_power_action(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(202, w.into_string())
+}
+
+// ============================================================================
+// Manual Local Firmware Upload, `sysupgrade --test`, and Safe Flash
+// (`/api/v2/system/ota/upload`, `/api/v2/system/ota/flash`)
+// ============================================================================
+
+const OTA_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const OTA_UPLOAD_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+const OTA_UPLOAD_PART_NAME: &str = "ferro-upload.bin.part";
+const OTA_UPLOAD_FINAL_NAME: &str = "ferro-firmware.bin";
+const OTA_UPLOAD_META_NAME: &str = "ferro-firmware.meta";
+
+static OTA_UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err("固件文件名无效或长度超过 128 字符");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("固件文件名不允许包含路径分隔符或相对路径");
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("固件文件名包含非法控制字符");
+    }
+    Ok(name.to_string())
+}
+
+fn is_forbidden_itb_filename(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".itb")
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn run_live_sysupgrade_test(firmware_path: &Path) -> (bool, String) {
+    if !Path::new("/sbin/sysupgrade").exists() {
+        return (false, "/sbin/sysupgrade 不存在，无法执行兼容性校验".to_string());
+    }
+    let Some(path_str) = firmware_path.to_str() else {
+        return (false, "固件路径非有效 UTF-8".to_string());
+    };
+    match crate::live_hw::run_cmd_capture_timeout(
+        "/sbin/sysupgrade",
+        &["--test", path_str],
+        30_000,
+    ) {
+        Ok((code, stdout, stderr)) => {
+            let mut combined = String::new();
+            let o = stdout.trim();
+            let e = stderr.trim();
+            if !o.is_empty() {
+                combined.push_str(o);
+            }
+            if !e.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(e);
+            }
+            if combined.is_empty() {
+                combined = if code == 0 {
+                    "sysupgrade --test passed".to_string()
+                } else {
+                    format!("sysupgrade --test failed (exit {code})")
+                };
+            }
+            (code == 0, truncate_utf8(&combined, 4096))
+        }
+        Err(e) => (false, format!("执行 sysupgrade --test 失败: {e}")),
+    }
+}
+
+/// Spawn detached session-isolated delayed `/sbin/sysupgrade [-n] <firmware>` without `-F`.
+fn spawn_detached_sysupgrade(firmware_path: &Path, keep_config: bool) -> Result<(), String> {
+    extern "C" {
+        fn setsid() -> std::os::raw::c_int;
+    }
+    let Some(path_str) = firmware_path.to_str() else {
+        return Err("固件路径非有效 UTF-8".to_string());
+    };
+    // STRICT ANTI-BRICK INVARIANT: NEVER pass `-F` / `--force` to sysupgrade!
+    let shell_cmd = if keep_config {
+        "sleep 2 && exec /sbin/sysupgrade \"$1\""
+    } else {
+        "sleep 2 && exec /sbin/sysupgrade -n \"$1\""
+    };
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", shell_cmd, "_", path_str])
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Detach into its own session so procd stopping ferro-apid during flash cannot interrupt sysupgrade.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动 sysupgrade 失败: {e}"))
+}
+
+fn ota_upload_impl(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    avail_bytes_override: Option<u64>,
+    sysupgrade_tester: fn(&Path) -> (bool, String),
+) -> HttpResponse {
+    if board.nand_read_only_guard {
+        return HttpResponse::error_json(
+            403,
+            "NAND_READ_ONLY_GUARD",
+            "当前主板启用了 NAND 只读防砖保护，禁止本地固件上传与刷写",
+            request_id,
+        );
+    }
+    if req.body.len() > crate::http::MAX_OTA_UPLOAD_CHUNK_BYTES {
+        return HttpResponse::error_json(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            "单次上传分片不能超过 2 MiB",
+            request_id,
+        );
+    }
+
+    let offset = match req.query_param("offset") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "无效的 offset 参数",
+                    request_id,
+                );
+            }
+        },
+        None => 0,
+    };
+
+    let total = match req.query_param("total").and_then(|s| s.parse::<u64>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "缺少或无效的 total 固件大小参数",
+                request_id,
+            );
+        }
+    };
+    if total > OTA_UPLOAD_MAX_TOTAL_BYTES {
+        return HttpResponse::error_json(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            "固件总大小超过 64 MiB 安全上限",
+            request_id,
+        );
+    }
+
+    let filename_raw = req
+        .query_param_decoded("filename")
+        .unwrap_or_else(|| "firmware.bin".to_string());
+    let filename = match sanitize_upload_filename(&filename_raw) {
+        Ok(n) => n,
+        Err(msg) => return HttpResponse::error_json(400, "VALIDATION_ERROR", msg, request_id),
+    };
+    if is_forbidden_itb_filename(&filename) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "禁止直接刷入 .itb 内核镜像，请上传完整的 sysupgrade.bin 固件包",
+            request_id,
+        );
+    }
+
+    let is_final = match req.query_param("final") {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") | None => false,
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "final 参数仅支持 0 或 1",
+                request_id,
+            );
+        }
+    };
+
+    let chunk_len = req.body.len() as u64;
+    if chunk_len == 0 && !is_final {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "非末片上传分片不能为空",
+            request_id,
+        );
+    }
+    let next_offset = offset.saturating_add(chunk_len);
+    if next_offset > total {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "分片偏移加上分片长度超过 total 固件大小",
+            request_id,
+        );
+    }
+
+    let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let part_path = work_dir.join(OTA_UPLOAD_PART_NAME);
+    let final_path = work_dir.join(OTA_UPLOAD_FINAL_NAME);
+    let meta_path = work_dir.join(OTA_UPLOAD_META_NAME);
+
+    if offset == 0 {
+        let needed = total.saturating_add(OTA_UPLOAD_HEADROOM_BYTES);
+        let avail_opt = avail_bytes_override.or_else(|| crate::live_hw::fs_avail_bytes(work_dir));
+        if let Some(avail) = avail_opt {
+            if avail < needed {
+                let need_mib = (needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                let avail_mib = avail / (1024 * 1024);
+                return HttpResponse::error_json(
+                    503,
+                    "INSUFFICIENT_SPACE",
+                    &format!(
+                        "/tmp 可用空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 32 MiB 安全余量）"
+                    ),
+                    request_id,
+                );
+            }
+        }
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&final_path);
+        let _ = fs::remove_file(&meta_path);
+
+        let mut f = match OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&part_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "INTERNAL_ERROR",
+                    &format!("创建临时固件分片文件失败: {e}"),
+                    request_id,
+                );
+            }
+        };
+        let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
+        if !req.body.is_empty() {
+            if let Err(e) = f.write_all(&req.body) {
+                let _ = fs::remove_file(&part_path);
+                return HttpResponse::error_json(
+                    500,
+                    "INTERNAL_ERROR",
+                    &format!("写入固件分片失败: {e}"),
+                    request_id,
+                );
+            }
+        }
+        let _ = f.flush();
+    } else {
+        let cur_len = match fs::metadata(&part_path) {
+            Ok(m) => m.len(),
+            Err(_) => {
+                return HttpResponse::error_json(
+                    409,
+                    "UPLOAD_STATE_CONFLICT",
+                    "未找到进行中的固件上传会话，请从 offset=0 重新上传",
+                    request_id,
+                );
+            }
+        };
+        if cur_len != offset {
+            return HttpResponse::error_json(
+                409,
+                "UPLOAD_OFFSET_MISMATCH",
+                &format!("分片偏移不匹配（期望 {cur_len}，收到 {offset}），请重新上传"),
+                request_id,
+            );
+        }
+        let mut f = match OpenOptions::new().append(true).open(&part_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "INTERNAL_ERROR",
+                    &format!("打开固件分片文件失败: {e}"),
+                    request_id,
+                );
+            }
+        };
+        if !req.body.is_empty() {
+            if let Err(e) = f.write_all(&req.body) {
+                return HttpResponse::error_json(
+                    500,
+                    "INTERNAL_ERROR",
+                    &format!("追加写入固件分片失败: {e}"),
+                    request_id,
+                );
+            }
+        }
+        let _ = f.flush();
+    }
+
+    if !is_final {
+        let mut w = JsonWriter::with_capacity(256);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("ok", true);
+        w.kv_bool("final", false);
+        w.kv_str("filename", &filename);
+        w.kv_u64("offset", offset);
+        w.kv_u64("received_bytes", next_offset);
+        w.kv_u64("total_bytes", total);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
+    let final_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    if final_len != total {
+        let _ = fs::remove_file(&part_path);
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            &format!("固件总字节数不匹配（声明 {total} 字节，实收 {final_len} 字节）"),
+            request_id,
+        );
+    }
+
+    if let Err(e) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        return HttpResponse::error_json(
+            500,
+            "INTERNAL_ERROR",
+            &format!("固件落盘原子重命名失败: {e}"),
+            request_id,
+        );
+    }
+    let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600));
+
+    let (sha256_hex, size_bytes) = match sha256_file(&final_path) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = fs::remove_file(&final_path);
+            return HttpResponse::error_json(
+                500,
+                "INTERNAL_ERROR",
+                &format!("计算固件 SHA-256 失败: {e}"),
+                request_id,
+            );
+        }
+    };
+
+    let (sysupgrade_test_ok, test_output) = sysupgrade_tester(&final_path);
+
+    let mut meta = BTreeMap::new();
+    meta.insert("filename".to_string(), filename.clone());
+    meta.insert("size_bytes".to_string(), size_bytes.to_string());
+    meta.insert("sha256".to_string(), sha256_hex.clone());
+    meta.insert(
+        "sysupgrade_test_ok".to_string(),
+        if sysupgrade_test_ok { "1" } else { "0" }.to_string(),
+    );
+    let _ = save_tsv_map(&meta_path, &meta);
+
+    let receipt = build_write_receipt(
+        board,
+        HwProgrammed::NotApplicable,
+        if sysupgrade_test_ok {
+            format!("local firmware uploaded and sysupgrade --test passed ({size_bytes} bytes)")
+        } else {
+            format!("local firmware uploaded ({size_bytes} bytes) but sysupgrade --test failed")
+        },
+    );
+
+    let mut w = JsonWriter::with_capacity(1024);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("ok", true);
+    w.kv_bool("final", true);
+    w.kv_str("filename", &filename);
+    w.kv_u64("size_bytes", size_bytes);
+    w.kv_str("sha256", &sha256_hex);
+    w.kv_bool("sysupgrade_test_ok", sysupgrade_test_ok);
+    w.kv_str("test_output", &test_output);
+    w.kv_str("board", &board.board_id);
+    w.kv_str("compat_version", &board.compat_version);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpResponse {
+    let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_PART_NAME));
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_FINAL_NAME));
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_META_NAME));
+    let mut w = JsonWriter::with_capacity(160);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_bool("cleared", true);
+    w.kv_str("request_id", request_id);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+fn ota_flash_impl(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    sysupgrade_tester: fn(&Path) -> (bool, String),
+    allow_live_flash: bool,
+) -> HttpResponse {
+    if board.nand_read_only_guard {
+        return HttpResponse::error_json(
+            403,
+            "NAND_READ_ONLY_GUARD",
+            "当前主板启用了 NAND 只读防砖保护，禁止刷写固件",
+            request_id,
+        );
+    }
+    let Ok(body) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", "请求体不是有效 UTF-8", request_id);
+    };
+    let expected_sha = extract_json_string(body, "expected_sha256")
+        .or_else(|| extract_json_string(body, "sha256"))
+        .unwrap_or_default();
+    if !is_valid_sha256_hex(&expected_sha) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "expected_sha256 必须为 64 位十六进制 SHA-256 摘要",
+            request_id,
+        );
+    }
+    let keep_config = extract_json_bool_flex(body, "keep_config").unwrap_or(true);
+
+    let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let final_path = work_dir.join(OTA_UPLOAD_FINAL_NAME);
+    if !final_path.is_file() {
+        return HttpResponse::error_json(
+            404,
+            "NOT_FOUND",
+            "未找到已上传的临时固件文件，请先重新上传",
+            request_id,
+        );
+    }
+
+    let (actual_sha, size_bytes) = match sha256_file(&final_path) {
+        Ok(res) => res,
+        Err(e) => {
+            return HttpResponse::error_json(
+                500,
+                "INTERNAL_ERROR",
+                &format!("复核固件 SHA-256 失败: {e}"),
+                request_id,
+            );
+        }
+    };
+    if !sha256_hex_eq(&actual_sha, &expected_sha) {
+        return HttpResponse::error_json(
+            409,
+            "SHA256_MISMATCH",
+            "临时固件 SHA-256 校验不一致，已拒绝刷写，请重新上传",
+            request_id,
+        );
+    }
+
+    // Re-verify sysupgrade --test immediately before flashing (NEVER bypass compat_version with -F)
+    let (test_ok, test_output) = sysupgrade_tester(&final_path);
+    if !test_ok {
+        return HttpResponse::error_json_reason(
+            409,
+            "COMPAT_CHECK_FAILED",
+            "sysupgrade --test 兼容性校验未通过，严禁强制刷入（防砖保护已拦截）",
+            request_id,
+            &test_output,
+        );
+    }
+
+    if allow_live_flash {
+        if let Err(e) = spawn_detached_sysupgrade(&final_path, keep_config) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+    }
+
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: allow_live_flash,
+        hw_programmed: HwProgrammed::NotApplicable,
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: board.supports_automatic_slot_rollback,
+        stage: ExecutionStage::Accepted,
+        health: HealthStatus::Healthy,
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: board.board_maturity,
+        sampled_mono_ms: monotonic_ms(),
+        ttl_ms: 2000,
+        summary: format!(
+            "local firmware flash accepted ({size_bytes} bytes, keep_config={keep_config}, compat_version={}, no -F)",
+            board.compat_version
+        ),
+    };
+
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("ok", true);
+    w.kv_bool("flashing", true);
+    w.kv_bool("keep_config", keep_config);
+    w.kv_str("sha256", &actual_sha);
+    w.kv_str("compat_version", &board.compat_version);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+/// `POST /api/v2/system/ota/upload?offset=<n>&total=<n>&filename=<name>&final=<0|1>`
+pub fn handle_system_ota_upload(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    ota_upload_impl(
+        req,
+        board,
+        request_id,
+        Path::new("/tmp"),
+        None,
+        run_live_sysupgrade_test,
+    )
+}
+
+/// `DELETE /api/v2/system/ota/upload`
+pub fn handle_system_ota_upload_clear(request_id: &str) -> HttpResponse {
+    ota_upload_clear_impl(request_id, Path::new("/tmp"))
+}
+
+/// `POST /api/v2/system/ota/flash`
+pub fn handle_system_ota_flash(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let allow_live_flash = is_live_openwrt_sysroot(None);
+    ota_flash_impl(
+        req,
+        board,
+        request_id,
+        Path::new("/tmp"),
+        run_live_sysupgrade_test,
+        allow_live_flash,
+    )
+}
+
+// ============================================================================
+// Full OpenWrt `.tar.gz` System Backup & Upload Restore
+// (`GET /api/v2/system/backup/archive`, `POST /api/v2/system/backup/restore`)
+// ============================================================================
+
+const BACKUP_ARCHIVE_TMP_NAME: &str = "ferro-backup.tar.gz";
+const BACKUP_RESTORE_TMP_NAME: &str = "ferro-restore.tar.gz";
+const BACKUP_RESTORE_PART_NAME: &str = ".ferro-restore.tar.gz.part";
+
+static BACKUP_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn has_gzip_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+/// Inspect `tar -tzf` stdout and reject empty archives, control characters, absolute paths,
+/// or any `..` parent traversal component.
+fn validate_tar_entries(tar_list_output: &str) -> Result<usize, String> {
+    let mut count = 0usize;
+    for raw_line in tar_list_output.lines() {
+        let entry = raw_line.trim_end_matches('\r');
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("备份包条目包含非法控制字符".to_string());
+        }
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            return Err(format!("拒绝含绝对路径穿越的恶意备份包条目: {entry}"));
+        }
+        if entry.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(format!("拒绝含 '..' 路径穿越的恶意备份包条目: {entry}"));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("备份压缩包内不含任何配置文件".to_string());
+    }
+    Ok(count)
+}
+
+fn run_live_sysupgrade_backup(out_path: &Path) -> Result<(), String> {
+    if !Path::new("/sbin/sysupgrade").exists() {
+        return Err("/sbin/sysupgrade 不存在，无法生成完整配置备份包".to_string());
+    }
+    let Some(path_str) = out_path.to_str() else {
+        return Err("备份路径非有效 UTF-8".to_string());
+    };
+    let (code, stdout, stderr) =
+        crate::live_hw::run_cmd_capture_timeout("/sbin/sysupgrade", &["-b", path_str], 30_000)?;
+    if code != 0 {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exit {code}")
+        };
+        return Err(format!("sysupgrade -b 生成备份失败: {detail}"));
+    }
+    Ok(())
+}
+
+fn run_live_sysupgrade_restore(archive_path: &Path) -> Result<(), String> {
+    if !Path::new("/sbin/sysupgrade").exists() {
+        return Err("/sbin/sysupgrade 不存在，无法执行配置恢复".to_string());
+    }
+    let Some(path_str) = archive_path.to_str() else {
+        return Err("恢复包路径非有效 UTF-8".to_string());
+    };
+    let (code, stdout, stderr) =
+        crate::live_hw::run_cmd_capture_timeout("/sbin/sysupgrade", &["-r", path_str], 30_000)?;
+    if code != 0 {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exit {code}")
+        };
+        return Err(format!("sysupgrade -r 恢复配置失败: {detail}"));
+    }
+    Ok(())
+}
+
+fn backup_archive_impl(
+    request_id: &str,
+    work_dir: &Path,
+    archive_builder: fn(&Path) -> Result<(), String>,
+) -> HttpResponse {
+    let _guard = BACKUP_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_path = work_dir.join(BACKUP_ARCHIVE_TMP_NAME);
+    let _ = fs::remove_file(&tmp_path);
+
+    if let Err(msg) = archive_builder(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        let status = if msg.contains("不存在") { 501 } else { 500 };
+        let code = if status == 501 {
+            "NOT_SUPPORTED"
+        } else {
+            "INTERNAL_ERROR"
+        };
+        return HttpResponse::error_json(status, code, &msg, request_id);
+    }
+
+    let bytes = match fs::read(&tmp_path) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return HttpResponse::error_json(
+                500,
+                "INTERNAL_ERROR",
+                &format!("读取临时配置备份包失败: {e}"),
+                request_id,
+            );
+        }
+    };
+    let _ = fs::remove_file(&tmp_path);
+
+    if !has_gzip_magic(&bytes) {
+        return HttpResponse::error_json(
+            500,
+            "INTERNAL_ERROR",
+            "生成的配置备份包格式无效（缺少 GZIP 文件头）",
+            request_id,
+        );
+    }
+
+    HttpResponse::binary_with_type(200, "application/gzip", bytes)
+        .with_header(
+            "Content-Disposition",
+            "attachment; filename=\"ferroos-backup.tar.gz\"",
+        )
+        .with_header("X-Request-Id", request_id)
+}
+
+fn backup_restore_impl(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    restore_runner: fn(&Path) -> Result<(), String>,
+    allow_live_restore: bool,
+) -> HttpResponse {
+    if board.nand_read_only_guard {
+        return HttpResponse::error_json_reason(
+            403,
+            "NAND_READ_ONLY_GUARD",
+            "当前主板启用了 NAND 只读防砖保护，禁止恢复系统配置",
+            request_id,
+            "heyang_nand_read_only",
+        );
+    }
+    if req.body.is_empty() {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "上传的 .tar.gz 配置备份包为空",
+            request_id,
+        );
+    }
+    if req.body.len() > crate::http::MAX_BACKUP_RESTORE_BYTES {
+        return HttpResponse::error_json(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            "配置备份包大小不能超过 8 MiB",
+            request_id,
+        );
+    }
+    if !has_gzip_magic(&req.body) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "无效的 .tar.gz 备份文件（缺少 GZIP 魔数 0x1f 0x8b）",
+            request_id,
+        );
+    }
+
+    let _guard = BACKUP_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let part_path = work_dir.join(BACKUP_RESTORE_PART_NAME);
+    let restore_path = work_dir.join(BACKUP_RESTORE_TMP_NAME);
+    let _ = fs::remove_file(&part_path);
+    let _ = fs::remove_file(&restore_path);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&part_path)?;
+        let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
+        f.write_all(&req.body)?;
+        f.flush()?;
+        fs::rename(&part_path, &restore_path)?;
+        let _ = fs::set_permissions(&restore_path, fs::Permissions::from_mode(0o600));
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&restore_path);
+        return HttpResponse::error_json(
+            500,
+            "INTERNAL_ERROR",
+            &format!("写入临时配置恢复包失败: {e}"),
+            request_id,
+        );
+    }
+
+    let Some(restore_str) = restore_path.to_str() else {
+        let _ = fs::remove_file(&restore_path);
+        return HttpResponse::error_json(
+            500,
+            "INTERNAL_ERROR",
+            "临时配置恢复路径非有效 UTF-8",
+            request_id,
+        );
+    };
+
+    // Inspect archive with `tar -tzf` (LD_PRELOAD stripped) to verify integrity & block traversal.
+    let tar_list = match crate::live_hw::run_cmd_capture_timeout(
+        "tar",
+        &["-tzf", restore_str],
+        15_000,
+    ) {
+        Ok((0, stdout, _)) => stdout,
+        Ok((code, _, stderr)) => {
+            let _ = fs::remove_file(&restore_path);
+            let reason = if !stderr.trim().is_empty() {
+                truncate_utf8(stderr.trim(), 512)
+            } else {
+                format!("tar -tzf exit {code}")
+            };
+            return HttpResponse::error_json_reason(
+                400,
+                "VALIDATION_ERROR",
+                "备份压缩包校验失败，不是合法的 .tar.gz 归档文件",
+                request_id,
+                &reason,
+            );
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&restore_path);
+            return HttpResponse::error_json(
+                500,
+                "INTERNAL_ERROR",
+                &format!("执行 tar -tzf 校验失败: {e}"),
+                request_id,
+            );
+        }
+    };
+
+    let entries_count = match validate_tar_entries(&tar_list) {
+        Ok(n) => n,
+        Err(msg) => {
+            let _ = fs::remove_file(&restore_path);
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+        }
+    };
+
+    if allow_live_restore {
+        if let Err(msg) = restore_runner(&restore_path) {
+            let _ = fs::remove_file(&restore_path);
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &msg, request_id);
+        }
+        let _ = fs::remove_file(&restore_path);
+        if let Err(e) = spawn_detached_shell_cmd("sleep 2 && /sbin/reboot") {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+    } else {
+        let _ = fs::remove_file(&restore_path);
+    }
+
+    let size_bytes = req.body.len() as u64;
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: allow_live_restore,
+        hw_programmed: HwProgrammed::NotApplicable,
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: ExecutionStage::Accepted,
+        health: HealthStatus::Healthy,
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: board.board_maturity,
+        sampled_mono_ms: monotonic_ms(),
+        ttl_ms: 2000,
+        summary: format!(
+            "system config backup restored ({entries_count} entries, {size_bytes} bytes); reboot scheduled"
+        ),
+    };
+
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("ok", true);
+    w.kv_bool("restored", true);
+    w.kv_bool("rebooting", true);
+    w.kv_u64("entries_count", entries_count as u64);
+    w.kv_u64("size_bytes", size_bytes);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+/// `GET /api/v2/system/backup/archive`
+pub fn handle_system_backup_archive(
+    _board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    backup_archive_impl(request_id, Path::new("/tmp"), run_live_sysupgrade_backup)
+}
+
+/// `POST /api/v2/system/backup/restore`
+pub fn handle_system_backup_restore(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let allow_live_restore = is_live_openwrt_sysroot(None);
+    backup_restore_impl(
+        req,
+        board,
+        request_id,
+        Path::new("/tmp"),
+        run_live_sysupgrade_restore,
+        allow_live_restore,
+    )
 }
 
 #[cfg(test)]
@@ -4468,6 +6172,580 @@ mod tests {
         assert!(ok_body.contains(r#""governor":"schedutil""#), "{ok_body}");
         assert!(ok_body.contains(r#""min_freq_khz":500000"#), "{ok_body}");
         assert!(ok_body.contains(r#""max_freq_khz":1200000"#), "{ok_body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
+        let dir = tmp_dir("ota_upload");
+        let board = BoardCapabilities::g100s_17n3();
+
+        fn pass_tester(_p: &Path) -> (bool, String) {
+            (true, "Image metadata verified (compat_version=2.0)".to_string())
+        }
+        fn fail_tester(_p: &Path) -> (bool, String) {
+            (false, "Image compat_version mismatch (1.0 != 2.0)".to_string())
+        }
+
+        let make_chunk = |query: &str, data: Vec<u8>| HttpRequest {
+            method: "POST".to_string(),
+            target: format!("/api/v2/system/ota/upload?{query}"),
+            path: "/api/v2/system/ota/upload".to_string(),
+            query: query.to_string(),
+            headers: BTreeMap::new(),
+            body: data,
+        };
+
+        // 0. Reject when board NAND read-only anti-brick guard is active (403)
+        let mut ro_board = board.clone();
+        ro_board.nand_read_only_guard = true;
+        let ro_resp = ota_upload_impl(
+            &make_chunk("offset=0&total=16&filename=fw.bin&final=1", vec![0u8; 16]),
+            &ro_board,
+            "ota-ro",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(ro_resp.status, 403);
+
+        // 1. Reject .itb filename immediately at offset=0
+        let itb_resp = ota_upload_impl(
+            &make_chunk("offset=0&total=16&filename=kernel-fit.itb&final=1", vec![0u8; 16]),
+            &board,
+            "ota-itb",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(itb_resp.status, 400);
+
+        // 2. Reject total > 64 MiB
+        let big_total = OTA_UPLOAD_MAX_TOTAL_BYTES + 1;
+        let big_resp = ota_upload_impl(
+            &make_chunk(
+                &format!("offset=0&total={big_total}&filename=fw.bin&final=0"),
+                vec![0u8; 16],
+            ),
+            &board,
+            "ota-big",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(big_resp.status, 413);
+
+        // 3. Reject insufficient /tmp free space (< total + 32 MiB)
+        let low_space = ota_upload_impl(
+            &make_chunk("offset=0&total=1048576&filename=fw.bin&final=0", vec![1u8; 1024]),
+            &board,
+            "ota-space",
+            &dir,
+            Some(16 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(low_space.status, 503);
+
+        // 4. Stream two chunks -> atomic final file + SHA-256 + sysupgrade --test pass
+        let chunk1 = vec![0xABu8; 4096];
+        let chunk2 = vec![0xCDu8; 2048];
+        let mut combined = chunk1.clone();
+        combined.extend_from_slice(&chunk2);
+        let expected_sha = bytes_to_hex(&sha256(&combined));
+        let total = combined.len();
+
+        let r1 = ota_upload_impl(
+            &make_chunk(
+                &format!("offset=0&total={total}&filename=ferroos-4.0.1-sysupgrade.bin&final=0"),
+                chunk1,
+            ),
+            &board,
+            "ota-c1",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(r1.status, 200);
+        assert!(resp_body(&r1).contains(r#""received_bytes":4096"#));
+
+        // Out-of-order offset MUST be rejected with 409
+        let bad_off = ota_upload_impl(
+            &make_chunk(
+                &format!("offset=1024&total={total}&filename=ferroos-4.0.1-sysupgrade.bin&final=1"),
+                chunk2.clone(),
+            ),
+            &board,
+            "ota-bad-off",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(bad_off.status, 409);
+
+        let r2 = ota_upload_impl(
+            &make_chunk(
+                &format!("offset=4096&total={total}&filename=ferroos-4.0.1-sysupgrade.bin&final=1"),
+                chunk2,
+            ),
+            &board,
+            "ota-c2",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(r2.status, 200);
+        let b2 = resp_body(&r2);
+        assert!(b2.contains(r#""ok":true"#), "{b2}");
+        assert!(b2.contains(&format!(r#""size_bytes":{total}"#)), "{b2}");
+        assert!(b2.contains(&format!(r#""sha256":"{expected_sha}""#)), "{b2}");
+        assert!(b2.contains(r#""sysupgrade_test_ok":true"#), "{b2}");
+        assert!(b2.contains(r#""board":"g100s-17n3""#), "{b2}");
+        assert!(b2.contains(r#""compat_version":"2.0""#), "{b2}");
+        assert!(dir.join(OTA_UPLOAD_FINAL_NAME).is_file());
+        assert!(!dir.join(OTA_UPLOAD_PART_NAME).exists());
+
+        // 5. Flash rejects mismatched SHA-256 (409)
+        let bad_sha = ota_flash_impl(
+            &make_post(
+                "/api/v2/system/ota/flash",
+                &format!(r#"{{"expected_sha256":"{}","keep_config":true}}"#, "0".repeat(64)),
+            ),
+            &board,
+            "ota-flash-badsha",
+            &dir,
+            pass_tester,
+            false,
+        );
+        assert_eq!(bad_sha.status, 409);
+
+        // 6. Flash rejects when sysupgrade --test fails (anti-brick redline, 409)
+        let bad_compat = ota_flash_impl(
+            &make_post(
+                "/api/v2/system/ota/flash",
+                &format!(r#"{{"expected_sha256":"{expected_sha}","keep_config":true}}"#),
+            ),
+            &board,
+            "ota-flash-compat",
+            &dir,
+            fail_tester,
+            false,
+        );
+        assert_eq!(bad_compat.status, 409);
+        assert!(resp_body(&bad_compat).contains("COMPAT_CHECK_FAILED"));
+
+        // 7. Flash succeeds when SHA-256 & sysupgrade --test both pass
+        let ok_flash = ota_flash_impl(
+            &make_post(
+                "/api/v2/system/ota/flash",
+                &format!(r#"{{"expected_sha256":"{expected_sha}","keep_config":false}}"#),
+            ),
+            &board,
+            "ota-flash-ok",
+            &dir,
+            pass_tester,
+            false,
+        );
+        assert_eq!(ok_flash.status, 200);
+        let bf = resp_body(&ok_flash);
+        assert!(bf.contains(r#""flashing":true"#), "{bf}");
+        assert!(bf.contains(r#""keep_config":false"#), "{bf}");
+        assert!(bf.contains(&format!(r#""sha256":"{expected_sha}""#)), "{bf}");
+
+        // 8. Clear removes staged firmware and metadata cleanly
+        let clr = ota_upload_clear_impl("ota-clear", &dir);
+        assert_eq!(clr.status, 200);
+        assert!(!dir.join(OTA_UPLOAD_FINAL_NAME).exists());
+        assert!(!dir.join(OTA_UPLOAD_META_NAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_cmd_capture_timeout_strips_ld_preload_from_child_env() {
+        let (code, stdout, _) = crate::live_hw::run_cmd_capture_timeout(
+            "sh",
+            &["-c", "printf '%s' \"${LD_PRELOAD:-UNSET}\""],
+            2000,
+        )
+        .expect("sh should run");
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "UNSET");
+    }
+
+    #[test]
+    fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
+        let dir = tmp_dir("backup_reset");
+        let board = BoardCapabilities::g100s_17n3();
+        let mut ro_board = board.clone();
+        ro_board.nand_read_only_guard = true;
+
+        // 1. Power action command planning & Heyang NAND guard
+        assert_eq!(
+            power_action_shell_cmd("reboot", &board),
+            Some("sleep 2 && /sbin/reboot")
+        );
+        assert_eq!(
+            power_action_shell_cmd("factory-reset", &board),
+            Some("sleep 2 && /sbin/firstboot -y && /sbin/reboot")
+        );
+        assert_eq!(power_action_shell_cmd("factory-reset", &ro_board), None);
+        let ro_reset = handle_system_power_action(
+            "factory-reset",
+            &make_post("/api/v2/system/factory-reset", r#"{"confirm_phrase":"RESET"}"#),
+            &ro_board,
+            "rst-ro",
+        );
+        assert_eq!(ro_reset.status, 409);
+        assert!(resp_body(&ro_reset).contains("HEYANG_FLASH_READ_ONLY"));
+
+        // 2. Tar path-traversal rejection unit check
+        assert!(validate_tar_entries("etc/config/network\netc/config/wireless\n").is_ok());
+        assert!(validate_tar_entries("/etc/shadow\n").is_err());
+        assert!(validate_tar_entries("../etc/passwd\n").is_err());
+        assert!(validate_tar_entries("etc/../../tmp/pwn\n").is_err());
+        assert!(validate_tar_entries("").is_err());
+
+        // 3. Build a genuine safe .tar.gz via host `tar -czf` and verify archive export + restore
+        let stage_src = dir.join("stage_src");
+        fs::create_dir_all(stage_src.join("etc/config")).unwrap();
+        fs::write(
+            stage_src.join("etc/config/network"),
+            "config interface 'lan'\n\toption proto 'static'\n",
+        )
+        .unwrap();
+        let built_tgz = dir.join("sample.tar.gz");
+        let (c, _, e) = crate::live_hw::run_cmd_capture_timeout(
+            "tar",
+            &[
+                "-czf",
+                built_tgz.to_str().unwrap(),
+                "-C",
+                stage_src.to_str().unwrap(),
+                "etc/config/network",
+            ],
+            5000,
+        )
+        .expect("host tar should create sample archive");
+        assert_eq!(c, 0, "tar failed: {e}");
+        let valid_tgz_bytes = fs::read(&built_tgz).unwrap();
+
+        // Test `backup_archive_impl` with a builder writing a valid gzip archive + verifying cleanup
+        fn mock_builder(out_path: &Path) -> Result<(), String> {
+            let src = out_path.parent().unwrap().join("stage_src");
+            let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                "tar",
+                &[
+                    "-czf",
+                    out_path.to_str().unwrap(),
+                    "-C",
+                    src.to_str().unwrap(),
+                    "etc/config/network",
+                ],
+                5000,
+            )?;
+            if code != 0 {
+                return Err(stderr);
+            }
+            Ok(())
+        }
+        let dl = backup_archive_impl("bak-dl", &dir, mock_builder);
+        assert_eq!(dl.status, 200);
+        assert_eq!(dl.content_type, "application/gzip");
+        assert!(has_gzip_magic(&dl.body));
+        assert!(dl.extra_headers.iter().any(|(k, v)| {
+            k == "Content-Disposition" && v.contains("ferroos-backup.tar.gz")
+        }));
+        assert!(!dir.join(BACKUP_ARCHIVE_TMP_NAME).exists());
+
+        // 4. Reject non-gzip payload (400), empty payload (400), and read-only NAND board (403)
+        let mk_restore = |bytes: Vec<u8>| HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/v2/system/backup/restore".to_string(),
+            path: "/api/v2/system/backup/restore".to_string(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: bytes,
+        };
+        fn noop_restore(_p: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        assert_eq!(
+            backup_restore_impl(&mk_restore(Vec::new()), &board, "bak-0", &dir, noop_restore, false)
+                .status,
+            400
+        );
+        assert_eq!(
+            backup_restore_impl(
+                &mk_restore(b"not-a-gzip-file".to_vec()),
+                &board,
+                "bak-bad",
+                &dir,
+                noop_restore,
+                false,
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            backup_restore_impl(
+                &mk_restore(valid_tgz_bytes.clone()),
+                &ro_board,
+                "bak-ro",
+                &dir,
+                noop_restore,
+                false,
+            )
+            .status,
+            403
+        );
+        // Corrupt gzip header + junk body MUST fail `tar -tzf` (400)
+        assert_eq!(
+            backup_restore_impl(
+                &mk_restore(vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]),
+                &board,
+                "bak-corrupt",
+                &dir,
+                noop_restore,
+                false,
+            )
+            .status,
+            400
+        );
+
+        // 5. Valid .tar.gz restore succeeds and returns `{ ok: true, restored: true, rebooting: true }`
+        let ok_res = backup_restore_impl(
+            &mk_restore(valid_tgz_bytes),
+            &board,
+            "bak-ok",
+            &dir,
+            noop_restore,
+            false,
+        );
+        assert_eq!(ok_res.status, 200);
+        let ok_body = resp_body(&ok_res);
+        assert!(ok_body.contains(r#""ok":true"#), "{ok_body}");
+        assert!(ok_body.contains(r#""restored":true"#), "{ok_body}");
+        assert!(ok_body.contains(r#""rebooting":true"#), "{ok_body}");
+        assert!(ok_body.contains(r#""entries_count":1"#), "{ok_body}");
+        assert!(!dir.join(BACKUP_RESTORE_TMP_NAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dmz_snat_route6_dhcpv6_ra_ndp_and_ttyd_truth_roundtrip() {
+        let dir = tmp_dir("adv_net_ttyd");
+        let sysroot = dir.join("sys");
+        let state = dir.join("state");
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/init.d")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/rc.d")).unwrap();
+        fs::create_dir_all(sysroot.join("proc")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. DMZ host (`GET/POST /api/v2/security/nat`)
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post(
+                    "/api/v2/security/nat",
+                    r#"{"action":"set_dmz","enabled":true,"dest_ip":"not-an-ip"}"#,
+                ),
+                &state,
+                &board,
+                "dmz-bad",
+            )
+            .status,
+            400
+        );
+        let dmz_ok = handle_security_nat_post(
+            &make_post(
+                "/api/v2/security/nat",
+                r#"{"action":"set_dmz","enabled":true,"dest_ip":"192.168.10.88","src_zone":"wan"}"#,
+            ),
+            &state,
+            &board,
+            "dmz-ok",
+        );
+        assert_eq!(dmz_ok.status, 200);
+        let nat_get = handle_security_nat_get(Some(&sysroot), &state, &board);
+        let nat_body = resp_body(&nat_get);
+        assert!(
+            nat_body.contains(r#""dmz":{"enabled":true,"dest_ip":"192.168.10.88","src_zone":"wan"}"#),
+            "{nat_body}"
+        );
+
+        // 2. Firewall SNAT (`GET/POST /api/v2/security/firewall`)
+        fs::write(
+            sysroot.join("etc/config/firewall"),
+            "config defaults\n\toption input 'ACCEPT'\n\nconfig nat 'snat_lab'\n\toption name 'Lab SNAT'\n\toption src 'wan'\n\toption proto 'all'\n\toption src_ip '192.168.10.0/24'\n\toption target 'SNAT'\n\toption snat_ip '203.0.113.10'\n\toption snat_port '10000-20000'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        let fw_get = handle_security_firewall_get(Some(&sysroot), 1, &board);
+        let fw_body = resp_body(&fw_get);
+        assert!(fw_body.contains(r#""snat":[{"id":"snat_lab""#), "{fw_body}");
+        assert!(fw_body.contains(r#""snat_ip":"203.0.113.10""#), "{fw_body}");
+        assert_eq!(
+            handle_security_firewall_post(
+                &make_post(
+                    "/api/v2/security/firewall",
+                    r#"{"action":"add_snat","name":"bad","src":"wan","target":"SNAT","snat_ip":"bad"}"#,
+                ),
+                &state,
+                &board,
+                "snat-bad",
+            )
+            .status,
+            400
+        );
+        let snat_add = handle_security_firewall_post(
+            &make_post(
+                "/api/v2/security/firewall",
+                r#"{"action":"add_snat","name":"office_snat","src":"wan","src_ip":"192.168.10.0/24","target":"SNAT","snat_ip":"198.51.100.7","snat_port":"20000-30000","enabled":true}"#,
+            ),
+            &state,
+            &board,
+            "snat-add",
+        );
+        assert_eq!(snat_add.status, 200);
+        assert!(resp_body(&snat_add).contains(r#""snat_count":1"#));
+        let snat_del = handle_security_firewall_post(
+            &make_post(
+                "/api/v2/security/firewall",
+                r#"{"action":"del_snat","name":"office_snat"}"#,
+            ),
+            &state,
+            &board,
+            "snat-del",
+        );
+        assert_eq!(snat_del.status, 200);
+        assert!(resp_body(&snat_del).contains(r#""snat_count":0"#));
+
+        // 3. IPv6 static routes `route6` (`GET/POST /api/v2/services/routes` + `GET /api/v2/services/lan`)
+        fs::write(
+            sysroot.join("etc/config/network"),
+            "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n\nconfig route6 'r6_uci'\n\toption interface 'lan'\n\toption target '2001:db8:1::/64'\n\toption gateway 'fe80::1'\n\toption metric '50'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            handle_services_routes_post(
+                &make_post(
+                    "/api/v2/services/routes",
+                    r#"{"action":"add_route6","interface":"lan","target":"not-v6"}"#,
+                ),
+                &state,
+                &board,
+                "r6-bad",
+            )
+            .status,
+            400
+        );
+        let r6_add = handle_services_routes_post(
+            &make_post(
+                "/api/v2/services/routes",
+                r#"{"action":"add_route6","interface":"lan","target":"2001:db8:2::/64","gateway":"fe80::2","metric":100}"#,
+            ),
+            &state,
+            &board,
+            "r6-add",
+        );
+        assert_eq!(r6_add.status, 200);
+        let r_get = resp_body(&handle_services_routes_get(Some(&sysroot), &state, &board));
+        assert!(r_get.contains(r#""routes6":["#), "{r_get}");
+        assert!(r_get.contains(r#""static_routes6":["#), "{r_get}");
+        assert!(r_get.contains("2001:db8:1::/64"), "{r_get}");
+        assert!(r_get.contains("2001:db8:2::/64"), "{r_get}");
+        let lan_get = resp_body(&handle_services_lan(Some(&sysroot), &board));
+        assert!(lan_get.contains("2001:db8:1::/64"), "{lan_get}");
+        let r6_del = handle_services_routes_post(
+            &make_post(
+                "/api/v2/services/routes",
+                r#"{"action":"delete_route6","target":"2001:db8:2::/64"}"#,
+            ),
+            &state,
+            &board,
+            "r6-del",
+        );
+        assert_eq!(r6_del.status, 200);
+        assert!(resp_body(&r6_del).contains(r#""staged_count":0"#));
+
+        // 4. DHCPv6 / RA / NDP fine-grained options (`GET/POST /api/v2/services/dhcp`)
+        fs::write(
+            sysroot.join("etc/config/dhcp"),
+            "config dhcp 'lan'\n\toption interface 'lan'\n\toption dhcpv6 'server'\n\toption ra 'server'\n\toption ra_slaac '1'\n\tlist ra_flags 'managed-config'\n\toption ndp 'disabled'\n\toption ra_default '0'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            handle_services_dhcp_post(
+                &make_post(
+                    "/api/v2/services/dhcp",
+                    r#"{"action":"edit_pool","name":"lan","ndp":"bogus"}"#,
+                ),
+                &state,
+                &board,
+                "dhcp-bad-ndp",
+            )
+            .status,
+            400
+        );
+        let dhcp_edit = handle_services_dhcp_post(
+            &make_post(
+                "/api/v2/services/dhcp",
+                r#"{"action":"edit_pool","name":"lan","ra_slaac":false,"ra_flags":["managed-config","other-config"],"ndp":"hybrid","ra_default":"1"}"#,
+            ),
+            &state,
+            &board,
+            "dhcp-v6",
+        );
+        assert_eq!(dhcp_edit.status, 200);
+        let dhcp_body = resp_body(&handle_services_dhcp_get(Some(&sysroot), &state, &board));
+        assert!(dhcp_body.contains(r#""ra_slaac":false"#), "{dhcp_body}");
+        assert!(
+            dhcp_body.contains(r#""ra_flags":["managed-config","other-config"]"#),
+            "{dhcp_body}"
+        );
+        assert!(dhcp_body.contains(r#""ndp":"hybrid""#), "{dhcp_body}");
+        assert!(dhcp_body.contains(r#""ra_default":"1""#), "{dhcp_body}");
+
+        // 5. Issue #27-6: ttyd truth unification (rc.d S99ttyd alone with UCI enable='0' MUST be enabled=false, running=false)
+        fs::write(sysroot.join("etc/init.d/ttyd"), "#!/bin/sh\n").unwrap();
+        fs::write(sysroot.join("etc/rc.d/S99ttyd"), "").unwrap();
+        fs::write(
+            sysroot.join("etc/config/ttyd"),
+            "config ttyd\n\toption enable '0'\n\toption interface '@lan'\n\toption port '7681'\n",
+        )
+        .unwrap();
+        let tools_off = resp_body(&handle_services_tools_get(Some(&sysroot), &state, &board));
+        assert!(
+            tools_off.contains(r#""ttyd":{"configured":true,"enabled":false,"running":false,"port":"7681""#),
+            "{tools_off}"
+        );
+        let svcs_off = resp_body(&handle_system_services_get(Some(&sysroot), &board));
+        assert!(
+            svcs_off.contains(r#"{"name":"ttyd","protected_core":false,"enabled":false,"running":false}"#),
+            "{svcs_off}"
+        );
+
+        // Enable in UCI + live ttyd process in /proc -> both enabled=true and running=true
+        fs::write(
+            sysroot.join("etc/config/ttyd"),
+            "config ttyd\n\toption enable '1'\n\toption interface '@lan'\n\toption port '7681'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sysroot.join("proc/5511")).unwrap();
+        fs::write(sysroot.join("proc/5511/comm"), "ttyd\n").unwrap();
+        let tools_on = resp_body(&handle_services_tools_get(Some(&sysroot), &state, &board));
+        assert!(
+            tools_on.contains(r#""ttyd":{"configured":true,"enabled":true,"running":true,"port":"7681""#),
+            "{tools_on}"
+        );
+        let svcs_on = resp_body(&handle_system_services_get(Some(&sysroot), &board));
+        assert!(
+            svcs_on.contains(r#"{"name":"ttyd","protected_core":false,"enabled":true,"running":true}"#),
+            "{svcs_on}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

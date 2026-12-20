@@ -15,15 +15,21 @@
 pub mod auth;
 pub mod backend;
 pub mod crypto;
+pub mod ddnsto;
 pub mod domains_net;
 pub mod domains_ops;
 pub mod http;
+pub mod ipsec_gw;
 pub mod live_hw;
+pub mod pkg_mgr;
 pub mod receipt;
 pub mod server;
 pub mod setup_wizard;
 pub mod snapshot;
 pub mod sse;
+pub mod storage_ksmbd;
+pub mod wan_mode;
+pub mod wireguard;
 
 pub use auth::{
     extract_cookie, has_forbidden_query_token, lookup_shadow_hash, parse_url_origin,
@@ -406,6 +412,7 @@ mod tests {
         let dir = make_test_dir("shadow");
         let missing_shadow = dir.join("nonexistent_shadow");
         let auth_missing = AuthEngine::new(AuthConfig::from_shadow("root", missing_shadow));
+        assert!(!auth_missing.is_password_empty());
         assert_eq!(
             auth_missing.login("root", "ferro-initial-change-me", 1000),
             Err(AuthError::InvalidCredentials)
@@ -415,22 +422,92 @@ mod tests {
             Err(AuthError::InvalidCredentials)
         );
 
-        // Locked or empty shadow entries fail closed; valid $sha256$ entry succeeds
+        // Locked entries (!, *, !$...) and missing user MUST fail closed; verify_stored_hash stays fail-closed on ""
+        assert!(!verify_stored_hash("", ""));
         let shadow_file = dir.join("shadow");
-        fs::write(&shadow_file, "root:!:19000:0:99999:7:::\n").unwrap();
         let auth_shadow = AuthEngine::new(AuthConfig::from_shadow("root", shadow_file.clone()));
-        assert!(auth_shadow.login("root", "anything", 1000).is_err());
 
-        fs::write(&shadow_file, "root::19000:0:99999:7:::\n").unwrap();
-        assert!(auth_shadow.login("root", "", 1000).is_err());
+        fs::write(&shadow_file, "daemon:*:0:0:99999:7:::\n").unwrap();
+        assert!(!auth_shadow.is_password_empty());
+        assert_eq!(auth_shadow.login("root", "", 1000), Err(AuthError::InvalidCredentials));
 
-        let h = hash_password_salted("RealAdminPass#40", "salt1234abcd5678");
-        fs::write(&shadow_file, format!("root:{h}:19000:0:99999:7:::\n")).unwrap();
+        for locked in [
+            "root:!:19000:0:99999:7:::\n",
+            "root:*:19000:0:99999:7:::\n",
+            "root:!$sha256$salt1234abcd5678$0000:19000:0:99999:7:::\n",
+        ] {
+            fs::write(&shadow_file, locked).unwrap();
+            assert!(!auth_shadow.is_password_empty());
+            assert_eq!(auth_shadow.login("root", "", 1000), Err(AuthError::InvalidCredentials));
+            assert_eq!(
+                auth_shadow.login("root", "anything", 1000),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+
+        // OpenWrt fresh flash (`root::...`): is_password_empty() == true, allows ONLY "" login,
+        // rejects non-empty wrong password, and transitions cleanly via set_password().
+        fs::write(
+            &shadow_file,
+            "root::19000:0:99999:7:::\ndaemon:*:0:0:99999:7:::\n",
+        )
+        .unwrap();
+        assert!(auth_shadow.is_password_empty());
+        assert_eq!(
+            auth_shadow.login("root", "wrong-guess", 1000),
+            Err(AuthError::InvalidCredentials)
+        );
+        let empty_sess = auth_shadow
+            .login("root", "", 1000)
+            .expect("fresh-flash empty root:: must allow empty-password login");
+        assert_eq!(empty_sess.username, "root");
+        assert!(!empty_sess.csrf_token.is_empty());
+
+        // Validation guards in set_password (must never echo plaintext secrets in error strings).
+        for bad in ["", "123", "bad\nsecret", "bad\rsecret", "bad\0secret"] {
+            let err = auth_shadow.set_password(bad).unwrap_err();
+            assert!(!err.contains("secret"), "error leaked secret: {err}");
+        }
+        assert!(auth_shadow.set_password(&"x".repeat(129)).is_err());
+
+        // Setting a real password atomically rewrites test shadow with 0600, preserves other
+        // lines/fields, clears is_password_empty(), rejects old "", and accepts new password.
+        auth_shadow
+            .set_password("RealAdminPass#40")
+            .expect("set_password must update custom test shadow file");
+        assert!(!auth_shadow.is_password_empty());
+        let mode = fs::metadata(&shadow_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let shadow_after = fs::read_to_string(&shadow_file).unwrap();
+        assert!(shadow_after.contains(":19000:0:99999:7:::"));
+        assert!(shadow_after.contains("daemon:*:0:0:99999:7:::"));
+        assert!(!shadow_after.contains("RealAdminPass#40"));
+        assert_eq!(
+            auth_shadow.login("root", "", 1001),
+            Err(AuthError::InvalidCredentials)
+        );
+        assert_eq!(
+            auth_shadow.login("root", "WrongPass", 1001),
+            Err(AuthError::InvalidCredentials)
+        );
         let sess = auth_shadow
-            .login("root", "RealAdminPass#40", 1000)
-            .expect("valid shadow hash must authenticate");
+            .login("root", "RealAdminPass#40", 1001)
+            .expect("newly set shadow password must authenticate");
         assert_eq!(sess.username, "root");
-        assert!(auth_shadow.login("root", "WrongPass", 1000).is_err());
+
+        // In-memory SaltedHash supports set_password; Unconfigured rejects fail-closed.
+        let auth_mem = AuthEngine::new(AuthConfig::for_test_only("root", "InitPass#1"));
+        assert!(!auth_mem.is_password_empty());
+        auth_mem.set_password("Rotated#40").expect("in-memory password rotation");
+        assert!(!auth_mem.verify_credentials("root", "InitPass#1"));
+        assert!(auth_mem.verify_credentials("root", "Rotated#40"));
+
+        let auth_unconf = AuthEngine::new(AuthConfig {
+            credential_source: CredentialSource::Unconfigured,
+            ..AuthConfig::default()
+        });
+        assert!(!auth_unconf.is_password_empty());
+        assert!(auth_unconf.set_password("ValidPass#40").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

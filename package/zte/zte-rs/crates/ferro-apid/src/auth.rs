@@ -5,15 +5,20 @@
 //! Security invariants:
 //! - Strictly forbids passing credentials via URL query tokens (including SSE).
 //! - Zero hardcoded plaintext passwords in production defaults: `AuthConfig::default()`
-//!   authenticates against `/etc/shadow` and fails closed if missing, locked (`!`/`*`),
-//!   or empty.
+//!   authenticates against `/etc/shadow`, failing closed if missing or locked (`!`/`*`),
+//!   while permitting empty-password login ONLY for OpenWrt fresh-flash `root::...` shadow
+//!   entries (when `password` is also empty) so new users can log in and immediately set a
+//!   password via `set_password()`.
 //! - Same-Origin validation enforces exact `(scheme, host, port)` equality so HTTPS
 //!   deployments reject `http://` downgrade origins (`Origin: http://router` or `:443`
 //!   under `http://`).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::crypto::{ct_eq, hash_password_salted, random_hex_token, verify_password_salted};
@@ -29,8 +34,9 @@ const MAX_ACTIVE_SESSIONS: usize = 64;
 pub enum CredentialSource {
     /// Production default: verify against Linux `/etc/shadow` (or sysroot-prefixed path).
     /// Supports `$sha256$<salt>$<hex>` on all platforms and standard POSIX `crypt_r(3)`
-    /// (`$1$`, `$5$`, `$6$`, `$2b$`) on Linux musl targets. Fails closed on missing,
-    /// empty, or locked (`!`/`*`) shadow hashes.
+    /// (`$1$`, `$5$`, `$6$`, `$2b$`) on Linux musl targets. Fails closed on missing or
+    /// locked (`!`/`*`) shadow hashes; allows empty-password login ONLY when the shadow
+    /// hash field is literally empty (`root::...`, OpenWrt fresh flash without keep-config).
     SystemShadow { shadow_path: PathBuf },
     /// External hash file (e.g. `/etc/ferro/admin.hash`) containing a single line
     /// `$sha256$<salt>$<hex>` or `username:$sha256$<salt>$<hex>`.
@@ -375,10 +381,232 @@ fn verify_unix_crypt(_password: &str, _stored_hash: &str) -> bool {
     false
 }
 
+const MIN_PASSWORD_CHARS: usize = 4;
+const MAX_PASSWORD_BYTES: usize = 128;
+
+fn validate_new_password(new_password: &str) -> Result<(), String> {
+    if new_password.is_empty() || new_password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(format!(
+            "password must be at least {MIN_PASSWORD_CHARS} characters"
+        ));
+    }
+    if new_password.len() > MAX_PASSWORD_BYTES {
+        return Err(format!(
+            "password must not exceed {MAX_PASSWORD_BYTES} bytes"
+        ));
+    }
+    if new_password.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return Err("password contains forbidden control characters".to_string());
+    }
+    Ok(())
+}
+
+fn validate_system_username(username: &str) -> Result<(), String> {
+    if username.is_empty()
+        || username.starts_with('-')
+        || username
+            .bytes()
+            .any(|b| matches!(b, 0 | b':' | b'\r' | b'\n' | b' ' | b'\t'))
+    {
+        return Err("invalid system username".to_string());
+    }
+    Ok(())
+}
+
+fn run_stdin_password_cmd(bin: &str, args: &[&str], mut stdin_payload: Vec<u8>) -> Result<(), String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            stdin_payload.fill(0);
+            format!("failed to spawn {bin}: {e}")
+        })?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let r = stdin.write_all(&stdin_payload).and_then(|()| stdin.flush());
+        drop(stdin);
+        r
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "missing stdin pipe",
+        ))
+    };
+    stdin_payload.fill(0);
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for {bin}: {e}"))?;
+    if let Err(e) = write_res {
+        return Err(format!("failed piping password to {bin}: {e}"));
+    }
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{bin} exited with status {}",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ))
+    }
+}
+
+fn is_busybox_binary(path: &Path) -> bool {
+    if let Ok(target) = fs::read_link(path) {
+        if target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("busybox"))
+        {
+            return true;
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("busybox"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Update the live Linux `/etc/shadow` password safely over stdin pipes (never argv, never logged).
+///
+/// Order of preference (verified on OpenWrt/FerroOS G100S/G100P with `shadow-utils`):
+/// 1. `/usr/sbin/chpasswd -c SHA512` (bypasses `login.defs` interactive obscure checks so valid
+///    4-char passwords succeed, writes `$6$` SHA-512 hash compatible with musl `crypt_r` & Dropbear);
+/// 2. `/usr/sbin/chpasswd` (fallback for BusyBox `chpasswd` without `-c`);
+/// 3. `/usr/bin/passwd -s <username>` (`shadow-utils --stdin`, single line on stdin, no `/dev/tty`);
+/// 4. BusyBox `/usr/bin/passwd <username>` (ONLY if `/usr/bin/passwd` resolves to `busybox`, 2 lines).
+fn set_system_shadow_password(username: &str, new_password: &str) -> Result<(), String> {
+    validate_system_username(username)?;
+    let mut last_err = "no supported password utility found".to_string();
+
+    let chpasswd = Path::new("/usr/sbin/chpasswd");
+    if chpasswd.exists() {
+        let mut line = Vec::with_capacity(username.len() + 1 + new_password.len() + 1);
+        line.extend_from_slice(username.as_bytes());
+        line.push(b':');
+        line.extend_from_slice(new_password.as_bytes());
+        line.push(b'\n');
+        if run_stdin_password_cmd("/usr/sbin/chpasswd", &["-c", "SHA512"], line.clone()).is_ok() {
+            line.fill(0);
+            return Ok(());
+        }
+        match run_stdin_password_cmd("/usr/sbin/chpasswd", &[], line) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+
+    let passwd = Path::new("/usr/bin/passwd");
+    if passwd.exists() {
+        if is_busybox_binary(passwd) {
+            let mut two_lines = Vec::with_capacity(new_password.len() * 2 + 2);
+            two_lines.extend_from_slice(new_password.as_bytes());
+            two_lines.push(b'\n');
+            two_lines.extend_from_slice(new_password.as_bytes());
+            two_lines.push(b'\n');
+            match run_stdin_password_cmd("/usr/bin/passwd", &[username], two_lines) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        } else {
+            let mut one_line = Vec::with_capacity(new_password.len() + 1);
+            one_line.extend_from_slice(new_password.as_bytes());
+            one_line.push(b'\n');
+            match run_stdin_password_cmd("/usr/bin/passwd", &["-s", username], one_line) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+
+    Err(format!("failed to update system password: {last_err}"))
+}
+
+fn write_file_atomic_0600(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "target path has no parent directory".to_string())?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shadow");
+    let tmp = parent.join(format!(".{fname}.{}.{}.tmp", std::process::id(), &random_hex_token()[..8]));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("failed creating temp credential file: {e}"))?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed writing temp credential file: {e}"));
+    }
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed replacing credential file atomically: {e}")
+    })
+}
+
+/// Atomically replace `username`'s hash field in a non-production/test shadow file.
+fn replace_shadow_file_hash(
+    shadow_path: &Path,
+    username: &str,
+    new_hash: &str,
+) -> Result<(), String> {
+    let existing = fs::read_to_string(shadow_path)
+        .map_err(|e| format!("failed reading shadow file: {e}"))?;
+    let mut out = String::with_capacity(existing.len() + new_hash.len() + 16);
+    let mut replaced = false;
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !replaced && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some((user, after_user)) = line.split_once(':') {
+                if user == username {
+                    if let Some((_old_hash, rest)) = after_user.split_once(':') {
+                        out.push_str(user);
+                        out.push(':');
+                        out.push_str(new_hash);
+                        out.push(':');
+                        out.push_str(rest);
+                        out.push('\n');
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if !replaced {
+        return Err("target user not found in shadow file".to_string());
+    }
+    write_file_atomic_0600(shadow_path, &out)
+}
+
 /// Thread-safe server-side session and CSRF manager.
 pub struct AuthEngine {
     cfg: AuthConfig,
     sessions: Mutex<BTreeMap<String, SessionRecord>>,
+    password_lock: Mutex<()>,
+    salted_hash_override: Mutex<Option<String>>,
 }
 
 impl AuthEngine {
@@ -386,6 +614,8 @@ impl AuthEngine {
         Self {
             cfg,
             sessions: Mutex::new(BTreeMap::new()),
+            password_lock: Mutex::new(()),
+            salted_hash_override: Mutex::new(None),
         }
     }
 
@@ -393,13 +623,35 @@ impl AuthEngine {
         &self.cfg
     }
 
-    fn verify_credentials(&self, username: &str, password: &str) -> bool {
+    /// Returns `true` ONLY when `SystemShadow` is configured AND the configured user has a
+    /// literally empty shadow password field (`root::...`, OpenWrt fresh flash without
+    /// keep-config). Missing files, missing users, locked (`!`/`*`) entries, and non-shadow
+    /// credential backends strictly return `false`.
+    pub fn is_password_empty(&self) -> bool {
+        match &self.cfg.credential_source {
+            CredentialSource::SystemShadow { shadow_path } => {
+                matches!(
+                    lookup_shadow_hash(shadow_path, &self.cfg.username).as_deref(),
+                    Some("")
+                )
+            }
+            CredentialSource::HashFile { .. }
+            | CredentialSource::SaltedHash(_)
+            | CredentialSource::Unconfigured => false,
+        }
+    }
+
+    /// Verify `username` and `password` against the configured credential source without
+    /// minting a session. Used by `login()` and password-change verification.
+    pub fn verify_credentials(&self, username: &str, password: &str) -> bool {
         if !ct_eq(username.as_bytes(), self.cfg.username.as_bytes()) {
             return false;
         }
         match &self.cfg.credential_source {
             CredentialSource::SystemShadow { shadow_path } => {
                 match lookup_shadow_hash(shadow_path, username) {
+                    // OpenWrt fresh flash (`root::...`): allow login ONLY with empty password.
+                    Some(ref hash) if hash.is_empty() => password.is_empty(),
                     Some(hash) => verify_stored_hash(password, &hash),
                     None => false,
                 }
@@ -408,7 +660,10 @@ impl AuthEngine {
                 let Ok(raw) = fs::read_to_string(path) else {
                     return false;
                 };
-                let line = raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+                let line = raw
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'));
                 let Some(entry) = line else {
                     return false;
                 };
@@ -418,8 +673,63 @@ impl AuthEngine {
                     verify_stored_hash(password, entry)
                 }
             }
-            CredentialSource::SaltedHash(hash) => verify_stored_hash(password, hash),
+            CredentialSource::SaltedHash(initial_hash) => {
+                let guard = self.salted_hash_override.lock().unwrap();
+                let active_hash = guard.as_deref().unwrap_or(initial_hash.as_str());
+                verify_stored_hash(password, active_hash)
+            }
             CredentialSource::Unconfigured => false,
+        }
+    }
+
+    /// Update the configured administrator's password safely (never echoes plaintext in argv
+    /// or error messages).
+    ///
+    /// - Production `/etc/shadow`: pipes password to `chpasswd`/`passwd` via stdin and verifies
+    ///   `/etc/shadow` now holds a non-empty hash.
+    /// - Custom/test `shadow_path`: atomically replaces the user's shadow hash field using
+    ///   `hash_password_salted()` (`0o600`).
+    pub fn set_password(&self, new_password: &str) -> Result<(), String> {
+        validate_new_password(new_password)?;
+        let _guard = self.password_lock.lock().unwrap();
+
+        match &self.cfg.credential_source {
+            CredentialSource::SystemShadow { shadow_path } => {
+                if shadow_path == Path::new(DEFAULT_SHADOW_PATH) {
+                    set_system_shadow_password(&self.cfg.username, new_password)?;
+                    match lookup_shadow_hash(shadow_path, &self.cfg.username) {
+                        Some(ref h) if !h.is_empty() => {
+                            #[cfg(all(target_os = "linux", target_env = "musl"))]
+                            if !verify_stored_hash(new_password, h) {
+                                return Err(
+                                    "updated shadow hash failed post-write verification"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(())
+                        }
+                        _ => Err("system password update did not populate shadow hash".to_string()),
+                    }
+                } else {
+                    let salt = &random_hex_token()[..16];
+                    let new_hash = hash_password_salted(new_password, salt);
+                    replace_shadow_file_hash(shadow_path, &self.cfg.username, &new_hash)
+                }
+            }
+            CredentialSource::HashFile { path } => {
+                let salt = &random_hex_token()[..16];
+                let new_hash = hash_password_salted(new_password, salt);
+                write_file_atomic_0600(path, &format!("{}:{}\n", self.cfg.username, new_hash))
+            }
+            CredentialSource::SaltedHash(_) => {
+                let salt = &random_hex_token()[..16];
+                let new_hash = hash_password_salted(new_password, salt);
+                *self.salted_hash_override.lock().unwrap() = Some(new_hash);
+                Ok(())
+            }
+            CredentialSource::Unconfigured => {
+                Err("authentication backend is unconfigured".to_string())
+            }
         }
     }
 

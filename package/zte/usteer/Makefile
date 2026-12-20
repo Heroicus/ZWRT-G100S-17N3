@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=usteer
 PKG_SOURCE_DATE:=2025-10-04
 PKG_SOURCE_VERSION:=1d6524c6e6b58853f053c7816249a8f68ad9b0e8
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=https://git.openwrt.org/project/usteer.git

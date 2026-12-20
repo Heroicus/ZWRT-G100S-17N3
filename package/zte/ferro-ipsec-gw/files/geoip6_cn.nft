@@ -1,0 +1,9 @@
+#!/usr/sbin/nft -f
+# Default placeholder set until /usr/sbin/ipsec-gw-update populates China IPv6 ranges.
+table inet ipsec_gw {
+    set china_ip6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+    }
+}

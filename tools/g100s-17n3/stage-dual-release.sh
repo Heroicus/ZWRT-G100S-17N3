@@ -49,7 +49,8 @@ for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
               PACKAGE_zte-iptv-runtime PACKAGE_zte-roam-runtime \
               PACKAGE_rpcd PACKAGE_uhttpd PACKAGE_libustream-openssl \
-              PACKAGE_ksmbd-server PACKAGE_kmod-fs-ksmbd; do
+              PACKAGE_ksmbd-server PACKAGE_kmod-fs-ksmbd PACKAGE_ddnsto \
+              PACKAGE_strongswan-mod-x509 PACKAGE_ferro-ipsec-gw; do
     grep -Fxq "CONFIG_$option=y" .config || die "Missing CONFIG_$option"
 done
 if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config ||
@@ -130,7 +131,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "4.0.0":
+    if read("etc/zwrt_version").strip() != "4.0.1":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     root_idx = read("www/index.html")
     if "/ferro/" not in root_idx or "location.replace" not in root_idx:
@@ -150,8 +151,8 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.0.0/packages.adb" not in defaults:
-        sys.exit(f"Missing v4.0.0 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.0.1/packages.adb" not in defaults:
+        sys.exit(f"Missing v4.0.1 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")

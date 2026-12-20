@@ -1,6 +1,6 @@
 {
   "name": "ferro-web",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "type": "module",
   "description": "FerroOS 4.0 Precision Engineering Workbench (zero-dependency ES2022 frontend)",

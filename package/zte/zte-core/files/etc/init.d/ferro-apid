@@ -29,7 +29,9 @@ start_service() {
 	[ "$redirect_https" = "1" ] || procd_append_param command --allow-http
 	procd_set_param respawn 3600 3 5
 	procd_set_param nice 5
-	procd_set_param limits nofile="256 512"
+	# procd.sh uses dup2(3, 1000) internally; soft/hard RLIMIT_NOFILE must exceed 1000
+	# so child init scripts (e.g. /etc/init.d/* reload) never fail with EBADF (Issue #27).
+	procd_set_param limits nofile="2048 4096"
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

@@ -140,6 +140,10 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   let showSetupPill = false;
   let setupAuditProbed = false;
   let setupDismissedInSession = false;
+  let passwordEmpty = Boolean(store.getState().auth?.passwordEmpty);
+  let passwordStatusProbed = false;
+  let passwordPromptShown = false;
+  let loginProbeSeq = 0;
   const isCompactViewport = () => typeof window !== 'undefined' && window.innerWidth <= 640;
   let compactTopbar = isCompactViewport();
   let lastRouteDomain = '';
@@ -172,6 +176,118 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
   }
 
+  function pwField(id, ph, ac, onIn) {
+    let vis = false;
+    const ck = animatedCheckSvg(false);
+    const input = h('input', { id, type: 'password', placeholder: ph, autocomplete: ac, onInput: () => onIn(input.value, ck) });
+    const eye = h('button', {
+      type: 'button',
+      class: 'forge-eye-btn',
+      'aria-label': '显示密码',
+      title: '显示或隐藏密码',
+      onClick: () => {
+        vis = !vis;
+        input.type = vis ? 'text' : 'password';
+        eye.setAttribute('aria-label', vis ? '隐藏密码' : '显示密码');
+        clear(eye);
+        eye.appendChild(svgIcon(vis ? 'eyeOff' : 'eye', 'nav-ic'));
+      },
+    }, svgIcon('eye', 'nav-ic'));
+    return { input, ck, shell: h('div', { class: 'forge-input-shell' }, svgIcon('lock', 'nav-ic'), input, eye, ck) };
+  }
+
+  function openSetPasswordModal() {
+    passwordPromptShown = true;
+    const errBox = h('div', { style: { display: 'none' } });
+    const okPw = (v) => v.length >= 4 && v.length <= 128 && !/[\x00\r\n]/.test(v);
+    let f1;
+    let f2;
+    const sync = () => {
+      const a = f1.input.value;
+      f1.ck.setAttribute('class', `forge-check${okPw(a) ? ' is-valid' : ''}`);
+      f2.ck.setAttribute('class', `forge-check${okPw(a) && f2.input.value === a ? ' is-valid' : ''}`);
+    };
+    f1 = pwField('ferro-setup-new-pass', '请输入新密码（至少 4 位）', 'new-password', sync);
+    f2 = pwField('ferro-setup-confirm-pass', '请再次输入新密码', 'new-password', sync);
+    const submitBtn = h('button', { type: 'button', class: 'btn btn-primary' }, '立即设置密码');
+    const laterBtn = h('button', { type: 'button', class: 'btn', onClick: () => store.closeModal() }, '稍后设置');
+    const showErr = (t, m) => { clear(errBox); errBox.appendChild(renderAlert('danger', t, m)); errBox.style.display = 'block'; };
+    const setBusy = (b) => {
+      submitBtn.disabled = laterBtn.disabled = b;
+      clear(submitBtn);
+      if (b) submitBtn.appendChild(h('span', { class: 'forge-spin', 'aria-hidden': 'true' }));
+      submitBtn.appendChild(document.createTextNode(b ? '正在保存…' : '立即设置密码'));
+    };
+
+    async function doSubmit() {
+      if (api?.isReplayMode?.() || store.getState().viewMode === 'replay') return showErr('只读回放模式', '回放模式下禁止修改密码。');
+      clear(errBox);
+      errBox.style.display = 'none';
+      const p1 = f1.input.value;
+      const p2 = f2.input.value;
+      if (p1.length < 4 || p1.length > 128) return showErr('密码长度无效', '新密码需为 4–128 位字符。');
+      if (/[\x00\r\n]/.test(p1)) return showErr('格式不支持', '新密码不能包含换行或空字符。');
+      if (p1 !== p2) return showErr('两次输入不一致', '请确认两次输入的新密码完全一致。');
+      setBusy(true);
+      try {
+        await api.setPassword(p1, '');
+        f1.input.value = f2.input.value = '';
+        passwordEmpty = false;
+        passwordStatusProbed = true;
+        store.setState((cur) => ({ auth: { ...cur.auth, passwordEmpty: false } }));
+        store.closeModal();
+        renderTopbar();
+        store.toast('管理员密码已设置生效', 'ok');
+      } catch (err) {
+        setBusy(false);
+        showErr('设置失败', String(err?.message || err || '请稍后重试'));
+      }
+    }
+
+    submitBtn.addEventListener('click', doSubmit);
+    store.openModal(
+      '请设置管理员密码',
+      h(
+        'form',
+        { class: 'stack', onSubmit: (ev) => { ev.preventDefault(); doSubmit(); } },
+        renderAlert('info', '保护路由器管理安全', '当前设备尚未设置管理员密码，建议立即设置 4 位以上密码。'),
+        errBox,
+        h('div', { class: 'field' }, h('label', { for: 'ferro-setup-new-pass' }, '新密码'), f1.shell),
+        h('div', { class: 'field' }, h('label', { for: 'ferro-setup-confirm-pass' }, '确认新密码'), f2.shell)
+      ),
+      h('div', { class: 'row' }, laterBtn, submitBtn)
+    );
+    setTimeout(() => { try { f1.input.focus(); } catch (_) {} }, 30);
+  }
+
+  function maybePromptSetPassword() {
+    if (!passwordEmpty || passwordPromptShown || !shellMounted) return;
+    passwordPromptShown = true;
+    Promise.resolve().then(() => {
+      if (!passwordEmpty || !shellMounted || !store.getState().auth.authenticated) return;
+      if (store.getState().modal?.open) { passwordPromptShown = false; return; }
+      openSetPasswordModal();
+    });
+  }
+
+  async function probePasswordStatus() {
+    if (passwordStatusProbed) {
+      if (passwordEmpty) { renderTopbar(); maybePromptSetPassword(); }
+      return;
+    }
+    passwordStatusProbed = true;
+    if (typeof api?.authStatus !== 'function') return;
+    try {
+      const res = await api.authStatus();
+      if (!shellMounted || !store.getState().auth.authenticated) return;
+      if (res && typeof res.password_empty === 'boolean') {
+        passwordEmpty = res.password_empty;
+        renderTopbar();
+        if (passwordEmpty) maybePromptSetPassword();
+      }
+    } catch (_) {}
+  }
+
   function buildCtx() {
     const st = store.getState();
     return { api, store, board: extractBoardIdentity(st) };
@@ -186,46 +302,27 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
 
     const initUser = st.auth.username || 'root';
     const userCheck = animatedCheckSvg(Boolean(initUser.trim()));
-    const passCheck = animatedCheckSvg(false);
-    let passVisible = false;
-
     const userInput = h('input', {
       id: 'ferro-login-user',
       type: 'text',
       value: initUser,
       autocomplete: 'username',
       required: true,
-      onInput: () => {
-        userCheck.setAttribute('class', `forge-check${userInput.value.trim() ? ' is-valid' : ''}`);
-      },
+      onInput: () => { userCheck.setAttribute('class', `forge-check${userInput.value.trim() ? ' is-valid' : ''}`); },
     });
-    const passInput = h('input', {
-      id: 'ferro-login-pass',
-      type: 'password',
-      placeholder: '请输入管理密码',
-      autocomplete: 'current-password',
-      required: true,
-      onInput: () => {
-        passCheck.setAttribute('class', `forge-check${passInput.value.length > 0 ? ' is-valid' : ''}`);
-      },
-    });
-    const eyeBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: 'forge-eye-btn',
-        'aria-label': '显示密码',
-        title: '显示或隐藏密码',
-        onClick: () => {
-          passVisible = !passVisible;
-          passInput.type = passVisible ? 'text' : 'password';
-          eyeBtn.setAttribute('aria-label', passVisible ? '隐藏密码' : '显示密码');
-          clear(eyeBtn);
-          eyeBtn.appendChild(svgIcon(passVisible ? 'eyeOff' : 'eye', 'nav-ic'));
-        },
-      },
-      svgIcon('eye', 'nav-ic')
+    const loginPw = pwField(
+      'ferro-login-pass',
+      passwordEmpty ? '未设置密码，可直接留空登录' : '请输入管理密码',
+      'current-password',
+      (v, ck) => { ck.setAttribute('class', `forge-check${passwordEmpty || v.length > 0 ? ' is-valid' : ''}`); }
     );
+    const passInput = loginPw.input;
+    const passCheck = loginPw.ck;
+    const emptyHintBox = h('div', {
+      class: 'alert alert-info',
+      style: { display: passwordEmpty ? 'block' : 'none', marginTop: '8px', padding: '8px 12px', fontSize: '12.5px', lineHeight: '1.45' },
+    }, '新设备尚未设置管理员密码，可直接点击登录');
+    if (passwordEmpty) passCheck.setAttribute('class', 'forge-check is-valid');
 
     const errBox = h(
       'div',
@@ -265,12 +362,19 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
           errBox.style.display = 'none';
           try {
             const resp = await api.login(userInput.value.trim() || 'root', passInput.value);
+            passInput.value = '';
+            const hasEmptyFlag = typeof resp?.password_empty === 'boolean';
+            const isEmpty = hasEmptyFlag ? resp.password_empty : passwordEmpty;
+            passwordEmpty = isEmpty;
+            passwordStatusProbed = hasEmptyFlag;
+            passwordPromptShown = false;
             store.setState({
               auth: {
                 checked: true,
                 authenticated: true,
                 username: resp?.username || userInput.value.trim() || 'root',
                 csrfToken: resp?.csrf_token || api.getCsrf(),
+                passwordEmpty: isEmpty,
                 error: '',
               },
             });
@@ -302,7 +406,8 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
         'div',
         { class: 'field forge-stagger forge-d2' },
         h('label', { for: 'ferro-login-pass' }, '管理密码'),
-        h('div', { class: 'forge-input-shell' }, svgIcon('lock', 'nav-ic'), passInput, eyeBtn, passCheck)
+        loginPw.shell,
+        emptyHintBox
       ),
       submitBtn,
       h(
@@ -314,6 +419,23 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     );
 
     rootEl.appendChild(h('div', { class: 'login-page' }, h('div', { class: 'login-bezel' }, form)));
+    const probeId = ++loginProbeSeq;
+    if (typeof api?.authStatus === 'function') {
+      api.authStatus().then((info) => {
+        if (probeId !== loginProbeSeq || shellMounted) return;
+        if (info && info.password_empty === true) {
+          passwordEmpty = true;
+          passInput.placeholder = '未设置密码，可直接留空登录';
+          passCheck.setAttribute('class', 'forge-check is-valid');
+          emptyHintBox.style.display = 'block';
+        } else if (info && info.password_empty === false) {
+          passwordEmpty = false;
+          passInput.placeholder = '请输入管理密码';
+          passCheck.setAttribute('class', `forge-check${passInput.value.length > 0 ? ' is-valid' : ''}`);
+          emptyHintBox.style.display = 'none';
+        }
+      }).catch(() => {});
+    }
     setTimeout(() => { try { passInput.focus(); } catch (_) {} }, 20);
   }
 
@@ -477,7 +599,16 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
     const home = st.overview?.home || null;
     const netUp = home ? Boolean(home.internet?.up) : true;
-    const ponState = home?.pon?.state_num === 5 ? 'XG-PON 在线' : home?.pon?.state || '';
+    const pon = home?.pon || null;
+    const ponModeMap = { '10gepon_sym': '10G-EPON', '10gepon_asym': '10G-EPON', epon: 'EPON', xgspon: 'XGS-PON', xgpon: 'XG-PON', gpon: 'GPON' };
+    const ponRawMode = String(pon?.mode || '').trim().toLowerCase().replace(/-/g, '');
+    const ponLbl = ponModeMap[ponRawMode] || (ponRawMode.includes('10gepon') ? '10G-EPON' : pon?.mode ? String(pon.mode).toUpperCase() : 'PON');
+    const ponUp = Boolean(
+      pon && (pon.state_num === 5 || pon.service_ready === true || pon.registered === true ||
+        String(pon.auth_status || '').toLowerCase() === 'authenticated' ||
+        /^o5\b|(?:epon_)?link_up|registered|authenticated/i.test(String(pon.state || '')))
+    );
+    const ponState = ponUp ? `${ponLbl} 在线` : (pon?.state || '');
     const rtt = home?.wan?.rtt_ms;
 
     const statusText = home
@@ -510,7 +641,34 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     const tools = h(
       'div',
       { class: 'tb-tools' },
-      showSetupPill
+      passwordEmpty
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm pw-empty-pill',
+              title: '当前尚未设置管理员密码，点击立即设置',
+              'aria-label': '未设密码，点击设置管理员密码',
+              style: {
+                background: 'var(--amber-soft)',
+                borderColor: 'rgba(224, 145, 31, 0.36)',
+                color: 'var(--amber)',
+                fontWeight: '620',
+                borderRadius: '999px',
+                padding: compactTopbar ? '4px 8px' : '5px 11px',
+                fontSize: compactTopbar ? '12px' : '12.5px',
+                whiteSpace: 'nowrap',
+                flexShrink: '0',
+              },
+              onClick: () => {
+                store.setMobileNav(false);
+                openSetPasswordModal();
+              },
+            },
+            '未设密码'
+          )
+        : null,
+      showSetupPill && !(compactTopbar && passwordEmpty)
         ? h(
             'button',
             {
@@ -787,16 +945,18 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       setupAuditProbed = false;
       setupDismissedInSession = false;
       showSetupPill = false;
+      passwordEmpty = false;
+      passwordStatusProbed = false;
+      passwordPromptShown = false;
       if (changed.includes('auth')) renderLoginScreen();
       return;
     }
     const wasUnmounted = !shellMounted;
     ensureShellDom();
-    if (wasUnmounted || changed.includes('auth')) probeSetupStatus();
     if (wasUnmounted || changed.some((k) => ['route', 'overview', 'capabilities', 'mobileNavOpen'].includes(k))) {
       renderSidebar();
     }
-    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'theme', 'mobileNavOpen'].includes(k))) {
+    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'theme', 'mobileNavOpen', 'auth'].includes(k))) {
       renderTopbar();
     }
     if (wasUnmounted || changed.includes('txStatus')) renderBanners();
@@ -807,6 +967,10 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     if (wasUnmounted || changed.includes('route')) {
       renderActiveView(true);
     }
+    if (wasUnmounted || changed.includes('auth')) {
+      probeSetupStatus();
+      probePasswordStatus();
+    }
   });
 
   if (store.getState().auth.authenticated) {
@@ -816,6 +980,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     renderBanners();
     renderActiveView(true);
     probeSetupStatus();
+    probePasswordStatus();
   } else if (store.getState().auth.checked) {
     renderLoginScreen();
   }

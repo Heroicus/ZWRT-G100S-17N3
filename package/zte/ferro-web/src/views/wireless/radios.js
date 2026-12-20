@@ -216,15 +216,32 @@ function fmtRadioWidth(r) {
 }
 
 function resolveMloState(mlo, mloConfiguredFlag) {
+  const supported = mlo?.supported !== false;
+  const reason = String(mlo?.reason || mlo?.last_error || '').trim();
   const active = Boolean(mlo?.active);
   const configured = Boolean(mlo?.configured || mloConfiguredFlag);
   const hasLinksNum = mlo?.links !== null && mlo?.links !== undefined && !Number.isNaN(Number(mlo.links));
   const links = hasLinksNum ? Number(mlo.links) : active ? 2 : 0;
   const maxLinks = Math.max(2, Number(mlo?.max_links || mlo?.total_links || 2));
 
+  if (!supported && !active) {
+    return {
+      on: false,
+      supported: false,
+      reason,
+      badgeTone: 'warn',
+      badgeText: '暂不可用',
+      tileValue: '暂不可用',
+      tileTone: 'warn',
+      links: 0,
+      maxLinks,
+    };
+  }
   if (active && links >= 2) {
     return {
       on: true,
+      supported: true,
+      reason,
       badgeTone: 'ok',
       badgeText: `双链路已激活 (${links}/${maxLinks})`,
       tileValue: '双链路已激活',
@@ -236,6 +253,8 @@ function resolveMloState(mlo, mloConfiguredFlag) {
   if (active && links > 0) {
     return {
       on: true,
+      supported: true,
+      reason,
       badgeTone: 'warn',
       badgeText: `单链路运行 (${links}/${maxLinks})`,
       tileValue: '单链路运行',
@@ -247,6 +266,8 @@ function resolveMloState(mlo, mloConfiguredFlag) {
   if (configured) {
     return {
       on: true,
+      supported: true,
+      reason,
       badgeTone: 'warn',
       badgeText: '已配置 · 待就绪',
       tileValue: '待就绪',
@@ -257,6 +278,8 @@ function resolveMloState(mlo, mloConfiguredFlag) {
   }
   return {
     on: false,
+    supported: true,
+    reason,
     badgeTone: 'muted',
     badgeText: '未开启',
     tileValue: '未开启',
@@ -338,8 +361,15 @@ async function openSpectrumModal(ctx) {
   try {
     const spec = await ctx.api.get('/api/v2/wireless/spectrum');
     const rows = spec?.channels || [];
+    const topUnsupported = spec?.telemetry_state === 'unsupported';
+    const anyUnsupported = topUnsupported || (rows.length > 0 && rows.every((r) => r.telemetry_state === 'unsupported'));
     clearEl(holder);
     holder.className = 'stack';
+    if (anyUnsupported) {
+      holder.appendChild(
+        renderAlert('info', '当前无线驱动未上报底噪与信道占用率', '下方展示各频段当前配置的生效信道与频宽协议。')
+      );
+    }
     holder.appendChild(
       renderDataTable(
         [
@@ -355,13 +385,19 @@ async function openSpectrumModal(ctx) {
             key: 'noise_dbm',
             label: '环境底噪',
             mono: true,
-            render: (r) => (r.noise_dbm != null ? `${r.noise_dbm} dBm` : '待采样'),
+            render: (r) => {
+              if (r.noise_dbm != null) return `${r.noise_dbm} dBm`;
+              return r.telemetry_state === 'unsupported' || topUnsupported ? '当前驱动未上报' : '待采样';
+            },
           },
           {
             key: 'busy_pct',
             label: '信道占用率',
             mono: true,
-            render: (r) => (r.busy_pct != null ? `${r.busy_pct}%` : '待采样'),
+            render: (r) => {
+              if (r.busy_pct != null) return `${r.busy_pct}%`;
+              return r.telemetry_state === 'unsupported' || topUnsupported ? '当前驱动未上报' : '待采样';
+            },
           },
         ],
         rows,
@@ -1520,7 +1556,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
     const mloConfiguredFlag = hasLiveMlo ? Boolean(mlo.configured) : Boolean(data.mlo_enabled || mloIfaces.length > 0);
     const mloState = resolveMloState(mlo, mloConfiguredFlag);
     const mloOn = mloState.on;
-    const mloSupported = mlo.supported !== false;
+    const mloSupported = mloState.supported;
+    const mloReason = mloState.reason;
 
     const isReplay = Boolean(
       ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay'
@@ -1550,7 +1587,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
         renderStatTile(
           'Wi-Fi 7 MLO',
           mloState.tileValue,
-          mlo.ssid ? `网络名 ${mlo.ssid} · ${mloState.links || 2}/${mloState.maxLinks} 频段聚合` : '2.4G + 5G 多链路并发加速',
+          !mloSupported && mloReason
+            ? mloReason
+            : mlo.ssid
+              ? `网络名 ${mlo.ssid} · ${mloState.links || 2}/${mloState.maxLinks} 频段聚合`
+              : '2.4G + 5G 多链路并发加速',
           mloState.tileTone
         ),
         renderStatTile(
@@ -1590,7 +1631,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
     const mloStatusText = h(
       'span',
       { style: { fontSize: '13px', fontWeight: 600, color: 'var(--ink-2)' } },
-      mloState.on ? '已开启' : '已关闭'
+      !mloSupported ? '暂不可用' : mloState.on ? '已开启' : '已关闭'
     );
 
     mloChk.addEventListener('change', () => {
@@ -1650,10 +1691,34 @@ export async function renderRadiosTab(ctx, opts = {}) {
           'div',
           { class: 'row', style: { gap: '6px' } },
           renderBadge('info', mlo.ssid ? `网络名 ${mlo.ssid}` : '2.4G + 5G 双频聚合'),
-          isReplay ? renderBadge('warn', '只读回放态已锁定') : null,
-          !mloSupported ? renderBadge('muted', '当前机型未启用 MLO') : null
+          isReplay ? renderBadge('warn', '只读回放态已锁定') : null
         ),
-        mloNote
+        !mloSupported
+          ? renderAlert(
+              'warn',
+              '当前无法开启 Wi-Fi 7 MLO',
+              h(
+                'div',
+                { class: 'stack', style: { gap: '8px', marginTop: '4px' } },
+                h('div', null, mloReason || '当前无线配置不满足 Wi-Fi 7 MLO 开启条件，已禁用开关防误触。'),
+                /802\.11r|漫游/i.test(mloReason)
+                  ? h(
+                      'div',
+                      null,
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          class: 'btn btn-sm',
+                          onClick: () => ctx.store.navigate('wireless/roaming'),
+                        },
+                        '前往无缝漫游关闭 802.11r →'
+                      )
+                    )
+                  : null
+              )
+            )
+          : mloNote
       )
     );
 

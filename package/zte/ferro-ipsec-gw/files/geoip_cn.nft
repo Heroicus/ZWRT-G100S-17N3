@@ -1,0 +1,9 @@
+#!/usr/sbin/nft -f
+# Default placeholder set until /usr/sbin/ipsec-gw-update populates China IPv4 ranges.
+table inet ipsec_gw {
+    set china_ip {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
+}

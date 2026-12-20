@@ -731,12 +731,16 @@ fn pid_is_alive(pid: u32) -> bool {
     err != ESRCH
 }
 
-fn uci_stack_enabled(root: Option<&Path>, stack: OltControllerStack) -> bool {
-    let (file, sec_name) = match stack {
+fn uci_stack_target(stack: OltControllerStack) -> (&'static str, &'static str) {
+    match stack {
         OltControllerStack::ZteFttrd => ("/etc/config/zte_fttr", "global"),
         OltControllerStack::ZwrtOlt => ("/etc/config/zwrt-olt", "main"),
         OltControllerStack::ZteMiniolt => ("/etc/config/zte-miniolt", "main"),
-    };
+    }
+}
+
+fn uci_stack_enabled(root: Option<&Path>, stack: OltControllerStack) -> bool {
+    let (file, sec_name) = uci_stack_target(stack);
     let path = resolve_root_path(root, file);
     let Ok(text) = fs::read_to_string(path) else {
         return false;
@@ -751,6 +755,170 @@ fn uci_stack_enabled(root: Option<&Path>, stack: OltControllerStack) -> bool {
     })
 }
 
+fn parse_uci_tokens_simple(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '#' && cur.is_empty() {
+            break;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn disable_uci_stack(root: Option<&Path>, stack: OltControllerStack) -> Result<bool, OltOwnershipError> {
+    if !uci_stack_enabled(root, stack) {
+        return Ok(false);
+    }
+    let (file, sec_name) = uci_stack_target(stack);
+    let path = resolve_root_path(root, file);
+    let text = fs::read_to_string(&path).map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
+    let existing_perms = fs::metadata(&path).ok().map(|m| m.permissions());
+
+    let mut in_target = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let tokens = parse_uci_tokens_simple(trimmed);
+        if tokens.first().map(|s| s.as_str()) == Some("config") && tokens.len() >= 2 {
+            in_target = tokens.get(2).map(|s| s.as_str()) == Some(sec_name);
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        if in_target
+            && tokens.first().map(|s| s.as_str()) == Some("option")
+            && tokens.get(1).map(|s| s.as_str()) == Some("enabled")
+        {
+            let indent_len = raw_line.len() - raw_line.trim_start().len();
+            let indent = &raw_line[..indent_len];
+            let indent = if indent.is_empty() { "\t" } else { indent };
+            out_lines.push(format!("{indent}option enabled '0'"));
+            changed = true;
+            continue;
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let mut rendered = out_lines.join("\n");
+    if text.ends_with('\n') || !rendered.is_empty() {
+        rendered.push('\n');
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("uci"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, rendered.as_bytes())
+        .map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(OltOwnershipError::IoError(e.to_string()));
+    }
+    Ok(true)
+}
+
+fn proc_matches_stack(comm: &str, cmdline_bytes: &[u8], stack: OltControllerStack) -> bool {
+    let target = stack.as_str();
+    if comm.trim() == target {
+        return true;
+    }
+    let mut parts = cmdline_bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let Some(arg0) = parts.next() else {
+        return false;
+    };
+    let arg0_str = String::from_utf8_lossy(arg0);
+    let arg0_base = arg0_str.rsplit('/').next().unwrap_or(arg0_str.as_ref());
+    if arg0_base == target {
+        return true;
+    }
+    if arg0_base == "zte-core" {
+        if let Some(arg1) = parts.next() {
+            let arg1_str = String::from_utf8_lossy(arg1);
+            if arg1_str == target
+                || (stack == OltControllerStack::ZteMiniolt && arg1_str == "zwrt-miniolt")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspect `<root>/proc` (or live `/proc`) to verify whether a non-zombie daemon process for
+/// `stack` is currently running.
+///
+/// Returns `Some(true)` if a matching live process exists, `Some(false)` if `/proc` is
+/// readable and no matching process exists, or `None` when `/proc` is unavailable (e.g.
+/// offline unit tests without a synthetic `proc/` tree).
+pub fn stack_process_alive_in_proc(root: Option<&Path>, stack: OltControllerStack) -> Option<bool> {
+    let proc_dir = resolve_root_path(root, "/proc");
+    if !proc_dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(&proc_dir).ok()?;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let comm = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let cmdline = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
+        if proc_matches_stack(&comm, &cmdline, stack) {
+            if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
+                if status.lines().any(|l| {
+                    l.starts_with("State:") && l["State:".len()..].trim_start().starts_with('Z')
+                }) {
+                    continue;
+                }
+            }
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn legacy_lock_present(root: Option<&Path>, stack: OltControllerStack) -> Option<String> {
     let rel = match stack {
         OltControllerStack::ZteFttrd => LEGACY_FTTRD_LOCK_DIR,
@@ -761,16 +929,139 @@ fn legacy_lock_present(root: Option<&Path>, stack: OltControllerStack) -> Option
     if !path.exists() {
         return None;
     }
-    // For zwrt-olt.lock, inspect embedded pid file if present; ignore verified-dead stale dir.
+    // 1. Inspect embedded pid file if present; ignore verified-dead stale dir immediately.
     let pid_file = path.join("pid");
     if let Ok(raw) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
-            if !pid_is_alive(pid) {
-                return None;
-            }
+            return if pid_is_alive(pid) {
+                Some(rel.to_string())
+            } else {
+                None
+            };
         }
     }
-    Some(rel.to_string())
+    // 2. No valid pid file (e.g. `/var/lock/zte-fttr.lock` directory left after an interrupted
+    //    init script): cross-check `/proc` liveness so a dead leftover dir never triggers a
+    //    false conflict on live routers.
+    match stack_process_alive_in_proc(root, stack) {
+        Some(false) => None,
+        Some(true) | None => Some(rel.to_string()),
+    }
+}
+
+/// Summary of OLT ownership conflict resolution produced by [`resolve_olt_conflict_with_root`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OltConflictResolution {
+    pub preferred_owner: OltControllerStack,
+    pub removed_stale_locks: Vec<String>,
+    pub disabled_uci_stacks: Vec<OltControllerStack>,
+    pub snapshot: OltOwnershipSnapshot,
+}
+
+impl OltConflictResolution {
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(768);
+        w.begin_obj();
+        w.kv_str("preferred_owner", self.preferred_owner.as_str());
+        w.key_arr("removed_stale_locks");
+        for p in &self.removed_stale_locks {
+            w.val_str(p);
+        }
+        w.end_arr();
+        w.key_arr("disabled_uci_stacks");
+        for s in &self.disabled_uci_stacks {
+            w.val_str(s.as_str());
+        }
+        w.end_arr();
+        w.kv_bool("resolved", !self.snapshot.has_conflict);
+        w.kv_raw("ownership", &self.snapshot.to_json());
+        w.end_obj();
+        w.into_string()
+    }
+}
+
+fn remove_lock_entry(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Resolve OLT controller ownership conflicts under `root` while keeping `preferred_owner` as
+/// the primary stack:
+/// 1. Removes stale/corrupt `OLT_OWNER_LOCK_PATH` when the recorded PID is dead (never steals
+///    a lock held by a verified-live PID).
+/// 2. Removes dead/stale legacy lock directories (`/var/lock/zte-fttr.lock`,
+///    `/var/lock/zwrt-olt.lock`) whose daemon is not alive.
+/// 3. Sets `option enabled '0'` in UCI for all competing stacks (`!= preferred_owner`) while
+///    losslessly preserving all other configuration options.
+/// 4. Returns a fresh [`OltOwnershipSnapshot`] reflecting post-cleanup ownership state.
+pub fn resolve_olt_conflict_with_root(
+    root: Option<&Path>,
+    preferred_owner: OltControllerStack,
+) -> Result<OltConflictResolution, OltOwnershipError> {
+    let mut removed_stale_locks = Vec::new();
+    let mut disabled_uci_stacks = Vec::new();
+
+    // 1. Clean stale or unparseable canonical single-owner lock file.
+    let owner_lock_path = resolve_root_path(root, OLT_OWNER_LOCK_PATH);
+    if owner_lock_path.exists() {
+        let live_holder = fs::read_to_string(&owner_lock_path)
+            .ok()
+            .and_then(|t| OltOwnerRecord::decode(&t))
+            .map(|r| pid_is_alive(r.pid))
+            .unwrap_or(false);
+        if !live_holder {
+            remove_lock_entry(&owner_lock_path)
+                .map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
+            removed_stale_locks.push(OLT_OWNER_LOCK_PATH.to_string());
+        }
+    }
+
+    // 2. Clean stale legacy lock directories (never remove a lock held by a verified-live daemon).
+    for (stack, rel) in [
+        (OltControllerStack::ZteFttrd, LEGACY_FTTRD_LOCK_DIR),
+        (OltControllerStack::ZwrtOlt, LEGACY_ZWRT_OLT_LOCK_DIR),
+    ] {
+        let path = resolve_root_path(root, rel);
+        if !path.exists() {
+            continue;
+        }
+        let pid_state = fs::read_to_string(path.join("pid"))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .map(pid_is_alive);
+        let should_remove = match pid_state {
+            Some(false) => true,
+            Some(true) => false,
+            None => match stack_process_alive_in_proc(root, stack) {
+                Some(false) => true,
+                Some(true) => false,
+                // Offline sysroot without `/proc`: clean leftover competing legacy lock dirs.
+                None => stack != preferred_owner,
+            },
+        };
+        if should_remove {
+            remove_lock_entry(&path).map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
+            removed_stale_locks.push(rel.to_string());
+        }
+    }
+
+    // 3. Disable all competing stacks in UCI while leaving `preferred_owner` untouched.
+    for stack in OltControllerStack::all() {
+        if stack != preferred_owner && disable_uci_stack(root, stack)? {
+            disabled_uci_stacks.push(stack);
+        }
+    }
+
+    let snapshot = inspect_olt_ownership_with_root(root);
+    Ok(OltConflictResolution {
+        preferred_owner,
+        removed_stale_locks,
+        disabled_uci_stacks,
+        snapshot,
+    })
 }
 
 /// Inspect live OLT controller ownership, UCI enabled flags, and legacy locks.
@@ -1261,5 +1552,177 @@ mod tests {
         assert!(plan.optical_safety_decoupled_from_web);
         assert!(plan.steps.iter().any(|s| s.contains("tx_disable=1")));
         assert!(plan_olt_stack_handoff(None, OltControllerStack::ZwrtOlt, &caps_17n6).is_err());
+    }
+
+    #[test]
+    fn legacy_lock_checks_proc_liveness_and_ignores_stale_dirs_and_zombies() {
+        let root = TempFttrRoot::new("proc_liveness");
+        let caps_17n3 = FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3);
+        let my_pid = std::process::id();
+
+        // Synthetic empty /proc + leftover stale lock directories for both stacks.
+        root.mkdir("proc");
+        root.mkdir("var/lock/zte-fttr.lock");
+        root.mkdir("var/lock/zwrt-olt.lock");
+
+        let snap_stale = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(
+            snap_stale.legacy_locks_present.is_empty(),
+            "stale lock dirs without live /proc daemon must be ignored: {snap_stale:?}"
+        );
+        assert!(!snap_stale.has_conflict);
+
+        // Zombie zte-fttrd entry in /proc MUST still be treated as dead.
+        root.write("proc/4101/comm", b"zte-fttrd\n");
+        root.write("proc/4101/cmdline", b"/usr/sbin/zte-fttrd\0");
+        root.write("proc/4101/status", b"Name:\tzte-fttrd\nState:\tZ (zombie)\n");
+        assert_eq!(
+            stack_process_alive_in_proc(Some(&root.0), OltControllerStack::ZteFttrd),
+            Some(false)
+        );
+        assert!(!inspect_olt_ownership_with_root(Some(&root.0)).has_conflict);
+
+        // Stale lock dir does NOT block zwrt-olt from acquiring ownership.
+        let guard = acquire_olt_ownership_with_root(
+            Some(&root.0),
+            &caps_17n3,
+            OltControllerStack::ZwrtOlt,
+            my_pid,
+            true,
+        )
+        .expect("stale /var/lock/zte-fttr.lock must not block acquisition");
+        drop(guard);
+
+        // Live zte-fttrd process in /proc makes /var/lock/zte-fttr.lock active and blocks competitor.
+        root.write("proc/4102/comm", b"zte-fttrd\n");
+        root.write("proc/4102/cmdline", b"/usr/sbin/zte-fttrd\0");
+        root.write("proc/4102/status", b"Name:\tzte-fttrd\nState:\tS (sleeping)\n");
+        assert_eq!(
+            stack_process_alive_in_proc(Some(&root.0), OltControllerStack::ZteFttrd),
+            Some(true)
+        );
+        let snap_live = inspect_olt_ownership_with_root(Some(&root.0));
+        assert_eq!(
+            snap_live.legacy_locks_present,
+            vec![OltControllerStack::ZteFttrd]
+        );
+        let blocked = acquire_olt_ownership_with_root(
+            Some(&root.0),
+            &caps_17n3,
+            OltControllerStack::ZwrtOlt,
+            my_pid,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            blocked,
+            OltOwnershipError::LegacyLockConflict {
+                competing: OltControllerStack::ZteFttrd,
+                ..
+            }
+        ));
+
+        // Multicall `zte-core zwrt-olt` cmdline is also recognized as live zwrt-olt.
+        root.write("proc/4103/comm", b"zte-core\n");
+        root.write("proc/4103/cmdline", b"/usr/sbin/zte-core\0zwrt-olt\0");
+        assert_eq!(
+            stack_process_alive_in_proc(Some(&root.0), OltControllerStack::ZwrtOlt),
+            Some(true)
+        );
+        let snap_both = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(snap_both.has_conflict);
+    }
+
+    #[test]
+    fn resolve_olt_conflict_cleans_stale_locks_and_disables_competing_uci_losslessly() {
+        let root = TempFttrRoot::new("resolve_conflict");
+        root.mkdir("proc");
+
+        // All three stacks enabled in UCI + dead owner lock + stale legacy lock dirs.
+        root.write(
+            "etc/config/zte_fttr",
+            b"config fttr 'global'\n\toption enabled '1'\n\toption log_level 'info'\n",
+        );
+        root.write(
+            "etc/config/zwrt-olt",
+            b"# comment preserved\nconfig olt 'main'\n\toption enabled '1'\n\toption pon_mode 'gpon'\n",
+        );
+        root.write(
+            "etc/config/zte-miniolt",
+            b"config miniolt 'main'\n\toption enabled '1'\n",
+        );
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zwrt-olt\npid=999999\nperipheral=/dev/peripheral\nacquired_at=1\n",
+        );
+        root.mkdir("var/lock/zwrt-olt.lock");
+        root.mkdir("var/lock/zte-fttr.lock");
+
+        let before = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(before.has_conflict);
+        assert_eq!(before.enabled_in_uci.len(), 3);
+
+        let res = resolve_olt_conflict_with_root(Some(&root.0), OltControllerStack::ZteFttrd)
+            .expect("conflict resolution should succeed");
+        assert_eq!(res.preferred_owner, OltControllerStack::ZteFttrd);
+        assert!(!res.snapshot.has_conflict);
+        assert_eq!(res.snapshot.enabled_in_uci, vec![OltControllerStack::ZteFttrd]);
+        assert!(res
+            .removed_stale_locks
+            .iter()
+            .any(|p| p == OLT_OWNER_LOCK_PATH));
+        assert!(res
+            .removed_stale_locks
+            .iter()
+            .any(|p| p == LEGACY_ZWRT_OLT_LOCK_DIR));
+        assert!(res
+            .removed_stale_locks
+            .iter()
+            .any(|p| p == LEGACY_FTTRD_LOCK_DIR));
+        assert!(res.disabled_uci_stacks.contains(&OltControllerStack::ZwrtOlt));
+        assert!(res
+            .disabled_uci_stacks
+            .contains(&OltControllerStack::ZteMiniolt));
+        assert!(!res
+            .disabled_uci_stacks
+            .contains(&OltControllerStack::ZteFttrd));
+        assert!(res.to_json().contains("\"resolved\":true"));
+
+        // Verify UCI rewrite preserved unrelated options & comments losslessly.
+        let zwrt_cfg = fs::read_to_string(root.0.join("etc/config/zwrt-olt")).unwrap();
+        assert!(zwrt_cfg.contains("# comment preserved"));
+        assert!(zwrt_cfg.contains("option enabled '0'"));
+        assert!(zwrt_cfg.contains("option pon_mode 'gpon'"));
+        let fttr_cfg = fs::read_to_string(root.0.join("etc/config/zte_fttr")).unwrap();
+        assert!(fttr_cfg.contains("option enabled '1'"));
+        assert!(fttr_cfg.contains("option log_level 'info'"));
+        assert!(!root.0.join("var/lock/ferro-olt-owner.lock").exists());
+        assert!(!root.0.join("var/lock/zwrt-olt.lock").exists());
+        assert!(!root.0.join("var/lock/zte-fttr.lock").exists());
+
+        // Live preferred owner lock MUST NOT be deleted during conflict resolution.
+        let caps_17n3 = FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3);
+        let my_pid = std::process::id();
+        let live_guard = acquire_olt_ownership_with_root(
+            Some(&root.0),
+            &caps_17n3,
+            OltControllerStack::ZteFttrd,
+            my_pid,
+            true,
+        )
+        .expect("zte-fttrd acquires live lock after conflict cleanup");
+        root.write(
+            "etc/config/zwrt-olt",
+            b"config olt 'main'\n\toption enabled '1'\n",
+        );
+        assert!(inspect_olt_ownership_with_root(Some(&root.0)).has_conflict);
+
+        let res2 = resolve_olt_conflict_with_root(Some(&root.0), OltControllerStack::ZteFttrd)
+            .expect("second resolve preserves live preferred owner lock");
+        assert!(!res2.snapshot.has_conflict);
+        assert_eq!(res2.snapshot.active_owner, Some(OltControllerStack::ZteFttrd));
+        assert_eq!(res2.snapshot.holder_pid, Some(my_pid));
+        assert!(root.0.join("var/lock/ferro-olt-owner.lock").is_file());
+        drop(live_guard);
     }
 }

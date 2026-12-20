@@ -56,6 +56,7 @@ pub fn run_cmd_capture_timeout(
 ) -> Result<(i32, String, String), String> {
     let mut child = Command::new(program)
         .args(args)
+        .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -339,6 +340,51 @@ fn read_os_desc() -> String {
         }
     }
     "FerroOS 4.0".to_string()
+}
+
+/// Query available bytes on the filesystem containing `path` via Linux `statvfs` (zero fork).
+#[cfg(target_os = "linux")]
+pub fn fs_avail_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct LinuxStatvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __reserved: [c_int; 10],
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut LinuxStatvfs) -> c_int;
+    }
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: LinuxStatvfs = unsafe { std::mem::zeroed() };
+    if unsafe { statvfs(cpath.as_ptr(), &mut sv) } != 0 || sv.f_blocks == 0 {
+        return None;
+    }
+    let bsize = if sv.f_frsize != 0 {
+        sv.f_frsize as u64
+    } else {
+        sv.f_bsize as u64
+    };
+    Some(sv.f_bavail.saturating_mul(bsize))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fs_avail_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -3470,6 +3516,7 @@ pub fn apply_uci_live(
         let arg = format!("{key}={val}");
         let status = Command::new("uci")
             .args(["set", &arg])
+            .env_remove("LD_PRELOAD")
             .status()
             .map_err(|e| format!("uci set {key}: {e}"))?;
         if !status.success() {
@@ -3478,13 +3525,17 @@ pub fn apply_uci_live(
     }
     let commit = Command::new("uci")
         .args(["commit", pkg])
+        .env_remove("LD_PRELOAD")
         .status()
         .map_err(|e| format!("uci commit {pkg}: {e}"))?;
     if !commit.success() {
         return Err(format!("uci commit {pkg} failed"));
     }
     if let Some((prog, args)) = reload_args {
-        let _ = Command::new(prog).args(args).spawn();
+        let _ = Command::new(prog)
+            .args(args)
+            .env_remove("LD_PRELOAD")
+            .spawn();
     }
     invalidate_live_caches_for_pkg(pkg);
     Ok(())

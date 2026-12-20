@@ -1,2278 +1,821 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 Network Interfaces, Devices & Global Options Console
+// FerroOS 4.0 Network Interfaces, WAN Mode, Devices & Global Options Console
 
-import {
-  h,
-  fmtBytes,
-  fmtDuration,
-  renderAlert,
-  renderBadge,
-  renderCard,
-  renderDataTable,
-} from '../../lib/ui-kit.js';
+import { h, fmtBytes, fmtDuration, renderAlert, renderBadge, renderCard, renderDataTable } from '../../lib/ui-kit.js';
 import { clearEl, renderErrorBox } from './common.js';
 
-const SUB_TABS = [
-  { id: 'interfaces', label: '接口' },
-  { id: 'devices', label: '设备' },
-  { id: 'globals', label: '全局网络选项' },
+const SUB_TABS = [['interfaces', '接口'], ['devices', '设备'], ['globals', '全局网络选项']];
+const PROTOS = [['static', '静态地址 (Static)'], ['dhcp', 'DHCP 客户端 (DHCP)'], ['pppoe', 'PPPoE 拨号 (PPPoE)'], ['dhcpv6', 'DHCPv6 客户端 (DHCPv6)'], ['none', '不配置协议']];
+const PROTO_LBL = { static: '静态地址', dhcp: 'DHCP 客户端', pppoe: 'PPPoE 拨号', dhcpv6: 'DHCPv6 客户端', none: '不配置协议', wireguard: 'WireGuard 隧道', gre: 'GRE 隧道', vxlan: 'VXLAN 隧道' };
+const ZONES = [
+  { id: 'lan', title: 'LAN 局域网区域', cls: 'zone-lan', tone: 'ok', color: '#10b981', desc: '允许内网互访与转发上网。' },
+  { id: 'wan', title: 'WAN 广域网区域', cls: 'zone-wan', tone: 'danger', color: '#f43f5e', desc: '入站默认拒绝并启用 NAT 伪装。' },
+  { id: 'vpn', title: 'VPN / 专网区域', cls: 'zone-vpn', tone: 'warn', color: '#f59e0b', desc: '隧道与专网互联策略区域。' },
+  { id: '', title: '未指定防火墙区域', cls: '', tone: 'muted', color: '#64748b', desc: '不加入防火墙区域，用于二层桥接/隔离。' },
 ];
-
-const PROTO_OPTIONS = [
-  { value: 'static', label: '静态地址 (Static)' },
-  { value: 'dhcp', label: 'DHCP 客户端 (DHCP)' },
-  { value: 'pppoe', label: 'PPPoE 拨号 (PPPoE)' },
-  { value: 'dhcpv6', label: 'DHCPv6 客户端 (DHCPv6)' },
-  { value: 'none', label: '不配置协议' },
+const FALLBACK_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'fttr0', 'pon'];
+const BRIDGE_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5'];
+const BRIDGE_VLANS = [
+  ['untag', '光猫解 VLAN，下级主路由直接拨号（推荐）', '下级主路由直接填宽带账号密码拨号，无需再设 VLAN。'],
+  ['passthrough', '全 VLAN 透传', '裸光口直通所有 VLAN 标签，由下级主路由自行拆分。'],
 ];
-
-const PROTO_LABELS = {
-  static: '静态地址',
-  dhcp: 'DHCP 客户端',
-  pppoe: 'PPPoE 拨号',
-  dhcpv6: 'DHCPv6 客户端',
-  none: '不配置协议',
-  wireguard: 'WireGuard 隧道',
-  gre: 'GRE 隧道',
-  vxlan: 'VXLAN 隧道',
+const DIAL_ERR = {
+  AUTH_FAILED: '宽带账号或密码认证失败',
+  USER_REQUEST: '链路已断开或手动下线',
+  NO_DEVICE: '底层物理设备未就绪',
+  CONNECT_FAILED: '拨号连接超时无响应',
+  PEER_DEAD: '对端无响应（LCP 保活超时）',
+  TIMEOUT: '拨号协商超时',
+  PROTOCOL_NOT_SUPPORTED: '协议模块不支持',
 };
-
-const FIREWALL_ZONES = [
-  {
-    id: 'lan',
-    title: 'LAN 局域网区域',
-    badgeClass: 'zone-lan',
-    desc: '允许局域网设备互访与访问路由器服务，并可经由 WAN 转发上网。',
-  },
-  {
-    id: 'wan',
-    title: 'WAN 广域网区域',
-    badgeClass: 'zone-wan',
-    desc: '启用入站默认拒绝与 NAT 地址伪装，适用于宽带拨号或上级光猫接口。',
-  },
-  {
-    id: 'vpn',
-    title: 'VPN / 专网区域',
-    badgeClass: 'zone-vpn',
-    desc: '适用于隧道或专用互联链路，按独立策略控制转发权限。',
-  },
-  {
-    id: '',
-    title: '未指定防火墙区域',
-    badgeClass: '',
-    desc: '不加入任何防火墙区域，适用于纯二层桥接或隔离通道。',
-  },
-];
-
-const FALLBACK_PHYSICAL_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'fttr0', 'pon'];
-
+const PPPOE_V6 = [['1', '自动开启（推荐）'], ['auto', '自动 (wan6)'], ['0', '关闭']];
 const MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const IFACE_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
+const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
+const KA_RE = /^\d+(\s+\d+)?$/;
+
+const S_MUTED12 = { fontSize: '12px', color: 'var(--muted)' };
+const S_MONO13 = { fontSize: '13px', fontWeight: '600', color: 'var(--ink-2)', overflowWrap: 'anywhere' };
+const S_COL = (gap = '10px') => ({ display: 'flex', flexDirection: 'column', gap, minWidth: '0' });
+const S_GRID = (minPx, gap = '10px') => ({ display: 'grid', gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${minPx}px), 1fr))`, gap });
 
 let activeSubTab = 'interfaces';
 
-function parseListField(val) {
-  if (Array.isArray(val)) {
-    return val.map((item) => String(item || '').trim()).filter(Boolean);
-  }
-  if (typeof val === 'string') {
-    return val
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  return [];
+const parseList = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : typeof v === 'string' ? v.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) : []);
+const fmtList = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean).join(', ') : String(v || '').trim());
+const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
+const fmtPkts = (n) => (n == null || Number.isNaN(Number(n)) || Number(n) < 0 ? '暂无包计数' : `${Number(n).toLocaleString('en-US')} 包`);
+const portLabel = (p) => (p === 'lan1' ? 'LAN1 (2.5G 电口/SFP复用)' : String(p || 'lan1').toUpperCase());
+const portShort = (p) => (p === 'lan1' ? 'LAN1 2.5G' : String(p || 'lan1').toUpperCase());
+const zoneMeta = (z) => ZONES.find((x) => x.id === z) || ZONES[3];
+const inRange = (v, lo, hi) => Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi;
+
+function parseErrors(raw) {
+  if (!raw) return [];
+  return (Array.isArray(raw) ? raw : [raw]).map((it) => {
+    if (!it) return null;
+    const code = typeof it === 'string' ? it.trim() : String(it.code || it.error || it.message || '').trim();
+    if (!code) return null;
+    const sub = typeof it === 'object' && it.subsystem ? ` [${it.subsystem}]` : '';
+    return { code, text: DIAL_ERR[code] ? `${DIAL_ERR[code]} (${code}${sub})` : `${code}${sub}` };
+  }).filter(Boolean);
 }
 
-function netmaskToCidr(mask) {
-  if (!mask || !IPV4_RE.test(mask)) return null;
-  const parts = mask.split('.').map(Number);
-  let bits = 0;
-  let seenZero = false;
-  for (const octet of parts) {
-    for (let i = 7; i >= 0; i -= 1) {
-      const bit = (octet >> i) & 1;
-      if (bit === 1) {
-        if (seenZero) return null;
-        bits += 1;
-      } else {
-        seenZero = true;
-      }
-    }
-  }
-  return bits;
-}
-
-function formatIpv4(ip, netmask) {
+function fmtIpv4(ip, mask) {
   if (!ip) return '';
   if (String(ip).includes('/')) return String(ip);
-  const cidr = netmaskToCidr(netmask);
-  if (cidr !== null) return `${ip}/${cidr}`;
-  return netmask ? `${ip} (${netmask})` : String(ip);
-}
-
-function formatAddrList(val) {
-  if (!val) return '';
-  if (Array.isArray(val)) return val.map((v) => String(v || '').trim()).filter(Boolean).join(', ');
-  return String(val).trim();
+  if (mask && IPV4_RE.test(mask)) {
+    let bits = 0, zero = false, ok = true;
+    for (const o of mask.split('.').map(Number)) {
+      for (let i = 7; i >= 0; i -= 1) {
+        if ((o >> i) & 1) { if (zero) ok = false; bits += 1; } else zero = true;
+      }
+    }
+    if (ok) return `${ip}/${bits}`;
+  }
+  return mask ? `${ip} (${mask})` : String(ip);
 }
 
 function inferZone(iface) {
   const z = String(iface.zone || '').trim().toLowerCase();
   if (z === 'lan' || z === 'wan' || z === 'vpn') return z;
-  const name = String(iface.name || '').toLowerCase();
-  const proto = String(iface.proto || '').toLowerCase();
-  if (name === 'lan' || name.startsWith('lan')) return 'lan';
-  if (name === 'wan' || name.startsWith('wan') || proto === 'pppoe' || proto === 'dhcpv6') return 'wan';
-  if (name.includes('vpn') || name.startsWith('wg') || proto === 'wireguard') return 'vpn';
-  return '';
+  const n = String(iface.name || '').toLowerCase(), p = String(iface.proto || '').toLowerCase();
+  if (n === 'lan' || n.startsWith('lan')) return 'lan';
+  if (n === 'wan' || n.startsWith('wan') || p === 'pppoe' || p === 'dhcpv6') return 'wan';
+  return n.includes('vpn') || n.startsWith('wg') || p === 'wireguard' ? 'vpn' : '';
 }
 
-function zoneAccentColor(zone) {
-  if (zone === 'lan') return '#10b981';
-  if (zone === 'wan') return '#f43f5e';
-  if (zone === 'vpn') return '#f59e0b';
-  return '#64748b';
-}
-
-function fmtPacketBadge(n) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return '暂无包计数';
-  const num = Number(n);
-  if (num < 0) return '暂无包计数';
-  return `${num.toLocaleString('en-US')} 包`;
-}
-
-function zoneHeadClass(zone) {
-  if (zone === 'lan') return 'zone-lan';
-  if (zone === 'wan') return 'zone-wan';
-  if (zone === 'vpn') return 'zone-vpn';
-  return '';
-}
-
-function zoneLabel(zone) {
-  if (zone === 'lan') return 'LAN 区域';
-  if (zone === 'wan') return 'WAN 区域';
-  if (zone === 'vpn') return 'VPN 区域';
-  return '未指定区域';
-}
-
-function zoneBadgeTone(zone) {
-  if (zone === 'lan') return 'ok';
-  if (zone === 'wan') return 'danger';
-  if (zone === 'vpn') return 'warn';
-  return 'muted';
-}
-
-function isInterfaceUp(iface) {
+function isUp(iface) {
   if (iface.disabled === true || iface.disabled === '1') return false;
-  if (iface.up === true) return true;
-  if (String(iface.operstate || '').toLowerCase() === 'up') return true;
-  if (iface.carrier === true && (iface.ipaddr || iface.ipv6addr)) return true;
-  return false;
+  return iface.up === true || String(iface.operstate || '').toLowerCase() === 'up' || (iface.carrier === true && Boolean(iface.ipaddr || iface.ipv6addr));
 }
 
-function deviceTypeLabel(type, name) {
-  const t = String(type || '').toLowerCase();
-  const n = String(name || '').toLowerCase();
-  if (t === 'bridge' || n.startsWith('br-')) return { label: '网桥设备', tone: 'info' };
-  if (t === '8021q' || t === 'vlan' || n.includes('.')) return { label: 'VLAN (802.1Q)', tone: 'warn' };
-  if (t === 'wireguard' || t === 'tunnel' || n.startsWith('pppoe-')) return { label: '逻辑通道', tone: 'muted' };
+function devTypeNorm(t, n, isBr) {
+  const s = String(t || '').toLowerCase();
+  if (s === 'bridge' || isBr) return 'bridge';
+  if (s === '8021q' || s === 'vlan' || String(n || '').includes('.')) return '8021q';
+  return s === 'macvlan' || s === 'device' ? s : 'netdev';
+}
+
+function devTypeMeta(t, n) {
+  const s = String(t || '').toLowerCase(), nm = String(n || '').toLowerCase();
+  if (s === 'bridge' || nm.startsWith('br-')) return { label: '网桥设备', tone: 'info' };
+  if (s === '8021q' || s === 'vlan' || nm.includes('.')) return { label: 'VLAN (802.1Q)', tone: 'warn' };
+  if (s === 'wireguard' || s === 'tunnel' || nm.startsWith('pppoe-')) return { label: '逻辑通道', tone: 'muted' };
   return { label: '物理网卡', tone: 'ok' };
 }
 
-function formatLinkSpeed(speed, speedMbps) {
-  if (speed) return String(speed);
-  if (speedMbps === null || speedMbps === undefined || Number.isNaN(Number(speedMbps))) return '';
-  const n = Number(speedMbps);
-  if (n <= 0) return '';
-  if (n >= 1000) {
-    const g = n / 1000;
-    return `${Number.isInteger(g) ? g : g.toFixed(1)} Gbps`;
-  }
-  return `${Math.round(n)} Mbps`;
-}
-
-function normalizeDeviceType(type, name, isBridge) {
-  const t = String(type || '').toLowerCase();
-  if (t === 'bridge' || isBridge) return 'bridge';
-  if (t === '8021q' || t === 'vlan' || String(name || '').includes('.')) return '8021q';
-  if (t === 'macvlan') return 'macvlan';
-  if (t === 'device') return 'device';
-  return 'netdev';
+function fmtSpeed(sp, mbps) {
+  if (sp) return String(sp);
+  const n = Number(mbps);
+  if (!mbps || Number.isNaN(n) || n <= 0) return '';
+  return n >= 1000 ? `${Number.isInteger(n / 1000) ? n / 1000 : (n / 1000).toFixed(1)} Gbps` : `${Math.round(n)} Mbps`;
 }
 
 function normalizeDevices(data) {
-  const raw = Array.isArray(data?.devices) ? data.devices : [];
   const map = new Map();
-
-  for (const d of raw) {
-    if (!d || !d.name || d.name === 'lo') continue;
-    const ports = parseListField(d.ports);
-    const isBridge = String(d.type || '').toLowerCase() === 'bridge' || d.name.startsWith('br-') || ports.length > 0;
-    map.set(d.name, {
-      section: d.section || '',
-      name: d.name,
-      type: normalizeDeviceType(d.type, d.name, isBridge),
-      ports,
-      mtu: d.mtu ?? null,
-      mac: d.mac || d.macaddr || '',
-      macaddr: d.macaddr || '',
+  const baseDev = (name, extra = {}) => ({
+    section: '', name, type: 'netdev', ports: [], mtu: null, mac: '', macaddr: '',
+    operstate: '', carrier: null, speed: '', rx_bytes: null, tx_bytes: null,
+    igmp_snooping: false, bridge_empty: false, vlan_filtering: false, ipv6: true, ...extra,
+  });
+  for (const d of Array.isArray(data?.devices) ? data.devices : []) {
+    if (!d?.name || d.name === 'lo') continue;
+    const ports = parseList(d.ports), st = String(d.operstate || '').toLowerCase();
+    const isBr = String(d.type || '').toLowerCase() === 'bridge' || d.name.startsWith('br-') || ports.length > 0;
+    map.set(d.name, baseDev(d.name, {
+      section: d.section || '', type: devTypeNorm(d.type, d.name, isBr), ports,
+      mtu: d.mtu ?? null, mac: d.mac || d.macaddr || '', macaddr: d.macaddr || '',
       operstate: d.operstate || (d.carrier === true || d.up === true ? 'up' : d.carrier === false || d.up === false ? 'down' : ''),
-      carrier: d.carrier ?? (d.up === true || String(d.operstate || '').toLowerCase() === 'up' ? true : d.up === false || String(d.operstate || '').toLowerCase() === 'down' ? false : null),
-      speed: formatLinkSpeed(d.speed, d.speed_mbps),
-      rx_bytes: d.rx_bytes ?? null,
-      tx_bytes: d.tx_bytes ?? null,
+      carrier: d.carrier ?? (d.up === true || st === 'up' ? true : d.up === false || st === 'down' ? false : null),
+      speed: fmtSpeed(d.speed, d.speed_mbps), rx_bytes: d.rx_bytes ?? null, tx_bytes: d.tx_bytes ?? null,
       igmp_snooping: d.igmp_snooping === true || d.igmp_snooping === '1',
       bridge_empty: d.bridge_empty === true || d.bridge_empty === '1',
       vlan_filtering: d.vlan_filtering === true || d.vlan_filtering === '1',
       ipv6: d.ipv6 !== false && d.ipv6 !== '0',
-    });
+    }));
   }
+  for (const i of data?.interfaces || []) {
+    if (!i || i.name === 'loopback') continue;
+    const bp = parseList(i.bridge_ports), dn = i.config_device || i.device;
+    if (dn && !dn.startsWith('@') && !map.has(dn)) {
+      const up = isUp(i);
+      map.set(dn, baseDev(dn, {
+        type: devTypeNorm('', dn, dn.startsWith('br-') || bp.length > 0), ports: bp, mtu: i.mtu ?? null,
+        mac: i.mac || '', macaddr: i.macaddr || '', operstate: up ? 'up' : 'down', carrier: up,
+        rx_bytes: i.rx_bytes ?? null, tx_bytes: i.tx_bytes ?? null,
+      }));
+    } else if (dn && map.has(dn) && bp.length && !map.get(dn).ports.length) map.get(dn).ports = bp;
+    for (const p of bp) if (!map.has(p)) map.set(p, baseDev(p));
+  }
+  return [...map.values()].sort((a, b) => (a.type === 'bridge' ? 0 : 1) - (b.type === 'bridge' ? 0 : 1) || a.name.localeCompare(b.name));
+}
 
-  for (const iface of data?.interfaces || []) {
-    if (!iface || iface.name === 'loopback') continue;
-    const bridgePorts = parseListField(iface.bridge_ports);
-    const devName = iface.config_device || iface.device;
-    if (devName && !devName.startsWith('@') && !map.has(devName)) {
-      const isBridge = devName.startsWith('br-') || bridgePorts.length > 0;
-      map.set(devName, {
-        section: '',
-        name: devName,
-        type: normalizeDeviceType('', devName, isBridge),
-        ports: bridgePorts,
-        mtu: iface.mtu ?? null,
-        mac: iface.mac || '',
-        macaddr: iface.macaddr || '',
-        operstate: isInterfaceUp(iface) ? 'up' : 'down',
-        carrier: isInterfaceUp(iface),
-        speed: '',
-        rx_bytes: iface.rx_bytes ?? null,
-        tx_bytes: iface.tx_bytes ?? null,
-        igmp_snooping: false,
-        bridge_empty: false,
-        vlan_filtering: false,
-        ipv6: true,
-      });
-    } else if (devName && map.has(devName) && bridgePorts.length > 0 && map.get(devName).ports.length === 0) {
-      map.get(devName).ports = bridgePorts;
-    }
-    for (const p of bridgePorts) {
-      if (!map.has(p)) {
-        map.set(p, {
-          section: '',
-          name: p,
-          type: 'netdev',
-          ports: [],
-          mtu: null,
-          mac: '',
-          macaddr: '',
-          operstate: '',
-          carrier: null,
-          speed: '',
-          rx_bytes: null,
-          tx_bytes: null,
-          igmp_snooping: false,
-          bridge_empty: false,
-          vlan_filtering: false,
-          ipv6: true,
-        });
+function genUla() {
+  const r = () => { const b = new Uint16Array(1); if (globalThis.crypto?.getRandomValues) { globalThis.crypto.getRandomValues(b); return b[0]; } return Math.floor(Math.random() * 65536); };
+  return `fd${(r() & 0xff).toString(16).padStart(2, '0')}:${r().toString(16).padStart(4, '0')}:${r().toString(16).padStart(4, '0')}::/48`;
+}
+
+const mkField = (lbl, ctl, hint = '') => h('div', { class: 'field' }, h('label', { style: { fontSize: '13px' } }, lbl), ctl, hint ? h('small', { style: S_MUTED12 }, hint) : null);
+const mkIn = (val, ph, dis, onChg, extra = {}) => {
+  const el = h('input', { type: 'text', class: 'input mono', value: val ?? '', placeholder: ph, disabled: dis, onInput: () => onChg(el.value), ...extra });
+  el.value = String(val ?? '');
+  return el;
+};
+const mkSel = (opts, val, dis, onChg) => {
+  const sel = h('select', { class: 'select', disabled: dis, onChange: () => onChg(sel.value) }, ...opts.map(([v, l]) => h('option', { value: v, selected: v === val }, l)));
+  sel.value = String(val ?? '');
+  return sel;
+};
+const mkSw = (title, sub, checked, onChg, dis = false) => {
+  const cb = h('input', { type: 'checkbox', checked: Boolean(checked), disabled: dis, onChange: () => onChg(Boolean(cb.checked)) });
+  return h('label', { class: 'switch-row', style: { cursor: dis ? 'not-allowed' : 'pointer' } },
+    h('div', null, h('div', { style: { fontSize: '13.5px', fontWeight: '600' } }, title), sub ? h('div', { style: { ...S_MUTED12, marginTop: '2px' } }, sub) : null), cb);
+};
+
+function mkActionFoot(ctx, { label, busyLabel = '处理中…', cls = 'btn btn-primary', style = null, dis = false, errHost, errTitle = '操作失败', run }) {
+  const btn = h('button', {
+    type: 'button', class: cls, style, disabled: dis,
+    onClick: async () => {
+      if (errHost) clearEl(errHost);
+      btn.disabled = true; btn.textContent = busyLabel;
+      try {
+        const done = await run();
+        if (done === false) { btn.disabled = dis; btn.textContent = label; }
+      } catch (err) {
+        if (errHost) errHost.appendChild(renderErrorBox(errTitle, err));
+        else ctx.store.toast(`${errTitle}：${err?.message || err}`, 'danger');
+        btn.disabled = dis; btn.textContent = label;
       }
-    }
-  }
-
-  const list = [...map.values()];
-  list.sort((a, b) => {
-    const ab = a.type === 'bridge' ? 0 : 1;
-    const bb = b.type === 'bridge' ? 0 : 1;
-    if (ab !== bb) return ab - bb;
-    return a.name.localeCompare(b.name);
-  });
-  return list;
-}
-
-function collectPortCandidates(devices, extraPorts = []) {
-  const set = new Set();
-  for (const d of devices) {
-    if (d.type !== 'bridge' && !d.name.startsWith('br-') && !d.name.startsWith('pppoe-')) {
-      set.add(d.name);
-    }
-    for (const p of d.ports || []) set.add(p);
-  }
-  for (const p of FALLBACK_PHYSICAL_PORTS) set.add(p);
-  for (const p of extraPorts) if (p) set.add(p);
-  return [...set];
-}
-
-function collectDeviceOptions(devices, interfaces, currentVal) {
-  const set = new Set();
-  for (const d of devices) set.add(d.name);
-  for (const i of interfaces || []) {
-    if (i.config_device) set.add(i.config_device);
-    if (i.device) set.add(i.device);
-  }
-  for (const p of FALLBACK_PHYSICAL_PORTS) set.add(p);
-  set.add('@wan');
-  if (currentVal) set.add(currentVal);
-  return [...set].filter((x) => x && x !== 'lo');
-}
-
-function resolveBridgePortsForIface(iface, deviceMap) {
-  const explicit = parseListField(iface.bridge_ports);
-  if (explicit.length > 0) return explicit;
-  const cfg = iface.config_device || iface.device;
-  const dev = cfg ? deviceMap.get(cfg) : null;
-  if (dev && Array.isArray(dev.ports) && dev.ports.length > 0) {
-    return dev.ports;
-  }
-  return [];
-}
-
-function formatPortLabel(portName) {
-  const p = String(portName || '');
-  if (/^phy\d+-ap\d+$/i.test(p) || /^wlan\d+/i.test(p)) return 'Wi-Fi';
-  return p;
-}
-
-function generateRandomUla() {
-  const hex = () => {
-    const buf = new Uint16Array(1);
-    if (typeof globalThis.crypto?.getRandomValues === 'function') {
-      globalThis.crypto.getRandomValues(buf);
-      return buf[0];
-    }
-    return Math.floor(Math.random() * 65536);
-  };
-  const a = (hex() & 0xff).toString(16).padStart(2, '0');
-  const b = hex().toString(16).padStart(4, '0');
-  const c = hex().toString(16).padStart(4, '0');
-  return `fd${a}:${b}:${c}::/48`;
-}
-
-function renderField(label, control, hint = '') {
-  return h(
-    'div',
-    { class: 'field' },
-    h('label', { style: { fontSize: '13px' } }, label),
-    control,
-    hint ? h('small', { style: { fontSize: '12.5px', color: 'var(--muted)', lineHeight: '1.45' } }, hint) : null
-  );
-}
-
-function renderSwitchRow(title, subtitle, checked, onChange, disabled = false) {
-  const input = h('input', {
-    type: 'checkbox',
-    checked: Boolean(checked),
-    disabled,
-    onChange: () => onChange(Boolean(input.checked)),
-  });
-  return h(
-    'label',
-    { class: 'switch-row', style: { cursor: disabled ? 'not-allowed' : 'pointer' } },
-    h(
-      'div',
-      null,
-      h('div', { style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink)' } }, title),
-      subtitle ? h('div', { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '2px' } }, subtitle) : null
-    ),
-    input
-  );
-}
-
-function renderDevicePicker(options, value, onChange, disabled = false) {
-  const isKnown = !value || options.includes(value);
-  let customMode = !isKnown;
-  const wrap = h('div', { class: 'stack', style: { gap: '8px' } });
-
-  const customInput = h('input', {
-    type: 'text',
-    class: 'input mono',
-    value: value || '',
-    placeholder: '例如 br-lan、pon.41、lan4、@wan',
-    disabled,
-    onInput: () => onChange(customInput.value.trim()),
-  });
-
-  const sel = h(
-    'select',
-    {
-      class: 'select mono',
-      disabled,
-      onChange: () => {
-        if (sel.value === '__custom__') {
-          customMode = true;
-          customInput.hidden = false;
-          onChange(customInput.value.trim());
-        } else {
-          customMode = false;
-          customInput.hidden = true;
-          customInput.value = sel.value;
-          onChange(sel.value);
-        }
-      },
     },
-    h('option', { value: '', selected: !customMode && !value }, '未指定设备'),
-    ...options.map((opt) => h('option', { value: opt, selected: !customMode && value === opt }, opt)),
-    h('option', { value: '__custom__', selected: customMode }, '自定义设备名称…')
-  );
-
-  customInput.hidden = !customMode;
-  wrap.appendChild(sel);
-  wrap.appendChild(customInput);
-  return wrap;
+  }, label);
+  return h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), btn);
 }
 
-function renderZoneSelector(currentZone, onSelect, disabled = false) {
-  const container = h('div', { class: 'stack', style: { gap: '10px' } });
+function mkChoiceCard(selected, dis, onClick, leftSlot, title, desc, rightBadge) {
+  return h('button', {
+    type: 'button', disabled: dis, onClick,
+    style: { width: '100%', textAlign: 'left', padding: '10px 13px', borderRadius: '12px', border: selected ? '2px solid var(--blue)' : '1px solid var(--border)', background: selected ? 'var(--hl)' : 'var(--paper)', display: 'flex', alignItems: 'center', gap: '11px' },
+  }, leftSlot, h('div', { style: { flex: '1', minWidth: '0' } }, h('div', { style: { fontSize: '13.5px', fontWeight: '620' } }, title), h('div', { style: { ...S_MUTED12, marginTop: '2px' } }, desc)), selected ? renderBadge('info', rightBadge) : null);
+}
 
-  function draw() {
-    clearEl(container);
-    for (const z of FIREWALL_ZONES) {
-      const selected = currentZone === z.id;
-      const card = h(
-        'button',
-        {
-          type: 'button',
-          disabled,
-          style: {
-            width: '100%',
-            textAlign: 'left',
-            padding: '12px 14px',
-            borderRadius: '12px',
-            border: selected ? '2px solid var(--blue)' : '1px solid var(--border)',
-            background: selected ? 'var(--hl)' : 'var(--paper)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '12px',
-            transition: 'border-color 0.15s, background-color 0.15s',
-          },
-          onClick: () => {
-            currentZone = z.id;
-            onSelect(z.id);
-            draw();
-          },
-        },
-        h(
-          'span',
-          {
-            class: `iface-badge-head ${z.badgeClass}`.trim(),
-            style: {
-              minWidth: '64px',
-              textAlign: 'center',
-              borderRadius: '8px',
-              padding: '4px 8px',
-              fontSize: '12px',
-            },
-          },
-          z.id ? z.id.toUpperCase() : '未指定'
-        ),
-        h(
-          'div',
-          { style: { flex: '1', minWidth: 0 } },
-          h('div', { style: { fontSize: '13.5px', fontWeight: '620', color: 'var(--ink)' } }, z.title),
-          h('div', { style: { fontSize: '12px', color: 'var(--muted)', marginTop: '2px' } }, z.desc)
-        ),
-        selected ? renderBadge('info', '当前选择') : null
-      );
-      container.appendChild(card);
+function openDialLogModal(ctx, ifaceName = '') {
+  const url = ifaceName ? `/api/v2/wan/dial-log?name=${encodeURIComponent(ifaceName)}` : '/api/v2/wan/dial-log';
+  const host = h('div', { class: 'stack', style: { gap: '10px' } });
+  async function loadLog() {
+    clearEl(host);
+    host.appendChild(h('div', { class: 'empty-box' }, '正在读取拨号日志…'));
+    try {
+      const res = await ctx.api.get(url);
+      clearEl(host);
+      const lines = Array.isArray(res?.lines) ? res.lines : typeof res?.log === 'string' ? res.log.split(/\r?\n/).filter(Boolean) : typeof res?.output === 'string' ? res.output.split(/\r?\n/).filter(Boolean) : [];
+      host.appendChild(h('div', { class: 'spread' }, renderBadge(lines.length ? 'info' : 'muted', lines.length ? `最近 ${lines.length} 条记录` : '暂无拨号记录'), h('span', { style: S_MUTED12 }, '仅提取 pppd / netifd 拨号事件（已脱敏）')));
+      host.appendChild(lines.length ? h('pre', { class: 'code-block' }, lines.join('\n')) : h('div', { class: 'empty-box' }, '暂无 pppd / netifd 拨号日志'));
+    } catch (err) { clearEl(host); host.appendChild(renderErrorBox('无法读取拨号日志', err)); }
+  }
+  ctx.store.openModal(ifaceName ? `拨号日志 · ${ifaceName.toUpperCase()}` : '拨号日志 (pppd / netifd)', host,
+    h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: loadLog }, '刷新日志'), h('button', { type: 'button', class: 'btn btn-primary', onClick: () => ctx.store.closeModal() }, '关闭')));
+  loadLog();
+}
+
+function mkDevicePicker(opts, val, onChg, dis) {
+  let custom = Boolean(val) && !opts.includes(val);
+  const customIn = mkIn(val, '例如 br-lan、pon.41、lan4、@wan', dis, (v) => onChg(v.trim()));
+  customIn.hidden = !custom;
+  const sel = h('select', {
+    class: 'select mono', disabled: dis,
+    onChange: () => {
+      custom = sel.value === '__custom__';
+      customIn.hidden = !custom;
+      if (!custom) { customIn.value = sel.value; onChg(sel.value); } else onChg(customIn.value.trim());
+    },
+  }, h('option', { value: '', selected: !custom && !val }, '未指定设备'), ...opts.map((o) => h('option', { value: o, selected: !custom && val === o }, o)), h('option', { value: '__custom__', selected: custom }, '自定义设备名称…'));
+  return h('div', { class: 'stack', style: { gap: '8px' } }, sel, customIn);
+}
+
+function mkZonePicker(cur, onSel, dis) {
+  const box = h('div', { class: 'stack', style: { gap: '10px' } });
+  const draw = () => {
+    clearEl(box);
+    for (const z of ZONES) {
+      box.appendChild(mkChoiceCard(cur === z.id, dis, () => { cur = z.id; onSel(z.id); draw(); },
+        h('span', { class: `iface-badge-head ${z.cls}`.trim(), style: { minWidth: '64px', textAlign: 'center', borderRadius: '8px', padding: '4px 8px', fontSize: '12px' } }, z.id ? z.id.toUpperCase() : '未指定'),
+        z.title, z.desc, '当前选择'));
     }
-  }
-
+  };
   draw();
-  return container;
-}
-
-function renderProtoFields(draft, disabled) {
-  const box = h('div', { class: 'stack', style: { gap: '12px' } });
-
-  if (draft.proto === 'static') {
-    const ipIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.ipaddr,
-      placeholder: '例如 192.168.100.1',
-      disabled,
-      onInput: () => { draft.ipaddr = ipIn.value.trim(); },
-    });
-    const maskIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.netmask,
-      placeholder: '例如 255.255.255.0',
-      disabled,
-      onInput: () => { draft.netmask = maskIn.value.trim(); },
-    });
-    const gwIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.gateway,
-      placeholder: '可选，局域网接口一般留空',
-      disabled,
-      onInput: () => { draft.gateway = gwIn.value.trim(); },
-    });
-    const ip6In = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.ip6assign,
-      placeholder: '例如 60（留空则不分配）',
-      disabled,
-      onInput: () => { draft.ip6assign = ip6In.value.trim(); },
-    });
-    box.appendChild(
-      h(
-        'div',
-        { class: 'form-grid' },
-        renderField('IPv4 地址', ipIn),
-        renderField('IPv4 子网掩码', maskIn),
-        renderField('IPv4 网关', gwIn),
-        renderField('IPv6 分配长度', ip6In)
-      )
-    );
-  } else if (draft.proto === 'pppoe') {
-    let showPass = false;
-    const userIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.username,
-      placeholder: '请输入宽带拨号账号',
-      disabled,
-      onInput: () => { draft.username = userIn.value.trim(); },
-    });
-    const passIn = h('input', {
-      type: 'password',
-      class: 'input mono',
-      style: { flex: '1', minWidth: '0' },
-      value: draft.password,
-      placeholder: draft.isCreate ? '请输入宽带拨号密码' : '留空保持原有密码不变',
-      disabled,
-      onInput: () => { draft.password = passIn.value; },
-    });
-    const toggleBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-sm',
-        style: { flex: 'none' },
-        disabled,
-        onClick: () => {
-          showPass = !showPass;
-          passIn.setAttribute('type', showPass ? 'text' : 'password');
-          toggleBtn.textContent = showPass ? '隐藏' : '显示';
-        },
-      },
-      '显示'
-    );
-    const svcIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.service,
-      placeholder: '可选，通常留空',
-      disabled,
-      onInput: () => { draft.service = svcIn.value.trim(); },
-    });
-    box.appendChild(
-      h(
-        'div',
-        { class: 'form-grid' },
-        renderField('宽带账号 (PAP/CHAP)', userIn),
-        renderField(
-          '宽带密码',
-          h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, passIn, toggleBtn),
-          draft.isCreate ? '' : '为保护凭据安全，仅在需要修改时填写'
-        ),
-        renderField('服务名 / AC 名称', svcIn)
-      )
-    );
-  } else if (draft.proto === 'dhcp') {
-    const hostIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: draft.hostname,
-      placeholder: '留空使用路由器主机名',
-      disabled,
-      onInput: () => { draft.hostname = hostIn.value.trim(); },
-    });
-    box.appendChild(renderField('向 DHCP 服务器发送的主机名', hostIn));
-    box.appendChild(
-      renderSwitchRow(
-        '使用默认网关',
-        '自动将上级分配的网关加入默认路由表',
-        draft.defaultroute,
-        (v) => { draft.defaultroute = v; },
-        disabled
-      )
-    );
-  } else if (draft.proto === 'dhcpv6') {
-    const reqAddrSel = h(
-      'select',
-      {
-        class: 'select',
-        disabled,
-        onChange: () => { draft.reqaddress = reqAddrSel.value; },
-      },
-      ...[
-        ['try', '尝试获取 (try)'],
-        ['force', '强制获取 (force)'],
-        ['none', '仅请求前缀 (none)'],
-      ].map(([val, lbl]) => h('option', { value: val, selected: draft.reqaddress === val }, lbl))
-    );
-    const reqPrefSel = h(
-      'select',
-      {
-        class: 'select',
-        disabled,
-        onChange: () => { draft.reqprefix = reqPrefSel.value; },
-      },
-      ...[
-        ['auto', '自动协商 (auto)'],
-        ['56', '/56 前缀'],
-        ['60', '/60 前缀'],
-        ['64', '/64 前缀'],
-        ['no', '不请求前缀 (no)'],
-      ].map(([val, lbl]) => h('option', { value: val, selected: draft.reqprefix === val }, lbl))
-    );
-    box.appendChild(
-      h(
-        'div',
-        { class: 'form-grid' },
-        renderField('请求 IPv6 地址方式', reqAddrSel),
-        renderField('请求 IPv6-PD 前缀长度', reqPrefSel)
-      )
-    );
-  } else {
-    box.appendChild(
-      renderAlert('info', '未配置三层协议', '该接口仅绑定底层网络设备，不分配 IPv4/IPv6 地址，常用于纯桥接或抓包通道。')
-    );
-  }
-
   return box;
 }
 
-function validateInterfaceDraft(draft, existingNames) {
-  if (draft.isCreate) {
-    if (!draft.name) return '请输入接口名称';
-    if (!IFACE_NAME_RE.test(draft.name)) return '接口名称仅支持字母开头，包含字母、数字或下划线（最长 15 字符）';
-    if (existingNames.includes(draft.name.toLowerCase())) return `接口 “${draft.name}” 已存在，请更换名称`;
+function mkDraft(iface, isCreate) {
+  if (isCreate) {
+    return { isCreate: true, name: '', proto: 'dhcp', device: '', ipaddr: '', netmask: '255.255.255.0', gateway: '', ip6assign: '', username: '', password: '', service: '', ac: '', ipv6: '1', keepalive: '', pppd_options: '', hostname: '', defaultroute: true, reqaddress: 'try', reqprefix: 'auto', auto: true, disabled: false, mtu: '', metric: '', macaddr: '', dns: '', peerdns: true, zone: 'wan' };
   }
-  if (draft.proto === 'static') {
-    if (!draft.ipaddr || !IPV4_RE.test(draft.ipaddr)) return '静态地址模式必须填写有效的 IPv4 地址';
-    if (draft.netmask && !IPV4_RE.test(draft.netmask)) return '子网掩码格式无效，例如 255.255.255.0';
-    if (draft.gateway && !IPV4_RE.test(draft.gateway)) return '网关 IPv4 地址格式无效';
+  return {
+    isCreate: false, name: iface.name, proto: iface.proto || 'none', device: iface.config_device || iface.device || '',
+    ipaddr: iface.ipaddr || '', netmask: iface.netmask || (iface.proto === 'static' ? '255.255.255.0' : ''), gateway: iface.gateway || '',
+    ip6assign: iface.ip6assign != null ? String(iface.ip6assign) : (iface.name === 'lan' ? '60' : ''),
+    username: iface.username || '', password: '', service: iface.service || '', ac: iface.ac || '',
+    ipv6: iface.ipv6 === false || iface.ipv6 === '0' || iface.ipv6 === 0 ? '0' : iface.ipv6 === true || iface.ipv6 === '1' || iface.ipv6 === 1 ? '1' : 'auto',
+    keepalive: iface.keepalive || '', pppd_options: iface.pppd_options || '', hostname: iface.hostname || '',
+    defaultroute: iface.defaultroute !== false && iface.defaultroute !== '0',
+    reqaddress: iface.reqaddress || 'try', reqprefix: iface.reqprefix || 'auto',
+    auto: iface.auto !== false && iface.auto !== '0', disabled: iface.disabled === true || iface.disabled === '1',
+    mtu: iface.mtu != null ? String(iface.mtu) : '', metric: iface.metric != null ? String(iface.metric) : '',
+    macaddr: iface.macaddr || '', dns: parseList(iface.dns).join(' '), peerdns: iface.peerdns !== false && iface.peerdns !== '0', zone: inferZone(iface),
+  };
+}
+
+function renderProtoFields(d, dis) {
+  const box = h('div', { class: 'stack', style: { gap: '12px' } });
+  if (d.proto === 'static') {
+    box.appendChild(h('div', { class: 'form-grid' },
+      mkField('IPv4 地址', mkIn(d.ipaddr, '如 192.168.100.1', dis, (v) => { d.ipaddr = v.trim(); })),
+      mkField('IPv4 子网掩码', mkIn(d.netmask, '255.255.255.0', dis, (v) => { d.netmask = v.trim(); })),
+      mkField('IPv4 网关', mkIn(d.gateway, '可选，LAN 口通常留空', dis, (v) => { d.gateway = v.trim(); })),
+      mkField('IPv6 分配长度', mkIn(d.ip6assign, '如 60', dis, (v) => { d.ip6assign = v.trim(); }))));
+  } else if (d.proto === 'pppoe') {
+    let show = false;
+    const passIn = h('input', { type: 'password', class: 'input mono', style: { flex: '1', minWidth: '0' }, value: d.password, placeholder: d.isCreate ? '请输入宽带密码' : '留空保持原密码不变', disabled: dis, onInput: () => { d.password = passIn.value; } });
+    const tog = h('button', { type: 'button', class: 'btn btn-sm', style: { flex: 'none' }, disabled: dis, onClick: () => { show = !show; passIn.setAttribute('type', show ? 'text' : 'password'); tog.textContent = show ? '隐藏' : '显示'; } }, '显示');
+    box.appendChild(h('div', { class: 'form-grid' },
+      mkField('宽带账号 (PAP/CHAP)', mkIn(d.username, '请输入宽带拨号账号', dis, (v) => { d.username = v.trim(); })),
+      mkField('宽带密码', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, passIn, tog), d.isCreate ? '' : '仅需修改密码时填写'),
+      mkField('服务名 (Service Name)', mkIn(d.service, '可选，通常留空', dis, (v) => { d.service = v.trim(); })),
+      mkField('接入集中器 (AC Name)', mkIn(d.ac, '可选，指定 BRAS 名称', dis, (v) => { d.ac = v.trim(); })),
+      mkField('IPv6 前缀获取', mkSel(PPPOE_V6, d.ipv6 || 'auto', dis, (v) => { d.ipv6 = v; })),
+      mkField('LCP 保活 (keepalive)', mkIn(d.keepalive, '如 6 30', dis, (v) => { d.keepalive = v.trim(); }), '格式「次数 间隔秒」'),
+      mkField('PPPoE 扩展选项 (pppd_options)', mkIn(d.pppd_options, '可选，如 mru 1492', dis, (v) => { d.pppd_options = v.trim(); }))));
+    box.appendChild(mkSw('使用默认网关', '拨号成功后自动加入默认路由表', d.defaultroute, (v) => { d.defaultroute = v; }, dis));
+  } else if (d.proto === 'dhcp') {
+    box.appendChild(mkField('请求主机名', mkIn(d.hostname, '留空使用路由器主机名', dis, (v) => { d.hostname = v.trim(); })));
+    box.appendChild(mkSw('使用默认网关', '自动将上级分配的网关加入默认路由表', d.defaultroute, (v) => { d.defaultroute = v; }, dis));
+  } else if (d.proto === 'dhcpv6') {
+    box.appendChild(h('div', { class: 'form-grid' },
+      mkField('请求 IPv6 地址方式', mkSel([['try', '尝试获取 (try)'], ['force', '强制获取 (force)'], ['none', '仅请求前缀 (none)']], d.reqaddress, dis, (v) => { d.reqaddress = v; })),
+      mkField('请求 IPv6-PD 前缀长度', mkSel([['auto', '自动协商 (auto)'], ['56', '/56 前缀'], ['60', '/60 前缀'], ['64', '/64 前缀'], ['no', '不请求前缀 (no)']], d.reqprefix, dis, (v) => { d.reqprefix = v; }))));
+  } else {
+    box.appendChild(renderAlert('info', '未配置三层协议', '仅绑定底层网络设备，常用于纯桥接或抓包通道。'));
   }
-  if (draft.proto === 'pppoe' && !draft.username) {
-    return 'PPPoE 拨号必须填写宽带账号';
+  return box;
+}
+
+function validateDraft(d, existing) {
+  if (d.isCreate) {
+    if (!d.name) return '请输入接口名称';
+    if (!NAME_RE.test(d.name)) return '接口名仅支持字母开头，包含字母/数字/下划线（≤15 字符）';
+    if (existing.includes(d.name.toLowerCase())) return `接口 “${d.name}” 已存在`;
   }
-  if (draft.mtu !== '' && draft.mtu !== null && draft.mtu !== undefined) {
-    const mtuNum = Number(draft.mtu);
-    if (!Number.isInteger(mtuNum) || mtuNum < 576 || mtuNum > 9000) {
-      return 'MTU 必须为 576 到 9000 之间的整数';
-    }
+  if (d.proto === 'static') {
+    if (!d.ipaddr || !IPV4_RE.test(d.ipaddr)) return '静态模式必须填写有效的 IPv4 地址';
+    if (d.netmask && !IPV4_RE.test(d.netmask)) return '子网掩码格式无效';
+    if (d.gateway && !IPV4_RE.test(d.gateway)) return '网关 IPv4 地址无效';
   }
-  if (draft.metric !== '' && draft.metric !== null && draft.metric !== undefined) {
-    const mNum = Number(draft.metric);
-    if (!Number.isInteger(mNum) || mNum < 0 || mNum > 65535) {
-      return '路由跃点数必须为 0 到 65535 之间的整数';
-    }
-  }
-  if (draft.macaddr && !MAC_RE.test(draft.macaddr)) {
-    return '自定义 MAC 地址格式无效，请使用 AA:BB:CC:11:22:33 格式';
-  }
+  if (d.proto === 'pppoe' && !d.username) return 'PPPoE 拨号必须填写宽带账号';
+  if (d.proto === 'pppoe' && d.keepalive && !KA_RE.test(d.keepalive)) return 'LCP 保活格式无效（如 "6 30"）';
+  if (d.mtu !== '' && !inRange(d.mtu, 576, 9000)) return 'MTU 须为 576–9000 整数';
+  if (d.metric !== '' && !inRange(d.metric, 0, 65535)) return '跃点数须为 0–65535 整数';
+  if (d.macaddr && !MAC_RE.test(d.macaddr)) return '自定义 MAC 格式应为 AA:BB:CC:11:22:33';
   return null;
 }
 
-function buildInterfacePayload(action, draft) {
-  const payload = {
-    action,
-    name: draft.name,
-    proto: draft.proto,
-    device: draft.device,
-    auto: Boolean(draft.auto),
-    disabled: Boolean(draft.disabled),
-    zone: draft.zone,
-    peerdns: Boolean(draft.peerdns),
-    macaddr: draft.macaddr || '',
-    dns: parseListField(draft.dns).join(' '),
+function buildPayload(action, d) {
+  const p = {
+    action, name: d.name, proto: d.proto, device: d.device,
+    auto: Boolean(d.auto), disabled: Boolean(d.disabled), zone: d.zone, peerdns: Boolean(d.peerdns),
+    macaddr: d.macaddr || '', dns: parseList(d.dns),
+    mtu: d.mtu !== '' && d.mtu != null ? Number(d.mtu) : '',
+    metric: d.metric !== '' && d.metric != null ? Number(d.metric) : '',
   };
-  if (draft.mtu !== '' && draft.mtu !== null && draft.mtu !== undefined) {
-    payload.mtu = Number(draft.mtu);
-  }
-  if (draft.metric !== '' && draft.metric !== null && draft.metric !== undefined) {
-    payload.metric = Number(draft.metric);
-  }
-  if (draft.proto === 'static') {
-    payload.ipaddr = draft.ipaddr;
-    payload.netmask = draft.netmask || '255.255.255.0';
-    payload.gateway = draft.gateway || '';
-    if (draft.ip6assign) payload.ip6assign = draft.ip6assign;
-  } else if (draft.proto === 'pppoe') {
-    payload.username = draft.username;
-    if (draft.password) payload.password = draft.password;
-    if (draft.service) payload.service = draft.service;
-  } else if (draft.proto === 'dhcp') {
-    if (draft.hostname) payload.hostname = draft.hostname;
-    payload.defaultroute = Boolean(draft.defaultroute);
-  } else if (draft.proto === 'dhcpv6') {
-    payload.reqaddress = draft.reqaddress || 'try';
-    payload.reqprefix = draft.reqprefix || 'auto';
-  }
-  return payload;
+  if (d.proto === 'static') Object.assign(p, { ipaddr: d.ipaddr, netmask: d.netmask || '255.255.255.0', gateway: d.gateway || '', ip6assign: d.ip6assign || '' });
+  else if (d.proto === 'pppoe') {
+    Object.assign(p, { username: d.username, service: d.service || '', ac: d.ac || '', ipv6: d.ipv6 || 'auto', keepalive: d.keepalive || '', pppd_options: d.pppd_options || '', defaultroute: Boolean(d.defaultroute) });
+    if (d.password) p.password = d.password;
+  } else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', defaultroute: Boolean(d.defaultroute) });
+  else if (d.proto === 'dhcpv6') Object.assign(p, { reqaddress: d.reqaddress || 'try', reqprefix: d.reqprefix || 'auto' });
+  return p;
 }
 
-function openEditInterfaceModal(ctx, iface, data, devices, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const draft = {
-    isCreate: false,
-    name: iface.name,
-    proto: iface.proto || 'none',
-    device: iface.config_device || iface.device || '',
-    ipaddr: iface.ipaddr || '',
-    netmask: iface.netmask || (iface.proto === 'static' ? '255.255.255.0' : ''),
-    gateway: iface.gateway || '',
-    ip6assign: iface.ip6assign != null ? String(iface.ip6assign) : (iface.name === 'lan' ? '60' : ''),
-    username: iface.username || '',
-    password: '',
-    service: iface.service || '',
-    hostname: iface.hostname || '',
-    defaultroute: iface.defaultroute !== false && iface.defaultroute !== '0',
-    reqaddress: iface.reqaddress || 'try',
-    reqprefix: iface.reqprefix || 'auto',
-    auto: iface.auto !== false && iface.auto !== '0',
-    disabled: iface.disabled === true || iface.disabled === '1',
-    mtu: iface.mtu != null ? String(iface.mtu) : '',
-    metric: iface.metric != null ? String(iface.metric) : '',
-    macaddr: iface.macaddr || '',
-    dns: parseListField(iface.dns).join(' '),
-    peerdns: iface.peerdns !== false && iface.peerdns !== '0',
-    zone: inferZone(iface),
-  };
+function devOptionsOf(devices, ifaces, cur) {
+  const s = new Set([...devices.map((d) => d.name), ...FALLBACK_PORTS, '@wan']);
+  for (const i of ifaces || []) { if (i.config_device) s.add(i.config_device); if (i.device) s.add(i.device); }
+  if (cur) s.add(cur);
+  return [...s].filter((x) => x && x !== 'lo');
+}
 
-  let modalTab = 'general';
-  const deviceOptions = collectDeviceOptions(devices, data.interfaces, draft.device);
+function openEditModal(ctx, iface, data, devices, onReload) {
+  const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false);
+  const devOpts = devOptionsOf(devices, data.interfaces, d.device);
+  let tab = 'general';
+  const tabBar = h('div', { class: 'modal-tabs' }), errHost = h('div', null), bodyHost = h('div', { class: 'stack', style: { gap: '14px' } });
+  const tabs = [['general', '常规设置'], ['advanced', '高级设置'], ['firewall', '防火墙设置']];
 
-  const root = h('div', { class: 'stack', style: { gap: '14px' } });
-  const tabBar = h('div', { class: 'modal-tabs' });
-  const bodyHost = h('div', { class: 'stack', style: { gap: '14px' } });
-  const errHost = h('div', null);
-  root.appendChild(tabBar);
-  root.appendChild(errHost);
-  root.appendChild(bodyHost);
-
-  const tabs = [
-    { id: 'general', label: '常规设置' },
-    { id: 'advanced', label: '高级设置' },
-    { id: 'firewall', label: '防火墙设置' },
-  ];
-
-  function drawModalTabs() {
+  const drawTabs = () => {
     clearEl(tabBar);
-    for (const t of tabs) {
-      tabBar.appendChild(
-        h(
-          'button',
-          {
-            type: 'button',
-            class: `scenario-pill ${modalTab === t.id ? 'active' : ''}`.trim(),
-            onClick: () => {
-              modalTab = t.id;
-              drawModalTabs();
-              drawModalBody();
-            },
-          },
-          t.label
-        )
-      );
-    }
-  }
-
-  function drawModalBody() {
+    for (const [id, lbl] of tabs) tabBar.appendChild(h('button', { type: 'button', class: `scenario-pill ${tab === id ? 'active' : ''}`.trim(), onClick: () => { tab = id; drawTabs(); drawBody(); } }, lbl));
+  };
+  const drawBody = () => {
     clearEl(bodyHost);
-    if (modalTab === 'general') {
-      const protoBox = h('div', null);
-      const redrawProto = () => {
-        clearEl(protoBox);
-        protoBox.appendChild(renderProtoFields(draft, isReplay));
-      };
-      const protoSel = h(
-        'select',
-        {
-          class: 'select',
-          disabled: isReplay,
-          onChange: () => {
-            draft.proto = protoSel.value;
-            if (draft.proto === 'static' && !draft.netmask) draft.netmask = '255.255.255.0';
-            redrawProto();
-          },
-        },
-        ...PROTO_OPTIONS.map((opt) => h('option', { value: opt.value, selected: draft.proto === opt.value }, opt.label))
-      );
-
-      bodyHost.appendChild(
-        h(
-          'div',
-          { class: 'form-grid' },
-          renderField('协议', protoSel),
-          renderField('绑定设备', renderDevicePicker(deviceOptions, draft.device, (v) => { draft.device = v; }, isReplay))
-        )
-      );
-      redrawProto();
-      bodyHost.appendChild(protoBox);
-      bodyHost.appendChild(
-        renderSwitchRow(
-          '开机自动运行',
-          '路由器启动后自动拉起此网络接口',
-          draft.auto,
-          (v) => { draft.auto = v; },
-          isReplay
-        )
-      );
-    } else if (modalTab === 'advanced') {
-      const mtuIn = h('input', {
-        type: 'number',
-        class: 'input mono',
-        min: '576',
-        max: '9000',
-        value: draft.mtu,
-        placeholder: draft.proto === 'pppoe' ? '默认 1492' : '默认 1500',
-        disabled: isReplay,
-        onInput: () => { draft.mtu = mtuIn.value.trim(); },
-      });
-      const metricIn = h('input', {
-        type: 'number',
-        class: 'input mono',
-        min: '0',
-        max: '65535',
-        value: draft.metric,
-        placeholder: '默认 0（数值越小优先级越高）',
-        disabled: isReplay,
-        onInput: () => { draft.metric = metricIn.value.trim(); },
-      });
-      const macIn = h('input', {
-        type: 'text',
-        class: 'input mono',
-        value: draft.macaddr,
-        placeholder: '留空使用设备出厂 MAC',
-        disabled: isReplay,
-        onInput: () => { draft.macaddr = macIn.value.trim().toUpperCase(); },
-      });
-      const dnsIn = h('input', {
-        type: 'text',
-        class: 'input mono',
-        value: draft.dns,
-        placeholder: '多个 DNS 以空格分隔，例如 223.5.5.5 119.29.29.29',
-        disabled: isReplay,
-        onInput: () => { draft.dns = dnsIn.value; },
-      });
-
-      bodyHost.appendChild(
-        h(
-          'div',
-          { class: 'form-grid' },
-          renderField('覆盖 MTU', mtuIn, '建议 576 ~ 9000 字节'),
-          renderField('使用网关跃点 (Metric)', metricIn, '用于多线路由优先级排序'),
-          renderField('自定义 MAC 地址', macIn, '格式 AA:BB:CC:11:22:33'),
-          renderField('自定义 DNS 服务器', dnsIn, '留空则沿用系统或上级分配')
-        )
-      );
-      bodyHost.appendChild(
-        renderSwitchRow(
-          '使用对端通告的 DNS',
-          '关闭后仅使用上方自定义的 DNS 服务器',
-          draft.peerdns,
-          (v) => { draft.peerdns = v; },
-          isReplay
-        )
-      );
-      bodyHost.appendChild(
-        renderSwitchRow(
-          '停用此接口',
-          '勾选后接口将保持关闭状态，直到重新启用',
-          draft.disabled,
-          (v) => { draft.disabled = v; },
-          isReplay
-        )
-      );
+    if (tab === 'general') {
+      const pBox = h('div', null);
+      const drawP = () => { clearEl(pBox); pBox.appendChild(renderProtoFields(d, dis)); };
+      bodyHost.appendChild(h('div', { class: 'form-grid' },
+        mkField('协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; if (v === 'static' && !d.netmask) d.netmask = '255.255.255.0'; drawP(); })),
+        mkField('绑定设备', mkDevicePicker(devOpts, d.device, (v) => { d.device = v; }, dis))));
+      drawP();
+      bodyHost.appendChild(pBox);
+      bodyHost.appendChild(mkSw('开机自动运行', '路由器启动后自动拉起此接口', d.auto, (v) => { d.auto = v; }, dis));
+    } else if (tab === 'advanced') {
+      bodyHost.appendChild(h('div', { class: 'form-grid' },
+        mkField('覆盖 MTU', mkIn(d.mtu, d.proto === 'pppoe' ? '默认 1492' : '默认 1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: '576', max: '9000' }), '576–9000，留空删除'),
+        mkField('使用网关跃点 (Metric)', mkIn(d.metric, '默认 0', dis, (v) => { d.metric = v.trim(); }, { type: 'number', min: '0', max: '65535' }), '留空删除自定义跃点'),
+        mkField('自定义 MAC 地址', mkIn(d.macaddr, '留空用出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }), 'AA:BB:CC:11:22:33'),
+        mkField('自定义 DNS 服务器', mkIn(d.dns, '空格分隔，如 223.5.5.5 119.29.29.29', dis, (v) => { d.dns = v; }), '留空清除自定义 DNS')));
+      bodyHost.appendChild(mkSw('使用对端通告的 DNS', '关闭后仅使用上方自定义 DNS', d.peerdns, (v) => { d.peerdns = v; }, dis));
+      bodyHost.appendChild(mkSw('停用此接口', '勾选后接口保持关闭状态', d.disabled, (v) => { d.disabled = v; }, dis));
     } else {
-      bodyHost.appendChild(
-        renderAlert('info', '防火墙区域归属', '接口加入防火墙区域后，将自动继承对应区域的入站、出站及转发安全策略。')
-      );
-      bodyHost.appendChild(renderZoneSelector(draft.zone, (z) => { draft.zone = z; }, isReplay));
+      bodyHost.appendChild(renderAlert('info', '防火墙区域归属', '加入防火墙区域后自动继承对应入站/出站/转发策略。'));
+      bodyHost.appendChild(mkZonePicker(d.zone, (z) => { d.zone = z; }, dis));
     }
+  };
+  drawTabs(); drawBody();
+
+  ctx.store.openModal(`编辑接口 · ${iface.name.toUpperCase()}`, h('div', { class: 'stack', style: { gap: '14px' } }, tabBar, errHost, bodyHost),
+    mkActionFoot(ctx, {
+      label: '保存并应用', busyLabel: '保存中…', dis, errHost, errTitle: '保存接口失败',
+      run: async () => {
+        const ve = validateDraft(d, []);
+        if (ve) { errHost.appendChild(renderAlert('warn', '参数校验未通过', ve)); return false; }
+        await ctx.api.post('/api/v2/wan/interfaces', buildPayload('save', d));
+        ctx.store.closeModal(); ctx.store.toast(`接口 ${d.name.toUpperCase()} 配置已保存并应用`, 'ok'); await onReload();
+      },
+    }));
+}
+
+function openCreateModal(ctx, data, devices, onReload) {
+  const dis = ctx.api.isReplayMode(), d = mkDraft(null, true);
+  const existing = (data.interfaces || []).map((i) => String(i.name || '').toLowerCase());
+  const errHost = h('div', null), pBox = h('div', null);
+  const drawP = () => { clearEl(pBox); pBox.appendChild(renderProtoFields(d, dis)); };
+  drawP();
+  const root = h('div', { class: 'stack', style: { gap: '14px' } }, errHost,
+    h('div', { class: 'form-grid' },
+      mkField('新接口名称', mkIn('', '如 wan2、iptv、guest', dis, (v) => { d.name = v.trim(); }), '英文/数字/下划线'),
+      mkField('接口协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; drawP(); })),
+      mkField('绑定设备', mkDevicePicker(devOptionsOf(devices, data.interfaces, ''), d.device, (v) => { d.device = v; }, dis)),
+      mkField('分配防火墙区域', mkSel(ZONES.map((z) => [z.id, z.title]), d.zone, dis, (v) => { d.zone = v; }))),
+    pBox, mkSw('开机自动运行', '创建后自动拉起并随系统启动', d.auto, (v) => { d.auto = v; }, dis));
+  ctx.store.openModal('添加新接口', root, mkActionFoot(ctx, {
+    label: '创建接口', busyLabel: '创建中…', cls: 'btn', style: { background: 'var(--green)', borderColor: 'var(--green)', color: '#fff', fontWeight: '600' },
+    dis, errHost, errTitle: '创建接口失败',
+    run: async () => {
+      const ve = validateDraft(d, existing);
+      if (ve) { errHost.appendChild(renderAlert('warn', '无法创建接口', ve)); return false; }
+      await ctx.api.post('/api/v2/wan/interfaces', buildPayload('create', d));
+      ctx.store.closeModal(); ctx.store.toast(`新接口 ${d.name.toUpperCase()} 已创建`, 'ok'); await onReload();
+    },
+  }));
+}
+
+function openDeleteModal(ctx, iface, onReload) {
+  const dis = ctx.api.isReplayMode(), crit = iface.name === 'lan' || iface.name === 'wan', errHost = h('div', null);
+  ctx.store.openModal(`删除接口 · ${iface.name.toUpperCase()}`, h('div', { class: 'stack', style: { gap: '12px' } }, errHost,
+    renderAlert('danger', `确认删除接口 “${iface.name.toUpperCase()}”？`, crit ? '该接口为核心接口，删除可能导致断网或失联。' : '删除后将移除配置并重载网络服务。'),
+    h('dl', { class: 'kv-list' }, h('dt', null, '接口名'), h('dd', { class: 'mono' }, iface.name), h('dt', null, '协议'), h('dd', null, PROTO_LBL[iface.proto] || iface.proto || '无'), h('dt', null, '设备'), h('dd', { class: 'mono' }, iface.config_device || iface.device || '--'))),
+    mkActionFoot(ctx, {
+      label: '确认删除', busyLabel: '删除中…', cls: 'btn btn-danger', dis, errHost, errTitle: '删除接口失败',
+      run: async () => {
+        await ctx.api.post('/api/v2/wan/interfaces', { action: 'delete', name: iface.name });
+        ctx.store.closeModal(); ctx.store.toast(`接口 ${iface.name.toUpperCase()} 已删除`, 'ok'); await onReload();
+      },
+    }));
+}
+
+function openConfigDeviceModal(ctx, dev, allDevices, onReload) {
+  const dis = ctx.api.isReplayMode(), isBr = dev.type === 'bridge' || dev.name.startsWith('br-');
+  const selPorts = new Set(dev.ports || []);
+  const cands = [...new Set([...allDevices.filter((x) => x.type !== 'bridge' && !x.name.startsWith('br-') && !x.name.startsWith('pppoe-')).map((x) => x.name), ...allDevices.flatMap((x) => x.ports || []), ...FALLBACK_PORTS, ...selPorts])];
+  const d = { mtu: dev.mtu != null ? String(dev.mtu) : '', macaddr: dev.macaddr || '', igmp_snooping: Boolean(dev.igmp_snooping), bridge_empty: Boolean(dev.bridge_empty), vlan_filtering: Boolean(dev.vlan_filtering), ipv6: dev.ipv6 !== false, extra: '' };
+  const errHost = h('div', null), root = h('div', { class: 'stack', style: { gap: '14px' } }, errHost);
+  if (isBr) {
+    root.appendChild(mkField('网桥成员端口', h('div', { style: S_GRID(108, '8px') }, ...cands.map((p) => {
+      const cb = h('input', { type: 'checkbox', checked: selPorts.has(p), disabled: dis, onChange: () => (cb.checked ? selPorts.add(p) : selPorts.delete(p)) });
+      return h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 10px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--soft)', fontSize: '13px', fontWeight: '600' } }, cb, h('span', { class: 'mono' }, p));
+    })), '勾选加入此网桥的端口'));
+    root.appendChild(mkField('附加成员端口', mkIn('', '可选，空格分隔如 eth1.10', dis, (v) => { d.extra = v; })));
   }
-
-  drawModalTabs();
-  drawModalBody();
-
-  const saveBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-primary',
-      disabled: isReplay,
-      onClick: async () => {
-        clearEl(errHost);
-        const errMsg = validateInterfaceDraft(draft, []);
-        if (errMsg) {
-          errHost.appendChild(renderAlert('warn', '参数校验未通过', errMsg));
-          return;
-        }
-        saveBtn.disabled = true;
-        saveBtn.textContent = '保存中…';
-        try {
-          await ctx.api.post('/api/v2/wan/interfaces', buildInterfacePayload('save', draft));
-          ctx.store.closeModal();
-          ctx.store.toast(`接口 ${draft.name.toUpperCase()} 配置已保存并应用`, 'ok');
-          await onReload();
-        } catch (err) {
-          errHost.appendChild(renderErrorBox('保存接口失败', err));
-          saveBtn.disabled = isReplay;
-          saveBtn.textContent = '保存并应用';
-        }
-      },
+  root.appendChild(h('div', { class: 'form-grid' },
+    mkField('MTU', mkIn(d.mtu, '默认 1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: '576', max: '9000' }), '576–9000'),
+    mkField('自定义 MAC', mkIn(d.macaddr, dev.mac ? `当前 ${dev.mac}` : '留空用出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
+  if (isBr) {
+    root.appendChild(mkSw('启用 IGMP 组播监听', '优化 IPTV 与组播流转发', d.igmp_snooping, (v) => { d.igmp_snooping = v; }, dis));
+    root.appendChild(mkSw('启用网桥 VLAN 过滤', '开启 802.1Q VLAN 过滤', d.vlan_filtering, (v) => { d.vlan_filtering = v; }, dis));
+    root.appendChild(mkSw('允许空网桥启动', '无成员口时仍保持在线', d.bridge_empty, (v) => { d.bridge_empty = v; }, dis));
+  }
+  root.appendChild(mkSw('启用 IPv6', '在此设备上启用 IPv6', d.ipv6, (v) => { d.ipv6 = v; }, dis));
+  ctx.store.openModal(`配置设备 · ${dev.name}`, root, mkActionFoot(ctx, {
+    label: '保存设备配置', busyLabel: '保存中…', dis, errHost, errTitle: '保存设备失败',
+    run: async () => {
+      if (d.mtu !== '' && !inRange(d.mtu, 576, 9000)) { errHost.appendChild(renderAlert('warn', '参数无效', 'MTU 须为 576–9000 整数')); return false; }
+      if (d.macaddr && !MAC_RE.test(d.macaddr)) { errHost.appendChild(renderAlert('warn', '参数无效', 'MAC 格式应为 AA:BB:CC:11:22:33')); return false; }
+      const payload = { action: 'save_device', name: dev.name, type: devTypeNorm(dev.type, dev.name, isBr), macaddr: d.macaddr, ipv6: Boolean(d.ipv6) };
+      if (dev.section) payload.section = dev.section;
+      if (d.mtu !== '') payload.mtu = Number(d.mtu);
+      if (isBr) Object.assign(payload, { ports: [...new Set([...selPorts, ...parseList(d.extra)])], igmp_snooping: Boolean(d.igmp_snooping), bridge_empty: Boolean(d.bridge_empty), vlan_filtering: Boolean(d.vlan_filtering) });
+      await ctx.api.post('/api/v2/wan/interfaces', payload);
+      ctx.store.closeModal(); ctx.store.toast(`设备 ${dev.name} 配置已保存`, 'ok'); await onReload();
     },
-    '保存并应用'
-  );
-
-  const footer = h(
-    'div',
-    { class: 'row' },
-    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-    saveBtn
-  );
-
-  ctx.store.openModal(`编辑接口 · ${iface.name.toUpperCase()}`, root, footer);
+  }));
 }
 
-function openCreateInterfaceModal(ctx, data, devices, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const existingNames = (data.interfaces || []).map((i) => String(i.name || '').toLowerCase());
-  const draft = {
-    isCreate: true,
-    name: '',
-    proto: 'dhcp',
-    device: '',
-    ipaddr: '',
-    netmask: '255.255.255.0',
-    gateway: '',
-    ip6assign: '',
-    username: '',
-    password: '',
-    service: '',
-    hostname: '',
-    defaultroute: true,
-    reqaddress: 'try',
-    reqprefix: 'auto',
-    auto: true,
-    disabled: false,
-    mtu: '',
-    metric: '',
-    macaddr: '',
-    dns: '',
-    peerdns: true,
-    zone: 'wan',
-  };
-
-  const deviceOptions = collectDeviceOptions(devices, data.interfaces, '');
-  const root = h('div', { class: 'stack', style: { gap: '14px' } });
-  const errHost = h('div', null);
-  const protoBox = h('div', null);
-
-  const redrawProto = () => {
-    clearEl(protoBox);
-    protoBox.appendChild(renderProtoFields(draft, isReplay));
-  };
-
-  const nameIn = h('input', {
-    type: 'text',
-    class: 'input mono',
-    placeholder: '例如 wan2、iptv、guest',
-    disabled: isReplay,
-    onInput: () => { draft.name = nameIn.value.trim(); },
-  });
-
-  const protoSel = h(
-    'select',
-    {
-      class: 'select',
-      disabled: isReplay,
-      onChange: () => {
-        draft.proto = protoSel.value;
-        redrawProto();
-      },
-    },
-    ...PROTO_OPTIONS.map((opt) => h('option', { value: opt.value, selected: draft.proto === opt.value }, opt.label))
-  );
-
-  const zoneSel = h(
-    'select',
-    {
-      class: 'select',
-      disabled: isReplay,
-      onChange: () => { draft.zone = zoneSel.value; },
-    },
-    ...FIREWALL_ZONES.map((z) => h('option', { value: z.id, selected: draft.zone === z.id }, z.title))
-  );
-
-  root.appendChild(errHost);
-  root.appendChild(
-    h(
-      'div',
-      { class: 'form-grid' },
-      renderField('新接口名称', nameIn, '仅支持英文、数字和下划线'),
-      renderField('接口协议', protoSel),
-      renderField('绑定设备', renderDevicePicker(deviceOptions, draft.device, (v) => { draft.device = v; }, isReplay)),
-      renderField('分配防火墙区域', zoneSel)
-    )
-  );
-  redrawProto();
-  root.appendChild(protoBox);
-  root.appendChild(
-    renderSwitchRow(
-      '开机自动运行',
-      '创建完成后自动拉起并随系统启动',
-      draft.auto,
-      (v) => { draft.auto = v; },
-      isReplay
-    )
-  );
-
-  const createBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn',
-      style: { background: 'var(--green)', borderColor: 'var(--green)', color: '#fff', fontWeight: '600' },
-      disabled: isReplay,
-      onClick: async () => {
-        clearEl(errHost);
-        const errMsg = validateInterfaceDraft(draft, existingNames);
-        if (errMsg) {
-          errHost.appendChild(renderAlert('warn', '无法创建接口', errMsg));
-          return;
-        }
-        createBtn.disabled = true;
-        createBtn.textContent = '创建中…';
-        try {
-          await ctx.api.post('/api/v2/wan/interfaces', buildInterfacePayload('create', draft));
-          ctx.store.closeModal();
-          ctx.store.toast(`新接口 ${draft.name.toUpperCase()} 已创建并生效`, 'ok');
-          await onReload();
-        } catch (err) {
-          errHost.appendChild(renderErrorBox('创建接口失败', err));
-          createBtn.disabled = isReplay;
-          createBtn.textContent = '创建接口';
-        }
-      },
-    },
-    '创建接口'
-  );
-
-  const footer = h(
-    'div',
-    { class: 'row' },
-    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-    createBtn
-  );
-
-  ctx.store.openModal('添加新接口', root, footer);
+function renderPortStrip(ports, devMap) {
+  return h('div', { class: 'iface-port-strip', style: { justifyContent: 'flex-start', gap: '6px', marginBottom: '0' } }, ...ports.map((p) => {
+    const pd = devMap.get(p), up = pd ? (pd.carrier === true || String(pd.operstate || '').toLowerCase() === 'up') : false;
+    return h('span', { class: `iface-mini-port ${up ? 'up' : ''}`.trim(), style: { fontSize: '12px', padding: '3px 8px', borderRadius: '7px' }, title: p }, fmtPort(p));
+  }));
 }
 
-function openDeleteInterfaceModal(ctx, iface, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const isCritical = iface.name === 'lan' || iface.name === 'wan';
-  const errHost = h('div', null);
+function renderInterfaceCard(ctx, iface, data, devices, devMap, onReload) {
+  const dis = ctx.api.isReplayMode(), up = isUp(iface);
+  const disabledFlag = iface.disabled === true || iface.disabled === '1', pendingFlag = iface.pending === true || iface.pending === '1';
+  const errs = parseErrors(iface.errors), z = inferZone(iface), zm = zoneMeta(z);
+  const protoLow = String(iface.proto || '').toLowerCase(), isPppoe = protoLow === 'pppoe';
+  const bp = parseList(iface.bridge_ports).length ? parseList(iface.bridge_ports) : (devMap.get(iface.config_device || iface.device)?.ports || []);
+  const devLbl = iface.device || iface.config_device || iface.name;
+  const cfgLbl = iface.config_device && iface.config_device !== devLbl ? iface.config_device : '';
 
-  const body = h(
-    'div',
-    { class: 'stack', style: { gap: '12px' } },
-    errHost,
-    renderAlert(
-      'danger',
-      `确认删除接口 “${iface.name.toUpperCase()}”？`,
-      isCritical
-        ? '该接口属于核心网络接口，删除后可能导致管理后台断开或宽带外网中断，请务必确认后再操作。'
-        : '删除后将从网络配置中移除此接口并立即重载网络服务，操作不可撤销。'
-    ),
-    h(
-      'dl',
-      { class: 'kv-list' },
-      h('dt', null, '接口名称'),
-      h('dd', { class: 'mono' }, iface.name),
-      h('dt', null, '当前协议'),
-      h('dd', null, PROTO_LABELS[iface.proto] || iface.proto || '不配置协议'),
-      h('dt', null, '绑定设备'),
-      h('dd', { class: 'mono' }, iface.config_device || iface.device || '--')
-    )
-  );
+  const stText = disabledFlag ? '已停用' : up ? '已连接' : errs.length ? (isPppoe ? '拨号异常' : '连接异常') : pendingFlag ? (isPppoe ? '拨号中…' : '连接中…') : '未连接';
+  const stTone = disabledFlag ? 'warn' : up ? 'ok' : errs.length ? 'danger' : pendingFlag ? 'info' : 'muted';
+  const upPill = iface.uptime != null && Number(iface.uptime) > 0 ? `运行 ${fmtDuration(iface.uptime)}` : up ? '运行中' : pendingFlag ? (isPppoe ? '正在拨号' : '启动中') : '未启动';
 
-  const delBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-danger',
-      disabled: isReplay,
-      onClick: async () => {
-        clearEl(errHost);
-        delBtn.disabled = true;
-        delBtn.textContent = '删除中…';
-        try {
-          await ctx.api.post('/api/v2/wan/interfaces', { action: 'delete', name: iface.name });
-          ctx.store.closeModal();
-          ctx.store.toast(`接口 ${iface.name.toUpperCase()} 已删除`, 'ok');
-          await onReload();
-        } catch (err) {
-          errHost.appendChild(renderErrorBox('删除接口失败', err));
-          delBtn.disabled = isReplay;
-          delBtn.textContent = '确认删除';
-        }
-      },
-    },
-    '确认删除'
-  );
+  let busy = false, cardEl = null;
+  const priAct = isPppoe ? 'redial' : 'restart';
+  const restartBtn = h('button', { type: 'button', class: 'btn btn-sm', disabled: dis }, isPppoe ? '重拨' : '重启');
+  const togAct = up && !disabledFlag ? 'stop' : 'start';
+  const toggleBtn = h('button', { type: 'button', class: 'btn btn-sm', disabled: dis }, togAct === 'stop' ? '停止' : '启动');
 
-  const footer = h(
-    'div',
-    { class: 'row' },
-    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-    delBtn
-  );
-
-  ctx.store.openModal(`删除接口 · ${iface.name.toUpperCase()}`, body, footer);
-}
-
-function openStopLanConfirmModal(ctx, iface, runAction) {
-  const body = renderAlert(
-    'warn',
-    `确认停止核心接口 “${iface.name.toUpperCase()}”？`,
-    '停止局域网主接口可能导致当前浏览器与路由器的管理连接立即中断。'
-  );
-  const confirmBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-danger',
-      onClick: async () => {
-        ctx.store.closeModal();
-        await runAction('stop');
-      },
-    },
-    '确认停止'
-  );
-  const footer = h(
-    'div',
-    { class: 'row' },
-    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-    confirmBtn
-  );
-  ctx.store.openModal('高风险操作确认', body, footer);
-}
-
-function openConfigureDeviceModal(ctx, dev, allDevices, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const isBridge = dev.type === 'bridge' || dev.name.startsWith('br-');
-  const selectedPorts = new Set(dev.ports || []);
-  const portCandidates = collectPortCandidates(allDevices, [...selectedPorts]);
-
-  const draft = {
-    mtu: dev.mtu != null ? String(dev.mtu) : '',
-    macaddr: dev.macaddr || '',
-    igmp_snooping: Boolean(dev.igmp_snooping),
-    bridge_empty: Boolean(dev.bridge_empty),
-    vlan_filtering: Boolean(dev.vlan_filtering),
-    ipv6: dev.ipv6 !== false,
-    extraPorts: '',
-  };
-
-  const root = h('div', { class: 'stack', style: { gap: '14px' } });
-  const errHost = h('div', null);
-  root.appendChild(errHost);
-
-  if (isBridge) {
-    const portGrid = h('div', {
-      style: {
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 108px), 1fr))',
-        gap: '8px',
-      },
-    });
-    for (const port of portCandidates) {
-      const cb = h('input', {
-        type: 'checkbox',
-        checked: selectedPorts.has(port),
-        disabled: isReplay,
-        onChange: () => {
-          if (cb.checked) selectedPorts.add(port);
-          else selectedPorts.delete(port);
-        },
-      });
-      portGrid.appendChild(
-        h(
-          'label',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '8px 10px',
-              borderRadius: '10px',
-              border: '1px solid var(--border)',
-              background: 'var(--soft)',
-              cursor: isReplay ? 'not-allowed' : 'pointer',
-              fontSize: '13px',
-              fontWeight: '600',
-            },
-          },
-          cb,
-          h('span', { class: 'mono' }, port)
-        )
-      );
+  async function pollAfter(act, prevIp, prevUp) {
+    let last = null;
+    for (const ms of [1200, 2000, 2400, 3000]) {
+      await new Promise((r) => setTimeout(r, ms));
+      if (cardEl && cardEl.isConnected === false) return;
+      try { last = await ctx.api.get('/api/v2/wan/interfaces'); } catch { continue; }
+      const cur = (last?.interfaces || []).find((x) => x?.name === iface.name);
+      if (!cur) continue;
+      const cUp = isUp(cur), cErr = parseErrors(cur.errors);
+      if (cErr.length && !cUp) { ctx.store.toast(`接口 ${iface.name.toUpperCase()} ${act === 'redial' ? '拨号' : '连接'}异常：${cErr[0].text}`, 'danger'); await onReload(last); return; }
+      if (cUp && ((cur.ipaddr && cur.ipaddr !== prevIp) || (cur.uptime != null && prevUp > 0 && Number(cur.uptime) < prevUp) || (!up && cUp))) {
+        ctx.store.toast(`接口 ${iface.name.toUpperCase()} ${act === 'redial' ? '重拨成功' : '重启成功'}${cur.ipaddr ? ` · IP ${cur.ipaddr}` : ''}`, 'ok');
+        await onReload(last); return;
+      }
     }
-    const extraIn = h('input', {
-      type: 'text',
-      class: 'input mono',
-      value: '',
-      placeholder: '可选：补充其他接口名（以空格分隔，例如 eth1.10）',
-      disabled: isReplay,
-      onInput: () => { draft.extraPorts = extraIn.value; },
-    });
-    root.appendChild(renderField('网桥成员端口', portGrid, '勾选加入此网桥的物理或逻辑端口'));
-    root.appendChild(renderField('附加成员端口', extraIn));
+    const cur = (last?.interfaces || []).find((x) => x?.name === iface.name);
+    ctx.store.toast(cur?.pending && !isUp(cur) ? `接口 ${iface.name.toUpperCase()} 仍在拨号协商中，可查看「拨号日志」` : `接口 ${iface.name.toUpperCase()} 状态已刷新`, 'info');
+    await onReload(last);
   }
 
-  const mtuIn = h('input', {
-    type: 'number',
-    class: 'input mono',
-    min: '576',
-    max: '9000',
-    value: draft.mtu,
-    placeholder: '默认 1500',
-    disabled: isReplay,
-    onInput: () => { draft.mtu = mtuIn.value.trim(); },
-  });
-  const macIn = h('input', {
-    type: 'text',
-    class: 'input mono',
-    value: draft.macaddr,
-    placeholder: dev.mac ? `当前 ${dev.mac}（留空保持不变）` : '留空使用出厂 MAC',
-    disabled: isReplay,
-    onInput: () => { draft.macaddr = macIn.value.trim().toUpperCase(); },
-  });
-
-  root.appendChild(
-    h(
-      'div',
-      { class: 'form-grid' },
-      renderField('MTU（最大传输单元）', mtuIn, '范围 576 ~ 9000'),
-      renderField('自定义 MAC 地址', macIn, '格式 AA:BB:CC:11:22:33')
-    )
-  );
-
-  if (isBridge) {
-    root.appendChild(
-      renderSwitchRow(
-        '启用 IGMP 组播监听',
-        '优化 IPTV 与局域网组播流转发，减少无线广播风暴',
-        draft.igmp_snooping,
-        (v) => { draft.igmp_snooping = v; },
-        isReplay
-      )
-    );
-    root.appendChild(
-      renderSwitchRow(
-        '启用网桥 VLAN 过滤',
-        '开启 802.1Q 硬件/网桥 VLAN 隔离过滤能力',
-        draft.vlan_filtering,
-        (v) => { draft.vlan_filtering = v; },
-        isReplay
-      )
-    );
-    root.appendChild(
-      renderSwitchRow(
-        '允许空网桥启动',
-        '当网桥下暂无活跃成员端口时仍保持网桥在线',
-        draft.bridge_empty,
-        (v) => { draft.bridge_empty = v; },
-        isReplay
-      )
-    );
-  }
-
-  root.appendChild(
-    renderSwitchRow(
-      '启用 IPv6',
-      '在此网络设备上启用 IPv6 协议栈支持',
-      draft.ipv6,
-      (v) => { draft.ipv6 = v; },
-      isReplay
-    )
-  );
-
-  const saveBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-primary',
-      disabled: isReplay,
-      onClick: async () => {
-        clearEl(errHost);
-        if (draft.mtu !== '') {
-          const mtuNum = Number(draft.mtu);
-          if (!Number.isInteger(mtuNum) || mtuNum < 576 || mtuNum > 9000) {
-            errHost.appendChild(renderAlert('warn', '参数无效', 'MTU 必须为 576 到 9000 之间的整数'));
-            return;
-          }
-        }
-        if (draft.macaddr && !MAC_RE.test(draft.macaddr)) {
-          errHost.appendChild(renderAlert('warn', '参数无效', 'MAC 地址格式应为 AA:BB:CC:11:22:33'));
-          return;
-        }
-        const finalPorts = [...selectedPorts];
-        for (const p of parseListField(draft.extraPorts)) {
-          if (!finalPorts.includes(p)) finalPorts.push(p);
-        }
-        const payload = {
-          action: 'save_device',
-          name: dev.name,
-          type: normalizeDeviceType(dev.type, dev.name, isBridge),
-          macaddr: draft.macaddr,
-          ipv6: Boolean(draft.ipv6),
-        };
-        if (dev.section) payload.section = dev.section;
-        if (draft.mtu !== '') payload.mtu = Number(draft.mtu);
-        if (isBridge) {
-          payload.ports = finalPorts;
-          payload.igmp_snooping = Boolean(draft.igmp_snooping);
-          payload.bridge_empty = Boolean(draft.bridge_empty);
-          payload.vlan_filtering = Boolean(draft.vlan_filtering);
-        }
-
-        saveBtn.disabled = true;
-        saveBtn.textContent = '保存中…';
-        try {
-          await ctx.api.post('/api/v2/wan/interfaces', payload);
-          ctx.store.closeModal();
-          ctx.store.toast(`设备 ${dev.name} 配置已保存并应用`, 'ok');
-          await onReload();
-        } catch (err) {
-          errHost.appendChild(renderErrorBox('保存设备配置失败', err));
-          saveBtn.disabled = isReplay;
-          saveBtn.textContent = '保存设备配置';
-        }
-      },
-    },
-    '保存设备配置'
-  );
-
-  const footer = h(
-    'div',
-    { class: 'row' },
-    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-    saveBtn
-  );
-
-  ctx.store.openModal(`配置设备 · ${dev.name}`, root, footer);
-}
-
-function renderInfoSubPanel(title, rightTag, ...children) {
-  return h(
-    'div',
-    {
-      style: {
-        background: 'var(--soft)',
-        border: '1px solid var(--line)',
-        borderRadius: '12px',
-        padding: '13px 15px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '10px',
-        minWidth: '0',
-      },
-    },
-    h(
-      'div',
-      {
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '8px',
-        },
-      },
-      h('span', { style: { fontSize: '12px', fontWeight: '650', color: 'var(--muted)', letterSpacing: '0.02em' } }, title),
-      rightTag || null
-    ),
-    ...children
-  );
-}
-
-function renderKvItem(label, valueNode) {
-  return h(
-    'div',
-    { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: '0' } },
-    h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, label),
-    valueNode
-  );
-}
-
-function renderTrafficMiniTile(direction, arrow, colorVar, bytesVal, packetsVal) {
-  return h(
-    'div',
-    {
-      style: {
-        background: 'var(--paper)',
-        border: '1px solid var(--line)',
-        borderRadius: '10px',
-        padding: '11px 13px',
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'center',
-        gap: '4px',
-        minWidth: '0',
-      },
-    },
-    h(
-      'div',
-      { style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12.5px', fontWeight: '620', color: colorVar } },
-      h('span', null, arrow),
-      h('span', null, direction)
-    ),
-    h(
-      'div',
-      {
-        class: 'mono',
-        style: {
-          fontSize: '18px',
-          fontWeight: '700',
-          color: 'var(--ink)',
-          letterSpacing: '-0.02em',
-          lineHeight: '1.25',
-          fontVariantNumeric: 'tabular-nums',
-        },
-      },
-      fmtBytes(bytesVal)
-    ),
-    h(
-      'div',
-      {
-        class: 'mono',
-        style: {
-          fontSize: '12px',
-          color: 'var(--muted)',
-          fontVariantNumeric: 'tabular-nums',
-        },
-      },
-      fmtPacketBadge(packetsVal)
-    )
-  );
-}
-
-function renderInterfaceCard(ctx, iface, data, devices, deviceMap, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const up = isInterfaceUp(iface);
-  const disabledFlag = iface.disabled === true || iface.disabled === '1';
-  const zone = inferZone(iface);
-  const accent = zoneAccentColor(zone);
-  const bridgePorts = resolveBridgePortsForIface(iface, deviceMap);
-  const devLabel = iface.device || iface.config_device || iface.name;
-  const cfgLabel = iface.config_device && iface.config_device !== devLabel ? iface.config_device : '';
-
-  const protoName = PROTO_LABELS[iface.proto] || iface.proto || '不配置协议';
-  const statusText = disabledFlag ? '已停用' : up ? '已连接' : '未连接';
-  const statusTone = disabledFlag ? 'warn' : up ? 'ok' : 'muted';
-  const hasUptime = iface.uptime != null && Number(iface.uptime) > 0;
-  const uptimePillText = hasUptime ? `运行 ${fmtDuration(iface.uptime)}` : (up ? '运行中' : '未启动');
-
-  // Action buttons (top right of card header)
-  let busy = false;
-  const restartBtn = h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay }, '重启');
-  const toggleAction = up && !disabledFlag ? 'stop' : 'start';
-  const toggleLabel = toggleAction === 'stop' ? '停止' : '启动';
-  const toggleBtn = h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay }, toggleLabel);
-  const editBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-sm btn-primary',
-      disabled: isReplay,
-      onClick: () => openEditInterfaceModal(ctx, iface, data, devices, onReload),
-    },
-    '编辑'
-  );
-  const delBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-sm btn-danger',
-      disabled: isReplay,
-      onClick: () => openDeleteInterfaceModal(ctx, iface, onReload),
-    },
-    '删除'
-  );
-
-  async function runStateAction(action) {
-    if (busy || isReplay) return;
+  async function runAct(act) {
+    if (busy || dis) return;
     busy = true;
-    const btn = action === 'restart' ? restartBtn : toggleBtn;
-    const oldText = btn.textContent;
-    restartBtn.disabled = true;
-    toggleBtn.disabled = true;
-    btn.textContent = action === 'restart' ? '重启中…' : action === 'stop' ? '停止中…' : '启动中…';
+    const isPri = act === 'redial' || act === 'restart', btn = isPri ? restartBtn : toggleBtn, old = btn.textContent;
+    restartBtn.disabled = toggleBtn.disabled = true;
+    btn.textContent = act === 'redial' ? '重拨中…' : act === 'restart' ? '重启中…' : act === 'stop' ? '停止中…' : '启动中…';
     try {
-      await ctx.api.post('/api/v2/wan/interfaces', { action, name: iface.name });
-      const verb = action === 'restart' ? '已重启' : action === 'stop' ? '已停止' : '已启动';
-      ctx.store.toast(`接口 ${iface.name.toUpperCase()} ${verb}`, 'ok');
+      const res = await ctx.api.post('/api/v2/wan/interfaces', { action: act, name: iface.name });
+      if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '控制面返回失败');
+      if (isPri && res?.applied_live !== false && cardEl?.isConnected === true) {
+        ctx.store.toast(res?.message || `接口 ${iface.name.toUpperCase()} 已发起${act === 'redial' ? '重拨' : '重启'}，正在等待恢复…`, 'info');
+        await pollAfter(act, iface.ipaddr || '', Number(iface.uptime || 0));
+        return;
+      }
+      ctx.store.toast(res?.message || `接口 ${iface.name.toUpperCase()} ${act === 'redial' ? '已发起重拨' : act === 'restart' ? '已重启' : act === 'stop' ? '已停止' : '已启动'}`, 'ok');
       await onReload();
     } catch (err) {
       ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
-      btn.textContent = oldText;
-      restartBtn.disabled = isReplay;
-      toggleBtn.disabled = isReplay;
-      busy = false;
+      btn.textContent = old; restartBtn.disabled = toggleBtn.disabled = dis; busy = false;
     }
   }
 
-  restartBtn.addEventListener('click', () => runStateAction('restart'));
+  restartBtn.addEventListener('click', () => runAct(priAct));
   toggleBtn.addEventListener('click', () => {
-    if (toggleAction === 'stop' && iface.name === 'lan') {
-      openStopLanConfirmModal(ctx, iface, runStateAction);
-      return null;
+    if (togAct === 'stop' && iface.name === 'lan') {
+      ctx.store.openModal('高风险操作确认', renderAlert('warn', `确认停止核心接口 “${iface.name.toUpperCase()}”？`, '停止局域网主接口可能导致管理连接立即中断。'),
+        h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
+          h('button', { type: 'button', class: 'btn btn-danger', onClick: async () => { ctx.store.closeModal(); await runAct('stop'); } }, '确认停止')));
+      return;
     }
-    return runStateAction(toggleAction);
+    runAct(togAct);
   });
 
-  // Top Header Row: Zone badge + Interface name · Protocol + Status + Uptime | Actions
-  const headerBar = h(
-    'div',
-    {
-      style: {
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '14px',
-        flexWrap: 'wrap',
-        paddingBottom: '12px',
-        borderBottom: '1px solid var(--line)',
-      },
-    },
-    h(
-      'div',
-      { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: '0' } },
-      h(
-        'span',
-        {
-          class: `iface-badge-head ${zoneHeadClass(zone)}`.trim(),
-          style: {
-            borderRadius: '8px',
-            padding: '4px 10px',
-            fontSize: '12px',
-            letterSpacing: '0.02em',
-            lineHeight: '1.3',
-          },
-        },
-        zone ? zone.toUpperCase() : '未指定'
-      ),
-      h(
-        'div',
-        { style: { display: 'flex', alignItems: 'baseline', gap: '7px', flexWrap: 'wrap' } },
-        h('strong', { style: { fontSize: '17px', fontWeight: '700', color: 'var(--ink)', letterSpacing: '-0.02em' } }, iface.name.toUpperCase()),
-        h('span', { style: { fontSize: '14px', fontWeight: '560', color: 'var(--ink-2)' } }, `· ${protoName}`),
-        iface.proto ? h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `(${iface.proto})`) : null
-      ),
-      renderBadge(statusTone, `● ${statusText}`),
-      h(
-        'span',
-        {
-          class: 'mono',
-          style: {
-            padding: '3px 10px',
-            borderRadius: '999px',
-            background: 'var(--soft)',
-            border: '1px solid var(--line)',
-            fontSize: '12.5px',
-            color: 'var(--ink-2)',
-            fontVariantNumeric: 'tabular-nums',
-          },
-        },
-        uptimePillText
-      )
-    ),
-    h('div', { class: 'iface-actions', style: { flexWrap: 'wrap', maxWidth: '100%' } }, restartBtn, toggleBtn, editBtn, delBtn)
-  );
+  const subPanel = (t, tag, ...ch) => h('div', { style: { background: 'var(--soft)', border: '1px solid var(--line)', borderRadius: '12px', padding: '13px 15px', ...S_COL('10px') } },
+    h('div', { class: 'spread', style: { gap: '8px' } }, h('span', { style: { ...S_MUTED12, fontWeight: '650' } }, t), tag || null), ...ch);
+  const kv = (l, v) => h('div', { style: S_COL('3px') }, h('span', { style: S_MUTED12 }, l), v);
+  const pdBadge = (txt) => h('span', { class: 'mono', style: { display: 'inline-block', alignSelf: 'flex-start', padding: '4px 10px', borderRadius: '8px', background: 'var(--hl)', border: '1px solid var(--hl-border)', color: 'var(--blue)', fontSize: '13px', fontWeight: '650', overflowWrap: 'anywhere' } }, txt);
 
-  // Column 1: Address & Routing
-  const protoLower = String(iface.proto || '').toLowerCase();
-  const isV6Primary = protoLower === 'dhcpv6'
-    || (String(iface.name || '').toLowerCase().includes('6') && !['static', 'dhcp', 'pppoe'].includes(protoLower));
-  const ipv4Text = formatIpv4(iface.ipaddr, iface.netmask);
-  const ipv6Text = formatAddrList(iface.ipv6addr);
-  const pdText = formatAddrList(iface.ipv6_pd);
-  const addrItems = [];
-
-  if (isV6Primary) {
-    addrItems.push(
-      renderKvItem(
-        'IPv6 地址',
-        h(
-          'div',
-          {
-            class: 'mono',
-            style: {
-              fontSize: '14.5px',
-              fontWeight: '700',
-              color: ipv6Text ? 'var(--ink)' : 'var(--muted)',
-              overflowWrap: 'anywhere',
-              lineHeight: '1.4',
-            },
-          },
-          ipv6Text || '尚未获取 IPv6 地址'
-        )
-      )
-    );
-    addrItems.push(
-      renderKvItem(
-        'IPv6-PD 前缀委派',
-        pdText
-          ? h(
-              'span',
-              {
-                class: 'mono',
-                style: {
-                  display: 'inline-block',
-                  alignSelf: 'flex-start',
-                  padding: '4px 10px',
-                  borderRadius: '8px',
-                  background: 'var(--hl)',
-                  border: '1px solid var(--hl-border)',
-                  color: 'var(--blue)',
-                  fontSize: '13.5px',
-                  fontWeight: '680',
-                  overflowWrap: 'anywhere',
-                },
-              },
-              pdText
-            )
-          : h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '等待上游分配')
-      )
-    );
-    if (iface.gateway && String(iface.gateway).includes(':')) {
-      addrItems.push(
-        renderKvItem(
-          'IPv6 网关',
-          h('div', { class: 'mono', style: { fontSize: '13px', color: 'var(--ink-2)', overflowWrap: 'anywhere' } }, iface.gateway)
-        )
-      );
-    }
+  const isV6 = protoLow === 'dhcpv6' || (String(iface.name || '').toLowerCase().includes('6') && !['static', 'dhcp', 'pppoe'].includes(protoLow));
+  const v4 = fmtIpv4(iface.ipaddr, iface.netmask), v6 = fmtList(iface.ipv6addr), pd = fmtList(iface.ipv6_pd), addrItems = [];
+  if (isV6) {
+    addrItems.push(kv('IPv6 地址', h('div', { class: 'mono', style: { fontSize: '14px', fontWeight: '700', color: v6 ? 'var(--ink)' : 'var(--muted)', overflowWrap: 'anywhere' } }, v6 || '尚未获取 IPv6 地址')));
+    addrItems.push(kv('IPv6-PD 前缀委派', pd ? pdBadge(pd) : h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '等待上游分配')));
+    if (iface.gateway && String(iface.gateway).includes(':')) addrItems.push(kv('IPv6 网关', h('div', { class: 'mono', style: S_MONO13 }, iface.gateway)));
   } else {
-    addrItems.push(
-      renderKvItem(
-        'IPv4 地址',
-        h(
-          'div',
-          { style: { display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' } },
-          h(
-            'strong',
-            {
-              class: 'mono',
-              style: {
-                fontSize: '15.5px',
-                fontWeight: '700',
-                color: ipv4Text ? 'var(--ink)' : 'var(--muted)',
-                fontVariantNumeric: 'tabular-nums',
-              },
-            },
-            ipv4Text || '--'
-          ),
-          iface.gateway
-            ? h(
-                'span',
-                { style: { fontSize: '12.5px', color: 'var(--muted)' } },
-                '网关 ',
-                h('span', { class: 'mono', style: { color: 'var(--ink-2)', fontWeight: '600' } }, iface.gateway)
-              )
-            : null
-        )
-      )
-    );
-    if (ipv6Text) {
-      addrItems.push(
-        renderKvItem(
-          'IPv6 地址',
-          h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)', overflowWrap: 'anywhere', lineHeight: '1.4' } }, ipv6Text)
-        )
-      );
-    }
-    if (pdText) {
-      addrItems.push(
-        renderKvItem(
-          'IPv6-PD 前缀委派',
-          h(
-            'span',
-            {
-              class: 'mono',
-              style: {
-                display: 'inline-block',
-                alignSelf: 'flex-start',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                background: 'var(--hl)',
-                border: '1px solid var(--hl-border)',
-                color: 'var(--blue)',
-                fontSize: '13px',
-                fontWeight: '650',
-              },
-            },
-            pdText
-          )
-        )
-      );
-    }
+    addrItems.push(kv('IPv4 地址', h('div', { class: 'row', style: { gap: '10px', alignItems: 'baseline' } },
+      h('strong', { class: 'mono', style: { fontSize: '15px', fontWeight: '700', color: v4 ? 'var(--ink)' : 'var(--muted)' } }, v4 || '--'),
+      iface.gateway ? h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '网关 ', h('span', { class: 'mono', style: { color: 'var(--ink-2)', fontWeight: '600' } }, iface.gateway)) : null)));
+    if (v6) addrItems.push(kv('IPv6 地址', h('div', { class: 'mono', style: S_MONO13 }, v6)));
+    if (pd) addrItems.push(kv('IPv6-PD 前缀委派', pdBadge(pd)));
   }
 
-  const addrPanel = renderInfoSubPanel(
-    '地址与路由',
-    renderBadge(zoneBadgeTone(zone), zoneLabel(zone)),
-    ...addrItems
-  );
-
-  // Column 2: Link & Hardware
   const linkItems = [
-    renderKvItem(
-      '物理 / 逻辑设备',
-      h(
-        'div',
-        { style: { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' } },
-        h('strong', { class: 'mono', style: { fontSize: '14px', fontWeight: '700', color: 'var(--ink)' } }, devLabel),
-        cfgLabel ? h('span', { class: 'mono', style: { fontSize: '12.5px', color: 'var(--muted)' } }, `· 底层 ${cfgLabel}`) : null
-      )
-    ),
-    h(
-      'div',
-      { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 145px), 1fr))', gap: '10px' } },
-      renderKvItem(
-        'MAC 地址',
-        h('div', { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)', overflowWrap: 'anywhere' } }, iface.mac ? String(iface.mac).toUpperCase() : '--')
-      ),
-      renderKvItem(
-        'MTU / 跃点',
-        h(
-          'div',
-          { class: 'mono', style: { fontSize: '13.5px', fontWeight: '600', color: 'var(--ink-2)' } },
-          iface.mtu ? String(iface.mtu) : '--',
-          iface.metric != null ? h('span', { style: { color: 'var(--muted)', fontWeight: '500', marginLeft: '6px' } }, `· 跃点 ${iface.metric}`) : null
-        )
-      )
-    ),
+    kv('物理 / 逻辑设备', h('div', { class: 'row', style: { gap: '8px', alignItems: 'baseline' } }, h('strong', { class: 'mono', style: { fontSize: '14px' } }, devLbl), cfgLbl ? h('span', { class: 'mono', style: { fontSize: '12.5px', color: 'var(--muted)' } }, `· 底层 ${cfgLbl}`) : null)),
+    h('div', { style: S_GRID(145, '10px') },
+      kv('MAC 地址', h('div', { class: 'mono', style: S_MONO13 }, iface.mac ? String(iface.mac).toUpperCase() : '--')),
+      kv('MTU / 跃点', h('div', { class: 'mono', style: S_MONO13 }, iface.mtu ? String(iface.mtu) : '--', iface.metric != null ? h('span', { style: { color: 'var(--muted)', fontWeight: '500', marginLeft: '6px' } }, `· 跃点 ${iface.metric}`) : null))),
   ];
+  if (bp.length) linkItems.push(kv(`网桥成员端口 (${bp.length})`, renderPortStrip(bp, devMap)));
 
-  if (bridgePorts.length > 0) {
-    const portStrip = h(
-      'div',
-      { class: 'iface-port-strip', style: { justifyContent: 'flex-start', gap: '6px', marginBottom: '0' } },
-      ...bridgePorts.map((p) => {
-        const pDev = deviceMap.get(p);
-        const pUp = pDev ? (pDev.carrier === true || String(pDev.operstate || '').toLowerCase() === 'up') : false;
-        return h(
-          'span',
-          {
-            class: `iface-mini-port ${pUp ? 'up' : ''}`.trim(),
-            style: { fontSize: '12px', padding: '3px 8px', borderRadius: '7px' },
-            title: p,
-          },
-          formatPortLabel(p)
-        );
-      })
-    );
-    linkItems.push(renderKvItem(`网桥成员端口 (${bridgePorts.length})`, portStrip));
-  }
+  const trafficTile = (dir, arrow, col, bytes, pkts) => h('div', { style: { background: 'var(--paper)', border: '1px solid var(--line)', borderRadius: '10px', padding: '11px 13px', ...S_COL('4px') } },
+    h('div', { style: { fontSize: '12.5px', fontWeight: '620', color: col } }, `${arrow} ${dir}`),
+    h('div', { class: 'mono', style: { fontSize: '18px', fontWeight: '700', lineHeight: '1.25' } }, fmtBytes(bytes)),
+    h('div', { class: 'mono', style: S_MUTED12 }, fmtPkts(pkts)));
 
-  const linkPanel = renderInfoSubPanel(
-    '链路与硬件',
-    bridgePorts.length > 0 ? renderBadge('info', '网桥模式') : null,
-    ...linkItems
-  );
+  const errBanner = errs.length
+    ? renderAlert('danger', isPppoe ? 'PPPoE 拨号报告异常' : '接口状态异常', errs.map((e) => e.text).join(' · '))
+    : pendingFlag && !up ? renderAlert('info', isPppoe ? '正在进行 PPPoE 拨号协商…' : '接口正在启动连接…', '可点击「拨号日志」查看最新协商过程。') : null;
 
-  // Column 3: RX / TX Traffic Stats
-  const trafficPanel = renderInfoSubPanel(
-    '收发流量统计',
-    null,
-    h(
-      'div',
-      {
-        style: {
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 124px), 1fr))',
-          gap: '10px',
-          flex: '1',
-          alignItems: 'stretch',
-        },
-      },
-      renderTrafficMiniTile('接收', '↓', 'var(--blue)', iface.rx_bytes, iface.rx_packets),
-      renderTrafficMiniTile('发送', '↑', 'var(--green)', iface.tx_bytes, iface.tx_packets)
-    )
-  );
-
-  const bodyGrid = h(
-    'div',
-    {
-      class: 'iface-card-grid iface-grid-3',
-      style: {
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
-        gap: '16px',
-        alignItems: 'stretch',
-      },
-    },
-    addrPanel,
-    linkPanel,
-    trafficPanel
-  );
-
-  return h(
-    'section',
-    {
-      class: 'iface-card',
-      style: {
-        borderRadius: '16px',
-        border: '1px solid var(--border)',
-        borderLeft: `4px solid ${accent}`,
-        background: 'var(--paper)',
-        boxShadow: 'var(--shadow)',
-        padding: '16px 18px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '16px',
-        minWidth: '0',
-        maxWidth: '100%',
-        overflow: 'hidden',
-      },
-    },
-    headerBar,
-    bodyGrid
-  );
-}
-
-function renderInterfacesPanel(ctx, data, devices, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const list = (data.interfaces || []).filter((i) => i && i.name !== 'loopback');
-  const deviceMap = new Map(devices.map((d) => [d.name, d]));
-  const upCount = list.filter((i) => isInterfaceUp(i)).length;
-
-  const addBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn',
-      style: { background: 'var(--green)', borderColor: 'var(--green)', color: '#fff', fontWeight: '600' },
-      disabled: isReplay,
-      onClick: () => openCreateInterfaceModal(ctx, data, devices, onReload),
-    },
-    '+ 添加新接口…'
-  );
-
-  const wrap = h('div', { class: 'stack', style: { gap: '14px' } });
-
-  wrap.appendChild(
-    h(
-      'div',
-      { class: 'spread', style: { padding: '2px 2px 0' } },
-      h(
-        'div',
-        { class: 'row', style: { gap: '10px' } },
-        h('h3', { style: { fontSize: '16px', fontWeight: '680', color: 'var(--ink)', letterSpacing: '-0.02em' } }, '逻辑接口总览'),
-        renderBadge(upCount > 0 ? 'ok' : 'muted', `${upCount} / ${list.length} 已连接`),
-        h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, isReplay ? '只读回放模式已锁定写操作' : '修改将自动持久化并重载网络服务')
-      ),
-      addBtn
-    )
-  );
-
-  if (list.length === 0) {
-    wrap.appendChild(
-      renderCard(null, h('div', { class: 'empty-box' }, '暂无网络接口，可点击右上角「+ 添加新接口…」创建。'))
-    );
-  } else {
-    for (const iface of list) {
-      wrap.appendChild(renderInterfaceCard(ctx, iface, data, devices, deviceMap, onReload));
-    }
-  }
-
-  return wrap;
+  cardEl = h('section', {
+    class: 'iface-card',
+    style: { borderRadius: '16px', border: '1px solid var(--border)', borderLeft: `4px solid ${zm.color}`, background: 'var(--paper)', boxShadow: 'var(--shadow)', padding: '16px 18px', ...S_COL('14px'), maxWidth: '100%', overflow: 'hidden' },
+  },
+  h('div', { class: 'spread', style: { paddingBottom: '12px', borderBottom: '1px solid var(--line)', gap: '12px' } },
+    h('div', { class: 'row', style: { gap: '10px', minWidth: '0' } },
+      h('span', { class: `iface-badge-head ${zm.cls}`.trim(), style: { borderRadius: '8px', padding: '4px 10px', fontSize: '12px' } }, z ? z.toUpperCase() : '未指定'),
+      h('strong', { style: { fontSize: '17px', fontWeight: '700' } }, iface.name.toUpperCase()),
+      h('span', { style: { fontSize: '14px', color: 'var(--ink-2)' } }, `· ${PROTO_LBL[iface.proto] || iface.proto || '不配置协议'}`),
+      iface.proto ? h('span', { class: 'mono', style: S_MUTED12 }, `(${iface.proto})`) : null,
+      renderBadge(stTone, `● ${stText}`),
+      h('span', { class: 'mono', style: { padding: '3px 10px', borderRadius: '999px', background: 'var(--soft)', border: '1px solid var(--line)', fontSize: '12.5px', color: 'var(--ink-2)' } }, upPill)),
+    h('div', { class: 'iface-actions', style: { flexWrap: 'wrap', maxWidth: '100%' } },
+      restartBtn, toggleBtn,
+      isPppoe ? h('button', { type: 'button', class: 'btn btn-sm', onClick: () => openDialLogModal(ctx, iface.name) }, '拨号日志') : null,
+      h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: dis, onClick: () => openEditModal(ctx, iface, data, devices, onReload) }, '编辑'),
+      h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: dis, onClick: () => openDeleteModal(ctx, iface, onReload) }, '删除'))),
+  errBanner,
+  h('div', { class: 'iface-card-grid iface-grid-3', style: { ...S_GRID(240, '16px'), alignItems: 'stretch' } },
+    subPanel('地址与路由', renderBadge(zm.tone, z ? `${z.toUpperCase()} 区域` : '未指定区域'), ...addrItems),
+    subPanel('链路与硬件', bp.length ? renderBadge('info', '网桥模式') : null, ...linkItems),
+    subPanel('收发流量统计', null, h('div', { style: { ...S_GRID(124, '10px'), flex: '1' } },
+      trafficTile('接收', '↓', 'var(--blue)', iface.rx_bytes, iface.rx_packets),
+      trafficTile('发送', '↑', 'var(--green)', iface.tx_bytes, iface.tx_packets)))));
+  return cardEl;
 }
 
 function renderDevicesPanel(ctx, devices, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const deviceMap = new Map(devices.map((d) => [d.name, d]));
-
+  const dis = ctx.api.isReplayMode(), devMap = new Map(devices.map((d) => [d.name, d]));
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, '网络设备与网桥', renderBadge('info', `共 ${devices.length} 台设备`)),
-      h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '管理网桥成员端口、VLAN 过滤、IGMP 监听与底层 MTU / MAC')
-    ),
-    renderDataTable(
-      [
-        {
-          key: 'name',
-          label: '设备名称',
-          render: (d) => {
-            const isBridge = d.type === 'bridge' || d.name.startsWith('br-');
-            const strip = isBridge && d.ports.length > 0
-              ? h(
-                  'div',
-                  { class: 'iface-port-strip', style: { justifyContent: 'flex-start', gap: '6px', marginTop: '6px', marginBottom: '0' } },
-                  ...d.ports.map((p) => {
-                    const pDev = deviceMap.get(p);
-                    const pUp = pDev ? (pDev.carrier === true || String(pDev.operstate || '').toLowerCase() === 'up') : false;
-                    return h(
-                      'span',
-                      {
-                        class: `iface-mini-port ${pUp ? 'up' : ''}`.trim(),
-                        style: { fontSize: '12px', padding: '3px 8px', borderRadius: '7px' },
-                      },
-                      formatPortLabel(p)
-                    );
-                  })
-                )
-              : null;
-            const tags = [];
-            if (isBridge && d.igmp_snooping) tags.push(renderBadge('info', 'IGMP 监听'));
-            if (isBridge && d.vlan_filtering) tags.push(renderBadge('warn', 'VLAN 过滤'));
-            return h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-              h('div', { class: 'row', style: { gap: '8px' } }, h('strong', { class: 'mono', style: { fontSize: '14px' } }, d.name), ...tags),
-              strip
-            );
-          },
+    h('div', { class: 'spread', style: { width: '100%' } }, h('h3', null, '网络设备与网桥', renderBadge('info', `共 ${devices.length} 台设备`)), h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '管理网桥成员端口、VLAN 过滤、IGMP 监听与底层 MTU / MAC')),
+    renderDataTable([
+      {
+        key: 'name', label: '设备名称',
+        render: (d) => {
+          const br = d.type === 'bridge' || d.name.startsWith('br-');
+          return h('div', { class: 'stack', style: { gap: '4px' } },
+            h('div', { class: 'row', style: { gap: '8px' } }, h('strong', { class: 'mono', style: { fontSize: '14px' } }, d.name), br && d.igmp_snooping ? renderBadge('info', 'IGMP 监听') : null, br && d.vlan_filtering ? renderBadge('warn', 'VLAN 过滤') : null),
+            br && d.ports.length ? renderPortStrip(d.ports, devMap) : null);
         },
-        {
-          key: 'type',
-          label: '设备类型',
-          render: (d) => {
-            const meta = deviceTypeLabel(d.type, d.name);
-            return renderBadge(meta.tone, meta.label);
-          },
+      },
+      { key: 'type', label: '设备类型', render: (d) => { const m = devTypeMeta(d.type, d.name); return renderBadge(m.tone, m.label); } },
+      { key: 'mac', label: 'MAC 地址', mono: true, render: (d) => (d.mac ? String(d.mac).toUpperCase() : '--') },
+      { key: 'mtu', label: 'MTU', mono: true, render: (d) => (d.mtu != null ? String(d.mtu) : '--') },
+      {
+        key: 'operstate', label: '链路与速率',
+        render: (d) => {
+          const st = String(d.operstate || '').toLowerCase(), u = d.carrier === true || st === 'up', dn = d.carrier === false || st === 'down';
+          return h('div', { class: 'row', style: { gap: '8px' } }, renderBadge(u ? 'ok' : 'muted', u ? '已连接' : dn ? '未连接' : '未采集'), d.speed ? h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: '600' } }, String(d.speed)) : null);
         },
-        {
-          key: 'mac',
-          label: 'MAC 地址',
-          mono: true,
-          render: (d) => (d.mac ? String(d.mac).toUpperCase() : '--'),
-        },
-        {
-          key: 'mtu',
-          label: 'MTU',
-          mono: true,
-          render: (d) => (d.mtu != null ? String(d.mtu) : '--'),
-        },
-        {
-          key: 'operstate',
-          label: '链路与速率',
-          render: (d) => {
-            const st = String(d.operstate || '').toLowerCase();
-            const isUp = d.carrier === true || st === 'up';
-            const isDown = d.carrier === false || st === 'down';
-            const label = isUp ? '已连接' : isDown ? '未连接' : '未采集';
-            return h(
-              'div',
-              { class: 'row', style: { gap: '8px' } },
-              renderBadge(isUp ? 'ok' : 'muted', label),
-              d.speed ? h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: '600', color: 'var(--ink-2)' } }, String(d.speed)) : null
-            );
-          },
-        },
-        {
-          key: 'rx_bytes',
-          label: '收发流量',
-          mono: true,
-          render: (d) => {
-            if (d.rx_bytes == null && d.tx_bytes == null) return h('span', { style: { color: 'var(--muted)' } }, '--');
-            return h(
-              'span',
-              { style: { fontSize: '13px', fontVariantNumeric: 'tabular-nums' } },
-              h('span', { style: { color: 'var(--blue)', fontWeight: '600' } }, `↓ ${fmtBytes(d.rx_bytes)}`),
-              h('span', { style: { color: 'var(--muted)', margin: '0 6px' } }, '/'),
-              h('span', { style: { color: 'var(--green)', fontWeight: '600' } }, `↑ ${fmtBytes(d.tx_bytes)}`)
-            );
-          },
-        },
-        {
-          key: 'actions',
-          label: '操作',
-          align: 'right',
-          render: (d) =>
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn btn-sm btn-primary',
-                disabled: isReplay,
-                onClick: () => openConfigureDeviceModal(ctx, d, devices, onReload),
-              },
-              '配置…'
-            ),
-        },
-      ],
-      devices,
-      '未检测到可配置的网络设备'
-    )
-  );
+      },
+      {
+        key: 'rx_bytes', label: '收发流量', mono: true,
+        render: (d) => (d.rx_bytes == null && d.tx_bytes == null ? '--' : h('span', { style: { fontSize: '13px' } }, h('span', { style: { color: 'var(--blue)', fontWeight: '600' } }, `↓ ${fmtBytes(d.rx_bytes)}`), ' / ', h('span', { style: { color: 'var(--green)', fontWeight: '600' } }, `↑ ${fmtBytes(d.tx_bytes)}`))),
+      },
+      { key: 'actions', label: '操作', align: 'right', render: (d) => h('button', { type: 'button', class: 'btn btn-sm btn-primary', disabled: dis, onClick: () => openConfigDeviceModal(ctx, d, devices, onReload) }, '配置…') },
+    ], devices, '未检测到可配置的网络设备'));
 }
 
 function renderGlobalsPanel(ctx, data, onReload) {
-  const isReplay = ctx.api.isReplayMode();
-  const globals = data.globals || {};
-  const draft = {
-    ula_prefix: globals.ula_prefix || '',
-    packet_steering: String(
-      globals.packet_steering === true
-        ? '1'
-        : globals.packet_steering === false
-          ? '0'
-          : (globals.packet_steering ?? '0')
-    ),
-    steering_flows: globals.steering_flows != null ? String(globals.steering_flows) : '',
-    dhcp_default_duid: globals.dhcp_default_duid || '',
+  const dis = ctx.api.isReplayMode(), g = data.globals || {};
+  const d = {
+    ula_prefix: g.ula_prefix || '',
+    packet_steering: String(g.packet_steering === true ? '1' : g.packet_steering === false ? '0' : (g.packet_steering ?? '0')),
+    steering_flows: g.steering_flows != null ? String(g.steering_flows) : '',
+    dhcp_default_duid: g.dhcp_default_duid || '',
   };
-
   const errHost = h('div', null);
-  const ulaIn = h('input', {
-    type: 'text',
-    class: 'input mono',
-    style: { flex: '1', minWidth: '0' },
-    value: draft.ula_prefix,
-    placeholder: '例如 fd00:1234:5678::/48（留空禁用 ULA）',
-    disabled: isReplay,
-    onInput: () => { draft.ula_prefix = ulaIn.value.trim(); },
-  });
-
-  const genBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-sm',
-      style: { flex: 'none' },
-      disabled: isReplay,
-      onClick: () => {
-        draft.ula_prefix = generateRandomUla();
-        ulaIn.value = draft.ula_prefix;
-      },
+  const ulaIn = mkIn(d.ula_prefix, '如 fd00:1234:5678::/48（留空禁用）', dis, (v) => { d.ula_prefix = v.trim(); }, { style: { flex: '1', minWidth: '0' } });
+  const saveBtn = h('button', {
+    type: 'button', class: 'btn btn-primary', disabled: dis,
+    onClick: async () => {
+      clearEl(errHost);
+      if (d.ula_prefix && !d.ula_prefix.includes(':')) { errHost.appendChild(renderAlert('warn', 'ULA 前缀无效', '请输入合法 IPv6 前缀')); return; }
+      if (d.steering_flows !== '' && !inRange(d.steering_flows, 0, 65536)) { errHost.appendChild(renderAlert('warn', '参数无效', '引导流表容量须为 0–65536 整数')); return; }
+      const p = { action: 'save_globals', ula_prefix: d.ula_prefix, packet_steering: d.packet_steering, dhcp_default_duid: d.dhcp_default_duid };
+      if (d.steering_flows !== '') p.steering_flows = Number(d.steering_flows);
+      saveBtn.disabled = true; saveBtn.textContent = '保存中…';
+      try { await ctx.api.post('/api/v2/wan/interfaces', p); ctx.store.toast('全局网络选项已保存并应用', 'ok'); await onReload(); }
+      catch (err) { errHost.appendChild(renderErrorBox('保存全局网络选项失败', err)); saveBtn.disabled = dis; saveBtn.textContent = '保存全局网络选项'; }
     },
-    '随机生成'
-  );
-
-  const steerSel = h(
-    'select',
-    {
-      class: 'select',
-      disabled: isReplay,
-      onChange: () => { draft.packet_steering = steerSel.value; },
-    },
-    ...[
-      ['0', '禁用 (0)'],
-      ['1', '启用 - 默认多核均衡 (1)'],
-      ['2', '启用 - 全核心数据包引导 (2)'],
-    ].map(([val, lbl]) => h('option', { value: val, selected: draft.packet_steering === val }, lbl))
-  );
-
-  const flowsIn = h('input', {
-    type: 'number',
-    class: 'input mono',
-    min: '0',
-    max: '65536',
-    value: draft.steering_flows,
-    placeholder: '留空或 0 表示自动（推荐 128）',
-    disabled: isReplay,
-    onInput: () => { draft.steering_flows = flowsIn.value.trim(); },
-  });
-
-  const duidIn = h('input', {
-    type: 'text',
-    class: 'input mono',
-    value: draft.dhcp_default_duid,
-    placeholder: '可选，留空由系统自动生成',
-    disabled: isReplay,
-    onInput: () => { draft.dhcp_default_duid = duidIn.value.trim(); },
-  });
-
-  const saveBtn = h(
-    'button',
-    {
-      type: 'button',
-      class: 'btn btn-primary',
-      disabled: isReplay,
-      onClick: async () => {
-        clearEl(errHost);
-        if (draft.ula_prefix && !draft.ula_prefix.includes(':')) {
-          errHost.appendChild(renderAlert('warn', 'ULA 前缀格式无效', '请输入合法的 IPv6 前缀，例如 fd00:1234:5678::/48'));
-          return;
-        }
-        if (draft.steering_flows !== '') {
-          const n = Number(draft.steering_flows);
-          if (!Number.isInteger(n) || n < 0 || n > 65536) {
-            errHost.appendChild(renderAlert('warn', '参数无效', '引导流表容量必须为 0 ~ 65536 之间的整数'));
-            return;
-          }
-        }
-        const payload = {
-          action: 'save_globals',
-          ula_prefix: draft.ula_prefix,
-          packet_steering: draft.packet_steering,
-          dhcp_default_duid: draft.dhcp_default_duid,
-        };
-        if (draft.steering_flows !== '') {
-          payload.steering_flows = Number(draft.steering_flows);
-        }
-
-        saveBtn.disabled = true;
-        saveBtn.textContent = '保存中…';
-        try {
-          await ctx.api.post('/api/v2/wan/interfaces', payload);
-          ctx.store.toast('全局网络选项已保存并应用', 'ok');
-          await onReload();
-        } catch (err) {
-          errHost.appendChild(renderErrorBox('保存全局网络选项失败', err));
-          saveBtn.disabled = isReplay;
-          saveBtn.textContent = '保存全局网络选项';
-        }
-      },
-    },
-    '保存全局网络选项'
-  );
+  }, '保存全局网络选项');
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, '全局网络选项'),
-      renderBadge('info', 'network.globals')
-    ),
-    h(
-      'div',
-      { class: 'stack', style: { gap: '16px' } },
-      errHost,
-      h(
-        'div',
-        { class: 'grid-2', style: { gap: '18px 24px', alignItems: 'start' } },
-        renderField(
-          'IPv6 ULA 前缀',
-          h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, ulaIn, genBtn),
-          '用于局域网设备间的固定内网 IPv6 通信，不依赖运营商公网前缀'
-        ),
-        renderField(
-          '数据包引导 (Packet Steering)',
-          steerSel,
-          '将软件转发数据包分发到多颗 CPU 核心以提升吞吐与降低抖动'
-        ),
-        renderField(
-          '引导流表条目数',
-          flowsIn,
-          '每队列 RPS 流表容量，留空或填 0 使用系统默认值'
-        ),
-        renderField(
-          'DHCPv6 默认 DUID',
-          duidIn,
-          '自定义 DHCPv6 客户端唯一标识符，通常留空即可'
-        )
-      ),
-      renderAlert(
-        'info',
-        '生效说明',
-        '修改全局网络选项后将自动写入网络配置并重载网络服务，通常仅需 1~2 秒即可平滑生效。'
-      )
-    ),
-    h(
-      'div',
-      { class: 'spread' },
-      h('span', null, isReplay ? '只读回放模式下不可保存修改' : '更改将同步生效于内核网络栈'),
-      saveBtn
-    )
-  );
+    h('div', { class: 'spread', style: { width: '100%' } }, h('h3', null, '全局网络选项'), renderBadge('info', 'network.globals')),
+    h('div', { class: 'stack', style: { gap: '16px' } }, errHost,
+      h('div', { class: 'grid-2', style: { gap: '18px 24px', alignItems: 'start' } },
+        mkField('IPv6 ULA 前缀', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, ulaIn, h('button', { type: 'button', class: 'btn btn-sm', style: { flex: 'none' }, disabled: dis, onClick: () => { d.ula_prefix = genUla(); ulaIn.value = d.ula_prefix; } }, '随机生成')), '局域网固定内网 IPv6 前缀'),
+        mkField('数据包引导 (Packet Steering)', mkSel([['0', '禁用 (0)'], ['1', '启用 - 默认多核均衡 (1)'], ['2', '启用 - 全核心引导 (2)']], d.packet_steering, dis, (v) => { d.packet_steering = v; }), '将软件转发分发至多核 CPU'),
+        mkField('引导流表条目数', mkIn(d.steering_flows, '留空或 0 表示自动（推荐 128）', dis, (v) => { d.steering_flows = v.trim(); }, { type: 'number', min: '0', max: '65536' })),
+        mkField('DHCPv6 默认 DUID', mkIn(d.dhcp_default_duid, '可选，留空由系统生成', dis, (v) => { d.dhcp_default_duid = v.trim(); }))),
+      renderAlert('info', '生效说明', '保存后自动写入网络配置并重载网络服务。')),
+    h('div', { class: 'spread' }, h('span', null, dis ? '只读回放不可保存' : '更改将同步生效于内核网络栈'), saveBtn));
+}
+
+function inferWanModeFallback(data) {
+  const list = data?.interfaces || [];
+  const wb = list.find((i) => i?.name === 'wan_bridge' && i.disabled !== true && i.disabled !== '1');
+  const wan = list.find((i) => i?.name === 'wan'), lan = list.find((i) => i?.name === 'lan');
+  const dev = wan?.config_device || wan?.device || 'pon', dot = dev.lastIndexOf('.');
+  const vid = dot > 0 && /^\d+$/.test(dev.slice(dot + 1)) ? Number(dev.slice(dot + 1)) : 0;
+  return {
+    mode: wb ? 'bridge' : 'router', wan_proto: wan?.proto || 'pppoe', wan_device: dev,
+    wan_base_device: vid > 0 ? dev.slice(0, dot) : dev, wan_vlan: vid,
+    wan_username: wan?.username || '', has_wan_password: Boolean(wan?.has_password),
+    bridge_port: wb?.ferro_bridge_port || 'lan1', bridge_vlan_mode: wb?.ferro_bridge_vlan_mode || 'untag',
+    available_ports: BRIDGE_PORTS, lan_ip: lan?.ipaddr || '192.168.10.1',
+  };
+}
+
+function openWanModeModal(ctx, targetMode, wm, onReload) {
+  const dis = ctx.api.isReplayMode(), toBr = targetMode === 'bridge';
+  const ports = Array.isArray(wm.available_ports) && wm.available_ports.length ? wm.available_ports : BRIDGE_PORTS;
+  let bPort = ports.includes(wm.bridge_port) ? wm.bridge_port : ports[0];
+  let bVlan = wm.bridge_vlan_mode === 'passthrough' ? 'passthrough' : 'untag';
+  const lanIp = wm.lan_ip || '192.168.10.1', errHost = h('div', null);
+  const body = h('div', { class: 'stack', style: { gap: '12px' } }, errHost);
+
+  if (toBr) {
+    body.appendChild(renderAlert('info', '安全桥接说明（保留原账号与后台管理）',
+      `原宽带账号、密码与 VLAN 完整保留（仅暂停拨号，随时可一键切回）；其余网口与 Wi-Fi 仍保留 ${lanIp} 管理后台，绝不失联。`));
+    body.appendChild(mkField('桥接出口（接下级主路由 WAN 口）', mkSel(ports.map((p) => [p, portLabel(p)]), bPort, dis, (v) => { bPort = v; })));
+    const vWrap = h('div', { class: 'stack', style: { gap: '8px' } });
+    const drawV = () => {
+      clearEl(vWrap);
+      for (const [id, title, desc] of BRIDGE_VLANS) vWrap.appendChild(mkChoiceCard(bVlan === id, dis, () => { bVlan = id; drawV(); }, null, title, desc, '已选'));
+    };
+    drawV();
+    body.appendChild(mkField('VLAN 处理方式', vWrap));
+  } else {
+    body.appendChild(renderAlert('info', '一键恢复路由拨号模式', `将关闭桥接、把 ${portShort(wm.bridge_port || 'lan1')} 归还内网网桥 (br-lan) 并恢复光猫拨号。`));
+    body.appendChild(h('dl', { class: 'kv-list' },
+      h('dt', null, '保留拨号协议'), h('dd', null, PROTO_LBL[wm.wan_proto] || wm.wan_proto || 'PPPoE 拨号'),
+      h('dt', null, '保留宽带账号'), h('dd', { class: 'mono' }, wm.wan_username || '未填写'),
+      h('dt', null, '宽带密码状态'), h('dd', null, wm.has_wan_password ? '已安全保留原密码' : '未设置'),
+      h('dt', null, '上联设备与 VLAN'), h('dd', { class: 'mono' }, `${wm.wan_device || 'pon'}${Number(wm.wan_vlan) > 0 ? ` (VLAN ${wm.wan_vlan})` : ''}`),
+      h('dt', null, '归还桥接网口'), h('dd', { class: 'mono' }, `${portShort(wm.bridge_port || 'lan1')} → br-lan`)));
+  }
+
+  ctx.store.openModal(toBr ? '切换为光猫桥接模式' : '切回路由拨号模式', body, mkActionFoot(ctx, {
+    label: toBr ? '确认切换为桥接模式' : '确认切回路由拨号', busyLabel: '切换中…', dis, errHost, errTitle: '切换工作模式失败',
+    run: async () => {
+      const res = await ctx.api.post('/api/v2/wan/mode', toBr ? { mode: 'bridge', bridge_port: bPort, bridge_vlan_mode: bVlan } : { mode: 'router' });
+      if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '模式切换失败');
+      ctx.store.closeModal();
+      ctx.store.toast(toBr ? `已切换为光猫桥接模式（${portShort(bPort)}）` : '已切回路由拨号模式并恢复宽带拨号', 'ok');
+      await onReload();
+    },
+  }));
+}
+
+function renderWanModeCard(ctx, wm, onReload) {
+  const dis = ctx.api.isReplayMode(), isBr = wm.mode === 'bridge', lanIp = wm.lan_ip || '192.168.10.1';
+  const upDev = isBr ? (wm.bridge_upstream || (wm.bridge_vlan_mode === 'passthrough' ? (wm.wan_base_device || 'pon') : (wm.wan_device || 'pon'))) : (wm.wan_device || 'pon');
+  const summary = isBr
+    ? `当前：光猫桥接模式 (${upDev} ↔ ${portShort(wm.bridge_port || 'lan1')}) · 其余网口与 Wi-Fi 保留 ${lanIp} 管理后台`
+    : `当前：路由拨号模式 (${wm.wan_device || 'pon'}${wm.wan_username ? ` · 账号 ${wm.wan_username}` : ''})`;
+  const seg = (act) => ({ padding: '7px 14px', borderRadius: '9px', border: '0', fontSize: '13px', fontWeight: act ? '650' : '540', background: act ? 'var(--paper)' : 'transparent', color: act ? 'var(--blue)' : 'var(--ink-2)', boxShadow: act ? 'var(--shadow)' : 'none' });
+
+  return h('section', { class: 'card wan-mode-card', style: { padding: '16px 20px', ...S_COL('10px'), maxWidth: '100%', overflow: 'hidden' } },
+    h('div', { class: 'spread', style: { gap: '12px' } },
+      h('div', { style: S_COL('5px') },
+        h('div', { class: 'row', style: { gap: '8px' } },
+          h('strong', { style: { fontSize: '15.5px', fontWeight: '680' } }, '上网工作模式'),
+          renderBadge(isBr ? 'info' : 'ok', isBr ? '光猫桥接' : '路由拨号'),
+          isBr ? renderBadge('muted', wm.bridge_vlan_mode === 'passthrough' ? '全 VLAN 透传' : '光猫解 VLAN') : null),
+        h('div', { class: 'mono', style: { fontSize: '12.5px', color: 'var(--ink-2)', lineHeight: '1.5', overflowWrap: 'anywhere' } }, summary)),
+      h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', maxWidth: '100%' } },
+        h('div', { role: 'group', 'aria-label': '上网工作模式切换', style: { display: 'inline-flex', flexWrap: 'wrap', gap: '4px', padding: '4px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--border)', maxWidth: '100%' } },
+          h('button', { type: 'button', style: seg(!isBr), disabled: dis && isBr, onClick: () => { if (isBr && !dis) openWanModeModal(ctx, 'router', wm, onReload); } }, '路由拨号模式 (PPPoE)'),
+          h('button', { type: 'button', style: seg(isBr), disabled: dis && !isBr, onClick: () => { if (!isBr && !dis) openWanModeModal(ctx, 'bridge', wm, onReload); } }, '光猫桥接模式 (Bridge)')),
+        isBr ? h('button', { type: 'button', class: 'btn btn-sm', disabled: dis, onClick: () => openWanModeModal(ctx, 'bridge', wm, onReload) }, '调整桥接口') : null)));
 }
 
 export async function renderInterfacesTab(ctx) {
-  const wrap = h('div', { class: 'stack' });
-  const isReplay = ctx.api.isReplayMode();
+  const wrap = h('div', { class: 'stack' }), dis = ctx.api.isReplayMode();
+  let data = null, wanMode = null;
 
-  let data = null;
-
-  async function loadAndRender() {
+  async function loadAndRender(prefetched = null) {
     clearEl(wrap);
-    try {
-      data = await ctx.api.get('/api/v2/wan/interfaces');
-    } catch (err) {
-      wrap.appendChild(renderErrorBox('无法获取网络接口信息', err));
-      return;
+    if (prefetched) {
+      data = prefetched;
+      if (!wanMode) wanMode = inferWanModeFallback(data);
+    } else {
+      const [ifRes, modeRes] = await Promise.allSettled([ctx.api.get('/api/v2/wan/interfaces'), ctx.api.get('/api/v2/wan/mode')]);
+      if (ifRes.status === 'rejected') { wrap.appendChild(renderErrorBox('无法获取网络接口信息', ifRes.reason)); return; }
+      data = ifRes.value;
+      wanMode = modeRes.status === 'fulfilled' && modeRes.value?.mode ? modeRes.value : inferWanModeFallback(data);
     }
-
-    const devices = normalizeDevices(data);
+    const devices = normalizeDevices(data), devMap = new Map(devices.map((d) => [d.name, d]));
     const ifaces = (data.interfaces || []).filter((i) => i && i.name !== 'loopback');
+    const upCnt = ifaces.filter(isUp).length;
 
-    const topBar = h(
-      'div',
-      { class: 'spread' },
-      h(
-        'div',
-        { class: 'scenario-pills', role: 'tablist', 'aria-label': '网络接口视图切换' },
-        ...SUB_TABS.map((tab) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              role: 'tab',
-              class: `scenario-pill ${activeSubTab === tab.id ? 'active' : ''}`.trim(),
-              'aria-selected': activeSubTab === tab.id ? 'true' : 'false',
-              onClick: () => {
-                if (activeSubTab === tab.id) return;
-                activeSubTab = tab.id;
-                renderActiveBody();
-              },
-            },
-            tab.label
-          )
-        )
-      ),
-      h(
-        'div',
-        { class: 'row' },
-        isReplay ? renderBadge('info', '只读回放') : null,
+    const tabBtns = SUB_TABS.map(([id, label]) => h('button', {
+      type: 'button', role: 'tab', class: `scenario-pill ${activeSubTab === id ? 'active' : ''}`.trim(), 'aria-selected': activeSubTab === id ? 'true' : 'false',
+      onClick: () => { if (activeSubTab !== id) { activeSubTab = id; drawBody(); } },
+    }, label));
+
+    const topBar = h('div', { class: 'spread' },
+      h('div', { class: 'scenario-pills', role: 'tablist', 'aria-label': '网络接口视图切换' }, ...tabBtns),
+      h('div', { class: 'row' },
+        dis ? renderBadge('info', '只读回放') : null,
         renderBadge('muted', `接口 ${ifaces.length} · 设备 ${devices.length}`),
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm',
-            onClick: () => loadAndRender(),
-          },
-          '刷新'
-        )
-      )
-    );
+        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => openDialLogModal(ctx) }, '拨号日志'),
+        h('button', { type: 'button', class: 'btn btn-sm', onClick: () => loadAndRender() }, '刷新')));
 
-    const bodySlot = h('div', { class: 'stack' });
-
-    function renderActiveBody() {
-      const tabButtons = topBar.firstChild?.children || [];
-      for (let i = 0; i < SUB_TABS.length; i += 1) {
-        const btn = tabButtons[i];
-        if (!btn) continue;
-        const isAct = SUB_TABS[i].id === activeSubTab;
-        btn.className = `scenario-pill ${isAct ? 'active' : ''}`.trim();
-        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-      }
-      clearEl(bodySlot);
+    const slot = h('div', { class: 'stack' });
+    const drawBody = () => {
+      SUB_TABS.forEach(([id], idx) => {
+        const act = id === activeSubTab;
+        tabBtns[idx].className = `scenario-pill ${act ? 'active' : ''}`.trim();
+        tabBtns[idx].setAttribute('aria-selected', act ? 'true' : 'false');
+      });
+      clearEl(slot);
       if (activeSubTab === 'interfaces') {
-        bodySlot.appendChild(renderInterfacesPanel(ctx, data, devices, loadAndRender));
-      } else if (activeSubTab === 'devices') {
-        bodySlot.appendChild(renderDevicesPanel(ctx, devices, loadAndRender));
-      } else {
-        bodySlot.appendChild(renderGlobalsPanel(ctx, data, loadAndRender));
-      }
-    }
+        const listWrap = h('div', { class: 'stack', style: { gap: '14px' } },
+          h('div', { class: 'spread', style: { padding: '2px 2px 0' } },
+            h('div', { class: 'row', style: { gap: '10px' } },
+              h('h3', { style: { fontSize: '16px', fontWeight: '680' } }, '逻辑接口总览'),
+              renderBadge(upCnt > 0 ? 'ok' : 'muted', `${upCnt} / ${ifaces.length} 已连接`),
+              h('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, dis ? '只读回放已锁定写操作' : '修改将自动持久化并重载网络服务')),
+            h('button', { type: 'button', class: 'btn', style: { background: 'var(--green)', borderColor: 'var(--green)', color: '#fff', fontWeight: '600' }, disabled: dis, onClick: () => openCreateModal(ctx, data, devices, loadAndRender) }, '+ 添加新接口…')));
+        if (!ifaces.length) listWrap.appendChild(renderCard(null, h('div', { class: 'empty-box' }, '暂无网络接口，可点击右上角「+ 添加新接口…」创建。')));
+        else for (const i of ifaces) listWrap.appendChild(renderInterfaceCard(ctx, i, data, devices, devMap, loadAndRender));
+        slot.appendChild(listWrap);
+      } else if (activeSubTab === 'devices') slot.appendChild(renderDevicesPanel(ctx, devices, loadAndRender));
+      else slot.appendChild(renderGlobalsPanel(ctx, data, loadAndRender));
+    };
 
+    wrap.appendChild(renderWanModeCard(ctx, wanMode, () => loadAndRender()));
     wrap.appendChild(topBar);
-    wrap.appendChild(bodySlot);
-    renderActiveBody();
+    wrap.appendChild(slot);
+    drawBody();
   }
 
   await loadAndRender();

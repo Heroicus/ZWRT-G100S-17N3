@@ -69,7 +69,16 @@ const fl = (l, ...k) => dv('field', h('label', null, l), ...k);
 const inEl = (a, fn) => { const e = h('input', { class: 'input', ...a, onInput: () => fn(e.value) }); return e; };
 const bdg = (k) => { const m = STM[k]; return B(m ? m[0] : 'muted', m ? m[1] : NA); };
 const pName = (id) => (MODES.find((m) => m[0] === id)?.[1] || MODES[0][1]).replace('（推荐）', '');
-const isO5 = (s) => /^O5/i.test(String(s || ''));
+const PON_MODES = { '10gepon_sym': '10G-EPON 对称', '10gepon_asym': '10G-EPON 非对称', epon: 'EPON', xgspon: 'XGS-PON', xgpon: 'XG-PON', gpon: 'GPON' };
+const ponModeLbl = (m) => {
+  const k = String(m || '').trim().toLowerCase().replace(/-/g, '');
+  return PON_MODES[k] || (m ? String(m).toUpperCase() : '');
+};
+const isPonOnline = (s, c = {}) => Boolean(
+  c.pon_online === true || c.service_ready === true || c.pon_service_ready === true ||
+  String(c.pon_auth_status || c.auth_status || '').toLowerCase() === 'authenticated' ||
+  /^O5\b|(?:EPON_)?LINK_UP|REGISTERED|AUTHENTICATED/i.test(String(s || ''))
+);
 const markDone = () => {
   try { localStorage.setItem('ferro_setup_done', '1'); } catch (_) {}
   try { window.dispatchEvent(new CustomEvent('ferro:setup-done')); } catch (_) {}
@@ -109,8 +118,10 @@ function heroBadges(c = {}) {
   const rx = numF(c.pon_rx_dbm, 1);
   const stB = (k, v, ok, no, nt) => B(v === true ? 'ok' : v === false ? nt : 'muted', v === true ? ok : v === false ? no : `${k}:${NA}`);
   const mlo = c.wifi_mlo_active === true ? B('ok', 'MLO 已激活') : c.wifi_mlo === true && c.wifi_mlo_active === false ? B('warn', 'MLO 待激活') : stB('MLO', c.wifi_mlo ?? c.wifi_mlo_active, 'MLO 已开', 'MLO 未开启', 'warn');
+  const pm = ponModeLbl(c.pon_mode);
+  const pOk = isPonOnline(c.pon_o_state, c);
   return [
-    c.pon_o_state ? B(isO5(c.pon_o_state) ? 'ok' : 'warn', `光口 ${c.pon_o_state}${rx ? ` ${rx}dBm` : ''}`) : B('muted', `光口:${NA}`),
+    c.pon_o_state ? B(pOk ? 'ok' : 'warn', `${pm || '光口'} ${c.pon_o_state}${rx ? ` ${rx}dBm` : ''}`) : B('muted', `光口:${NA}`),
     stB('NPU', c.npu_ready, 'NPU 就绪', 'NPU 未就绪', 'danger'),
     stB('WOE', c.woe_active, 'WOE 活跃', 'WOE 未活跃', 'warn'),
     mlo,
@@ -155,6 +166,7 @@ export async function renderSetupWizardView(ctx) {
       if (st.audit && !st.dirty) {
         const c = st.audit.current || {};
         if (c.wan_username) st.f.pppoe_user = String(c.wan_username);
+        if (c.wifi_mlo_supported === false) st.f.wifi_mlo = false;
         st.f.down_mbps = +c.down_mbps >= 300 ? Math.round(+c.down_mbps) : 1000;
         st.f.up_mbps = +c.up_mbps >= 20 ? Math.round(+c.up_mbps) : 50;
       }
@@ -224,7 +236,8 @@ export async function renderSetupWizardView(ctx) {
 
   function oneClick() {
     if (ro()) return toast(RO_MSG, 'warn');
-    const pre = { ...DEF, down_mbps: clp(st.f.down_mbps, 10, 10000, 1000), up_mbps: clp(st.f.up_mbps, 5, 5000, 50) };
+    const mloDis = st.audit?.current?.wifi_mlo_supported === false;
+    const pre = { ...DEF, wifi_mlo: !mloDis, down_mbps: clp(st.f.down_mbps, 10, 10000, 1000), up_mbps: clp(st.f.up_mbps, 5, 5000, 50) };
     const go = () => { store?.closeModal?.(); st.f = { ...st.f, ...pre }; st.dirty = true; runApply(pre); };
     if (typeof store?.openModal !== 'function') return go();
     store.openModal('一键自动调优',
@@ -288,7 +301,7 @@ export async function renderSetupWizardView(ctx) {
 
     return card(1, dv('stack',
       dv('grid-3',
-        S('PON 注册态', c.pon_o_state || NA, rx ? `${rx} dBm` : NA, c.pon_o_state ? (isO5(c.pon_o_state) ? 'ok' : 'warn') : 'neutral'),
+        S('PON 注册态', c.pon_o_state || NA, [ponModeLbl(c.pon_mode), rx ? `${rx} dBm` : ''].filter(Boolean).join(' · ') || NA, c.pon_o_state ? (isPonOnline(c.pon_o_state, c) ? 'ok' : 'warn') : 'neutral'),
         S('WAN IPv4', c.wan_ipv4 || NA, c.wan_proto ? String(c.wan_proto).toUpperCase() : NA, c.wan_ipv4 ? 'info' : 'neutral'),
         S('流控带宽', c.down_mbps != null || c.up_mbps != null ? `${c.down_mbps ?? '--'}M/${c.up_mbps ?? '--'}M` : NA, low ? '偏低易限速' : c.sqm_enabled == null ? NA : c.sqm_enabled ? '已开' : '未开', low ? 'danger' : c.sqm_enabled ? 'ok' : 'neutral')
       ),
@@ -315,7 +328,7 @@ export async function renderSetupWizardView(ctx) {
 
     return card(2, dv('stack',
       swRow('开启 5GHz 160MHz 满血频宽 + 国家码 CN 满发射功率', `5G:${c.wifi_5g_htmode || NA} · ${c.wifi_country || NA}`, chk('wifi_optimize', true)),
-      swRow('开启 Wi-Fi 7 MLO 双频聚合', '2.4GHz + 5GHz 双链路聚合', chk('wifi_mlo', false, dis), dis),
+      swRow('开启 Wi-Fi 7 MLO 双频聚合', c.wifi_mlo_supported === false ? (c.wifi_mlo_reason || '当前配置暂不支持 MLO（请先关闭 802.11r 快速漫游）') : '2.4GHz + 5GHz 双链路聚合', chk('wifi_mlo', false, dis || c.wifi_mlo_supported === false), dis || c.wifi_mlo_supported === false),
       h('div', { class: 'stack', style: `${BOX};gap:10px` },
         dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '留空保持现状，不让家中设备重新连网')),
         dv('form-grid',

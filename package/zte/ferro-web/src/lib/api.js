@@ -208,6 +208,12 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     async authStatus() {
       return request('GET', '/api/v2/auth/status', undefined, { skipAuthRedirect: true });
     },
+    async setPassword(newPassword, currentPassword = '') {
+      return request('POST', '/api/v2/auth/password', {
+        new_password: String(newPassword ?? ''),
+        current_password: String(currentPassword ?? ''),
+      });
+    },
     async login(username, password) {
       const data = await request(
         'POST',

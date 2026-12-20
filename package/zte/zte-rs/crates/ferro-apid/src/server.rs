@@ -29,18 +29,19 @@ use crate::backend::{
     handle_policy_metadata, handle_traffic_limits_delete, handle_traffic_limits_get,
     handle_traffic_limits_set, handle_tx_commit, handle_tx_confirm, handle_tx_diff,
     handle_tx_drift, handle_tx_drift_resolve, handle_tx_recover, handle_tx_rollback,
-    handle_tx_status, handle_wan_flush, handle_wan_multiwan, init_hw_slot_manager, read_tx_health,
+    handle_tx_status, handle_wan_flush, handle_wan_multiwan, handle_wan_multiwan_redial,
+    init_hw_slot_manager, read_tx_health,
 };
 use crate::domains_net::{
     build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
     handle_clients_groups, handle_clients_list, handle_clients_policy, handle_overview_connections,
     handle_traffic_apps_get, handle_traffic_apps_override, handle_traffic_lowlat,
     handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
-    handle_wan_interfaces_get, handle_wan_interfaces_set, handle_wan_iptv_get, handle_wan_iptv_set,
-    handle_wan_ipv6, handle_wan_pon_get, handle_wan_pon_set, handle_wan_tunnels,
-    handle_wireless_mesh_get, handle_wireless_radios_get, handle_wireless_roaming_get,
-    handle_wireless_spectrum, handle_wireless_ssids_get, handle_wireless_state_post,
-    has_pon_hardware_node,
+    handle_wan_dial_log, handle_wan_interfaces_get, handle_wan_interfaces_set,
+    handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6, handle_wan_pon_get,
+    handle_wan_pon_set, handle_wan_tunnels, handle_wireless_mesh_get, handle_wireless_radios_get,
+    handle_wireless_roaming_get, handle_wireless_spectrum, handle_wireless_ssids_get,
+    handle_wireless_state_post, has_pon_hardware_node,
 };
 use crate::domains_ops::{
     handle_artifacts_export, handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
@@ -49,16 +50,16 @@ use crate::domains_ops::{
     handle_security_ipsec_get, handle_security_ipsec_post, handle_security_ipsets,
     handle_security_nat_get, handle_security_nat_post, handle_security_nftables,
     handle_security_pd0_reclaim, handle_security_rules_get, handle_security_rules_mut,
-    handle_security_session_revoke, handle_security_sessions_get, handle_security_wireguard_get,
-    handle_security_wireguard_post, handle_services_ddns_get, handle_services_ddns_post,
-    handle_services_dhcp_get, handle_services_dhcp_post, handle_services_dns_get,
-    handle_services_dns_post, handle_services_files, handle_services_lan, handle_services_netports,
-    handle_services_routes_get, handle_services_routes_post, handle_services_tools_get,
-    handle_services_tools_run, handle_storage_overview, handle_system_cron_get,
+    handle_security_session_revoke, handle_security_sessions_get, handle_services_ddns_get,
+    handle_services_ddns_post, handle_services_dhcp_get, handle_services_dhcp_post,
+    handle_services_dns_get, handle_services_dns_post, handle_services_files, handle_services_lan,
+    handle_services_netports, handle_services_routes_get, handle_services_routes_post,
+    handle_services_tools_get, handle_services_tools_run, handle_system_cron_get,
     handle_system_cron_post, handle_system_general_get, handle_system_general_post,
-    handle_system_logs, handle_system_packages, handle_system_power_action,
-    handle_system_processes, handle_system_service_action, handle_system_services_get,
-    handle_task_cancel, handle_task_get, handle_tx_ledger, handle_upnp_get, handle_upnp_post,
+    handle_system_logs, handle_system_ota_flash, handle_system_ota_upload,
+    handle_system_ota_upload_clear, handle_system_power_action, handle_system_processes,
+    handle_system_service_action, handle_system_services_get, handle_task_cancel, handle_task_get,
+    handle_tx_ledger, handle_upnp_get, handle_upnp_post,
 };
 use crate::http::{
     extract_json_string, next_request_id, read_http_request, HttpRequest, HttpResponse,
@@ -966,6 +967,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                 w.kv_str("username", &session.username);
                 w.kv_str("csrf_token", &session.csrf_token);
                 w.kv_u64("expires_at_sec", session.expires_at_sec);
+                w.kv_bool("password_empty", shared.auth.is_password_empty());
                 w.end_obj();
                 HttpResponse::json(200, w.into_string()).with_header("Set-Cookie", cookie)
             }
@@ -979,10 +981,14 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         };
     }
 
-    if req.method == "GET" && req.path == "/api/v2/auth/status" {
+    if req.method == "GET"
+        && (req.path == "/api/v2/auth/status" || req.path == "/api/v2/auth/session")
+    {
+        let password_empty = shared.auth.is_password_empty();
         let mut w = JsonWriter::with_capacity(256);
         w.begin_obj();
         w.kv_bool("require_auth", shared.auth.config().require_auth);
+        w.kv_bool("password_empty", password_empty);
         match shared.auth.validate_cookie(req.header("cookie"), now_sec) {
             Ok(session) => {
                 w.kv_bool("authenticated", true);
@@ -992,6 +998,7 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
             }
             Err(_) => {
                 w.kv_bool("authenticated", false);
+                w.kv_str("username", &shared.auth.config().username);
             }
         }
         w.end_obj();
@@ -1062,6 +1069,55 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         w.kv_u64("disconnected_sse", disconnected_sse as u64);
         w.end_obj();
         return HttpResponse::json(200, w.into_string()).with_header("Set-Cookie", clear);
+    }
+
+    // 5b. Set / change admin password (requires valid session + Origin + CSRF + non-replay)
+    if req.method == "POST" && req.path == "/api/v2/auth/password" {
+        let body_str = std::str::from_utf8(&req.body).unwrap_or("");
+        let new_password = extract_json_string(body_str, "new_password").unwrap_or_default();
+        let current_password =
+            extract_json_string(body_str, "current_password").unwrap_or_default();
+        let active_user = session_opt
+            .as_ref()
+            .map(|s| s.username.as_str())
+            .unwrap_or_else(|| shared.auth.config().username.as_str());
+
+        if !shared.auth.is_password_empty()
+            && !shared.auth.verify_credentials(active_user, &current_password)
+        {
+            return HttpResponse::error_json_reason(
+                403,
+                "INVALID_CURRENT_PASSWORD",
+                "current password is incorrect",
+                req_id,
+                "invalid_current_password",
+            );
+        }
+        return match shared.auth.set_password(&new_password) {
+            Ok(()) => {
+                let mut w = JsonWriter::with_capacity(96);
+                w.begin_obj();
+                w.kv_bool("ok", true);
+                w.kv_bool("password_empty", shared.auth.is_password_empty());
+                w.end_obj();
+                HttpResponse::json(200, w.into_string())
+            }
+            Err(msg) => {
+                let is_validation = msg.contains("must")
+                    || msg.contains("empty")
+                    || msg.contains("forbidden control");
+                HttpResponse::error_json(
+                    if is_validation { 400 } else { 500 },
+                    if is_validation {
+                        "VALIDATION_ERROR"
+                    } else {
+                        "PASSWORD_UPDATE_FAILED"
+                    },
+                    &msg,
+                    req_id,
+                )
+            }
+        };
     }
 
     let board = BoardCapabilities::detect(sysroot);
@@ -1254,6 +1310,12 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("GET", "/api/v2/artifacts/ferrofile") | ("GET", "/api/v2/system/backup") => {
             handle_artifacts_export(false, &shared.tx_config_path, &board)
         }
+        ("GET", "/api/v2/system/backup/archive") => {
+            crate::domains_ops::handle_system_backup_archive(&board, req_id)
+        }
+        ("POST", "/api/v2/system/backup/restore") => {
+            crate::domains_ops::handle_system_backup_restore(req, &board, req_id)
+        }
         ("GET", "/api/v2/artifacts/ferroprofile") => {
             handle_artifacts_export(true, &shared.tx_config_path, &board)
         }
@@ -1270,8 +1332,14 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("POST", "/api/v2/wan/multiwan") => {
             handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("POST", "/api/v2/wan/flush") | ("POST", "/api/v2/wan/multiwan/redial") => {
-            handle_wan_flush(req, sysroot, &board, req_id)
+        ("POST", "/api/v2/wan/flush") => handle_wan_flush(req, sysroot, &board, req_id),
+        ("POST", "/api/v2/wan/multiwan/redial") => {
+            handle_wan_multiwan_redial(req, sysroot, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wan/dial-log") => handle_wan_dial_log(req, sysroot, &board),
+        ("GET", "/api/v2/wan/mode") => crate::wan_mode::handle_wan_mode_get(sysroot, &board),
+        ("POST", "/api/v2/wan/mode") => {
+            crate::wan_mode::handle_wan_mode_post(req, sysroot, &board, req_id)
         }
         ("GET", "/api/v2/wan/pon") => handle_wan_pon_get(sysroot, &shared.tx_state_dir, &board),
         ("POST", "/api/v2/wan/pon") => {
@@ -1386,12 +1454,29 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("POST", "/api/v2/security/ipsec") => {
             handle_security_ipsec_post(req, &shared.tx_state_dir, &board, req_id)
         }
+        ("GET", "/api/v2/security/ipsec-gw") => {
+            crate::ipsec_gw::handle_security_ipsec_gw_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/security/ipsec-gw") => {
+            crate::ipsec_gw::handle_security_ipsec_gw_post(req, sysroot, &board, req_id)
+        }
         ("POST", "/api/v2/security/vpn/pd0-reclaim") => {
             handle_security_pd0_reclaim(&shared.tx_state_dir, &board, req_id)
         }
-        ("GET", "/api/v2/security/wireguard") => handle_security_wireguard_get(sysroot, &board),
+        ("GET", "/api/v2/security/wireguard") => {
+            crate::wireguard::handle_security_wireguard_get(sysroot, &board)
+        }
         ("POST", "/api/v2/security/wireguard") => {
-            handle_security_wireguard_post(req, &shared.tx_state_dir, &board, req_id)
+            crate::wireguard::handle_security_wireguard_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/security/ddnsto") => {
+            crate::ddnsto::handle_security_ddnsto_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/security/ddnsto") => {
+            crate::ddnsto::handle_security_ddnsto_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/security/ddnsto/logs") => {
+            crate::ddnsto::handle_security_ddnsto_logs(sysroot, &board)
         }
         ("GET", "/api/v2/security/access") | ("GET", "/api/v2/security/ssh") => {
             handle_security_access_get(sysroot, &shared.auth, &board)
@@ -1446,9 +1531,17 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         | ("GET", "/api/v2/storage/mounts")
         | ("GET", "/api/v2/storage/cifs")
         | ("GET", "/api/v2/storage/smart")
-        | ("GET", "/api/v2/storage/raid") => handle_storage_overview(sysroot, &board),
+        | ("GET", "/api/v2/storage/raid") => {
+            crate::storage_ksmbd::handle_services_storage_get(sysroot, &board)
+        }
         ("POST", "/api/v2/services/storage") | ("POST", "/api/v2/storage/tasks") => {
-            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+            crate::storage_ksmbd::handle_services_storage_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/services/filetransfer") => {
+            crate::storage_ksmbd::handle_services_filetransfer_get(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/v2/services/filetransfer") => {
+            crate::storage_ksmbd::handle_services_filetransfer_post(req, sysroot, &board, req_id)
         }
         ("GET", "/api/v2/services/tools") | ("GET", "/api/v2/services/ttyd") => {
             handle_services_tools_get(sysroot, &shared.tx_state_dir, &board)
@@ -1504,9 +1597,11 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         ("GET", "/api/v2/system/packages")
         | ("GET", "/api/v2/system/repos")
         | ("GET", "/api/v2/system/compat")
-        | ("GET", "/api/v2/system/extensions") => handle_system_packages(sysroot, &board),
-        ("POST", "/api/v2/system/packages") => {
-            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        | ("GET", "/api/v2/system/extensions") => {
+            crate::pkg_mgr::handle_system_packages_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/system/packages") | ("POST", "/api/v2/system/extensions") => {
+            crate::pkg_mgr::handle_system_packages_post(req, sysroot, &board, req_id)
         }
         ("POST", "/api/v2/system/reboot") => {
             handle_system_power_action("reboot", req, &board, req_id)
@@ -1518,6 +1613,9 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
             handle_ota_status_req(req, sysroot, &board)
         }
         ("POST", "/api/v2/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
+        ("POST", "/api/v2/system/ota/upload") => handle_system_ota_upload(req, &board, req_id),
+        ("DELETE", "/api/v2/system/ota/upload") => handle_system_ota_upload_clear(req_id),
+        ("POST", "/api/v2/system/ota/flash") => handle_system_ota_flash(req, &board, req_id),
 
         _ => HttpResponse::error_json(404, "NOT_FOUND", "endpoint not registered", req_id),
     }
@@ -1655,6 +1753,183 @@ mod tests {
         assert!(saw_overview, "SSE must push immediate overview.delta");
         assert!(saw_clients, "SSE must push immediate clients.delta");
         assert_eq!(handle.snapshot_sample_count(), 1);
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_password_onboarding_and_wan_redial_diallog_routes_over_uds() {
+        let dir = PathBuf::from(format!("/tmp/fa4_onboard_uds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(sys.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(sys.join("var/log")).unwrap();
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::write(sys.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(sys.join("proc/sys/kernel/random/boot_id"), "boot-onboard\n").unwrap();
+        fs::write(
+            sys.join("var/log/messages"),
+            "Dec 20 12:00:01 r pppd[9]: LCP up password=HiddenPass!\n",
+        )
+        .unwrap();
+        let shadow_path = dir.join("shadow");
+        fs::write(&shadow_path, "root::19000:0:99999:7:::\n").unwrap();
+
+        let sock = dir.join("apid.sock");
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sys.clone()),
+            auth: AuthConfig::from_shadow("root", shadow_path.clone()),
+            blackbox_interval_ms: 100,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+
+        let send = |raw_req: &str| -> String {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            std::io::Read::read_to_string(&mut s, &mut resp).unwrap();
+            resp
+        };
+
+        // 1. Unauthenticated /api/v2/auth/status & /api/v2/auth/session report password_empty: true
+        for ep in ["/api/v2/auth/status", "/api/v2/auth/session"] {
+            let r = send(&format!("GET {ep} HTTP/1.1\r\nHost: 192.168.10.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+            assert!(r.contains(r#""password_empty":true"#), "{r}");
+            assert!(r.contains(r#""authenticated":false"#), "{r}");
+            assert!(r.contains(r#""username":"root""#), "{r}");
+        }
+
+        // 2. Non-empty wrong password rejected even when shadow hash is empty
+        let bad_body = r#"{"username":"root","password":"wrong"}"#;
+        let bad_login = send(&format!(
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        ));
+        assert!(bad_login.starts_with("HTTP/1.1 401"), "{bad_login}");
+
+        // 3. Empty password login succeeds and returns password_empty: true + cookie + csrf
+        let ok_body = r#"{"username":"root","password":""}"#;
+        let ok_login = send(&format!(
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        ));
+        assert!(ok_login.starts_with("HTTP/1.1 200 OK"), "{ok_login}");
+        assert!(ok_login.contains(r#""password_empty":true"#), "{ok_login}");
+        let cookie = ok_login
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let csrf = extract_json_string(&ok_login, "csrf_token").unwrap();
+
+        // 4. POST /api/v2/auth/password without CSRF rejected (403)
+        let pw_body = r#"{"new_password":"FerroAdmin2026!","current_password":""}"#;
+        let no_csrf = send(&format!(
+            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{}",
+            pw_body.len(),
+            pw_body
+        ));
+        assert!(no_csrf.starts_with("HTTP/1.1 403"), "{no_csrf}");
+
+        // 5. POST /api/v2/auth/password with CSRF succeeds, sets shadow hash, keeps session alive, never echoes password
+        let set_pw = send(&format!(
+            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            pw_body.len(),
+            pw_body
+        ));
+        assert!(set_pw.starts_with("HTTP/1.1 200 OK"), "{set_pw}");
+        assert!(set_pw.contains(r#""ok":true"#), "{set_pw}");
+        assert!(set_pw.contains(r#""password_empty":false"#), "{set_pw}");
+        assert!(!set_pw.contains("FerroAdmin2026!"), "plaintext password echoed!");
+
+        // 6. Existing session still works for /api/v2/wan/dial-log & /api/v2/wan/multiwan/redial
+        let dl = send(&format!(
+            "GET /api/v2/wan/dial-log HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(dl.starts_with("HTTP/1.1 200 OK"), "{dl}");
+        assert!(dl.contains("[REDACTED]"), "{dl}");
+        assert!(!dl.contains("HiddenPass!"));
+
+        let rd_body = r#"{"logical_wan":"wan"}"#;
+        let rd = send(&format!(
+            "POST /api/v2/wan/multiwan/redial HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            rd_body.len(),
+            rd_body
+        ));
+        assert!(rd.starts_with("HTTP/1.1 200 OK"), "{rd}");
+        assert!(rd.contains(r#""redial_ok":true"#), "{rd}");
+
+        let wm = send(&format!(
+            "GET /api/v2/wan/mode HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(wm.starts_with("HTTP/1.1 200 OK"), "{wm}");
+        assert!(wm.contains(r#""mode":"router""#), "{wm}");
+
+        let dd = send(&format!(
+            "GET /api/v2/security/ddnsto HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(dd.starts_with("HTTP/1.1 200 OK"), "{dd}");
+        assert!(dd.contains(r#""installed":false"#), "{dd}");
+
+        let igw = send(&format!(
+            "GET /api/v2/security/ipsec-gw HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(igw.starts_with("HTTP/1.1 200 OK"), "{igw}");
+        assert!(igw.contains(r#""installed":false"#), "{igw}");
+
+        for ep in [
+            "/api/v2/services/storage",
+            "/api/v2/services/filetransfer",
+            "/api/v2/system/packages",
+            "/api/v2/system/extensions",
+            "/api/v2/security/wireguard",
+        ] {
+            let r = send(&format!(
+                "GET {ep} HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            ));
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "{ep}: {r}");
+        }
+
+        // 7. Old empty password login is now rejected; new password succeeds; subsequent password change requires current_password
+        let empty_again = send(&format!(
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        ));
+        assert!(empty_again.starts_with("HTTP/1.1 401"), "{empty_again}");
+
+        let wrong_cur = r#"{"new_password":"NextPass2027!","current_password":"bad"}"#;
+        let ch_bad = send(&format!(
+            "POST /api/v2/auth/password HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            wrong_cur.len(),
+            wrong_cur
+        ));
+        assert!(ch_bad.starts_with("HTTP/1.1 403"), "{ch_bad}");
+
+        let new_login_body = r#"{"username":"root","password":"FerroAdmin2026!"}"#;
+        let new_login = send(&format!(
+            "POST /api/v2/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\n\r\n{}",
+            new_login_body.len(),
+            new_login_body
+        ));
+        assert!(new_login.starts_with("HTTP/1.1 200 OK"), "{new_login}");
+        assert!(new_login.contains(r#""password_empty":false"#), "{new_login}");
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);

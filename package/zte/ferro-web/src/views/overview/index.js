@@ -30,34 +30,10 @@ let cachedFttr = null;
 let cachedScenario = 'smart';
 
 const SCENARIOS = [
-  {
-    id: 'smart',
-    short: '均衡',
-    label: '均衡日常',
-    desc: '智能识别业务流量并兼顾吞吐与低延迟',
-    payload: { enabled: true, profile: 'smart', aql_mode: 'balanced', tcp_cc: 'bbr' },
-  },
-  {
-    id: 'gaming',
-    short: '电竞',
-    label: '电竞低延迟',
-    desc: '游戏与语音严格高优排队，压低无线空口抖动',
-    payload: { enabled: true, profile: 'gaming', aql_mode: 'lowlat', tcp_cc: 'bbr' },
-  },
-  {
-    id: 'throughput',
-    short: '影音',
-    label: '影音满速',
-    desc: '优先保障高码率影音与大文件满带宽转发',
-    payload: { enabled: true, profile: 'throughput', aql_mode: 'throughput', tcp_cc: 'bbr' },
-  },
-  {
-    id: 'eco',
-    short: '节能',
-    label: '节能省电',
-    desc: '降低轻载突发整形开销，保持平稳温和运行',
-    payload: { enabled: true, profile: 'eco', aql_mode: 'balanced', tcp_cc: 'bbr' },
-  },
+  { id: 'smart', short: '均衡', label: '均衡日常', desc: '均衡吞吐与低延迟', payload: { enabled: true, profile: 'smart', aql_mode: 'balanced', tcp_cc: 'bbr' } },
+  { id: 'gaming', short: '电竞', label: '电竞低延迟', desc: '游戏语音高优低抖动', payload: { enabled: true, profile: 'gaming', aql_mode: 'lowlat', tcp_cc: 'bbr' } },
+  { id: 'throughput', short: '影音', label: '影音满速', desc: '影音大文件满速转发', payload: { enabled: true, profile: 'throughput', aql_mode: 'throughput', tcp_cc: 'bbr' } },
+  { id: 'eco', short: '节能', label: '节能省电', desc: '轻载温和节能运行', payload: { enabled: true, profile: 'eco', aql_mode: 'balanced', tcp_cc: 'bbr' } },
 ];
 
 const DEFAULT_PORTS = [
@@ -102,83 +78,22 @@ function kvRow(label, value, mono = false) {
 
 function renderProgressBar(pct, tone = 'blue') {
   const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
-  const bg =
-    tone === 'auto'
-      ? clamped >= 85
-        ? 'var(--red-dot)'
-        : clamped >= 65
-          ? 'var(--amber-dot)'
-          : 'var(--chart-down)'
-      : tone === 'green'
-        ? 'var(--green-dot)'
-        : tone === 'amber'
-          ? 'var(--amber-dot)'
-          : 'var(--chart-down)';
-  return h(
-    'div',
-    {
-      style: {
-        width: '100%',
-        height: '7px',
-        borderRadius: '999px',
-        background: 'var(--line)',
-        overflow: 'hidden',
-      },
-    },
-    h('div', {
-      style: {
-        width: `${clamped}%`,
-        height: '100%',
-        borderRadius: '999px',
-        background: bg,
-        transition: 'width 0.25s ease',
-      },
-    })
-  );
+  const bg = tone === 'auto' ? (clamped >= 85 ? 'var(--red-dot)' : clamped >= 65 ? 'var(--amber-dot)' : 'var(--chart-down)')
+    : tone === 'green' ? 'var(--green-dot)' : tone === 'amber' ? 'var(--amber-dot)' : 'var(--chart-down)';
+  return h('div', { class: 'pbar' }, h('i', { style: { width: `${clamped}%`, background: bg } }));
 }
 
-function topoSvg(kind) {
-  if (kind === 'globe') {
-    return sEl(
-      'svg',
-      { viewBox: '0 0 24 24' },
-      sEl('circle', { cx: 12, cy: 12, r: 9 }),
-      sEl('ellipse', { cx: 12, cy: 12, rx: 4, ry: 9 }),
-      sEl('path', { d: 'M3 12h18' })
-    );
-  }
-  if (kind === 'fiber') {
-    return sEl(
-      'svg',
-      { viewBox: '0 0 24 24' },
-      sEl('path', { d: 'M4 12h4l2-5 4 10 2-5h4' }),
-      sEl('circle', { cx: 4, cy: 12, r: 1.5 }),
-      sEl('circle', { cx: 20, cy: 12, r: 1.5 })
-    );
-  }
-  if (kind === 'router') {
-    return sEl(
-      'svg',
-      { viewBox: '0 0 24 24' },
-      sEl('rect', { x: 2.5, y: 12.5, width: 19, height: 7.5, rx: 2 }),
-      sEl('path', { d: 'M6 16.2h.01M10 16.2h.01M14 16.2h4M7.5 12.5V6.5M16.5 12.5V6.5' })
-    );
-  }
-  if (kind === 'wifi') {
-    return sEl(
-      'svg',
-      { viewBox: '0 0 24 24' },
-      sEl('path', { d: 'M2.5 8.5a15 15 0 0 1 19 0M5.8 12.2a10 10 0 0 1 12.4 0M9.2 15.8a4.8 4.8 0 0 1 5.6 0' }),
-      sEl('circle', { cx: 12, cy: 19.2, r: 1 })
-    );
-  }
-  return sEl(
-    'svg',
-    { viewBox: '0 0 24 24' },
-    sEl('rect', { x: 3, y: 4, width: 18, height: 12, rx: 2 }),
-    sEl('path', { d: 'M8 20h8M12 16v4' })
-  );
-}
+const TOPO_SVG = {
+  globe: [['circle', { cx: 12, cy: 12, r: 9 }], ['ellipse', { cx: 12, cy: 12, rx: 4, ry: 9 }], ['path', { d: 'M3 12h18' }]],
+  fiber: [['path', { d: 'M4 12h4l2-5 4 10 2-5h4' }], ['circle', { cx: 4, cy: 12, r: 1.5 }], ['circle', { cx: 20, cy: 12, r: 1.5 }]],
+  router: [['rect', { x: 2.5, y: 12.5, width: 19, height: 7.5, rx: 2 }], ['path', { d: 'M6 16.2h.01M10 16.2h.01M14 16.2h4M7.5 12.5V6.5M16.5 12.5V6.5' }]],
+  wifi: [['path', { d: 'M2.5 8.5a15 15 0 0 1 19 0M5.8 12.2a10 10 0 0 1 12.4 0M9.2 15.8a4.8 4.8 0 0 1 5.6 0' }], ['circle', { cx: 12, cy: 19.2, r: 1 }]],
+  wired: [['rect', { x: 3, y: 4, width: 18, height: 12, rx: 2 }], ['path', { d: 'M8 20h8M12 16v4' }]],
+};
+const topoSvg = (kind) => sEl('svg', { viewBox: '0 0 24 24' }, ...(TOPO_SVG[kind] || TOPO_SVG.wired).map(([t, a]) => sEl(t, a)));
+const fmtDbm = (v, fb = '--') => (v != null ? `${Number(v).toFixed(2)} dBm` : fb);
+const ghostNav = (ctx, route, label) => h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate(route) }, label);
+const cardHead = (title, right) => h('div', { class: 'spread', style: { width: '100%' } }, typeof title === 'string' ? h('h3', null, title) : title, right);
 
 function pulseConnector(label, active, color = 'var(--blue)') {
   return h(
@@ -294,80 +209,17 @@ function renderTrafficOscilloscope(samples, hoverState) {
   const scaleMid = fmtSpeedPair(maxVal / 2);
 
   const tip = h('div', { class: 'chart-tip', style: { display: 'none' } });
-  const guideV = sEl('line', {
-    x1: 0,
-    y1: padT,
-    x2: 0,
-    y2: H - padB,
-    stroke: '#64748b',
-    'stroke-width': 1,
-    'stroke-dasharray': '3,3',
-    style: 'display:none',
-  });
-  const guideH = sEl('line', {
-    x1: 0,
-    y1: 0,
-    x2: W,
-    y2: 0,
-    stroke: '#94a3b8',
-    'stroke-width': 0.8,
-    'stroke-dasharray': '2,4',
-    opacity: '0.6',
-    style: 'display:none',
-  });
-  const dotDl = sEl('circle', {
-    cx: 0,
-    cy: 0,
-    r: 4.2,
-    fill: '#2474ff',
-    stroke: '#ffffff',
-    'stroke-width': 2,
-    style: 'display:none',
-  });
-  const dotUl = sEl('circle', {
-    cx: 0,
-    cy: 0,
-    r: 3.6,
-    fill: '#0db597',
-    stroke: '#ffffff',
-    'stroke-width': 1.8,
-    style: 'display:none',
-  });
-
+  const guideV = sEl('line', { x1: 0, y1: padT, x2: 0, y2: H - padB, stroke: '#64748b', 'stroke-width': 1, 'stroke-dasharray': '3,3', style: 'display:none' });
+  const guideH = sEl('line', { x1: 0, y1: 0, x2: W, y2: 0, stroke: '#94a3b8', 'stroke-width': 0.8, 'stroke-dasharray': '2,4', opacity: '0.6', style: 'display:none' });
+  const dotDl = sEl('circle', { cx: 0, cy: 0, r: 4.2, fill: '#2474ff', stroke: '#fff', 'stroke-width': 2, style: 'display:none' });
+  const dotUl = sEl('circle', { cx: 0, cy: 0, r: 3.6, fill: '#0db597', stroke: '#fff', 'stroke-width': 1.8, style: 'display:none' });
   const peakNodes = [];
-  if (peakRx > 0) {
-    const px = dlCoords[peakRxIdx][0];
-    const py = dlCoords[peakRxIdx][1];
-    peakNodes.push(
-      sEl('circle', { cx: px, cy: py, r: 5.5, fill: 'rgba(36,116,255,0.2)' }),
-      sEl('circle', { cx: px, cy: py, r: 2.8, fill: '#2474ff' })
-    );
-  }
-  if (peakTx > 0) {
-    const px = ulCoords[peakTxIdx][0];
-    const py = ulCoords[peakTxIdx][1];
-    peakNodes.push(sEl('circle', { cx: px, cy: py, r: 2.5, fill: '#0db597' }));
-  }
+  if (peakRx > 0) peakNodes.push(sEl('circle', { cx: dlCoords[peakRxIdx][0], cy: dlCoords[peakRxIdx][1], r: 5.5, fill: 'rgba(36,116,255,0.2)' }), sEl('circle', { cx: dlCoords[peakRxIdx][0], cy: dlCoords[peakRxIdx][1], r: 2.8, fill: '#2474ff' }));
+  if (peakTx > 0) peakNodes.push(sEl('circle', { cx: ulCoords[peakTxIdx][0], cy: ulCoords[peakTxIdx][1], r: 2.5, fill: '#0db597' }));
 
-  const svg = sEl(
-    'svg',
-    { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' },
-    sEl(
-      'defs',
-      {},
-      sEl(
-        'linearGradient',
-        { id: gDown, x1: '0', y1: '0', x2: '0', y2: '1' },
-        sEl('stop', { offset: '0%', 'stop-color': '#2474ff', 'stop-opacity': '0.26' }),
-        sEl('stop', { offset: '100%', 'stop-color': '#2474ff', 'stop-opacity': '0.01' })
-      ),
-      sEl(
-        'linearGradient',
-        { id: gUp, x1: '0', y1: '0', x2: '0', y2: '1' },
-        sEl('stop', { offset: '0%', 'stop-color': '#0db597', 'stop-opacity': '0.22' }),
-        sEl('stop', { offset: '100%', 'stop-color': '#0db597', 'stop-opacity': '0.01' })
-      )
-    ),
+  const grad = (id, c, op) => sEl('linearGradient', { id, x1: 0, y1: 0, x2: 0, y2: 1 }, sEl('stop', { offset: '0%', 'stop-color': c, 'stop-opacity': op }), sEl('stop', { offset: '100%', 'stop-color': c, 'stop-opacity': '0.01' }));
+  const svg = sEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' },
+    sEl('defs', {}, grad(gDown, '#2474ff', '0.26'), grad(gUp, '#0db597', '0.22')),
     sEl('line', { x1: 0, y1: padT, x2: W, y2: padT, stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': '4,4' }),
     sEl('line', { x1: 0, y1: H * 0.5, x2: W, y2: H * 0.5, stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': '4,4' }),
     sEl('line', { x1: 0, y1: H - padB, x2: W, y2: H - padB, stroke: 'var(--line)', 'stroke-width': 1 }),
@@ -375,73 +227,30 @@ function renderTrafficOscilloscope(samples, hoverState) {
     sEl('path', { d: ulArea, fill: `url(#${gUp})` }),
     sEl('path', { d: dlLine, fill: 'none', stroke: 'var(--chart-down)', 'stroke-width': 2.4, 'vector-effect': 'non-scaling-stroke' }),
     sEl('path', { d: ulLine, fill: 'none', stroke: 'var(--chart-up)', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke' }),
-    ...peakNodes,
-    guideV,
-    guideH,
-    dotDl,
-    dotUl
+    ...peakNodes, guideV, guideH, dotDl, dotUl
   );
 
-  const scaleOverlay = h(
-    'div',
-    {
-      style: {
-        position: 'absolute',
-        left: '6px',
-        top: '2px',
-        bottom: '6px',
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'space-between',
-        pointerEvents: 'none',
-        fontSize: '10.5px',
-        color: 'var(--sub)',
-      },
-      class: 'mono',
-    },
-    h('span', null, `${scaleTop.val} ${scaleTop.unit}`),
-    h('span', null, `${scaleMid.val} ${scaleMid.unit}`),
-    h('span', null, '0')
+  const scaleOverlay = h('div', { style: { position: 'absolute', left: '6px', top: '2px', bottom: '6px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', pointerEvents: 'none', fontSize: '10.5px', color: 'var(--sub)' }, class: 'mono' },
+    h('span', null, `${scaleTop.val} ${scaleTop.unit}`), h('span', null, `${scaleMid.val} ${scaleMid.unit}`), h('span', null, '0')
   );
 
   const box = h('div', { class: 'chart-box' }, svg, scaleOverlay, tip);
+  const toggleGuides = (d) => { for (const el of [guideV, guideH, dotDl, dotUl, tip]) el.style.display = d; };
   box.addEventListener('mousemove', (ev) => {
     if (hoverState) hoverState.active = true;
     const rect = box.getBoundingClientRect ? box.getBoundingClientRect() : null;
     if (!rect || !rect.width) return;
-    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const idx = Math.min(pts.length - 1, Math.round(ratio * (pts.length - 1)));
-    const p = pts[idx];
-    const d = fmtSpeedPair(p.rx);
-    const u = fmtSpeedPair(p.tx);
-    const cx = dlCoords[idx][0];
-    const cyDl = dlCoords[idx][1];
-    const cyUl = ulCoords[idx][1];
-
-    guideV.setAttribute('x1', String(cx));
-    guideV.setAttribute('x2', String(cx));
-    guideV.style.display = '';
-    guideH.setAttribute('y1', String(cyDl));
-    guideH.setAttribute('y2', String(cyDl));
-    guideH.style.display = '';
-    dotDl.setAttribute('cx', String(cx));
-    dotDl.setAttribute('cy', String(cyDl));
-    dotDl.style.display = '';
-    dotUl.setAttribute('cx', String(cx));
-    dotUl.setAttribute('cy', String(cyUl));
-    dotUl.style.display = '';
-
+    const idx = Math.min(pts.length - 1, Math.round(Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) * (pts.length - 1)));
+    const p = pts[idx], d = fmtSpeedPair(p.rx), u = fmtSpeedPair(p.tx);
+    const [cx, cyDl] = dlCoords[idx], cyUl = ulCoords[idx][1];
+    guideV.setAttribute('x1', String(cx)); guideV.setAttribute('x2', String(cx));
+    guideH.setAttribute('y1', String(cyDl)); guideH.setAttribute('y2', String(cyDl));
+    dotDl.setAttribute('cx', String(cx)); dotDl.setAttribute('cy', String(cyDl));
+    dotUl.setAttribute('cx', String(cx)); dotUl.setAttribute('cy', String(cyUl));
     tip.textContent = `↓ ${d.val} ${d.unit} · ↑ ${u.val} ${u.unit}${p.ts ? ` · ${p.ts}` : ''}`;
-    tip.style.display = '';
+    toggleGuides('');
   });
-  box.addEventListener('mouseleave', () => {
-    if (hoverState) hoverState.active = false;
-    guideV.style.display = 'none';
-    guideH.style.display = 'none';
-    dotDl.style.display = 'none';
-    dotUl.style.display = 'none';
-    tip.style.display = 'none';
-  });
+  box.addEventListener('mouseleave', () => { if (hoverState) hoverState.active = false; toggleGuides('none'); });
 
   return { box, peakRx, peakTx };
 }
@@ -595,8 +404,33 @@ function pingPulseSvg() {
   );
 }
 
-function portDisplayName(name) {
-  if (name === 'pon') return '上联 XG-PON';
+const PON_MODES = {
+  '10gepon_sym': ['10G-EPON 对称', '10G-EPON', '10G/10G', 1],
+  '10gepon_asym': ['10G-EPON 非对称', '10G-EPON', '10G/1G', 1],
+  epon: ['EPON', 'EPON', '1G/1G', 1],
+  xgspon: ['XGS-PON', 'XGS-PON', '10G/10G', 0],
+  xgpon: ['XG-PON', 'XG-PON', '10G/2.5G', 0],
+  gpon: ['GPON', 'GPON', '2.5G/1.25G', 0],
+};
+
+function ponInfo(pon = {}) {
+  const raw = String(pon?.mode || '').trim().toLowerCase().replace(/-/g, '');
+  const key = PON_MODES[raw] ? raw : raw.includes('10gepon') ? (raw.includes('asym') ? '10gepon_asym' : '10gepon_sym') : raw.includes('epon') ? 'epon' : raw.includes('xgs') ? 'xgspon' : raw.includes('xg') ? 'xgpon' : raw.includes('gpon') ? 'gpon' : '';
+  const [label, short, cap, isEpon] = PON_MODES[key] || [pon?.mode ? String(pon.mode).toUpperCase() : 'PON', 'PON', '10G/2.5G', 0];
+  const st = String(pon?.state || '').trim();
+  const online = Boolean(
+    pon?.state_num === 5 || pon?.service_ready === true || pon?.registered === true ||
+    String(pon?.auth_status || '').toLowerCase() === 'authenticated' ||
+    /^O5\b|(?:EPON_)?LINK_UP|REGISTERED|AUTHENTICATED/i.test(st)
+  );
+  const eponSt = Boolean(isEpon || /LINK_UP/i.test(st));
+  const stateTag = online ? (eponSt ? '已上线' : 'O5') : (st || '等待注册');
+  const stateText = online ? (eponSt ? `${st || 'EPON_LINK_UP'} 正常上线` : 'O5 正常上线') : (st || '等待注册');
+  return { label, short, cap, isEpon: Boolean(isEpon), online, stateTag, stateText, hasMode: Boolean(key || pon?.mode) };
+}
+
+function portDisplayName(name, pon) {
+  if (name === 'pon') return `上联 ${ponInfo(pon).label}`;
   if (name === 'fttr' || name === 'fttr0') return '下联 FTTR PON';
   if (name === 'sfp') return 'SFP 2.5G 光口';
   if (name === 'lan1') return 'LAN1 (2.5G)';
@@ -605,7 +439,7 @@ function portDisplayName(name) {
 
 function portShortLabel(p) {
   if (p.label) return p.label;
-  if (p.name === 'pon') return 'XG-PON';
+  if (p.name === 'pon') return 'PON';
   if (p.name === 'fttr' || p.name === 'fttr0') return 'FTTR PON';
   if (p.name === 'sfp') return 'SFP';
   return String(p.name || '').toUpperCase();
@@ -651,16 +485,18 @@ function buildPhysicalPorts(ctx, ov, fttrData) {
 
   const out = [];
 
-  // 1. Uplink XG-PON optical port
+  // 1. Uplink PON optical port (mode-aware: 10G-EPON / EPON / XGS-PON / XG-PON / GPON)
   const ponRec = byName.pon || DEFAULT_PORTS[0];
-  const ponUp = Boolean(ponRec.up || pon.state_num === 5);
+  const pi = ponInfo(pon);
+  const ponUp = Boolean(ponRec.up || pi.online);
+  const ponCap = pi.hasMode ? pi.cap : ponRec.cap || pi.cap;
   out.push({
     ...ponRec,
     name: 'pon',
-    label: 'XG-PON',
+    label: pi.short,
     up: ponUp,
-    cap: ponRec.cap || '10G/2.5G',
-    sub: ponUp ? (pon.state_num === 5 ? '10G · O5' : portSpeedLabel({ ...ponRec, up: true })) : '未接入',
+    cap: ponCap,
+    sub: ponUp ? (pi.online ? `${ponCap.split('/')[0]} · ${pi.stateTag}` : portSpeedLabel({ ...ponRec, up: true })) : '未接入',
   });
 
   // 2. Downlink FTTR PON (fttr0 / UX3326S OLT optical port)
@@ -749,146 +585,42 @@ function buildPhysicalPorts(ctx, ov, fttrData) {
 }
 
 function openNodeModal(ctx, kind, ov) {
-  const home = ov?.home || {};
-  const pon = home.pon || {};
-  const wan = home.wan || {};
-  const cpu = home.cpu || {};
-  const mem = home.memory || {};
-  const offload = ov?.npu_live?.offload || {};
-  const wifi7 = ov?.wifi7_live?.mlo || {};
-  const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
-  const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
-  const ddrFlows = offload.hw_flows ?? hwFlows;
-  const hwRatio = fmtHwOffloadRatio(hwFlows, hwTotal);
-
+  const m = extractSysMetrics(ov), home = m.home, pon = home.pon || {}, wan = home.wan || {}, wifi7 = ov?.wifi7_live?.mlo || {};
   if (kind === 'internet') {
-    const dl = fmtSpeedPair(wan.rx_bps || 0);
-    const ul = fmtSpeedPair(wan.tx_bps || 0);
-    ctx.store.openModal(
-      '宽带与互联网链路',
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('连接状态', home.internet?.up ?? wan.up ? '宽带在线' : '未连接'),
-        ...kvRow('出口接口', wan.ifname || 'PPPoE', true),
-        ...kvRow('当前下行 / 上行', `${dl.val} ${dl.unit} / ${ul.val} ${ul.unit}`, true),
-        ...kvRow('累计接收 / 发送', `${fmtBytes(wan.rx_bytes)} / ${fmtBytes(wan.tx_bytes)}`, true),
-        ...kvRow('外网参考延迟', wan.rtt_ms != null ? `${Number(wan.rtt_ms).toFixed(1)} ms` : '--', true)
-      ),
-      h(
-        'div',
-        { class: 'row' },
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-primary',
-            onClick: () => {
-              ctx.store.closeModal();
-              ctx.store.navigate('wan/interfaces');
-            },
-          },
-          '前往网络接口 →'
-        ),
-        h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
-      )
-    );
+    const dl = fmtSpeedPair(wan.rx_bps || 0), ul = fmtSpeedPair(wan.tx_bps || 0);
+    ctx.store.openModal('宽带与互联网链路', h('dl', { class: 'kv-list' },
+      ...kvRow('连接状态', home.internet?.up ?? wan.up ? '宽带在线' : '未连接'),
+      ...kvRow('出口接口', wan.ifname || 'PPPoE', true),
+      ...kvRow('当前下行 / 上行', `${dl.val} ${dl.unit} / ${ul.val} ${ul.unit}`, true),
+      ...kvRow('累计接收 / 发送', `${fmtBytes(wan.rx_bytes)} / ${fmtBytes(wan.tx_bytes)}`, true),
+      ...kvRow('外网参考延迟', wan.rtt_ms != null ? `${Number(wan.rtt_ms).toFixed(1)} ms` : '--', true)
+    ), modalFooter(ctx, ['wan/interfaces', '前往网络接口 →', true]));
     return;
   }
-
   if (kind === 'pon') {
-    ctx.store.openModal(
-      'XG-PON 光路实况',
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('光路状态', pon.state_num === 5 ? 'O5 正常上线' : pon.state || '等待注册'),
-        ...kvRow('制式模式', (pon.mode || 'XG-PON').toUpperCase(), true),
-        ...kvRow('接收光功率 (RX)', pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm` : '--', true),
-        ...kvRow('发射光功率 (TX)', pon.tx_dbm != null ? `${Number(pon.tx_dbm).toFixed(2)} dBm` : '--', true),
-        ...kvRow('激光偏置电流', pon.bias_ma != null ? `${Number(pon.bias_ma).toFixed(2)} mA` : '--', true),
-        ...kvRow('局端 OLT 厂商', pon.olt_vendor || '--', true),
-        ...kvRow('ONU-ID / EqD', `${pon.onu_id || '--'} / ${pon.eqd ?? '--'}`, true)
-      ),
-      h(
-        'div',
-        { class: 'row' },
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-primary',
-            onClick: () => {
-              ctx.store.closeModal();
-              ctx.store.navigate('wan/pon');
-            },
-          },
-          '查看光模块与 PON →'
-        ),
-        h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
-      )
-    );
+    const pi = ponInfo(pon);
+    ctx.store.openModal(`${pi.label} 光路实况`, h('dl', { class: 'kv-list' },
+      ...kvRow('光路状态', pi.stateText),
+      ...kvRow('制式模式', pi.label, true),
+      ...kvRow('接收光功率 (RX)', fmtDbm(pon.rx_dbm), true),
+      ...kvRow('发射光功率 (TX)', fmtDbm(pon.tx_dbm), true),
+      ...kvRow('激光偏置电流', pon.bias_ma != null ? `${Number(pon.bias_ma).toFixed(2)} mA` : '--', true),
+      ...kvRow('局端 OLT 厂商', pon.olt_vendor || '--', true),
+      ...kvRow('ONU-ID / EqD', `${pon.onu_id || '--'} / ${pon.eqd ?? '--'}`, true)
+    ), modalFooter(ctx, ['wan/pon', '查看光模块与 PON →', true]));
     return;
   }
-
-  ctx.store.openModal(
-    `${home.device?.model || ctx.board?.model || '铁核光网关'} 硬件概览`,
-    h(
-      'div',
-      { class: 'stack' },
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('设备型号', home.device?.model || ctx.board?.model || 'G100S-17N3', true),
-        ...kvRow('系统内核', home.device?.kernel || '--', true),
-        ...kvRow('连续运行', home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--'),
-        ...kvRow(
-          '双核处理器',
-          `CPU0 ${cpu.cpu0_pct ?? 0}% (${cpu.cpu0_khz ? Math.round(cpu.cpu0_khz / 1000) : 1200}MHz) · CPU1 ${cpu.cpu1_pct ?? 0}% (${cpu.cpu1_khz ? Math.round(cpu.cpu1_khz / 1000) : 1200}MHz)`,
-          true
-        ),
-        ...kvRow('可用内存', mem.avail_kb ? `${Math.round(mem.avail_kb / 1024)} MB / ${Math.round((mem.total_kb || 0) / 1024)} MB` : '--', true),
-        ...kvRow(
-          '硬件加速状态',
-          hwFlows > 0
-            ? `DDR 硬件流 ${ddrFlows} 流 · 片上 ZCAM ${offload.zcam_used ?? ov?.npu?.zcam_used ?? 0}/${offload.zcam_capacity ?? 5120}`
-            : hwRatio.text,
-          true
-        ),
-        ...kvRow('Wi-Fi 7 MLO', wifi7.active ? `双频并发 (${wifi7.ssid || '已开启'})` : '单频 / 未启用'),
-        ...kvRow('NAT 模式', offload.fullcone_active ? 'FullCone 硬件转发' : '标准 NAT')
-      )
-    ),
-    h(
-      'div',
-      { class: 'row' },
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-primary',
-          onClick: () => {
-            ctx.store.closeModal();
-            ctx.store.navigate('traffic/qos');
-          },
-        },
-        '前往流控与加速 →'
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn',
-          onClick: () => {
-            ctx.store.closeModal();
-            ctx.store.navigate('lab/blackbox');
-          },
-        },
-        '硬件诊断 →'
-      ),
-      h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
-    )
-  );
+  const mb = (kb) => Math.round((kb || 0) / 1024);
+  ctx.store.openModal(`${home.device?.model || ctx.board?.model || '铁核光网关'} 硬件概览`, h('dl', { class: 'kv-list' },
+    ...kvRow('设备型号', home.device?.model || ctx.board?.model || 'G100S-17N3', true),
+    ...kvRow('系统内核', home.device?.kernel || '--', true),
+    ...kvRow('连续运行', home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--'),
+    ...kvRow('双核处理器', `CPU0 ${m.c0}% (${m.mhz0}MHz) · CPU1 ${m.c1}% (${m.mhz1}MHz)`, true),
+    ...kvRow('可用内存', m.mAv ? `${mb(m.mAv)} MB / ${mb(m.mTot)} MB` : '--', true),
+    ...kvRow('硬件加速状态', m.hwF > 0 ? `DDR 硬件流 ${m.ddrF} 流 · 片上 ZCAM ${m.zcU}/${m.zcC}` : m.hwR.text, true),
+    ...kvRow('Wi-Fi 7 MLO', wifi7.active ? `双频并发 (${wifi7.ssid || '已开启'})` : '单频 / 未启用'),
+    ...kvRow('NAT 模式', m.off.fullcone_active ? 'FullCone 硬件转发' : '标准 NAT')
+  ), modalFooter(ctx, ['traffic/qos', '前往流控与加速 →', true], ['lab/blackbox', '硬件诊断 →', false]));
 }
 
 function openPortModal(ctx, port, ov) {
@@ -916,7 +648,7 @@ function openPortModal(ctx, port, ov) {
       ...kvRow('下行激光状态', laserTxt),
       ...kvRow('在线 / 登记从光猫', olt ? `${port.onlineOnus ?? 0} 台在线 / ${port.totalOnus ?? 0} 台登记` : '未采集', true),
       ...kvRow('光模块型号', mod['光模块型号'] || 'UX3326S', true),
-      ...kvRow('发射 / 接收光功率', mod['发射光功率dBm'] != null ? `${Number(mod['发射光功率dBm']).toFixed(2)} dBm / ${mod['接收光功率dBm'] != null ? Number(mod['接收光功率dBm']).toFixed(2) : '--'} dBm` : '--', true),
+      ...kvRow('发射 / 接收光功率', mod['发射光功率dBm'] != null ? `${fmtDbm(mod['发射光功率dBm'])} / ${fmtDbm(mod['接收光功率dBm'])}` : '--', true),
       ...kvRow('温度 / 电压 / 偏流', mod['模块温度C'] != null ? `${Number(mod['模块温度C']).toFixed(1)} °C · ${mod['供电电压V'] ?? '--'} V · ${mod['偏置电流mA'] ?? '--'} mA` : '--', true),
     ];
     targetRoute = 'wireless/fttr';
@@ -933,9 +665,10 @@ function openPortModal(ctx, port, ov) {
       ...kvRow('累计收发流量', port.up ? `${fmtBytes(port.rx_bytes)} / ${fmtBytes(port.tx_bytes)}` : '--', true),
     ];
   } else {
+    const pi = ponInfo(pon);
     rows = [
-      ...kvRow('端口名称', portDisplayName(port.name), true),
-      ...kvRow('硬件规格', port.cap || (isPon ? '10G/2.5G' : '千兆以太网'), true),
+      ...kvRow('端口名称', portDisplayName(port.name, pon), true),
+      ...kvRow('硬件规格', port.cap || (isPon ? pi.cap : '千兆以太网'), true),
       ...kvRow('链路状态', port.up ? '已连接' : port.sfpOccupied ? 'SFP 光口占用中' : '未接入'),
       ...kvRow('协商速率', portSpeedLabel(port), true),
       ...kvRow('双工模式', port.duplex === 'full' ? '全双工' : port.duplex === 'half' ? '半双工' : port.up ? '自动协商' : '--'),
@@ -944,8 +677,9 @@ function openPortModal(ctx, port, ov) {
     ];
     if (isPon) {
       rows.push(
-        ...kvRow('光路状态', pon.state_num === 5 ? 'O5 正常上线' : pon.state || '--'),
-        ...kvRow('接收 / 发射光功率', pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm / ${pon.tx_dbm != null ? Number(pon.tx_dbm).toFixed(2) : '--'} dBm` : '--', true),
+        ...kvRow('制式模式', pi.label, true),
+        ...kvRow('光路状态', pi.stateText),
+        ...kvRow('接收 / 发射光功率', pon.rx_dbm != null ? `${fmtDbm(pon.rx_dbm)} / ${fmtDbm(pon.tx_dbm)}` : '--', true),
         ...kvRow('OLT 厂商', pon.olt_vendor || '--', true)
       );
       targetRoute = 'wan/pon';
@@ -956,7 +690,7 @@ function openPortModal(ctx, port, ov) {
   }
 
   ctx.store.openModal(
-    `物理端口详情 · ${portDisplayName(port.name)}`,
+    `物理端口详情 · ${portDisplayName(port.name, pon)}`,
     h(
       'div',
       { class: 'stack' },
@@ -971,23 +705,7 @@ function openPortModal(ctx, port, ov) {
       ),
       h('dl', { class: 'kv-list' }, ...rows)
     ),
-    h(
-      'div',
-      { class: 'row' },
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-primary',
-          onClick: () => {
-            ctx.store.closeModal();
-            ctx.store.navigate(targetRoute);
-          },
-        },
-        targetLabel
-      ),
-      h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
-    )
+    modalFooter(ctx, [targetRoute, targetLabel, true])
   );
 }
 
@@ -1045,23 +763,7 @@ function openAppModal(ctx, app) {
       ),
       devSection
     ),
-    h(
-      'div',
-      { class: 'row' },
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-primary',
-          onClick: () => {
-            ctx.store.closeModal();
-            ctx.store.navigate('traffic/apps');
-          },
-        },
-        '应用流控管理 →'
-      ),
-      h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
-    )
+    modalFooter(ctx, ['traffic/apps', '应用流控管理 →', true])
   );
 }
 
@@ -1271,8 +973,8 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
   const wifi7 = ov?.wifi7_live?.mlo || {};
 
   const netUp = home.internet?.up ?? Boolean(wan.up);
-  const ponO5 = pon.state_num === 5;
-  const ponRxTxt = pon.rx_dbm != null ? `${Number(pon.rx_dbm).toFixed(2)} dBm` : '未采集';
+  const pi = ponInfo(pon);
+  const ponRxTxt = fmtDbm(pon.rx_dbm, '未采集');
   const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
   const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
   const ddrFlows = offload.hw_flows ?? hwFlows;
@@ -1284,19 +986,12 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
   const hasClients = Number(wirelessCount) + Number(wiredCount) > 0;
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, '全光网络拓扑'),
-      h(
-        'div',
-        { class: 'row' },
-        renderBadge(netUp ? 'ok' : 'danger', netUp ? '宽带在线' : '宽带断开'),
-        ponO5 ? renderBadge('info', `XG-PON O5 · ${ponRxTxt}`) : renderBadge('warn', pon.state || '等待光路注册'),
-        wifi7.active ? renderBadge('ok', 'Wi-Fi 7 MLO') : null,
-        scenarioSlotEl || null
-      )
-    ),
+    cardHead('全光网络拓扑', h('div', { class: 'row' },
+      renderBadge(netUp ? 'ok' : 'danger', netUp ? '宽带在线' : '宽带断开'),
+      pi.online ? renderBadge('info', `${pi.short} ${pi.stateTag} · ${ponRxTxt}`) : renderBadge('warn', pon.state || '等待光路注册'),
+      wifi7.active ? renderBadge('ok', 'Wi-Fi 7 MLO') : null,
+      scenarioSlotEl || null
+    )),
     // Full-width Dynamic Optical Pulse 4-Node Topology (clean minimal Apple / 3.3.1 style)
     h(
       'div',
@@ -1318,18 +1013,18 @@ function renderHeroTopologyCard(ctx, ov, scenarioSlotEl) {
           ),
           pulseConnector(wan.ifname || 'PPPoE', netUp, 'var(--blue)')
         ),
-        // Node 2: XG-PON Optical
+        // Node 2: Mode-Aware PON Optical
         h(
           'button',
           { type: 'button', class: 'topo-node', onClick: () => openNodeModal(ctx, 'pon', ov) },
           h('div', { class: 'topo-tile' }, topoSvg('fiber')),
-          h('span', { class: 'topo-k' }, 'XG-PON O5'),
+          h('span', { class: 'topo-k' }, `${pi.short} ${pi.online ? pi.stateTag : '光路'}`),
           h(
             'span',
             { class: 'topo-v' },
-            ponO5 ? `${ponRxTxt}${pon.olt_vendor ? ` · ${pon.olt_vendor}` : ''}` : pon.state || '等待注册'
+            pi.online ? `${ponRxTxt}${pon.olt_vendor ? ` · ${pon.olt_vendor}` : ''}` : pon.state || '等待注册'
           ),
-          pulseConnector(ponO5 ? '10G/2.5G' : '光路', ponO5, '#10b981')
+          pulseConnector(pi.online ? pi.cap : '光路', pi.online, '#10b981')
         ),
         // Node 3: Gateway Core
         h(
@@ -1416,22 +1111,11 @@ function renderTrafficCard(ctx, ov, hoverState) {
   const peakUl = fmtSpeedPair(peakTx);
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, '实时流量示波器'),
-      h(
-        'div',
-        { class: 'row', style: { gap: '8px' } },
-        renderBadge('info', `峰值 ↓ ${peakDl.val} ${peakDl.unit} · ↑ ${peakUl.val} ${peakUl.unit}`),
-        h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, `${samples.length}s 采样`),
-        h(
-          'button',
-          { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/timemachine') },
-          '历史回放 →'
-        )
-      )
-    ),
+    cardHead('实时流量示波器', h('div', { class: 'row', style: { gap: '8px' } },
+      renderBadge('info', `峰值 ↓ ${peakDl.val} ${peakDl.unit} · ↑ ${peakUl.val} ${peakUl.unit}`),
+      h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, `${samples.length}s 采样`),
+      ghostNav(ctx, 'overview/timemachine', '历史回放 →')
+    )),
     h(
       'div',
       { class: 'traffic-body' },
@@ -1462,134 +1146,93 @@ function renderTrafficCard(ctx, ov, hoverState) {
   );
 }
 
+function modalFooter(ctx, ...links) {
+  return h('div', { class: 'row' },
+    ...links.map(([route, label, primary]) => h('button', {
+      type: 'button',
+      class: primary ? 'btn btn-primary' : 'btn',
+      onClick: () => { ctx.store.closeModal(); ctx.store.navigate(route); },
+    }, label)),
+    h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '关闭')
+  );
+}
+
+function extractSysMetrics(ov) {
+  const home = ov?.home || {}, npu = ov?.npu_live || {}, cpu = home.cpu || {}, mem = home.memory || {}, th = home.thermal || {}, off = npu.offload || {};
+  const clamp = (n) => Math.max(0, Math.min(100, Math.round(Number(n || 0))));
+  const c0 = clamp(cpu.cpu0_pct ?? cpu.total_pct), c1 = clamp(cpu.cpu1_pct ?? cpu.total_pct);
+  const mhz0 = Math.round((cpu.cpu0_khz || npu.system?.cpu_cur_khz || 1200000) / 1000);
+  const mhz1 = cpu.cpu1_khz ? Math.round(cpu.cpu1_khz / 1000) : mhz0;
+  const mTot = mem.total_kb || ov?.memory?.total_kb || 0, mAv = mem.avail_kb || ov?.memory?.available_kb || 0;
+  const mUsed = mem.used_kb || Math.max(0, mTot - mAv);
+  const mPct = mem.used_pct != null ? clamp(mem.used_pct) : mTot > 0 ? clamp((mUsed / mTot) * 100) : 0;
+  const hwTot = off.conntrack_total ?? ov?.npu?.ct_total ?? 0, hwF = off.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
+  return {
+    home, npu, cpu, mem, th, off, clamp,
+    c0, c1, cTot: clamp(cpu.total_pct ?? (c0 + c1) / 2), mhz0, mhz1,
+    sirq: Math.round(Number(cpu.sirq_pct ?? 0)), irq: Math.round(Number(cpu.irq_pct ?? 0)),
+    mTot, mAv, mUsed, mPct,
+    hwTot, hwF, ddrF: off.hw_flows ?? hwF, hwR: fmtHwOffloadRatio(hwF, hwTot),
+    zcU: off.zcam_used ?? ov?.npu?.zcam_used ?? 0, zcC: off.zcam_capacity ?? ov?.npu?.zcam_capacity ?? 5120,
+  };
+}
+
+function renderCorePill(idx, mhz, pct) {
+  return h('div', { class: 'core-pill' },
+    h('div', { class: 'core-pill-top' }, h('span', null, `CPU ${idx} · ${mhz} MHz`), h('strong', { class: 'mono' }, `${pct}%`)),
+    renderProgressBar(pct, 'auto')
+  );
+}
+
+function subscribeRouteLive(ctx, wrap, subRoute, onChange) {
+  if (typeof window === 'undefined' || typeof ctx.store?.subscribe !== 'function') return;
+  let wasConnected = Boolean(wrap.isConnected);
+  let unsub = null;
+  const detach = () => { if (unsub) { unsub(); unsub = null; } };
+  unsub = ctx.store.subscribe((st, changed) => {
+    const left = st.route && (st.route.domain !== 'overview' || (st.route.subRoute && st.route.subRoute !== subRoute));
+    const out = Boolean(st.auth?.checked && st.auth?.authenticated === false);
+    if (wrap.isConnected) wasConnected = true;
+    else if (wasConnected || left || out) { detach(); return; }
+    else return;
+    if (!Array.isArray(changed)) return;
+    if (out || (changed.includes('route') && left)) { detach(); return; }
+    onChange(st, changed);
+  });
+}
+
 function renderSiliconThermalCard(ctx, ov) {
-  const home = ov?.home || {};
-  const npuLive = ov?.npu_live || {};
-  const cpu = home.cpu || {};
-  const mem = home.memory || {};
-  const thermal = home.thermal || {};
-  const offload = npuLive.offload || {};
-
-  const cpu0Pct = Math.max(0, Math.min(100, Math.round(Number(cpu.cpu0_pct ?? cpu.total_pct ?? 0))));
-  const cpu1Pct = Math.max(0, Math.min(100, Math.round(Number(cpu.cpu1_pct ?? cpu.total_pct ?? 0))));
-  const cpu0Mhz = cpu.cpu0_khz
-    ? Math.round(cpu.cpu0_khz / 1000)
-    : npuLive.system?.cpu_cur_khz
-      ? Math.round(npuLive.system.cpu_cur_khz / 1000)
-      : 1200;
-  const cpu1Mhz = cpu.cpu1_khz ? Math.round(cpu.cpu1_khz / 1000) : cpu0Mhz;
-  const sirqPct = cpu.sirq_pct != null ? Math.round(Number(cpu.sirq_pct)) : 0;
-
-  const memTotalKb = mem.total_kb || ov?.memory?.total_kb || 0;
-  const memAvailKb = mem.avail_kb || ov?.memory?.available_kb || 0;
-  const memUsedKb = mem.used_kb || Math.max(0, memTotalKb - memAvailKb);
-  const memPct = mem.used_pct != null ? Math.round(Number(mem.used_pct)) : memTotalKb > 0 ? Math.round((memUsedKb / memTotalKb) * 100) : 0;
-
-  const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
-  const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
-  const ddrFlows = offload.hw_flows ?? hwFlows;
-  const zcamUsed = offload.zcam_used ?? ov?.npu?.zcam_used ?? 0;
-  const zcamCap = offload.zcam_capacity ?? ov?.npu?.zcam_capacity ?? 5120;
-  const hwRatio = fmtHwOffloadRatio(hwFlows, hwTotal);
+  const m = extractSysMetrics(ov);
+  const mb = (kb) => Math.round((kb || 0) / 1024);
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h('h3', null, '双核硅片与温控'),
-      h(
-        'div',
-        { class: 'row', style: { gap: '8px' } },
-        h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `负载 ${cpu.load1 ?? npuLive.system?.load1 ?? '--'} · 软中断 ${sirqPct}%`),
-        h(
-          'button',
-          { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/resources') },
-          '系统资源 →'
-        )
-      )
-    ),
-    h(
-      'div',
-      { class: 'sys-body' },
-      // Independent CPU0 & CPU1 live load bars & frequencies
-      h(
-        'div',
-        { class: 'dual-core-grid' },
-        h(
-          'div',
-          { class: 'core-pill' },
-          h(
-            'div',
-            { class: 'core-pill-top' },
-            h('span', null, `CPU 0 · ${cpu0Mhz} MHz`),
-            h('strong', { class: 'mono' }, `${cpu0Pct}%`)
-          ),
-          renderProgressBar(cpu0Pct, 'auto')
-        ),
-        h(
-          'div',
-          { class: 'core-pill' },
-          h(
-            'div',
-            { class: 'core-pill-top' },
-            h('span', null, `CPU 1 · ${cpu1Mhz} MHz`),
-            h('strong', { class: 'mono' }, `${cpu1Pct}%`)
-          ),
-          renderProgressBar(cpu1Pct, 'auto')
-        )
+    cardHead('双核硅片与温控', h('div', { class: 'row', style: { gap: '8px' } },
+      h('span', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, `负载 ${m.cpu.load1 ?? m.npu.system?.load1 ?? '--'} · 软中断 ${m.sirq}%`),
+      ghostNav(ctx, 'overview/resources', '系统资源 →')
+    )),
+    h('div', { class: 'sys-body' },
+      h('div', { class: 'dual-core-grid' }, renderCorePill(0, m.mhz0, m.c0), renderCorePill(1, m.mhz1, m.c1)),
+      h('div', { class: 'sys-row' },
+        h('div', null, h('b', null, '物理内存'), h('span', { class: 'sr-sub mono' }, `可用 ${mb(m.mAv)}/${mb(m.mTot)} MB`)),
+        h('span', { class: 'mem-ticks', style: { background: `linear-gradient(to right, var(--chart-down) ${m.mPct}%, var(--border) ${m.mPct}%)` } }),
+        h('strong', { class: 'mono' }, `${m.mPct}%`)
       ),
-      // Memory 25-segment grid bar
-      h(
-        'div',
-        { class: 'sys-row' },
-        h(
-          'div',
-          null,
-          h('b', null, '物理内存'),
-          h('span', { class: 'sr-sub mono' }, `可用 ${Math.round(memAvailKb / 1024)}/${Math.round(memTotalKb / 1024)} MB`)
-        ),
-        h('span', {
-          class: 'mem-ticks',
-          style: { background: `linear-gradient(to right, var(--chart-down) ${memPct}%, var(--border) ${memPct}%)` },
-        }),
-        h('strong', { class: 'mono' }, `${memPct}%`)
-      ),
-      // Accurate DDR hardware flow table vs on-chip ZCAM readout (honest hw=0 guard)
-      h(
-        'div',
-        { class: 'core-pill', style: { marginTop: '6px' } },
-        h(
-          'div',
-          { class: 'spread', style: { marginBottom: '6px' } },
+      h('div', { class: 'core-pill', style: { marginTop: '6px' } },
+        h('div', { class: 'spread', style: { marginBottom: '6px' } },
           h('b', { style: { fontSize: '13.5px' } }, 'NPU 硬件加速'),
-          h(
-            'strong',
-            {
-              class: 'mono',
-              style:
-                hwFlows > 0
-                  ? { fontSize: '13.5px', color: 'var(--green)' }
-                  : { fontSize: '12.5px', color: 'var(--amber)' },
-            },
-            hwFlows > 0 ? `DDR 硬件流 ${ddrFlows} 流` : hwRatio.text
-          )
+          h('strong', { class: 'mono', style: m.hwF > 0 ? { fontSize: '13.5px', color: 'var(--green)' } : { fontSize: '12.5px', color: 'var(--amber)' } }, m.hwF > 0 ? `DDR 硬件流 ${m.ddrF} 流` : m.hwR.text)
         ),
-        renderProgressBar(hwFlows > 0 ? hwRatio.pct ?? 0 : 0, hwFlows > 0 ? 'green' : 'amber'),
-        h(
-          'div',
-          { class: 'spread', style: { marginTop: '6px', fontSize: '12px', color: 'var(--muted)', gap: '6px' } },
-          h('span', { class: 'mono', style: { minWidth: 0, wordBreak: 'break-word' } }, `DDR 硬件流 ${ddrFlows} 流 · 片上 ZCAM ${zcamUsed}/${zcamCap}`),
-          offload.fullcone_active ? renderBadge('ok', 'FullCone') : null
+        renderProgressBar(m.hwF > 0 ? m.hwR.pct ?? 0 : 0, m.hwF > 0 ? 'green' : 'amber'),
+        h('div', { class: 'spread', style: { marginTop: '6px', fontSize: '12px', color: 'var(--muted)', gap: '6px' } },
+          h('span', { class: 'mono', style: { minWidth: 0, wordBreak: 'break-word' } }, `DDR 硬件流 ${m.ddrF} 流 · 片上 ZCAM ${m.zcU}/${m.zcC}`),
+          m.off.fullcone_active ? renderBadge('ok', 'FullCone') : null
         )
       ),
-      // 4-Channel Colored Thermal Strip
-      h(
-        'div',
-        { class: 'thermal-strip' },
-        renderThermalCell('处理器', thermal.soc_c, 1),
-        renderThermalCell('5G Wi-Fi', thermal.wifi5_c, 0),
-        renderThermalCell('2.4G Wi-Fi', thermal.wifi24_c, 0),
-        renderThermalCell('光模块', thermal.optical_c, 1)
+      h('div', { class: 'thermal-strip' },
+        renderThermalCell('处理器', m.th.soc_c, 1),
+        renderThermalCell('5G Wi-Fi', m.th.wifi5_c, 0),
+        renderThermalCell('2.4G Wi-Fi', m.th.wifi24_c, 0),
+        renderThermalCell('光模块', m.th.optical_c, 1)
       )
     )
   );
@@ -1601,21 +1244,8 @@ function renderPortsCard(ctx, ov, fttrData) {
   const gridCls = ports.length <= 6 ? 'ports-grid cols-3' : 'ports-grid';
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h(
-        'div',
-        { class: 'row', style: { gap: '8px' } },
-        h('h3', null, '交互式物理端口面板'),
-        renderBadge(upCnt > 0 ? 'info' : 'muted', `${upCnt}/${ports.length} 已连接`)
-      ),
-      h(
-        'div',
-        { class: 'row' },
-        h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '点击端口查看详情'),
-        h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('wan/interfaces') }, '管理接口 →')
-      )
+    cardHead(h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, '交互式物理端口面板'), renderBadge(upCnt > 0 ? 'info' : 'muted', `${upCnt}/${ports.length} 已连接`)),
+      h('div', { class: 'row' }, h('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '点击端口查看详情'), ghostNav(ctx, 'wan/interfaces', '管理接口 →'))
     ),
     h(
       'div',
@@ -1717,24 +1347,8 @@ function renderAppsWallCard(ctx, ov) {
     : h('div', { class: 'empty-box' }, '当前暂无活跃应用记录，有业务流量经过路由器后将自动展示');
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h(
-        'div',
-        { class: 'row' },
-        h('h3', null, '当前活跃应用墙'),
-        apps.length ? renderBadge('info', `Top ${apps.length}`) : null
-      ),
-      h(
-        'button',
-        { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('traffic/apps') },
-        '应用流控管理 →'
-      )
-    ),
-    body,
-    null,
-    'topo-card'
+    cardHead(h('div', { class: 'row' }, h('h3', null, '当前活跃应用墙'), apps.length ? renderBadge('info', `Top ${apps.length}`) : null), ghostNav(ctx, 'traffic/apps', '应用流控管理 →')),
+    body, null, 'topo-card'
   );
 }
 
@@ -1907,88 +1521,84 @@ async function renderConnectionsSub(ctx) {
   paintTable();
 
   return renderCard(
-    h(
-      'div',
-      { class: 'spread', style: { width: '100%' } },
-      h(
-        'div',
-        { class: 'row' },
-        h('h3', null, `当前活跃连接 (${rows.length})`),
-        renderBadge('ok', `硬解 ${hwCnt}`),
-        swCnt > 0 ? renderBadge('info', `快转 ${swCnt}`) : null
-      ),
-      searchInput
-    ),
+    cardHead(h('div', { class: 'row' }, h('h3', null, `当前活跃连接 (${rows.length})`), renderBadge('ok', `硬解 ${hwCnt}`), swCnt > 0 ? renderBadge('info', `快转 ${swCnt}`) : null), searchInput),
     tableHost
   );
 }
 
-// Sub-view: System Resources
-function renderResourcesSub(ctx, ov) {
-  const home = ov?.home || {};
-  const cpu = home.cpu || {};
-  const mem = home.memory || {};
-  const dev = home.device || {};
-  const thermal = home.thermal || {};
-  const offload = ov?.npu_live?.offload || {};
-  const wifi = ov?.npu_live?.wifi || home.wifi || {};
-  const bands = Array.isArray(wifi.bands) ? wifi.bands : [];
-  const hwTotal = offload.conntrack_total ?? ov?.npu?.ct_total ?? 0;
-  const hwFlows = offload.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0;
-  const hwRatio = fmtHwOffloadRatio(hwFlows, hwTotal);
+// Sub-view: System Resources (macOS Activity Monitor + Apple Bento)
+const GOV_MAP = { performance: ['满速', '满速运行', 'info'], schedutil: ['自动', '自动调频', 'ok'], powersave: ['节能', '节能模式', 'ok'], ondemand: ['动态', '按需调频', 'info'], conservative: ['保守', '保守调频', 'muted'] };
 
-  return h(
-    'div',
-    { class: 'grid-2' },
-    renderCard(
-      '处理器与系统负载',
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('设备型号', dev.model || ctx.board?.model || 'G100S-17N3', true),
-        ...kvRow('内核版本', dev.kernel || '--', true),
-        ...kvRow('运行时长', dev.uptime_sec != null ? fmtDuration(dev.uptime_sec) : '--'),
-        ...kvRow('CPU 0 频率 / 负载', `${cpu.cpu0_khz ? Math.round(cpu.cpu0_khz / 1000) : 1200} MHz · ${cpu.cpu0_pct ?? 0}%`, true),
-        ...kvRow('CPU 1 频率 / 负载', `${cpu.cpu1_khz ? Math.round(cpu.cpu1_khz / 1000) : 1200} MHz · ${cpu.cpu1_pct ?? 0}%`, true),
-        ...kvRow('软中断 / 硬中断', `${cpu.sirq_pct ?? 0}% / ${cpu.irq_pct ?? 0}%`, true),
-        ...kvRow('1/5/15 分钟负载', `${cpu.load1 ?? '--'} / ${cpu.load5 ?? '--'} / ${cpu.load15 ?? '--'}`, true),
-        ...kvRow('调频策略', cpu.governor || 'schedutil', true)
-      )
-    ),
-    renderCard(
-      '内存、存储与温控',
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('物理内存总量', mem.total_kb ? `${Math.round(mem.total_kb / 1024)} MB` : '--', true),
-        ...kvRow('可用内存', mem.avail_kb ? `${Math.round(mem.avail_kb / 1024)} MB` : '--', true),
-        ...kvRow('缓存 / 缓冲 / Slab', `${Math.round((mem.cached_kb || 0) / 1024)} / ${Math.round((mem.buffers_kb || 0) / 1024)} / ${Math.round((mem.slab_kb || 0) / 1024)} MB`, true),
-        ...kvRow('zRAM 压缩交换', `${Math.round((mem.zram_used_kb || 0) / 1024)} / ${Math.round((mem.zram_total_kb || 0) / 1024)} MB`, true),
-        ...kvRow('闪存可用空间', dev.overlay_total_kb ? `${Math.round((dev.overlay_free_kb || 0) / 1024)} / ${Math.round(dev.overlay_total_kb / 1024)} MB` : '--', true),
-        ...kvRow('4 路芯片温度', `处理器 ${thermal.soc_c ?? '--'}°C · 5G ${thermal.wifi5_c ?? '--'}°C · 2.4G ${thermal.wifi24_c ?? '--'}°C · 光模块 ${thermal.optical_c ?? '--'}°C`, true)
-      )
-    ),
-    renderCard(
-      '硬件转发与无线射频引擎',
-      h(
-        'dl',
-        { class: 'kv-list' },
-        ...kvRow('DDR 硬件流 / 活跃连接', hwFlows > 0 ? `${offload.hw_flows ?? hwFlows} 流 / ${hwTotal} 条` : hwRatio.text, true),
-        ...kvRow('片上 ZCAM 槽位', `${offload.zcam_used ?? ov?.npu?.zcam_used ?? 0} / ${offload.zcam_capacity ?? 5120}`, true),
-        ...kvRow('FullCone NAT', offload.fullcone_active ? '已开启' : '未开启'),
-        ...kvRow('拥塞控制算法', (offload.tcp_cc || 'bbr').toUpperCase(), true),
-        ...kvRow(
-          '无线射频状态',
-          bands.length
-            ? bands.map((b, idx) => `${idx === 0 ? '2.4G' : '5G'} 信道 ${b.channel || '--'} (${b.width_mhz || '--'}MHz)`).join(' · ')
-            : '未采集',
-          true
-        )
-      ),
-      null,
-      'topo-card'
-    )
+function resTherm(v) {
+  if (v == null || Number.isNaN(Number(v))) return { n: null, c: 'var(--muted)', t: 'muted', l: '未采集' };
+  const n = Number(v);
+  return n > 75 ? { n, c: 'var(--red)', t: 'danger', l: '温度偏高' } : n >= 60 ? { n, c: 'var(--amber)', t: 'warn', l: '温和偏高' } : { n, c: 'var(--green)', t: 'ok', l: '温控极佳' };
+}
+
+function resKpi(label, right, val, unit, pct, barTone, fL, fR, valColor) {
+  return h('div', { class: 'stat-tile' },
+    h('div', { class: 'spread' }, h('span', { class: 'stat-label' }, label), right),
+    h('div', { class: 'res-kpi-val mono', style: valColor ? { color: valColor } : null }, val, h('small', null, unit)),
+    renderProgressBar(pct, barTone),
+    h('div', { class: 'spread res-kpi-foot' }, fL, fR)
   );
+}
+
+function renderResourcesSub(ctx, ov) {
+  const m = extractSysMetrics(ov), dev = m.home.device || {}, bands = Array.isArray((m.npu.wifi || m.home.wifi)?.bands) ? (m.npu.wifi || m.home.wifi).bands : [];
+  const mb = (kb) => Math.round((kb || 0) / 1024), tone = (p) => (p >= 85 ? 'danger' : p >= 70 ? 'warn' : 'ok');
+  const gRaw = String(m.cpu.governor || 'performance').toLowerCase();
+  const [gShort, gName, gTone] = GOV_MAP[gRaw] || [gRaw, gRaw, 'muted'];
+  const gFull = `${gName} (${gRaw})`;
+
+  const cBuf = (m.mem.cached_kb || 0) + (m.mem.buffers_kb || 0), slab = m.mem.slab_kb || 0;
+  const actKb = Math.max(0, m.mTot - (m.mem.free_kb ?? Math.max(0, m.mAv - cBuf)) - cBuf - slab);
+  const mSeg = (kb) => (m.mTot > 0 ? Math.max(0, Math.min(100, (kb / m.mTot) * 100)).toFixed(1) : '0');
+  const zTot = m.mem.zram_total_kb || 0, zUsed = m.mem.zram_used_kb || ov?.memory?.zram_used_kb || 0, zPct = zTot > 0 ? m.clamp((zUsed / zTot) * 100) : 0;
+  const fTot = dev.overlay_total_kb || 0, fFree = dev.overlay_free_kb || 0, fUsed = Math.max(0, fTot - fFree), fPct = fTot > 0 ? m.clamp((fUsed / fTot) * 100) : 0;
+
+  const sensors = [['处理器 SoC', m.th.soc_c, 1], ['5G Wi-Fi', m.th.wifi5_c, 0], ['2.4G Wi-Fi', m.th.wifi24_c, 0], ['光模块', m.th.optical_c, 1]];
+  let peakV = null, peakL = '';
+  for (const [l, v] of sensors) if (v != null && !Number.isNaN(Number(v)) && (peakV == null || Number(v) > peakV)) { peakV = Number(v); peakL = l; }
+  const pm = resTherm(peakV), zcPct = m.zcC > 0 ? m.clamp((m.zcU / m.zcC) * 100) : 0;
+  const navLink = (r, l) => h('button', { type: 'button', class: 'res-link', onClick: () => ctx.store.navigate(r) }, l);
+  const bento = (lbl, right, body, sub, mono) => h('div', { class: 'res-bento' },
+    right ? h('div', { class: 'spread' }, h('span', { class: 'stat-label' }, lbl), right) : h('span', { class: 'stat-label' }, lbl),
+    ...body, h('div', { class: `stat-sub${mono ? ' mono' : ''}` }, sub)
+  );
+
+  const kpis = h('div', { class: 'grid-4 res-kpis' },
+    resKpi('CPU 综合负载', navLink('system/general', '调频设置 →'), String(m.cTot), '%', m.cTot, 'auto', h('span', { class: 'mono' }, `${m.mhz0} MHz`), renderBadge(gTone, gShort)),
+    resKpi('可用物理内存', renderBadge(tone(m.mPct), `已用 ${m.mPct}%`), m.mTot > 0 ? String(mb(m.mAv)) : '--', 'MB', m.mPct, 'auto', h('span', { class: 'mono' }, `总量 ${m.mTot > 0 ? `${mb(m.mTot)} MB` : '--'}`), h('span', { class: 'mono' }, `已用 ${mb(m.mUsed)} MB`)),
+    resKpi('闪存可用空间', renderBadge(fTot > 0 ? tone(fPct) : 'muted', fTot > 0 ? `已用 ${fPct}%` : '未采集'), fTot > 0 ? String(mb(fFree)) : '--', 'MB', fPct, 'auto', h('span', { class: 'mono' }, `总量 ${fTot > 0 ? `${mb(fTot)} MB` : '--'}`), h('span', { class: 'mono' }, fTot > 0 ? `已用 ${mb(fUsed)} MB` : '--')),
+    resKpi('峰值芯片温度', renderBadge(pm.t, pm.l), pm.n != null ? pm.n.toFixed(1) : '--', '°C', pm.n != null ? Math.min(100, (pm.n / 95) * 100) : 0, pm.t === 'ok' ? 'green' : pm.t === 'warn' ? 'amber' : 'auto', h('span', null, peakL ? `最高：${peakL}` : '等待读数'), h('span', { class: 'mono' }, '4 路监测'), pm.c)
+  );
+
+  const cpuCard = renderCard(cardHead('处理器与双核负载', ghostNav(ctx, 'system/general', '处理器调频 →')), h('div', { class: 'res-col' },
+    h('div', { class: 'dual-core-grid', style: { marginBottom: 0 } }, renderCorePill(0, m.mhz0, m.c0), renderCorePill(1, m.mhz1, m.c1)),
+    h('div', { class: 'res-load-grid' }, ...[['1 分钟负载', m.cpu.load1 ?? m.npu.system?.load1], ['5 分钟负载', m.cpu.load5], ['15 分钟负载', m.cpu.load15]].map(([l, v]) => h('div', { class: 'res-pill' }, h('span', null, l), h('strong', { class: 'mono' }, String(v ?? '--'))))),
+    h('div', { class: 'row' }, renderBadge(m.sirq >= 30 ? 'warn' : 'info', `软中断 ${m.sirq}%`), renderBadge('muted', `硬中断 ${m.irq}%`), renderBadge(gTone, gFull)),
+    h('div', { class: 'res-meta' }, ...[['设备型号', dev.model || ctx.board?.model || 'G100S-17N3', 1], ['Linux 内核', dev.kernel || '--', 1], ['稳定运行', dev.uptime_sec != null ? fmtDuration(dev.uptime_sec) : '--', 0], ['调频策略', gFull, 0]].map(([k, v, mo]) => h('div', null, h('span', null, k), h('b', { class: mo ? 'mono' : null }, v))))
+  ));
+
+  const memCard = renderCard(cardHead('内存分布与 4 路硅片温控', renderBadge('info', `物理 ${m.mTot > 0 ? `${mb(m.mTot)} MB` : '--'}`)), h('div', { class: 'res-col' },
+    h('div', { class: 'res-segbar' }, ...[[actKb, 'var(--blue)'], [cBuf, '#06b6d4'], [slab, '#8b5cf6']].map(([kb, bg]) => h('i', { style: { width: `${mSeg(kb)}%`, background: bg } }))),
+    h('div', { class: 'res-legend mono' }, ...[['var(--blue)', `活跃 ${mb(actKb)} MB`], ['#06b6d4', `缓存 ${mb(cBuf)} MB`], ['#8b5cf6', `Slab ${mb(slab)} MB`], ['var(--border-strong)', `可用 ${mb(m.mAv)} MB`]].map(([bg, t]) => h('span', null, h('i', { class: 'res-dot', style: { background: bg } }), t))),
+    h('div', { class: 'res-pill' }, h('div', { class: 'spread', style: { marginBottom: '6px' } }, h('span', null, 'zRAM 压缩交换'), h('b', { class: 'mono', style: { fontSize: '12.5px' } }, `${mb(zUsed)} / ${mb(zTot)} MB`)), renderProgressBar(zPct, 'blue')),
+    h('div', { class: 'res-tgrid' }, ...sensors.map(([l, v, d]) => {
+      const tm = resTherm(v);
+      return h('div', { class: 'res-tcell' }, h('span', null, l), h('strong', { class: 'mono', style: { color: tm.c } }, tm.n != null ? tm.n.toFixed(d) : '--', h('small', null, '°C')), h('div', { class: 'res-tbar' }, h('i', { style: { width: `${tm.n != null ? Math.min(100, Math.max(8, (tm.n / 95) * 100)) : 0}%`, background: tm.n != null ? tm.c : 'var(--border)' } })));
+    }))
+  ));
+
+  const engCard = renderCard(cardHead('硬件转发与无线射频引擎', renderBadge(m.hwF > 0 ? 'ok' : 'warn', m.hwF > 0 ? `NPU 硬件卸载 · ${m.hwR.pct ?? 0}%` : m.hwR.text)), h('div', { class: 'grid-4 res-bgrid' },
+    bento('DDR 硬件流', renderBadge(m.hwF > 0 ? 'ok' : 'warn', m.hwF > 0 ? `${m.hwR.pct ?? 0}%` : '未命中'), [h('div', { class: `res-bento-val mono${m.hwF > 0 ? '' : ' is-warn'}` }, m.hwF > 0 ? `${m.ddrF} 流` : m.hwR.text), renderProgressBar(m.hwF > 0 ? m.hwR.pct ?? 0 : 0, m.hwF > 0 ? 'green' : 'amber')], `活跃连接 ${m.hwTot} 条`, 1),
+    bento('片上 ZCAM 槽位', renderBadge('info', `${zcPct}%`), [h('div', { class: 'res-bento-val mono' }, `${m.zcU}`, h('small', null, `/ ${m.zcC}`)), renderProgressBar(zcPct, 'blue')], '片上高速流表槽位', 0),
+    bento('NAT 与拥塞控制', null, [h('div', { class: 'row' }, renderBadge(m.off.fullcone_active ? 'ok' : 'muted', m.off.fullcone_active ? 'FullCone 已开启' : '标准 NAT'), renderBadge('info', (m.off.tcp_cc || 'bbr').toUpperCase()))], '硬件转发与拥塞算法', 0),
+    bento('无线双频射频', navLink('wireless/radios', '射频设置 →'), [h('div', { class: 'row' }, ...(bands.length ? bands.map((b, i) => renderBadge('info', `${i === 0 ? '2.4G' : '5G'} CH${b.channel || '--'} · ${b.width_mhz || '--'}MHz`)) : [renderBadge('muted', '射频信息未采集')]))], ov?.wifi7_live?.mlo?.active ? 'Wi-Fi 7 MLO 双频并发中' : '2.4G / 5G 无线射频', 0)
+  ));
+
+  return h('div', { class: 'stack' }, kpis, h('div', { class: 'grid-2 res-mid' }, cpuCard, memCard), engCard);
 }
 
 // Sub-view: 17-minute Flight Replay
@@ -2020,7 +1630,7 @@ async function renderTimemachineSub(ctx) {
         ...kvRow('可用内存', f.mem_avail_kb != null ? `${Math.round(f.mem_avail_kb / 1024)} MB` : '--', true),
         ...kvRow('活跃连接 / 硬件加速', `${f.ct_total ?? 0} 条 · ${ratio.text}`, true),
         ...kvRow('片上 ZCAM 占用', `${f.zcam_used ?? 0} / 5120`, true),
-        ...kvRow('接收光功率', f.optical_rx_dbm != null ? `${Number(f.optical_rx_dbm).toFixed(2)} dBm` : '--', true)
+        ...kvRow('接收光功率', fmtDbm(f.optical_rx_dbm), true)
       )
     );
   }
@@ -2107,7 +1717,12 @@ export async function renderView(ctx, subRoute) {
   } catch (_) {}
 
   if (activeTab === 'resources') {
-    content.appendChild(renderResourcesSub(ctx, ov));
+    let lastResOv = ov;
+    const paintRes = (snap) => { lastResOv = snap; clearEl(content); content.appendChild(renderResourcesSub(ctx, snap)); };
+    paintRes(ov);
+    subscribeRouteLive(ctx, wrap, 'resources', (st, changed) => {
+      if (changed.includes('overview') && st.overview && st.overview !== lastResOv) paintRes(st.overview);
+    });
     return wrap;
   }
   if (activeTab === 'timemachine') {
@@ -2181,54 +1796,19 @@ export async function renderView(ctx, subRoute) {
       },
       radarState.loading ? '探测中…' : '刷新探测'
     );
-    radarSlot.appendChild(
-      renderCard(
-        h(
-          'div',
-          { class: 'spread', style: { width: '100%' } },
-          h('h3', null, '实时延迟健康雷达'),
-          refreshBtn
-        ),
-        renderRadarCardBody(radarState)
-      )
-    );
+    radarSlot.appendChild(renderCard(cardHead('实时延迟健康雷达', refreshBtn), renderRadarCardBody(radarState)));
   }
 
   function paintClients() {
     lastPaintedClients = clientRows;
     clearEl(clientsSlot);
     const onlineCnt = clientRows.filter((c) => c && c.online !== false).length;
-    clientsSlot.appendChild(
-      renderCard(
-        h(
-          'div',
-          { class: 'spread', style: { width: '100%' } },
-          h(
-            'div',
-            { class: 'row' },
-            h('h3', null, '当前已连接设备'),
-            renderBadge('info', `${onlineCnt} 台在线`)
-          ),
-          h(
-            'div',
-            { class: 'row', style: { gap: '4px' } },
-            h(
-              'button',
-              { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('overview/connections') },
-              '活跃连接 →'
-            ),
-            h(
-              'button',
-              { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => ctx.store.navigate('clients/list') },
-              '终端全景 →'
-            )
-          )
-        ),
-        renderClientsListBody(ctx, clientRows, () => fetchClients()),
-        null,
-        'topo-card'
-      )
-    );
+    clientsSlot.appendChild(renderCard(
+      cardHead(h('div', { class: 'row' }, h('h3', null, '当前已连接设备'), renderBadge('info', `${onlineCnt} 台在线`)),
+        h('div', { class: 'row', style: { gap: '4px' } }, ghostNav(ctx, 'overview/connections', '活跃连接 →'), ghostNav(ctx, 'clients/list', '终端全景 →'))
+      ),
+      renderClientsListBody(ctx, clientRows, () => fetchClients()), null, 'topo-card'
+    ));
   }
 
   async function fetchRadar(notify = false) {
@@ -2318,47 +1898,13 @@ export async function renderView(ctx, subRoute) {
     if (!Array.isArray(initStoreClients)) fetchClients();
     fetchFttr();
 
-    if (typeof ctx.store?.subscribe === 'function') {
-      let wasConnected = Boolean(wrap.isConnected);
-      let unsubStore = null;
-      const detach = () => {
-        if (unsubStore) {
-          unsubStore();
-          unsubStore = null;
-        }
-      };
-
-      unsubStore = ctx.store.subscribe((st, changed) => {
-        const leftRoute =
-          st.route && (st.route.domain !== 'overview' || (st.route.subRoute && st.route.subRoute !== 'overview'));
-        const loggedOut = Boolean(st.auth?.checked && st.auth?.authenticated === false);
-
-        if (wrap.isConnected) {
-          wasConnected = true;
-        } else if (wasConnected) {
-          detach();
-          return;
-        } else if (leftRoute || loggedOut) {
-          detach();
-          return;
-        } else {
-          return;
-        }
-
-        if (!Array.isArray(changed)) return;
-        if (loggedOut || (changed.includes('route') && leftRoute)) {
-          detach();
-          return;
-        }
-        if (changed.includes('overview') && st.overview && st.overview !== latestOverview) {
-          paintTelemetry(st.overview);
-        }
-        if (changed.includes('clients') && Array.isArray(st.clients) && st.clients !== lastPaintedClients) {
-          clientRows = st.clients;
-          paintClients();
-        }
-      });
-    }
+    subscribeRouteLive(ctx, wrap, 'overview', (st, changed) => {
+      if (changed.includes('overview') && st.overview && st.overview !== latestOverview) paintTelemetry(st.overview);
+      if (changed.includes('clients') && Array.isArray(st.clients) && st.clients !== lastPaintedClients) {
+        clientRows = st.clients;
+        paintClients();
+      }
+    });
   }
 
   return wrap;
