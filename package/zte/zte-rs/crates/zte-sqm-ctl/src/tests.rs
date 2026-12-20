@@ -2722,3 +2722,260 @@ config mac_policy 'switch_vip'
     assert_eq!(fallback[0].mac, [0xaa, 0xbb, 0xcc, 0xdd, 0x7d, 0xd9]);
     assert_eq!(fallback[0].mac_source, "static");
 }
+
+#[test]
+fn p006_hw_rate_slot_manager_rejects_33rd_slot_with_separated_counts_and_no_eviction() {
+    use crate::hw_slots::{
+        kbps_to_npu_bytes_per_sec, npu_bytes_per_sec_to_kbps, HwRateSlotManager, HwSlotState,
+        SlotAllocationError, SlotMutationOutcome, MAX_HW_RATE_SLOTS,
+    };
+
+    assert_eq!(MAX_HW_RATE_SLOTS, 32);
+    assert_eq!(kbps_to_npu_bytes_per_sec(1000), 125_000);
+    assert_eq!(npu_bytes_per_sec_to_kbps(125_000), 1000);
+
+    let mut mgr = HwRateSlotManager::new();
+    // Fill all 32 slots:
+    //  - 0..18 (18 clients): online AND programmed in hardware
+    //  - 18..22 (4 clients): online, allocated pending hardware host bind (`programmed=false`)
+    //  - 22..32 (10 clients): offline (configured in UCI, MUST NOT be auto-released!)
+    for i in 0u8..32 {
+        let mac = [0x02, 0x79, 0x13, 0x30, 0x00, i + 1];
+        let is_online = i < 22;
+        let res = mgr
+            .allocate_or_update(mac, 5000, 20000, 65536, is_online)
+            .expect("slots 1..=32 must succeed");
+        assert_eq!(
+            res,
+            SlotMutationOutcome::AllocatedNew {
+                used: (i as usize) + 1,
+                max: 32,
+            }
+        );
+        if i < 18 {
+            assert!(mgr.mark_hw_readback(&mac, i, true, 0, i < 5));
+        } else if i < 22 {
+            assert!(mgr.mark_hw_readback(&mac, i, false, 0, false));
+        }
+    }
+
+    let c = mgr.counts();
+    assert_eq!(c.used, 32);
+    assert_eq!(c.max, 32);
+    assert_eq!(c.online, 22);
+    assert_eq!(c.offline, 10);
+    assert_eq!(c.programmed, 18);
+    assert_eq!(c.pending_hw, 14);
+    assert_eq!(c.online + c.offline, c.used);
+
+    // Verify five-state classification on individual entries
+    assert_eq!(
+        mgr.get(&[0x02, 0x79, 0x13, 0x30, 0x00, 1]).unwrap().state(),
+        HwSlotState::HwEnforcedObserved
+    );
+    assert_eq!(
+        mgr.get(&[0x02, 0x79, 0x13, 0x30, 0x00, 10]).unwrap().state(),
+        HwSlotState::HwProgrammed
+    );
+    assert_eq!(
+        mgr.get(&[0x02, 0x79, 0x13, 0x30, 0x00, 20]).unwrap().state(),
+        HwSlotState::AllocatedPendingHw
+    );
+    assert_eq!(
+        mgr.get(&[0x02, 0x79, 0x13, 0x30, 0x00, 30]).unwrap().state(),
+        HwSlotState::ConfiguredOffline
+    );
+
+    // Adding the 33rd distinct MAC MUST return HardwareSlotsExhausted with exact 3-way counts
+    let mac_33 = [0x02, 0x79, 0x13, 0x30, 0x00, 33];
+    let err = mgr
+        .allocate_or_update(mac_33, 1000, 2000, 0, true)
+        .expect_err("33rd distinct MAC must be rejected by default");
+    assert_eq!(
+        err,
+        SlotAllocationError::HardwareSlotsExhausted {
+            used: 32,
+            max: 32,
+            online: 22,
+            offline: 10,
+            programmed: 18,
+        }
+    );
+    let err_json = err.to_json();
+    let parsed_err = JParser::parse(&err_json).expect("valid error JSON");
+    assert_eq!(parsed_err.get("error_code").as_str(), "HARDWARE_SLOTS_EXHAUSTED");
+    assert_eq!(parsed_err.get("used").as_f64() as usize, 32);
+    assert_eq!(parsed_err.get("max").as_f64() as usize, 32);
+    assert_eq!(parsed_err.get("online").as_f64() as usize, 22);
+    assert_eq!(parsed_err.get("offline").as_f64() as usize, 10);
+    assert_eq!(parsed_err.get("programmed").as_f64() as usize, 18);
+    assert!(!parsed_err.get("auto_evict").as_bool());
+    assert!(!parsed_err.get("silent_sw_fallback").as_bool());
+    assert!(!parsed_err.get("auto_release_offline").as_bool());
+
+    // Invariant: 33rd MAC was NOT inserted, and ALL 10 offline slots remain untouched!
+    assert!(!mgr.contains(&mac_33));
+    assert_eq!(mgr.counts().used, 32);
+    for i in 22u8..32 {
+        assert!(
+            mgr.contains(&[0x02, 0x79, 0x13, 0x30, 0x00, i + 1]),
+            "offline client slot {} must never be auto-released",
+            i + 1
+        );
+    }
+
+    // Updating an existing MAC among the 32 succeeds in-place
+    let mac_1 = [0x02, 0x79, 0x13, 0x30, 0x00, 1];
+    assert_eq!(
+        mgr.allocate_or_update(mac_1, 8000, 40000, 65536, true),
+        Ok(SlotMutationOutcome::UpdatedExisting { used: 32, max: 32 })
+    );
+    assert_eq!(mgr.get(&mac_1).unwrap().up_kbps, 8000);
+
+    // Only explicit operator release frees a slot for the 33rd MAC
+    let offline_mac = [0x02, 0x79, 0x13, 0x30, 0x00, 32];
+    assert!(mgr.release(&offline_mac));
+    assert_eq!(mgr.counts().used, 31);
+    assert_eq!(
+        mgr.allocate_or_update(mac_33, 1000, 2000, 0, true),
+        Ok(SlotMutationOutcome::AllocatedNew { used: 32, max: 32 })
+    );
+
+    // Full manager JSON snapshot parses cleanly
+    let snap_json = JParser::parse(&mgr.to_json()).expect("valid manager JSON");
+    assert_eq!(snap_json.get("overflow_policy").as_str(), "reject_default");
+    assert_eq!(snap_json.get("slots").as_arr().len(), 32);
+}
+
+#[test]
+fn p006_cli_host_limit_rejects_33rd_mac_without_mutating_kernel_or_uci() {
+    use crate::actions::EFFECTIVE_POLICY_PATH;
+
+    let tmp = TempRoot::new("host_limit_33rd");
+    let io = MockCtlIo::new(&tmp.dir);
+
+    // Populate 32 persisted host_limit rules (20 online in ARP + 12 offline) and 15 programmed in NPU
+    let mut uci_buf = String::from("config wan 'wan'\n\toption enabled '1'\n");
+    let mut arp_buf = String::from("IP address       HW type     Flags       HW address            Mask     Device\n");
+    let mut hw = zte_npu_clients_resp::default();
+    hw.version = ZTE_NPU_CTL_VERSION;
+    hw.capacity = 32;
+    hw.count = 15;
+
+    for i in 0u8..32 {
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0x00, i + 1];
+        let mac_s = format_mac_str(&mac);
+        uci_buf.push_str(&format!(
+            "config host_limit 'hl_02aabbcc00{:02x}'\n\toption mac '{mac_s}'\n\toption ip '192.168.1.{}'\n\toption up_kbps '5000'\n\toption down_kbps '10000'\n",
+            i + 1,
+            10 + i
+        ));
+        if i < 20 {
+            arp_buf.push_str(&format!(
+                "192.168.1.{:<3}    0x1         0x2         {mac_s}     *        br-lan\n",
+                10 + i
+            ));
+        }
+        if i < 15 {
+            hw.entries[i as usize] = zte_npu_client_entry {
+                mac,
+                slot: i,
+                programmed: 1,
+                error: 0,
+                burst_bytes: 0,
+                upload_bps: 5000 * 125,
+                download_bps: 10000 * 125,
+            };
+        }
+    }
+    tmp.write(EFFECTIVE_POLICY_PATH, uci_buf.as_bytes());
+    tmp.write("/etc/config/sqm-npu", uci_buf.as_bytes());
+    tmp.write("/proc/net/arp", arp_buf.as_bytes());
+    io.state.lock().unwrap().clients_resp = Some(hw);
+
+    // Attempting to add the 33rd distinct MAC MUST fail with non-zero rc, structured error,
+    // ZERO kernel SET_CLIENT calls, and ZERO UCI mutations!
+    let rc = run_sqm_npu_ctl(
+        &io,
+        &sv(&[
+            "sqm-npu-ctl",
+            "host-limit",
+            "set",
+            "02:aa:bb:cc:00:21",
+            "1000",
+            "2000",
+        ]),
+    );
+    assert_eq!(rc, 1);
+    let err_out = io.take_stderr();
+    assert!(err_out.contains("HARDWARE_SLOTS_EXHAUSTED"));
+    assert!(err_out.contains("\"online\":20"));
+    assert!(err_out.contains("\"offline\":12"));
+    assert!(err_out.contains("\"programmed\":15"));
+    assert!(io.state.lock().unwrap().client_ops.is_empty());
+    assert_eq!(
+        fs::read_to_string(tmp.path(EFFECTIVE_POLICY_PATH)).unwrap(),
+        uci_buf
+    );
+
+    // Updating an existing MAC (#1) among the 32 MUST succeed!
+    let rc_upd = run_sqm_npu_ctl(
+        &io,
+        &sv(&[
+            "sqm-npu-ctl",
+            "host-limit",
+            "set",
+            "02:aa:bb:cc:00:01",
+            "9000",
+            "18000",
+        ]),
+    );
+    assert_eq!(rc_upd, 0);
+    assert_eq!(io.state.lock().unwrap().client_ops.len(), 1);
+}
+
+#[test]
+fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() {
+    use crate::policy::{audit_sqm_nft_ct_mark_isolation, is_valid_patch317_sqm_ctmark};
+
+    // Build UCI doc with explicit rules spanning all queues Q0..Q7 + exempt + game + bt + bulk
+    let mut uci_text = String::from(
+        "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption enable_dns_sets '1'\n",
+    );
+    for (idx, tgt) in [
+        "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "exempt", "game", "bt", "bulk",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mark = rule_target_ctmark(tgt);
+        assert!(
+            is_valid_patch317_sqm_ctmark(mark),
+            "target {tgt} produced non-0x5351 ct mark 0x{mark:08x}"
+        );
+        uci_text.push_str(&format!(
+            "config rule 'r{idx}'\n\toption enabled '1'\n\toption name 'Test_{tgt}'\n\toption proto 'udp'\n\toption dst_port '{}'\n\toption target '{tgt}'\n",
+            30000 + idx
+        ));
+    }
+    let doc = UciDoc::parse(&uci_text);
+    let wan = doc.find_named(Some("wan"), Some("wan"));
+    let mut stderr_buf = String::new();
+    let nft = build_nft_table(Some(&doc), wan, true, &[], &[], &[], &[], &mut |s| {
+        stderr_buf.push_str(s)
+    });
+    assert!(stderr_buf.is_empty());
+
+    let audit = audit_sqm_nft_ct_mark_isolation(&nft)
+        .expect("SQM nft table must strictly obey Patch 317 ct mark isolation");
+    assert_eq!(audit.meta_mark_writes, 0, "SQM must NEVER touch meta mark");
+    assert!(audit.ct_mark_writes >= 12);
+    // All 8 queues Q0..Q7 were covered
+    assert_eq!(audit.queues_referenced_mask, 0xFF);
+
+    // Negative test: injecting a meta mark write or non-0x5351 ct mark MUST fail audit
+    let bad_nft = "\t\tmeta mark set 0x00000001\n\t\tct mark set 0x00000100\n";
+    let errs = audit_sqm_nft_ct_mark_isolation(bad_nft).unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("must never write packet-level meta mark")));
+    assert!(errs.iter().any(|e| e.contains("non-Patch-317 ct mark")));
+}

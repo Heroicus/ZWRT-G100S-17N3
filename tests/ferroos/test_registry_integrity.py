@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Machine-verifiable integrity tests for FerroOS 4.0 docs/ferroos/*.yaml contracts.
+
+Covers:
+  - P0-01: 100% coverage of all 64 installed LuCI packages + istoreos-files + X01..X35
+  - P0-02: Zero orphaned non-UI execution files when removing LuCI / istoreos-files
+  - P0-04..P0-09: Silicon capability truth, disjoint bitmasks, 3-class authority, OTA decoupling
+  - P1-06: OpenAPI 3.1, WHATWG SSE events, and 5D anti-fake-green receipts contracts
+  - Zero non-deterministic / deprecated protocol residuals across docs/ferroos/**
+"""
+
+from pathlib import Path
+import hashlib
+import re
+import unittest
+
+import yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FERRO_DOCS = REPO_ROOT / "docs" / "ferroos"
+EXTERNAL_MANIFEST = Path(
+    "/Users/heroicus/ChatGPT/光猫优化/firmware/FerroOS-G100-v3.3.0/release/G100SP-17N3-256M.manifest"
+)
+
+CANONICAL_64_LUCI_PACKAGES = {
+    "luci",
+    "luci-app-cifs-mount",
+    "luci-app-cpufreq",
+    "luci-app-ddns",
+    "luci-app-diskman",
+    "luci-app-filetransfer",
+    "luci-app-firewall",
+    "luci-app-ksmbd",
+    "luci-app-package-manager",
+    "luci-app-store",
+    "luci-app-tn-netports",
+    "luci-app-ttyd",
+    "luci-app-upnp",
+    "luci-app-usteer",
+    "luci-app-wol",
+    "luci-app-zte-fttr",
+    "luci-app-zte-home",
+    "luci-app-zte-iptv",
+    "luci-app-zte-mesh",
+    "luci-app-zte-pon",
+    "luci-app-zte-roam",
+    "luci-app-zte-sqm",
+    "luci-base",
+    "luci-compat",
+    "luci-i18n-base-zh-cn",
+    "luci-i18n-cifs-mount-zh-cn",
+    "luci-i18n-cpufreq-zh-cn",
+    "luci-i18n-ddns-zh-cn",
+    "luci-i18n-diskman-zh-cn",
+    "luci-i18n-filetransfer-zh-cn",
+    "luci-i18n-firewall-zh-cn",
+    "luci-i18n-ksmbd-zh-cn",
+    "luci-i18n-package-manager-zh-cn",
+    "luci-i18n-tn-netports-zh-cn",
+    "luci-i18n-ttyd-zh-cn",
+    "luci-i18n-upnp-zh-cn",
+    "luci-i18n-usteer-zh-cn",
+    "luci-i18n-wol-zh-cn",
+    "luci-i18n-zte-iptv-zh-cn",
+    "luci-i18n-zte-pon-zh-cn",
+    "luci-i18n-zte-sqm-zh-cn",
+    "luci-lib-base",
+    "luci-lib-fs",
+    "luci-lib-ip",
+    "luci-lib-ipkg",
+    "luci-lib-jsonc",
+    "luci-lib-mac-vendor",
+    "luci-lib-nixio",
+    "luci-lib-taskd",
+    "luci-lib-uqr",
+    "luci-lib-xterm",
+    "luci-light",
+    "luci-lua-runtime",
+    "luci-mod-admin-full",
+    "luci-mod-network",
+    "luci-mod-status",
+    "luci-mod-system",
+    "luci-proto-gre",
+    "luci-proto-ipv6",
+    "luci-proto-ppp",
+    "luci-proto-wireguard",
+    "luci-proto-xfrm",
+    "luci-ssl-openssl",
+    "luci-theme-zwrt",
+}
+
+EXPECTED_BOARDS = {"g100s-17n3", "g100p-17n3-256m", "g100p-17n6"}
+VALID_DISPOSITIONS = {"replace", "keep", "retire", "delegate"}
+VALID_OWNERSHIP_MODES = {"managed", "structured", "external"}
+VALID_BOARD_SUPPORT = {"supported", "experimental", "unsupported"}
+VALID_GATES = {f"G{i:02d}" for i in range(1, 17)}
+
+
+def load_yaml(rel_path: str):
+    path = FERRO_DOCS / rel_path
+    with path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    assert isinstance(data, dict), f"{rel_path} did not parse to a YAML mapping"
+    return data
+
+
+def load_manifest_luci_packages():
+    if EXTERNAL_MANIFEST.is_file():
+        pkgs = set()
+        for raw_line in EXTERNAL_MANIFEST.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or " - " not in line:
+                continue
+            name = line.split(" - ", 1)[0].strip()
+            if name == "luci" or name.startswith("luci-"):
+                pkgs.add(name)
+        return pkgs, True
+    return set(CANONICAL_64_LUCI_PACKAGES), False
+
+
+class FerroRegistryIntegrityTest(unittest.TestCase):
+    def test_01_all_contract_yaml_files_exist_and_parse(self):
+        required_files = [
+            "migration-matrix.yaml",
+            "exec-decoupling.yaml",
+            "hw-capabilities.yaml",
+            "policy-metadata.yaml",
+            "transaction-domains.yaml",
+            "cutover-gates.yaml",
+            "route-registry.yaml",
+            "api/openapi.yaml",
+            "api/events.yaml",
+            "api/receipts.yaml",
+        ]
+        for rel in required_files:
+            path = FERRO_DOCS / rel
+            self.assertTrue(path.is_file(), f"missing contract file: {path}")
+            data = load_yaml(rel)
+            self.assertTrue(data, f"empty YAML file: {rel}")
+
+    def test_02_route_registry_stable_ids_and_display_order(self):
+        reg = load_yaml("route-registry.yaml")
+        self.assertEqual(
+            reg["display_order"],
+            ["M1", "M3", "M4", "M2", "M5", "M6", "M7", "M9", "M8"],
+            "Navigation display order must match frequency-first decision while keeping M1-M9 stable IDs",
+        )
+        domains = reg["domains"]
+        self.assertEqual(len(domains), 9)
+        self.assertEqual({d["id"] for d in domains}, {f"F{i}" for i in range(1, 10)})
+        self.assertEqual({d["menu_id"] for d in domains}, {f"M{i}" for i in range(1, 10)})
+        self.assertEqual([d["menu_id"] for d in domains], reg["display_order"])
+
+        seen_routes = set()
+        for dom in domains:
+            self.assertTrue(dom["routes"], f"domain {dom['id']} has no routes")
+            for item in dom["routes"]:
+                r = item["route"]
+                self.assertNotIn(r, seen_routes, f"duplicate route id: {r}")
+                seen_routes.add(r)
+            self.assertIn(dom["default_route"], seen_routes)
+        self.assertGreaterEqual(len(seen_routes), 43)
+
+    def test_03_migration_matrix_100pct_64_luci_packages_and_istoreos(self):
+        matrix = load_yaml("migration-matrix.yaml")
+        routes_doc = load_yaml("route-registry.yaml")
+        valid_routes = {
+            r["route"] for d in routes_doc["domains"] for r in d["routes"]
+        }
+
+        manifest_luci, from_disk = load_manifest_luci_packages()
+        self.assertEqual(len(manifest_luci), 64)
+        if from_disk:
+            self.assertEqual(manifest_luci, CANONICAL_64_LUCI_PACKAGES)
+            actual_sha = hashlib.sha256(EXTERNAL_MANIFEST.read_bytes()).hexdigest()
+            self.assertEqual(actual_sha, matrix["manifest_sha256"])
+            total_lines = [
+                ln.strip()
+                for ln in EXTERNAL_MANIFEST.read_text(encoding="utf-8").splitlines()
+                if " - " in ln
+            ]
+            self.assertEqual(len(total_lines), matrix["manifest_total_packages"])
+
+        entries = matrix["luci_packages"]
+        self.assertEqual(len(entries), 64)
+        registered_pkgs = []
+        for entry in entries:
+            pkg = entry["legacy"]["package"]
+            registered_pkgs.append(pkg)
+            self.assertIn(entry["disposition"], VALID_DISPOSITIONS, f"bad disposition for {pkg}")
+            self.assertIn(entry["ownership"]["mode"], VALID_OWNERSHIP_MODES, f"bad ownership for {pkg}")
+            self.assertIn(entry["cutover_gate"], VALID_GATES, f"bad gate for {pkg}")
+            self.assertEqual(set(entry["boards"].keys()), EXPECTED_BOARDS, f"bad boards for {pkg}")
+            for b_state in entry["boards"].values():
+                self.assertIn(b_state, VALID_BOARD_SUPPORT, f"bad board state for {pkg}")
+            self.assertIn(
+                entry["replacement"]["route"],
+                valid_routes,
+                f"unregistered route {entry['replacement']['route']} for {pkg}",
+            )
+
+        self.assertEqual(len(registered_pkgs), len(set(registered_pkgs)), "duplicate LuCI package entries")
+        self.assertEqual(set(registered_pkgs), manifest_luci, "LuCI package set does not match manifest 100%")
+
+        # Verify all 21 luci-app-* packages are explicitly accounted for
+        apps = {p for p in registered_pkgs if p.startswith("luci-app-")}
+        self.assertEqual(len(apps), 21)
+
+        # Verify istoreos-files non-UI assets are registered
+        istore_entries = matrix["istoreos_files_assets"]
+        self.assertGreaterEqual(len(istore_entries), 6)
+        for item in istore_entries:
+            self.assertEqual(item["legacy"]["package"], "istoreos-files")
+            self.assertIn(item["disposition"], VALID_DISPOSITIONS)
+            self.assertIn(item["ownership"]["mode"], VALID_OWNERSHIP_MODES)
+            self.assertIn(item["cutover_gate"], VALID_GATES)
+            self.assertIn(item["replacement"]["route"], valid_routes)
+
+    def test_04_all_omissions_x01_to_x35_and_closures_resolved(self):
+        matrix = load_yaml("migration-matrix.yaml")
+        routes_doc = load_yaml("route-registry.yaml")
+        valid_routes = {
+            r["route"] for d in routes_doc["domains"] for r in d["routes"]
+        }
+
+        features = matrix["feature_migrations"]
+        ids = [f["id"] for f in features]
+        self.assertEqual(len(ids), len(set(ids)), "duplicate feature_migrations id")
+        id_set = set(ids)
+
+        expected_x = {f"X{i:02d}" for i in range(1, 36)}
+        missing_x = expected_x - id_set
+        self.assertEqual(missing_x, set(), f"missing X-omission entries: {sorted(missing_x)}")
+
+        expected_c = {f"C{i:02d}" for i in range(1, 36)}
+        missing_c = expected_c - id_set
+        self.assertEqual(missing_c, set(), f"missing C-closure entries: {sorted(missing_c)}")
+
+        for feat in features:
+            fid = feat["id"]
+            self.assertIn(feat["disposition"], VALID_DISPOSITIONS, f"invalid disposition for {fid}")
+            self.assertIn(feat["ownership"]["mode"], VALID_OWNERSHIP_MODES, f"invalid ownership for {fid}")
+            self.assertEqual(set(feat["boards"].keys()), EXPECTED_BOARDS, f"invalid boards for {fid}")
+            self.assertIn(feat["cutover_gate"], VALID_GATES, f"invalid gate for {fid}")
+            self.assertIn(
+                feat["replacement"]["route"],
+                valid_routes,
+                f"unregistered route {feat['replacement']['route']} for {fid}",
+            )
+
+    def test_05_exec_decoupling_zero_orphans_and_repo_file_coverage(self):
+        dec = load_yaml("exec-decoupling.yaml")
+        self.assertEqual(dec["orphaned_exec_files_target"], 0)
+        valid_targets = set(dec["target_packages"].keys())
+        self.assertIn("ferro-base", valid_targets)
+        self.assertIn("zte-core", valid_targets)
+        self.assertIn("zte-olt-control", valid_targets)
+        self.assertIn("zte-iptv-control", valid_targets)
+        self.assertIn("ferro-system-policy", valid_targets)
+        self.assertIn("ferro-apid", valid_targets)
+
+        by_pkg = {}
+        all_paths_text = []
+        for pkg_block in dec["packages"]:
+            name = pkg_block["legacy_package"]
+            by_pkg[name] = pkg_block["entries"]
+            for e in pkg_block["entries"]:
+                self.assertIn(
+                    e["target_package"],
+                    valid_targets,
+                    f"unknown target_package {e['target_package']} in {name}:{e['path']}",
+                )
+                self.assertTrue(e["path"].strip())
+                all_paths_text.append(e["path"])
+
+        joined_paths = "\n".join(all_paths_text)
+
+        # Every ZTE LuCI non-UI file in ferroos-400 worktree must be covered
+        zte_luci_pkgs = [
+            "luci-app-zte-pon",
+            "luci-app-zte-sqm",
+            "luci-app-zte-iptv",
+            "luci-app-zte-roam",
+            "luci-app-zte-fttr",
+            "luci-app-zte-mesh",
+            "luci-app-zte-home",
+        ]
+        for pkg in zte_luci_pkgs:
+            self.assertIn(pkg, by_pkg, f"{pkg} missing from exec-decoupling.yaml")
+            root_dir = REPO_ROOT / "package" / "zte" / pkg / "root"
+            if root_dir.is_dir():
+                for fpath in root_dir.rglob("*"):
+                    if not fpath.is_file() and not fpath.is_symlink():
+                        continue
+                    rel = "/" + str(fpath.relative_to(root_dir))
+                    if rel.startswith("/usr/share/luci/menu.d/") or rel.startswith("/usr/share/rpcd/acl.d/"):
+                        continue
+                    self.assertIn(
+                        rel,
+                        joined_paths,
+                        f"orphaned non-UI file in {pkg}: {rel}",
+                    )
+
+        # Every file under package/istoreos-files/files must be covered
+        self.assertIn("istoreos-files", by_pkg)
+        istore_root = REPO_ROOT / "package" / "istoreos-files" / "files"
+        if istore_root.is_dir():
+            for fpath in istore_root.rglob("*"):
+                if not fpath.is_file():
+                    continue
+                rel = "/" + str(fpath.relative_to(istore_root))
+                if rel.startswith("/www/luci-static/resources/easepi/"):
+                    self.assertIn("/www/luci-static/resources/easepi/*", joined_paths)
+                    continue
+                self.assertIn(rel, joined_paths, f"orphaned istoreos-files asset: {rel}")
+
+    def test_06_hw_capabilities_three_board_silicon_truth(self):
+        hw = load_yaml("hw-capabilities.yaml")
+        inv = hw["platform_invariants"]
+        self.assertEqual(inv["cpu_max_mhz"], 1200)
+        self.assertEqual(inv["cpu_forbidden_opp_mhz"], [1300, 1400])
+        self.assertEqual(inv["cpu_default_governor_v330"], "performance")
+        self.assertEqual(inv["shm_v4_frozen_bytes"], 3224)
+        self.assertEqual(inv["flight_frame_bytes"], 128)
+        self.assertEqual(inv["flight_ring_frames"], 1024)
+        self.assertEqual(inv["flight_total_fixed_ram_bytes"], 262144)
+        self.assertEqual(inv["flight_zero_viewer_sampling_hz"], 1)
+        self.assertEqual(inv["flight_nand_writes"], 0)
+        self.assertFalse(inv["fxs_voip_rj11_supported"])
+
+        # P0-05: USB-WAN D-22 must NOT be claimed supported on any of the 3 boards
+        self.assertEqual(hw["usb_wan_contract"]["all_three_boards_usb_wan_d22_offload"], "unsupported")
+        self.assertEqual(hw["usb_wan_contract"]["all_three_boards_smac0_owner"], "lan5")
+
+        # P0-06: 32 HW MAC slots, 33rd rejected by default
+        npu = hw["npu_resources"]
+        self.assertEqual(npu["hw_mac_rate_limit_slots"], 32)
+        self.assertTrue(npu["reject_33rd_default"])
+        self.assertFalse(npu["auto_evict_on_slot_full"])
+        self.assertFalse(npu["silent_software_fallback"])
+        self.assertFalse(npu["auto_release_offline_slots"])
+        self.assertEqual(npu["qos_queues"]["highest_priority"], "Q0")
+        self.assertEqual(npu["qos_queues"]["lowest_priority"], "Q7")
+        self.assertFalse(npu["qos_queues"]["default_strict_q0"])
+
+        # P0-07: FTTR PC 11316 VID 0 limitation + single OLT owner
+        fttr = hw["fttr_contract"]
+        self.assertTrue(fttr["single_olt_owner_required"])
+        self.assertTrue(fttr["tx_microcode_pc_11316_fixed_vid0"])
+        self.assertFalse(fttr["vlan_aware_tx_microcode"])
+
+        # Per-board invariants
+        boards = hw["boards"]
+        self.assertEqual(set(boards.keys()), EXPECTED_BOARDS)
+        for bname, b in boards.items():
+            self.assertEqual(b["usb_wan_d22_offload"], "unsupported", f"{bname} falsely claims USB D-22")
+            self.assertEqual(b["dtb_smac0_port0_label"], "lan5", f"{bname} SMAC0 label mismatch")
+            self.assertFalse(b["fttr_vlan_aware_tx_microcode"])
+            self.assertFalse(b["permanent_rescue_partition"])
+
+        self.assertEqual(boards["g100s-17n3"]["default_first_boot_lan_ip"], "192.168.100.1")
+        self.assertEqual(boards["g100p-17n3-256m"]["default_first_boot_lan_ip"], "192.168.1.1")
+        self.assertEqual(boards["g100p-17n6"]["default_first_boot_lan_ip"], "192.168.1.1")
+        self.assertAlmostEqual(boards["g100s-17n3"]["ddr_non_cma_theoretical_mib"], 389.4375, places=4)
+        self.assertTrue(boards["g100p-17n3-256m"]["heyang_write_blocked"])
+        self.assertEqual(boards["g100p-17n6"]["fttr_capability"], "unsupported")
+        self.assertEqual(
+            boards["g100p-17n6"]["ga_board_qualification"],
+            "experimental_until_real_hardware_signoff",
+        )
+
+    def test_07_policy_metadata_disjoint_masks_and_ct_mark_exclusive(self):
+        pol = load_yaml("policy-metadata.yaml")
+        ct = pol["conntrack_mark_contract"]
+        self.assertTrue(ct["exclusive"])
+        self.assertEqual(ct["free_bits_for_multiwan"], 0)
+        self.assertTrue(ct["multiwan_write_forbidden"])
+
+        ct_union = 0
+        for field in ct["bit_layout"]:
+            mask = int(field["mask"], 16)
+            self.assertEqual(ct_union & mask, 0, f"overlapping ct->mark mask in {field['name']}")
+            ct_union |= mask
+        self.assertEqual(ct_union, 0xFFFFFFFF, "ct->mark layout must account for all 32 bits")
+
+        meta_union = 0
+        for field in pol["packet_meta_mark_contract"]["bit_layout"]:
+            mask = int(field["mask"], 16)
+            self.assertEqual(meta_union & mask, 0, f"overlapping meta mark mask in {field['name']}")
+            meta_union |= mask
+        self.assertEqual(meta_union, 0xFFFFFFFF, "meta mark layout must cover all 32 bits cleanly")
+
+        self.assertEqual(pol["rate_unit_contract"]["canonical_api_unit"], "bit/s")
+        self.assertEqual(
+            pol["multiwan_line_identity"]["patch_749_flush_contract"]["tuple_key"],
+            ["ifindex", "vlan_id", "pppoe_sid"],
+        )
+        self.assertFalse(pol["flowtable_admission_contract"]["unlearn_semantics"]["sync_mac_hw_flow_delete_guaranteed"])
+
+    def test_08_transaction_domains_unique_writers_and_ota_decoupled(self):
+        tx = load_yaml("transaction-domains.yaml")
+        classes = tx["authority_classes"]
+        self.assertEqual(set(classes.keys()), {"managed", "structured", "external"})
+
+        # Verify zero duplicate UCI config owners across managed + structured domains
+        seen_uci = {}
+        for cls_name in ("managed", "structured"):
+            for dom in classes[cls_name]["domains"]:
+                for cfg in dom.get("uci_configs", []):
+                    self.assertNotIn(
+                        cfg,
+                        seen_uci,
+                        f"duplicate authoritative writer for UCI '{cfg}': {seen_uci.get(cfg)} vs {dom['id']}",
+                    )
+                    seen_uci[cfg] = dom["id"]
+
+        # Verify real UCI names fixed for lossless import
+        imp = tx["lossless_uci_import_contract"]
+        self.assertTrue(imp["reject_lossy_import_by_default"])
+        self.assertEqual(imp["undeclared_field_drops_allowed"], 0)
+        self.assertIn("pon", seen_uci)
+        self.assertIn("sqm-npu", seen_uci)
+
+        # P0-09: OTA boot confirm decoupled from LuCI ubus
+        ota = tx["ota_and_upgrade_contract"]
+        self.assertTrue(ota["boot_confirmation_probe"]["decoupled_from_luci_ubus"])
+        self.assertIn("/api/v2/healthz", ota["boot_confirmation_probe"]["primary_probe"])
+        self.assertFalse(ota["boot_confirmation_probe"]["wan_internet_required_for_confirm"])
+
+    def test_09_cutover_gates_complete_and_zero_defect_metrics(self):
+        cg = load_yaml("cutover-gates.yaml")
+        gate_ids = [g["id"] for g in cg["gates"]]
+        self.assertEqual(len(gate_ids), 16)
+        self.assertEqual(set(gate_ids), VALID_GATES)
+
+        metrics = cg["ga_zero_defect_metrics"]
+        self.assertEqual(metrics["rom_core_discovery_coverage_pct"], 100)
+        self.assertEqual(metrics["legacy_disposition_coverage_pct"], 100)
+        self.assertEqual(metrics["undeclared_config_loss_max"], 0)
+        self.assertEqual(metrics["orphaned_exec_files_max"], 0)
+        self.assertEqual(metrics["duplicate_managed_writers_max"], 0)
+        self.assertEqual(metrics["hw_capability_false_claims_max"], 0)
+        self.assertFalse(cg["board_ga_qualification"]["g100p-17n6"]["ga_eligible"])
+
+    def test_10_openapi_events_and_receipts_schemas(self):
+        api = load_yaml("api/openapi.yaml")
+        self.assertEqual(api["openapi"], "3.1.0")
+        self.assertFalse(api["x-transport-contract"]["query_token_auth_allowed"])
+        self.assertEqual(api["x-transport-contract"]["canonical_rate_unit"], "bit/s")
+        self.assertEqual(api["x-transport-contract"]["uds_socket_path"], "/run/ferro/apid.sock")
+
+        required_paths = [
+            "/api/v2/healthz",
+            "/api/v2/auth/login",
+            "/api/v2/auth/logout",
+            "/api/v2/stream",
+            "/api/v2/overview",
+            "/api/v2/capabilities",
+            "/api/v2/blackbox/frames",
+            "/api/v2/tx/diff",
+            "/api/v2/tx/commit",
+            "/api/v2/tx/confirm",
+            "/api/v2/tx/rollback",
+            "/api/v2/tx/import-report",
+            "/api/v2/wan/multiwan/redial",
+            "/api/v2/wireless/fttr/laser",
+            "/api/v2/security/vpn/pd0-reclaim",
+            "/api/v2/lab/probe/report",
+            "/api/v2/storage/disks",
+            "/api/v2/system/services",
+            "/api/v2/system/ota/apply",
+        ]
+        for p in required_paths:
+            self.assertIn(p, api["paths"], f"missing OpenAPI path: {p}")
+
+        schemas = api["components"]["schemas"]
+        for s in ("ApiError", "SlotAllocationErrorDetails", "Receipt5D", "TxDiffRequest", "TxDiffResponse", "TaskRecord", "ImportReport", "RateLimitSpec"):
+            self.assertIn(s, schemas, f"missing OpenAPI schema: {s}")
+
+        ev = load_yaml("api/events.yaml")
+        self.assertTrue(ev["authentication_and_lifecycle"]["cookie_only"])
+        self.assertTrue(ev["authentication_and_lifecycle"]["query_token_forbidden"])
+        self.assertTrue(ev["authentication_and_lifecycle"]["supports_last_event_id_resume"])
+        self.assertEqual(ev["sampling_schedule"]["zero_viewers"]["blackbox_128b_ring_hz"], 1.0)
+
+        rc = load_yaml("api/receipts.yaml")
+        self.assertEqual(set(rc["orthogonal_dimensions"].keys()), {"stage", "health", "evidence", "freshness", "support"})
+        exec_fields = [f["name"] for f in rc["execution_receipt_5d"]["fields"]]
+        self.assertEqual(
+            exec_fields,
+            ["config_saved", "runtime_applied", "hw_programmed", "evidence_verified", "rollback_ready"],
+        )
+        precedence = [item["status"] for item in rc["visual_precedence_order"]["order_highest_to_lowest"]]
+        self.assertEqual(precedence[0], "Unsupported")
+        self.assertEqual(precedence[-1], "Direct")
+
+    def test_11_route_registry_api_prefixes_100pct_in_openapi(self):
+        reg = load_yaml("route-registry.yaml")
+        api = load_yaml("api/openapi.yaml")
+        api_paths = set(api["paths"].keys())
+        for dom in reg["domains"]:
+            for route in dom["routes"]:
+                for pref in route["api_prefixes"]:
+                    norm = re.sub(r":([a-zA-Z0-9_]+)", r"{\1}", pref)
+                    self.assertIn(
+                        norm,
+                        api_paths,
+                        f"route {route['route']} references undocumented OpenAPI path {pref} (normalized {norm})",
+                    )
+
+    def test_12_zero_deprecated_intelligence_or_protocol_terms_in_docs_ferroos(self):
+        # Case-insensitive word-boundary scan across all docs/ferroos/** ensuring zero banned terms.
+        # (Legitimate multicast daemon 'omcproxy' does not match word-bounded MCP.)
+        banned_patterns = [
+            re.compile(r"\bAI\b", re.IGNORECASE),
+            re.compile(r"\bMCP\b", re.IGNORECASE),
+            re.compile(r"\bLLM\b", re.IGNORECASE),
+            re.compile(r"\bAgent\b", re.IGNORECASE),
+            re.compile(r"zte-mcp", re.IGNORECASE),
+            re.compile(r"zte-agentd", re.IGNORECASE),
+            re.compile(r"/api/v2/mcp", re.IGNORECASE),
+            re.compile(r"大模型"),
+            re.compile(r"智能体"),
+            re.compile(r"问答"),
+            re.compile(r"模型"),
+        ]
+        for path in sorted(FERRO_DOCS.rglob("*")):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            for pat in banned_patterns:
+                hit = pat.search(text)
+                self.assertIsNone(
+                    hit,
+                    f"forbidden term matched {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {hit.group(0) if hit else ''}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

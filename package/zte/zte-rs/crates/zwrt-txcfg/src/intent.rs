@@ -28,7 +28,7 @@ pub static INTENT_PRESETS: &[(&str, &str)] = &[
     ),
     (
         "hardened",
-        "Strict perimeter security: WAN drop, guest isolation, MCP read-only, SYN flood & invalid drop",
+        "Strict perimeter security: WAN drop, guest isolation, strict CSRF/confirm control plane, SYN flood & invalid drop",
     ),
 ];
 
@@ -130,10 +130,11 @@ pub fn compile_intent(base: &ZwrtConfig, preset: &str) -> Result<(ZwrtConfig, St
             cfg.firewall.drop_invalid = true;
             cfg.firewall.guest_isolated = true;
             cfg.firewall.dmz_host.clear();
-            cfg.mcp.allow_writes = false;
+            cfg.control_plane.enforce_origin_csrf = true;
+            cfg.control_plane.require_confirm_secs = 60;
             Ok((
                 cfg,
-                "compiled hardened perimeter security preset (WAN drop + guest isolation + MCP read-only)"
+                "compiled hardened perimeter security preset (WAN drop + guest isolation + strict control-plane CSRF/confirm)"
                     .to_string(),
             ))
         }

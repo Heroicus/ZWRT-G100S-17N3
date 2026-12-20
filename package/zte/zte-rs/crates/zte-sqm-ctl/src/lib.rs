@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod hist;
 pub mod home_snapshot;
+pub mod hw_slots;
 pub mod io_adapter;
 pub mod json_views;
 pub mod limits_cmd;
@@ -13,6 +14,16 @@ pub mod parse;
 pub mod policy;
 pub mod topology;
 pub mod uci;
+
+pub use hw_slots::{
+    kbps_to_npu_bytes_per_sec, npu_bytes_per_sec_to_kbps, HwRateSlotEntry, HwRateSlotManager,
+    HwSlotCounts, HwSlotState, SlotAllocationError, SlotMutationOutcome, MAX_HW_RATE_SLOTS,
+};
+pub use policy::{
+    audit_sqm_nft_ct_mark_isolation, is_valid_patch317_sqm_ctmark, SqmCtMarkAudit,
+    PATCH317_CT_FLAGS_MASK, PATCH317_CT_META_MASK, PATCH317_CT_PREFIX, PATCH317_CT_PREFIX_MASK,
+    PATCH317_CT_QUEUE_MASK,
+};
 
 use crate::actions::{cmd_apply_policy, cmd_oaf_reload, cmd_stop_policy, sync_mac_policy_runtime};
 use crate::io_adapter::{CtlIo, LinuxCtlIo};

@@ -17,7 +17,13 @@ use crate::config::{
     load_config, BridgeCfg, ConfigWatcher, NetConfig, WanCfg, WanProto, DEFAULT_CONFIG_PATH,
     DEFAULT_STATE_PATH,
 };
-use crate::multiwan::{flush_wan_device, probe_target, MultiWanController, WanHealthState};
+use crate::multiwan::{
+    flush_wan_device, probe_target, probe_usb_wan_offload, MultiWanController, WanHealthState,
+};
+pub use crate::multiwan::{
+    flush_wan_binding_with_io, flush_wan_device_with_sid, probe_usb_wan_offload_from_root,
+    NetdWanLineIdentity, UsbWanOffload, UsbWanProbeReport, WanBindingIo, MULTIWAN_FWMARK_MASK,
+};
 use crate::netlink::{
     format_mac, ioctl_bridge_del_if, ioctl_ifindex, ipv4_broadcast, RtNetlinkSocket,
 };
@@ -456,6 +462,7 @@ fn cmd_status(cfg: &NetConfig, json_mode: bool, out: &mut dyn Write) -> i32 {
 
     let turbo_snap = collect_turbo_snapshot(&cfg.turbo, false);
     let mw = MultiWanController::new(cfg.multiwan.clone(), cfg.wans.clone());
+    let usb_wan_cap = probe_usb_wan_offload();
 
     if json_mode {
         let mut w = JsonWriter::with_capacity(2048);
@@ -480,6 +487,7 @@ fn cmd_status(cfg: &NetConfig, json_mode: bool, out: &mut dyn Write) -> i32 {
         w.end_arr();
         w.kv_raw("multiwan", &mw.to_json());
         w.kv_raw("turbo", &turbo_snap.to_json());
+        w.kv_raw("usb_wan_offload", &usb_wan_cap.to_json());
         w.end_obj();
         let _ = writeln!(out, "{}", w.into_string());
     } else {
@@ -666,8 +674,12 @@ fn cmd_flush_wan(
             w.kv_bool("debugfs_flushed", r.debugfs_flushed);
             w.kv_opt_str("debugfs_path", r.debugfs_path.as_deref());
             w.kv_bool("ioctl_synced", r.ioctl_synced);
+            w.kv_u64("pppoe_sid", r.pppoe_sid as u64);
+            w.kv_u64("connection_generation", r.connection_generation);
             w.kv_u64("wanid_mask", r.wanid_mask as u64);
+            w.kv_u64("matched", r.matched as u64);
             w.kv_u64("flushed", r.flushed as u64);
+            w.kv_bool("degraded", r.degraded);
             w.kv_str("message", &r.message);
             w.end_obj();
         }
@@ -1168,6 +1180,7 @@ mod tests {
         assert_eq!(parsed_links[0].kind.as_deref(), Some("bridge"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_linux_rtnetlink_dumps_loopback() {
         let mut nl = RtNetlinkSocket::open().expect("open AF_NETLINK");
@@ -1679,10 +1692,13 @@ fail_threshold = 3
         fs::write(dbg_dir.join("flush_wanid"), "").unwrap();
         std::env::set_var("ZTE_SYSROOT", &root);
 
-        let flags = crate::netlink::ioctl_get_flags("lo").unwrap();
-        assert_ne!(flags & crate::netlink::IFF_UP, 0);
-        let mtu = crate::netlink::ioctl_get_mtu("lo").unwrap();
-        assert!(mtu >= 1500);
+        #[cfg(target_os = "linux")]
+        {
+            let flags = crate::netlink::ioctl_get_flags("lo").unwrap();
+            assert_ne!(flags & crate::netlink::IFF_UP, 0);
+            let mtu = crate::netlink::ioctl_get_mtu("lo").unwrap();
+            assert!(mtu >= 1500);
+        }
 
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -1691,8 +1707,12 @@ fail_threshold = 3
             0
         );
         let status_json = String::from_utf8(out).unwrap();
-        assert!(status_json.contains("\"netlink_ok\":true"));
-        assert!(status_json.contains("\"name\":\"lo\""));
+        assert!(status_json.contains("\"usb_wan_offload\":"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(status_json.contains("\"netlink_ok\":true"));
+            assert!(status_json.contains("\"name\":\"lo\""));
+        }
 
         let mut out2 = Vec::new();
         let mut err2 = Vec::new();
@@ -2133,6 +2153,154 @@ proto = "dhcp"
         handle_reload_signal(SIGHUP);
         assert!(RELOAD_FLAG.swap(false, Ordering::SeqCst));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p005_netd_multidial_sid_precision_flush_generation_and_usb_wan_dtb_probe() {
+        use std::cell::RefCell;
+        use zte_sys::uapi_npu::{zte_npu_wan_binding_req, zte_npu_wan_ports_req};
+
+        struct MockBindingIo {
+            /// Simulated active NPU hardware flows: `(ifindex, vlan_id, pppoe_sid, wanid)`
+            flows: RefCell<Vec<(u32, u16, u16, u32)>>,
+            fail_eio: bool,
+        }
+
+        impl WanBindingIo for MockBindingIo {
+            fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+                req.wanid_mask = 0;
+                req.matched = 0;
+                req.flushed = 0;
+                let mut flows = self.flows.borrow_mut();
+                let mut kept = Vec::new();
+                let mut ret = Ok(());
+                for &(ifx, vid, sid, wanid) in flows.iter() {
+                    let hit = ifx == req.ifindex
+                        && vid == req.vlan_id
+                        && (req.pppoe_sid == 0 || sid == req.pppoe_sid);
+                    if hit {
+                        req.wanid_mask |= 1u32 << wanid;
+                        req.matched += 1;
+                        if self.fail_eio && req.flushed >= 1 {
+                            kept.push((ifx, vid, sid, wanid));
+                            ret = Err(zte_sys::libc_ffi::EIO);
+                        } else {
+                            req.flushed += 1;
+                        }
+                    } else {
+                        kept.push((ifx, vid, sid, wanid));
+                    }
+                }
+                *flows = kept;
+                ret
+            }
+
+            fn sync_wan_ports(&self, _req: &mut zte_npu_wan_ports_req) -> Result<(), i32> {
+                Ok(())
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = make_temp_sysroot("p005_netd");
+        fs::create_dir_all(root.join("sys/class/net/pon")).unwrap();
+        fs::write(root.join("sys/class/net/pon/ifindex"), "17\n").unwrap();
+        std::env::set_var("ZTE_SYSROOT", &root);
+
+        // Two PPPoE multi-dial lines sharing SAME physical port & SAME VLAN (`pon.41`)
+        let mut wan0 = WanCfg::default_primary();
+        wan0.name = "wan_dial1".to_string();
+        wan0.ifname = "pon.41".to_string();
+        wan0.vlan_id = Some(41);
+        wan0.proto = WanProto::Pppoe;
+        wan0.wan_id = 0;
+        wan0.enabled = true;
+
+        let mut wan1 = WanCfg::default_secondary();
+        wan1.name = "wan_dial2".to_string();
+        wan1.ifname = "pon.41".to_string();
+        wan1.vlan_id = Some(41);
+        wan1.proto = WanProto::Pppoe;
+        wan1.wan_id = 1;
+        wan1.enabled = true;
+
+        // Verify P0-04 non-overlapping fwmark defaults inside [7:0]
+        assert_eq!(wan0.fwmark.unwrap() & !MULTIWAN_FWMARK_MASK, 0);
+        assert_eq!(wan1.fwmark.unwrap() & !MULTIWAN_FWMARK_MASK, 0);
+
+        let mut ctrl = MultiWanController::new(MultiWanCfg::default(), vec![wan0, wan1]);
+
+        // 1. Without PPPoE SID assigned (sid == 0), shared (pon, 41) MUST skip conservatively & flag degraded
+        let io_shared = MockBindingIo {
+            flows: RefCell::new(vec![(17, 41, 0x0401, 1), (17, 41, 0x0402, 2)]),
+            fail_eio: false,
+        };
+        let skipped = ctrl.flush_binding_with_io(0, &["pon.41".into()], &io_shared);
+        assert!(skipped.degraded);
+        assert_eq!(skipped.flushed, 0);
+        assert_eq!(io_shared.flows.borrow().len(), 2);
+
+        // 2. Assign distinct PPPoE SIDs -> bumps connection_generation & enables precision single-session flush!
+        assert!(ctrl.wans[0].set_pppoe_session_id(0xffff).is_err());
+        let g0 = ctrl.wans[0].set_pppoe_session_id(0x0401).unwrap();
+        let g1 = ctrl.wans[1].set_pppoe_session_id(0x0402).unwrap();
+        assert!(g0 >= 2);
+        assert!(g1 >= 2);
+
+        let res = ctrl.flush_binding_with_io(0, &["pon.41".into()], &io_shared);
+        assert!(!res.degraded);
+        assert_eq!(res.pppoe_sid, 0x0401);
+        assert_eq!(res.matched, 1);
+        assert_eq!(res.flushed, 1);
+        assert_eq!(res.wanid_mask, 1u32 << 1);
+        assert_eq!(res.connection_generation, g0 + 1);
+        assert_eq!(ctrl.wans[0].observed_wanid_mask, 1u32 << 1);
+        // Sibling session 0x0402 remained untouched!
+        assert_eq!(io_shared.flows.borrow().len(), 1);
+        assert_eq!(io_shared.flows.borrow()[0].2, 0x0402);
+
+        let id = ctrl.wans[0].line_identity("g100s-17n3", 17);
+        assert_eq!(id.logical_wan_id, "wan_dial1");
+        assert_eq!(id.vlan_id, 41);
+        assert_eq!(id.pppoe_session_id, 0x0401);
+        assert!(id.to_json().contains("\"observed_wanid_mask\":2"));
+
+        // 3. Partial -EIO flush MUST set degraded = true (never pretend clean flush!)
+        let io_eio = MockBindingIo {
+            flows: RefCell::new(vec![(17, 41, 0x0402, 2), (17, 41, 0x0402, 2)]),
+            fail_eio: true,
+        };
+        let deg = ctrl.flush_binding_with_io(1, &["pon.41".into()], &io_eio);
+        assert!(deg.degraded);
+        assert_eq!(deg.matched, 2);
+        assert_eq!(deg.flushed, 1);
+
+        // 4. USB-WAN D-22 DTB truth probe on G100S-17N3 / G100P-17N3-256M / G100P-17N6 -> UnsupportedSmac0InUse
+        for compat in [
+            "zte,g100s-17n3\0zte,zx279133\0",
+            "zte,g100p-17n3-256m\0zte,zx279133\0",
+            "zte,g100p-17n6\0zte,zx279133\0",
+        ] {
+            let dt_root = make_temp_sysroot("usb_g100");
+            let ge0 = dt_root.join("proc/device-tree/soc/ethernet@19000000/ge-ports/port@0");
+            fs::create_dir_all(&ge0).unwrap();
+            fs::write(dt_root.join("proc/device-tree/compatible"), compat.as_bytes()).unwrap();
+            fs::write(
+                dt_root.join("proc/device-tree/soc/ethernet@19000000/zte,direct-multi-port"),
+                b"",
+            )
+            .unwrap();
+            fs::write(ge0.join("reg"), 0u32.to_be_bytes()).unwrap();
+            fs::write(ge0.join("label"), b"lan5\0").unwrap();
+
+            let rep = probe_usb_wan_offload_from_root(&dt_root);
+            assert_eq!(rep.status, UsbWanOffload::UnsupportedSmac0InUse);
+            assert_eq!(rep.smac0_occupant_label.as_deref(), Some("lan5"));
+            assert_eq!(rep.forwarding_path, "software_only");
+            let _ = fs::remove_dir_all(&dt_root);
+        }
+
+        std::env::remove_var("ZTE_SYSROOT");
         let _ = fs::remove_dir_all(&root);
     }
 }

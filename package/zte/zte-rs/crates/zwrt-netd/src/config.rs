@@ -179,7 +179,8 @@ impl WanCfg {
             pppoe_pass: None,
             pppoe_service: None,
             probe_targets: vec!["223.5.5.5:53".to_string(), "119.29.29.29:53".to_string()],
-            fwmark: Some(0x100),
+            // P0-04 PolicyMetadataContract: Multi-WAN line selector occupies meta mark [7:0] (1..=254).
+            fwmark: Some(0x01),
             enabled: true,
         }
     }
@@ -206,7 +207,8 @@ impl WanCfg {
             pppoe_pass: None,
             pppoe_service: None,
             probe_targets: vec!["114.114.114.114:53".to_string(), "1.1.1.1:53".to_string()],
-            fwmark: Some(0x200),
+            // P0-04 PolicyMetadataContract: Multi-WAN line selector occupies meta mark [7:0] (1..=254).
+            fwmark: Some(0x02),
             enabled: false,
         }
     }
@@ -763,7 +765,7 @@ pub fn from_uci_network(pkg: &UciPackage) -> NetConfig {
             pppoe_pass: sec.get("password").map(|s| s.to_string()),
             pppoe_service: sec.get("service").map(|s| s.to_string()),
             probe_targets: vec!["223.5.5.5:53".to_string(), "119.29.29.29:53".to_string()],
-            fwmark: Some(0x100 << idx),
+            fwmark: Some((idx + 1).min(254)),
             enabled: true,
         });
     }

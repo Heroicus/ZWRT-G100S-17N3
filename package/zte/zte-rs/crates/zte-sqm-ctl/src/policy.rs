@@ -1165,3 +1165,85 @@ pub fn build_autorate_args_content(
         ar_q0_pct
     ))
 }
+
+// ---------------------------------------------------------------------------
+// P0-04 Patch 317 `ct mark` Ownership Contract Verification
+// ---------------------------------------------------------------------------
+
+/// Patch 317 SQM `ct mark` upper 16-bit signature prefix (`[31:16] = 0x5351`).
+pub const PATCH317_CT_PREFIX_MASK: u32 = 0xFFFF_0000;
+pub const PATCH317_CT_PREFIX: u32 = 0x5351_0000;
+/// Patch 317 metadata byte `[15:8]` (obs_pkts / FIN_* / classification origin tag).
+pub const PATCH317_CT_META_MASK: u32 = 0x0000_FF00;
+/// Patch 317 flags `[7:3]` (EXEMPT | PINNED | BT | FAST | FINAL).
+pub const PATCH317_CT_FLAGS_MASK: u32 = 0x0000_00F8;
+/// Patch 317 hardware queue index `[2:0]` (Q0..Q7).
+pub const PATCH317_CT_QUEUE_MASK: u32 = 0x0000_0007;
+
+/// Audit summary confirming `table inet zte_sqm` strictly writes only Patch 317 `0x5351_xxxx`
+/// values onto `ct mark` and NEVER mutates packet-level `meta mark` (owned by routing/VPN/proxy).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqmCtMarkAudit {
+    pub ct_mark_writes: usize,
+    pub meta_mark_writes: usize,
+    pub queues_referenced_mask: u8,
+}
+
+/// Validate that a raw 32-bit `ct mark` carries the Patch 317 `0x5351` signature prefix.
+pub fn is_valid_patch317_sqm_ctmark(mark: u32) -> bool {
+    (mark & PATCH317_CT_PREFIX_MASK) == PATCH317_CT_PREFIX
+}
+
+/// Statically audit generated `table inet zte_sqm` nftables output for P0-04 metadata isolation:
+/// 1. Every `ct mark set 0x...` writes a valid Patch 317 `0x5351_xxxx` mark.
+/// 2. Zero `meta mark set` statements exist (multi-WAN/VPN/proxy `meta mark` is never clobbered).
+pub fn audit_sqm_nft_ct_mark_isolation(nft_text: &str) -> Result<SqmCtMarkAudit, Vec<String>> {
+    let mut errs = Vec::new();
+    let mut ct_mark_writes = 0usize;
+    let mut meta_mark_writes = 0usize;
+    let mut queues_referenced_mask = 0u8;
+
+    for (idx, raw_line) in nft_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.contains("meta mark set") {
+            meta_mark_writes += 1;
+            errs.push(format!(
+                "line {line_no}: SQM table must never write packet-level meta mark: {line}"
+            ));
+        }
+        if let Some(pos) = line.find("ct mark set ") {
+            ct_mark_writes += 1;
+            let after = &line[pos + "ct mark set ".len()..];
+            let tok = after.split_whitespace().next().unwrap_or("");
+            if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                match u32::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        if !is_valid_patch317_sqm_ctmark(v) {
+                            errs.push(format!(
+                                "line {line_no}: non-Patch-317 ct mark 0x{v:08x} (missing 0x5351 prefix)"
+                            ));
+                        } else {
+                            queues_referenced_mask |= 1u8 << ((v & PATCH317_CT_QUEUE_MASK) as u8);
+                        }
+                    }
+                    Err(_) => errs.push(format!("line {line_no}: invalid ct mark literal '{tok}'")),
+                }
+            } else {
+                errs.push(format!(
+                    "line {line_no}: non-literal ct mark expression '{tok}'"
+                ));
+            }
+        }
+    }
+
+    if errs.is_empty() {
+        Ok(SqmCtMarkAudit {
+            ct_mark_writes,
+            meta_mark_writes,
+            queues_referenced_mask,
+        })
+    } else {
+        Err(errs)
+    }
+}

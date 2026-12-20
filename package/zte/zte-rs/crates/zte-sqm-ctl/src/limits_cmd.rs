@@ -17,10 +17,13 @@ use zte_sys::uapi_npu::{
     ZTE_NPU_SQM_MAX_FCAP_BATCH,
 };
 
-use crate::actions::update_effective_host_limit;
+use crate::actions::{update_effective_host_limit, EFFECTIVE_POLICY_PATH};
 use crate::hist::{
     hist_clear_range, hist_clear_today_mac, hist_flush_live, hist_lock_acquire, hist_today_ymd,
     parse_ymd, prev_ymd, SQM_HIST_BASE_PATH, SQM_HIST_FLAG_PATH, SQM_HIST_MAX_MACS,
+};
+use crate::hw_slots::{
+    kbps_to_npu_bytes_per_sec, HwRateSlotManager, SlotAllocationError, MAX_HW_RATE_SLOTS,
 };
 use crate::io_adapter::{acquire_policy_lock, box_zeroed, errno_desc, vec_zeroed, CtlIo};
 use crate::json_views::{append_app_limits_json, load_arp_table, load_dhcp_leases, SQM_UCI_PATH};
@@ -518,6 +521,35 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
             return 1;
         };
         if up_k > 0 || dn_k > 0 {
+            // P0-06: Enforce strict 32-slot hardware capacity ceiling before touching kernel/UCI.
+            // Default policy: reject 33rd distinct MAC without auto-eviction, silent SW fallback,
+            // or auto-release of offline client slots.
+            let arps = load_arp_table(io, 256);
+            let online_macs: Vec<[u8; 6]> = arps.iter().map(|a| a.mac).collect();
+            let uci_doc = UciDoc::load(io, EFFECTIVE_POLICY_PATH)
+                .or_else(|_| UciDoc::load(io, SQM_UCI_PATH))
+                .ok();
+            let mut hw_resp = box_zeroed::<zte_npu_clients_resp>();
+            hw_resp.version = ZTE_NPU_CTL_VERSION;
+            let hw_opt = io
+                .ctl_call(
+                    ZTE_NPU_CTL_IOC_GET_CLIENTS,
+                    &mut *hw_resp as *mut _ as *mut c_void,
+                    false,
+                )
+                .ok()
+                .map(|_| &*hw_resp);
+            let mut slot_mgr =
+                HwRateSlotManager::from_snapshot(uci_doc.as_ref(), hw_opt, &online_macs);
+            let is_online = online_macs.contains(&mac);
+            if let Err(err) = slot_mgr.allocate_or_update(mac, up_k, dn_k, 0, is_online) {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: host-limit rejected: {err}\n{}\n",
+                    err.to_json()
+                ));
+                return 1;
+            }
+
             let mut fl = zte_npu_qos_op_req {
                 version: ZTE_NPU_CTL_VERSION,
                 op: ZTE_NPU_QOS_OP_SET_FLAGS,
@@ -533,8 +565,8 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
         }
         let mut req = zte_npu_client_req {
             mac,
-            upload_bps: (up_k as u64) * 125,
-            download_bps: (dn_k as u64) * 125,
+            upload_bps: kbps_to_npu_bytes_per_sec(up_k),
+            download_bps: kbps_to_npu_bytes_per_sec(dn_k),
             ..Default::default()
         };
         if let Err(rc) = io.ctl_call(
@@ -543,10 +575,25 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
             true,
         ) {
             if rc != ENOENT {
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: host-limit set failed: {}\n",
-                    errno_desc(rc)
-                ));
+                // ENOSPC = 28 (Linux & macOS): kernel confirmed all 32 hardware slots are full.
+                if rc == 28 {
+                    let c_err = SlotAllocationError::HardwareSlotsExhausted {
+                        used: MAX_HW_RATE_SLOTS,
+                        max: MAX_HW_RATE_SLOTS,
+                        online: 0,
+                        offline: 0,
+                        programmed: 0,
+                    };
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: host-limit set failed: {c_err}\n{}\n",
+                        c_err.to_json()
+                    ));
+                } else {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: host-limit set failed: {}\n",
+                        errno_desc(rc)
+                    ));
+                }
                 return 1;
             }
         }

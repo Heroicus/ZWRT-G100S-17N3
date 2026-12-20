@@ -2,15 +2,24 @@
 //! `zwrt-fw`: Pure Rust Firewall, Broadcom Fullcone NAT (`fullcone=2`), Multi-WAN Hardware
 //! Offload Flowtable, Intent-to-HQoS, Quarantine, and TUN-XDP Bypass Compiler for ZWRT-OS 2.0.
 
+pub mod admission;
 pub mod cli;
 pub mod compiler;
 pub mod config;
 pub mod discover;
+pub mod metadata;
 pub mod parser;
 pub mod runtime;
 
+pub use admission::{
+    verify_forward_chain_order, AdmissionAction, AdmissionDecision, AdmissionReason,
+    AdmissionStage, CtHelperKind, FlowCandidate, FlowFamily, FlowProto, FlowRateLimitMode,
+    FlowtableAdmissionPolicy, ForwardOrderAudit, OrderedForwardRule, VpnDataPath,
+};
 pub use cli::run_cli;
-pub use compiler::{compile_ruleset, CompileOptions};
+pub use compiler::{
+    build_default_admission_policy, compile_ruleset, compile_ruleset_with_contract, CompileOptions,
+};
 pub use config::{
     hqos_queue_ctmark, hqos_target_ctmark, DmzConfig, Family, FilterRule, FirewallConfig,
     ForwardingRule, FullconeMode, GamingClient, HqosRule, Policy, PortForwardRule, Proto,
@@ -19,6 +28,15 @@ pub use config::{
 pub use discover::{
     discover_flowtable_devices, discover_flowtable_devices_from_root, resolve_lower_devices,
     DiscoveredFlowDevices,
+};
+pub use metadata::{
+    audit_ruleset_metadata_isolation, decode_and_validate_sqm_ct_mark, BitfieldAllocation,
+    MarkPlane, MetadataConflictError, MetadataIsolationAudit, MetadataOwner, MultiWanPolicyRule,
+    PolicyMetadataContract, SqmCtMarkDecoded, VpnExemptionRule, CT_MARK_FULL_MASK,
+    META_FT_DENY_OFFLOAD, META_FT_FULLCONE_984_CANDIDATE, META_FT_STICKY_PINNED,
+    META_MASK_FLOWTABLE_GATE, META_MASK_MULTIWAN, META_MASK_POLICY_GEN, META_MASK_PROXY_BYPASS,
+    META_MASK_VPN_EXEMPT, META_VPN_CONTROL_PLANE, META_VPN_IPSEC_XFRM, META_VPN_IPV6_NAT66_XFRM,
+    META_VPN_WIREGUARD, SQM_CT_L7_APP_DROP, SQM_CT_PREFIX, SQM_CT_PREFIX_MASK,
 };
 pub use parser::{parse_nft_table_list, FlowtableStatus, LiveQuarantineItem, LiveTableStatus};
 pub use runtime::{
@@ -652,5 +670,413 @@ dmz_host = "192.168.1.188"
         assert!(discover::is_software_excluded_dev("pppoe-wan1"));
         assert!(discover::is_software_excluded_dev("ppp0"));
         assert!(discover::is_software_excluded_dev("ppp1"));
+    }
+
+    #[test]
+    fn p004_contract_rejects_overlapping_masks_ctmark_hijack_and_zero_generation() {
+        // 1. Canonical FerroOS 4.0 contract validates cleanly and advances policy_generation
+        let mut contract = PolicyMetadataContract::ferro_v4(1);
+        assert!(contract.validate().is_ok());
+        assert_eq!(contract.generation_epoch_u8(), 1);
+        assert_eq!(contract.encode_generation_meta_mark(), 0x0100_0000);
+        assert_eq!(contract.advance_generation(), 2);
+        assert_eq!(contract.generation_epoch_u8(), 2);
+        assert_eq!(contract.encode_generation_meta_mark(), 0x0200_0000);
+        let json = contract.to_json();
+        assert!(json.contains("\"policy_generation\":2"));
+        assert!(json.contains("\"ct_mark_exclusive_sqm\":true"));
+
+        // 2. Zero policy_generation MUST be rejected
+        let zero_gen = PolicyMetadataContract::ferro_v4(0);
+        let errs = zero_gen.validate().unwrap_err();
+        assert!(errs.contains(&MetadataConflictError::ZeroPolicyGeneration));
+
+        // 3. Any two overlapping owners on meta mark MUST reject compilation
+        let mut overlapping = PolicyMetadataContract::ferro_v4(3);
+        overlapping.meta_allocations.push(BitfieldAllocation {
+            owner: MetadataOwner::Custom("bad_pbr".to_string()),
+            plane: MarkPlane::MetaMark,
+            mask: 0x0000_0300, // overlaps ProxyBypass (0x0000_ff00)
+            description: "overlapping test mask".to_string(),
+        });
+        let ov_errs = overlapping.validate().unwrap_err();
+        assert!(ov_errs.iter().any(|e| matches!(
+            e,
+            MetadataConflictError::BitmaskOverlap {
+                plane: MarkPlane::MetaMark,
+                overlap_bits: 0x0000_0300,
+                ..
+            }
+        )));
+        let cfg = FirewallConfig::default();
+        let opts = CompileOptions::from_config(&cfg, vec!["lan1".into(), "pon".into()]);
+        let admission = build_default_admission_policy(&cfg, &opts);
+        let compile_err =
+            compile_ruleset_with_contract(&cfg, &opts, &overlapping, &admission, &[], &[])
+                .unwrap_err();
+        assert!(compile_err.iter().any(|m| m.contains("bitmask overlap")));
+
+        // 4. Non-SQM owner claiming ct mark MUST be rejected
+        let mut ct_hijack = PolicyMetadataContract::ferro_v4(4);
+        ct_hijack.ct_allocations.push(BitfieldAllocation {
+            owner: MetadataOwner::MultiWanRouting,
+            plane: MarkPlane::CtMark,
+            mask: 0xFF00_0000,
+            description: "illegal ct mark borrow".to_string(),
+        });
+        let ct_errs = ct_hijack.validate().unwrap_err();
+        assert!(ct_errs.iter().any(|e| matches!(
+            e,
+            MetadataConflictError::CtMarkOwnerViolation {
+                offending_owner: MetadataOwner::MultiWanRouting,
+                ..
+            }
+        )));
+        assert!(matches!(
+            contract.nft_set_ct_mark_expr(&MetadataOwner::MultiWanRouting, 0x5351_00d1),
+            Err(MetadataConflictError::CtMarkOwnerViolation { .. })
+        ));
+
+        // 5. Multi-WAN rule targeting MarkPlane::CtMark MUST be rejected by compiler
+        let bad_mw = vec![MultiWanPolicyRule {
+            name: "illegal-ctmark-wan".to_string(),
+            enabled: true,
+            src_cidr: Some("192.168.1.0/24".to_string()),
+            dst_match: None,
+            line_selector: 1,
+            routing_table: 100,
+            target_plane: MarkPlane::CtMark,
+        }];
+        let mw_err =
+            compile_ruleset_with_contract(&cfg, &opts, &contract, &admission, &bad_mw, &[])
+                .unwrap_err();
+        assert!(mw_err
+            .iter()
+            .any(|m| m.contains("forbidden from writing ct mark")));
+
+        // 6. ProxyBypassConfig escaping its [15:8] slice into MultiWan [7:0] MUST fail compilation
+        let mut bad_pb_cfg = FirewallConfig::default();
+        bad_pb_cfg.proxy_bypass.proxy_mark_mask = 0x0000_ffff; // collides with MultiWanRouting!
+        let pb_err = compile_ruleset(&bad_pb_cfg, &opts).unwrap_err();
+        assert!(pb_err.iter().any(|m| m.contains("bitmask overlap")));
+    }
+
+    #[test]
+    fn p004_multiwan_sqm_q0_to_q7_and_ipsec_xfrm0_coexist_without_clobber() {
+        let mut cfg = FirewallConfig::default();
+        // Register SQM Q0..Q7 explicit HQoS rules covering all 8 NPU hardware queues
+        for q in 0u8..=7 {
+            cfg.hqos_rules.push(HqosRule {
+                name: format!("Queue-Q{q}"),
+                enabled: true,
+                family: Family::Ipv4,
+                proto: Proto::Udp,
+                src_ip: Some(format!("192.168.1.{}", 10 + q)),
+                dst_ip: None,
+                src_port: None,
+                dst_port: Some(format!("{}", 20000 + q as u16)),
+                target: format!("q{q}"),
+                set_dscp: None,
+            });
+        }
+
+        let contract = PolicyMetadataContract::ferro_v4(7);
+        let opts = CompileOptions::from_config(
+            &cfg,
+            vec!["lan1".into(), "pon".into(), "lan2".into()],
+        );
+        let admission = build_default_admission_policy(&cfg, &opts);
+
+        let multiwan_rules = vec![
+            MultiWanPolicyRule {
+                name: "isp-telecom-line1".to_string(),
+                enabled: true,
+                src_cidr: Some("192.168.1.0/25".to_string()),
+                dst_match: Some("114.114.114.0/24".to_string()),
+                line_selector: 1,
+                routing_table: 100,
+                target_plane: MarkPlane::MetaMark,
+            },
+            MultiWanPolicyRule {
+                name: "isp-unicom-line2".to_string(),
+                enabled: true,
+                src_cidr: Some("192.168.1.128/25".to_string()),
+                dst_match: Some("223.5.5.0/24".to_string()),
+                line_selector: 2,
+                routing_table: 101,
+                target_plane: MarkPlane::MetaMark,
+            },
+        ];
+        let vpn_rules = vec![VpnExemptionRule {
+            name: "hq-ipsec".to_string(),
+            enabled: true,
+            tunnel_ifname: "xfrm0".to_string(),
+            is_ipsec_xfrm: true,
+            ipv6_nat66: true,
+            pin_control_plane: true,
+        }];
+
+        let ruleset = compile_ruleset_with_contract(
+            &cfg,
+            &opts,
+            &contract,
+            &admission,
+            &multiwan_rules,
+            &vpn_rules,
+        )
+        .expect("combined Multi-WAN + SQM Q0-Q7 + IPsec xfrm0 ruleset must compile cleanly");
+
+        // Verify metadata isolation audit passes with zero violations
+        let iso = audit_ruleset_metadata_isolation(&ruleset)
+            .expect("metadata isolation audit must pass");
+        assert_eq!(iso.ct_mark_writes, 8, "all Q0..Q7 rules write SQM ct mark");
+        assert_eq!(iso.multiwan_meta_writes, 2);
+        assert_eq!(iso.vpn_meta_writes, 3); // xfrm0-in + IKE + ESP
+
+        // Verify forward chain P0-06 ordering audit passes
+        let order = verify_forward_chain_order(&ruleset).expect("forward order audit must pass");
+        assert_eq!(order.quarantine_rules_before_flowtable, 4);
+        assert_eq!(order.l7_drop_rules_before_flowtable, 2);
+        assert_eq!(order.flowtable_admit_rules, 2);
+        assert_eq!(order.xfrm_guarded_flowtable_rules, 2);
+        assert_eq!(order.deny_gate_guarded_flowtable_rules, 2);
+
+        // Verify exact generated rules use masked meta mark updates with policy_generation=7 (0x07000000)
+        assert!(ruleset.contains("policy_generation=7"));
+        assert!(ruleset.contains(
+            "meta mark set (meta mark & 0x00ffff00) | 0x07000001 counter comment \"zwrt:multiwan:isp-telecom-line1:table=100\""
+        ));
+        assert!(ruleset.contains(
+            "meta mark set (meta mark & 0x00ffff00) | 0x07000002 counter comment \"zwrt:multiwan:isp-unicom-line2:table=101\""
+        ));
+        assert!(ruleset.contains(
+            "iifname \"xfrm0\" meta mark set (meta mark & 0x00f0ffff) | 0x07090000 counter comment \"zwrt:vpn:hq-ipsec-in\""
+        ));
+
+        // Bit-level packet-flow simulation across all 8 SQM queues + Multi-WAN + Proxy + IPsec xfrm0 + Generation:
+        // Prove zero bit clobber between meta mark owners and zero clobber of SQM ct mark!
+        for q in 0u8..=7 {
+            let sqm_ct_mark = hqos_queue_ctmark(q);
+            let decoded = decode_and_validate_sqm_ct_mark(sqm_ct_mark).unwrap();
+            assert_eq!(decoded.queue, q);
+
+            let mut meta_mark = 0u32;
+            meta_mark = contract
+                .apply_meta_mark(meta_mark, &MetadataOwner::MultiWanRouting, 2)
+                .unwrap();
+            meta_mark = contract
+                .apply_meta_mark(meta_mark, &MetadataOwner::ProxyBypass, 0x0000_0200)
+                .unwrap();
+            meta_mark = contract
+                .apply_meta_mark(
+                    meta_mark,
+                    &MetadataOwner::VpnExemption,
+                    META_VPN_IPSEC_XFRM | META_VPN_IPV6_NAT66_XFRM,
+                )
+                .unwrap();
+            meta_mark = contract
+                .apply_meta_mark(
+                    meta_mark,
+                    &MetadataOwner::FlowtableGate,
+                    META_FT_STICKY_PINNED,
+                )
+                .unwrap();
+            meta_mark = contract
+                .apply_meta_mark(
+                    meta_mark,
+                    &MetadataOwner::PolicyGeneration,
+                    contract.encode_generation_meta_mark(),
+                )
+                .unwrap();
+
+            // Every single owner's bits remain intact simultaneously
+            assert_eq!(meta_mark & META_MASK_MULTIWAN, 0x0000_0002);
+            assert_eq!(meta_mark & META_MASK_PROXY_BYPASS, 0x0000_0200);
+            assert_eq!(
+                meta_mark & META_MASK_VPN_EXEMPT,
+                META_VPN_IPSEC_XFRM | META_VPN_IPV6_NAT66_XFRM
+            );
+            assert_eq!(meta_mark & META_MASK_FLOWTABLE_GATE, META_FT_STICKY_PINNED);
+            assert_eq!(meta_mark & META_MASK_POLICY_GEN, 0x0700_0000);
+            // And SQM ct mark is completely independent & untouched
+            assert_eq!(sqm_ct_mark & SQM_CT_PREFIX_MASK, SQM_CT_PREFIX);
+            assert_eq!((sqm_ct_mark & 0x7) as u8, q);
+        }
+    }
+
+    #[test]
+    fn p006_unified_flowtable_admission_matrix_vpn_fullcone984_ratelimit_and_blocks() {
+        let policy = FlowtableAdmissionPolicy::default();
+
+        // 1. Quarantine / MAC block / SQM L7 drop ALWAYS drop BEFORE flowtable (even with FullCone 984 + HW meter)
+        let mut quarantined_fc = FlowCandidate {
+            family: FlowFamily::Ipv4,
+            proto: FlowProto::Udp,
+            quarantined: true,
+            nat_mode: FullconeMode::BcmFullcone,
+            ct_helper: CtHelperKind::BcmNatFullcone {
+                permanent_wildcard_expect_live: true,
+            },
+            rate_limit_mode: FlowRateLimitMode::HardwareMacMeter {
+                slot: 0,
+                programmed: true,
+            },
+            ..Default::default()
+        };
+        let d_q = policy.evaluate(&quarantined_fc);
+        assert_eq!(d_q.action, AdmissionAction::Drop);
+        assert_eq!(d_q.stage, AdmissionStage::ExplicitBlockAndQuarantine);
+        assert_eq!(d_q.reason, AdmissionReason::QuarantineBlocked);
+        assert!(!d_q.hw_offload_eligible);
+
+        quarantined_fc.quarantined = false;
+        quarantined_fc.mac_blocked = true;
+        let d_mac = policy.evaluate(&quarantined_fc);
+        assert_eq!(d_mac.action, AdmissionAction::Drop);
+        assert_eq!(d_mac.reason, AdmissionReason::MacTimeBlocked);
+
+        quarantined_fc.mac_blocked = false;
+        quarantined_fc.ct_mark = SQM_CT_L7_APP_DROP;
+        let d_l7 = policy.evaluate(&quarantined_fc);
+        assert_eq!(d_l7.action, AdmissionAction::Drop);
+        assert_eq!(d_l7.reason, AdmissionReason::SqmL7AppDrop);
+
+        // 2. IPsec xfrm0 IPv4 & IPv6 NAT66+XFRM ALWAYS bypass flowtable (IPsec guide §154-160)
+        let xfrm_v4 = FlowCandidate {
+            family: FlowFamily::Ipv4,
+            proto: FlowProto::Tcp,
+            iif: "lan1".into(),
+            oif: "xfrm0".into(),
+            vpn_path: VpnDataPath::IpsecXfrm {
+                iface: "xfrm0".into(),
+            },
+            ..Default::default()
+        };
+        let d_xfrm4 = policy.evaluate(&xfrm_v4);
+        assert_eq!(d_xfrm4.action, AdmissionAction::BypassToKernelSlowPath);
+        assert_eq!(d_xfrm4.stage, AdmissionStage::VpnAndTunnelExclusion);
+        assert_eq!(d_xfrm4.reason, AdmissionReason::IpsecXfrmBypass);
+
+        let xfrm_v6_nat66 = FlowCandidate {
+            family: FlowFamily::Ipv6,
+            proto: FlowProto::Tcp,
+            iif: "lan1".into(),
+            oif: "xfrm0".into(),
+            uses_nat66: true,
+            ..Default::default()
+        };
+        let d_xfrm6 = policy.evaluate(&xfrm_v6_nat66);
+        assert_eq!(d_xfrm6.action, AdmissionAction::BypassToKernelSlowPath);
+        assert_eq!(d_xfrm6.reason, AdmissionReason::Ipv6Nat66XfrmBypass);
+
+        // 3. WireGuard & TUN-XDP bypass flowtable
+        let wg_flow = FlowCandidate {
+            oif: "wg0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate(&wg_flow).reason,
+            AdmissionReason::WireGuardCpuPath
+        );
+        let tun_flow = FlowCandidate {
+            meta_mark: 0x0000_0100,
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate(&tun_flow).reason,
+            AdmissionReason::TunProxyBypass
+        );
+
+        // 4. Rate-limiting: HW 32-slot MAC meter -> Admit HW; Software rate limit / deny bit -> Bypass
+        let hw_limited = FlowCandidate {
+            rate_limit_mode: FlowRateLimitMode::HardwareMacMeter {
+                slot: 5,
+                programmed: true,
+            },
+            ..Default::default()
+        };
+        let d_hwlim = policy.evaluate(&hw_limited);
+        assert_eq!(d_hwlim.action, AdmissionAction::AdmitFlowtableHw);
+        assert_eq!(d_hwlim.reason, AdmissionReason::HwRateLimitedFlowAdmitted);
+
+        let sw_limited = FlowCandidate {
+            rate_limit_mode: FlowRateLimitMode::SoftwareInspect,
+            ..Default::default()
+        };
+        let d_swlim = policy.evaluate(&sw_limited);
+        assert_eq!(d_swlim.action, AdmissionAction::BypassToKernelSlowPath);
+        assert_eq!(d_swlim.reason, AdmissionReason::SoftwareRateLimitBypass);
+
+        let deny_marked = FlowCandidate {
+            meta_mark: META_FT_DENY_OFFLOAD,
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate(&deny_marked).reason,
+            AdmissionReason::ExplicitFlowtableDenyMark
+        );
+
+        // 5. FullCone Patch 984 conditional放行 matrix
+        //    5a. IPv4 UDP + BCM-NAT + live permanent wildcard expectation -> ADMIT HW
+        let fc_live = FlowCandidate {
+            family: FlowFamily::Ipv4,
+            proto: FlowProto::Udp,
+            nat_mode: FullconeMode::BcmFullcone,
+            ct_helper: CtHelperKind::BcmNatFullcone {
+                permanent_wildcard_expect_live: true,
+            },
+            ..Default::default()
+        };
+        let d_fc_live = policy.evaluate(&fc_live);
+        assert_eq!(d_fc_live.action, AdmissionAction::AdmitFlowtableHw);
+        assert_eq!(d_fc_live.reason, AdmissionReason::Fullcone984UdpAdmitted);
+
+        //    5b. IPv4 UDP + BCM-NAT WITHOUT live wildcard expectation -> BYPASS
+        let fc_not_live = FlowCandidate {
+            ct_helper: CtHelperKind::BcmNatFullcone {
+                permanent_wildcard_expect_live: false,
+            },
+            ..fc_live.clone()
+        };
+        let d_fc_wait = policy.evaluate(&fc_not_live);
+        assert_eq!(d_fc_wait.action, AdmissionAction::BypassToKernelSlowPath);
+        assert_eq!(
+            d_fc_wait.reason,
+            AdmissionReason::Fullcone984ExpectationNotLive
+        );
+
+        //    5c. Real ALG helper (FTP/SIP) -> STRICTLY EXCLUDED
+        let real_alg = FlowCandidate {
+            ct_helper: CtHelperKind::RealAlg("sip".into()),
+            ..fc_live.clone()
+        };
+        let d_alg = policy.evaluate(&real_alg);
+        assert_eq!(d_alg.action, AdmissionAction::BypassToKernelSlowPath);
+        assert_eq!(d_alg.reason, AdmissionReason::RealAlgHelperExcluded("sip".into()));
+
+        //    5d. UDP without seen_reply -> BYPASS
+        let udp_no_reply = FlowCandidate {
+            ct_seen_reply: false,
+            ..fc_live
+        };
+        assert_eq!(
+            policy.evaluate(&udp_no_reply).reason,
+            AdmissionReason::ConntrackNotReady
+        );
+
+        // 6. Static verifier MUST reject misordered fw4-style ruleset where flow add @ft precedes drops
+        let bad_fw4_order = r#"
+table inet fw4 {
+	chain forward {
+		ct state established meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow add @ft counter
+		ip saddr @quarantine_v4 counter drop
+		ct mark 0x5351fffe counter drop
+	}
+}
+"#;
+        let bad_errs = verify_forward_chain_order(bad_fw4_order).unwrap_err();
+        assert!(bad_errs.iter().any(|e| e.contains("quarantine drop appears AFTER")));
+        assert!(bad_errs.iter().any(|e| e.contains("L7 app drop (0x5351fffe) appears AFTER")));
+        assert!(bad_errs.iter().any(|e| e.contains("IPsec xfrm0/VPN exemption guard")));
     }
 }

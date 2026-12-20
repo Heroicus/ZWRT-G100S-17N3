@@ -1,0 +1,159 @@
+schema_version: "4.0.0"
+contract: policy-metadata
+description: >-
+  Single authoritative metadata ownership contract decoupling SQM conntrack mark
+  (Patch 317) from packet-level multi-WAN / VPN routing marks, unifying fw4
+  flowtable admission, and specifying Patch 749 precision WAN flush semantics.
+
+conntrack_mark_contract:
+  owner: "sqm_nf_flow_table_patch_317"
+  exclusive: true
+  free_bits_for_multiwan: 0
+  nf_conntrack_labels_enabled_in_kernel: false
+  multiwan_write_forbidden: true
+  bit_layout:
+    - name: "sqm_prefix"
+      bits: "31:16"
+      mask: "0xffff0000"
+      fixed_value: "0x53510000"
+      owner: "sqm_patch_317"
+      description: "Active SQM prefix 0x53510000 (legacy static pin 0x53514d00..0x53514d07)"
+    - name: "sqm_obs_or_final_meta"
+      bits: "15:8"
+      mask: "0x0000ff00"
+      owner: "sqm_patch_317"
+      description: "Pre-final: pkt_count[13:8], M_CANDIDATE[14], M_UTP_HINT[15]; Post-final: ECT[8], UDP_PROBE[9], BULK[10], TAG[13:11], WEB_PROBE[15]"
+    - name: "sqm_flags"
+      bits: "7:3"
+      mask: "0x000000f8"
+      owner: "sqm_patch_317"
+      description: "EXEMPT[3], PINNED[4], BT[5], FAST[6], FINAL[7]"
+    - name: "sqm_queue_id"
+      bits: "2:0"
+      mask: "0x00000007"
+      owner: "sqm_patch_317"
+      description: "NPU TM hardware queue Q0 (highest) through Q7 (lowest)"
+
+packet_meta_mark_contract:
+  description: >-
+    Packet-level skb->mark (nft meta mark / ip rule fwmark) bitfield ownership.
+    All bitmasks MUST be pairwise disjoint (mask_a & mask_b == 0) and statically
+    enforced by zwrt-fw PolicyMetadataContract before nftables compilation.
+  bit_layout:
+    - name: "multiwan_line_slot"
+      bits: "7:0"
+      mask: "0x000000ff"
+      owner: "multiwan_policy_router"
+      reserved_zero_means: "default_main_table"
+      description: "Logical WAN routing table selector (1..254)"
+    - name: "vpn_xfrm_route_mark"
+      bits: "15:8"
+      mask: "0x0000ff00"
+      owner: "vpn_policy_router"
+      example_xfrm0_mark: "0x00004200"
+      description: "IPsec xfrm0 / WireGuard policy routing table selector"
+    - name: "flowtable_bypass_flags"
+      bits: "19:16"
+      mask: "0x000f0000"
+      owner: "flowtable_admission_controller"
+      bits_meaning:
+        bit16: "bypass_hw_and_sw_flowtable"
+        bit17: "bypass_vpn_outer_control_flow"
+        bit18: "client_blocked_or_quota_exceeded"
+        bit19: "strict_software_accounting_required"
+    - name: "policy_generation_tag"
+      bits: "27:20"
+      mask: "0x0ff00000"
+      owner: "txcfg_policy_generation"
+      description: "8-bit rolling policy generation counter for stale-route detection"
+    - name: "reserved_future"
+      bits: "31:28"
+      mask: "0xf0000000"
+      owner: "reserved_unallocated"
+      description: "Unallocated bits reserved for future deterministic kernel tags"
+
+policy_precedence_order:
+  - rank: 1
+    domain: "physical_safety_and_management_reachability"
+    description: "Optical laser interlock, fixed-rail 1200 MHz OPP, LAN management path"
+  - rank: 2
+    domain: "explicit_access_deny_and_client_block"
+    description: "Blacklist, 7x24 schedule block, ACL deny, quota exhaustion"
+  - rank: 3
+    domain: "explicit_user_hw_rate_limit_and_quota"
+    description: "32-slot NPU PPU D-14 MAC rate limits (default reject on 33rd)"
+  - rank: 4
+    domain: "explicit_user_routing_and_business_priority"
+    description: "User-defined WAN/VPN split rules, source/port/domain policy, explicit queue pin"
+  - rank: 5
+    domain: "zoaf_first_12_packet_classification"
+    description: "Compact oaf.db (obs_pkts=12) L7/SNI/Host classification"
+  - rank: 6
+    domain: "auto_vip_heuristic_protection"
+    description: "Low-PPS small-packet UDP game/voice heuristic boost"
+  - rank: 7
+    domain: "default_queue_and_hash"
+    description: "Default TM queue weights and source-sticky balancing hash"
+
+multiwan_line_identity:
+  required_fields:
+    - logical_wan_id
+    - board_id
+    - lower_ifindex
+    - vlan_id
+    - pppoe_session_id
+    - connection_generation
+    - routing_table
+    - policy_generation
+    - observed_wanid_mask
+  patch_749_flush_contract:
+    tuple_key: ["ifindex", "vlan_id", "pppoe_sid"]
+    vid_zero_meaning: "untagged"
+    sid_zero_meaning: "whole_l2_binding_not_single_pppoe_session"
+    returns: ["wanid_mask", "matched", "flushed"]
+    accepts_raw_hw_slot_mask_from_user: false
+    async_resync_caveat: "ioctl success does not prove immediate convergence of existing connections"
+  cutover_semantics:
+    weight_change_scope: "new_connections_only_default"
+    failover_existing_flows: "explicit_policy_per_class_flush_or_drain"
+    failback_preempt_default: false
+    sticky_modes: ["src_ip", "src_dst_pair", "five_tuple"]
+    ui_weight_label_rule: "display_as_scheduling_weight_not_exact_bandwidth_ratio"
+  ipv6_multiwan_policy:
+    default_mode: "native_ipv6_pd_source_specific_routing"
+    ipv4_ipv6_failover_status_separate: true
+    nptv6_status: "unverified_separate_capability"
+    nat66_general_multiisp_replacement_forbidden: true
+
+flowtable_admission_contract:
+  single_decision_owner: "zwrt-fw + fw4_unified_template"
+  ruleset_uc_ordering_fix_required: true
+  ruleset_uc_bug_note: "v3.3.0 /usr/share/firewall4/templates/ruleset.uc:134-141 places chain-prepend AFTER flow offload @ft"
+  admission_order:
+    - "1: drop_invalid_and_explicit_block_rules (MAC-Guard / ACL / quota / schedule)"
+    - "2: vpn_outer_control_and_ipv6_nat66_xfrm_bypass"
+    - "3: policy_routing_meta_mark_and_d3_extension_exclusions"
+    - "4: fullcone_984_conditional_ipv4_udp_offload_check (real ALGs excluded)"
+    - "5: flow_offload_at_ft_admission (only when bit16 bypass_hw_and_sw_flowtable == 0)"
+  unlearn_semantics:
+    sync_mac_hw_flow_delete_guaranteed: false
+    gc_is_async_scheduled: true
+    block_acceptance_criterion: "observed_dual_stack_traffic_halt_and_readback_not_cli_exit_code"
+
+evidence_object_separation:
+  dns_routing_nftset:
+    mechanism: "dnsmasq --nftset populates resolved IPs with explicit timeout (not authoritative DNS TTL)"
+    shared_cdn_ip_caveat: true
+    proves_app_identity: false
+  zoaf_app_classification:
+    mechanism: "Patch 317 first-12-packet SNI/Host/signature match into ct->mark"
+    proves_encrypted_dns_compliance: false
+  encrypted_dns_control:
+    v330_code_verified_scope: "UDP 443 QUIC drop and TCP/UDP 853 DoT reject in zte-sqm-ctl policy.rs"
+    proves_all_doh_blocked: false
+
+rate_unit_contract:
+  canonical_api_unit: "bit/s"
+  canonical_field_suffix: "_bit_s"
+  legacy_byte_per_sec_x125_conversion_isolated_to: "zte-sqm-ctl internal ioctl adapter only"
+  autorate_ownership_rule: "only mutates explicitly authorized shaper handles; mutually exclusive with Lab and manual override"

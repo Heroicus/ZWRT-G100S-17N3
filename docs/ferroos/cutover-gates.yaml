@@ -1,0 +1,181 @@
+schema_version: "4.0.0"
+contract: cutover-gates
+description: >-
+  Machine-verifiable Cutover Gates (G01-G16), mandatory GA zero-defect metrics,
+  phased M0-M4/GA milestones, and honest per-board qualification rules before
+  removing default LuCI from production ROMs.
+
+ga_zero_defect_metrics:
+  rom_core_discovery_coverage_pct: 100
+  legacy_disposition_coverage_pct: 100
+  required_api_contract_coverage_pct: 100
+  persistence_and_recovery_acceptance_pct: 100
+  undeclared_config_loss_max: 0
+  orphaned_exec_files_max: 0
+  duplicate_managed_writers_max: 0
+  hw_capability_false_claims_max: 0
+  unverified_board_ga_claims_max: 0
+  undecided_user_capability_removals_max: 0
+
+board_ga_qualification:
+  g100s-17n3:
+    ga_eligible: true
+    requires_hardware_signoff: true
+    fttr_loaded_throughput_note: "FTTR remains Experimental until multi-ONU loaded hardware test passes"
+  g100p-17n3-256m:
+    ga_eligible: true
+    requires_hardware_signoff: true
+    flash_constraint: "Winbond W25N02GV only; Heyang HYF2GQ4UTACAE remains read-only isolated"
+  g100p-17n6:
+    ga_eligible: false
+    status: "experimental_until_real_hardware_signoff"
+    policy: "Never advertise 17N6 as GA-verified without physical 17N6 hardware signoff; do not extrapolate 17N3 results"
+
+build_and_ci_transition:
+  legacy_ci_gate: "tools/g100s-17n3/verify-dual-images.py:425-451"
+  note: "Update verify-dual-images.py in lockstep with Alpha (remove store requirement) and GA (remove default LuCI requirement, enforce four-layer zero-residual gate)"
+  alpha_daemon_budget_note: "During Alpha transition ferro-apid coexists with rpcd; GA retires default LuCI/rpcd shims achieving net resident daemon delta <= 0"
+
+gates:
+  - id: G01
+    title: "首次初始化与板型身份"
+    stage: alpha
+    domains: ["F1", "F6", "F9"]
+    criteria:
+      - "Offline local setup wizard sets admin password and verifies board identity"
+      - "Honors board-specific first-boot LAN IP (192.168.100.1 on G100S-17N3, 192.168.1.1 on G100P-17N3-256M/17N6)"
+      - "Explicit initialized marker, setup failure recovery, and direct entry into ferro-cockpit"
+
+  - id: G02
+    title: "基础内网、接口、DHCP 与 DNS"
+    stage: ga
+    domains: ["F7"]
+    criteria:
+      - "Generic network interfaces, bridges (STP/IGMP/VLAN filtering), 802.1Q VLAN, static/policy routes"
+      - "Full DHCPv4/v6 pools, static leases (DUID/hostid/tags), RA flags/lifetimes"
+      - "DNS forwarders, Hosts/SRV/MX/CNAME, DNSSEC/rebind protection, and reboot persistence"
+
+  - id: G03
+    title: "WAN、光口与通用隧道接入"
+    stage: ga
+    domains: ["F2"]
+    criteria:
+      - "DHCP/static/PPPoE/VLAN/bridge, port role remap, 2.5G LAN1/SFP Combo (P1_2 vs P1_1)"
+      - "Multi-WAN physical interfaces and 1-4 PPPoE multidial (independent MAC/LOID/SN)"
+      - "Installed tunnel protocols (GRE/GRETAP/GREv6/DS-Lite/6in4/6rd) managed; USB D-22 marked Unsupported on 3 boards"
+
+  - id: G04
+    title: "Wi-Fi 7 射频、多角色与漫游"
+    stage: ga
+    domains: ["F5"]
+    criteria:
+      - "Dual-band, independent radios, multi-SSID, STA/repeater/mesh roles, channel analysis"
+      - "In-place MLO (zte-mld0, no fake SSID), MRU debugfs readback, CN 160MHz background_radar=0, Guest Wi-Fi"
+      - "Single owner reconciliation between zte_roam and usteer plus zte-meshd 4-view parity"
+
+  - id: G05
+    title: "光猫业务与 FTTR 单一所有者边界"
+    stage: ga
+    domains: ["F2", "F5"]
+    criteria:
+      - "PON auth/DDM/OMCI/OAM capture/calibration/backup per board without regression"
+      - "FTTR single hardware owner lock (zwrt-olt vs zte-fttrd vs zte-miniolt mutually exclusive)"
+      - "Honest 9-stage lifecycle, ZX279201 LAN1 shared fault warning, PC 11316 VID 0 limitation declared, 17N6 marked Unsupported"
+
+  - id: G06
+    title: "硬件加速、统一 Flowtable 准入与防假绿灯"
+    stage: alpha
+    domains: ["F1", "F4"]
+    criteria:
+      - "Single unified fw4 flowtable admission decision point (fixing ruleset.uc chain-prepend ordering)"
+      - "Strict separation of [HW_OFFLOAD] vs [OFFLOAD]; hw=0 never reports 100% HW hit rate; byte ratio Unknown until calibrated"
+      - "FullCone 984 6-combination regression pass; TCP congestion control (BBR) and AQL Auto/Gaming/Throughput parity"
+
+  - id: G07
+    title: "防火墙、SNAT/DNAT、IPSet 与 ACL"
+    stage: ga
+    domains: ["F6"]
+    criteria:
+      - "Full Zone matrix, traffic rules, DNAT, custom SNAT, DMZ, independent IPSet management"
+      - "UPnP/NAT-PMP permissions and active lease audit; live fw4 ruleset readback"
+      - "Isolated 95-ext-*.nft mount point for D3 extensions"
+
+  - id: G08
+    title: "IPTV 专网与原生 L2 硬件组播"
+    stage: ga
+    domains: ["F2"]
+    criteria:
+      - "Three presets mapped to real modes (ipoe_bridge, ipoe_route, ipoe_wan_only) plus full advanced Option 60/121/VLAN parameters"
+      - "Decoupled zte-iptv-control package preserves init, hotplugs, udhcpc hook, and native L2 multicast offload"
+
+  - id: G09
+    title: "三类权威事务恢复与无损旧配置导入"
+    stage: alpha
+    domains: ["F9"]
+    criteria:
+      - "Managed/Structured/External three-class authority enforced with zero duplicate managed writers"
+      - "Staging->Precheck->WAL->Applied->Confirmed|RolledBack survives disconnect, crash, partial apply, and power loss"
+      - "Lossless UCI importer (real pon/sqm-npu/zwrt-olt/zte_fttr/zte-miniolt names) with 0 undeclared field drops"
+
+  - id: G10
+    title: "去 LuCI 签名 OTA、防砖与跨升级迁移"
+    stage: alpha
+    domains: ["F9"]
+    criteria:
+      - "zte-ota boot confirmation decoupled from luci.zte-ota and zte.pon (probes ferro-apid /api/v2/healthz)"
+      - "Strict separation of -sysupgrade.bin daily flash and -transit.itb RAM recovery; Heyang 256M write blocked"
+      - "Protected HEAD + SecretRef + Vault cross-/overlay migration validated; single-UBI physical boundary honestly disclosed"
+
+  - id: G11
+    title: "完整系统运维、存储、软件包与终端工具"
+    stage: ga
+    domains: ["F7", "F9"]
+    criteria:
+      - "System general (hostname/timezone/NTP/ZRAM/LED/CPUFreq), init.d services, crontab, processes, syslog + dmesg"
+      - "Dedicated services/storage (disks/partitions/Btrfs/fstab/auto-mount/CIFS/SMART/RAID) via Task Lifecycle"
+      - "APK package lifecycle, repo keys, restore-user-packages, on-demand ttyd, file transfer, factoryreset, and reboot"
+
+  - id: G12
+    title: "管理安全、传输层 UDS/SSE 与 SSH 访问"
+    stage: alpha
+    domains: ["F6", "F9"]
+    criteria:
+      - "uhttpd HTTP-over-UDS + streaming SSE + static gzip verified with 4 concurrent cockpits + parallel REST + 2h soak"
+      - "HttpOnly/SameSite=Strict/Secure Cookie + CSRF + Origin/Host check; zero URL query tokens"
+      - "Dropbear instances, SSH authorized keys/fingerprints, HTTPS config, session revocation, Vault modes, offline recovery"
+
+  - id: G13
+    title: "多线负载均衡、元数据所有权与策略分流"
+    stage: ga
+    domains: ["F2", "F4"]
+    criteria:
+      - "PolicyMetadataContract strictly separates SQM ct->mark (0x5351xxxx) from packet meta mark (0 bit overlap)"
+      - "Patch 749 (ifindex, vlan_id, pppoe_sid) precision flush and connection_generation prevent stale multidial flows"
+      - "Weight balancing, source/port/domain nftset routing, and IPv6 multi-prefix source-specific routing verified"
+
+  - id: G14
+    title: "终端全景、32 硬槽默认拒绝与行为管控"
+    stage: ga
+    domains: ["F3", "F4"]
+    criteria:
+      - "Online/offline client panorama, live connections detail, 1-click limit/block/static-bind/exit-line, on-demand 2s WOE drawer"
+      - "Hardware rate-limit 33rd rule strictly rejected by default (online/offline/programmed counters separated; no silent fallback)"
+      - "7x24 schedule, quotas, allow/block lists, and dual-stack traffic-halt verification for client blocking"
+
+  - id: G15
+    title: "VPN 互联实证、排障工具箱与无人值守 128B 黑匣子"
+    stage: ga
+    domains: ["F1", "F6", "F7"]
+    criteria:
+      - "IPsec IKEv2 xfrm0 BTTL SEC crypto stats (honest wording, no fake 100% HW) + IPv6 NAT66 XFRM flowtable regression pass"
+      - "WireGuard full peer lifecycle (CPU NEON), Ping/Trace/Port/Nslookup/Route-query, bounded capture (<=60s, <=4 MiB tmpfs, concurrency 1)"
+      - "Unattended 1 Hz 128B blackbox ring (1024 frames = 128 KiB pure RAM, 0 NAND writes) + per-view read-only replay + Dry-Run plan"
+
+  - id: G16
+    title: "四层纯确定性净空、Ferro Lab 统计学闭环与整机资源验收"
+    stage: ga
+    domains: ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9"]
+    criteria:
+      - "Four-layer pure-deterministic gate passes across Cargo graph, production binary applets, API/schema, and deployed frontend assets"
+      - "Ferro Lab + Ferro Probe (<=16 KiB gzip) completes single-variable crossover validation with valid stability windows, tie/equivalence rules, and A-restoration"
+      - "A/B/C/D ablation measured against v3.3.0 (~28.946 MiB); 20 cold boots + 72h mixed soak pass (MemAvailable >=160 MiB, control plane PSS <=8 MiB, ferro-apid <=3.5 MiB, first screen <=96 KiB gzip, 0 continuous NAND writes, exec-decoupling orphaned=0)"

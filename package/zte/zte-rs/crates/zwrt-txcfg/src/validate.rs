@@ -476,7 +476,7 @@ pub fn preflight_check_for_board(
         }
     }
 
-    // 6. Firewall, MCP & Sandbox Safety Guards
+    // 6. Firewall, Control Plane & Sandbox Safety Guards
     if cfg.firewall.fullcone > 2 {
         push_err(
             &mut issues,
@@ -509,23 +509,39 @@ pub fn preflight_check_for_board(
             "Cockpit HTTP is exposed on WAN interface",
         );
     }
-    if cfg.mcp.enabled && cfg.mcp.allow_writes {
-        if cfg.mcp.bearer_token.trim().len() < 16 {
-            push_err(
-                &mut issues,
-                "MCP_UNAUTHENTICATED_WRITE",
-                "mcp.bearer_token",
-                "mcp.allow_writes=true requires a bearer_token of at least 16 characters",
-            );
-        }
-        if cfg.mcp.require_confirm_secs < 15 {
-            push_err(
-                &mut issues,
-                "MCP_SHORT_CONFIRM",
-                "mcp.require_confirm_secs",
-                "mcp.require_confirm_secs must be >= 15 seconds for rollback safety",
-            );
-        }
+    if cfg.control_plane.uds_socket.trim().is_empty()
+        || !cfg.control_plane.uds_socket.starts_with('/')
+    {
+        push_err(
+            &mut issues,
+            "INVALID_CONTROL_PLANE_SOCKET",
+            "control_plane.uds_socket",
+            "control_plane.uds_socket must be an absolute Unix domain socket path",
+        );
+    }
+    if cfg.control_plane.require_confirm_secs < 15 {
+        push_err(
+            &mut issues,
+            "CONTROL_PLANE_SHORT_CONFIRM",
+            "control_plane.require_confirm_secs",
+            "control_plane.require_confirm_secs must be >= 15 seconds for rollback safety",
+        );
+    }
+    if cfg.control_plane.session_timeout_secs < 60 {
+        push_err(
+            &mut issues,
+            "CONTROL_PLANE_SHORT_SESSION",
+            "control_plane.session_timeout_secs",
+            "control_plane.session_timeout_secs must be >= 60 seconds",
+        );
+    }
+    if cfg.fttr.enabled && cfg.system.board == "zte,g100p-17n6" {
+        push_err(
+            &mut issues,
+            "FTTR_BOARD_UNSUPPORTED",
+            "fttr.enabled",
+            "FTTR Mini-OLT is unsupported on G100P-17N6",
+        );
     }
 
     let mut total_sb_mb = 0u32;

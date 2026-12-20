@@ -9,10 +9,15 @@
 
 use std::fmt::Write as _;
 
+use crate::admission::FlowtableAdmissionPolicy;
 use crate::config::{
-    hqos_queue_ctmark, hqos_target_ctmark, is_valid_ipv4_or_cidr, is_valid_ipv6_or_cidr,
-    normalize_dscp, normalize_mac, normalize_port_spec, sanitize_comment, Family, FirewallConfig,
-    FullconeMode, Policy, Proto, ZoneConfig,
+    hqos_queue_ctmark, hqos_target_ctmark, is_valid_ifname, is_valid_ipv4_or_cidr,
+    is_valid_ipv6_or_cidr, normalize_dscp, normalize_mac, normalize_port_spec, sanitize_comment,
+    Family, FirewallConfig, FullconeMode, Policy, Proto, ZoneConfig,
+};
+use crate::metadata::{
+    MetadataOwner, MultiWanPolicyRule, PolicyMetadataContract, VpnExemptionRule,
+    META_VPN_CONTROL_PLANE, META_VPN_IPSEC_XFRM, META_VPN_IPV6_NAT66_XFRM, META_VPN_WIREGUARD,
 };
 
 /// Compiler capability flags (populated via runtime probe or explicitly in dry-run/tests).
@@ -36,28 +41,146 @@ impl CompileOptions {
     }
 }
 
-/// Compile a validated `FirewallConfig` into an atomic `nftables` ruleset string (`table inet zwrt`).
+/// Compile a validated `FirewallConfig` into an atomic `nftables` ruleset string (`table inet zwrt`)
+/// using the canonical FerroOS 4.0 [`PolicyMetadataContract`] (generation 1) and unified
+/// [`FlowtableAdmissionPolicy`].
 pub fn compile_ruleset(cfg: &FirewallConfig, opts: &CompileOptions) -> Result<String, Vec<String>> {
-    cfg.validate()?;
+    let contract = PolicyMetadataContract::ferro_v4(1);
+    let admission = build_default_admission_policy(cfg, opts);
+    compile_ruleset_with_contract(cfg, opts, &contract, &admission, &[], &[])
+}
+
+/// Build the default [`FlowtableAdmissionPolicy`] derived from [`FirewallConfig`] and [`CompileOptions`].
+pub fn build_default_admission_policy(
+    cfg: &FirewallConfig,
+    opts: &CompileOptions,
+) -> FlowtableAdmissionPolicy {
+    let use_flowtable = cfg.flow_offloading && !opts.flowtable_devices.is_empty();
+    let use_hw_offload = use_flowtable && cfg.flow_offloading_hw && opts.hw_offload_supported;
+    let use_fullcone =
+        cfg.fullcone_mode == FullconeMode::BcmFullcone && opts.fullcone_supported;
+    FlowtableAdmissionPolicy {
+        flowtable_enabled: use_flowtable,
+        hw_offload_enabled: use_hw_offload,
+        fullcone_984_enabled: use_fullcone,
+        exclude_ipsec_xfrm: true,
+        exclude_wireguard: true,
+        exclude_tun_proxy: cfg.proxy_bypass.enabled,
+        proxy_mark: cfg.proxy_bypass.proxy_mark,
+        proxy_mark_mask: cfg.proxy_bypass.proxy_mark_mask,
+        tun_interfaces: cfg.proxy_bypass.tun_interfaces.clone(),
+        xfrm_interfaces: vec!["xfrm*".to_string()],
+        wg_interfaces: vec!["wg*".to_string()],
+    }
+}
+
+/// Compile a validated `FirewallConfig` together with an explicit P0-04 [`PolicyMetadataContract`],
+/// P0-06 [`FlowtableAdmissionPolicy`], Multi-WAN routing rules (`meta mark` only), and VPN/IPsec
+/// `xfrm0` exemption rules.
+///
+/// Compilation fails closed on ANY bitmask overlap, non-SQM `ct mark` ownership claim,
+/// multi-WAN attempt to write `ct mark`, or invalid `policy_generation`.
+pub fn compile_ruleset_with_contract(
+    cfg: &FirewallConfig,
+    opts: &CompileOptions,
+    contract: &PolicyMetadataContract,
+    admission: &FlowtableAdmissionPolicy,
+    multiwan_rules: &[MultiWanPolicyRule],
+    vpn_rules: &[VpnExemptionRule],
+) -> Result<String, Vec<String>> {
+    let mut errs = Vec::new();
+    if let Err(cfg_errs) = cfg.validate() {
+        errs.extend(cfg_errs);
+    }
+    if let Err(meta_errs) = contract.validate() {
+        errs.extend(meta_errs.into_iter().map(|e| e.to_string()));
+    }
+    if cfg.proxy_bypass.enabled {
+        if let Err(pb_errs) = contract.validate_proxy_bypass_marks(
+            cfg.proxy_bypass.proxy_mark,
+            cfg.proxy_bypass.proxy_mark_mask,
+            cfg.proxy_bypass.direct_bypass_mark,
+        ) {
+            errs.extend(pb_errs.into_iter().map(|e| e.to_string()));
+        }
+    }
+    for rule in multiwan_rules {
+        if !rule.enabled {
+            continue;
+        }
+        if let Err(e) = contract.validate_multiwan_rule(rule) {
+            errs.push(e.to_string());
+        }
+        if let Some(ref src) = rule.src_cidr {
+            if !is_valid_ipv4_or_cidr(src) && !is_valid_ipv6_or_cidr(src) {
+                errs.push(format!(
+                    "multiwan rule '{}': invalid src_cidr '{}'",
+                    rule.name, src
+                ));
+            }
+        }
+        if let Some(ref dst) = rule.dst_match {
+            let is_set = dst.starts_with('@')
+                && dst.len() > 1
+                && dst[1..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            if !is_set && !is_valid_ipv4_or_cidr(dst) && !is_valid_ipv6_or_cidr(dst) {
+                errs.push(format!(
+                    "multiwan rule '{}': invalid dst_match '{}'",
+                    rule.name, dst
+                ));
+            }
+        }
+    }
+    for vpn in vpn_rules {
+        if !vpn.enabled {
+            continue;
+        }
+        let clean_name = vpn.tunnel_ifname.trim_end_matches('*');
+        if clean_name.is_empty() || !is_valid_ifname(clean_name) {
+            errs.push(format!(
+                "vpn rule '{}': invalid tunnel_ifname '{}'",
+                vpn.name, vpn.tunnel_ifname
+            ));
+        }
+    }
+    let ordered_forward = match admission.build_ordered_forward_rules(contract) {
+        Ok(r) => r,
+        Err(ad_errs) => {
+            errs.extend(ad_errs);
+            Vec::new()
+        }
+    };
+    if !errs.is_empty() {
+        return Err(errs);
+    }
 
     let mut out = String::with_capacity(8192);
     let table = &cfg.table_name;
-    let use_flowtable = cfg.flow_offloading && !opts.flowtable_devices.is_empty();
-    let use_hw_offload = use_flowtable && cfg.flow_offloading_hw && opts.hw_offload_supported;
+    let use_flowtable = admission.flowtable_enabled && !opts.flowtable_devices.is_empty();
+    let use_hw_offload = use_flowtable && admission.hw_offload_enabled && opts.hw_offload_supported;
     let use_fullcone =
         cfg.fullcone_mode == FullconeMode::BcmFullcone && opts.fullcone_supported;
 
     // Header & atomic replace preamble
     writeln!(out, "#!/usr/sbin/nft -f").unwrap();
-    writeln!(out, "# Generated by zwrt-fw (ZWRT-OS 2.0 pure Rust firewall compiler)").unwrap();
     writeln!(
         out,
-        "# offload={} hw={} fullcone={} (patch984_udp_hw_coexist={}) devices={}",
+        "# Generated by zwrt-fw (FerroOS 4.0 deterministic firewall compiler, policy_generation={})",
+        contract.policy_generation
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "# offload={} hw={} fullcone={} (patch984_udp_hw_coexist={}) devices={} policy_gen={} epoch=0x{:02x}",
         use_flowtable,
         use_hw_offload,
         cfg.fullcone_mode.as_u8(),
         use_hw_offload && use_fullcone,
-        opts.flowtable_devices.len()
+        opts.flowtable_devices.len(),
+        contract.policy_generation,
+        contract.generation_epoch_u8()
     )
     .unwrap();
     writeln!(out, "table inet {table}").unwrap();
@@ -88,17 +211,18 @@ pub fn compile_ruleset(cfg: &FirewallConfig, opts: &CompileOptions) -> Result<St
     // 3. `raw_prerouting`: Anti-spoofing + Early Quarantine Drop
     emit_raw_prerouting(&mut out, cfg);
 
-    // 4. `mangle_prerouting`: TUN-XDP Proxy Bypass (direct LAN/CN stays in ZCAM offload!)
-    emit_mangle_prerouting(&mut out, cfg);
+    // 4. `mangle_prerouting`: Masked `meta mark` plane (VPN/IPsec xfrm0 + Multi-WAN PBR + TUN-XDP Bypass)
+    //    NEVER touches `ct mark` (exclusively owned by Patch 317 SQM).
+    emit_mangle_prerouting(&mut out, cfg, contract, multiwan_rules, vpn_rules)?;
 
-    // 5. `mangle_forward`: MSS Clamping + Intent-to-HQoS NPU 8-Queue Tagging
-    emit_mangle_forward(&mut out, cfg);
+    // 5. `mangle_forward`: MSS Clamping + Intent-to-HQoS NPU 8-Queue Tagging (`ct mark` 0x5351xxxx ONLY)
+    emit_mangle_forward(&mut out, cfg, contract)?;
 
     // 6. `input` + per-zone input chains (strict isolation for guest/iot/wan)
     emit_input_chains(&mut out, cfg);
 
-    // 7. `forward` + Hardware Flowtable Offload (patch 984 Fullcone UDP coexistence) + Zone Isolation
-    emit_forward_chains(&mut out, cfg, use_flowtable, use_fullcone);
+    // 7. `forward` + Frozen P0-06 Flowtable Admission Policy + Zone Isolation
+    emit_forward_chains(&mut out, cfg, &ordered_forward);
 
     // 8. `output`
     writeln!(out, "\tchain output {{").unwrap();
@@ -308,9 +432,17 @@ fn emit_raw_prerouting(out: &mut String, cfg: &FirewallConfig) {
     writeln!(out).unwrap();
 }
 
-fn emit_mangle_prerouting(out: &mut String, cfg: &FirewallConfig) {
-    if !cfg.proxy_bypass.enabled {
-        return;
+fn emit_mangle_prerouting(
+    out: &mut String,
+    cfg: &FirewallConfig,
+    contract: &PolicyMetadataContract,
+    multiwan_rules: &[MultiWanPolicyRule],
+    vpn_rules: &[VpnExemptionRule],
+) -> Result<(), Vec<String>> {
+    let has_multiwan = multiwan_rules.iter().any(|r| r.enabled);
+    let has_vpn = vpn_rules.iter().any(|r| r.enabled);
+    if !cfg.proxy_bypass.enabled && !has_multiwan && !has_vpn {
+        return Ok(());
     }
     let pb = &cfg.proxy_bypass;
     let lan_ifaces = cfg.lan_interfaces();
@@ -322,52 +454,141 @@ fn emit_mangle_prerouting(out: &mut String, cfg: &FirewallConfig) {
     )
     .unwrap();
 
-    // Direct LAN/private and CN destinations get bypass mark so policy routing keeps them
-    // off TUN and straight into ZCAM hardware flowtable offload!
-    if !lan_ifaces.is_empty() {
-        let lan_match = fmt_ifname_match(&lan_ifaces);
+    // 1. VPN / IPsec xfrm0 / WireGuard exemptions (packet-level `meta mark` [19:16] + generation [31:24])
+    //    Strictly decoupled from Patch 317 SQM `ct mark`!
+    for vpn in vpn_rules.iter().filter(|v| v.enabled) {
+        let cname = sanitize_comment(&vpn.name);
+        let vpn_bits = if vpn.is_ipsec_xfrm {
+            if vpn.ipv6_nat66 {
+                META_VPN_IPSEC_XFRM | META_VPN_IPV6_NAT66_XFRM
+            } else {
+                META_VPN_IPSEC_XFRM
+            }
+        } else {
+            META_VPN_WIREGUARD
+        };
+        let set_expr = contract
+            .nft_set_meta_mark_with_gen_expr(&MetadataOwner::VpnExemption, vpn_bits)
+            .map_err(|e| vec![e.to_string()])?;
         writeln!(
             out,
-            "\t\tiifname {lan_match} ip daddr @bypass_lan_v4 meta mark set 0x{:08x} counter accept comment \"zwrt:tun-bypass-lan-v4\"",
-            pb.direct_bypass_mark
+            "\t\tiifname \"{}\" {set_expr} counter comment \"zwrt:vpn:{cname}-in\"",
+            vpn.tunnel_ifname
         )
         .unwrap();
-        writeln!(
-            out,
-            "\t\tiifname {lan_match} ip6 daddr @bypass_lan_v6 meta mark set 0x{:08x} counter accept comment \"zwrt:tun-bypass-lan-v6\"",
-            pb.direct_bypass_mark
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "\t\tiifname {lan_match} ip daddr @bypass_cn_v4 meta mark set 0x{:08x} counter accept comment \"zwrt:tun-bypass-cn-v4\"",
-            pb.direct_bypass_mark
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "\t\tiifname {lan_match} ip6 daddr @bypass_cn_v6 meta mark set 0x{:08x} counter accept comment \"zwrt:tun-bypass-cn-v6\"",
-            pb.direct_bypass_mark
-        )
-        .unwrap();
+        if vpn.pin_control_plane {
+            let ctl_expr = contract
+                .nft_set_meta_mark_with_gen_expr(
+                    &MetadataOwner::VpnExemption,
+                    META_VPN_CONTROL_PLANE,
+                )
+                .map_err(|e| vec![e.to_string()])?;
+            writeln!(
+                out,
+                "\t\tudp dport {{ 500, 4500 }} {ctl_expr} counter comment \"zwrt:vpn:{cname}-ike\""
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "\t\tmeta l4proto esp {ctl_expr} counter comment \"zwrt:vpn:{cname}-esp\""
+            )
+            .unwrap();
+        }
     }
 
-    // Packets arriving from TUN-XDP interfaces carry proxy mark so they do not pollute ZCAM flowtable
-    if !pb.tun_interfaces.is_empty() {
-        let tun_match = fmt_ifname_match(&pb.tun_interfaces);
-        writeln!(
-            out,
-            "\t\tiifname {tun_match} meta mark set meta mark | 0x{:08x} counter comment \"zwrt:tun-xdp-ingress\"",
-            pb.proxy_mark
-        )
-        .unwrap();
+    // 2. Multi-WAN routing rules (packet-level `meta mark` [7:0] + generation [31:24], NEVER `ct mark`!)
+    for mw in multiwan_rules.iter().filter(|r| r.enabled) {
+        let selector_val = contract
+            .validate_multiwan_rule(mw)
+            .map_err(|e| vec![e.to_string()])?;
+        let set_expr = contract
+            .nft_set_meta_mark_with_gen_expr(&MetadataOwner::MultiWanRouting, selector_val)
+            .map_err(|e| vec![e.to_string()])?;
+        let cname = sanitize_comment(&mw.name);
+        let mut line = String::from("\t\t");
+        if !lan_ifaces.is_empty() {
+            let _ = write!(line, "iifname {} ", fmt_ifname_match(&lan_ifaces));
+        }
+        if let Some(ref src) = mw.src_cidr {
+            if is_valid_ipv6_or_cidr(src) {
+                let _ = write!(line, "ip6 saddr {src} ");
+            } else {
+                let _ = write!(line, "ip saddr {src} ");
+            }
+        }
+        if let Some(ref dst) = mw.dst_match {
+            if dst.starts_with('@') {
+                let proto_kw = if dst.ends_with('6') { "ip6" } else { "ip" };
+                let _ = write!(line, "{proto_kw} daddr {dst} ");
+            } else if is_valid_ipv6_or_cidr(dst) {
+                let _ = write!(line, "ip6 daddr {dst} ");
+            } else {
+                let _ = write!(line, "ip daddr {dst} ");
+            }
+        }
+        let _ = writeln!(
+            line,
+            "{set_expr} counter comment \"zwrt:multiwan:{cname}:table={}\"",
+            mw.routing_table
+        );
+        out.push_str(&line);
+    }
+
+    // 3. Direct LAN/private and CN destinations get masked bypass mark inside [15:8] so policy
+    //    routing keeps them off TUN and straight into ZCAM hardware flowtable offload without
+    //    clobbering Multi-WAN [7:0], VPN [19:16], or policy generation [31:24]!
+    if cfg.proxy_bypass.enabled {
+        let direct_expr = contract
+            .nft_set_meta_mark_expr(&MetadataOwner::ProxyBypass, pb.direct_bypass_mark)
+            .map_err(|e| vec![e.to_string()])?;
+        if !lan_ifaces.is_empty() {
+            let lan_match = fmt_ifname_match(&lan_ifaces);
+            writeln!(
+                out,
+                "\t\tiifname {lan_match} ip daddr @bypass_lan_v4 {direct_expr} counter accept comment \"zwrt:tun-bypass-lan-v4\""
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "\t\tiifname {lan_match} ip6 daddr @bypass_lan_v6 {direct_expr} counter accept comment \"zwrt:tun-bypass-lan-v6\""
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "\t\tiifname {lan_match} ip daddr @bypass_cn_v4 {direct_expr} counter accept comment \"zwrt:tun-bypass-cn-v4\""
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "\t\tiifname {lan_match} ip6 daddr @bypass_cn_v6 {direct_expr} counter accept comment \"zwrt:tun-bypass-cn-v6\""
+            )
+            .unwrap();
+        }
+
+        // Packets arriving from TUN-XDP interfaces carry masked proxy mark so they do not pollute ZCAM flowtable
+        if !pb.tun_interfaces.is_empty() {
+            let tun_match = fmt_ifname_match(&pb.tun_interfaces);
+            let proxy_expr = contract
+                .nft_set_meta_mark_expr(&MetadataOwner::ProxyBypass, pb.proxy_mark)
+                .map_err(|e| vec![e.to_string()])?;
+            writeln!(
+                out,
+                "\t\tiifname {tun_match} {proxy_expr} counter comment \"zwrt:tun-xdp-ingress\""
+            )
+            .unwrap();
+        }
     }
 
     writeln!(out, "\t}}").unwrap();
     writeln!(out).unwrap();
+    Ok(())
 }
 
-fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
+fn emit_mangle_forward(
+    out: &mut String,
+    cfg: &FirewallConfig,
+    contract: &PolicyMetadataContract,
+) -> Result<(), Vec<String>> {
     writeln!(out, "\tchain mangle_forward {{").unwrap();
     writeln!(
         out,
@@ -406,24 +627,27 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
     // Emit specific per-client overrides when a client specifies a custom queue/DSCP,
     // plus fast set-based rules for default game queue (Q1 = 0x535128d1).
     let default_game_mark = hqos_target_ctmark("game").unwrap_or(0x5351_28d1);
+    let default_game_stmt = contract
+        .nft_set_ct_mark_expr(&MetadataOwner::SqmClassifier, default_game_mark)
+        .map_err(|e| vec![e.to_string()])?;
     if has_gaming_mac {
         writeln!(
             out,
-            "\t\tether saddr @gaming_macs counter ct mark set 0x{default_game_mark:08x} comment \"zwrt:hqos-gaming-mac\""
+            "\t\tether saddr @gaming_macs counter {default_game_stmt} comment \"zwrt:hqos-gaming-mac\""
         )
         .unwrap();
     }
     if has_gaming_v4 {
         writeln!(
             out,
-            "\t\tip saddr @gaming_v4 counter ip dscp set ef ct mark set 0x{default_game_mark:08x} comment \"zwrt:hqos-gaming-v4\""
+            "\t\tip saddr @gaming_v4 counter ip dscp set ef {default_game_stmt} comment \"zwrt:hqos-gaming-v4\""
         )
         .unwrap();
     }
     if has_gaming_v6 {
         writeln!(
             out,
-            "\t\tip6 saddr @gaming_v6 counter ip6 dscp set ef ct mark set 0x{default_game_mark:08x} comment \"zwrt:hqos-gaming-v6\""
+            "\t\tip6 saddr @gaming_v6 counter ip6 dscp set ef {default_game_stmt} comment \"zwrt:hqos-gaming-v6\""
         )
         .unwrap();
     }
@@ -440,6 +664,9 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
             continue;
         }
         let mark = hqos_queue_ctmark(gc.queue);
+        let mark_stmt = contract
+            .nft_set_ct_mark_expr(&MetadataOwner::SqmClassifier, mark)
+            .map_err(|e| vec![e.to_string()])?;
         let cname = sanitize_comment(&gc.name);
         if let Some(ref ip4) = gc.ipv4 {
             let dscp_stmt = custom_dscp
@@ -448,7 +675,7 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
                 .unwrap_or_default();
             writeln!(
                 out,
-                "\t\tip saddr {ip4}{dscp_stmt} counter ct mark set 0x{mark:08x} comment \"zwrt:hqos-client:{cname}\""
+                "\t\tip saddr {ip4}{dscp_stmt} counter {mark_stmt} comment \"zwrt:hqos-client:{cname}\""
             )
             .unwrap();
         }
@@ -459,7 +686,7 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
                 .unwrap_or_default();
             writeln!(
                 out,
-                "\t\tip6 saddr {ip6}{dscp_stmt} counter ct mark set 0x{mark:08x} comment \"zwrt:hqos-client:{cname}\""
+                "\t\tip6 saddr {ip6}{dscp_stmt} counter {mark_stmt} comment \"zwrt:hqos-client:{cname}\""
             )
             .unwrap();
         }
@@ -467,7 +694,7 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
             if let Some(mac) = gc.mac.as_deref().and_then(normalize_mac) {
                 writeln!(
                     out,
-                    "\t\tether saddr {mac} counter ct mark set 0x{mark:08x} comment \"zwrt:hqos-client:{cname}\""
+                    "\t\tether saddr {mac} counter {mark_stmt} comment \"zwrt:hqos-client:{cname}\""
                 )
                 .unwrap();
             }
@@ -482,6 +709,9 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
         let Some(mark) = hqos_target_ctmark(&hr.target) else {
             continue;
         };
+        let mark_stmt = contract
+            .nft_set_ct_mark_expr(&MetadataOwner::SqmClassifier, mark)
+            .map_err(|e| vec![e.to_string()])?;
         let cname = sanitize_comment(&hr.name);
         let dscp = hr.set_dscp.as_deref().and_then(normalize_dscp);
         let families: &[bool] = match hr.family {
@@ -565,7 +795,7 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
                 }
                 let _ = writeln!(
                     rule,
-                    "counter ct mark set 0x{mark:08x} comment \"zwrt:hqos:{cname}\""
+                    "counter {mark_stmt} comment \"zwrt:hqos:{cname}\""
                 );
                 out.push_str(&rule);
             }
@@ -574,6 +804,7 @@ fn emit_mangle_forward(out: &mut String, cfg: &FirewallConfig) {
 
     writeln!(out, "\t}}").unwrap();
     writeln!(out).unwrap();
+    Ok(())
 }
 
 fn emit_input_chains(out: &mut String, cfg: &FirewallConfig) {
@@ -698,8 +929,7 @@ fn emit_input_chains(out: &mut String, cfg: &FirewallConfig) {
 fn emit_forward_chains(
     out: &mut String,
     cfg: &FirewallConfig,
-    use_flowtable: bool,
-    use_fullcone: bool,
+    ordered_forward: &[crate::admission::OrderedForwardRule],
 ) {
     writeln!(out, "\tchain forward {{").unwrap();
     writeln!(
@@ -709,62 +939,12 @@ fn emit_forward_chains(
     )
     .unwrap();
 
-    // 1. Quarantine enforcement BEFORE flowtable offload (so quarantined flooders never enter ZCAM!)
-    writeln!(
-        out,
-        "\t\tip saddr @quarantine_v4 counter drop comment \"zwrt:quarantine-fwd-src-v4\""
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "\t\tip daddr @quarantine_v4 counter drop comment \"zwrt:quarantine-fwd-dst-v4\""
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "\t\tip6 saddr @quarantine_v6 counter drop comment \"zwrt:quarantine-fwd-src-v6\""
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "\t\tip6 daddr @quarantine_v6 counter drop comment \"zwrt:quarantine-fwd-dst-v6\""
-    )
-    .unwrap();
-
-    // 2. Hardware Offload Flowtable admission:
-    //    - Excludes multicast (224.0.0.0/4, ff00::/8) per patch 003-fw4-no-multicast-offload
-    //    - Excludes TUN-XDP proxied traffic (proxy_mark / tun*) so direct LAN/CN stays in ZCAM offload
-    //    - Coexists with Broadcom Fullcone (`fullcone=2`) IPv4 UDP offload per v1.4.4 patch 984
-    if use_flowtable {
-        let proxy_guard = if cfg.proxy_bypass.enabled {
-            let mut g = format!(
-                "meta mark & 0x{:08x} != 0x{:08x} ",
-                cfg.proxy_bypass.proxy_mark_mask, cfg.proxy_bypass.proxy_mark
-            );
-            if !cfg.proxy_bypass.tun_interfaces.is_empty() {
-                let tun_expr = fmt_ifname_match(&cfg.proxy_bypass.tun_interfaces);
-                let _ = write!(g, "iifname != {tun_expr} oifname != {tun_expr} ");
-            }
-            g
-        } else {
-            String::new()
-        };
-
-        let v4_comment = if use_fullcone {
-            "zwrt:hw-offload-v4-fullcone-984"
-        } else {
-            "zwrt:hw-offload-v4"
-        };
-        writeln!(
-            out,
-            "\t\tct state established {proxy_guard}meta nfproto ipv4 meta l4proto {{ tcp, udp }} ip daddr != 224.0.0.0/4 flow add @ft counter comment \"{v4_comment}\""
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "\t\tct state established {proxy_guard}meta nfproto ipv6 meta l4proto {{ tcp, udp }} ip6 daddr != ff00::/8 flow add @ft counter comment \"zwrt:hw-offload-v6\""
-        )
-        .unwrap();
+    // 1 & 2. Frozen P0-06 Unified Flowtable Admission Policy:
+    //   Stage 1: L7 App Drop (0x5351fffe) + Quarantine drops strictly BEFORE flow add @ft
+    //   Stage 2-5: Flowtable admission guarded against IPsec xfrm*, WireGuard wg*,
+    //              VPN exemption marks, FlowtableGate deny marks, TUN-XDP proxy marks, and multicast
+    for rule in ordered_forward {
+        writeln!(out, "\t\t{} comment \"{}\"", rule.nft_expr, rule.comment).unwrap();
     }
 
     // 3. Stateful conntrack handling

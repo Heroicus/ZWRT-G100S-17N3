@@ -1,0 +1,276 @@
+schema_version: "4.0.0"
+contract: hw-capabilities
+baseline_commit: "63b994be6838872ea282772d5b497e96a6d24b16"
+baseline_release: "3.3.0"
+baseline_kernel: "Linux 7.3.8 r24"
+
+platform_invariants:
+  soc: "ZTE ZX279133"
+  cpu_cores: 2
+  cpu_arch: "ARM Cortex-A53"
+  cpu_opp_available_mhz: [500, 688, 900, 1000, 1100, 1200]
+  cpu_max_mhz: 1200
+  cpu_forbidden_opp_mhz: [1300, 1400]
+  cpu_default_governor_v330: "performance"
+  cpu_default_range_mhz: [688, 1200]
+  cpu_affinity:
+    cpu0_owner: "control_plane_nice_plus5_and_pon_idm_zx_woe_tx_irq"
+    cpu1_owner: "mt7996e_mt76_tx_zx_woe_rx_wifi7_dataplane"
+  wifi_chip: "MT7993"
+  wifi_pci_id: "14c3:7993"
+  wifi_driver_family: "mt7996e"
+  cn_160mhz_background_radar_default: false
+  npu_microcode_file: "zx279133-npu.bin"
+  npu_microcode_bytes: 103456
+  npu_microcode_crc32: "ef1d7647"
+  shm_v4_frozen_bytes: 3224
+  flight_frame_bytes: 128
+  flight_ring_frames: 1024
+  flight_ring_ram_kib: 128
+  flight_total_fixed_ram_bytes: 262144
+  flight_zero_viewer_sampling_hz: 1
+  flight_nand_writes: 0
+  fxs_voip_rj11_supported: false
+  slic_chip_safe_reset: "Si32192 (SLIC_RST low)"
+  pca9535_0x22_disabled_protect: true
+  pca9535_0x21_pin15_input_only: true
+  ota_ram_guard_formula: "2 * image_size + 48 MiB"
+  v330_measured_sysupgrade_mib: 28.946
+  v330_measured_rootfs_bytes: 22828032
+  v330_measured_manifest_packages: 485
+  v330_measured_luci_packages: 64
+
+npu_resources:
+  zcam_entries: 5120
+  hw_mac_rate_limit_slots: 32
+  hw_mac_rate_limit_uapi_const: "ZTE_NPU_CTL_MAX_CLIENTS"
+  reject_33rd_default: true
+  auto_evict_on_slot_full: false
+  silent_software_fallback: false
+  auto_release_offline_slots: false
+  slot_counters_separate: [online, offline, programmed]
+  slot_lifecycle_states:
+    - configured_waiting_online
+    - slot_allocated_waiting_hw_bind
+    - hw_programmed
+    - rate_limit_observed
+    - failed_or_exhausted
+  software_rate_limit_prerequisites:
+    installed_in_v330_rom: false
+    required_packages_missing_in_rom: ["tc", "kmod-ifb", "kmod-sched-core", "kmod-sched-cake"]
+    requires_explicit_user_opt_in: true
+    promises_gigabit_line_rate: false
+  sqm_client_table_capacity: 128
+  flow_cap_batch_max: 1024
+  qos_shapers_max: 64
+  qos_queues:
+    count: 8
+    highest_priority: "Q0"
+    lowest_priority: "Q7"
+    default_strict_q0: false
+    default_q0_cap_percent: 25
+    default_wan_weights: [245760, 65536, 65536, 16384, 16384, 16384, 4096, 1536]
+    default_obs_pkts: 12
+    default_elephant_mb: 24
+    default_aql_mode: "auto"
+    aql_modes: ["auto", "gaming", "throughput"]
+    aql_blast_radius: "all_phy"
+    aql_enter_delay_s: 2
+    aql_exit_hysteresis_s: 20
+
+usb_wan_contract:
+  patch_435_requires_free_smac0: true
+  all_three_boards_smac0_owner: "lan5"
+  all_three_boards_usb_wan_d22_offload: "unsupported"
+  usb_nic_kmod_default_installed: false
+  usb_nic_supported_path_after_kmod_install: "kernel_software_forwarding"
+
+fttr_contract:
+  single_olt_owner_required: true
+  mutually_exclusive_stacks: ["zwrt-olt", "zte-fttrd", "zte-miniolt"]
+  preferred_4_0_owner: "zwrt-olt"
+  shared_fault_domain_companion: "ZX279201 (UNI57 2.5G LAN1 + UNI56 FTTR UX3326S)"
+  fdb_capacity: 512
+  fdb_aging_seconds: 300
+  tx_microcode_pc_11316_fixed_vid0: true
+  vlan_aware_tx_microcode: false
+  nine_stage_lifecycle:
+    - "1:Disabled"
+    - "2:Standby"
+    - "3:OpticalReady"
+    - "4:LaserArmed"
+    - "5:Ranging"
+    - "6:OmciSync"
+    - "7:GemProgrammed"
+    - "8:DataPathActive"
+    - "9:VerifiedOnline"
+  scenario_matrix:
+    untagged_unicast_uni56: "experimental_offline_verified_only"
+    vlan_transparent_passthrough: "config_and_hw_separate_verification_required"
+    single_vlan_service: "unverified_pending_hardware"
+    multi_vlan_service: "unverified_pending_hardware"
+    same_mac_multi_vlan_gem: "unproven_no_hw_isolation_claim"
+    multi_sub_onu_loaded_throughput: "unverified_pending_hardware"
+    client_l2_isolation: "software_and_hw_verified_separately"
+    broadcast_multicast_unknown_unicast: "unverified_independent_gate_required"
+    fiber_cut_reconnect_gem_rebind: "fdb_invalidation_verification_required"
+
+vpn_and_nat_contract:
+  ipsec_bttl_sec:
+    crypto_engine: "12000000.crypto (rfc4106(gcm(aes)) priority 400)"
+    crypto_offload: "supported"
+    forwarding_and_routing_path: "cpu_kernel_xfrm"
+    esp_hw_offload_netdev_flag: false
+    debugfs_stats_path: "/sys/kernel/debug/zx279133-ipsec/stats"
+    fallbacks_zero_implies_100pct_hw: false
+    ipv6_nat66_xfrm_flowtable_regression_gate: true
+    mtu_recommended: 1360
+    tcpmss_clamp_recommended: 1260
+    installed_strongswan_modules:
+      - aes
+      - attr
+      - curve25519
+      - gcm
+      - gmp
+      - hmac
+      - kdf
+      - kernel-netlink
+      - pem
+      - pubkey
+      - random
+      - sha1
+      - sha2
+      - socket-default
+      - vici
+  wireguard:
+    execution_path: "kernel_cpu_neon_chacha20"
+    uses_bttl_sec: false
+  fullcone_patch_984:
+    scope: "confirmed_ipv4_udp_bcm_nat_with_permanent_wildcard_expectation_only"
+    real_algs_excluded: true
+    required_combination_tests:
+      - fullcone_plus_multiwan
+      - fullcone_plus_wan_redial
+      - fullcone_plus_mac_rate_limit
+      - fullcone_plus_client_block
+      - fullcone_plus_real_alg
+      - fullcone_plus_vpn
+
+memory_budget_accounting:
+  planning_floor_board: "g100s-17n3"
+  planning_floor_non_cma_mib: 389.4375
+  planning_floor_is_ui_free_denominator: false
+  steady_memavailable_floor_mib: 160
+  heavy_load_memavailable_floor_mib: 96
+  degradation_tiers_mib: [128, 96, 64]
+  control_plane_increment_pss_max_mib: 8.0
+  ferro_apid_rss_target_mib: 3.5
+  d3_extensions_default_mib: 0.0
+  d3_extensions_hard_cap_mib: 64.0
+  capture_tmpfs_max_mib: 4
+  capture_duration_max_s: 60
+  capture_max_concurrent: 1
+  capture_min_memavailable_mib: 128
+  frontend_first_screen_gzip_hard_kib: 96
+  frontend_probe_gzip_hard_kib: 16
+  frontend_full_site_gzip_stretch_target_kib: 256
+  dnsmasq_large_list_counted_in_ram_budget: true
+  ablation_groups_from_v330_baseline:
+    - "A: v3.3.0 baseline (~28.946 MiB sysupgrade)"
+    - "B: remove iStoreOS branding and store shell"
+    - "C: remove default LuCI while keeping all decoupled runtime packages"
+    - "D: add ferro-apid and ferro-cockpit full management plane"
+
+boards:
+  g100s-17n3:
+    compatible: "zte,g100s-17n3"
+    display_name: "G100S-17N3 (512M NAND)"
+    vid: 14
+    compat_version: "2.0"
+    default_first_boot_lan_ip: "192.168.100.1"
+    ddr_total_mib: 512.0
+    ddr_nomap_reserved_mib: 90.5625
+    ddr_cma_mib: 32.0
+    ddr_non_cma_theoretical_mib: 389.4375
+    woe_tcf_pool_mib: 18
+    spi_nand_mib: 512
+    kernel_mtd_offset: "0x01c00000"
+    kernel_mtd_mib: 16
+    fit_max_mib: 15
+    ubi_offset: "0x02c00000"
+    ubi_mib: 464
+    permanent_rescue_partition: false
+    uplink_bosa: "GN28L95"
+    physical_ports: ["pon", "lan1_2500m_sfp_combo", "lan2", "lan3", "lan4", "lan5", "fttr0", "usb3"]
+    dtb_smac0_port0_label: "lan5"
+    sfp_mux_gpio: "PCA9535@0x22 P1_2 (SERDES_EN P1_1)"
+    usb_wan_d22_offload: "unsupported"
+    fttr_capability: "experimental"
+    fttr_vlan_aware_tx_microcode: false
+    flash_write_policy: "read_write"
+    hardware_validation_status: "verified_baseline_except_fttr_loaded_throughput"
+    ga_board_qualification: "required"
+
+  g100p-17n3-256m:
+    compatible: "zte,g100p-17n3-256m"
+    display_name: "G100P-17N3 (256M NAND)"
+    vid: 10
+    compat_version: "1.0"
+    default_first_boot_lan_ip: "192.168.1.1"
+    ddr_total_mib: 512.0
+    ddr_nomap_reserved_mib: 72.5625
+    ddr_cma_mib: 32.0
+    ddr_non_cma_theoretical_mib: 407.4375
+    woe_tcf_pool_mib: 0
+    spi_nand_mib: 256
+    kernel_mtd_offset: "0x01700000"
+    kernel_mtd_mib: 16
+    fit_max_mib: 15
+    ubi_offset: "0x02700000"
+    ubi_mib: 213
+    permanent_rescue_partition: false
+    uplink_bosa: "GN28L95"
+    physical_ports: ["pon", "lan1_2500m_sfp_combo", "lan2", "lan3", "lan4", "lan5", "fttr0", "usb3"]
+    dtb_smac0_port0_label: "lan5"
+    sfp_mux_gpio: "PCA9535@0x22 P1_1 (zte,sfp-mux-bit-g100p)"
+    usb_wan_d22_offload: "unsupported"
+    fttr_capability: "experimental"
+    fttr_vlan_aware_tx_microcode: false
+    flash_write_policy: "winbond_w25n02gv_read_write_heyang_hyf2gq4utacae_read_only_patch_191"
+    heyang_nand_jedec: "01,25,01,25"
+    heyang_write_blocked: true
+    hardware_validation_status: "winbond_verified_heyang_read_only"
+    ga_board_qualification: "required_winbond_only"
+
+  g100p-17n6:
+    compatible: "zte,g100p-17n6"
+    display_name: "G100P-17N6 (512M NAND)"
+    vid: 11
+    compat_version: "2.0"
+    default_first_boot_lan_ip: "192.168.1.1"
+    ddr_total_mib: 512.0
+    ddr_nomap_reserved_mib: 72.5625
+    ddr_cma_mib: 32.0
+    ddr_non_cma_theoretical_mib: 407.4375
+    woe_tcf_pool_mib: 0
+    spi_nand_mib: 512
+    nand_peb_kib: 256
+    nand_page_bytes: 4096
+    kernel_mtd_offset: "0x01c00000"
+    kernel_mtd_mib: 16
+    fit_max_mib: 15
+    ubi_offset: "0x02c00000"
+    ubi_mib: 464
+    permanent_rescue_partition: false
+    uplink_bosa: "GN28L96"
+    physical_ports: ["pon", "lan1_2500m_rj45", "lan2", "lan3", "lan4", "lan5", "usb3"]
+    dtb_smac0_port0_label: "lan5"
+    sfp_mux_enabled: false
+    usb_wan_d22_offload: "unsupported"
+    fttr_capability: "unsupported"
+    fttr_user_facing_statement: "当前板型的下行 FTTR 与相关控制路径尚未启用，当前固件不支持该能力"
+    fttr_hal_fix_required_in_m1: "clear fttr_i2c_bus, fttr_chip, fttr_i2c_addr, fttr_cal_file in zte-hal/src/boards.rs"
+    fttr_vlan_aware_tx_microcode: false
+    flash_write_policy: "read_write"
+    hardware_validation_status: "offline_and_ram_transit_only"
+    ga_board_qualification: "experimental_until_real_hardware_signoff"

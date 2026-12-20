@@ -1,0 +1,324 @@
+schema_version: "4.0.0"
+contract: route-registry
+description: >-
+  FerroOS 4.0 canonical navigation and route registry. Preserves stable internal
+  domain identifiers (F1-F9 / M1-M9) while adopting frequency-prioritized sidebar
+  display order and lossless secondary route coverage for all v3.3.0 capabilities.
+
+display_order:
+  - M1
+  - M3
+  - M4
+  - M2
+  - M5
+  - M6
+  - M7
+  - M9
+  - M8
+
+domains:
+  - id: F1
+    menu_id: M1
+    display_order: 1
+    anchor: "#overview"
+    title: "工作台总览"
+    fault_domain: D2
+    default_route: overview
+    routes:
+      - route: overview
+        title: "全景工作台"
+        api_prefixes: ["/api/v2/overview", "/api/v2/capabilities", "/api/v2/stream"]
+        stage: alpha
+        collapsible_group: core
+      - route: overview/timemachine
+        title: "黑匣子时光机"
+        api_prefixes: ["/api/v2/blackbox/frames", "/api/v2/flight/timeline", "/api/v2/flight/events", "/api/v2/flight/window", "/api/v2/flight/freeze", "/api/v2/flight/plan"]
+        stage: alpha
+        collapsible_group: core
+      - route: overview/resources
+        title: "实时系统资源与内核状态"
+        api_prefixes: ["/api/v2/overview", "/api/v2/system/resources"]
+        stage: ga
+        collapsible_group: diagnostics
+      - route: overview/connections
+        title: "活跃连接明细"
+        api_prefixes: ["/api/v2/overview/connections"]
+        stage: ga
+        collapsible_group: diagnostics
+
+  - id: F3
+    menu_id: M3
+    display_order: 2
+    anchor: "#clients"
+    title: "终端全景"
+    fault_domain: D1
+    default_route: clients/list
+    routes:
+      - route: clients/list
+        title: "终端全景监控"
+        api_prefixes: ["/api/v2/clients/list", "/api/v2/clients/:mac/detail", "/api/v2/clients/:mac/woe", "/api/v2/clients/:mac/action"]
+        stage: alpha
+        collapsible_group: core
+      - route: clients/policy
+        title: "分组、时段与行为管控"
+        api_prefixes: ["/api/v2/clients/policy", "/api/v2/clients/groups"]
+        stage: ga
+        collapsible_group: core
+
+  - id: F4
+    menu_id: M4
+    display_order: 3
+    anchor: "#traffic"
+    title: "智能分流与流控"
+    fault_domain: D1
+    default_route: traffic/routing
+    routes:
+      - route: traffic/routing
+        title: "多线负载均衡与策略分流"
+        api_prefixes: ["/api/v2/traffic/routing"]
+        stage: ga
+        collapsible_group: core
+      - route: traffic/qos
+        title: "智能流控、NPU 8 队列与精准限速"
+        api_prefixes: ["/api/v2/traffic/qos", "/api/v2/traffic/limits"]
+        stage: alpha
+        collapsible_group: core
+      - route: traffic/lowlat
+        title: "游戏低延迟、AQL 与拥塞控制"
+        api_prefixes: ["/api/v2/traffic/lowlat"]
+        stage: alpha
+        collapsible_group: core
+      - route: traffic/apps
+        title: "应用流量与 24h 统计历史"
+        api_prefixes: ["/api/v2/traffic/apps"]
+        stage: ga
+        collapsible_group: observability
+
+  - id: F2
+    menu_id: M2
+    display_order: 4
+    anchor: "#wan"
+    title: "光接入与多线 WAN"
+    fault_domain: D1
+    default_route: wan/pon
+    routes:
+      - route: wan/pon
+        title: "光接入与光模块"
+        api_prefixes: ["/api/v2/wan/pon"]
+        stage: alpha
+        collapsible_group: core
+      - route: wan/multiwan
+        title: "多线 WAN 与 PPPoE 多拨"
+        api_prefixes: ["/api/v2/wan/multiwan", "/api/v2/wan/multiwan/redial"]
+        stage: alpha
+        collapsible_group: core
+      - route: wan/ipv6
+        title: "IPv6 多前缀与策略"
+        api_prefixes: ["/api/v2/wan/ipv6"]
+        stage: alpha
+        collapsible_group: core
+      - route: wan/iptv
+        title: "IPTV 专网"
+        api_prefixes: ["/api/v2/wan/iptv"]
+        stage: ga
+        collapsible_group: core
+      - route: wan/interfaces
+        title: "通用网络接口与隧道协议"
+        api_prefixes: ["/api/v2/wan/interfaces", "/api/v2/wan/tunnels"]
+        stage: ga
+        collapsible_group: advanced
+
+  - id: F5
+    menu_id: M5
+    display_order: 5
+    anchor: "#wireless"
+    title: "Wi-Fi 7 与全光组网"
+    fault_domain: D1
+    default_route: wireless/wifi7
+    routes:
+      - route: wireless/wifi7
+        title: "主路由无线、Wi-Fi 7 与多角色射频"
+        api_prefixes: ["/api/v2/wireless/wifi7"]
+        stage: alpha
+        collapsible_group: core
+      - route: wireless/fttr
+        title: "FTTR 全光从猫（Mini-OLT）"
+        api_prefixes: ["/api/v2/wireless/fttr", "/api/v2/wireless/fttr/laser"]
+        stage: ga
+        collapsible_group: core
+      - route: wireless/roam
+        title: "Mesh 组网与无缝漫游"
+        api_prefixes: ["/api/v2/wireless/roam", "/api/v2/wireless/mesh"]
+        stage: ga
+        collapsible_group: core
+      - route: wireless/spectrum
+        title: "无线信道分析与邻近 AP 扫描"
+        api_prefixes: ["/api/v2/wireless/spectrum"]
+        stage: ga
+        collapsible_group: diagnostics
+
+  - id: F6
+    menu_id: M6
+    display_order: 6
+    anchor: "#security"
+    title: "安全与 VPN"
+    fault_domain: D1
+    default_route: security/firewall
+    routes:
+      - route: security/firewall
+        title: "防火墙区域、规则、SNAT 与 IPSet"
+        api_prefixes: ["/api/v2/security/firewall", "/api/v2/security/ipsets", "/api/v2/security/nftables"]
+        stage: alpha
+        collapsible_group: core
+      - route: security/nat
+        title: "端口映射、UPnP 与 DMZ"
+        api_prefixes: ["/api/v2/security/nat", "/api/v2/security/upnp"]
+        stage: alpha
+        collapsible_group: core
+      - route: security/vpn
+        title: "VPN 互联（IPsec SEC / WireGuard / XFRM）"
+        api_prefixes: ["/api/v2/security/vpn", "/api/v2/security/vpn/pd0-reclaim"]
+        stage: ga
+        collapsible_group: core
+      - route: security/access
+        title: "ACL、管理会话、SSH 密钥与 HTTPS 访问"
+        api_prefixes: ["/api/v2/security/access", "/api/v2/security/ssh", "/api/v2/security/sessions"]
+        stage: alpha
+        collapsible_group: core
+
+  - id: F7
+    menu_id: M7
+    display_order: 7
+    anchor: "#services"
+    title: "内网服务与工具"
+    fault_domain: D1
+    default_route: services/lan
+    routes:
+      - route: services/lan
+        title: "LAN、VLAN 与静态/策略路由"
+        api_prefixes: ["/api/v2/services/lan", "/api/v2/services/routes"]
+        stage: alpha
+        collapsible_group: core
+      - route: services/devices
+        title: "网桥、物理设备与网络全局参数"
+        api_prefixes: ["/api/v2/services/devices", "/api/v2/services/netports"]
+        stage: ga
+        collapsible_group: advanced
+      - route: services/dhcp
+        title: "DHCPv4/v6 地址池、静态租约与高级选项"
+        api_prefixes: ["/api/v2/services/dhcp"]
+        stage: alpha
+        collapsible_group: core
+      - route: services/dns
+        title: "DNS 策略中心、记录与安全过滤"
+        api_prefixes: ["/api/v2/services/dns"]
+        stage: alpha
+        collapsible_group: core
+      - route: services/apps
+        title: "DDNS、SMB 共享、发现服务与 WOL"
+        api_prefixes: ["/api/v2/services/apps", "/api/v2/services/wol"]
+        stage: ga
+        collapsible_group: core
+      - route: services/storage
+        title: "USB 存储、分区、挂载、CIFS、SMART 与 RAID"
+        api_prefixes: ["/api/v2/storage/disks", "/api/v2/storage/mounts", "/api/v2/storage/cifs", "/api/v2/storage/smart", "/api/v2/storage/raid", "/api/v2/storage/tasks"]
+        stage: ga
+        collapsible_group: storage
+      - route: services/tools
+        title: "网络排障工具箱（含 Nslookup 与轻量抓包）"
+        api_prefixes: ["/api/v2/services/tools"]
+        stage: alpha
+        collapsible_group: diagnostics
+      - route: services/terminal
+        title: "按需 Web 终端（ttyd）与文件交换"
+        api_prefixes: ["/api/v2/services/ttyd", "/api/v2/services/files"]
+        stage: ga
+        collapsible_group: diagnostics
+
+  - id: F9
+    menu_id: M9
+    display_order: 8
+    anchor: "#system"
+    title: "系统维护与升级"
+    fault_domain: D2
+    default_route: system/ledger
+    routes:
+      - route: system/setup
+        title: "首次初始化向导"
+        api_prefixes: ["/api/v2/system/setup"]
+        stage: alpha
+        collapsible_group: core
+      - route: system/general
+        title: "系统常规属性（主机名、时区、NTP、ZRAM、LED、CPUFreq）"
+        api_prefixes: ["/api/v2/system/general", "/api/v2/system/maintenance"]
+        stage: alpha
+        collapsible_group: core
+      - route: system/ledger
+        title: "事务账本与配置漂移"
+        api_prefixes: ["/api/v2/tx/status", "/api/v2/tx/diff", "/api/v2/tx/commit", "/api/v2/tx/confirm", "/api/v2/tx/rollback", "/api/v2/tx/drift", "/api/v2/tx/drift-resolve", "/api/v2/tx/ledger"]
+        stage: alpha
+        collapsible_group: core
+      - route: system/artifacts
+        title: "三制品、旧配置导入报告与跨板型迁移"
+        api_prefixes: ["/api/v2/artifacts/ferrofile", "/api/v2/artifacts/ferroprofile", "/api/v2/artifacts/recovery", "/api/v2/artifacts/migrate-plan", "/api/v2/tx/import-report"]
+        stage: alpha
+        collapsible_group: core
+      - route: system/ota
+        title: "签名 OTA、本地固件升级与防砖恢复"
+        api_prefixes: ["/api/v2/system/ota"]
+        stage: alpha
+        collapsible_group: core
+      - route: system/extensions
+        title: "APK 软件包、软件源密钥、D3 配额与兼容逃生舱"
+        api_prefixes: ["/api/v2/system/extensions", "/api/v2/system/packages", "/api/v2/system/repos", "/api/v2/system/compat"]
+        stage: ga
+        collapsible_group: core
+      - route: system/services
+        title: "启动项管理与 init.d 服务控制"
+        api_prefixes: ["/api/v2/system/services"]
+        stage: ga
+        collapsible_group: operations
+      - route: system/cron
+        title: "计划任务（crontab）"
+        api_prefixes: ["/api/v2/system/cron"]
+        stage: ga
+        collapsible_group: operations
+      - route: system/processes
+        title: "系统进程监控"
+        api_prefixes: ["/api/v2/system/processes"]
+        stage: ga
+        collapsible_group: operations
+      - route: system/logs
+        title: "系统日志、内核 dmesg 与日志转发配置"
+        api_prefixes: ["/api/v2/system/logs", "/api/v2/system/dmesg"]
+        stage: alpha
+        collapsible_group: operations
+      - route: system/maintenance
+        title: "诊断导出、重启与恢复出厂"
+        api_prefixes: ["/api/v2/system/maintenance", "/api/v2/system/reboot", "/api/v2/system/factory-reset"]
+        stage: alpha
+        collapsible_group: operations
+
+  - id: F8
+    menu_id: M8
+    display_order: 9
+    anchor: "#lab"
+    title: "Ferro Lab"
+    fault_domain: D2
+    default_route: lab/experiments
+    routes:
+      - route: lab/experiments
+        title: "统计学实证实验台"
+        api_prefixes: ["/api/v2/lab/experiments"]
+        stage: alpha
+        collapsible_group: core
+      - route: lab/probe
+        title: "Ferro Probe 零安装终端协同"
+        api_prefixes: ["/api/v2/lab/probe", "/api/v2/lab/probe/report"]
+        stage: alpha
+        collapsible_group: core
+      - route: lab/verdicts
+        title: "实证裁决账本"
+        api_prefixes: ["/api/v2/lab/verdicts"]
+        stage: alpha
+        collapsible_group: core

@@ -1,0 +1,274 @@
+schema_version: "4.0.0"
+contract: transaction-domains
+description: >-
+  Three-class configuration authority contract (Managed / Structured / External),
+  power-loss-safe transaction state machine, lossless UCI importer mapping,
+  second-writer consolidation plan, and LuCI-free OTA boot confirmation.
+
+authority_classes:
+  managed:
+    description: >-
+      High-risk reachability and security domains where misconfiguration can brick
+      management access, drop broadband, or break core routing. Mandatory WAL
+      persistence, precheck, independent txguard confirmation, and early-boot
+      crash rollback.
+    state_machine:
+      - Staging
+      - Precheck
+      - Journaled_WAL
+      - Applied
+      - Observing
+      - Confirmed
+      - RolledBack
+    write_sequence_invariants:
+      - "fsync(candidate_gen_file) + fsync(parent_dir)"
+      - "fsync(pending_wal_file) + fsync(parent_dir)"
+      - "spawn independent procd txguard and verify READY handshake"
+      - "apply bounded-timeout idempotent projection"
+      - "explicit confirmation on expected management path + health probes"
+      - "atomic HEAD switch -> cleanup Pending -> txguard exit"
+    external_drift_policy: "reject_silent_overwrite_return_three_way_diff"
+    domains:
+      - id: network_core
+        uci_configs: ["network"]
+        authoritative_adapter: "txcfg-network"
+        managed_objects: ["lan_management_ip", "wan_uplink", "bridges", "vlans", "port_roles", "base_routes"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 60
+      - id: wireless_core
+        uci_configs: ["wireless"]
+        authoritative_adapter: "txcfg-wireless"
+        managed_objects: ["radios", "primary_ssids", "security_encryption", "mlo_in_place", "dfs_cn_guard", "guest_wifi"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 90
+      - id: firewall_core
+        uci_configs: ["firewall"]
+        authoritative_adapter: "txcfg-firewall"
+        managed_objects: ["management_access", "zones", "core_forward", "dnat_snat_dmz", "ipsets", "flowtable_admission", "fullcone"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 60
+      - id: dhcp_dns_core
+        uci_configs: ["dhcp"]
+        authoritative_adapter: "txcfg-dhcp-dns"
+        managed_objects: ["dhcp_pools", "static_leases", "dns_forwarders", "dns_records", "dns_security", "ipv6_ra_dhcpv6"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 60
+      - id: pon_uplink
+        uci_configs: ["pon"]
+        authoritative_adapter: "txcfg-pon"
+        managed_objects: ["pon_mode", "loid_sn_mac_auth", "me332_security", "service_bindings"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 90
+      - id: multiwan_routing
+        uci_configs: ["multidial", "ferro_routing"]
+        authoritative_adapter: "txcfg-multiwan"
+        managed_objects: ["line_identities", "policy_rules", "failover_health", "stale_flow_convergence"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 60
+      - id: system_access
+        uci_configs: ["dropbear", "uhttpd", "ferro_auth"]
+        authoritative_adapter: "txcfg-access"
+        managed_objects: ["admin_credentials_vault", "ssh_dropbear_instances", "ssh_authorized_keys", "https_uhttpd", "recovery_entry"]
+        rollback_class: "txguard_auto_rollback"
+        default_confirm_timeout_s: 60
+
+  structured:
+    description: >-
+      Domain-adapter controlled configurations with precheck, snapshot, readback
+      verification, and explicit compensation without forcing 60s confirm banners
+      on non-reachability edits.
+    state_machine:
+      - Staged
+      - Validated
+      - Applied
+      - ReadbackVerified
+      - Compensated
+    domains:
+      - id: sqm_qos
+        uci_configs: ["sqm-npu"]
+        authoritative_adapter: "adapter-sqm"
+        rollback_class: "snapshot_compensate"
+      - id: roaming_mesh
+        uci_configs: ["zte_roam", "usteer", "zte_mesh"]
+        authoritative_adapter: "adapter-roam-mesh"
+        rollback_class: "snapshot_compensate"
+      - id: iptv_service
+        uci_configs: ["zte_iptv"]
+        authoritative_adapter: "adapter-iptv"
+        rollback_class: "multi_file_compensate"
+      - id: vpn_ipsec_wg
+        uci_configs: ["ferro_ipsec", "ferro_wg"]
+        files: ["/etc/swanctl/conf.d/"]
+        authoritative_adapter: "adapter-vpn"
+        rollback_class: "snapshot_compensate"
+      - id: ddns_service
+        uci_configs: ["ddns"]
+        authoritative_adapter: "adapter-ddns"
+        rollback_class: "snapshot_compensate"
+      - id: upnp_service
+        uci_configs: ["upnpd"]
+        authoritative_adapter: "adapter-upnp"
+        rollback_class: "snapshot_compensate"
+      - id: ksmbd_share
+        uci_configs: ["ksmbd"]
+        authoritative_adapter: "adapter-ksmbd"
+        rollback_class: "snapshot_compensate"
+      - id: system_general
+        uci_configs: ["system", "cpufreq", "luci-wol", "ttyd"]
+        authoritative_adapter: "adapter-system"
+        rollback_class: "snapshot_compensate"
+      - id: fttr_olt
+        uci_configs: ["zwrt-olt", "zte_fttr", "zte-miniolt"]
+        authoritative_adapter: "adapter-fttr-exclusive-owner"
+        rollback_class: "optical_safety_state_machine"
+        emergency_laser_off_bypasses_pending: true
+      - id: storage_fstab
+        uci_configs: ["fstab", "cifs"]
+        authoritative_adapter: "adapter-storage"
+        rollback_class: "device_validated_compensate"
+
+  external:
+    description: >-
+      Operational tasks, destructive actions, and third-party packages whose
+      effects cannot be rolled back by restoring UCI files. Governed by explicit
+      Task Lifecycle and isolated extension namespaces.
+    task_state_machine:
+      - Created
+      - Validated
+      - Running
+      - Verifying
+      - Succeeded
+      - Failed
+      - RecoveryRequired
+    domains:
+      - id: apk_packages
+        authoritative_adapter: "task-apk"
+        cancelable: false
+        retryable: true
+      - id: repo_updates
+        authoritative_adapter: "task-repo"
+        cancelable: true
+        retryable: true
+      - id: ota_upgrade
+        authoritative_adapter: "task-ota"
+        cancelable: false
+        retryable: false
+        separates_sysupgrade_bin_and_transit_itb: true
+      - id: storage_disk_ops
+        authoritative_adapter: "task-disk"
+        cancelable: false
+        retryable: false
+      - id: diag_capture
+        authoritative_adapter: "task-diag"
+        cancelable: true
+        retryable: true
+      - id: pon_maintenance
+        authoritative_adapter: "task-pon-maint"
+        cancelable: false
+        retryable: true
+      - id: wol_trigger
+        authoritative_adapter: "task-wol"
+        cancelable: false
+        retryable: true
+      - id: power_reset_ops
+        authoritative_adapter: "task-power"
+        cancelable: false
+        retryable: false
+      - id: third_party_extensions
+        authoritative_adapter: "d3-cgroup-sandbox"
+        nft_mount_glob: "95-ext-*.nft"
+        never_overwritten_by_managed_projection: true
+      - id: compat_expert_handoff
+        authoritative_adapter: "ferro-luci-compat"
+        explicit_responsibility_banner: true
+
+lossless_uci_import_contract:
+  reject_lossy_import_by_default: true
+  undeclared_field_drops_allowed: 0
+  preserves_unknown_fields: true
+  preserves_comments_and_order: true
+  stable_anonymous_section_identity: true
+  real_rom_uci_name_fixes:
+    - legacy_buggy_name: "zte_pon"
+      actual_rom_uci: "pon"
+    - legacy_buggy_name: "zte_sqm"
+      actual_rom_uci: "sqm-npu"
+    - legacy_buggy_name: "zte_miniolt"
+      actual_rom_uci_set: ["zwrt-olt", "zte_fttr", "zte-miniolt"]
+  import_report_fields:
+    - mapped_fields
+    - passthrough_preserved_fields
+    - unknown_unmanaged_fields
+    - undeclared_dropped_count
+    - warnings
+
+legacy_second_writers_consolidation:
+  - writer: "luci.zte-pon rpcd multidial backend"
+    source: "package/zte/luci-app-zte-pon/root/usr/libexec/rpcd/luci.zte-pon"
+    touched_configs: ["network", "firewall", "multidial"]
+    consolidation_target: "txcfg-multiwan"
+  - writer: "zte-iptv-ctl apply"
+    source: "package/zte/zte-rs/crates/zte-iptv/src/ctl/apply.rs"
+    touched_configs: ["network", "firewall", "zte_iptv"]
+    consolidation_target: "adapter-iptv"
+  - writer: "sqm-npu-ctl actions"
+    source: "package/zte/zte-rs/crates/zte-sqm-ctl/src/actions.rs"
+    touched_configs: ["sqm-npu"]
+    consolidation_target: "adapter-sqm"
+  - writer: "sqm-npu-ctl limits_cmd"
+    source: "package/zte/zte-rs/crates/zte-sqm-ctl/src/limits_cmd.rs"
+    touched_configs: ["sqm-npu"]
+    consolidation_target: "adapter-sqm"
+  - writer: "zte-fttrd.init"
+    source: "package/zte/zte-fttrd/files/zte-fttrd.init"
+    touched_configs: ["zwrt-olt", "zte_fttr", "zte-miniolt"]
+    consolidation_target: "adapter-fttr-exclusive-owner"
+  - writer: "96-g100s-wifi-mesh uci-defaults"
+    source: "target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh"
+    touched_configs: ["wireless", "usteer"]
+    consolidation_target: "ferro-base first-boot only (guarded marker)"
+  - writer: "99-zte-onu-network uci-defaults"
+    source: "package/zte/zte-pon-tools/files/99-zte-onu-network"
+    touched_configs: ["network", "system"]
+    consolidation_target: "ferro-base board-aware first-boot (guarded marker)"
+  - writer: "95-g100s-17n3-defaults uci-defaults"
+    source: "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
+    touched_configs: ["cpufreq", "firewall", "dhcp", "system"]
+    consolidation_target: "ferro-system-policy first-boot only (guarded marker)"
+  - writer: "09_istoreos uci-defaults"
+    source: "package/istoreos-files/files/etc/uci-defaults/09_istoreos"
+    touched_configs: ["system", "network", "firewall", "fstab"]
+    consolidation_target: "replaced by ferro-base + retired istoreos-files"
+
+ota_and_upgrade_contract:
+  single_ubi_physical_boundary: >-
+    Single UBI sysupgrade removes old rootfs_data and rootfs before writing new
+    volumes. Config rollback and package restoration do NOT constitute atomic
+    dual-slot OS rollback (deferred to 4.1 Stage-0 research).
+  g100s_boot_confirm_caveat: >-
+    Current 3-board DTB has no permanent rescue partition; g100s-boot-confirm
+    only marks boot health and is not a universal dual-slot rescue guarantee.
+  artifact_separation:
+    daily_ota_and_local_flash: "*-sysupgrade.bin only"
+    ram_transit_recovery: "*-transit.itb isolated to dedicated recovery flow"
+  boot_confirmation_probe:
+    decoupled_from_luci_ubus: true
+    primary_probe: "ferro-apid UDS /run/ferro/apid.sock GET /api/v2/healthz"
+    alpha_fallback_probe: ["ubus luci.zte-ota", "ubus zte.pon"]
+    required_predicates:
+      - boot_id_changed
+      - version_build_sequence_match
+      - board_id_and_overlay_valid
+      - migration_bundle_checksum_and_schema_valid
+      - head_generation_valid
+      - required_secret_refs_recoverable
+      - core_projection_consistent
+      - management_lan_reachable
+      - ferro_apid_ready
+      - pon_management_interface_registered
+    wan_internet_required_for_confirm: false
+  vault_cross_upgrade_rules:
+    retained_secret_revs: "HEAD + configured rollback window generations"
+    mode_a_auto_boot: "prevents export/git/unprivileged leaks; not offline NAND extraction proof"
+    mode_b_external_unlock: "explicit locked-boot state awaiting external unlock before secret-dependent WAN/VPN start"
+    cross_board_rebind: "regenerates board identity bindings, never copies factory caldata or paramtag"

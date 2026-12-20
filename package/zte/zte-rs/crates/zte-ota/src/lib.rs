@@ -8,8 +8,21 @@ pub mod json;
 pub mod semver;
 pub mod sha256;
 pub mod state;
-mod transaction;
+pub mod transaction;
 mod transport;
+
+pub use board::{
+    validate_compat_invariant, CompatInvariant, FlashTopology, FIT_HARD_LIMIT_BYTES,
+    KERNEL_PARTITION_BYTES,
+};
+pub use transaction::{
+    boot_confirm, boot_confirm_with_probe, confirm_attempt, confirm_attempt_with_probe,
+    confirm_boot_with_timeout, probe_ferro_apid_uds, probe_local_control_plane_marker,
+    BootConfirmFailureRecord, BootConfirmOutcome, ControlPlaneHealthProbe,
+    ControlPlaneProbePolicy, DefaultControlPlaneHealthProbe, HealthProbeReport, ProbeBackend,
+    RollbackDisposition, BOOT_CONFIRM_FAILURE_MARKER, FERRO_APID_HEALTHZ_PATH,
+    FERRO_APID_SOCKET_PATH, FERRO_CONTROL_PLANE_READY_FLAG, LEGACY_UBUS_OBJECTS,
+};
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -258,8 +271,40 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let result: Result<String, (i32, String)> = match subcmd {
         "_apply-worker" if rest.len() == 1 => transaction::launch_flash(&rest[0], &ops).map_err(|e| (1, e)),
-        "_boot-probe" if rest.is_empty() => transaction::confirm_attempt(None, &ops, false).map_err(|e| (1, e)),
-        "boot-confirm" if rest.is_empty() => transaction::boot_confirm(None, &ops).map_err(|e| (1, e)),
+        "_boot-probe" => match rest {
+            [] => transaction::confirm_attempt(None, &ops, false).map_err(|e| (1, e)),
+            [flag] if flag == "--ferro-only" => transaction::confirm_attempt_with_probe(
+                None,
+                &ops,
+                &transaction::DefaultControlPlaneHealthProbe::ferro_only(),
+                false,
+            )
+            .map_err(|e| (1, e)),
+            [flag] if flag == "--legacy-only" => transaction::confirm_attempt_with_probe(
+                None,
+                &ops,
+                &transaction::DefaultControlPlaneHealthProbe::legacy_only(),
+                false,
+            )
+            .map_err(|e| (1, e)),
+            _ => Err((2, "usage: zte-ota _boot-probe [--ferro-only|--legacy-only]".into())),
+        },
+        "boot-confirm" => match rest {
+            [] => transaction::boot_confirm(None, &ops).map_err(|e| (1, e)),
+            [flag] if flag == "--ferro-only" => transaction::boot_confirm_with_probe(
+                None,
+                &ops,
+                &transaction::DefaultControlPlaneHealthProbe::ferro_only(),
+            )
+            .map_err(|e| (1, e)),
+            [flag] if flag == "--legacy-only" => transaction::boot_confirm_with_probe(
+                None,
+                &ops,
+                &transaction::DefaultControlPlaneHealthProbe::legacy_only(),
+            )
+            .map_err(|e| (1, e)),
+            _ => Err((2, "usage: zte-ota boot-confirm [--ferro-only|--legacy-only]".into())),
+        },
         "status" => {
             if !rest.is_empty() {
                 Err((2, format!("unexpected argument '{}'", rest[0])))

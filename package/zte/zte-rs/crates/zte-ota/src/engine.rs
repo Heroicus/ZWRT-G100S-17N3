@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zte_sys::json::JsonWriter;
 
 use crate::board::{
-    detect_device, evaluate_ram_guard, resolve_sysroot, DeviceInfo, RAM_GUARD_HEADROOM_BYTES,
+    detect_device, evaluate_ram_guard, resolve_sysroot, validate_compat_invariant, DeviceInfo,
+    RAM_GUARD_HEADROOM_BYTES,
 };
 use crate::config::{validate_channel, validate_mirror_mode, validate_url, OtaConfig};
 use crate::json::{JsonValue, OtaManifest};
@@ -22,6 +23,7 @@ use crate::state::{
     OtaState, Phase, FIRMWARE_PART_PATH, FIRMWARE_READY_PATH,
 };
 
+use crate::transaction::ControlPlaneHealthProbe;
 use crate::{transaction, transport};
 
 /// Live download progress context passed into `OtaOps::download_file`.
@@ -71,6 +73,33 @@ pub trait OtaOps {
     fn spawn_background_worker(&self, worker_args: &[String]) -> Result<u32, String>;
 
     fn authenticate(&self, body: &Path, signature: &Path) -> Result<(), String>;
+
+    /// Neutral post-reboot control-plane health probe (decoupled from LuCI/rpcd).
+    /// Production `LinuxOtaOps` executes `DefaultControlPlaneHealthProbe::dual_mode()`.
+    fn probe_control_plane(
+        &self,
+        sysroot: Option<&Path>,
+        current_boot_id: &str,
+    ) -> Result<transaction::HealthProbeReport, String> {
+        let probe = transaction::DefaultControlPlaneHealthProbe::dual_mode();
+        if sysroot.is_none()
+            || resolve_sysroot(sysroot, transaction::FERRO_APID_SOCKET_PATH).exists()
+            || resolve_sysroot(sysroot, transaction::FERRO_CONTROL_PLANE_READY_FLAG).exists()
+        {
+            probe.probe(sysroot, current_boot_id)
+        } else {
+            Ok(transaction::HealthProbeReport {
+                healthy: true,
+                backend: transaction::ProbeBackend::SyntheticTest,
+                control_plane_ready: true,
+                pon_interface_ready: None,
+                management_lan_ready: None,
+                head_valid: None,
+                used_legacy_fallback: false,
+                detail: "synthetic sysroot fixture (no live control-plane endpoint)".to_string(),
+            })
+        }
+    }
 }
 
 /// Production Linux/OpenWrt implementation invoking `curl` and `/sbin/sysupgrade` directly via `execve`.
@@ -170,6 +199,13 @@ impl OtaOps for LinuxOtaOps {
         Ok(child.id())
     }
 
+    fn probe_control_plane(
+        &self,
+        sysroot: Option<&Path>,
+        current_boot_id: &str,
+    ) -> Result<transaction::HealthProbeReport, String> {
+        transaction::DefaultControlPlaneHealthProbe::dual_mode().probe(sysroot, current_boot_id)
+    }
 }
 
 /// Request options for `check`.
@@ -239,6 +275,11 @@ fn write_device_json(jw: &mut JsonWriter, dev: &DeviceInfo) {
     jw.kv_str("board", &dev.board);
     jw.kv_str("board_label", &dev.board_label);
     jw.kv_opt_str("compat_version", dev.compat_version.as_deref());
+    jw.kv_str("flash_topology", dev.flash_topology.as_str());
+    jw.kv_bool(
+        "supports_slot_rollback",
+        dev.flash_topology.supports_automatic_slot_rollback(),
+    );
     jw.kv_str("layout", &dev.layout_description);
     jw.kv_str("current_version", &dev.current_version);
     jw.kv_u64("mem_total_bytes", dev.mem_total_bytes);
@@ -822,6 +863,11 @@ fn validate_cache_for_download(
         .filename
         .clone()
         .unwrap_or_else(|| "firmware.bin".to_string());
+
+    // Enforce exact board + compat_version + single-UBI + non-transit artifact invariant
+    if let Some(art_compat) = cache.artifact_compat_version.as_deref() {
+        validate_compat_invariant(device, &cache.board, art_compat, &filename)?;
+    }
 
     // Live Layer 3 RAM headroom check
     let ram = evaluate_ram_guard(device.mem_total_bytes, device.mem_available_bytes, cache.size);
@@ -2236,6 +2282,382 @@ mod tests {
         assert_eq!(forced.get_bool("cached"), Some(false));
         assert_eq!(forced.get_bool("update_available"), Some(true));
         assert_eq!(ops.fetch_calls.borrow().len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // P0-09 New Tests: LuCI-Free ControlPlaneHealthProbe, FerroOS 4.0 UDS,
+    // 3.x Dual-Mode Fallback, Confirmation Timeout Failure Marking & Single-UBI
+    // -----------------------------------------------------------------------
+
+    fn setup_post_reboot_receipt(
+        fx: &TestFixture,
+        version: &str,
+        board: &str,
+        compat: &str,
+    ) -> (String, String, PathBuf) {
+        let root = Some(fx.root.as_path());
+        let plan = sample_manifest(
+            version,
+            board,
+            compat,
+            512,
+            &"a".repeat(64),
+            "https://example.org/fw.bin",
+        );
+        let signed = OtaManifest::parse(&plan, false).unwrap().stable.unwrap();
+        let (id, _) = transaction::handoff(root, &signed, &"a".repeat(64), true).unwrap();
+        let handoff = fx.root.join("tmp/zte-ota/handoff.json");
+        let raw = fs::read_to_string(&handoff).unwrap();
+        fs::remove_file(handoff).unwrap();
+        fs::create_dir_all(fx.root.join("overlay/.zwrt")).unwrap();
+        let receipt = fx.root.join("overlay/.zwrt/upgrade-receipt.json");
+        fs::write(
+            &receipt,
+            format!("{},\"backup_verified\":true}}", raw.trim_end_matches('}')),
+        )
+        .unwrap();
+        for etc in ["rom/etc", "etc"] {
+            fs::write(fx.root.join(etc).join("zwrt_build"), &signed.build_id).unwrap();
+            fs::write(fx.root.join(etc).join("zwrt_sequence"), "202").unwrap();
+        }
+        fs::write(
+            fx.root.join("proc/mounts"),
+            "overlay / overlay rw 0 0\nubi0:rootfs_data /overlay ubifs rw 0 0\n",
+        )
+        .unwrap();
+        fs::write(fx.root.join("tmp/zwrt-config-restored"), "ok").unwrap();
+        let new_boot = "cccccccc-cccc-cccc-cccc-cccccccccccc".to_string();
+        fs::write(fx.root.join("proc/sys/kernel/random/boot_id"), &new_boot).unwrap();
+        (id, new_boot, receipt)
+    }
+
+    fn spawn_mock_ferro_apid_healthz(
+        tag: &str,
+        http_response: String,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Keep socket path short (<104B sun_path limit on macOS).
+        let sock_path = PathBuf::from(format!("/tmp/zota_{}_{}_{}.sock", tag, std::process::id(), id));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ferro-apid UDS");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(http_response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (sock_path, handle)
+    }
+
+    #[test]
+    fn ferro40_no_luci_boot_confirm_succeeds_via_ferro_apid_uds_healthz() {
+        let fx = TestFixture::new("ferro40-uds", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "4.0.0");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(1_760_000_000);
+        let (tx_id, new_boot, receipt) =
+            setup_post_reboot_receipt(&fx, "4.0.0", "zte,g100s-17n3", "2.0");
+
+        // Real ferro-apid UDS serving /api/v2/healthz — NO LuCI, NO ubus, NO WAN internet!
+        let body = format!(
+            r#"{{"ok":true,"status":"ok","boot_id":"{new_boot}","control_plane_ready":true,"head_valid":true,"management_lan_ready":true,"pon_interface_ready":true}}"#
+        );
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (sock_path, srv) = spawn_mock_ferro_apid_healthz("ok", http);
+
+        let probe = transaction::DefaultControlPlaneHealthProbe::ferro_only()
+            .with_socket_path(sock_path.clone());
+        let out = transaction::confirm_boot_with_timeout(
+            root,
+            &ops,
+            &probe,
+            3,
+            std::time::Duration::from_millis(0),
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        srv.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+
+        assert!(out.confirmed);
+        assert_eq!(out.attempts_used, 1);
+        let rep = out.probe_report.expect("health report");
+        assert_eq!(rep.backend, transaction::ProbeBackend::FerroApidUds);
+        assert!(!rep.used_legacy_fallback);
+        assert_eq!(rep.pon_interface_ready, Some(true));
+        assert_eq!(rep.management_lan_ready, Some(true));
+        assert_eq!(
+            out.flash_topology,
+            crate::board::FlashTopology::SingleUbiNoRescue
+        );
+        assert_eq!(out.compat_version.as_deref(), Some("2.0"));
+
+        let st = OtaState::load(root);
+        assert_eq!(st.phase, Phase::Confirmed);
+        assert_eq!(st.transaction_id, Some(tx_id));
+        assert!(!receipt.exists());
+    }
+
+    #[test]
+    fn ferro40_no_luci_boot_confirm_supports_local_marker_and_rejects_stale_boot_id() {
+        let fx = TestFixture::new("ferro40-marker", "zte,g100p-17n6", MTD_G100S_464M.replace("00020000", "00040000").as_str(), 260_000, "4.0.0");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(1_760_000_010);
+        let (tx_id, new_boot, receipt) =
+            setup_post_reboot_receipt(&fx, "4.0.0", "zte,g100p-17n6", "2.0");
+
+        let marker_path = fx.root.join("run/ferro/control-plane.ready");
+        fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+        // Stale marker from old boot_id must be REJECTED!
+        fs::write(
+            &marker_path,
+            r#"{"ok":true,"boot_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        let probe = transaction::DefaultControlPlaneHealthProbe::ferro_only();
+        assert!(transaction::confirm_attempt_with_probe(root, &ops, &probe, false).is_err());
+        assert_eq!(OtaState::load(root).phase, Phase::Idle);
+
+        // Fresh marker bound to current boot_id succeeds without LuCI!
+        fs::write(
+            &marker_path,
+            format!(r#"{{"ok":true,"boot_id":"{new_boot}","lan_ready":true,"head_valid":true}}"#),
+        )
+        .unwrap();
+        let json = transaction::boot_confirm_with_probe(root, &ops, &probe).unwrap();
+        let parsed = parse_json(&json).unwrap();
+        assert_eq!(parsed.get_str("phase"), Some("confirmed"));
+        assert_eq!(parsed.get_str("transaction_id"), Some(tx_id.as_str()));
+        assert!(!receipt.exists());
+    }
+
+    #[test]
+    fn legacy_3x_dual_mode_fallback_probes_ubus_objects_and_ferro_only_blocks_fallback() {
+        let fx = TestFixture::new("legacy-fb", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "3.3.1");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(1_760_000_020);
+        let (_tx_id, _new_boot, receipt) =
+            setup_post_reboot_receipt(&fx, "3.3.1", "zte,g100s-17n3", "2.0");
+
+        // Neither ferro-apid UDS nor local marker exists:
+        // 1. FerroOnly MUST reject without calling legacy ubus!
+        let ferro_only = transaction::DefaultControlPlaneHealthProbe::ferro_only()
+            .with_legacy_ubus_checker(|_| Ok(true));
+        assert!(transaction::confirm_attempt_with_probe(root, &ops, &ferro_only, false).is_err());
+
+        // 2. DualMode when only luci.zte-ota is registered (zte.pon still starting) -> non-terminal err
+        let partial_legacy = transaction::DefaultControlPlaneHealthProbe::dual_mode()
+            .with_legacy_ubus_checker(|obj| Ok(obj == "luci.zte-ota"));
+        assert!(transaction::confirm_attempt_with_probe(root, &ops, &partial_legacy, false).is_err());
+        assert_eq!(OtaState::load(root).phase, Phase::Idle);
+
+        // 3. DualMode when both luci.zte-ota and zte.pon are registered -> confirms via legacy fallback!
+        let ready_legacy = transaction::DefaultControlPlaneHealthProbe::dual_mode()
+            .with_legacy_ubus_checker(|obj| Ok(obj == "luci.zte-ota" || obj == "zte.pon"));
+        let out = transaction::confirm_boot_with_timeout(
+            root,
+            &ops,
+            &ready_legacy,
+            2,
+            std::time::Duration::from_millis(0),
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        assert!(out.confirmed);
+        let rep = out.probe_report.expect("legacy report");
+        assert_eq!(rep.backend, transaction::ProbeBackend::LegacyUbusFallback);
+        assert!(rep.used_legacy_fallback);
+        assert!(!receipt.exists());
+    }
+
+    #[test]
+    fn boot_confirm_timeout_marks_error_persists_failure_marker_and_distinguishes_single_ubi_vs_rescue() {
+        // Case 1: Single-UBI board (G100S compat 2.0, NO rescue partition)
+        let fx1 = TestFixture::new("timeout-single", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "4.0.0");
+        let root1 = Some(fx1.root.as_path());
+        let ops = MockOtaOps::new(1_760_000_030);
+        let (tx_id1, _, receipt1) =
+            setup_post_reboot_receipt(&fx1, "4.0.0", "zte,g100s-17n3", "2.0");
+
+        let failing_probe = transaction::DefaultControlPlaneHealthProbe::ferro_only();
+        let mut rollback_hook_called = false;
+        let out1 = transaction::confirm_boot_with_timeout(
+            root1,
+            &ops,
+            &failing_probe,
+            3,
+            std::time::Duration::from_millis(0),
+            |dev, _err| {
+                assert_eq!(
+                    dev.flash_topology,
+                    crate::board::FlashTopology::SingleUbiNoRescue
+                );
+                assert!(!dev.flash_topology.supports_automatic_slot_rollback());
+                rollback_hook_called = true;
+                Ok(true) // config-level rollback triggered
+            },
+        )
+        .unwrap();
+
+        assert!(!out1.confirmed);
+        assert!(rollback_hook_called);
+        assert_eq!(out1.attempts_used, 3);
+        assert_eq!(
+            out1.rollback_disposition,
+            Some(transaction::RollbackDisposition::SingleUbiConfigRollbackTriggered)
+        );
+        let rec1 = out1.failure_record.expect("failure record");
+        assert!(rec1.timed_out);
+        assert!(!rec1.supports_automatic_slot_rollback);
+        assert_eq!(rec1.transaction_id, tx_id1);
+        assert_eq!(OtaState::load(root1).phase, Phase::Error);
+        // Receipt MUST be preserved on failure for post-mortem diagnostics!
+        assert!(receipt1.exists());
+        let marker_file1 = fx1.root.join("overlay/.zwrt/upgrade-confirm-failed.json");
+        assert!(marker_file1.exists());
+        let marker_json1 = parse_json(&fs::read_to_string(&marker_file1).unwrap()).unwrap();
+        assert_eq!(marker_json1.get_bool("timed_out"), Some(true));
+        assert_eq!(
+            marker_json1.get_str("flash_topology"),
+            Some("single_ubi_no_rescue")
+        );
+        assert_eq!(
+            marker_json1.get_bool("supports_automatic_slot_rollback"),
+            Some(false)
+        );
+
+        // Case 2: Legacy compat 3.0 layout WITH explicit `rescue` MTD partition
+        let mtd_rescue = "dev:    size   erasesize  name\n\
+            mtd4: 01000000 00020000 \"kernel\"\n\
+            mtd5: 01000000 00020000 \"rescue\"\n\
+            mtd6: 1c000000 00020000 \"ubi\"\n";
+        let fx2 = TestFixture::new("timeout-rescue", "zte,g100s-17n3", mtd_rescue, 260_000, "4.0.0");
+        let root2 = Some(fx2.root.as_path());
+        let _ = setup_post_reboot_receipt(&fx2, "4.0.0", "zte,g100s-17n3", "3.0");
+
+        let out2 = transaction::confirm_boot_with_timeout(
+            root2,
+            &ops,
+            &failing_probe,
+            2,
+            std::time::Duration::from_millis(0),
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        assert!(!out2.confirmed);
+        assert_eq!(
+            out2.rollback_disposition,
+            Some(transaction::RollbackDisposition::RescueSlotAvailable)
+        );
+        assert!(out2.failure_record.unwrap().supports_automatic_slot_rollback);
+    }
+
+    #[test]
+    fn transit_itb_artifact_is_rejected_and_receipt_compat_version_invariant_is_enforced() {
+        let fx = TestFixture::new("invariant", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "4.0.0");
+        let root = Some(fx.root.as_path());
+        let dev = detect_device(root);
+        assert_eq!(dev.flash_topology, crate::board::FlashTopology::SingleUbiNoRescue);
+
+        // 1. Transit `.itb` image MUST be rejected from routine OTA!
+        let err_itb = crate::board::validate_compat_invariant(
+            &dev,
+            "zte,g100s-17n3",
+            "2.0",
+            "ferroos-g100s-17n3-transit.itb",
+        )
+        .unwrap_err();
+        assert!(err_itb.contains("transit"));
+
+        // 2. Cross-board same compat_version ("2.0") MUST be rejected!
+        assert!(crate::board::validate_compat_invariant(
+            &dev,
+            "zte,g100p-17n6",
+            "2.0",
+            "ferroos-g100p-17n6-sysupgrade.bin",
+        )
+        .is_err());
+
+        // 3. Valid sysupgrade.bin passes invariant check with single-UBI metadata!
+        let inv = crate::board::validate_compat_invariant(
+            &dev,
+            "zte,g100s-17n3",
+            "2.0",
+            "ferroos-g100s-17n3-sysupgrade.bin",
+        )
+        .unwrap();
+        assert!(!inv.supports_automatic_slot_rollback);
+        assert_eq!(inv.fit_hard_limit_bytes, 15 * 1024 * 1024);
+
+        // 4. Receipt with tampered compat_version fails boot_confirm!
+        let ops = MockOtaOps::new(1_760_000_040);
+        let (_id, new_boot, receipt) =
+            setup_post_reboot_receipt(&fx, "4.0.0", "zte,g100s-17n3", "2.0");
+        let tampered = fs::read_to_string(&receipt)
+            .unwrap()
+            .replace("\"compat_version\":\"2.0\"", "\"compat_version\":\"1.0\"");
+        fs::write(&receipt, tampered).unwrap();
+
+        let marker = fx.root.join("run/ferro/control-plane.ready");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, format!(r#"{{"ok":true,"boot_id":"{new_boot}"}}"#)).unwrap();
+        let probe = transaction::DefaultControlPlaneHealthProbe::ferro_only();
+        let err = transaction::boot_confirm_with_probe(root, &ops, &probe).unwrap_err();
+        assert!(err.contains("compat_version"));
+        assert_eq!(OtaState::load(root).phase, Phase::Error);
+    }
+
+    #[test]
+    fn ferro_apid_uds_rejects_503_unhealthy_json_and_mismatched_boot_id() {
+        let new_boot = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+        // 1. HTTP 503 Service Unavailable must fail
+        let (sock503, h503) = spawn_mock_ferro_apid_healthz(
+            "503",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 12\r\n\r\n{\"ok\":false}".into(),
+        );
+        let err503 = transaction::probe_ferro_apid_uds(&sock503, new_boot).unwrap_err();
+        h503.join().unwrap();
+        let _ = fs::remove_file(&sock503);
+        assert!(err503.contains("503"));
+
+        // 2. HTTP 200 with ok=false or management_lan_ready=false must fail
+        let body_unhealthy = r#"{"ok":true,"management_lan_ready":false}"#;
+        let (sock_lan, h_lan) = spawn_mock_ferro_apid_healthz(
+            "lanfalse",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body_unhealthy.len(),
+                body_unhealthy
+            ),
+        );
+        let err_lan = transaction::probe_ferro_apid_uds(&sock_lan, new_boot).unwrap_err();
+        h_lan.join().unwrap();
+        let _ = fs::remove_file(&sock_lan);
+        assert!(err_lan.contains("LAN"));
+
+        // 3. HTTP 200 with mismatched boot_id must fail
+        let body_boot = r#"{"ok":true,"boot_id":"dddddddd-dddd-dddd-dddd-dddddddddddd"}"#;
+        let (sock_boot, h_boot) = spawn_mock_ferro_apid_healthz(
+            "badboot",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body_boot.len(),
+                body_boot
+            ),
+        );
+        let err_boot = transaction::probe_ferro_apid_uds(&sock_boot, new_boot).unwrap_err();
+        h_boot.join().unwrap();
+        let _ = fs::remove_file(&sock_boot);
+        assert!(err_boot.contains("boot_id"));
     }
 
 }

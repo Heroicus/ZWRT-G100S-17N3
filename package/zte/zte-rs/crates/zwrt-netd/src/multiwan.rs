@@ -75,15 +75,280 @@ pub struct ProbeOutcome {
     pub error: Option<String>,
 }
 
+/// P0-04 Multi-WAN `meta mark` selector mask (`[7:0]`, disjoint from proxy `[15:8]`, VPN `[19:16]`,
+/// flowtable gate `[23:20]`, and policy generation `[31:24]`).
+pub const MULTIWAN_FWMARK_MASK: u32 = 0x0000_00FF;
+
 #[derive(Clone, Debug)]
 pub struct ZcamFlushResult {
     pub wan_id: u32,
     pub debugfs_flushed: bool,
     pub debugfs_path: Option<String>,
     pub ioctl_synced: bool,
+    pub pppoe_sid: u16,
+    pub connection_generation: u64,
     pub wanid_mask: u32,
+    pub matched: u32,
     pub flushed: u32,
+    pub degraded: bool,
     pub message: String,
+}
+
+/// Canonical Multi-WAN line identity in `zwrt-netd` (P0-05 / GPT §2.1.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetdWanLineIdentity {
+    pub logical_wan_id: String,
+    pub board_id: String,
+    pub lower_ifindex: u32,
+    pub vlan_id: u16,
+    pub pppoe_session_id: u16,
+    pub connection_generation: u64,
+    pub routing_table: u32,
+    pub policy_generation: u64,
+    pub observed_wanid_mask: u32,
+}
+
+impl NetdWanLineIdentity {
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        w.kv_str("logical_wan_id", &self.logical_wan_id);
+        w.kv_str("board_id", &self.board_id);
+        w.kv_u64("lower_ifindex", self.lower_ifindex as u64);
+        w.kv_u64("vlan_id", self.vlan_id as u64);
+        w.kv_u64("pppoe_session_id", self.pppoe_session_id as u64);
+        w.kv_u64("connection_generation", self.connection_generation);
+        w.kv_u64("routing_table", self.routing_table as u64);
+        w.kv_u64("policy_generation", self.policy_generation);
+        w.kv_u64("observed_wanid_mask", self.observed_wanid_mask as u64);
+        w.end_obj();
+        w.into_string()
+    }
+}
+
+/// Injectable Patch 749 `/dev/zx279133-ctl` binding ioctl abstraction for unit testing.
+pub trait WanBindingIo {
+    fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32>;
+    fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req) -> Result<(), i32>;
+}
+
+/// Truthful USB-WAN PPU D-22 / Patch 435 hardware offload capability (P0-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbWanOffload {
+    /// SMAC0 / HW Port 1 / internal PHY10 is occupied (e.g. `ge-ports/port@0` `label = "lan5"`
+    /// on G100S-17N3 / G100P-17N3-256M / G100P-17N6). Software forwarding only.
+    UnsupportedSmac0InUse,
+    /// Platform is ZX279132, DSA switch mode, or lacks `zte,direct-multi-port`.
+    UnsupportedPlatformTopology,
+    /// DTB confirms SMAC0 free and Patch 435 debugfs `/sys/kernel/debug/zx279133-usb` is live.
+    SupportedD22Active,
+    /// DTB confirms SMAC0 free, Patch 435 runtime hook not yet active.
+    SupportedD22Available,
+    /// Device tree unavailable; conservatively refuse to claim hardware offload.
+    Unknown,
+}
+
+impl UsbWanOffload {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedSmac0InUse => "unsupported_smac0_in_use",
+            Self::UnsupportedPlatformTopology => "unsupported_platform_topology",
+            Self::SupportedD22Active => "supported_d22_active",
+            Self::SupportedD22Available => "supported_d22_available",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_hw_supported(self) -> bool {
+        matches!(self, Self::SupportedD22Active | Self::SupportedD22Available)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbWanProbeReport {
+    pub status: UsbWanOffload,
+    pub board_compatible: Option<String>,
+    pub smac0_occupant_label: Option<String>,
+    pub forwarding_path: &'static str,
+    pub reason: String,
+}
+
+impl UsbWanProbeReport {
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        w.kv_str("status", self.status.as_str());
+        w.kv_bool("usb_wan_d22_supported", self.status.is_hw_supported());
+        w.kv_opt_str("board_compatible", self.board_compatible.as_deref());
+        w.kv_opt_str("smac0_occupant_label", self.smac0_occupant_label.as_deref());
+        w.kv_str("forwarding_path", self.forwarding_path);
+        w.kv_str("reason", &self.reason);
+        w.end_obj();
+        w.into_string()
+    }
+}
+
+fn read_dt_cstr_at(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let nul_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..nul_end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn read_dt_u32_be_at(path: &Path) -> Option<u32> {
+    let raw = fs::read(path).ok()?;
+    (raw.len() >= 4).then(|| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+fn dt_dir_available(dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    match read_dt_cstr_at(&dir.join("status")) {
+        None => true,
+        Some(s) => s == "okay" || s == "ok",
+    }
+}
+
+/// Real hardware probe checking DTB / sysfs SMAC0 occupancy under `sysroot` (P0-05).
+pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
+    let dt_proc = sysroot.join("proc/device-tree");
+    let dt_sys = sysroot.join("sys/firmware/devicetree/base");
+    let dt_base = if dt_proc.join("compatible").exists() || dt_proc.join("soc").exists() {
+        Some(dt_proc)
+    } else if dt_sys.join("compatible").exists() || dt_sys.join("soc").exists() {
+        Some(dt_sys)
+    } else {
+        None
+    };
+
+    let patch435_debugfs = sysroot.join("sys/kernel/debug/zx279133-usb").exists();
+    let Some(base) = dt_base else {
+        let lan5_drv = fs::read_link(sysroot.join("sys/class/net/lan5/device/driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
+        if matches!(
+            lan5_drv.as_deref(),
+            Some("zx279133-eth" | "zx279133-sg351-ge")
+        ) {
+            return UsbWanProbeReport {
+                status: UsbWanOffload::UnsupportedSmac0InUse,
+                board_compatible: None,
+                smac0_occupant_label: Some("lan5".to_string()),
+                forwarding_path: "software_only",
+                reason: "SMAC0 occupied by physical port 'lan5' (sysfs); USB-WAN D-22 unsupported"
+                    .to_string(),
+            };
+        }
+        return UsbWanProbeReport {
+            status: UsbWanOffload::Unknown,
+            board_compatible: None,
+            smac0_occupant_label: None,
+            forwarding_path: "unknown",
+            reason: "Device Tree unavailable; refusing to claim USB-WAN D-22 offload".to_string(),
+        };
+    };
+
+    let compat = fs::read(base.join("compatible"))
+        .ok()
+        .map(|bytes| {
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty());
+
+    let eth = base.join("soc/ethernet@19000000");
+    let direct_multi_port = eth.join("zte,direct-multi-port").exists();
+    let is_zx279132 = compat
+        .as_deref()
+        .map(|c| c.to_ascii_lowercase().contains("zx279132"))
+        .unwrap_or(false);
+    if is_zx279132 || !direct_multi_port {
+        return UsbWanProbeReport {
+            status: UsbWanOffload::UnsupportedPlatformTopology,
+            board_compatible: compat,
+            smac0_occupant_label: None,
+            forwarding_path: "software_only",
+            reason: "Patch 435 USB-WAN D-22 requires ZX279133 direct-multi-port".to_string(),
+        };
+    }
+
+    if read_dt_u32_be_at(&eth.join("zte,primary-hw-port")) == Some(1) {
+        return UsbWanProbeReport {
+            status: UsbWanOffload::UnsupportedSmac0InUse,
+            board_compatible: compat,
+            smac0_occupant_label: read_dt_cstr_at(&eth.join("label")),
+            forwarding_path: "software_only",
+            reason: "SMAC0 / HW Port 1 is used as primary_hw_port".to_string(),
+        };
+    }
+
+    for ge_sub in ["ge-ports", "sg351-ge-ports"] {
+        let ge_dir = eth.join(ge_sub);
+        if !dt_dir_available(&ge_dir) {
+            continue;
+        }
+        if let Ok(rd) = fs::read_dir(&ge_dir) {
+            let mut children: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                .collect();
+            children.sort();
+            for child in children {
+                if child != "port" && !child.starts_with("port@") {
+                    continue;
+                }
+                let child_path = ge_dir.join(&child);
+                if !dt_dir_available(&child_path) {
+                    continue;
+                }
+                let reg_zero =
+                    read_dt_u32_be_at(&child_path.join("reg")) == Some(0) || child == "port@0";
+                if reg_zero {
+                    let label = read_dt_cstr_at(&child_path.join("label"))
+                        .unwrap_or_else(|| "smac0".to_string());
+                    return UsbWanProbeReport {
+                        status: UsbWanOffload::UnsupportedSmac0InUse,
+                        board_compatible: compat,
+                        smac0_occupant_label: Some(label.clone()),
+                        forwarding_path: "software_only",
+                        reason: format!(
+                            "SMAC0 / HW Port 1 occupied by DTB {ge_sub}/{child} (label='{label}'); \
+                             USB-WAN D-22 offload unsupported"
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
+    if patch435_debugfs {
+        UsbWanProbeReport {
+            status: UsbWanOffload::SupportedD22Active,
+            board_compatible: compat,
+            smac0_occupant_label: None,
+            forwarding_path: "npu_d22_hw",
+            reason: "SMAC0 free in DTB and Patch 435 debugfs active".to_string(),
+        }
+    } else {
+        UsbWanProbeReport {
+            status: UsbWanOffload::SupportedD22Available,
+            board_compatible: compat,
+            smac0_occupant_label: None,
+            forwarding_path: "software_only",
+            reason: "SMAC0 free in DTB; Patch 435 runtime hook not bound yet".to_string(),
+        }
+    }
+}
+
+/// Probe live USB-WAN D-22 capability honoring `ZTE_SYSROOT`.
+pub fn probe_usb_wan_offload() -> UsbWanProbeReport {
+    let root = resolve_path("/");
+    probe_usb_wan_offload_from_root(&root)
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +359,14 @@ pub struct WanRuntime {
     pub active_l3_ifname: Option<String>,
     pub ipv4: Option<Ipv4Addr>,
     pub gateway_v4: Option<Ipv4Addr>,
+    /// Active PPPoE session ID (`0` = non-PPPoE / unassigned, `1..=0xfffe` = active session).
+    pub pppoe_session_id: u16,
+    /// Monotonic connection generation incremented on every failover/redial/flush (prevents SID-reuse aliasing).
+    pub connection_generation: u64,
+    /// Active policy generation synced with `zwrt-fw` `PolicyMetadataContract`.
+    pub policy_generation: u64,
+    /// Last hardware WANID bitmask observed from Patch 749 `ZTE_NPU_CTL_IOC_WAN_BINDING`.
+    pub observed_wanid_mask: u32,
     pub consecutive_ok: u32,
     pub consecutive_fail: u32,
     pub rtt_ms_last: f64,
@@ -119,6 +392,10 @@ impl WanRuntime {
             active_l3_ifname: None,
             ipv4,
             gateway_v4,
+            pppoe_session_id: 0,
+            connection_generation: 1,
+            policy_generation: 1,
+            observed_wanid_mask: 0,
             consecutive_ok: 0,
             consecutive_fail: 0,
             rtt_ms_last: 0.0,
@@ -131,6 +408,35 @@ impl WanRuntime {
             failovers: 0,
             zcam_flushes: 0,
             last_change_ms: monotonic_ms(),
+        }
+    }
+
+    /// Update active PPPoE session ID and monotonically advance `connection_generation`
+    /// (defending against SID reuse across reconnects).
+    pub fn set_pppoe_session_id(&mut self, sid: u16) -> Result<u64, &'static str> {
+        if sid == 0xffff {
+            return Err("pppoe_sid 0xffff is forbidden by Patch 749");
+        }
+        self.pppoe_session_id = sid;
+        self.connection_generation = self.connection_generation.saturating_add(1).max(1);
+        Ok(self.connection_generation)
+    }
+
+    /// Construct canonical P0-05 [`NetdWanLineIdentity`] snapshot for this WAN runtime.
+    pub fn line_identity(&self, board_id: &str, lower_ifindex: u32) -> NetdWanLineIdentity {
+        let vlan_id = wan_binding_device(&self.cfg.ifname)
+            .map(|(_, vid)| vid)
+            .unwrap_or_else(|| self.cfg.vlan_id.unwrap_or(0));
+        NetdWanLineIdentity {
+            logical_wan_id: self.cfg.name.clone(),
+            board_id: board_id.to_string(),
+            lower_ifindex,
+            vlan_id,
+            pppoe_session_id: self.pppoe_session_id,
+            connection_generation: self.connection_generation,
+            routing_table: self.cfg.table_id,
+            policy_generation: self.policy_generation,
+            observed_wanid_mask: self.observed_wanid_mask,
         }
     }
 
@@ -362,12 +668,68 @@ impl MultiWanController {
     }
 
     fn flush_binding(&mut self, idx: usize, active: &[String]) -> ZcamFlushResult {
-        let target = &self.wans[idx].cfg;
+        let target_ifname = self.wans[idx].cfg.ifname.clone();
+        let target_wan_id = self.wans[idx].cfg.wan_id;
+        let pppoe_sid = self.wans[idx].pppoe_session_id;
         let shared = self.wans.iter().enumerate().any(|(i, w)| {
-            i != idx && w.cfg.enabled
-                && wan_binding_device(&w.cfg.ifname) == wan_binding_device(&target.ifname)
+            i != idx
+                && w.cfg.enabled
+                && wan_binding_device(&w.cfg.ifname) == wan_binding_device(&target_ifname)
         });
-        let result = flush_wan_device(target.wan_id, (!shared).then_some(target.ifname.as_str()), active);
+        // Multi-dial lines sharing (base, vlan_id) are eligible for precision Patch 749 flush
+        // iff a valid non-zero PPPoE SID (`1..=0xfffe`) uniquely scopes this session!
+        let can_scope_precisely = !shared || (pppoe_sid > 0 && pppoe_sid != 0xffff);
+        let next_gen = self.wans[idx]
+            .connection_generation
+            .saturating_add(1)
+            .max(1);
+        self.wans[idx].connection_generation = next_gen;
+
+        let result = flush_wan_device_with_sid(
+            target_wan_id,
+            can_scope_precisely.then_some(target_ifname.as_str()),
+            pppoe_sid,
+            next_gen,
+            active,
+        );
+        self.wans[idx].observed_wanid_mask = result.wanid_mask;
+        if result.flushed > 0 {
+            self.wans[idx].zcam_flushes = self.wans[idx].zcam_flushes.saturating_add(1);
+        }
+        result
+    }
+
+    /// Testable precision flush using an injected [`WanBindingIo`] (for deterministic multi-dial tests).
+    pub fn flush_binding_with_io(
+        &mut self,
+        idx: usize,
+        active: &[String],
+        io: &dyn WanBindingIo,
+    ) -> ZcamFlushResult {
+        let target_ifname = self.wans[idx].cfg.ifname.clone();
+        let target_wan_id = self.wans[idx].cfg.wan_id;
+        let pppoe_sid = self.wans[idx].pppoe_session_id;
+        let shared = self.wans.iter().enumerate().any(|(i, w)| {
+            i != idx
+                && w.cfg.enabled
+                && wan_binding_device(&w.cfg.ifname) == wan_binding_device(&target_ifname)
+        });
+        let can_scope_precisely = !shared || (pppoe_sid > 0 && pppoe_sid != 0xffff);
+        let next_gen = self.wans[idx]
+            .connection_generation
+            .saturating_add(1)
+            .max(1);
+        self.wans[idx].connection_generation = next_gen;
+
+        let result = flush_wan_binding_with_io(
+            target_wan_id,
+            can_scope_precisely.then_some(target_ifname.as_str()),
+            pppoe_sid,
+            next_gen,
+            active,
+            io,
+        );
+        self.wans[idx].observed_wanid_mask = result.wanid_mask;
         if result.flushed > 0 {
             self.wans[idx].zcam_flushes = self.wans[idx].zcam_flushes.saturating_add(1);
         }
@@ -573,14 +935,15 @@ impl MultiWanController {
             {
                 applied += 1;
             }
-            // Policy routing rules (`FRA_FWMARK` + source-IP pinning)
+            // Policy routing rules (`FRA_FWMARK` masked strictly to P0-04 MULTIWAN_FWMARK_MASK `[7:0]`
+            // + source-IP pinning)
             if let Some(mark) = w.cfg.fwmark {
                 let _ = nl.add_rule_v4(
                     w.cfg.table_id,
                     w.cfg.priority,
                     None,
-                    Some(mark),
-                    Some(0xffff),
+                    Some(mark & MULTIWAN_FWMARK_MASK),
+                    Some(MULTIWAN_FWMARK_MASK),
                     None,
                     None,
                 );
@@ -672,6 +1035,10 @@ impl MultiWanController {
             w.kv_u64("probes_ok", wan.probes_ok);
             w.kv_u64("failovers", wan.failovers);
             w.kv_u64("zcam_flushes", wan.zcam_flushes);
+            w.kv_u64("pppoe_session_id", wan.pppoe_session_id as u64);
+            w.kv_u64("connection_generation", wan.connection_generation);
+            w.kv_u64("policy_generation", wan.policy_generation);
+            w.kv_u64("observed_wanid_mask", wan.observed_wanid_mask as u64);
             w.end_obj();
         }
         w.end_arr();
@@ -695,6 +1062,24 @@ impl MultiWanController {
 // different namespaces. No numeric or global debugfs fallback is safe.
 // ============================================================================
 
+struct LinuxWanBindingIo {
+    fd: i32,
+}
+
+impl WanBindingIo for LinuxWanBindingIo {
+    fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+        ioctl_ptr(self.fd, ZTE_NPU_CTL_IOC_WAN_BINDING, req)
+            .map(|_| ())
+            .map_err(|e| e.raw_os_error().unwrap_or(zte_sys::libc_ffi::EIO))
+    }
+
+    fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req) -> Result<(), i32> {
+        ioctl_ptr(self.fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, req)
+            .map(|_| ())
+            .map_err(|e| e.raw_os_error().unwrap_or(zte_sys::libc_ffi::EIO))
+    }
+}
+
 /// Compatibility for callers that only have a logical number: sync roles only.
 pub fn flush_wanid_zcam(wan_id: u32, active_wan_ifnames: &[String]) -> ZcamFlushResult {
     flush_wan_device(wan_id, None, active_wan_ifnames)
@@ -705,43 +1090,122 @@ pub fn flush_wan_device(
     device: Option<&str>,
     active_wan_ifnames: &[String],
 ) -> ZcamFlushResult {
+    flush_wan_device_with_sid(wan_id, device, 0, 1, active_wan_ifnames)
+}
+
+/// Precision Patch 749 `(ifindex, vlan_id, pppoe_sid)` flush honoring line `connection_generation`.
+pub fn flush_wan_device_with_sid(
+    wan_id: u32,
+    device: Option<&str>,
+    pppoe_sid: u16,
+    connection_generation: u64,
+    active_wan_ifnames: &[String],
+) -> ZcamFlushResult {
+    let path = resolve_path(ZTE_NPU_CTL_DEV_PATH);
+    let Ok(fd) = open_path(&path.to_string_lossy(), O_RDWR, 0) else {
+        return ZcamFlushResult {
+            wan_id,
+            debugfs_flushed: false,
+            debugfs_path: None,
+            ioctl_synced: false,
+            pppoe_sid,
+            connection_generation,
+            wanid_mask: 0,
+            matched: 0,
+            flushed: 0,
+            degraded: false,
+            message: "当前系统未提供线路加速控制".to_owned(),
+        };
+    };
+    let io = LinuxWanBindingIo { fd };
+    let result = flush_wan_binding_with_io(
+        wan_id,
+        device,
+        pppoe_sid,
+        connection_generation,
+        active_wan_ifnames,
+        &io,
+    );
+    unsafe { close(fd) };
+    result
+}
+
+/// Pure testable Patch 749 precision flush implementation accepting an injected [`WanBindingIo`].
+pub fn flush_wan_binding_with_io(
+    wan_id: u32,
+    device: Option<&str>,
+    pppoe_sid: u16,
+    connection_generation: u64,
+    active_wan_ifnames: &[String],
+    io: &dyn WanBindingIo,
+) -> ZcamFlushResult {
     let mut result = ZcamFlushResult {
         wan_id,
         debugfs_flushed: false,
         debugfs_path: None,
         ioctl_synced: false,
+        pppoe_sid,
+        connection_generation,
         wanid_mask: 0,
+        matched: 0,
         flushed: 0,
+        degraded: false,
         message: "当前系统未提供线路加速控制".to_owned(),
     };
-    let path = resolve_path(ZTE_NPU_CTL_DEV_PATH);
-    let Ok(fd) = open_path(&path.to_string_lossy(), O_RDWR, 0) else {
+
+    if pppoe_sid == 0xffff {
+        result.degraded = true;
+        result.message = "非法 PPPoE SID 0xffff，已拒绝清理".to_owned();
         return result;
-    };
+    }
+
     let binding = device.and_then(wan_binding_device).and_then(|(base, vlan_id)| {
         let ifindex = read_trimmed(&format!("/sys/class/net/{base}/ifindex"))?
-            .parse::<u32>().ok()?;
+            .parse::<u32>()
+            .ok()?;
         (ifindex > 0 && ifindex <= i32::MAX as u32).then_some(zte_npu_wan_binding_req {
             version: ZTE_NPU_CTL_VERSION,
             flags: ZTE_NPU_WAN_BIND_F_FLUSH,
             ifindex,
             vlan_id,
+            pppoe_sid,
             ..Default::default()
         })
     });
+
     if let Some(mut req) = binding {
-        result.message = match ioctl_ptr(fd, ZTE_NPU_CTL_IOC_WAN_BINDING, &mut req) {
-            Ok(_) => {
+        result.message = match io.wan_binding(&mut req) {
+            Ok(()) => {
                 result.wanid_mask = req.wanid_mask;
+                result.matched = req.matched;
                 result.flushed = req.flushed;
-                format!("已清理 {} 条加速记录", req.flushed)
+                if req.flushed < req.matched {
+                    result.degraded = true;
+                    format!(
+                        "仅清理 {}/{} 条加速记录（已降级，等待核验）",
+                        req.flushed, req.matched
+                    )
+                } else {
+                    format!(
+                        "已清理 {} 条加速记录（gen={}, sid={}）",
+                        req.flushed, connection_generation, pppoe_sid
+                    )
+                }
             }
-            Err(e) if matches!(e.raw_os_error(), Some(zte_sys::libc_ffi::ENOTTY | zte_sys::libc_ffi::EOPNOTSUPP)) =>
-                "当前系统仅支持更新线路角色".to_owned(),
-            Err(_) => "线路加速记录未能全部清理".to_owned(),
+            Err(zte_sys::libc_ffi::ENOTTY | zte_sys::libc_ffi::EOPNOTSUPP) => {
+                "当前系统仅支持更新线路角色".to_owned()
+            }
+            Err(_) => {
+                result.wanid_mask = req.wanid_mask;
+                result.matched = req.matched;
+                result.flushed = req.flushed;
+                result.degraded = true;
+                "线路加速记录未能全部清理".to_owned()
+            }
         };
     } else {
-        result.message = "无法唯一确定线路，已跳过定向清理".to_owned();
+        result.degraded = true;
+        result.message = "无法唯一确定线路（共享绑定缺少 PPPoE SID），已跳过定向清理".to_owned();
     }
 
     let mut req = zte_npu_wan_ports_req {
@@ -753,7 +1217,6 @@ pub fn flush_wan_device(
     for name in active_wan_ifnames {
         let Some((base, _)) = wan_binding_device(name) else {
             // Do not send a partial topology which could demote a live port.
-            unsafe { close(fd) };
             return result;
         };
         if !ports.contains(&base) {
@@ -766,9 +1229,8 @@ pub fn flush_wan_device(
         }
         req.count = ports.len() as u32;
         req.wan_enable = u32::from(!ports.is_empty());
-        result.ioctl_synced = ioctl_ptr(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &mut req).is_ok();
+        result.ioctl_synced = io.sync_wan_ports(&mut req).is_ok();
     }
-    unsafe { close(fd) };
     result
 }
 

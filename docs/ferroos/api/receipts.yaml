@@ -1,0 +1,119 @@
+schema_version: "4.0.0"
+contract: receipts
+description: >-
+  Canonical 5-dimensional orthogonal receipt contract and Receipt5D control-plane
+  execution model. Guarantees strict separation of stage/health/evidence/freshness/support,
+  deterministic top-level visual precedence, and zero fake-green reporting.
+
+orthogonal_dimensions:
+  stage:
+    description: "Execution lifecycle phase (NEVER conflate with evidence)"
+    values: ["Requested", "Accepted", "Programmed", "Observed", "Proven"]
+  health:
+    description: "Operational health status"
+    values: ["Healthy", "Degraded", "Failed", "Disabled"]
+  evidence:
+    description: "Hardware/kernel proof strength (field-level minimum granularity)"
+    values: ["Direct", "Correlated", "Unknown"]
+  freshness:
+    description: "Sample timeliness relative to TTL"
+    values: ["Fresh", "Stale", "Missing"]
+  support:
+    description: "Per-board hardware/firmware maturity"
+    values: ["Supported", "Experimental", "Unsupported"]
+
+execution_receipt_5d:
+  struct_name: "Receipt5D"
+  top_status_rule: "weakest_dimension_determines_top_status"
+  fields:
+    - name: "config_saved"
+      type: "bool"
+      meaning: "Authoritative config persisted with fsync(file)+fsync(dir)"
+    - name: "runtime_applied"
+      type: "bool"
+      meaning: "Underlying OpenWrt/kernel/service execution plane applied the change"
+    - name: "hw_programmed"
+      type: "enum(true | false | not_applicable | unknown)"
+      meaning: "Hardware table/register readback confirms active programming (e.g. client-limits programmed==true)"
+    - name: "evidence_verified"
+      type: "enum(direct | correlated | unknown)"
+      meaning: "Independent hardware/kernel telemetry corroborates runtime state"
+    - name: "rollback_ready"
+      type: "bool"
+      meaning: "Confirmed HEAD/snapshot exists for deterministic recovery"
+
+visual_precedence_order:
+  description: >-
+    Unique deterministic rendering priority from GPT Section 4.4. Resolves
+    ambiguities such as (evidence=Direct AND support=Experimental) so an
+    Experimental feature is never rendered as solid green Direct.
+  order_highest_to_lowest:
+    - rank: 1
+      status: "Unsupported"
+      visual_token: "neutral-disabled"
+    - rank: 2
+      status: "Failed"
+      visual_token: "danger-red"
+    - rank: 3
+      status: "Disabled"
+      visual_token: "neutral-muted"
+    - rank: 4
+      status: "Missing_or_Unknown"
+      visual_token: "neutral-dashed-gray"
+    - rank: 5
+      status: "Stale"
+      visual_token: "amber-stale"
+    - rank: 6
+      status: "Experimental"
+      visual_token: "amber-experimental"
+    - rank: 7
+      status: "Degraded"
+      visual_token: "amber-degraded"
+    - rank: 8
+      status: "Correlated"
+      visual_token: "slate-blue"
+    - rank: 9
+      status: "Direct"
+      visual_token: "solid-green"
+
+anti_fake_green_invariants:
+  - id: "INV-01"
+    name: "hw_zero_never_100_percent_hit"
+    rule: >-
+      Hardware offload connection percentage MUST compute exclusively from
+      [HW_OFFLOAD] counts separated from software [OFFLOAD] in a single complete
+      bounded conntrack sample. When hw == 0, hardware hit rate MUST be 0% (or
+      Unknown when total == 0 or sample truncated), NEVER 100%.
+  - id: "INV-02"
+    name: "byte_offload_ratio_honest_unknown"
+    rule: >-
+      Hardware offloaded byte ratio MUST remain evidence=Unknown in early 4.0
+      until calibrated with hardware stat groups; NEVER substitute connection ratio.
+  - id: "INV-03"
+    name: "ipsec_sec_fallbacks_zero_scope"
+    rule: >-
+      Fallbacks == 0 from /sys/kernel/debug/zx279133-ipsec/stats proves zero
+      reported software fallbacks in the observed counter window only; NEVER
+      render as '100% HW end-to-end'. Display observed SEC counts, window errors,
+      software fallbacks, and CPU routing path honestly.
+  - id: "INV-04"
+    name: "fttr_link_up_not_onu_online"
+    rule: >-
+      fttr0 carrier UP MUST NEVER be rendered as sub-ONUs verified online. Follow
+      the 9-stage lifecycle (1:Disabled..9:VerifiedOnline) and tag UNI56 offload
+      Experimental until real sub-ONU loaded hardware tests pass.
+  - id: "INV-05"
+    name: "patch_749_binding_not_balance_proof"
+    rule: >-
+      Patch 749 provides hardware WAN binding evidence only; multi-WAN 70/30
+      values are scheduling weights, NOT guaranteed bandwidth ratios.
+  - id: "INV-06"
+    name: "rate_limit_set_not_hw_programmed"
+    rule: >-
+      client-limits set returning ok (e.g. ENOENT/EAGAIN deferred) does NOT equal
+      programmed==true; show explicit 5-state hardware slot lifecycle.
+  - id: "INV-07"
+    name: "replay_missing_never_filled_with_live"
+    rule: >-
+      Historical blackbox frames with unset validity bits MUST render Missing/Unknown
+      and MUST NEVER be backfilled with live telemetry values.

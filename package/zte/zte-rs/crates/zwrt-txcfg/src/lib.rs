@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! ZWRT-OS 2.0 declarative single-file config (`/etc/zwrt/config.toml`),
-//! zero-dependency TOML codec, legacy OpenWrt UCI importer, preflight validator,
-//! diff engine, intent preset compiler, and 60s `commit confirmed` rollback engine.
+//! FerroOS 4.0 / ZWRT declarative transactional configuration engine (`/etc/zwrt/config.toml`),
+//! three-class configuration authority (`Managed` / `Structured` / `External`),
+//! zero-dependency TOML codec, lossless OpenWrt UCI importer & projector, preflight validator,
+//! diff engine, intent preset compiler, WAL crash-recovery & external drift detection engine.
 
+pub mod authority;
 pub mod cli;
 pub mod diff;
+pub mod hash;
 pub mod intent;
 pub mod schema;
 pub mod toml;
@@ -12,21 +15,35 @@ pub mod tx;
 pub mod uci_import;
 pub mod validate;
 
+pub use authority::{
+    AuthorityRegistry, AuthorityViolation, DiffAuthoritySummary, DomainAuthority, DomainSpec,
+    ExternalTaskPhase, CANONICAL_UCI_DOMAINS,
+};
 pub use cli::run_cli;
 pub use diff::{diff_configs, ConfigDiff, DiffEntry, DiffKind};
+pub use hash::{sha256_file, sha256_hex, FileFingerprint, Sha256};
 pub use intent::{compile_intent, INTENT_PRESETS};
 pub use schema::{
-    FirewallConfig, FttrConfig, LanConfig, McpConfig, MeshConfig, PonConfig, PortForwardRule,
-    SandboxAppConfig, SqmConfig, StaticLease, StorageConfig, SystemConfig, WanConfig,
-    WifiRadioConfig, ZwrtConfig, DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR,
+    fsync_dir, write_bytes_atomic, write_file_atomic, ControlPlaneConfig, FirewallConfig,
+    FttrConfig, LanConfig, MeshConfig, PonConfig, PortForwardRule, SandboxAppConfig, SqmConfig,
+    StaticLease, StorageConfig, SystemConfig, WanConfig, WifiRadioConfig, ZwrtConfig,
+    DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR,
 };
 pub use toml::{flatten_toml, parse_toml, serialize_toml, TomlError, TomlTable, TomlValue};
 pub use tx::{
-    begin_confirmed, begin_confirmed_at, begin_confirmed_for_path, check_expired,
-    check_expired_at, confirm, rollback, tx_status, TransactionState, TxStatus,
-    DEFAULT_CONFIRM_TIMEOUT_SECS,
+    adopt_external_drift, begin_confirmed, begin_confirmed_at, begin_confirmed_for_path,
+    begin_tx_at, check_expired, check_expired_at, confirm, confirm_tx_at, detect_external_drift,
+    recover_incomplete_tx, recover_incomplete_tx_at, rollback, rollback_tx_at, tx_journal,
+    tx_status, DriftKind, DriftReport, DriftedFile, HeadManifest, JournalTransition,
+    ManagedFileWrite, ManagedTargetRecord, RecoveryAction, RecoveryReport, TransactionState,
+    TxError, TxJournal, TxOptions, TxPhase, TxStatus, DEFAULT_CONFIRM_TIMEOUT_SECS,
 };
-pub use uci_import::import_legacy_uci;
+pub use uci_import::{
+    import_legacy_uci, import_uci_lossless, import_uci_lossless_with_registry, ImportReport,
+    LosslessImportResult, MappedFieldRecord, NormalizedFieldRecord, PackageImportSummary,
+    PreservedFieldRecord, QuoteStyle, UciDocument, UciEntry, UciParseError, UciSectionAst,
+    UnmanagedFieldRecord,
+};
 pub use validate::{
     parse_ipv4_cidr, preflight_check, preflight_check_for_board, IssueSeverity, PreflightReport,
     ValidationIssue,
@@ -84,6 +101,7 @@ mod tests {
         let json = parsed.to_json();
         assert!(json.contains("\"hostname\":\"ZWRT-G100S\""));
         assert!(json.contains("\"mihomo\""));
+        assert!(json.contains("\"uds_socket\":\"/run/ferro/apid.sock\""));
     }
 
     #[test]
@@ -311,21 +329,35 @@ config iptv 'main'
         cand1.system.hostname = "Test-Rollback".to_string();
         let st1 = begin_confirmed_at(&dir, &active_path, &cand1, 60, 1000).unwrap();
         assert_eq!(st1.status, TxStatus::Pending);
+        assert_eq!(st1.phase, TxPhase::Applied);
         assert_eq!(st1.deadline_sec, 1060);
-        assert_eq!(ZwrtConfig::load_file(&active_path).unwrap().system.hostname, "Test-Rollback");
+        assert_eq!(
+            ZwrtConfig::load_file(&active_path).unwrap().system.hostname,
+            "Test-Rollback"
+        );
 
         let rb = rollback(&dir).unwrap();
         assert_eq!(rb.status, TxStatus::RolledBack);
-        assert_eq!(ZwrtConfig::load_file(&active_path).unwrap().system.hostname, "ZWRT-G100S");
+        assert_eq!(rb.phase, TxPhase::RolledBack);
+        assert_eq!(
+            ZwrtConfig::load_file(&active_path).unwrap().system.hostname,
+            "ZWRT-G100S"
+        );
 
         // 2. Begin confirmed + auto-expiry rollback when timer lapses
         let mut cand2 = baseline.clone();
         cand2.system.hostname = "Test-Expire".to_string();
         let _ = begin_confirmed_at(&dir, &active_path, &cand2, 60, 2000).unwrap();
         assert!(check_expired_at(&dir, 2059).unwrap().is_none());
-        let expired = check_expired_at(&dir, 2060).unwrap().expect("must expire at deadline");
+        let expired = check_expired_at(&dir, 2060)
+            .unwrap()
+            .expect("must expire at deadline");
         assert_eq!(expired.status, TxStatus::Expired);
-        assert_eq!(ZwrtConfig::load_file(&active_path).unwrap().system.hostname, "ZWRT-G100S");
+        assert_eq!(expired.phase, TxPhase::Expired);
+        assert_eq!(
+            ZwrtConfig::load_file(&active_path).unwrap().system.hostname,
+            "ZWRT-G100S"
+        );
 
         // 3. Begin confirmed + permanent confirm
         let mut cand3 = baseline.clone();
@@ -333,8 +365,12 @@ config iptv 'main'
         let _ = begin_confirmed_at(&dir, &active_path, &cand3, 60, 3000).unwrap();
         let conf = confirm(&dir).unwrap();
         assert_eq!(conf.status, TxStatus::Confirmed);
+        assert_eq!(conf.phase, TxPhase::Confirmed);
         assert!(check_expired_at(&dir, 9999).unwrap().is_none());
-        assert_eq!(ZwrtConfig::load_file(&active_path).unwrap().system.hostname, "Test-Confirmed");
+        assert_eq!(
+            ZwrtConfig::load_file(&active_path).unwrap().system.hostname,
+            "Test-Confirmed"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -425,6 +461,32 @@ config iptv 'main'
             ]),
             0
         );
+        assert_eq!(
+            run_cli(&[
+                "zwrt-cfg".into(),
+                "drift".into(),
+                "--config".into(),
+                cfg_p.to_string_lossy().into(),
+                "--state-dir".into(),
+                state_p.to_string_lossy().into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "zwrt-cfg".into(),
+                "recover".into(),
+                "--state-dir".into(),
+                state_p.to_string_lossy().into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&["zwrt-cfg".into(), "authority".into(), "--json".into()]),
+            0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -467,8 +529,8 @@ inline = { enabled = true, weight = 10, tag = 'literal # not comment' }
         let dir = make_temp_dir("tx_reject");
         let mut bad = ZwrtConfig::default();
         bad.wifi.get_mut("radio0").unwrap().width_mhz = 160; // illegal 2.4G >40MHz
-        bad.mcp.allow_writes = true;
-        bad.mcp.bearer_token = "short".to_string();
+        bad.control_plane.require_confirm_secs = 5; // too short for rollback safety
+        bad.control_plane.uds_socket = "relative/path.sock".to_string();
 
         assert!(begin_confirmed(&dir, &bad, 60).is_err());
         assert_eq!(tx_status(&dir).unwrap().status, TxStatus::Idle);
@@ -517,5 +579,712 @@ inline = { enabled = true, weight = 10, tag = 'literal # not comment' }
         let report = preflight_check(&bad);
         assert!(!report.ok);
         assert!(report.errors().iter().any(|i| i.code == "INVALID_IPV6_ULA"));
+    }
+
+    // -----------------------------------------------------------------------
+    // P0-08 New Tests: Three-Class DomainAuthority, WAL State Machine,
+    // ExternalDrift Detection, Crash Recovery, and Lossless UCI Round-Trip
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn three_class_authority_blocks_external_overwrites_and_classifies_domains() {
+        let reg = AuthorityRegistry::ferro_default();
+
+        // Class 1: Managed
+        for pkg in [
+            "network",
+            "wireless",
+            "firewall",
+            "dhcp",
+            "pon",
+            "zte_pon",
+            "dropbear",
+            "uhttpd",
+            "ferro_auth",
+            "multidial",
+            "ferro_routing",
+        ] {
+            assert_eq!(reg.classify_uci_package(pkg), DomainAuthority::Managed, "pkg={pkg}");
+            assert!(reg.authorize_uci_write(pkg).is_ok());
+        }
+        assert_eq!(reg.canonical_uci_package("zte_pon"), "pon");
+        assert_eq!(reg.classify_config_path("lan.ipaddr"), DomainAuthority::Managed);
+        assert_eq!(reg.classify_config_path("system.ssh_port"), DomainAuthority::Managed);
+        assert_eq!(reg.classify_config_path("control_plane.uds_socket"), DomainAuthority::Managed);
+
+        // Class 2: Structured
+        for pkg in [
+            "sqm-npu",
+            "zte_sqm",
+            "zte_iptv",
+            "zte_roam",
+            "usteer",
+            "zte_fttr",
+            "zte-miniolt",
+            "zwrt-olt",
+            "system",
+            "cpufreq",
+            "fstab",
+            "ksmbd",
+            "ddns",
+            "upnpd",
+            "strongswan",
+        ] {
+            assert_eq!(reg.classify_uci_package(pkg), DomainAuthority::Structured, "pkg={pkg}");
+            assert!(reg.authorize_uci_write(pkg).is_ok());
+        }
+        assert_eq!(reg.canonical_uci_package("zte_sqm"), "sqm-npu");
+        assert_eq!(reg.classify_config_path("sqm.upload_kbps"), DomainAuthority::Structured);
+        assert_eq!(reg.classify_config_path("system.hostname"), DomainAuthority::Structured);
+
+        // Class 3: External / third-party / undeclared -> strictly denied!
+        for pkg in ["mihomo", "adguardhome", "openclash", "third_party_vpn", "unknown_pkg"] {
+            assert_eq!(reg.classify_uci_package(pkg), DomainAuthority::External, "pkg={pkg}");
+            let err = reg.authorize_uci_write(pkg).unwrap_err();
+            assert_eq!(err.authority, DomainAuthority::External);
+            assert!(err.to_string().contains("forbidden"));
+        }
+        assert_eq!(reg.classify_config_path("sandbox.mihomo.enabled"), DomainAuthority::External);
+
+        // Transaction engine must reject External TOML or External UCI writes!
+        let dir = make_temp_dir("auth_reject");
+        let active = dir.join("config.toml");
+        let base = ZwrtConfig::default();
+        base.save_atomic(&active).unwrap();
+
+        let mut ext_cfg = base.clone();
+        ext_cfg.sandbox.insert("mihomo".to_string(), SandboxAppConfig::default());
+        let err = begin_tx_at(&dir, &active, &ext_cfg, &TxOptions::default(), 100).unwrap_err();
+        assert!(matches!(err, TxError::AuthorityViolation(_)));
+        assert_eq!(err.code(), "AUTHORITY_VIOLATION");
+
+        // Also reject External extra_managed_writes target!
+        let mut opts = TxOptions::default();
+        opts.extra_managed_writes.push(ManagedFileWrite {
+            package_name: "third_party_app".to_string(),
+            target_path: dir.join("third_party_app"),
+            content: "config app 'main'\n".to_string(),
+        });
+        let mut valid_cfg = base.clone();
+        valid_cfg.system.hostname = "Ferro-Auth-Test".to_string();
+        let err2 = begin_tx_at(&dir, &active, &valid_cfg, &opts, 101).unwrap_err();
+        assert!(matches!(err2, TxError::AuthorityViolation(_)));
+        assert!(!dir.join("third_party_app").exists());
+        assert_eq!(ZwrtConfig::load_file(&active).unwrap().system.hostname, "ZWRT-G100S");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_state_machine_external_drift_detection_generation_fence_and_multifile_rollback() {
+        let dir = make_temp_dir("wal_drift");
+        let active = dir.join("config.toml");
+        let net_uci = dir.join("etc_network");
+        let base = ZwrtConfig::default();
+        base.save_atomic(&active).unwrap();
+        fs::write(&net_uci, "config interface 'lan'\n\toption ipaddr '192.168.1.1'\n").unwrap();
+
+        // 1. Commit Gen 1 with managed target file & confirm
+        let mut cand1 = base.clone();
+        cand1.lan.ipaddr = "192.168.50.1".to_string();
+        cand1.lan.cidr = "192.168.50.1/24".to_string();
+        let mut opts1 = TxOptions::default();
+        opts1.extra_managed_writes.push(ManagedFileWrite {
+            package_name: "network".to_string(),
+            target_path: net_uci.clone(),
+            content: "config interface 'lan'\n\toption ipaddr '192.168.50.1'\n".to_string(),
+        });
+        let (st1, auth_sum) = begin_tx_at(&dir, &active, &cand1, &opts1, 1000).unwrap();
+        assert_eq!(st1.generation, 1);
+        assert_eq!(st1.phase, TxPhase::Applied);
+        assert!(auth_sum.requires_confirmed_tx);
+        assert_eq!(auth_sum.dominant_authority(), DomainAuthority::Managed);
+
+        // Verify WAL journal recorded full ordered phase history before confirm
+        let j1 = tx_journal(&dir).unwrap().expect("journal must exist");
+        let phases: Vec<TxPhase> = j1.history.iter().map(|h| h.phase).collect();
+        assert_eq!(
+            phases,
+            vec![
+                TxPhase::Staging,
+                TxPhase::Precheck,
+                TxPhase::Journaled,
+                TxPhase::Applied,
+            ]
+        );
+        assert_eq!(j1.candidate_sha256, sha256_file(&active).unwrap().0);
+
+        let conf1 = confirm_tx_at(&dir, 1010).unwrap();
+        assert_eq!(conf1.phase, TxPhase::Confirmed);
+        let head = HeadManifest::load(&dir).unwrap().expect("head manifest");
+        assert_eq!(head.generation, 1);
+
+        // 2. Stale generation fence must reject writer holding generation 0
+        let mut cand_stale = cand1.clone();
+        cand_stale.system.hostname = "StaleWriter".to_string();
+        let mut opts_stale = TxOptions::default();
+        opts_stale.expected_generation = Some(0);
+        let err_stale = begin_tx_at(&dir, &active, &cand_stale, &opts_stale, 1020).unwrap_err();
+        assert!(matches!(
+            err_stale,
+            TxError::StaleGeneration {
+                expected: 0,
+                actual: 1
+            }
+        ));
+
+        // 3. Simulate external second-writer modifying managed `network` UCI out-of-band!
+        fs::write(
+            &net_uci,
+            "config interface 'lan'\n\toption ipaddr '192.168.99.1'\n# edited by external script\n",
+        )
+        .unwrap();
+
+        let drift = detect_external_drift(&dir, &active, &[net_uci.clone()]).unwrap();
+        assert!(drift.has_drift);
+        assert_eq!(drift.drifted_files.len(), 1);
+        assert_eq!(drift.drifted_files[0].kind, DriftKind::Modified);
+
+        // Attempting new transaction MUST fail with explicit ExternalDrift and NOT overwrite!
+        let mut cand2 = cand1.clone();
+        cand2.system.hostname = "ShouldNotClobber".to_string();
+        let err_drift = begin_tx_at(&dir, &active, &cand2, &TxOptions::default(), 1030).unwrap_err();
+        assert!(matches!(err_drift, TxError::ExternalDrift(_)));
+        assert_eq!(err_drift.code(), "EXTERNAL_DRIFT");
+        assert!(fs::read_to_string(&net_uci).unwrap().contains("192.168.99.1"));
+
+        // 4. Re-adopt external drift explicitly, then verify multi-file apply + rollback works!
+        let adopted = adopt_external_drift(&dir, &active, &[net_uci.clone()], 1040).unwrap();
+        assert_eq!(adopted.generation, 2);
+        assert!(!detect_external_drift(&dir, &active, &[net_uci.clone()]).unwrap().has_drift);
+
+        let mut opts3 = TxOptions::default();
+        opts3.extra_managed_writes.push(ManagedFileWrite {
+            package_name: "network".to_string(),
+            target_path: net_uci.clone(),
+            content: "config interface 'lan'\n\toption ipaddr '192.168.77.1'\n".to_string(),
+        });
+        let (st3, _) = begin_tx_at(&dir, &active, &cand2, &opts3, 1050).unwrap();
+        assert_eq!(st3.generation, 3);
+        assert!(fs::read_to_string(&net_uci).unwrap().contains("192.168.77.1"));
+
+        // Tampering with active config during pending window must block confirm with ExternalDrift!
+        let saved_cand_bytes = fs::read(&active).unwrap();
+        fs::write(&active, "# tampered during pending\n").unwrap();
+        let err_conf_drift = confirm_tx_at(&dir, 1055).unwrap_err();
+        assert!(matches!(err_conf_drift, TxError::ExternalDrift(_)));
+        fs::write(&active, saved_cand_bytes).unwrap();
+
+        // Rollback must restore BOTH active config AND `network` UCI to pre-tx bytes!
+        let rb3 = rollback_tx_at(&dir, TxPhase::RolledBack, "verified multi-file rollback", 1060).unwrap();
+        assert_eq!(rb3.phase, TxPhase::RolledBack);
+        assert_eq!(ZwrtConfig::load_file(&active).unwrap().system.hostname, "ZWRT-G100S");
+        assert!(fs::read_to_string(&net_uci).unwrap().contains("192.168.99.1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_recovery_resolves_staging_journaled_expired_and_boot_unconfirmed_tx() {
+        let dir = make_temp_dir("crash_recovery");
+        let active = dir.join("config.toml");
+        let dropbear = dir.join("dropbear");
+        let base = ZwrtConfig::default();
+        base.save_atomic(&active).unwrap();
+        fs::write(&dropbear, "config dropbear\n\toption Port '22'\n").unwrap();
+
+        // Case A: Crash in `Staging` (active never modified) -> CleanedUnappliedStaging
+        let j_stage = TxJournal {
+            tx_id: "tx-crash-stage".to_string(),
+            generation: 1,
+            prev_generation: 0,
+            phase: TxPhase::Staging,
+            active_config_path: active.to_string_lossy().to_string(),
+            active_existed_before: true,
+            ..TxJournal::default()
+        };
+        j_stage.save(&dir).unwrap();
+        let rep_a = recover_incomplete_tx_at(&dir, 500, false).unwrap();
+        assert_eq!(rep_a.action, RecoveryAction::CleanedUnappliedStaging);
+        assert_eq!(rep_a.final_phase, TxPhase::Aborted);
+        assert_eq!(ZwrtConfig::load_file(&active).unwrap().system.hostname, "ZWRT-G100S");
+
+        // Case B: Crash in `Journaled` AFTER active & target were partially overwritten!
+        let mut cand = base.clone();
+        cand.system.hostname = "PartialCrashApply".to_string();
+        let mut opts = TxOptions::default();
+        opts.extra_managed_writes.push(ManagedFileWrite {
+            package_name: "dropbear".to_string(),
+            target_path: dropbear.clone(),
+            content: "config dropbear\n\toption Port '2222'\n".to_string(),
+        });
+        let _ = begin_tx_at(&dir, &active, &cand, &opts, 600).unwrap();
+        // Rewind journal phase to Journaled to simulate power loss mid-apply!
+        let mut j_mid = tx_journal(&dir).unwrap().unwrap();
+        j_mid.phase = TxPhase::Journaled;
+        j_mid.save(&dir).unwrap();
+
+        let rep_b = recover_incomplete_tx_at(&dir, 605, false).unwrap();
+        assert_eq!(rep_b.action, RecoveryAction::RolledBackFromJournaled);
+        assert_eq!(rep_b.final_phase, TxPhase::RolledBack);
+        assert_eq!(rep_b.restored_files.len(), 2);
+        assert_eq!(ZwrtConfig::load_file(&active).unwrap().system.hostname, "ZWRT-G100S");
+        assert!(fs::read_to_string(&dropbear).unwrap().contains("option Port '22'"));
+
+        // Case C: Reboot recovery (`force_rollback_on_boot=true`) while `Applied` (even before deadline)
+        let mut cand_boot = base.clone();
+        cand_boot.system.hostname = "LostPowerBeforeConfirm".to_string();
+        let _ = begin_tx_at(&dir, &active, &cand_boot, &TxOptions::default(), 700).unwrap();
+        // Non-boot check at t=710 -> StillPendingValid
+        let rep_pending = recover_incomplete_tx_at(&dir, 710, false).unwrap();
+        assert_eq!(rep_pending.action, RecoveryAction::StillPendingValid);
+        // Boot recovery at t=715 -> RolledBackUnconfirmedOnBoot!
+        let rep_boot = recover_incomplete_tx_at(&dir, 715, true).unwrap();
+        assert_eq!(rep_boot.action, RecoveryAction::RolledBackUnconfirmedOnBoot);
+        assert_eq!(rep_boot.final_phase, TxPhase::RolledBack);
+        assert_eq!(ZwrtConfig::load_file(&active).unwrap().system.hostname, "ZWRT-G100S");
+
+        // Case D: Corrupted snapshot detected via SHA-256 check instead of restoring corrupt bytes
+        let _ = begin_tx_at(&dir, &active, &cand_boot, &TxOptions::default(), 800).unwrap();
+        fs::write(dir.join("snapshot.toml"), "corrupted_snapshot_bytes").unwrap();
+        let err_corrupt = recover_incomplete_tx_at(&dir, 900, false).unwrap_err();
+        assert!(matches!(err_corrupt, TxError::IntegrityMismatch { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lossless_uci_parser_handles_escapes_comments_lists_multiline_and_anonymous_sections() {
+        let raw = r#"# Top header comment
+package demo
+
+# Anonymous device section
+config device # inline section comment
+	option name 'br-lan' # bridge name
+	option note 'don'\''t drop quotes'
+	option double_esc "say \"hello\" \\ world"
+	option multi 'line1
+line2'
+	option unquoted 1500
+	list ports 'lan2' # port 2
+	list ports 'lan3'
+	list ports 'lan4'
+
+config rule
+	option name 'Allow-Ping'
+	option proto 'icmp'
+
+config rule
+	option name 'Allow-IGMP'
+	option proto 'igmp'
+"#;
+        let doc = UciDocument::parse("demo", raw).expect("lossless parse");
+        assert_eq!(doc.sections.len(), 3);
+        assert!(doc.sections[0].is_anonymous());
+        assert_eq!(doc.sections[0].stable_id, "@device[0]");
+        assert_eq!(doc.sections[1].stable_id, "@rule[0]");
+        assert_eq!(doc.sections[2].stable_id, "@rule[1]");
+
+        assert_eq!(doc.sections[0].get("note"), Some("don't drop quotes"));
+        assert_eq!(doc.sections[0].get("double_esc"), Some("say \"hello\" \\ world"));
+        assert_eq!(doc.sections[0].get("multi"), Some("line1\nline2"));
+        assert_eq!(doc.sections[0].get("unquoted"), Some("1500"));
+        assert_eq!(doc.sections[0].get_list("ports"), vec!["lan2", "lan3", "lan4"]);
+        assert!(doc.comment_count() >= 5);
+
+        // Round-trip render -> re-parse must be 100% semantically lossless!
+        let rendered = doc.render();
+        let reparsed = UciDocument::parse("demo", &rendered).expect("reparse rendered UCI");
+        assert_eq!(doc, reparsed);
+        assert!(rendered.contains("# Top header comment"));
+        assert!(rendered.contains("# inline section comment"));
+        assert!(rendered.contains("'don'\\''t drop quotes'"));
+    }
+
+    #[test]
+    fn lossless_uci_end_to_end_roundtrip_for_real_lan_wan_pon_sqm_dhcp_firewall_ssh_system_and_external() {
+        let dir = make_temp_dir("lossless_e2e");
+
+        // 1. Real system UCI (with NTP list, syslog, ZRAM & comments)
+        fs::write(
+            dir.join("system"),
+            r#"# FerroOS system config
+config system
+	option hostname 'Ferro-G100S'
+	option timezone 'CST-8'
+	option zonename 'Asia/Shanghai'
+	option log_size '128'
+	option log_ip '192.168.10.5'
+	option zram_comp_algo 'lz4'
+
+config timeserver 'ntp'
+	option enabled '1'
+	option enable_server '1'
+	list server 'ntp.aliyun.com'
+	list server 'cn.pool.ntp.org'
+"#,
+        )
+        .unwrap();
+
+        // 2. Real dropbear SSH UCI (anonymous + second instance + auth policy)
+        fs::write(
+            dir.join("dropbear"),
+            r#"# Dropbear SSH instances
+config dropbear
+	option enable '1'
+	option PasswordAuth 'on'
+	option RootPasswordAuth 'on'
+	option RootLogin '1'
+	option Port '2222'
+	option Interface 'lan'
+	option BannerFile '/etc/banner'
+"#,
+        )
+        .unwrap();
+
+        // 3. Real network UCI (globals, bridge, bridge-vlan, lan, wan PPPoE, wan6, wan1, static route)
+        fs::write(
+            dir.join("network"),
+            r#"# Production network topology
+config globals 'globals'
+	option ula_prefix 'fd12:3456:789a::/48'
+	option packet_steering '1'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	option igmp_snooping '1'
+	list ports 'lan2'
+	list ports 'lan3'
+	list ports 'lan4'
+	list ports 'lan5'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.100.1'
+	option netmask '255.255.255.0'
+	option ip6assign '60'
+
+config interface 'wan'
+	option device 'pon.41'
+	option proto 'pppoe'
+	option username 'gz_broadband@163.gd'
+	option password 'p@ss'\''word#1'
+	option ipv6 'auto'
+	option peerdns '0'
+	list dns '223.5.5.5'
+	list dns '119.29.29.29'
+
+config interface 'wan6'
+	option device '@wan'
+	option proto 'dhcpv6'
+	option reqprefix 'auto'
+
+config interface 'wan1'
+	option device 'lan1'
+	option proto 'dhcp'
+	option metric '20'
+
+config route
+	option interface 'lan'
+	option target '10.88.0.0/16'
+	option gateway '192.168.100.254'
+"#,
+        )
+        .unwrap();
+
+        // 4. Real production `pon` UCI (NOT just legacy `zte_pon`!)
+        fs::write(
+            dir.join("pon"),
+            r#"# Production /etc/config/pon
+config pon 'main'
+	option enabled '1'
+	option device 'pon'
+	option mode 'xgpon'
+	option serial_number 'ZTEG9988AABB'
+	option loid '02012345678'
+	option operator_id 'CTC'
+	option oam_operator 'ctc'
+	option ctc_oui '111111'
+	option ge_ports '4'
+	option enh_sec_mode 'auto'
+	option enh_sec_psk 'sn_sn'
+	option olt_time '1'
+"#,
+        )
+        .unwrap();
+
+        // 5. Real production `sqm-npu` UCI (with wan_weights, elephant_mb, history_*, aql_mode)
+        fs::write(
+            dir.join("sqm-npu"),
+            r#"# Production /etc/config/sqm-npu
+config wan 'wan'
+	option enabled '1'
+	option wan_ifname 'pppoe-wan'
+	option upload '150000'
+	option download '1000000'
+	option profile 'gaming'
+	option wan_weights '245760 65536 65536 16384 16384 16384 4096 1536'
+	option strict_q0 '1'
+	option elephant_mb '24'
+	option autorate '1'
+	option autorate_reflectors '223.5.5.5 119.29.29.29'
+	option history_enabled '1'
+	option aql_mode 'auto'
+"#,
+        )
+        .unwrap();
+
+        // 6. Real DHCP UCI (dnsmasq advanced flags, lan pool + RA, static leases, custom domain)
+        fs::write(
+            dir.join("dhcp"),
+            r#"config dnsmasq
+	option domain 'ferro.lan'
+	option cachesize '4096'
+	option rebind_protection '1'
+	option boguspriv '1'
+	list server '/corp.internal/10.0.0.53'
+
+config dhcp 'lan'
+	option interface 'lan'
+	option start '100'
+	option limit '150'
+	option leasetime '12h'
+	option dhcpv6 'server'
+	option ra 'server'
+
+config host
+	option name 'nas-box'
+	option mac '00:11:22:33:44:55'
+	option ip '192.168.100.20'
+	option duid '00030001001122334455'
+"#,
+        )
+        .unwrap();
+
+        // 7. Real Firewall UCI (defaults, zones, forwarding, DNAT redirect, SNAT nat, custom ipset)
+        fs::write(
+            dir.join("firewall"),
+            r#"config defaults
+	option synflood_protect '1'
+	option flow_offloading '1'
+	option flow_offloading_hw '1'
+	option fullcone '2'
+	option drop_invalid '1'
+
+config zone
+	option name 'lan'
+	list network 'lan'
+	option input 'ACCEPT'
+	option output 'ACCEPT'
+	option forward 'ACCEPT'
+
+config zone
+	option name 'wan'
+	list network 'wan'
+	list network 'wan6'
+	option input 'DROP'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+	option masq '1'
+	option mtu_fix '1'
+
+config redirect
+	option name 'WireGuard-Home'
+	option src 'wan'
+	option dest 'lan'
+	option proto 'udp'
+	option src_dport '51820'
+	option dest_ip '192.168.100.20'
+	option dest_port '51820'
+	option target 'DNAT'
+	option reflection '1'
+
+config nat
+	option name 'Custom-SNAT'
+	option src 'wan'
+	option proto 'all'
+	option target 'SNAT'
+	option snat_ip '203.0.113.10'
+
+config ipset
+	option name 'direct_cn'
+	option match 'dst_net'
+	option timeout '3600'
+"#,
+        )
+        .unwrap();
+
+        // 8. Real FTTR (`zte_fttr` + `zwrt-olt`) & Wireless (with guest SSID + illegal 2.4G EHT80)
+        fs::write(
+            dir.join("zte_fttr"),
+            "config fttr 'global'\n\toption enabled '1'\n\toption bridge_interface 'lan'\n\toption rogue_detect '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wireless"),
+            r#"config wifi-device 'radio0'
+	option band '2g'
+	option channel '6'
+	option htmode 'EHT80'
+	option path 'platform/soc/wifi0'
+
+config wifi-iface 'default_radio0'
+	option device 'radio0'
+	option ssid 'Ferro-Main'
+	option encryption 'sae-mixed'
+	option key 'supersecret123'
+
+config wifi-iface 'guest_radio0'
+	option device 'radio0'
+	option ssid 'Ferro-Guest'
+	option isolate '1'
+"#,
+        )
+        .unwrap();
+
+        // 9. Third-party External package (MUST be classified External & NEVER overwritten!)
+        fs::write(
+            dir.join("mihomo"),
+            "# Third-party proxy package\nconfig mihomo 'config'\n\toption enabled '1'\n\toption profile 'custom.yaml'\n",
+        )
+        .unwrap();
+
+        // Execute lossless import
+        let res = import_uci_lossless(&dir).expect("lossless import");
+        assert!(res.report.is_lossless());
+        assert_eq!(res.report.dropped_undeclared_count, 0);
+        assert!(res.report.comments_preserved >= 6);
+
+        // Verify mapped typed config values
+        assert_eq!(res.config.system.hostname, "Ferro-G100S");
+        assert_eq!(res.config.system.ssh_enabled, true);
+        assert_eq!(res.config.system.ssh_port, 2222);
+        assert_eq!(res.config.lan.ipaddr, "192.168.100.1");
+        assert_eq!(res.config.lan.ipv6_ula, "fd12:3456:789a::/48");
+        assert_eq!(res.config.lan.local_domain, "ferro.lan");
+        assert_eq!(res.config.lan.static_leases[0].name, "nas-box");
+        assert_eq!(res.config.wan["wan0"].password, "p@ss'word#1");
+        assert_eq!(res.config.wan["wan0"].vlan_id, Some(41));
+        assert_eq!(res.config.pon.serial_number, "ZTEG9988AABB");
+        assert_eq!(res.config.pon.loid, "02012345678");
+        assert_eq!(res.config.sqm.upload_kbps, 150000);
+        assert_eq!(res.config.sqm.wan_ifname, "pppoe-wan");
+        assert_eq!(res.config.firewall.port_forwards[0].src_dport, 51820);
+        assert_eq!(res.config.fttr.enabled, true);
+        assert_eq!(res.config.fttr.bridge, "br-lan");
+        assert_eq!(res.config.wifi["radio0"].width_mhz, 40);
+        assert!(preflight_check(&res.config).ok);
+
+        // Verify normalization was explicitly reported (NOT silent!)
+        assert_eq!(res.report.normalized_fields.len(), 1);
+        assert_eq!(res.report.normalized_fields[0].key, "htmode");
+        assert_eq!(res.report.normalized_fields[0].raw_value, "EHT80");
+
+        // Verify unknown/advanced fields are preserved (0 dropped!)
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "pon" && p.key == "ctc_oui" && p.value == "111111"));
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "sqm-npu" && p.key == "wan_weights"));
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "dropbear" && p.key == "BannerFile"));
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "firewall" && p.section_type == "nat" && p.key == "snat_ip"));
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "firewall" && p.section_type == "ipset" && p.key == "timeout"));
+        assert!(res
+            .report
+            .preserved_fields
+            .iter()
+            .any(|p| p.package == "wireless" && p.section_id == "guest_radio0" && p.key == "ssid"));
+
+        // Verify third-party package classified as External / unmanaged
+        assert!(res
+            .report
+            .unmanaged_fields
+            .iter()
+            .any(|u| u.package == "mihomo" && u.authority == DomainAuthority::External));
+
+        // Verify JSON report structure
+        let rep_json = res.report.to_json();
+        assert!(rep_json.contains("\"lossless\":true"));
+        assert!(rep_json.contains("\"dropped_undeclared_count\":0"));
+
+        // Verify lossless round-trip projection: edit 3 managed fields, verify comments + unknown
+        // fields + list order survive verbatim AND External `mihomo` is NEVER projected!
+        let reg = AuthorityRegistry::ferro_default();
+        let mut updated = res.config.clone();
+        updated.system.hostname = "Ferro-G100S-V4".to_string();
+        updated.system.ssh_port = 2200;
+        updated.sqm.upload_kbps = 200000;
+
+        let projected = res.project_managed_uci(&updated, &reg).expect("project");
+        assert!(!projected.contains_key("mihomo"), "External package must NEVER be projected");
+        assert!(res.project_package("mihomo", &updated, &reg).is_err());
+
+        // Check system preserved comments, zonename, NTP list order
+        let sys_out = &projected["system"];
+        assert!(sys_out.contains("# FerroOS system config"));
+        assert!(sys_out.contains("option hostname 'Ferro-G100S-V4'"));
+        assert!(sys_out.contains("option zonename 'Asia/Shanghai'"));
+        assert!(sys_out.contains("list server 'ntp.aliyun.com'"));
+        assert!(sys_out.contains("list server 'cn.pool.ntp.org'"));
+
+        // Check dropbear updated Port while preserving BannerFile & PasswordAuth
+        let db_out = &projected["dropbear"];
+        assert!(db_out.contains("option Port '2200'"));
+        assert!(db_out.contains("option BannerFile '/etc/banner'"));
+        assert!(db_out.contains("option PasswordAuth 'on'"));
+
+        // Check sqm-npu updated upload while preserving wan_weights & elephant_mb
+        let sqm_out = &projected["sqm-npu"];
+        assert!(sqm_out.contains("option upload '200000'"));
+        assert!(sqm_out.contains("option wan_weights '245760 65536"));
+        assert!(sqm_out.contains("option elephant_mb '24'"));
+
+        // Check firewall preserved SNAT & IPSet sections intact
+        let fw_out = &projected["firewall"];
+        assert!(fw_out.contains("config nat"));
+        assert!(fw_out.contains("option snat_ip '203.0.113.10'"));
+        assert!(fw_out.contains("config ipset"));
+
+        // Check network preserved wan6, static route, and escaped PPPoE password
+        let net_out = &projected["network"];
+        assert!(net_out.contains("config interface 'wan6'"));
+        assert!(net_out.contains("option target '10.88.0.0/16'"));
+        assert!(net_out.contains("'p@ss'\\''word#1'"));
+
+        // Re-importing projected managed files + untouched mihomo must round-trip cleanly!
+        let rt_dir = make_temp_dir("lossless_e2e_rt");
+        for (pkg, text) in &projected {
+            fs::write(rt_dir.join(pkg), text).unwrap();
+        }
+        fs::copy(dir.join("mihomo"), rt_dir.join("mihomo")).unwrap();
+        let res2 = import_uci_lossless(&rt_dir).expect("re-import round-trip");
+        assert!(res2.report.is_lossless());
+        assert_eq!(res2.config.system.hostname, "Ferro-G100S-V4");
+        assert_eq!(res2.config.system.ssh_port, 2200);
+        assert_eq!(res2.config.sqm.upload_kbps, 200000);
+        assert_eq!(res2.config.pon.serial_number, "ZTEG9988AABB");
+        assert_eq!(res2.config.wan["wan0"].password, "p@ss'word#1");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&rt_dir);
     }
 }

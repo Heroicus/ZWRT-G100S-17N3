@@ -8,6 +8,107 @@ use crate::semver::detect_current_version;
 
 /// Required free RAM headroom above firmware image size (48 MiB for `/tmp` tmpfs + sysupgrade stage2 ramroot).
 pub const RAM_GUARD_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+/// Fixed kernel MTD partition size across supported ZX279133 boards (16 MiB).
+pub const KERNEL_PARTITION_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard FIT kernel image ceiling enforced by U-Boot / `zte-g100-image.sh` (15 MiB).
+pub const FIT_HARD_LIMIT_BYTES: u64 = 15 * 1024 * 1024;
+
+/// Physical NAND/UBI flash layout class determining firmware rollback capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashTopology {
+    /// Production three-board single-UBI layout (no separate rescue partition).
+    /// Once sysupgrade removes old `rootfs`/`rootfs_data` volumes, automatic hardware
+    /// dual-slot OS rollback is NOT physically available; recovery relies on RAM stage2
+    /// recovery shell, config rollback, or external console/transit recovery.
+    SingleUbiNoRescue,
+    /// Legacy G100S compat 3.0 layout with an explicit 16 MiB `rescue` MTD partition.
+    SingleUbiWithRescue,
+    /// Unrecognized or unsupported flash geometry.
+    Unsupported,
+}
+
+impl FlashTopology {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleUbiNoRescue => "single_ubi_no_rescue",
+            Self::SingleUbiWithRescue => "single_ubi_with_rescue",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// True ONLY when a dedicated physical rescue/rollback partition exists in `/proc/mtd`.
+    pub const fn supports_automatic_slot_rollback(self) -> bool {
+        matches!(self, Self::SingleUbiWithRescue)
+    }
+
+    pub const fn is_single_ubi(self) -> bool {
+        matches!(self, Self::SingleUbiNoRescue | Self::SingleUbiWithRescue)
+    }
+}
+
+/// Verified board + flash `compat_version` + `single-ubi` anti-brick invariant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatInvariant {
+    pub board: String,
+    pub compat_version: String,
+    pub flash_topology: FlashTopology,
+    pub kernel_partition_bytes: u64,
+    pub fit_hard_limit_bytes: u64,
+    pub supports_automatic_slot_rollback: bool,
+}
+
+/// Return true if a filename identifies a RAM transit/recovery `.itb` artifact that must NEVER
+/// enter the normal daily `-sysupgrade.bin` OTA pipeline.
+pub fn is_transit_image_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.ends_with(".itb") || lower.contains("transit")
+}
+
+/// Validate exact board identity, immutable `compat_version`, `single-ubi` topology, and
+/// separation between formal `-sysupgrade.bin` OTA images and `-transit.itb` RAM recovery images.
+pub fn validate_compat_invariant(
+    device: &DeviceInfo,
+    target_board: &str,
+    target_compat: &str,
+    artifact_filename: &str,
+) -> Result<CompatInvariant, String> {
+    if is_transit_image_filename(artifact_filename) {
+        return Err(format!(
+            "RAM transit image '{}' cannot be flashed via routine OTA; use the dedicated recovery workflow.",
+            artifact_filename
+        ));
+    }
+    let norm_target = normalize_board(target_board);
+    if device.board != norm_target {
+        return Err(format!(
+            "Board identity mismatch: device is '{}', artifact targets '{}' (even when compat_version matches, cross-board flashing is forbidden).",
+            device.board, norm_target
+        ));
+    }
+    let Some(local_compat) = device.compat_version.as_deref() else {
+        return Err("Unable to verify local MTD compat_version invariant; upgrade blocked.".to_string());
+    };
+    if local_compat != target_compat.trim() {
+        return Err(format!(
+            "Flash compat_version invariant violated: device requires '{}', artifact provides '{}'.",
+            local_compat, target_compat
+        ));
+    }
+    if device.flash_topology == FlashTopology::Unsupported {
+        return Err(format!(
+            "Unsupported flash topology on board '{}'; refusing OTA.",
+            device.board
+        ));
+    }
+    Ok(CompatInvariant {
+        board: device.board.clone(),
+        compat_version: local_compat.to_string(),
+        flash_topology: device.flash_topology,
+        kernel_partition_bytes: KERNEL_PARTITION_BYTES,
+        fit_hard_limit_bytes: FIT_HARD_LIMIT_BYTES,
+        supports_automatic_slot_rollback: device.flash_topology.supports_automatic_slot_rollback(),
+    })
+}
 
 /// Parsed entry from `/proc/mtd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +138,7 @@ pub struct DeviceInfo {
     pub board_raw: String,
     pub board_label: String,
     pub compat_version: Option<String>,
+    pub flash_topology: FlashTopology,
     pub layout_description: String,
     pub current_version: String,
     pub mem_total_bytes: u64,
@@ -294,6 +396,16 @@ pub fn evaluate_ram_guard(
     }
 }
 
+/// Classify `FlashTopology` alongside `compat_version` so callers explicitly distinguish
+/// `single-ubi` no-rescue layouts from legacy compat 3.0 rescue layouts.
+pub fn infer_flash_topology(board: &str, parts: &[MtdPartition]) -> FlashTopology {
+    match infer_compat_version(board, parts).0.as_deref() {
+        Some("1.0") | Some("2.0") => FlashTopology::SingleUbiNoRescue,
+        Some("3.0") => FlashTopology::SingleUbiWithRescue,
+        _ => FlashTopology::Unsupported,
+    }
+}
+
 /// Detect complete board, MTD `compat_version`, current version, and RAM telemetry.
 pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
     let board_raw = detect_board_raw(sysroot).unwrap_or_else(|| "unknown".to_string());
@@ -301,12 +413,18 @@ pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
     let board_label = board_display_label(&board).to_string();
 
     let mtd_path = resolve_sysroot(sysroot, "/proc/mtd");
-    let (compat_version, layout_description) = match fs::read_to_string(&mtd_path) {
+    let (compat_version, flash_topology, layout_description) = match fs::read_to_string(&mtd_path) {
         Ok(text) => {
             let parts = parse_proc_mtd(&text);
-            infer_compat_version(&board, &parts)
+            let (compat, desc) = infer_compat_version(&board, &parts);
+            let topo = infer_flash_topology(&board, &parts);
+            (compat, topo, desc)
         }
-        Err(_) => (None, "Unable to read /proc/mtd".to_string()),
+        Err(_) => (
+            None,
+            FlashTopology::Unsupported,
+            "Unable to read /proc/mtd".to_string(),
+        ),
     };
 
     let meminfo_path = resolve_sysroot(sysroot, "/proc/meminfo");
@@ -322,6 +440,7 @@ pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
         board_raw,
         board_label,
         compat_version,
+        flash_topology,
         layout_description,
         current_version,
         mem_total_bytes,

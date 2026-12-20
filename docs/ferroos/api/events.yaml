@@ -1,0 +1,98 @@
+schema_version: "4.0.0"
+contract: sse-events
+endpoint: "GET /api/v2/stream"
+specification: "WHATWG Server-Sent Events (EventSource)"
+content_type: "text/event-stream; charset=utf-8"
+
+authentication_and_lifecycle:
+  cookie_only: true
+  query_token_forbidden: true
+  session_revocation_behavior: "immediately_emit_auth_revoked_and_close_stream"
+  supports_last_event_id_resume: true
+  default_retry_ms: 2000
+  heartbeat_interval_ms: 15000
+  heartbeat_wire_format: ": heartbeat\\n\\n"
+  max_concurrent_verified_clients: 4
+  per_client_bounded_queue_depth: 64
+  slow_client_policy: "disconnect_slow_client_independently_never_block_other_clients"
+  uhttpd_proxy_flush_required: true
+
+sampling_schedule:
+  description: >-
+    Resolves GPT Section 4.3 zero-viewer conflict: unattended 1 Hz 128B blackbox
+    sampling stays active in pure RAM (0 NAND writes, <=0.5% CPU) while high-cost
+    HUD/overview/conntrack/WOE sampling scales strictly with active SSE viewers.
+  zero_viewers:
+    blackbox_128b_ring_hz: 1.0
+    event_ring_mode: "event_driven"
+    hud_push_hz: 0.0
+    overview_o1_summary_hz: 0.0
+    conntrack_bounded_scan: "disabled_or_cost_backed_off"
+    per_client_woe_hz: 0.0
+    ferro_lab: "disabled_unless_leased"
+    cpu_budget_single_core_pct_max: 0.5
+  active_viewers:
+    blackbox_128b_ring_hz: 1.0
+    hud_default_hz: 0.5
+    focused_overview_o1_summary_max_hz: 2.0
+    conntrack_bounded_scan_min_interval_s: 6
+    per_client_woe_on_demand_hz: 0.5
+    single_viewer_cpu_pct_max: 2.0
+    four_viewers_cpu_pct_max: 4.0
+
+frame_envelope:
+  required_wire_fields: ["id", "event", "data"]
+  optional_wire_fields: ["retry"]
+  data_payload_common_fields:
+    seq: {type: integer, description: "Monotonically increasing stream sequence matching SSE id"}
+    mono_ms: {type: integer, description: "CLOCK_MONOTONIC timestamp in milliseconds"}
+    config_gen: {type: integer, description: "Current confirmed HEAD generation"}
+    capability_rev: {type: string, description: "Active board capability fingerprint"}
+    evidence_state: {type: string, enum: ["Direct", "Correlated", "Unknown"]}
+    ttl_ms: {type: integer, description: "Freshness TTL after which UI must mark Stale"}
+
+events:
+  - event: "hud.delta"
+    topic: "hud"
+    cadence: "0.5 Hz when viewer connected"
+    fields: ["cpu_sirq_pct", "mem_available_kib", "hw_offload_conn_pct_or_unknown", "pon_state", "internet_up", "tx_pending"]
+
+  - event: "overview.delta"
+    topic: "overview"
+    cadence: "up to 2 Hz O(1) summary while overview focused"
+    fields: ["ports", "optical_ddm", "zcam_used", "zcam_capacity", "wan_rates_bit_s", "top_clients", "receipts"]
+
+  - event: "clients.delta"
+    topic: "clients"
+    cadence: "0.5-1 Hz while clients view focused"
+    fields: ["online_count", "offline_count", "hw_slots_used", "hw_slots_max", "deltas", "conntrack_complete"]
+
+  - event: "client.woe"
+    topic: "client_woe"
+    cadence: "0.5 Hz (2s) strictly while 1 client detail drawer is open"
+    fields: ["mac", "mlo_links", "woe_ps", "woe_drop", "tcf_status", "receipt"]
+
+  - event: "tx.state"
+    topic: "tx"
+    cadence: "event_driven + 1 Hz countdown while Pending"
+    fields: ["state", "head_gen", "pending_gen", "deadline_remaining_s", "drift_detected", "affected_domains"]
+
+  - event: "task.progress"
+    topic: "tasks"
+    cadence: "event_driven"
+    fields: ["task_id", "domain", "state", "progress_pct", "error"]
+
+  - event: "blackbox.event"
+    topic: "blackbox"
+    cadence: "event_driven"
+    fields: ["event_id", "mono_ms", "kind", "severity", "summary", "freeze_window_id"]
+
+  - event: "lab.progress"
+    topic: "lab"
+    cadence: "1 Hz only while experiment lease is active"
+    fields: ["experiment_id", "block_index", "total_blocks", "arm", "in_settling_window", "probe_connected", "verdict"]
+
+  - event: "auth.revoked"
+    topic: "system"
+    cadence: "immediate_on_logout_or_revoke"
+    fields: ["reason"]

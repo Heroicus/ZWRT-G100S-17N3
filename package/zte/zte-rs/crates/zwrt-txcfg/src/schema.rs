@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zte_hal::{BoardProfile, BOARD_G100S_17N3};
 use zte_sys::json::JsonWriter;
@@ -441,26 +442,22 @@ impl Default for MeshConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpConfig {
-    pub enabled: bool,
-    pub bind: String,
-    pub port: u16,
-    pub allow_writes: bool,
+pub struct ControlPlaneConfig {
+    pub uds_socket: String,
     pub require_confirm_secs: u64,
-    pub bearer_token: String,
-    pub allow_loopback_noauth: bool,
+    pub session_timeout_secs: u64,
+    pub enforce_origin_csrf: bool,
+    pub read_only_mode: bool,
 }
 
-impl Default for McpConfig {
+impl Default for ControlPlaneConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            bind: "127.0.0.1".to_string(),
-            port: 80,
-            allow_writes: false,
+            uds_socket: "/run/ferro/apid.sock".to_string(),
             require_confirm_secs: 60,
-            bearer_token: String::new(),
-            allow_loopback_noauth: true,
+            session_timeout_secs: 1800,
+            enforce_origin_csrf: true,
+            read_only_mode: false,
         }
     }
 }
@@ -519,7 +516,7 @@ impl Default for StorageConfig {
     }
 }
 
-/// Complete declarative configuration for ZWRT-OS 2.0.
+/// Complete declarative configuration for FerroOS 4.0 / ZWRT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZwrtConfig {
     pub system: SystemConfig,
@@ -531,7 +528,7 @@ pub struct ZwrtConfig {
     pub sqm: SqmConfig,
     pub firewall: FirewallConfig,
     pub mesh: MeshConfig,
-    pub mcp: McpConfig,
+    pub control_plane: ControlPlaneConfig,
     pub sandbox: BTreeMap<String, SandboxAppConfig>,
     pub storage: StorageConfig,
 }
@@ -585,7 +582,7 @@ impl ZwrtConfig {
             sqm: SqmConfig::default(),
             firewall: FirewallConfig::default(),
             mesh: MeshConfig::default(),
-            mcp: McpConfig::default(),
+            control_plane: ControlPlaneConfig::default(),
             sandbox: BTreeMap::new(),
             storage: StorageConfig::default(),
         }
@@ -818,24 +815,26 @@ impl ZwrtConfig {
         put_str(&mut mesh, "backhaul", &self.mesh.backhaul);
         root.insert("mesh".to_string(), TomlValue::Table(mesh));
 
-        // [mcp]
-        let mut mcp = TomlTable::new();
-        put_bool(&mut mcp, "enabled", self.mcp.enabled);
-        put_str(&mut mcp, "bind", &self.mcp.bind);
-        put_int(&mut mcp, "port", self.mcp.port as i64);
-        put_bool(&mut mcp, "allow_writes", self.mcp.allow_writes);
+        // [control_plane]
+        let mut cp = TomlTable::new();
+        put_str(&mut cp, "uds_socket", &self.control_plane.uds_socket);
         put_int(
-            &mut mcp,
+            &mut cp,
             "require_confirm_secs",
-            self.mcp.require_confirm_secs as i64,
+            self.control_plane.require_confirm_secs as i64,
         );
-        put_str(&mut mcp, "bearer_token", &self.mcp.bearer_token);
+        put_int(
+            &mut cp,
+            "session_timeout_secs",
+            self.control_plane.session_timeout_secs as i64,
+        );
         put_bool(
-            &mut mcp,
-            "allow_loopback_noauth",
-            self.mcp.allow_loopback_noauth,
+            &mut cp,
+            "enforce_origin_csrf",
+            self.control_plane.enforce_origin_csrf,
         );
-        root.insert("mcp".to_string(), TomlValue::Table(mcp));
+        put_bool(&mut cp, "read_only_mode", self.control_plane.read_only_mode);
+        root.insert("control_plane".to_string(), TomlValue::Table(cp));
 
         // [sandbox.*]
         let mut sbs = TomlTable::new();
@@ -1115,22 +1114,24 @@ impl ZwrtConfig {
             load_str(t, "backhaul", &mut cfg.mesh.backhaul);
         }
 
-        if let Some(t) = root.get("mcp").and_then(|v| v.as_table()) {
-            load_bool(t, "enabled", &mut cfg.mcp.enabled);
-            load_str(t, "bind", &mut cfg.mcp.bind);
-            load_u16(t, "port", &mut cfg.mcp.port);
-            load_bool(t, "allow_writes", &mut cfg.mcp.allow_writes);
+        if let Some(t) = root.get("control_plane").and_then(|v| v.as_table()) {
+            load_str(t, "uds_socket", &mut cfg.control_plane.uds_socket);
             load_u64(
                 t,
                 "require_confirm_secs",
-                &mut cfg.mcp.require_confirm_secs,
+                &mut cfg.control_plane.require_confirm_secs,
             );
-            load_str(t, "bearer_token", &mut cfg.mcp.bearer_token);
+            load_u64(
+                t,
+                "session_timeout_secs",
+                &mut cfg.control_plane.session_timeout_secs,
+            );
             load_bool(
                 t,
-                "allow_loopback_noauth",
-                &mut cfg.mcp.allow_loopback_noauth,
+                "enforce_origin_csrf",
+                &mut cfg.control_plane.enforce_origin_csrf,
             );
+            load_bool(t, "read_only_mode", &mut cfg.control_plane.read_only_mode);
         }
 
         if let Some(sbs) = root.get("sandbox").and_then(|v| v.as_table()) {
@@ -1188,28 +1189,57 @@ impl ZwrtConfig {
     }
 }
 
-pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Flush directory metadata to durable storage after an atomic rename or file removal.
+pub fn fsync_dir(dir: &Path) -> Result<(), String> {
+    let dir_path = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let f = fs::File::open(dir_path)
+        .map_err(|e| format!("failed to open dir '{}' for fsync: {e}", dir_path.display()))?;
+    match f.sync_all() {
+        Ok(()) => Ok(()),
+        // Some virtual filesystems do not support directory fsync (EINVAL/EROFS/EOPNOTSUPP).
+        Err(e) if matches!(e.raw_os_error(), Some(22 | 30 | 45 | 95)) => Ok(()),
+        Err(e) => Err(format!("failed to fsync dir '{}': {e}", dir_path.display())),
+    }
+}
+
+/// Atomically persist raw bytes using write -> file fsync -> rename -> parent directory fsync.
+pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
         }
     }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("zwrt"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
-        let mut f = fs::File::create(&tmp_path)
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| format!("failed to create '{}': {e}", tmp_path.display()))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write '{}': {e}", tmp_path.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to fsync '{}': {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(content) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write '{}': {e}", tmp_path.display()));
+        }
+        if let Err(e) = f.sync_all() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to fsync '{}': {e}", tmp_path.display()));
+        }
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -1218,7 +1248,15 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
             tmp_path.display(),
             path.display()
         )
-    })
+    })?;
+    if let Some(parent) = path.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+
+pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_bytes_atomic(path, content.as_bytes())
 }
 
 fn write_toml_value_json(w: &mut JsonWriter, v: &TomlValue) {

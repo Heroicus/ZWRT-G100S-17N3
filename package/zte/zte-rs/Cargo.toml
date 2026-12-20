@@ -17,6 +17,7 @@ members = [
     "crates/zwrt-olt",
     "crates/zte-agentd",
     "crates/zte-mcp",
+    "crates/ferro-apid",
     "crates/zwrt-cockpit",
     "crates/zte-ota",
     "crates/zte-sqm-helpers",

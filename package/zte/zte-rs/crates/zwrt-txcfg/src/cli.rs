@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 
 use zte_sys::libc_ffi::realtime_sec;
 
+use crate::authority::AuthorityRegistry;
 use crate::diff::diff_configs;
 use crate::intent::{compile_intent, INTENT_PRESETS};
 use crate::schema::{ZwrtConfig, DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR};
 use crate::tx::{
-    begin_confirmed_for_path, check_expired, confirm, rollback, tx_status,
-    DEFAULT_CONFIRM_TIMEOUT_SECS,
+    begin_confirmed_for_path, check_expired, confirm, detect_external_drift,
+    recover_incomplete_tx_at, rollback, tx_status, DEFAULT_CONFIRM_TIMEOUT_SECS,
 };
-use crate::uci_import::import_legacy_uci;
+use crate::uci_import::{import_legacy_uci, import_uci_lossless};
 use crate::validate::preflight_check;
 
 fn print_usage() {
@@ -26,8 +27,11 @@ fn print_usage() {
          \x20 commit      <candidate.toml> [--config <path>] [--state-dir <dir>] [--timeout <sec>] [--json]\n\
          \x20 confirm     [--state-dir <dir>] [--json]\n\
          \x20 rollback    [--state-dir <dir>] [--json]\n\
+         \x20 recover     [--state-dir <dir>] [--force-boot-rollback] [--json]\n\
+         \x20 drift       [--config <path>] [--state-dir <dir>] [--json]\n\
+         \x20 authority   [--json]\n\
          \x20 status      [--state-dir <dir>] [--check-expired] [--json]\n\
-         \x20 migrate-uci [--uci-dir <dir>] [--out <path>] [--json]\n\
+         \x20 migrate-uci [--uci-dir <dir>] [--out <path>] [--report] [--json]\n\
          \x20 intent      <preset|list> [--config <path>] [--out <path>] [--commit] [--state-dir <dir>] [--timeout <sec>] [--json]"
     );
 }
@@ -66,6 +70,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut json = false;
     let mut do_commit = false;
     let mut do_check_expired = false;
+    let mut do_report = false;
+    let mut force_boot_rollback = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1usize;
@@ -74,6 +80,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--json" => json = true,
             "--commit" => do_commit = true,
             "--check-expired" => do_check_expired = true,
+            "--report" => do_report = true,
+            "--force-boot-rollback" => force_boot_rollback = true,
             "--config" => {
                 i += 1;
                 if i >= slice.len() {
@@ -295,20 +303,94 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             0
         }
-        "migrate-uci" => {
-            let cfg = import_legacy_uci(&uci_dir);
-            if let Some(ref out) = out_path {
-                if let Err(e) = cfg.save_atomic(out) {
-                    eprintln!("zwrt-cfg: {e}");
-                    return 1;
+        "recover" => match recover_incomplete_tx_at(&state_dir, realtime_sec(), force_boot_rollback) {
+            Ok(rep) => {
+                if json {
+                    println!("{}", rep.to_json());
+                } else {
+                    println!(
+                        "RECOVER action={} prev={} final={} ({})",
+                        rep.action.as_str(),
+                        rep.previous_phase.as_str(),
+                        rep.final_phase.as_str(),
+                        rep.message
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("zwrt-cfg: {e}");
+                1
+            }
+        },
+        "drift" => match detect_external_drift(&state_dir, &config_path, &[]) {
+            Ok(rep) => {
+                if json {
+                    println!("{}", rep.to_json());
+                } else {
+                    print!("{}", rep.to_text());
+                }
+                if rep.has_drift { 3 } else { 0 }
+            }
+            Err(e) => {
+                eprintln!("zwrt-cfg: {e}");
+                1
+            }
+        },
+        "authority" => {
+            let reg = AuthorityRegistry::ferro_default();
+            if json {
+                println!("{}", reg.to_json());
+            } else {
+                for spec in crate::authority::CANONICAL_UCI_DOMAINS {
+                    println!(
+                        "{:<14} {:<11} confirm={:<5} {}",
+                        spec.canonical_name,
+                        spec.authority.as_str(),
+                        spec.requires_confirm,
+                        spec.description
+                    );
                 }
             }
-            if json {
-                println!("{}", cfg.to_json());
-            } else {
-                print!("{}", cfg.to_toml());
-            }
             0
+        }
+        "migrate-uci" => {
+            if do_report {
+                match import_uci_lossless(&uci_dir) {
+                    Ok(res) => {
+                        if let Some(ref out) = out_path {
+                            if let Err(e) = res.config.save_atomic(out) {
+                                eprintln!("zwrt-cfg: {e}");
+                                return 1;
+                            }
+                        }
+                        if json {
+                            println!("{}", res.report.to_json());
+                        } else {
+                            print!("{}", res.report.to_text());
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("zwrt-cfg: {e}");
+                        1
+                    }
+                }
+            } else {
+                let cfg = import_legacy_uci(&uci_dir);
+                if let Some(ref out) = out_path {
+                    if let Err(e) = cfg.save_atomic(out) {
+                        eprintln!("zwrt-cfg: {e}");
+                        return 1;
+                    }
+                }
+                if json {
+                    println!("{}", cfg.to_json());
+                } else {
+                    print!("{}", cfg.to_toml());
+                }
+                0
+            }
         }
         "intent" => {
             let Some(preset) = positional.first() else {
