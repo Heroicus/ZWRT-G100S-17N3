@@ -39,20 +39,13 @@ while keeping existing http://IP:port and http://[IPv6]:port backends intact:
 +++ b/main.c
 @@ -145,7 +145,7 @@ static int usage(const char *name)
  #endif
- 		"	-h directory    Specify the document root, default is '.'
-"
- 		"	-E string       Use given virtual URL as 404 error handler
-"
--		"	-F pfx=url      Proxy raw stream to http://IP:port, e.g. /apps=http://127.0.0.1:19290
-"
-+		"	-F pfx=url      Proxy raw stream to http://IP:port or unix:/path/to.sock
-"
- 		"	-b string       Use given charset for directory listings, default to UTF-8
-"
- 		"	-I string       Use given filename as index for directories, multiple allowed
-"
- 		"	-S              Do not follow symbolic links outside of the docroot
-"
+ 		"	-h directory    Specify the document root, default is '.'\n"
+ 		"	-E string       Use given virtual URL as 404 error handler\n"
+-		"	-F pfx=url      Proxy raw stream to http://IP:port, e.g. /apps=http://127.0.0.1:19290\n"
++		"	-F pfx=url      Proxy raw stream to http://IP:port or unix:/path/to.sock\n"
+ 		"	-b string       Use given charset for directory listings, default to UTF-8\n"
+ 		"	-I string       Use given filename as index for directories, multiple allowed\n"
+ 		"	-S              Do not follow symbolic links outside of the docroot\n"
 --- a/proxy_prefix.c
 +++ b/proxy_prefix.c
 @@ -24,7 +24,9 @@
