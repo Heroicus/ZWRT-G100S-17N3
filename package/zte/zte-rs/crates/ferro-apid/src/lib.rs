@@ -1030,6 +1030,14 @@ mod tests {
         assert_eq!(run_cli(&["ferro-apid".into(), "--help".into()]), 0);
         assert_eq!(run_cli(&["ferro-apid".into(), "--version".into()]), 0);
         assert_eq!(run_cli(&["ferro-apid".into(), "--check-config".into()]), 0);
+        assert_eq!(
+            run_cli(&[
+                "ferro-apid".into(),
+                "--allow-http".into(),
+                "--check-config".into()
+            ]),
+            0
+        );
         assert_eq!(run_cli(&["ferro-apid".into(), "--bogus".into()]), 2);
     }
 

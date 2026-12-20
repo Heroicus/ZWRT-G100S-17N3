@@ -1508,7 +1508,7 @@ fn print_cli_usage() {
         b"ferro-apid 4.0.0 (FerroOS deterministic control-plane API daemon)\n\
 Usage:\n\
   ferro-apid [--socket <path>] [--sysroot <dir>] [--tx-state-dir <dir>] [--tx-config <path>]\n\
-             [--shadow-file <path> | --hash-file <path>] [--check-config]\n\
+             [--shadow-file <path> | --hash-file <path>] [--allow-http] [--check-config]\n\
   ferro-apid --version | --help\n",
     );
 }
@@ -1517,6 +1517,7 @@ Usage:\n\
 pub fn run_cli(args: &[String]) -> i32 {
     let mut cfg = ApidConfig::default();
     let mut check_only = false;
+    let mut allow_http = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -1533,6 +1534,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "--check-config" => {
                 check_only = true;
+            }
+            "--allow-http" => {
+                allow_http = true;
             }
             "--socket" => {
                 i += 1;
@@ -1593,6 +1597,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     if cfg.socket_path.as_os_str().is_empty() {
         cfg.socket_path = PathBuf::from(DEFAULT_UNIX_SOCK_PATH);
     }
+    if allow_http {
+        cfg.auth.secure_cookie = false;
+    }
 
     if check_only {
         let caps = BoardCapabilities::detect(cfg.sysroot.as_deref());
@@ -1603,6 +1610,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         w.kv_str("socket_path", &cfg.socket_path.to_string_lossy());
         w.kv_str("board_id", &caps.board_id);
         w.kv_str("compatible", &caps.compatible);
+        w.kv_bool("allow_http", !cfg.auth.secure_cookie);
         w.end_obj();
         let _ = writeln!(io::stdout(), "{}", w.into_string());
         return 0;
