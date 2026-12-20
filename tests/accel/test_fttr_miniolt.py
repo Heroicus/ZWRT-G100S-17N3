@@ -48,9 +48,11 @@ class MiniOltTests(unittest.TestCase):
 
     def cc(self, sources, out_name, extra_args=(), libs=()):
         out = self.root / out_name
+        # Kernel drivers are built with -Wno-sign-compare; the extracted
+        # snippets keep that convention (ret ? ret : count).
         cmd = [os.environ.get('CC', 'cc'), '-std=gnu11', '-O2', '-Wall',
-               '-Wextra', '-Werror', *extra_args, *map(str, sources),
-               '-o', str(out), *libs]
+               '-Wextra', '-Werror', '-Wno-error=sign-compare',
+               *extra_args, *map(str, sources), '-o', str(out), *libs]
         subprocess.run(cmd, cwd=self.root, check=True, timeout=30)
         return out
 
