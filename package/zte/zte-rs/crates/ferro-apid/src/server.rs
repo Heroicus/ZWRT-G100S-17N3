@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Concurrent HTTP/1.1-over-UDS server, event-driven zero-busy-wait accept loop,
 //! Condvar-paced 1 Hz RAM-only blackbox recorder, WHATWG SSE stream broadcaster,
-//! and real workspace-backed deterministic REST router for `ferro-apid`.
+//! atomic `/run/ferro/control-plane.ready` anti-brick marker, and full OpenAPI v2
+//! deterministic REST router for `ferro-apid`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -17,6 +18,7 @@ use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec, umask};
 use zwrt_flight::{sample_unattended_o1, BlackboxEngine, UnattendedPaths};
+use zwrt_txcfg::write_file_atomic;
 
 use crate::auth::{
     has_forbidden_query_token, validate_same_origin, AuthConfig, AuthEngine, AuthError,
@@ -28,6 +30,35 @@ use crate::backend::{
     handle_traffic_limits_set, handle_tx_commit, handle_tx_confirm, handle_tx_diff,
     handle_tx_drift, handle_tx_drift_resolve, handle_tx_recover, handle_tx_rollback,
     handle_tx_status, handle_wan_flush, handle_wan_multiwan, init_hw_slot_manager, read_tx_health,
+};
+use crate::domains_net::{
+    handle_client_action, handle_client_detail, handle_client_woe, handle_clients_groups,
+    handle_clients_list, handle_clients_policy, handle_overview_connections,
+    handle_traffic_apps_get, handle_traffic_apps_override, handle_traffic_lowlat,
+    handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
+    handle_wan_interfaces_get, handle_wan_interfaces_set, handle_wan_iptv_get, handle_wan_iptv_set,
+    handle_wan_ipv6, handle_wan_pon_get, handle_wan_pon_set, handle_wan_tunnels,
+    handle_wireless_mesh_get, handle_wireless_radios_get, handle_wireless_roaming_get,
+    handle_wireless_spectrum, handle_wireless_ssids_get, handle_wireless_state_post,
+    has_pon_hardware_node,
+};
+use crate::domains_ops::{
+    handle_artifacts_export, handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
+    handle_lab_experiment_abort, handle_lab_hwdiag, handle_security_access_get,
+    handle_security_access_post, handle_security_firewall_get, handle_security_firewall_post,
+    handle_security_ipsec_get, handle_security_ipsec_post, handle_security_ipsets,
+    handle_security_nat_get, handle_security_nat_post, handle_security_nftables,
+    handle_security_pd0_reclaim, handle_security_rules_get, handle_security_rules_mut,
+    handle_security_session_revoke, handle_security_sessions_get, handle_security_wireguard_get,
+    handle_security_wireguard_post, handle_services_ddns_get, handle_services_ddns_post,
+    handle_services_dhcp_get, handle_services_dhcp_post, handle_services_dns_get,
+    handle_services_dns_post, handle_services_files, handle_services_lan, handle_services_netports,
+    handle_services_routes_get, handle_services_routes_post, handle_services_tools_get,
+    handle_services_tools_run, handle_storage_overview, handle_system_cron_get,
+    handle_system_cron_post, handle_system_general_get, handle_system_general_post,
+    handle_system_logs, handle_system_packages, handle_system_power_action,
+    handle_system_processes, handle_system_service_action, handle_system_services_get,
+    handle_task_cancel, handle_task_get, handle_tx_ledger, handle_upnp_get, handle_upnp_post,
 };
 use crate::http::{
     extract_json_string, next_request_id, read_http_request, HttpRequest, HttpResponse,
@@ -44,6 +75,7 @@ use crate::sse::{
 };
 
 pub const DEFAULT_UNIX_SOCK_PATH: &str = "/run/ferro/apid.sock";
+pub const DEFAULT_READY_MARKER_PATH: &str = "/run/ferro/control-plane.ready";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 
@@ -54,6 +86,7 @@ static UMASK_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Debug)]
 pub struct ApidConfig {
     pub socket_path: PathBuf,
+    pub ready_marker_path: Option<PathBuf>,
     pub sysroot: Option<PathBuf>,
     pub tx_state_dir: Option<PathBuf>,
     pub tx_config_path: Option<PathBuf>,
@@ -83,12 +116,29 @@ impl ApidConfig {
             resolve_in_sysroot(self.sysroot.as_deref(), zwrt_txcfg::DEFAULT_CONFIG_PATH)
         }
     }
+
+    /// Resolve the anti-brick readiness marker consumed by `g100s-boot-confirm` / `zte-ota`.
+    pub fn resolved_ready_marker_path(&self) -> PathBuf {
+        if let Some(ref p) = self.ready_marker_path {
+            return p.clone();
+        }
+        if let Some(ref root) = self.sysroot {
+            return resolve_in_sysroot(Some(root.as_path()), DEFAULT_READY_MARKER_PATH);
+        }
+        if let Some(parent) = self.socket_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join("control-plane.ready");
+            }
+        }
+        PathBuf::from(DEFAULT_READY_MARKER_PATH)
+    }
 }
 
 impl Default for ApidConfig {
     fn default() -> Self {
         Self {
             socket_path: PathBuf::from(DEFAULT_UNIX_SOCK_PATH),
+            ready_marker_path: None,
             sysroot: None,
             tx_state_dir: None,
             tx_config_path: None,
@@ -123,6 +173,73 @@ fn should_tighten_parent_dir(parent: &Path) -> bool {
     )
 }
 
+/// Build the canonical healthz JSON payload shared by `GET /api/v2/healthz` AND
+/// `/run/ferro/control-plane.ready` so `zte_ota::probe_ferro_apid_uds` and
+/// `zte_ota::probe_local_control_plane_marker` evaluate identical authoritative facts.
+fn build_healthz_payload(
+    sysroot: Option<&Path>,
+    tx_state_dir: &Path,
+    tx_config_path: &Path,
+    boot_id: &str,
+    active_sse_clients: usize,
+    blackbox_frames: usize,
+    now_ms: u64,
+) -> String {
+    let board = BoardCapabilities::detect(sysroot);
+    let (head_valid, config_gen, tx_phase) = read_tx_health(tx_state_dir, tx_config_path);
+    let lan_ready = probe_netdev_ready(sysroot, "br-lan");
+    // Anti-brick P1 #6: Ethernet-only WAN devices have NO PON DTB node and NO `pon` netdev;
+    // return `null` (not `false`) so `zte-ota::evaluate_healthz_payload` never trips RAM rescue!
+    let pon_ready = probe_pon_ready(sysroot);
+
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.kv_str("status", if head_valid { "ok" } else { "degraded" });
+    w.kv_bool("ok", head_valid);
+    w.kv_str("service", "ferro-apid");
+    w.kv_str("boot_id", boot_id);
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_bool("control_plane_ready", true);
+    w.kv_bool("head_valid", head_valid);
+    w.kv_u64("config_gen", config_gen);
+    w.kv_str("tx_phase", &tx_phase);
+    match lan_ready {
+        Some(v) => w.kv_bool("management_lan_ready", v),
+        None => w.kv_null("management_lan_ready"),
+    }
+    match pon_ready {
+        Some(v) => w.kv_bool("pon_interface_ready", v),
+        None => w.kv_null("pon_interface_ready"),
+    }
+    w.kv_u64("uptime_ms", now_ms);
+    w.kv_u64("active_sse_clients", active_sse_clients as u64);
+    w.kv_u64("blackbox_frames", blackbox_frames as u64);
+    w.end_obj();
+    w.into_string()
+}
+
+/// Inject top-level `"board_id"` and `"compatible"` into a JSON object string emitted by `zwrt-flight`
+/// so `/api/v2/blackbox/frames`, `/api/v2/flight/timeline`, and `/api/v2/blackbox/export?format=json`
+/// match `openapi.yaml#BlackboxJsonExport` strictly without modifying `zwrt-flight`.
+fn inject_board_into_json_obj(raw_json: String, board: &BoardCapabilities) -> String {
+    let trimmed = raw_json.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('{') {
+        let mut prefix = JsonWriter::with_capacity(128);
+        prefix.begin_obj();
+        prefix.kv_str("board_id", &board.board_id);
+        prefix.kv_str("compatible", &board.compatible);
+        let p = prefix.into_string(); // `{"board_id":"...","compatible":"..."` (unclosed)
+        if rest.trim_start().starts_with('}') {
+            format!("{p}}}")
+        } else {
+            format!("{p},{rest}")
+        }
+    } else {
+        raw_json
+    }
+}
+
 struct SharedState {
     cfg: ApidConfig,
     tx_state_dir: PathBuf,
@@ -140,6 +257,7 @@ struct SharedState {
 /// Running handle for a bound `ApidServer`.
 pub struct ApidHandle {
     socket_path: PathBuf,
+    ready_marker_path: PathBuf,
     shared: Arc<SharedState>,
     accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
@@ -148,6 +266,10 @@ pub struct ApidHandle {
 impl ApidHandle {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn ready_marker_path(&self) -> &Path {
+        &self.ready_marker_path
     }
 
     pub fn active_sse_clients(&self) -> usize {
@@ -178,7 +300,8 @@ impl ApidHandle {
         self.shared.blackbox.lock().unwrap().nand_writes()
     }
 
-    /// Gracefully stop the daemon, wake all SSE connections and blocking threads, and remove UDS.
+    /// Gracefully stop the daemon, wake all SSE connections and blocking threads,
+    /// and remove both the UDS socket and `/run/ferro/control-plane.ready` marker.
     pub fn stop(mut self) {
         self.shutdown_inner();
     }
@@ -187,6 +310,8 @@ impl ApidHandle {
         if self.shared.stop.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Remove readiness marker immediately so probes see shutdown cleanly
+        let _ = fs::remove_file(&self.ready_marker_path);
         // Wake Condvar-paced 1 Hz blackbox loop immediately (zero polling delay)
         {
             let (lock, cvar) = &self.shared.stop_signal;
@@ -216,8 +341,9 @@ impl Drop for ApidHandle {
 pub struct ApidServer;
 
 impl ApidServer {
-    /// Bind the Unix Domain Socket atomically under `umask(0o117)` (`0o660`, parent `0o750`)
-    /// and spawn the blocking accept loop + Condvar-paced 1 Hz blackbox sampler.
+    /// Bind the Unix Domain Socket atomically under `umask(0o117)` (`0o660`, parent `0o750`),
+    /// spawn the blocking accept loop + Condvar-paced 1 Hz blackbox sampler, and atomically
+    /// write `/run/ferro/control-plane.ready` for `g100s-boot-confirm` / `zte-ota`.
     pub fn start(cfg: ApidConfig) -> io::Result<ApidHandle> {
         if let Some(parent) = cfg.socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -236,10 +362,11 @@ impl ApidServer {
             let _ = fs::remove_file(&cfg.socket_path);
         }
 
-        // Atomic TOCTOU-free UDS bind: socket inode is born 0o660 (never world-accessible).
+        // Atomic TOCTOU-free UDS bind: `umask(0o007)` strips all world bits (`o=---`) at inode
+        // creation without clearing directory `+x` bits for concurrent threads, then tightens to 0o660.
         let listener = {
             let _guard = UMASK_LOCK.lock().unwrap();
-            let old = unsafe { umask(0o117) };
+            let old = unsafe { umask(0o007) };
             let bound = UnixListener::bind(&cfg.socket_path);
             unsafe { umask(old) };
             bound?
@@ -250,6 +377,7 @@ impl ApidServer {
 
         let tx_state_dir = cfg.resolved_tx_state_dir();
         let tx_config_path = cfg.resolved_tx_config_path();
+        let ready_marker_path = cfg.resolved_ready_marker_path();
         let sse = Arc::new(SseBus::new(cfg.max_sse_clients, cfg.sse_client_queue));
         let snapshots = SharedSnapshotCache::new(
             cfg.sysroot.clone(),
@@ -261,8 +389,8 @@ impl ApidServer {
 
         let shared = Arc::new(SharedState {
             cfg: cfg.clone(),
-            tx_state_dir,
-            tx_config_path,
+            tx_state_dir: tx_state_dir.clone(),
+            tx_config_path: tx_config_path.clone(),
             auth,
             sse,
             snapshots,
@@ -287,8 +415,32 @@ impl ApidServer {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || run_accept_loop(listener, accept_shared))?;
 
+        // 3. Anti-brick P1 #6: atomically publish `/run/ferro/control-plane.ready` after UDS bind
+        // and worker threads are live, using the exact healthz JSON payload consumed by `zte-ota`.
+        if let Some(parent) = ready_marker_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                let _ = fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o750)
+                    .create(parent);
+            }
+        }
+        let marker_payload = build_healthz_payload(
+            cfg.sysroot.as_deref(),
+            &tx_state_dir,
+            &tx_config_path,
+            &cfg.boot_id,
+            0,
+            0,
+            monotonic_ms(),
+        );
+        if write_file_atomic(&ready_marker_path, &marker_payload).is_ok() {
+            let _ = fs::set_permissions(&ready_marker_path, fs::Permissions::from_mode(0o644));
+        }
+
         Ok(ApidHandle {
             socket_path: cfg.socket_path,
+            ready_marker_path,
             shared,
             accept_thread: Some(accept_thread),
             sampler_thread: Some(sampler_thread),
@@ -325,19 +477,24 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         if active_viewers > 0 {
             let mut frame_json = JsonWriter::with_capacity(256);
             frame.write_json(&mut frame_json);
-            let mut w = JsonWriter::with_capacity(384);
-            w.begin_obj();
-            w.kv_u64("seq", shared.sse.next_event_id());
-            w.kv_u64("mono_ms", monotonic_ms());
-            w.kv_u64("config_gen", config_gen);
-            w.kv_str("capability_rev", &cap_rev_str);
-            w.kv_str("evidence_state", EvidenceLevel::Direct.as_str());
-            w.kv_u64("ttl_ms", 2000);
-            w.kv_str("kind", "frame_1hz");
-            w.kv_str("severity", "info");
-            w.kv_raw("frame", &frame_json.into_string());
-            w.end_obj();
-            shared.sse.publish("blackbox.event", w.into_string());
+            let frame_raw = frame_json.into_string();
+            let now_ms = monotonic_ms();
+            // Atomic sequence assignment: `data.seq` and SSE wire `id:` are guaranteed identical.
+            shared.sse.publish_with_id("blackbox.event", |seq| {
+                let mut w = JsonWriter::with_capacity(384);
+                w.begin_obj();
+                w.kv_u64("seq", seq);
+                w.kv_u64("mono_ms", now_ms);
+                w.kv_u64("config_gen", config_gen);
+                w.kv_str("capability_rev", &cap_rev_str);
+                w.kv_str("evidence_state", EvidenceLevel::Direct.as_str());
+                w.kv_u64("ttl_ms", 2000);
+                w.kv_str("kind", "frame_1hz");
+                w.kv_str("severity", "info");
+                w.kv_raw("frame", &frame_raw);
+                w.end_obj();
+                w.into_string()
+            });
         }
 
         stopped = lock.lock().unwrap();
@@ -495,7 +652,7 @@ fn handle_sse_stream(
         Err(_) => {
             let _ = HttpResponse::error_json_reason(
                 503,
-                "RESOURCE_GUARD_REJECTED",
+                "SSE_CAPACITY_REACHED",
                 "maximum concurrent SSE clients reached",
                 req_id,
                 "sse_capacity_reached",
@@ -569,46 +726,35 @@ fn probe_netdev_ready(sysroot: Option<&Path>, ifname: &str) -> Option<bool> {
     Some(net_dir.join(ifname).exists())
 }
 
+/// Probe PON readiness strictly on PON-capable devices; Ethernet-only WAN boards return `None`
+/// (`null`) so `zte_ota::evaluate_healthz_payload` never misclassifies missing `pon` netdev as fault.
+fn probe_pon_ready(sysroot: Option<&Path>) -> Option<bool> {
+    if !has_pon_hardware_node(sysroot) {
+        return None;
+    }
+    probe_netdev_ready(sysroot, "pon")
+}
+
 fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> HttpResponse {
     let now_sec = realtime_sec();
     let now_ms = monotonic_ms();
     let forwarded_https = req.is_forwarded_https();
     let expected_https = forwarded_https || shared.auth.config().secure_cookie;
+    let sysroot = shared.snapshots.sysroot();
 
     // 1. Unauthenticated liveness/readiness probe (consumed by P0-09 `zte-ota` ControlPlaneHealthProbe)
     if req.method == "GET" && (req.path == "/api/v2/healthz" || req.path == "/api/v2/health") {
         let bb_len = shared.blackbox.lock().unwrap().ring().len();
-        let board = BoardCapabilities::detect(shared.snapshots.sysroot());
-        let (head_valid, config_gen, tx_phase) =
-            read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
-        let lan_ready = probe_netdev_ready(shared.snapshots.sysroot(), "br-lan");
-        let pon_ready = probe_netdev_ready(shared.snapshots.sysroot(), "pon");
-
-        let mut w = JsonWriter::with_capacity(512);
-        w.begin_obj();
-        w.kv_str("status", if head_valid { "ok" } else { "degraded" });
-        w.kv_bool("ok", head_valid);
-        w.kv_str("service", "ferro-apid");
-        w.kv_str("boot_id", &shared.cfg.boot_id);
-        w.kv_str("board_id", &board.board_id);
-        w.kv_str("compatible", &board.compatible);
-        w.kv_bool("control_plane_ready", true);
-        w.kv_bool("head_valid", head_valid);
-        w.kv_u64("config_gen", config_gen);
-        w.kv_str("tx_phase", &tx_phase);
-        match lan_ready {
-            Some(v) => w.kv_bool("management_lan_ready", v),
-            None => w.kv_null("management_lan_ready"),
-        }
-        match pon_ready {
-            Some(v) => w.kv_bool("pon_interface_ready", v),
-            None => w.kv_null("pon_interface_ready"),
-        }
-        w.kv_u64("uptime_ms", now_ms);
-        w.kv_u64("active_sse_clients", shared.sse.active_clients() as u64);
-        w.kv_u64("blackbox_frames", bb_len as u64);
-        w.end_obj();
-        return HttpResponse::json(200, w.into_string());
+        let payload = build_healthz_payload(
+            sysroot,
+            &shared.tx_state_dir,
+            &shared.tx_config_path,
+            &shared.cfg.boot_id,
+            shared.sse.active_clients(),
+            bb_len,
+            now_ms,
+        );
+        return HttpResponse::json(200, payload);
     }
 
     // 2. Authentication endpoints
@@ -738,38 +884,114 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         return HttpResponse::json(200, w.into_string()).with_header("Set-Cookie", clear);
     }
 
-    // 6. Dynamic path route: POST /api/v2/clients/{mac}/action
-    if req.method == "POST" {
-        if let Some(rest) = req.path.strip_prefix("/api/v2/clients/") {
+    let board = BoardCapabilities::detect(sysroot);
+
+    // 6. Dynamic parameterized routes
+    if let Some(rest) = req.path.strip_prefix("/api/v2/clients/") {
+        if req.method == "POST" {
             if let Some(mac_seg) = rest.strip_suffix("/action") {
                 if !mac_seg.is_empty() && !mac_seg.contains('/') {
-                    let board = BoardCapabilities::detect(shared.snapshots.sysroot());
-                    return handle_traffic_limits_set(
+                    return handle_client_action(
+                        mac_seg,
                         req,
+                        &shared.tx_state_dir,
                         &shared.hw_slots,
                         &board,
-                        Some(mac_seg),
                         req_id,
                     );
+                }
+            }
+        } else if req.method == "GET" {
+            if let Some(mac_seg) = rest.strip_suffix("/detail") {
+                if !mac_seg.is_empty() && !mac_seg.contains('/') {
+                    return handle_client_detail(
+                        mac_seg,
+                        sysroot,
+                        &shared.tx_state_dir,
+                        &shared.hw_slots,
+                        &board,
+                        req_id,
+                    );
+                }
+            }
+            if let Some(mac_seg) = rest.strip_suffix("/woe") {
+                if !mac_seg.is_empty() && !mac_seg.contains('/') {
+                    return handle_client_woe(mac_seg, sysroot, &board, req_id);
                 }
             }
         }
     }
 
-    // 7. Deterministic control-plane & real workspace-crate endpoints
-    let sysroot = shared.snapshots.sysroot();
+    if req.method == "DELETE" {
+        if let Some(sid) = req.path.strip_prefix("/api/v2/security/sessions/") {
+            if !sid.is_empty() && !sid.contains('/') {
+                return handle_security_session_revoke(
+                    sid,
+                    &shared.auth,
+                    &shared.sse,
+                    &board,
+                    req_id,
+                );
+            }
+        }
+    }
+
+    if req.method == "POST" {
+        if let Some(rest) = req.path.strip_prefix("/api/v2/system/services/") {
+            if let Some((svc, action)) = rest.split_once('/') {
+                if !svc.is_empty() && !action.is_empty() && !action.contains('/') {
+                    return handle_system_service_action(svc, action, sysroot, &board, req_id);
+                }
+            }
+        }
+        if let Some(rest) = req.path.strip_prefix("/api/v2/lab/experiments/") {
+            if let Some(exp_id) = rest.strip_suffix("/abort") {
+                if !exp_id.is_empty() && !exp_id.contains('/') {
+                    return handle_lab_experiment_abort(
+                        exp_id,
+                        &shared.tx_state_dir,
+                        &board,
+                        req_id,
+                    );
+                }
+            }
+        }
+        if let Some(rest) = req.path.strip_prefix("/api/v2/tasks/") {
+            if let Some(task_id) = rest.strip_suffix("/cancel") {
+                if !task_id.is_empty() && !task_id.contains('/') {
+                    return handle_task_cancel(task_id, &shared.tx_state_dir, &board, req_id);
+                }
+            }
+        }
+    }
+
+    if req.method == "GET" {
+        if let Some(task_id) = req.path.strip_prefix("/api/v2/tasks/") {
+            if !task_id.is_empty() && !task_id.contains('/') {
+                return handle_task_get(task_id, &shared.tx_state_dir, &board, req_id);
+            }
+        }
+    }
+
+    // 7. Full OpenAPI v2 deterministic static routes
     match (req.method.as_str(), req.path.as_str()) {
+        // --- Overview & Capabilities & Blackbox/Flight ---
         ("GET", "/api/v2/overview") | ("GET", "/api/v2/xray") => {
+            let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
             let (snap, hits) = shared.snapshots.get_or_refresh();
-            HttpResponse::json(200, snap.to_json(hits, now_ms))
+            HttpResponse::json(200, snap.to_json_with_gen(hits, now_ms, config_gen))
+        }
+        ("GET", "/api/v2/overview/connections") => {
+            handle_overview_connections(req, sysroot, &board)
         }
         ("GET", "/api/v2/capabilities") => {
-            let caps = BoardCapabilities::detect(sysroot);
             let mut w = JsonWriter::with_capacity(1024);
-            caps.write_json(&mut w);
+            board.write_json(&mut w);
             HttpResponse::json(200, w.into_string())
         }
-        ("GET", "/api/v2/blackbox/frames") | ("GET", "/api/v2/flight/timeline") => {
+        ("GET", "/api/v2/blackbox/frames")
+        | ("GET", "/api/v2/flight/timeline")
+        | ("GET", "/api/v2/flight/window") => {
             let since_seq = req
                 .query_param("since_seq")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -779,20 +1001,25 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(120)
                 .min(1024);
-            let json = shared
+            let raw = shared
                 .blackbox
                 .lock()
                 .unwrap()
                 .export_json(since_seq, limit);
-            HttpResponse::json(200, json)
+            HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
         }
-        ("POST", "/api/v2/blackbox/freeze") | ("POST", "/api/v2/flight/freeze") => {
+        ("GET", "/api/v2/flight/events") => handle_flight_events(&shared.blackbox, &board),
+        ("POST", "/api/v2/blackbox/freeze")
+        | ("POST", "/api/v2/flight/freeze")
+        | ("POST", "/api/v2/flight/plan") => {
             let body_str = std::str::from_utf8(&req.body).unwrap_or("");
             let reason = extract_json_string(body_str, "reason")
                 .unwrap_or_else(|| "manual_freeze".to_string());
             let meta = shared.blackbox.lock().unwrap().trigger_freeze(&reason, 60);
             let mut w = JsonWriter::with_capacity(256);
             w.begin_obj();
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
             w.kv_u64("freeze_id", meta.freeze_id);
             w.kv_str("reason", &meta.reason);
             w.kv_u64("trigger_seq", meta.trigger_seq);
@@ -804,83 +1031,309 @@ fn dispatch_rest(req: &HttpRequest, req_id: &str, shared: &Arc<SharedState>) -> 
         }
         ("GET", "/api/v2/blackbox/export") => {
             if req.query_param("format") == Some("json") {
-                let json = shared.blackbox.lock().unwrap().export_json(0, 1024);
-                HttpResponse::json(200, json)
+                let raw = shared.blackbox.lock().unwrap().export_json(0, 1024);
+                HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
             } else {
                 let bytes = shared.blackbox.lock().unwrap().export_binary();
                 HttpResponse::binary(200, bytes)
             }
         }
-        // --- Transactional Config (`zwrt-txcfg`) ---
+
+        // --- Transactional Config & Artifacts (`zwrt-txcfg`) ---
         ("GET", "/api/v2/tx/status") => {
             handle_tx_status(&shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
         ("POST", "/api/v2/tx/diff") | ("POST", "/api/v2/tx/preview") => {
-            handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, req_id)
+            handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
         }
-        ("POST", "/api/v2/tx/commit") => {
-            let board = BoardCapabilities::detect(sysroot);
-            handle_tx_commit(
-                req,
-                &shared.tx_state_dir,
-                &shared.tx_config_path,
-                &shared.sse,
-                &board,
-                req_id,
-            )
-        }
+        ("POST", "/api/v2/tx/commit") => handle_tx_commit(
+            req,
+            &shared.tx_state_dir,
+            &shared.tx_config_path,
+            &shared.sse,
+            &board,
+            req_id,
+        ),
         ("POST", "/api/v2/tx/confirm") => {
-            let board = BoardCapabilities::detect(sysroot);
             handle_tx_confirm(&shared.tx_state_dir, &shared.sse, &board, req_id)
         }
         ("POST", "/api/v2/tx/rollback") => {
-            let board = BoardCapabilities::detect(sysroot);
             handle_tx_rollback(req, &shared.tx_state_dir, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/v2/tx/recover") => handle_tx_recover(&shared.tx_state_dir, req_id),
+        ("POST", "/api/v2/tx/recover") => handle_tx_recover(&shared.tx_state_dir, &board, req_id),
         ("GET", "/api/v2/tx/drift") => {
             handle_tx_drift(&shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
         ("POST", "/api/v2/tx/drift-resolve") => {
             handle_tx_drift_resolve(req, &shared.tx_state_dir, &shared.tx_config_path, req_id)
         }
-        // --- 32-Slot HW Rate Limits (`zte-sqm-ctl`) ---
-        ("GET", "/api/v2/traffic/limits") => handle_traffic_limits_get(&shared.hw_slots),
+        ("GET", "/api/v2/tx/ledger") | ("GET", "/api/v2/tx/import-report") => {
+            handle_tx_ledger(&shared.tx_state_dir, &shared.tx_config_path, &board)
+        }
+        ("GET", "/api/v2/artifacts/ferrofile") | ("GET", "/api/v2/system/backup") => {
+            handle_artifacts_export(false, &shared.tx_config_path, &board)
+        }
+        ("GET", "/api/v2/artifacts/ferroprofile") => {
+            handle_artifacts_export(true, &shared.tx_config_path, &board)
+        }
+        ("POST", "/api/v2/artifacts/recovery")
+        | ("POST", "/api/v2/artifacts/migrate-plan")
+        | ("POST", "/api/v2/system/backup") => {
+            handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
+        }
+
+        // --- M2 WAN (`zte-npu-ctl` + `zwrt-netd` + OpenWrt UCI) ---
+        ("GET", "/api/v2/wan/multiwan") | ("GET", "/api/v2/wan/lines") => {
+            handle_wan_multiwan(sysroot, &board)
+        }
+        ("POST", "/api/v2/wan/multiwan") => {
+            handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("POST", "/api/v2/wan/flush") | ("POST", "/api/v2/wan/multiwan/redial") => {
+            handle_wan_flush(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/wan/pon") => handle_wan_pon_get(sysroot, &shared.tx_state_dir, &board),
+        ("POST", "/api/v2/wan/pon") => {
+            handle_wan_pon_set(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wan/interfaces") => handle_wan_interfaces_get(sysroot, &board),
+        ("POST", "/api/v2/wan/interfaces") => {
+            handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wan/ipv6") => handle_wan_ipv6(sysroot, &board),
+        ("GET", "/api/v2/wan/iptv") => handle_wan_iptv_get(sysroot, &shared.tx_state_dir, &board),
+        ("POST", "/api/v2/wan/iptv") => {
+            handle_wan_iptv_set(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wan/tunnels") => handle_wan_tunnels(sysroot, &board),
+
+        // --- M3 Clients ---
+        ("GET", "/api/v2/clients") | ("GET", "/api/v2/clients/list") => {
+            handle_clients_list(sysroot, &shared.tx_state_dir, &shared.hw_slots, &board)
+        }
+        ("GET", "/api/v2/clients/policy") => handle_clients_policy(sysroot, &board),
+        ("GET", "/api/v2/clients/groups") => handle_clients_groups(sysroot, &board),
+
+        // --- M4 Traffic (32-Slot HW Rate Limits, QoS, Apps Override, Lowlat, Routing) ---
+        ("GET", "/api/v2/traffic/limits") => handle_traffic_limits_get(&shared.hw_slots, &board),
         ("POST", "/api/v2/traffic/limits") => {
-            let board = BoardCapabilities::detect(sysroot);
             handle_traffic_limits_set(req, &shared.hw_slots, &board, None, req_id)
         }
         ("DELETE", "/api/v2/traffic/limits") => {
             handle_traffic_limits_delete(req, &shared.hw_slots, req_id)
         }
-        // --- Policy Metadata Contract (`zwrt-fw`) ---
-        ("GET", "/api/v2/traffic/routing") | ("GET", "/api/v2/security/firewall") => {
+        ("GET", "/api/v2/traffic/routing") => {
             let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
-            handle_policy_metadata(gen)
+            handle_policy_metadata(gen, &board)
         }
-        // --- Multi-WAN & Patch 749 (`zte-npu-ctl` + `zwrt-netd`) ---
-        ("GET", "/api/v2/wan/multiwan") | ("GET", "/api/v2/wan/lines") => {
-            handle_wan_multiwan(sysroot)
+        ("POST", "/api/v2/traffic/routing") => {
+            handle_traffic_routing_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        ("POST", "/api/v2/wan/flush") | ("POST", "/api/v2/wan/multiwan/redial") => {
-            let board = BoardCapabilities::detect(sysroot);
-            handle_wan_flush(req, sysroot, &board, req_id)
+        ("GET", "/api/v2/traffic/qos") => {
+            handle_traffic_qos_get(sysroot, &shared.tx_state_dir, &board)
         }
-        // --- FTTR Truth Matrix & Laser Safety (`zte-npu-ctl::fttr`) ---
-        ("GET", "/api/v2/wireless/fttr") => handle_fttr_status(sysroot),
-        ("POST", "/api/v2/wireless/fttr/laser") => {
-            let board = BoardCapabilities::detect(sysroot);
-            handle_fttr_laser(sysroot, &board, req_id)
+        ("POST", "/api/v2/traffic/qos") => {
+            handle_traffic_qos_set(req, &shared.tx_state_dir, &board, req_id)
         }
-        // --- Single-UBI OTA Status & Guard (`zte-ota`) ---
+        ("GET", "/api/v2/traffic/apps") => {
+            handle_traffic_apps_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/traffic/apps/override") => {
+            handle_traffic_apps_override(req, &shared.tx_state_dir, &board, false, req_id)
+        }
+        ("DELETE", "/api/v2/traffic/apps/override") => {
+            handle_traffic_apps_override(req, &shared.tx_state_dir, &board, true, req_id)
+        }
+        ("GET", "/api/v2/traffic/lowlat") => handle_traffic_lowlat(sysroot, &board),
+
+        // --- M5 Wireless & FTTR ---
+        ("GET", "/api/v2/wireless/radios") | ("GET", "/api/v2/wireless/wifi7") => {
+            handle_wireless_radios_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/wireless/radios") | ("POST", "/api/v2/wireless/radios/reload") => {
+            handle_wireless_state_post("radios", req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wireless/ssids") => handle_wireless_ssids_get(sysroot, &board),
+        ("POST", "/api/v2/wireless/ssids") => {
+            handle_wireless_state_post("ssids", req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wireless/mesh") => handle_wireless_mesh_get(sysroot, &board),
+        ("POST", "/api/v2/wireless/mesh") => {
+            handle_wireless_state_post("mesh", req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wireless/roaming") | ("GET", "/api/v2/wireless/roam") => {
+            handle_wireless_roaming_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/wireless/roaming") => {
+            handle_wireless_state_post("roaming", req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
+        ("GET", "/api/v2/wireless/fttr") => handle_fttr_status(sysroot, &board),
+        ("POST", "/api/v2/wireless/fttr/laser") => handle_fttr_laser(sysroot, &board, req_id),
+
+        // --- M6 Security & VPN ---
+        ("GET", "/api/v2/security/firewall") => {
+            let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+            handle_security_firewall_get(sysroot, gen, &board)
+        }
+        ("POST", "/api/v2/security/firewall") => {
+            handle_security_firewall_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/security/nat") => {
+            handle_security_nat_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/security/nat") => {
+            handle_security_nat_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/security/rules") => {
+            handle_security_rules_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/security/rules") => {
+            handle_security_rules_mut(req, &shared.tx_state_dir, &board, false, req_id)
+        }
+        ("DELETE", "/api/v2/security/rules") => {
+            handle_security_rules_mut(req, &shared.tx_state_dir, &board, true, req_id)
+        }
+        ("GET", "/api/v2/security/ipsets") => handle_security_ipsets(sysroot, &board),
+        ("GET", "/api/v2/security/nftables") => {
+            let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+            handle_security_nftables(sysroot, gen, &board)
+        }
+        ("GET", "/api/v2/security/ipsec") | ("GET", "/api/v2/security/vpn") => {
+            handle_security_ipsec_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/security/ipsec") => {
+            handle_security_ipsec_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("POST", "/api/v2/security/vpn/pd0-reclaim") => {
+            handle_security_pd0_reclaim(&shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/security/wireguard") => handle_security_wireguard_get(sysroot, &board),
+        ("POST", "/api/v2/security/wireguard") => {
+            handle_security_wireguard_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/security/access") | ("GET", "/api/v2/security/ssh") => {
+            handle_security_access_get(sysroot, &shared.auth, &board)
+        }
+        ("POST", "/api/v2/security/access") | ("POST", "/api/v2/security/ssh") => {
+            handle_security_access_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/security/sessions") => handle_security_sessions_get(
+            &shared.auth,
+            now_sec,
+            session_opt.as_ref().map(|s| s.session_id.as_str()),
+            &board,
+        ),
+        ("GET", "/api/v2/security/upnp") | ("GET", "/api/v2/services/upnp") => {
+            handle_upnp_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/services/upnp") => {
+            handle_upnp_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+
+        // --- M7 Services & Storage ---
+        ("GET", "/api/v2/services/lan") => handle_services_lan(sysroot, &board),
+        ("GET", "/api/v2/services/dhcp") => {
+            handle_services_dhcp_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/services/dhcp") => {
+            handle_services_dhcp_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/dns") => {
+            handle_services_dns_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/services/dns") => {
+            handle_services_dns_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/routes") => {
+            handle_services_routes_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/services/routes") => {
+            handle_services_routes_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/devices") | ("GET", "/api/v2/services/netports") => {
+            handle_services_netports(sysroot, &board)
+        }
+        ("GET", "/api/v2/services/ddns") | ("GET", "/api/v2/services/apps") => {
+            handle_services_ddns_get(sysroot, &board)
+        }
+        ("POST", "/api/v2/services/ddns") => {
+            handle_services_ddns_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/storage")
+        | ("GET", "/api/v2/storage/disks")
+        | ("GET", "/api/v2/storage/mounts")
+        | ("GET", "/api/v2/storage/cifs")
+        | ("GET", "/api/v2/storage/smart")
+        | ("GET", "/api/v2/storage/raid") => handle_storage_overview(sysroot, &board),
+        ("POST", "/api/v2/services/storage") | ("POST", "/api/v2/storage/tasks") => {
+            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/tools") | ("GET", "/api/v2/services/ttyd") => {
+            handle_services_tools_get(sysroot, &shared.tx_state_dir, &board)
+        }
+        ("POST", "/api/v2/services/tools")
+        | ("POST", "/api/v2/services/tools/run")
+        | ("POST", "/api/v2/services/wol") => {
+            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/services/files") => handle_services_files(sysroot, &board),
+
+        // --- M8 Ferro Lab (Statistical Non-AI Experiments & HW Diagnostics) ---
+        ("GET", "/api/v2/lab/ab")
+        | ("GET", "/api/v2/lab/experiments")
+        | ("GET", "/api/v2/lab/probe")
+        | ("GET", "/api/v2/lab/verdicts") => handle_lab_ab_get(&shared.tx_state_dir, &board),
+        ("POST", "/api/v2/lab/ab") | ("POST", "/api/v2/lab/probe/report") => {
+            handle_lab_ab_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/lab/hwdiag") => {
+            handle_lab_hwdiag(sysroot, &shared.hw_slots, &shared.snapshots, &board)
+        }
+
+        // --- M9 System Maintenance & Single-UBI OTA (`zte-ota`) ---
+        ("GET", "/api/v2/system/general")
+        | ("GET", "/api/v2/system/setup")
+        | ("GET", "/api/v2/system/resources")
+        | ("GET", "/api/v2/system/maintenance") => handle_system_general_get(sysroot, &board),
+        ("POST", "/api/v2/system/general") => {
+            handle_system_general_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/system/services") => handle_system_services_get(sysroot, &board),
+        ("POST", "/api/v2/system/services") => {
+            handle_system_general_post(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/system/cron") => handle_system_cron_get(sysroot, &board),
+        ("POST", "/api/v2/system/cron") => {
+            handle_system_cron_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/v2/system/processes") => handle_system_processes(sysroot, &board),
+        ("POST", "/api/v2/system/processes") => {
+            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/system/logs") => handle_system_logs(sysroot, false, &board),
+        ("POST", "/api/v2/system/logs") => {
+            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("GET", "/api/v2/system/dmesg") => handle_system_logs(sysroot, true, &board),
+        ("GET", "/api/v2/system/packages")
+        | ("GET", "/api/v2/system/repos")
+        | ("GET", "/api/v2/system/compat")
+        | ("GET", "/api/v2/system/extensions") => handle_system_packages(sysroot, &board),
+        ("POST", "/api/v2/system/packages") => {
+            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+        }
+        ("POST", "/api/v2/system/reboot") => {
+            handle_system_power_action("reboot", req, &board, req_id)
+        }
+        ("POST", "/api/v2/system/factory-reset") => {
+            handle_system_power_action("factory-reset", req, &board, req_id)
+        }
         ("GET", "/api/v2/system/ota") | ("GET", "/api/v2/ota/status") => {
-            let board = BoardCapabilities::detect(sysroot);
             handle_ota_status(sysroot, &board)
         }
-        ("POST", "/api/v2/system/ota/apply") => {
-            let board = BoardCapabilities::detect(sysroot);
-            handle_ota_apply_guard(req, sysroot, &board, req_id)
-        }
+        ("POST", "/api/v2/system/ota/apply") => handle_ota_apply_guard(req, sysroot, &board, req_id),
+
         _ => HttpResponse::error_json(404, "NOT_FOUND", "endpoint not registered", req_id),
     }
 }

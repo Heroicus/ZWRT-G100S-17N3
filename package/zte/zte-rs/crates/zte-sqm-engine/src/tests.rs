@@ -1049,15 +1049,21 @@ fn test_zoaf_v1_legacy_and_real_oaf_db_interop() {
         assert_eq!(db.version, 2);
         assert!(db.app_count() >= 100, "expected >=100 apps, got {}", db.app_count());
         assert!(db.domain_count() >= 250, "expected >=250 domains, got {}", db.domain_count());
-        assert!(db.sig_count() >= 40, "expected >=40 sigs, got {}", db.sig_count());
+        assert!(db.sig_count() >= 20, "expected >=20 narrow QoS/protocol sigs, got {}", db.sig_count());
 
-        // Known built-in domains & ports from signatures.src
+        // Known built-in domains & narrow ports from signatures.src (Issue #25 precision)
         let m_wzry = db.lookup_domain("pvp.qq.com").expect("pvp.qq.com in real oaf.db");
         assert_eq!(m_wzry.tid, 8);
+        assert!(db.lookup_domain("val.qq.com").is_some());
         assert!(db.lookup_domain("open.feishu.cn").is_some());
         assert!(db.lookup_domain("api.bilibili.com").is_some());
-        assert!(db.match_sig(17, 50000, 10050, "", "", &[]).is_some());
+        // Narrow well-known ports remain protected (Xbox/PS UDP 3074, RTMP TCP 1935)
+        assert!(db.match_sig(17, 50000, 3074, "", "", &[]).is_some());
         assert!(db.match_sig(6, 50000, 1935, "", "", &[]).is_some());
+        // Issue #25: IoT UDP 8053/8000 and blind wide UDP 10050 MUST NOT misclassify as named games
+        assert!(db.match_sig(17, 50000, 8053, "", "", &[]).is_none());
+        assert!(db.match_sig(17, 50000, 8000, "", "", &[]).is_none());
+        assert!(db.match_sig(17, 50000, 10050, "", "", &[]).is_none());
 
         // Re-encode with Rust encode_v2() and verify semantic round-trip
         let re_encoded = db.encode_v2();

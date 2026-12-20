@@ -744,7 +744,17 @@ paths:
   /api/v2/wan/pon:
     get:
       summary: "PON status, DDM, OMCI/OAM diagnostics, and SFP Combo state"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update PON LOID/OMCI/MAC-clone parameters with flat Receipt5D"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/multiwan:
     get:
       summary: "Multi-WAN interfaces, 1-4 PPPoE multidial lines (SID/generation), health probes"
@@ -790,15 +800,41 @@ paths:
   /api/v2/wan/iptv:
     get:
       summary: "IPTV modes (ipoe_bridge/ipoe_route/ipoe_wan_only), L2 mcast offload, MSD/omcproxy status"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Apply IPTV preset or advanced parameters with flat Receipt5D"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/interfaces:
     get:
       summary: "Generic network interfaces (DHCP/static/PPPoE/VLAN/bridge) and lifecycle parameters"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update logical network interface parameters with flat Receipt5D"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wan/tunnels:
     get:
       summary: "Installed L2/L3 tunnel interfaces (GRE/GRETAP/GREv6/DS-Lite/6in4/6rd) and conditional extension status"
       responses: {"200": {description: "OK"}}
+  /api/v2/clients:
+    get:
+      summary: "Unified client panorama merging online/offline hosts, active connections, rates, and 32-slot HW rate limits"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/clients/list:
     get:
       summary: "Online/offline client panorama with rates, bounded connection counts, and execution paths"
@@ -837,8 +873,18 @@ paths:
       responses: {"200": {description: "OK"}}
   /api/v2/traffic/qos:
     get:
-      summary: "NPU TM 8 queues (Q0 highest -> Q7 lowest), strict_q0, ZOAF v2, autorate"
-      responses: {"200": {description: "OK"}}
+      summary: "NPU TM 8 queues (Q0 highest -> Q7 lowest), strict_q0, TCP congestion control (BBR/Cubic/Reno), ZOAF v2, autorate"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update NPU TM Q0-Q7 queue policy, flow control mode, or TCP congestion control"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/traffic/limits:
     get:
       summary: "32-slot hardware MAC rate-limit inventory (online/offline/programmed separated), canonical bit/s caps, and flat Receipt5D"
@@ -863,22 +909,81 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ApiError"}
         default: {$ref: "#/components/responses/ErrorResponse"}
+    delete:
+      summary: "Release an allocated hardware MAC rate-limit slot"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Slot released with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/traffic/lowlat:
     get:
       summary: "Auto-VIP, AQL (auto/gaming/throughput), CPU0/CPU1 affinity, FullCone 984, TCP congestion control (BBR)"
       responses: {"200": {description: "OK"}}
   /api/v2/traffic/apps:
     get:
-      summary: "24h RAM application traffic summary and opt-in daily archive policy"
-      responses: {"200": {description: "OK"}}
+      summary: "24h RAM application traffic ranking with protocol/domain provenance and manual override state"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/traffic/apps/override:
+    post:
+      summary: "Create or update manual application override (ignore false-positive tag, rate-limit, or block)"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Override saved with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    delete:
+      summary: "Remove a manual application override"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Override removed with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/wifi7:
     get:
       summary: "Radios, multi-role AP/STA/Mesh, in-place MLO (zte-mld0), MRU, CN 160MHz DFS, Guest Wi-Fi"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/wireless/radios:
+    get:
+      summary: "2.4G/5G radio channel, bandwidth, TX power, MLO state, and live hostapd AP-ENABLED readiness probe"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update radio settings or trigger single-radio self-heal reload"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Radio updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/wireless/ssids:
+    get:
+      summary: "Wireless SSIDs, encryption modes, guest isolation, and hidden flags"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Create or update SSID configuration"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "SSID updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/fttr:
     get:
       summary: "FTTR exclusive OLT owner state, UX3326S DDM, 9-stage ONU lifecycle, PC 11316 VID 0 matrix"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/fttr/laser:
     post:
       summary: "Optical safety laser control; emergency laser-off executes immediately bypassing Pending confirmation"
@@ -886,23 +991,80 @@ paths:
         - $ref: "#/components/parameters/CsrfToken"
       responses:
         "200": {description: "Laser state applied and verified"}
-        "409": {description: "OLT_OWNER_CONFLICT or BOARD_CAPABILITY_UNSUPPORTED (17N6)"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/roam:
     get:
       summary: "Unified zte_roam/usteer roaming policy and event log"
       responses: {"200": {description: "OK"}}
+  /api/v2/wireless/roaming:
+    get:
+      summary: "802.11r/k/v and MLO compatibility roaming policy and threshold presets (canonical Wave 3 alias of /roam)"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update 802.11r/k/v roaming preset and thresholds"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Roaming policy updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/mesh:
     get:
-      summary: "zte-meshd 1905/LLDP topology, quick sync, nodes, and advanced settings"
-      responses: {"200": {description: "OK"}}
+      summary: "zte-meshd 1905/LLDP topology, wired/wireless backhaul status, quick sync, nodes, and advanced settings"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update Mesh topology/sync settings with anti-duplicate BSS protection"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Mesh updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/wireless/spectrum:
     get:
       summary: "Wireless channel analysis and neighbor AP scan"
       responses: {"200": {description: "OK"}}
   /api/v2/security/firewall:
     get:
-      summary: "Zones, traffic rules, custom SNAT, unified flowtable admission state"
-      responses: {"200": {description: "OK"}}
+      summary: "Zones, FullCone 984 status, custom SNAT, and unified flowtable admission order audit"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update firewall zone forwarding or FullCone policy"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Firewall updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/security/rules:
+    get:
+      summary: "Custom firewall traffic rules list"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Create, edit, toggle, or reorder custom firewall traffic rules"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Rules updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    delete:
+      summary: "Delete a custom firewall traffic rule"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Rule deleted with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/security/ipsets:
     get:
       summary: "Independent IPSet/nftset user collections"
@@ -913,8 +1075,18 @@ paths:
       responses: {"200": {description: "OK"}}
   /api/v2/security/nat:
     get:
-      summary: "DNAT port forwards, DMZ, and NAT reflection rules"
-      responses: {"200": {description: "OK"}}
+      summary: "DNAT port forwards, SNAT/MASQUERADE, DMZ, and NAT reflection rules"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Create or update DNAT/SNAT rules"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "NAT rules updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/security/upnp:
     get:
       summary: "UPnP/NAT-PMP permissions and active dynamic lease table"
@@ -923,6 +1095,34 @@ paths:
     get:
       summary: "IPsec IKEv2 xfrm0 (strongSwan 15-module allowlist + BTTL SEC debugfs stats) and WireGuard peers"
       responses: {"200": {description: "OK"}}
+  /api/v2/security/ipsec:
+    get:
+      summary: "IPsec IKEv2/ESP xfrm0 tunnel status, SA counters, and BTTL SEC crypto-offload vs CPU-routing telemetry"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update IPsec xfrm0 tunnel configuration"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "IPsec updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/security/wireguard:
+    get:
+      summary: "WireGuard interfaces, peers, and key status (kernel CPU NEON ChaCha20)"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update WireGuard interface or peer configuration"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "WireGuard updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/security/vpn/pd0-reclaim:
     post:
       summary: "Reclaim/rekey IPsec SA or xfrm0 route state"
@@ -932,8 +1132,18 @@ paths:
       responses: {"202": {description: "Task created"}}
   /api/v2/security/access:
     get:
-      summary: "ACL rules, HTTPS uhttpd settings, Vault mode status, and audit logs"
-      responses: {"200": {description: "OK"}}
+      summary: "Dropbear SSH instances/authorized keys, ACL rules, uHTTPd HTTPS settings, Vault status, and audit logs"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update Dropbear SSH, authorized keys, or uHTTPd HTTPS settings"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Access settings updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/security/ssh:
     get:
       summary: "Dropbear instances and SSH authorized keys with fingerprints"
@@ -956,7 +1166,17 @@ paths:
   /api/v2/services/routes:
     get:
       summary: "Configured static/policy routes vs live kernel routing tables"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Create or update static/policy route entry"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Routes updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/services/devices:
     get:
       summary: "Bridges, physical devices, and network global parameters"
@@ -967,12 +1187,74 @@ paths:
       responses: {"200": {description: "OK"}}
   /api/v2/services/dhcp:
     get:
-      summary: "DHCPv4/v6 pools, static leases, tags, and advanced options"
-      responses: {"200": {description: "OK"}}
+      summary: "DHCPv4/v6 pools, static leases, active leases, ARP/neighbor tables, tags, and advanced options"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update DHCP pool or static lease"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "DHCP updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/services/dns:
     get:
-      summary: "DNS forwarders, Hosts/SRV/MX/CNAME, DNSSEC/rebind, health probes, 853 guard"
-      responses: {"200": {description: "OK"}}
+      summary: "DNS forwarders, Hosts/SRV/MX/CNAME, cache, DNSSEC/rebind, health probes, 853 guard"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update Dnsmasq upstream, Hosts, or cache policy"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "DNS updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/services/ddns:
+    get:
+      summary: "DDNS instances, runtime status, and recent update logs"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Create or update DDNS instance configuration"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "DDNS updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/services/upnp:
+    get:
+      summary: "UPnP/NAT-PMP active leases and ACL permissions (service-domain endpoint)"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update UPnP/NAT-PMP settings or ACL rules"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "UPnP updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/services/storage:
+    get:
+      summary: "Unified USB storage summary (disks, partitions, fstab mounts, Btrfs/SMART health, ksmbd shares, CIFS client mounts)"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update storage mount, ksmbd share, or CIFS client mount configuration"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Storage configuration updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/services/apps:
     get:
       summary: "Multi-WAN DDNS, on-demand ksmbd shares, wsdd2/avahi toggles, saved WOL hosts"
@@ -1032,6 +1314,26 @@ paths:
     get:
       summary: "Ferro Lab active lease, safety whitelist, and experiment templates"
       responses: {"200": {description: "OK"}}
+  /api/v2/lab/ab:
+    get:
+      summary: "Controlled A/B latency and throughput statistical experiment status and valid sample window"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Start or configure controlled A/B statistical experiment lease"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Experiment started with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/lab/hwdiag:
+    get:
+      summary: "NPU/WOE/TCF/ZCAM/SEC hardware counter diagnostic snapshot with honest hw=0 alert and flat Receipt5D"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/lab/experiments/{id}/abort:
     post:
       summary: "Abort active Ferro Lab experiment and immediately restore baseline A"
@@ -1058,7 +1360,31 @@ paths:
   /api/v2/system/general:
     get:
       summary: "Hostname, timezone, NTP, ZRAM, safe LEDs, CPUFreq (500-1200 MHz)"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update system general settings (capped at 1200 MHz OPP)"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "System general settings updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/system/backup:
+    get:
+      summary: "Export redacted configuration archive or inspect backup readiness"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Import/restore validated configuration archive with lossless check"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Backup import/restore completed with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/ota/status:
     get:
       summary: "OTA FlashTopology, Heyang read-only guard, dual board_id+compatible, and boot confirmation status"
@@ -1096,8 +1422,18 @@ paths:
       responses: {"200": {description: "OK"}}
   /api/v2/system/packages:
     get:
-      summary: "APK installed/available/upgradable packages and restore-user-packages status"
-      responses: {"200": {description: "OK"}}
+      summary: "APK installed/available/upgradable packages, repositories, and signing public keys"
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Install/remove/upgrade permitted APK package or manage signing key"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "202": {description: "Package task started"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/repos:
     get:
       summary: "APK repositories.d and signing public keys"
@@ -1122,15 +1458,45 @@ paths:
   /api/v2/system/cron:
     get:
       summary: "Crontab scheduled tasks"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Validate and update crontab scheduled tasks"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Crontab updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/processes:
     get:
       summary: "System process list (PID, owner, CPU, RSS)"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Send safe signal (TERM/HUP/KILL) to permitted non-critical process"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Signal delivered with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/logs:
     get:
       summary: "Syslog buffer viewer and remote syslog configuration"
-      responses: {"200": {description: "OK"}}
+      responses:
+        "200": {description: "OK"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Update syslog buffer size or remote syslog forwarding settings"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      responses:
+        "200": {description: "Syslog config updated with flat Receipt5D"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/dmesg:
     get:
       summary: "Kernel ring buffer (dmesg) viewer"

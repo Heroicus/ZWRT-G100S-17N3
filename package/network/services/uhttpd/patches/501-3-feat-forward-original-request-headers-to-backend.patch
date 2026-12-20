@@ -1,20 +1,24 @@
 From af979db97448772af0348a4b7c9ee3a2d115cc46 Mon Sep 17 00:00:00 2001
 From: jannson <jannon.wei@gmail.com>
 Date: Tue, 28 Jul 2026 03:13:31 +0000
-Subject: [PATCH 3/3] feat: forward original request headers to backend
+Subject: [PATCH 3/3] feat: forward authoritative request headers to backend
+
+Always overwrite client-supplied X-Forwarded-Proto, X-Forwarded-Host, and
+X-Forwarded-Port from uhttpd's authoritative TLS state (cl->tls) and Host
+header so LAN/WAN clients cannot spoof HTTPS or Host origin downstream.
 
 ---
- proxy_prefix.c | 285 ++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 270 insertions(+), 15 deletions(-)
+ proxy_prefix.c | 287 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 272 insertions(+), 15 deletions(-)
 
 --- a/proxy_prefix.c
 +++ b/proxy_prefix.c
-@@ -141,6 +141,17 @@ static void proxy_maybe_close_after_upst
+@@ -141,7 +141,18 @@
  static int proxy_connect_backend(struct client *cl);
  static void proxy_drain_client(struct client *cl);
  static void proxy_forward_upstream(struct dispatch_proxy *p);
 +static bool proxy_parse_port(const char *str, unsigned int *port);
-+
+ 
 +struct proxy_forwarded_state {
 +	const char *host;
 +	size_t host_len;
@@ -24,13 +28,16 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
 +	bool has_port;
 +	bool has_for;
 +};
- 
++
  static void proxy_shutdown_upstream_write(struct dispatch_proxy *p)
  {
-@@ -237,6 +248,203 @@ static bool proxy_header_value_has_token
- 	return false;
- }
+ 	if (!p->upstream_open || p->upstream_write_shutdown || p->initial)
+@@ -235,6 +246,199 @@
+ 	}
  
+ 	return false;
++}
++
 +static bool proxy_parse_port_n(const char *str, size_t len, unsigned int *port)
 +{
 +	char buf[6];
@@ -104,14 +111,10 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
 +		}
 +
 +		name_len = colon - line;
-+		if (proxy_header_name_eq(line, name_len, "X-Forwarded-Proto"))
-+			state->has_proto = true;
-+		else if (proxy_header_name_eq(line, name_len, "X-Forwarded-Host"))
-+			state->has_host = true;
-+		else if (proxy_header_name_eq(line, name_len, "X-Forwarded-Port"))
-+			state->has_port = true;
-+		else if (trusted_peer &&
-+			 proxy_header_name_eq(line, name_len, "X-Forwarded-For"))
++		/* Always overwrite client-supplied X-Forwarded-Proto/Host/Port from
++		 * authoritative uhttpd TLS state and Host header to prevent spoofing. */
++		if (trusted_peer &&
++		    proxy_header_name_eq(line, name_len, "X-Forwarded-For"))
 +			state->has_for = true;
 +
 +		if (!proxy_header_name_eq(line, name_len, "Host")) {
@@ -226,18 +229,16 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
 +	*out = 0;
 +	*len = needed;
 +	return headers;
-+}
-+
+ }
+ 
  static bool proxy_request_is_websocket(const char *buf, int header_end)
- {
- 	const char *headers_end = buf + header_end - 2;
-@@ -286,26 +494,55 @@ static bool proxy_request_is_websocket(c
+@@ -286,26 +490,55 @@
  	return has_connection_upgrade && has_upgrade_websocket;
  }
  
 -static bool proxy_rewrite_connection_close(struct client *cl, int header_end)
 +static bool is_trusted_peer(struct uh_addr *addr)
-+{
+ {
 +	uint32_t a;
 +
 +	if (addr->family != AF_INET)
@@ -253,7 +254,7 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
 +}
 +
 +static bool proxy_rewrite_request_headers(struct client *cl, int header_end)
- {
++{
  	static const char close_header[] = "Connection: close\r\n";
  	struct dispatch_proxy *p = &cl->dispatch.proxy;
  	const char *headers_end = p->initial + header_end - 2;
@@ -261,15 +262,14 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
  	const char *colon;
 -	char *rewritten, *out;
 -	size_t line_len, name_len, body_len;
--
--	if (proxy_request_is_websocket(p->initial, header_end))
--		return true;
 +	char *rewritten, *out, *forwarded_headers;
 +	size_t line_len, name_len, body_len, forwarded_len;
 +	bool is_websocket;
 +	bool trusted_peer;
 +	bool skip;
-+
+ 
+-	if (proxy_request_is_websocket(p->initial, header_end))
+-		return true;
 +	is_websocket = proxy_request_is_websocket(p->initial, header_end);
 +	trusted_peer = is_trusted_peer(&cl->peer_addr);
 +	forwarded_headers = proxy_build_forwarded_headers(cl, p->initial,
@@ -296,7 +296,7 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
  
  	out = rewritten;
  	memcpy(out, p->initial, line_end + 2 - p->initial);
-@@ -316,16 +553,27 @@ static bool proxy_rewrite_connection_clo
+@@ -316,16 +549,32 @@
  		line_end = memmem(line, headers_end - line, "\r\n", 2);
  		if (!line_end) {
  			free(rewritten);
@@ -308,26 +308,31 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
  		colon = memchr(line, ':', line_len);
  		name_len = colon ? (size_t)(colon - line) : 0;
 +		skip = false;
-+
+ 
+-		if (!colon ||
+-		    (!proxy_header_name_eq(line, name_len, "Connection") &&
+-		     !proxy_header_name_eq(line, name_len, "Proxy-Connection"))) {
 +		if (colon) {
 +			if (!is_websocket &&
 +			    (proxy_header_name_eq(line, name_len, "Connection") ||
 +			     proxy_header_name_eq(line, name_len, "Proxy-Connection")))
 +				skip = true;
 +
++			if (proxy_header_name_eq(line, name_len, "X-Forwarded-Proto") ||
++			    proxy_header_name_eq(line, name_len, "X-Forwarded-Host") ||
++			    proxy_header_name_eq(line, name_len, "X-Forwarded-Port"))
++				skip = true;
++
 +			if (!trusted_peer &&
 +			    proxy_header_name_eq(line, name_len, "X-Forwarded-For"))
 +				skip = true;
 +		}
- 
--		if (!colon ||
--		    (!proxy_header_name_eq(line, name_len, "Connection") &&
--		     !proxy_header_name_eq(line, name_len, "Proxy-Connection"))) {
++
 +		if (!skip) {
  			memcpy(out, line, line_end + 2 - line);
  			out += line_end + 2 - line;
  		}
-@@ -333,8 +581,15 @@ static bool proxy_rewrite_connection_clo
+@@ -333,8 +582,15 @@
  		line = line_end + 2;
  	}
  
@@ -345,7 +350,7 @@ Subject: [PATCH 3/3] feat: forward original request headers to backend
  	memcpy(out, "\r\n", 2);
  	out += 2;
  
-@@ -390,7 +645,7 @@ static bool proxy_append_initial(struct
+@@ -390,7 +646,7 @@
  	p->header_complete = true;
  	ustream_set_read_blocked(cl->us, true);
  

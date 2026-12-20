@@ -8,35 +8,31 @@ domain nvidiagrid.net q1 云游戏串流
 domain xboxlive.com game 主机联机服务
 domain playstation.net game 主机联机服务
 domain nintendo.net game 主机联机服务
-sig tactical_a udp 0 10151-10400 - game - - # 手游竞技对战
-sig tactical_b udp 0 17000-17500 - game - - # 手游竞技对战
-sig moba_pc_udp udp 0 5000-5500 - game - - # 英雄联盟
-sig arena_udp udp 0 37000-37025 - game - - # 端游射击联机
 sig console_dst udp 0 3074 - game - - # 主机联机服务
 sig console_src udp 3074 1024-65535 - game - - # 主机联机服务
 sig cloud_game udp 0 47998-48010 - q1 - - # 云游戏串流
-5001 英雄联盟手游:[udp;;16000-16284,16286-16383,16403-16999;;;][tcp;;2099;;;][;;;lolm.qq.com,riotgames.com;;]
-5002 王者荣耀:[udp;;10000-10150;;;][;;;pvp.qq.com,sgame.qq.com,yxzj.qq.com;;]
-5003 和平精英:[udp;;17501-18200,20000-20100;;;][tcp;;17500;;;][;;;gp.qq.com,pubgmobile.com;;]
+5001 英雄联盟手游:[tcp;;2099;;;][;;;lolm.qq.com,lol.qq.com,riotgames.com,pvp.net;;]
+5002 王者荣耀:[;;;pvp.qq.com,sgame.qq.com,yxzj.qq.com;;]
+5003 和平精英:[tcp;;17500;;;][;;;gp.qq.com,pubgmobile.com,igamecj.com;;]
 5004 三角洲行动:[;;;df.qq.com,deltaforce.qq.com;;]
 5005 暗区突围:[;;;aqtw.qq.com,arenabreakout.com;;]
 5006 金铲铲之战:[;;;jcc.qq.com;;]
 5007 使命召唤手游:[;;;codm.qq.com;;]
 5008 穿越火线:[;;;cfm.qq.com,cf.qq.com;;]
-5009 腾讯竞技对战:[udp;;10401-11000,12000-12500,13000-13999;;;]
-5010 永劫无间:[udp;;26000-26999;;;][;;;narakatheblade.com,yjwujian.cn;;]
+5009 腾讯竞技对战:[;;;wegame.com.cn,game.qq.com,gcloudsdk.com,tgpa.qq.com;;]
+5010 永劫无间:[;;;narakatheblade.com,yjwujian.cn;;]
 5011 蛋仔派对:[;;;party.163.com;;]
 5012 第五人格:[;;;id5.163.com;;]
 5013 燕云十六声:[;;;yysls.cn;;]
-5014 原神:[udp;;22101-22110;;;][;;;yuanshen.com,genshin.hoyoverse.com;;]
-5015 崩坏星穹铁道:[udp;;23301-23310;;;][;;;sr.mihoyo.com,hsr.hoyoverse.com;;]
-5016 绝区零:[udp;;24000-24100;;;][;;;zzz.mihoyo.com,zenless.hoyoverse.com;;]
+5014 原神:[;;;yuanshen.com,genshin.hoyoverse.com,hoyoverse.com;;]
+5015 崩坏星穹铁道:[;;;sr.mihoyo.com,hsr.hoyoverse.com;;]
+5016 绝区零:[;;;zzz.mihoyo.com,zenless.hoyoverse.com;;]
 5017 鸣潮:[;;;mc.kurogames.com,wutheringwaves.kurogames.com;;]
-5018 无畏契约:[udp;;7000-8181;;;][;;;val.qq.com,playvalorant.com;;]
-5019 Apex英雄:[udp;;3659,9960-9969,37026-37100;;;][;;;ea.com,respawn.com;;]
-5020 暴雪战网:[udp;;1119,3724,6112-6120,27000-27014,27061-27100;;;][;;;battlenet.com.cn,battle.net,blizzard.com;;]
-5021 Steam游戏:[udp;;4379-4380,27015-27060;;;][;;;steampowered.com,steamcommunity.com,steamgames.com;;]
-5022 国际竞技联机:[udp;;9000-9100,19132-19133,28960;;;][tcp;;25565;;;][;;;roblox.com,epicgames.com,minecraft.net;;]
+5018 无畏契约:[;;;val.qq.com,playvalorant.com,valorant.riotgames.com;;]
+5019 Apex英雄:[;;;ea.com,respawn.com,apexlegends.com;;]
+5020 暴雪战网:[tcp;;1119,3724;;;][;;;battlenet.com.cn,battle.net,blizzard.com;;]
+5021 Steam游戏:[udp;;4379-4380;;;][;;;steampowered.com,steamcommunity.com,steamgames.com,steamstatic.com;;]
+5022 国际竞技联机:[udp;;19132-19133;;;][tcp;;25565;;;][;;;roblox.com,epicgames.com,minecraft.net;;]
 
 #class 实时通话 @q0
 5091 Apple通话:[udp;;16384-16402;;;][;;;facetime.apple.com;;]
@@ -117,7 +113,7 @@ domain bing.com q3 必应搜索
 5512 携程:[;;;ctrip.com,c-ctrip.com;;]
 5513 滴滴出行:[;;;didiglobal.com,didichuxing.com,xiaojukeji.com;;]
 5514 Apple服务:[;;;apple.com,mzstatic.com,aaplimg.com,push.apple.com;;]
-5515 小米服务:[;;;mi.com,miui.com,xiaomi.com,xiaomi.net;;]
+5515 小米服务:[;;;mi.com,miui.com,xiaomi.com,xiaomi.net,io.mi.com,mi-img.com,aqara.com,viomi.com.cn;;]
 5516 Reddit:[;;;reddit.com,redd.it,redditstatic.com;;]
 5517 今日头条:[;;;toutiao.com,toutiaoimg.com,toutiaocdn.com;;]
 5518 闲鱼:[;;;goofish.com,2.taobao.com;;]

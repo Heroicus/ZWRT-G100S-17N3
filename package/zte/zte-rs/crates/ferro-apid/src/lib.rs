@@ -15,6 +15,8 @@
 pub mod auth;
 pub mod backend;
 pub mod crypto;
+pub mod domains_net;
+pub mod domains_ops;
 pub mod http;
 pub mod receipt;
 pub mod server;
@@ -39,7 +41,9 @@ pub use receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
     TopStatus,
 };
-pub use server::{ApidConfig, ApidHandle, ApidServer, DEFAULT_UNIX_SOCK_PATH};
+pub use server::{
+    ApidConfig, ApidHandle, ApidServer, DEFAULT_READY_MARKER_PATH, DEFAULT_UNIX_SOCK_PATH,
+};
 pub use snapshot::{
     scan_conntrack_bounded, BoardCapabilities, ConntrackScan, SharedSnapshotCache, TruthSnapshot,
     DEFAULT_CONNTRACK_SCAN_CAP, DEFAULT_SNAPSHOT_TTL_MS, MAX_HW_RATE_SLOTS,
@@ -441,6 +445,7 @@ mod tests {
 
         let cfg = ApidConfig {
             socket_path: sock.clone(),
+            ready_marker_path: None,
             sysroot: Some(sysroot.clone()),
             tx_state_dir: None,
             tx_config_path: None,
@@ -482,13 +487,13 @@ mod tests {
         assert!(unauth_ov.contains("\"code\":\"UNAUTHORIZED\""));
         assert!(unauth_ov.contains("\"request_id\":\"req-"));
 
-        // Query-string token auth MUST be rejected with 401 UNAUTHORIZED + query_token_forbidden
+        // Query-string token auth MUST be rejected with 401 QUERY_TOKEN_FORBIDDEN (openapi.yaml)
         let query_tok = send_raw_uds(
             &sock,
             "GET /api/v2/stream?token=leaked123 HTTP/1.1\r\nHost: router\r\n\r\n",
         );
         assert!(query_tok.starts_with("HTTP/1.1 401 "));
-        assert!(query_tok.contains("\"code\":\"UNAUTHORIZED\""));
+        assert!(query_tok.contains("\"code\":\"QUERY_TOKEN_FORBIDDEN\""));
         assert!(query_tok.contains("query_token_forbidden"));
 
         // 2. Login issues HttpOnly; SameSite=Strict; Secure cookie + CSRF token
@@ -555,14 +560,16 @@ mod tests {
         let ok_freeze = post_authed(&sock, "/api/v2/blackbox/freeze", &cookie_a, &csrf_a, body_freeze);
         assert!(ok_freeze.starts_with("HTTP/1.1 200 OK"), "freeze failed: {ok_freeze}");
 
-        // 4. Capabilities honesty for 17N6: dual board_id + compatible + FTTR Unsupported + USB D-22 Unsupported
+        // 4. Capabilities honesty for 17N6: dual board_id + compatible + OpenAPI string enums
         let caps = get_authed(&sock, "/api/v2/capabilities", &cookie_a);
         assert!(caps.starts_with("HTTP/1.1 200 OK"));
         assert!(caps.contains("\"board_id\":\"g100p-17n6\""));
         assert!(caps.contains("\"compatible\":\"zte,g100p-17n6\""));
         assert!(caps.contains("\"slot_33_policy\":\"reject_default\""));
         assert!(caps.contains("\"smac0_occupied_by_lan5\""));
-        assert!(caps.contains("\"fttr_uni56\":{\"support\":\"Unsupported\""));
+        assert!(caps.contains("\"fttr_uni56\":\"Unsupported\""));
+        assert!(caps.contains("\"usb_wan_d22\":\"Unsupported\""));
+        assert!(caps.contains("\"receipt\":{"));
 
         // 5. Open 4 CONCURRENT SSE streams (3 on session A, 1 on session B)
         let received_count = Arc::new(AtomicUsize::new(0));
@@ -740,6 +747,7 @@ mod tests {
             blackbox_interval_ms: 500,
             ..ApidConfig::default()
         };
+        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         let (_resp, cookie, csrf) = login_helper(&sock, "Wave2Pass!");
 
@@ -754,7 +762,7 @@ mod tests {
         assert!(diff_resp.starts_with("HTTP/1.1 200 OK"), "diff: {diff_resp}");
         assert!(diff_resp.contains("\"preflight_ok\":true"));
 
-        // External sandbox mutation via declarative tx/diff MUST be rejected (409 TX_CONFLICT)
+        // External sandbox mutation via declarative tx/diff MUST be rejected (409 AUTHORITY_VIOLATION)
         let ext_resp = post_authed(
             &sock,
             "/api/v2/tx/diff",
@@ -763,7 +771,7 @@ mod tests {
             "{\"external_sandbox_app\":\"mihomo\"}",
         );
         assert!(ext_resp.starts_with("HTTP/1.1 409 "), "ext_resp: {ext_resp}");
-        assert!(ext_resp.contains("\"code\":\"TX_CONFLICT\""));
+        assert!(ext_resp.contains("\"code\":\"AUTHORITY_VIOLATION\""));
 
         let commit_resp = post_authed(
             &sock,
@@ -956,6 +964,7 @@ mod tests {
             blackbox_interval_ms: 30,
             ..ApidConfig::default()
         };
+        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         thread::sleep(Duration::from_millis(120));
 
@@ -1022,5 +1031,365 @@ mod tests {
         assert_eq!(run_cli(&["ferro-apid".into(), "--version".into()]), 0);
         assert_eq!(run_cli(&["ferro-apid".into(), "--check-config".into()]), 0);
         assert_eq!(run_cli(&["ferro-apid".into(), "--bogus".into()]), 2);
+    }
+
+    #[test]
+    fn e2e_wave3_control_plane_ready_marker_and_ethernet_wan_pon_null() {
+        let dir = make_test_dir("w3_p1_6");
+        let sysroot = dir.join("sys");
+        let sock = dir.join("apid.sock");
+        setup_sysroot(&sysroot, "zte,g100s-17n3", "", true);
+        // Simulate Ethernet-only WAN device: /sys/class/net/br-lan exists, NO pon netdev & NO pon DTB!
+        fs::create_dir_all(sysroot.join("sys/class/net/br-lan")).unwrap();
+        fs::create_dir_all(sysroot.join("sys/class/net/eth0")).unwrap();
+
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sysroot.clone()),
+            auth: AuthConfig::for_test_only("root", "BootConfirm!"),
+            blackbox_interval_ms: 500,
+            boot_id: "w3-eth-boot-999".to_string(),
+            ..ApidConfig::default()
+        };
+        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
+        let handle = ApidServer::start(cfg).unwrap();
+        let marker = handle.ready_marker_path().to_path_buf();
+        assert!(marker.exists(), "control-plane.ready marker must exist immediately after start");
+
+        // 1. REAL zte-ota local control-plane marker probe MUST pass!
+        let marker_probe = zte_ota::probe_local_control_plane_marker(&marker, "w3-eth-boot-999")
+            .expect("zte_ota::probe_local_control_plane_marker must succeed");
+        assert!(marker_probe.healthy);
+        assert!(marker_probe.control_plane_ready);
+        assert_eq!(marker_probe.management_lan_ready, Some(true));
+        assert_eq!(
+            marker_probe.pon_interface_ready, None,
+            "Ethernet-only WAN board MUST emit pon_interface_ready: null, never false"
+        );
+
+        // 2. REAL zte-ota UDS /api/v2/healthz probe MUST also report pon_interface_ready: null & healthy!
+        let uds_probe = zte_ota::probe_ferro_apid_uds(&sock, "w3-eth-boot-999")
+            .expect("zte_ota::probe_ferro_apid_uds must succeed on Ethernet-only WAN");
+        assert!(uds_probe.healthy);
+        assert_eq!(uds_probe.management_lan_ready, Some(true));
+        assert_eq!(uds_probe.pon_interface_ready, None);
+
+        let raw_hz = send_raw_uds(&sock, "GET /api/v2/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
+        assert!(raw_hz.contains("\"pon_interface_ready\":null"), "raw_hz: {raw_hz}");
+
+        // 3. Shutdown MUST remove control-plane.ready cleanly!
+        handle.stop();
+        assert!(!marker.exists(), "control-plane.ready must be removed on stop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_wave3_tx_diff_schema_vault_zero_plaintext_and_atomic_sse() {
+        let dir = make_test_dir("w3_vault_sse");
+        let sysroot = dir.join("sys");
+        let sock = dir.join("apid.sock");
+        setup_sysroot(&sysroot, "zte,g100s-17n3", "", true);
+
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sysroot.clone()),
+            auth: AuthConfig::for_test_only("root", "VaultPass#40"),
+            blackbox_interval_ms: 500,
+            max_sse_clients: 2,
+            sse_client_queue: 8,
+            ..ApidConfig::default()
+        };
+        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
+        let handle = ApidServer::start(cfg).unwrap();
+        let (_resp, cookie, csrf) = login_helper(&sock, "VaultPass#40");
+
+        // 1. Real evaluate_tx_diff full OpenAPI TxDiffResponse fields
+        let diff = post_authed(
+            &sock,
+            "/api/v2/tx/diff",
+            &cookie,
+            &csrf,
+            "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
+        );
+        assert!(diff.starts_with("HTTP/1.1 200 OK"), "diff: {diff}");
+        assert!(diff.contains("\"normalized_changes\":["), "diff: {diff}");
+        assert!(diff.contains("\"projection_diff\":["), "diff: {diff}");
+        assert!(diff.contains("\"affected_executors\":["), "diff: {diff}");
+        assert!(diff.contains("\"required_capabilities\":["), "diff: {diff}");
+        assert!(diff.contains("\"plan_revision\":"), "diff: {diff}");
+        assert!(diff.contains("\"txguard\":{"), "diff: {diff}");
+
+        // 2. Commit via Mode A SecretVault -> ZERO plaintext secrets written to flash!
+        let commit = post_authed(
+            &sock,
+            "/api/v2/tx/commit",
+            &cookie,
+            &csrf,
+            "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
+        );
+        assert!(commit.starts_with("HTTP/1.1 200 OK"), "commit: {commit}");
+        assert!(commit.contains("\"confirmation_required\":true"), "commit: {commit}");
+        assert!(commit.contains("\"sealed_secret_count\":2"), "commit: {commit}");
+        assert!(commit.contains("\"zero_plaintext_on_disk\":true"), "commit: {commit}");
+
+        let on_disk = fs::read_to_string(sysroot.join("etc/zwrt/config.toml")).unwrap();
+        assert!(!on_disk.contains("SuperSecretPppoe99!"), "plaintext PPPoE password leaked to disk!");
+        assert!(!on_disk.contains("WifiSecretKey#88"), "plaintext Wi-Fi key leaked to disk!");
+        assert!(on_disk.contains("secret://"), "sealed SecretRef URI secret:// must exist in config.toml");
+        let vault_toml = fs::read_to_string(&_vault_toml_path).unwrap();
+        assert!(!vault_toml.contains("SuperSecretPppoe99!"), "plaintext leaked into vault.toml!");
+        assert!(!vault_toml.contains("WifiSecretKey#88"), "plaintext leaked into vault.toml!");
+
+        // 3. Ferrofile / FerroProfile export also contains ZERO plaintext secrets
+        let ff = get_authed(&sock, "/api/v2/artifacts/ferrofile", &cookie);
+        assert!(ff.starts_with("HTTP/1.1 200 OK"));
+        assert!(!ff.contains("SuperSecretPppoe99!"));
+        assert!(!ff.contains("WifiSecretKey#88"));
+
+        // 4. Atomic SSE publish_with_id: 8 concurrent publishers -> data.seq == id: ALWAYS!
+        let bus = Arc::new(SseBus::new(4, 256));
+        let sub = bus.subscribe("s1".into(), None).unwrap();
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let b = Arc::clone(&bus);
+            threads.push(thread::spawn(move || {
+                for i in 0..10usize {
+                    b.publish_with_id("hud.delta", |seq| format!("{{\"seq\":{seq},\"t\":{t},\"i\":{i}}}"));
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let mut prev_id = 0u64;
+        for _ in 0..80 {
+            match sub.recv_timeout(Duration::from_secs(1)) {
+                SseRecv::Event(ev) => {
+                    assert!(ev.id > prev_id, "SSE event ids must be strictly increasing");
+                    prev_id = ev.id;
+                    let data_seq = extract_json_u64(&ev.data, "seq").unwrap();
+                    assert_eq!(ev.id, data_seq, "SSE wire id: must equal data.seq atomically!");
+                }
+                other => panic!("unexpected SSE recv: {other:?}"),
+            }
+        }
+        // Eviction Last-Event-ID must emit pure-dot `stream.resync` (zero underscores)
+        for _ in 0..300 {
+            bus.publish("hud.delta", "{\"x\":1}".into());
+        }
+        let resync_sub = bus.subscribe("s2".into(), Some(1)).unwrap();
+        match resync_sub.recv_timeout(Duration::from_secs(1)) {
+            SseRecv::Event(ev) => assert_eq!(ev.event, "stream.resync"),
+            other => panic!("expected stream.resync, got {other:?}"),
+        }
+
+        // 5. Blackbox JSON export includes top-level board_id & compatible (OpenAPI BlackboxJsonExport)
+        let bb_json = get_authed(&sock, "/api/v2/blackbox/frames?limit=5", &cookie);
+        assert!(bb_json.starts_with("HTTP/1.1 200 OK"));
+        assert!(bb_json.contains("\"board_id\":\"g100s-17n3\""));
+        assert!(bb_json.contains("\"compatible\":\"zte,g100s-17n3\""));
+
+        // 6. Overview includes top-level board_id, compatible, config_gen, receipt
+        let ov = get_authed(&sock, "/api/v2/overview", &cookie);
+        assert!(ov.starts_with("HTTP/1.1 200 OK"));
+        assert!(ov.contains("\"board_id\":\"g100s-17n3\""));
+        assert!(ov.contains("\"config_gen\":1"));
+        assert!(ov.contains("\"receipt\":{"));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_wave3_full_openwrt_domains_and_issue24_issue25_honesty() {
+        let dir = make_test_dir("w3_domains");
+        let sysroot = dir.join("sys");
+        let sock = dir.join("apid.sock");
+        let ct = "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.100.20 dst=1.1.1.1 sport=51000 dport=443 packets=12 bytes=2048 [OFFLOAD] [HW_OFFLOAD]\n";
+        setup_sysroot(&sysroot, "zte,g100s-17n3", ct, true);
+
+        // Populate realistic OpenWrt /etc/config/* and runtime files in sysroot
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/dropbear")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/init.d")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/crontabs")).unwrap();
+        fs::create_dir_all(sysroot.join("var/run")).unwrap();
+        fs::create_dir_all(sysroot.join("tmp")).unwrap();
+        fs::create_dir_all(sysroot.join("lib/apk/db")).unwrap();
+
+        fs::write(
+            sysroot.join("tmp/dhcp.leases"),
+            "1735000000 02:11:22:33:44:55 192.168.100.20 workstation *\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("proc/net/arp"),
+            "IP address HW type Flags HW address Mask Device\n192.168.100.20 0x1 0x2 02:11:22:33:44:55 * br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT40'\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption ifname 'phy0-ap0'\n\toption ssid 'Ferro2G'\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption ifname 'phy1-ap0'\n\toption ssid 'Ferro5G'\n",
+        )
+        .unwrap();
+        // Issue #24: phy0-ap0 is AP-ENABLED, phy1-ap0 is NOT -> must honestly report DEGRADED_NOT_ENABLED!
+        fs::write(sysroot.join("var/run/hostapd-phy0-ap0.state"), "AP-ENABLED\n").unwrap();
+        fs::write(
+            sysroot.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.100.1'\n\
+             config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'eth0'\n\
+             config interface 'wg0'\n\toption proto 'wireguard'\n\toption listen_port '51820'\n\toption private_key 'SUPER_SECRET_WG_PRIVKEY'\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/config/firewall"),
+            "config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_hw '1'\n\
+             config zone\n\toption name 'lan'\n\toption input 'ACCEPT'\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/dropbear/authorized_keys"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForFerroOS40 admin@lab\n",
+        )
+        .unwrap();
+        fs::write(sysroot.join("etc/init.d/ferro-apid"), "#!/bin/sh\n").unwrap();
+        fs::write(sysroot.join("etc/init.d/dnsmasq"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            sysroot.join("lib/apk/db/installed"),
+            "P:zte-core\nV:4.0.0-r1\nT:FerroOS 4.0 Control Plane\n\n",
+        )
+        .unwrap();
+
+        let cfg = ApidConfig {
+            socket_path: sock.clone(),
+            sysroot: Some(sysroot.clone()),
+            auth: AuthConfig::for_test_only("root", "DomainPass!"),
+            blackbox_interval_ms: 500,
+            ..ApidConfig::default()
+        };
+        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
+        let handle = ApidServer::start(cfg).unwrap();
+        let (_resp, cookie, csrf) = login_helper(&sock, "DomainPass!");
+
+        // Clients joined from dhcp + arp + conntrack
+        let clients = get_authed(&sock, "/api/v2/clients", &cookie);
+        assert!(clients.starts_with("HTTP/1.1 200 OK"), "clients: {clients}");
+        assert!(clients.contains("\"02:11:22:33:44:55\""));
+        assert!(clients.contains("\"workstation\""));
+        assert!(clients.contains("\"hw_offload_conns\":1"));
+
+        // Issue #24: Wireless radios report phy0-ap0 AP-ENABLED and phy1-ap0 DEGRADED_NOT_ENABLED
+        let radios = get_authed(&sock, "/api/v2/wireless/radios", &cookie);
+        assert!(radios.starts_with("HTTP/1.1 200 OK"), "radios: {radios}");
+        assert!(radios.contains("\"ready_state\":\"AP-ENABLED\""));
+        assert!(radios.contains("\"ready_state\":\"DEGRADED_NOT_ENABLED\""));
+        assert!(radios.contains("\"health\":\"Degraded\""));
+
+        // Issue #25: Traffic app override POST + GET + DELETE
+        let ov_set = post_authed(
+            &sock,
+            "/api/v2/traffic/apps/override",
+            &cookie,
+            &csrf,
+            "{\"app_id\":\"5002\",\"action\":\"ignore\",\"reason\":\"issue_25_false_positive\"}",
+        );
+        assert!(ov_set.starts_with("HTTP/1.1 200 OK"), "ov_set: {ov_set}");
+        let apps = get_authed(&sock, "/api/v2/traffic/apps", &cookie);
+        assert!(apps.contains("\"app_id\":\"5002\""));
+        assert!(apps.contains("\"heavy_software_dpi_enabled\":false"));
+
+        // Security: IPsec INV-03 separation + WireGuard private_key redaction + SSH fingerprint
+        let ipsec = get_authed(&sock, "/api/v2/security/ipsec", &cookie);
+        assert!(ipsec.contains("\"sec_crypto_offload\":\"Supported\""));
+        assert!(ipsec.contains("\"forwarding_path\":\"cpu_kernel_xfrm\""));
+        assert!(ipsec.contains("\"end_to_end_hw_bypass\":false"));
+
+        let wg = get_authed(&sock, "/api/v2/security/wireguard", &cookie);
+        assert!(wg.contains("\"***REDACTED***\""));
+        assert!(!wg.contains("SUPER_SECRET_WG_PRIVKEY"));
+
+        let access = get_authed(&sock, "/api/v2/security/access", &cookie);
+        assert!(access.contains("\"fingerprint\":\"SHA256:"));
+
+        // System: CPU OPP 1200 MHz ceiling + protected core service AUTHORITY_VIOLATION + APK inventory
+        let sys_gen = get_authed(&sock, "/api/v2/system/general", &cookie);
+        assert!(sys_gen.contains("\"cpu_opp_max_mhz\":1200"));
+
+        let stop_core = post_authed(&sock, "/api/v2/system/services/ferro-apid/stop", &cookie, &csrf, "{}");
+        assert!(stop_core.starts_with("HTTP/1.1 409 "), "stop_core: {stop_core}");
+        assert!(stop_core.contains("\"code\":\"AUTHORITY_VIOLATION\""));
+
+        let pkgs = get_authed(&sock, "/api/v2/system/packages", &cookie);
+        assert!(pkgs.contains("\"zte-core\""));
+
+        // Smoke-check all major GET routes return 200 OK with flat Receipt5D
+        for path in [
+            "/api/v2/overview/connections",
+            "/api/v2/wan/pon",
+            "/api/v2/wan/interfaces",
+            "/api/v2/wan/ipv6",
+            "/api/v2/wan/iptv",
+            "/api/v2/wan/tunnels",
+            "/api/v2/clients/policy",
+            "/api/v2/clients/groups",
+            "/api/v2/traffic/qos",
+            "/api/v2/traffic/lowlat",
+            "/api/v2/wireless/ssids",
+            "/api/v2/wireless/mesh",
+            "/api/v2/wireless/roaming",
+            "/api/v2/wireless/spectrum",
+            "/api/v2/security/firewall",
+            "/api/v2/security/nat",
+            "/api/v2/security/rules",
+            "/api/v2/security/ipsets",
+            "/api/v2/security/nftables",
+            "/api/v2/security/sessions",
+            "/api/v2/security/upnp",
+            "/api/v2/services/lan",
+            "/api/v2/services/dhcp",
+            "/api/v2/services/dns",
+            "/api/v2/services/routes",
+            "/api/v2/services/netports",
+            "/api/v2/services/ddns",
+            "/api/v2/services/storage",
+            "/api/v2/services/tools",
+            "/api/v2/services/files",
+            "/api/v2/lab/ab",
+            "/api/v2/lab/hwdiag",
+            "/api/v2/flight/events",
+            "/api/v2/tx/ledger",
+            "/api/v2/system/services",
+            "/api/v2/system/cron",
+            "/api/v2/system/processes",
+            "/api/v2/system/logs",
+            "/api/v2/system/dmesg",
+        ] {
+            let r = get_authed(&sock, path, &cookie);
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "route {path} failed: {r}");
+            assert!(r.contains("\"receipt\":{"), "route {path} missing receipt: {r}");
+            assert!(r.contains("\"board_id\":\"g100s-17n3\""), "route {path} missing board_id");
+        }
+
+        // Tools run -> Task GET -> Task cancel lifecycle
+        let run_resp = post_authed(
+            &sock,
+            "/api/v2/services/tools/run",
+            &cookie,
+            &csrf,
+            "{\"tool\":\"ping\",\"target\":\"223.5.5.5\",\"duration_s\":10}",
+        );
+        assert!(run_resp.starts_with("HTTP/1.1 202 "), "run_resp: {run_resp}");
+        let body = run_resp.split_once("\r\n\r\n").unwrap().1;
+        let tid = extract_json_string(body, "task_id").unwrap();
+        let t_get = get_authed(&sock, &format!("/api/v2/tasks/{tid}"), &cookie);
+        assert!(t_get.starts_with("HTTP/1.1 200 OK"));
+        let t_can = post_authed(&sock, &format!("/api/v2/tasks/{tid}/cancel"), &cookie, &csrf, "{}");
+        assert!(t_can.contains("\"status\":\"cancelled\""));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -56,7 +56,7 @@ domains:
     routes:
       - route: clients/list
         title: "终端全景监控"
-        api_prefixes: ["/api/v2/clients/list", "/api/v2/clients/:mac/detail", "/api/v2/clients/:mac/woe", "/api/v2/clients/:mac/action"]
+        api_prefixes: ["/api/v2/clients", "/api/v2/clients/list", "/api/v2/clients/:mac/detail", "/api/v2/clients/:mac/woe", "/api/v2/clients/:mac/action"]
         stage: alpha
         collapsible_group: core
       - route: clients/policy
@@ -90,7 +90,7 @@ domains:
         collapsible_group: core
       - route: traffic/apps
         title: "应用流量与 24h 统计历史"
-        api_prefixes: ["/api/v2/traffic/apps"]
+        api_prefixes: ["/api/v2/traffic/apps", "/api/v2/traffic/apps/override"]
         stage: ga
         collapsible_group: observability
 
@@ -138,7 +138,7 @@ domains:
     routes:
       - route: wireless/wifi7
         title: "主路由无线、Wi-Fi 7 与多角色射频"
-        api_prefixes: ["/api/v2/wireless/wifi7"]
+        api_prefixes: ["/api/v2/wireless/wifi7", "/api/v2/wireless/radios", "/api/v2/wireless/ssids"]
         stage: alpha
         collapsible_group: core
       - route: wireless/fttr
@@ -148,7 +148,7 @@ domains:
         collapsible_group: core
       - route: wireless/roam
         title: "Mesh 组网与无缝漫游"
-        api_prefixes: ["/api/v2/wireless/roam", "/api/v2/wireless/mesh"]
+        api_prefixes: ["/api/v2/wireless/roam", "/api/v2/wireless/roaming", "/api/v2/wireless/mesh"]
         stage: ga
         collapsible_group: core
       - route: wireless/spectrum
@@ -167,7 +167,7 @@ domains:
     routes:
       - route: security/firewall
         title: "防火墙区域、规则、SNAT 与 IPSet"
-        api_prefixes: ["/api/v2/security/firewall", "/api/v2/security/ipsets", "/api/v2/security/nftables"]
+        api_prefixes: ["/api/v2/security/firewall", "/api/v2/security/rules", "/api/v2/security/ipsets", "/api/v2/security/nftables"]
         stage: alpha
         collapsible_group: core
       - route: security/nat
@@ -177,7 +177,7 @@ domains:
         collapsible_group: core
       - route: security/vpn
         title: "VPN 互联（IPsec SEC / WireGuard / XFRM）"
-        api_prefixes: ["/api/v2/security/vpn", "/api/v2/security/vpn/pd0-reclaim"]
+        api_prefixes: ["/api/v2/security/vpn", "/api/v2/security/ipsec", "/api/v2/security/wireguard", "/api/v2/security/vpn/pd0-reclaim"]
         stage: ga
         collapsible_group: core
       - route: security/access
@@ -216,12 +216,12 @@ domains:
         collapsible_group: core
       - route: services/apps
         title: "DDNS、SMB 共享、发现服务与 WOL"
-        api_prefixes: ["/api/v2/services/apps", "/api/v2/services/wol"]
+        api_prefixes: ["/api/v2/services/apps", "/api/v2/services/ddns", "/api/v2/services/upnp", "/api/v2/services/wol"]
         stage: ga
         collapsible_group: core
       - route: services/storage
         title: "USB 存储、分区、挂载、CIFS、SMART 与 RAID"
-        api_prefixes: ["/api/v2/storage/disks", "/api/v2/storage/mounts", "/api/v2/storage/cifs", "/api/v2/storage/smart", "/api/v2/storage/raid", "/api/v2/storage/tasks"]
+        api_prefixes: ["/api/v2/services/storage", "/api/v2/storage/disks", "/api/v2/storage/mounts", "/api/v2/storage/cifs", "/api/v2/storage/smart", "/api/v2/storage/raid", "/api/v2/storage/tasks"]
         stage: ga
         collapsible_group: storage
       - route: services/tools
@@ -260,7 +260,7 @@ domains:
         collapsible_group: core
       - route: system/artifacts
         title: "三制品、旧配置导入报告与跨板型迁移"
-        api_prefixes: ["/api/v2/artifacts/ferrofile", "/api/v2/artifacts/ferroprofile", "/api/v2/artifacts/recovery", "/api/v2/artifacts/migrate-plan", "/api/v2/tx/import-report"]
+        api_prefixes: ["/api/v2/artifacts/ferrofile", "/api/v2/artifacts/ferroprofile", "/api/v2/artifacts/recovery", "/api/v2/artifacts/migrate-plan", "/api/v2/tx/import-report", "/api/v2/system/backup"]
         stage: alpha
         collapsible_group: core
       - route: system/ota
@@ -309,7 +309,7 @@ domains:
     routes:
       - route: lab/experiments
         title: "统计学实证实验台"
-        api_prefixes: ["/api/v2/lab/experiments"]
+        api_prefixes: ["/api/v2/lab/experiments", "/api/v2/lab/ab", "/api/v2/lab/hwdiag"]
         stage: alpha
         collapsible_group: core
       - route: lab/probe

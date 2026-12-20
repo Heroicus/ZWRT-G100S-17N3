@@ -539,15 +539,29 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             "/api/v2/tx/rollback",
             "/api/v2/tx/recover",
             "/api/v2/tx/import-report",
+            "/api/v2/clients",
             "/api/v2/traffic/limits",
+            "/api/v2/traffic/apps/override",
             "/api/v2/wan/lines",
             "/api/v2/wan/flush",
             "/api/v2/wan/multiwan/redial",
+            "/api/v2/wireless/radios",
+            "/api/v2/wireless/ssids",
+            "/api/v2/wireless/roaming",
             "/api/v2/wireless/fttr/laser",
+            "/api/v2/security/rules",
+            "/api/v2/security/ipsec",
+            "/api/v2/security/wireguard",
             "/api/v2/security/vpn/pd0-reclaim",
+            "/api/v2/services/ddns",
+            "/api/v2/services/upnp",
+            "/api/v2/services/storage",
+            "/api/v2/lab/ab",
+            "/api/v2/lab/hwdiag",
             "/api/v2/lab/probe/report",
             "/api/v2/storage/disks",
             "/api/v2/ota/status",
+            "/api/v2/system/backup",
             "/api/v2/system/services",
             "/api/v2/system/ota/apply",
         ]
@@ -565,8 +579,9 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertIn("F4BB", bb_200_content["application/octet-stream"]["schema"]["description"])
         self.assertIn("application/json", bb_200_content)
 
-        # Verify POST /api/v2/traffic/limits registered alongside GET
+        # Verify POST and DELETE /api/v2/traffic/limits registered alongside GET
         self.assertIn("post", api["paths"]["/api/v2/traffic/limits"])
+        self.assertIn("delete", api["paths"]["/api/v2/traffic/limits"])
 
         schemas = api["components"]["schemas"]
         for s in (
@@ -634,7 +649,7 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertEqual(auth_lc["per_client_bounded_queue_depth"], 64)
         self.assertEqual(ev["sampling_schedule"]["zero_viewers"]["blackbox_128b_ring_hz"], 1.0)
         event_names = {item["event"] for item in ev["events"]}
-        for required_ev in ("auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state"):
+        for required_ev in ("auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state", "stream.resync", "stream.closed"):
             self.assertIn(required_ev, event_names, f"missing SSE event {required_ev}")
         for ev_name in event_names:
             self.assertNotIn("_", ev_name, f"SSE event name must use dot-separated lowercase, not underscore: {ev_name}")
@@ -696,6 +711,48 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
                     hit,
                     f"forbidden term matched {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {hit.group(0) if hit else ''}",
                 )
+
+    def test_13_p002_headless_makefile_decoupling_and_ferro_api_wiring(self):
+        dec = load_yaml("exec-decoupling.yaml")
+        subpkgs = dec["headless_runtime_subpackages"]["packages"]
+        subpkg_names = {p["name"] for p in subpkgs}
+        for required_subpkg in (
+            "zte-pon-core",
+            "zte-pon-runtime",
+            "zte-sqm-runtime",
+            "zte-wifi7-runtime",
+            "zte-iptv-runtime",
+            "zte-roam-runtime",
+            "ferro-base-defaults",
+        ):
+            self.assertIn(required_subpkg, subpkg_names, f"missing headless subpackage {required_subpkg}")
+
+        for pkg in subpkgs:
+            name = pkg["name"]
+            legacy = pkg["replaces_runtime_from"]
+            mk_text = (REPO_ROOT / pkg["source_makefile"]).read_text(encoding="utf-8")
+            self.assertIn(f"define Package/{name}\n", mk_text)
+            self.assertIn(f"define Package/{name}/install\n", mk_text)
+            self.assertIn(f"$(eval $(call BuildPackage,{name}))", mk_text)
+            self.assertIn(f"+{name}", mk_text, f"{legacy} must depend on +{name}")
+
+            # Verify no LuCI/iStoreOS dependency on the headless runtime subpackage
+            m_pkg = re.search(rf"define Package/{re.escape(name)}\n(.*?)\nendef", mk_text, re.DOTALL)
+            self.assertIsNotNone(m_pkg)
+            self.assertNotRegex(m_pkg.group(1), r"DEPENDS:=.*\+(?:luci-|istoreos-)")
+
+            # Verify every owned file is installed by the runtime subpackage
+            m_inst = re.search(rf"define Package/{re.escape(name)}/install\n(.*?)\nendef", mk_text, re.DOTALL)
+            self.assertIsNotNone(m_inst)
+            for owned in pkg["owns"]:
+                self.assertIn(f"$(1){owned}", m_inst.group(1), f"{name}/install missing {owned}")
+
+        # Verify zte-core/Makefile enables ferro-api (never cockpit/MCP/agentd)
+        core_mk = (REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("--no-default-features --features production,ferro-api", core_mk)
+        self.assertIn('$$1=="ferro-api"', core_mk)
+        self.assertIn("./files/etc/init.d/ferro-apid", core_mk)
+        self.assertIn("./files/etc/uci-defaults/96-ferro-apid", core_mk)
 
 
 if __name__ == "__main__":

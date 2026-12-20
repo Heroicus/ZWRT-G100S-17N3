@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Configure uhttpd HTTP-over-UDS proxy (/api/v2 -> unix:/run/ferro/apid.sock)
+# and Ferro Cockpit (/www/ferro) static routing cleanly across Alpha dual-entry
+# and GA zero-LuCI images.
+
+PROXY_ENTRY="/api/v2=unix:/run/ferro/apid.sock"
+
+mkdir -p /www/ferro /run/ferro
+chmod 0750 /run/ferro
+
+if uci -q get uhttpd.main >/dev/null 2>&1; then
+	existing="$(uci -q get uhttpd.main.proxy_prefix 2>/dev/null || true)"
+	case " $existing " in
+		*" $PROXY_ENTRY "*)
+			;;
+		*)
+			uci add_list "uhttpd.main.proxy_prefix=$PROXY_ENTRY"
+			;;
+	esac
+
+	# If LuCI is absent (pure FerroOS 4.0 GA image) and Ferro Cockpit is installed,
+	# serve /www/ferro as the primary document root; in Alpha dual-entry images,
+	# preserve /www so both /ferro/ and /cgi-bin/luci coexist cleanly.
+	if [ ! -f /www/cgi-bin/luci ] && [ -f /www/ferro/index.html ]; then
+		uci set uhttpd.main.home='/www/ferro'
+		uci set uhttpd.main.index_page='index.html'
+		uci set uhttpd.main.error_page='/index.html'
+	fi
+
+	uci commit uhttpd
+fi
+
+exit 0

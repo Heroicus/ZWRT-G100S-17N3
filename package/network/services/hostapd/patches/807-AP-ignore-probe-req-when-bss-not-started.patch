@@ -1,0 +1,27 @@
+From: FerroOS 4.0 <ferroos@zwrt.local>
+Subject: [PATCH] AP: ignore Probe Request frames when BSS is not started or beacon not set
+
+When a VAP fails to finish initialization or beacon programming (e.g.,
+driver VIF limit -ENFILE during concurrent wireless reload), hostapd can
+still receive RX Probe Request frames on the radio and attempt to reply
+via hostapd_drv_send_mlme(), flooding syslog with thousands of
+"handle_probe_req: send failed" messages.
+
+Return early in handle_probe_req() whenever !hapd->started ||
+!hapd->beacon_set_done so unstarted or un-beaconed BSS instances never
+transmit Probe Responses.
+
+---
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -1518,7 +1518,10 @@ void handle_probe_req(struct hostapd_dat
+ 		.mgmt_frame = mgmt,
+ 		.ssi_signal = ssi_signal,
+ 		.elems = &elems,
+ 	};
+ 
++	if (!hapd->started || !hapd->beacon_set_done)
++		return;
++
+ 	if (hapd->iconf->rssi_ignore_probe_request && ssi_signal &&
+ 	    ssi_signal < hapd->iconf->rssi_ignore_probe_request)

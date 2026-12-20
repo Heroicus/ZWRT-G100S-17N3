@@ -140,8 +140,8 @@ impl AuthError {
         match self {
             Self::InvalidCredentials
             | Self::MissingSession
-            | Self::InvalidOrExpiredSession
-            | Self::QueryTokenForbidden => "UNAUTHORIZED",
+            | Self::InvalidOrExpiredSession => "UNAUTHORIZED",
+            Self::QueryTokenForbidden => "QUERY_TOKEN_FORBIDDEN",
             Self::OriginMismatch => "ORIGIN_MISMATCH",
             Self::CsrfInvalid => "CSRF_VALIDATION_FAILED",
             Self::ReplayModeReadOnly => "REPLAY_READ_ONLY",
@@ -543,5 +543,14 @@ impl AuthEngine {
 
     pub fn active_session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
+    }
+
+    /// Return all non-expired active sessions (pruning stale entries).
+    pub fn list_sessions(&self, now_sec: u64) -> Vec<SessionRecord> {
+        let mut map = self.sessions.lock().unwrap();
+        map.retain(|_, s| s.expires_at_sec > now_sec);
+        let mut out: Vec<SessionRecord> = map.values().cloned().collect();
+        out.sort_by_key(|s| s.created_at_sec);
+        out
     }
 }

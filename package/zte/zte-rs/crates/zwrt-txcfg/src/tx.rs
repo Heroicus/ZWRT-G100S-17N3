@@ -20,12 +20,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::realtime_sec;
 
 use crate::authority::{AuthorityRegistry, AuthorityViolation, DiffAuthoritySummary, DomainAuthority};
-use crate::diff::diff_configs;
+use crate::diff::{diff_configs, TxGuardHandshake, TxGuardState};
 use crate::hash::{sha256_file, sha256_hex, FileFingerprint};
 use crate::schema::{fsync_dir, write_file_atomic, ZwrtConfig};
 use crate::toml::{parse_toml, serialize_toml, TomlTable, TomlValue};
@@ -2020,5 +2022,372 @@ pub fn recover_incomplete_tx_at(
                 ),
             })
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand `txguard` Subprocess Executor (0 Resident RAM When Idle)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_TXGUARD_POLL_MS: u64 = 200;
+
+/// Options for the on-demand `txguard` confirmation watchdog executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxGuardRunOptions {
+    pub tx_id: String,
+    pub state_dir: PathBuf,
+    pub timeout_secs: u64,
+    /// Optional explicit transaction generation; `0` auto-detects from `journal.toml`.
+    pub generation: u64,
+    /// Expected management URL recorded in `txguard.toml`.
+    pub expected_management_path: String,
+    /// Poll interval in milliseconds while observing `journal.toml` (clamped `10..=1000`).
+    pub poll_interval_ms: u64,
+    /// Optional millisecond timeout override for fast tests (`None` uses `timeout_secs`).
+    pub timeout_ms_override: Option<u64>,
+}
+
+impl TxGuardRunOptions {
+    pub fn new(tx_id: impl Into<String>, state_dir: impl Into<PathBuf>, timeout_secs: u64) -> Self {
+        Self {
+            tx_id: tx_id.into(),
+            state_dir: state_dir.into(),
+            timeout_secs: timeout_secs.max(1),
+            generation: 0,
+            expected_management_path: String::new(),
+            poll_interval_ms: DEFAULT_TXGUARD_POLL_MS,
+            timeout_ms_override: None,
+        }
+    }
+}
+
+/// Terminal outcome of an on-demand `txguard` invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxGuardOutcome {
+    /// Transaction was confirmed before timeout; `txguard` disarmed cleanly.
+    DisarmedConfirmed,
+    /// Transaction was already terminal or superseded externally; `txguard` exited cleanly.
+    DisarmedAlreadyTerminal,
+    /// Confirmation timeout elapsed; `txguard` executed verified `rollback_tx_at`.
+    AutoRolledBack,
+}
+
+impl TxGuardOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DisarmedConfirmed => "disarmed_confirmed",
+            Self::DisarmedAlreadyTerminal => "disarmed_already_terminal",
+            Self::AutoRolledBack => "auto_rolled_back",
+        }
+    }
+}
+
+/// Structured audit report returned by `run_txguard()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxGuardRunReport {
+    pub tx_id: String,
+    pub generation: u64,
+    pub guard_pid: u32,
+    pub outcome: TxGuardOutcome,
+    pub final_phase: TxPhase,
+    pub state: TxGuardState,
+    pub message: String,
+}
+
+impl TxGuardRunReport {
+    pub fn to_json(&self) -> String {
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        w.kv_str("tx_id", &self.tx_id);
+        w.kv_u64("generation", self.generation);
+        w.kv_u64("guard_pid", self.guard_pid as u64);
+        w.kv_str("outcome", self.outcome.as_str());
+        w.kv_str("final_phase", self.final_phase.as_str());
+        w.kv_str("state", self.state.as_str());
+        w.kv_str("message", &self.message);
+        w.end_obj();
+        w.into_string()
+    }
+}
+
+/// Run the on-demand `txguard` confirmation watchdog for `opts.tx_id`:
+/// 1. Atomically writes `<state_dir>/txguard.toml` via `TxGuardHandshake::arm_ready` (`state = "ready"`).
+/// 2. Polls `<state_dir>/journal.toml` using a monotonic clock (immune to NTP wall-clock jumps)
+///    until either `opts.tx_id` reaches a terminal phase (`Confirmed` / `RolledBack` / `Expired` /
+///    `Aborted`), a newer generation supersedes it, or `timeout` elapses.
+/// 3. On timeout while `opts.tx_id` is still `Journaled` or `Applied`, automatically executes
+///    verified `rollback_tx_at(..., TxPhase::Expired, ...)` and transitions `txguard.toml` to
+///    `TriggeredAutoRollback`, then exits immediately (0 resident RAM when idle).
+pub fn run_txguard(opts: &TxGuardRunOptions) -> Result<TxGuardRunReport, TxError> {
+    if opts.tx_id.trim().is_empty() {
+        return Err(TxError::Io(
+            "txguard requires a non-empty --tx-id".to_string(),
+        ));
+    }
+    fs::create_dir_all(&opts.state_dir).map_err(|e| {
+        TxError::Io(format!(
+            "txguard failed to create state dir '{}': {e}",
+            opts.state_dir.display()
+        ))
+    })?;
+
+    let initial_generation = if opts.generation > 0 {
+        opts.generation
+    } else {
+        TxJournal::load(&opts.state_dir)
+            .map_err(TxError::Io)?
+            .filter(|j| j.tx_id == opts.tx_id)
+            .map(|j| j.generation)
+            .unwrap_or(0)
+    };
+
+    let guard_pid = std::process::id();
+    let armed_at_sec = realtime_sec();
+    let timeout_secs = opts.timeout_secs.max(1);
+    let mut hs = TxGuardHandshake::arm_ready(
+        &opts.state_dir,
+        &opts.tx_id,
+        initial_generation,
+        guard_pid,
+        armed_at_sec,
+        timeout_secs,
+        &opts.expected_management_path,
+    )
+    .map_err(TxError::Io)?;
+
+    let start_mono = Instant::now();
+    let deadline_dur = match opts.timeout_ms_override {
+        Some(ms) => Duration::from_millis(ms.max(1)),
+        None => Duration::from_secs(timeout_secs),
+    };
+    let poll_dur = Duration::from_millis(opts.poll_interval_ms.clamp(10, 1000));
+    let mut transitioned_observing = false;
+
+    loop {
+        if let Some(j) = TxJournal::load(&opts.state_dir).map_err(TxError::Io)? {
+            if j.tx_id == opts.tx_id {
+                if hs.generation == 0 && j.generation > 0 {
+                    hs.generation = j.generation;
+                }
+                match j.phase {
+                    TxPhase::Confirmed => {
+                        hs.transition(&opts.state_dir, TxGuardState::DisarmedConfirmed)
+                            .map_err(TxError::Io)?;
+                        return Ok(TxGuardRunReport {
+                            tx_id: opts.tx_id.clone(),
+                            generation: hs.generation,
+                            guard_pid,
+                            outcome: TxGuardOutcome::DisarmedConfirmed,
+                            final_phase: TxPhase::Confirmed,
+                            state: TxGuardState::DisarmedConfirmed,
+                            message: format!(
+                                "txguard disarmed: transaction '{}' confirmed",
+                                opts.tx_id
+                            ),
+                        });
+                    }
+                    TxPhase::RolledBack | TxPhase::Expired | TxPhase::Aborted | TxPhase::Idle => {
+                        let next_state = if j.phase == TxPhase::Expired {
+                            TxGuardState::TriggeredAutoRollback
+                        } else {
+                            TxGuardState::NotRequired
+                        };
+                        hs.transition(&opts.state_dir, next_state)
+                            .map_err(TxError::Io)?;
+                        return Ok(TxGuardRunReport {
+                            tx_id: opts.tx_id.clone(),
+                            generation: hs.generation,
+                            guard_pid,
+                            outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                            final_phase: j.phase,
+                            state: next_state,
+                            message: format!(
+                                "txguard disarmed: transaction '{}' already terminal (phase={})",
+                                opts.tx_id,
+                                j.phase.as_str()
+                            ),
+                        });
+                    }
+                    TxPhase::Applied => {
+                        // Allow initial `Ready` state to remain observable for one poll tick before
+                        // moving into `Observing` countdown state.
+                        if !transitioned_observing && start_mono.elapsed() >= poll_dur {
+                            hs.transition(&opts.state_dir, TxGuardState::Observing)
+                                .map_err(TxError::Io)?;
+                            transitioned_observing = true;
+                        }
+                    }
+                    TxPhase::Staging | TxPhase::Precheck | TxPhase::Journaled => {}
+                }
+            } else if !j.tx_id.is_empty() && hs.generation > 0 && j.generation > hs.generation {
+                hs.transition(&opts.state_dir, TxGuardState::NotRequired)
+                    .map_err(TxError::Io)?;
+                return Ok(TxGuardRunReport {
+                    tx_id: opts.tx_id.clone(),
+                    generation: hs.generation,
+                    guard_pid,
+                    outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                    final_phase: j.phase,
+                    state: TxGuardState::NotRequired,
+                    message: format!(
+                        "txguard disarmed: superseded by newer transaction '{}' (gen={})",
+                        j.tx_id, j.generation
+                    ),
+                });
+            }
+        }
+
+        let elapsed = start_mono.elapsed();
+        if elapsed >= deadline_dur {
+            // Final journal re-read right at deadline to prevent racing with a last-moment confirm.
+            let final_journal = TxJournal::load(&opts.state_dir).map_err(TxError::Io)?;
+            if let Some(j) = final_journal {
+                if j.tx_id == opts.tx_id {
+                    if hs.generation == 0 && j.generation > 0 {
+                        hs.generation = j.generation;
+                    }
+                    match j.phase {
+                        TxPhase::Confirmed => {
+                            hs.transition(&opts.state_dir, TxGuardState::DisarmedConfirmed)
+                                .map_err(TxError::Io)?;
+                            return Ok(TxGuardRunReport {
+                                tx_id: opts.tx_id.clone(),
+                                generation: hs.generation,
+                                guard_pid,
+                                outcome: TxGuardOutcome::DisarmedConfirmed,
+                                final_phase: TxPhase::Confirmed,
+                                state: TxGuardState::DisarmedConfirmed,
+                                message: format!(
+                                    "txguard disarmed at deadline: transaction '{}' confirmed",
+                                    opts.tx_id
+                                ),
+                            });
+                        }
+                        TxPhase::Journaled | TxPhase::Applied => {
+                            match rollback_tx_at(
+                                &opts.state_dir,
+                                TxPhase::Expired,
+                                "txguard confirmation timeout expired (auto-rollback)",
+                                realtime_sec(),
+                            ) {
+                                Ok(st) => {
+                                    hs.generation = st.generation;
+                                    hs.transition(
+                                        &opts.state_dir,
+                                        TxGuardState::TriggeredAutoRollback,
+                                    )
+                                    .map_err(TxError::Io)?;
+                                    return Ok(TxGuardRunReport {
+                                        tx_id: opts.tx_id.clone(),
+                                        generation: hs.generation,
+                                        guard_pid,
+                                        outcome: TxGuardOutcome::AutoRolledBack,
+                                        final_phase: st.phase,
+                                        state: TxGuardState::TriggeredAutoRollback,
+                                        message: st.message,
+                                    });
+                                }
+                                Err(TxError::InvalidTransition {
+                                    current_phase: TxPhase::Confirmed,
+                                    ..
+                                }) => {
+                                    hs.transition(
+                                        &opts.state_dir,
+                                        TxGuardState::DisarmedConfirmed,
+                                    )
+                                    .map_err(TxError::Io)?;
+                                    return Ok(TxGuardRunReport {
+                                        tx_id: opts.tx_id.clone(),
+                                        generation: hs.generation,
+                                        guard_pid,
+                                        outcome: TxGuardOutcome::DisarmedConfirmed,
+                                        final_phase: TxPhase::Confirmed,
+                                        state: TxGuardState::DisarmedConfirmed,
+                                        message: format!(
+                                            "txguard disarmed: concurrent confirm completed for '{}'",
+                                            opts.tx_id
+                                        ),
+                                    });
+                                }
+                                Err(TxError::InvalidTransition { current_phase, .. })
+                                    if !current_phase.is_in_flight() =>
+                                {
+                                    hs.transition(&opts.state_dir, TxGuardState::NotRequired)
+                                        .map_err(TxError::Io)?;
+                                    return Ok(TxGuardRunReport {
+                                        tx_id: opts.tx_id.clone(),
+                                        generation: hs.generation,
+                                        guard_pid,
+                                        outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                                        final_phase: current_phase,
+                                        state: TxGuardState::NotRequired,
+                                        message: format!(
+                                            "txguard disarmed: transaction '{}' already transitioned to {}",
+                                            opts.tx_id,
+                                            current_phase.as_str()
+                                        ),
+                                    });
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        TxPhase::Staging | TxPhase::Precheck => {
+                            let rep = recover_incomplete_tx_at(
+                                &opts.state_dir,
+                                realtime_sec(),
+                                false,
+                            )?;
+                            hs.transition(&opts.state_dir, TxGuardState::NotRequired)
+                                .map_err(TxError::Io)?;
+                            return Ok(TxGuardRunReport {
+                                tx_id: opts.tx_id.clone(),
+                                generation: hs.generation,
+                                guard_pid,
+                                outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                                final_phase: rep.final_phase,
+                                state: TxGuardState::NotRequired,
+                                message: rep.message,
+                            });
+                        }
+                        other => {
+                            hs.transition(&opts.state_dir, TxGuardState::NotRequired)
+                                .map_err(TxError::Io)?;
+                            return Ok(TxGuardRunReport {
+                                tx_id: opts.tx_id.clone(),
+                                generation: hs.generation,
+                                guard_pid,
+                                outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                                final_phase: other,
+                                state: TxGuardState::NotRequired,
+                                message: format!(
+                                    "txguard timed out with transaction '{}' already in {}",
+                                    opts.tx_id,
+                                    other.as_str()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // No matching active journal for opts.tx_id: exit cleanly without touching unrelated tx.
+            hs.transition(&opts.state_dir, TxGuardState::NotRequired)
+                .map_err(TxError::Io)?;
+            return Ok(TxGuardRunReport {
+                tx_id: opts.tx_id.clone(),
+                generation: hs.generation,
+                guard_pid,
+                outcome: TxGuardOutcome::DisarmedAlreadyTerminal,
+                final_phase: TxPhase::Idle,
+                state: TxGuardState::NotRequired,
+                message: format!(
+                    "txguard timed out without active journal matching tx_id='{}'",
+                    opts.tx_id
+                ),
+            });
+        }
+
+        let remaining = deadline_dur.saturating_sub(elapsed);
+        thread::sleep(remaining.min(poll_dur));
     }
 }

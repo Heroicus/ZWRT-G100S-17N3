@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CLI entrypoint (`zwrt-cfg`): `show`, `validate`, `diff`, `commit`, `confirm`,
-//! `rollback`, `status`, `migrate-uci`, and `intent`.
+//! CLI entrypoint (`zwrt-cfg` / `zwrt-txcfg`): `show`, `validate`, `diff`, `commit`, `confirm`,
+//! `rollback`, `recover`, `drift`, `authority`, `status`, `txguard`, `migrate-uci`, and `intent`.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,8 @@ use crate::intent::{compile_intent, INTENT_PRESETS};
 use crate::schema::{ZwrtConfig, DEFAULT_CONFIG_PATH, DEFAULT_STATE_DIR};
 use crate::tx::{
     begin_confirmed_for_path, check_expired, confirm, detect_external_drift,
-    recover_incomplete_tx_at, rollback, tx_status, DEFAULT_CONFIRM_TIMEOUT_SECS,
+    recover_incomplete_tx_at, rollback, run_txguard, tx_status, TxGuardRunOptions,
+    DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_TXGUARD_POLL_MS,
 };
 use crate::uci_import::{import_legacy_uci, import_uci_lossless};
 use crate::validate::preflight_check;
@@ -31,6 +32,7 @@ fn print_usage() {
          \x20 drift       [--config <path>] [--state-dir <dir>] [--json]\n\
          \x20 authority   [--json]\n\
          \x20 status      [--state-dir <dir>] [--check-expired] [--json]\n\
+         \x20 txguard     --tx-id <id> [--state-dir <dir>] [--timeout <sec>] [--generation <n>] [--expected-mgmt <url>] [--poll-ms <ms>] [--json]\n\
          \x20 migrate-uci [--uci-dir <dir>] [--out <path>] [--report] [--json]\n\
          \x20 intent      <preset|list> [--config <path>] [--out <path>] [--commit] [--state-dir <dir>] [--timeout <sec>] [--json]"
     );
@@ -67,6 +69,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut uci_dir = PathBuf::from("/etc/config");
     let mut out_path: Option<PathBuf> = None;
     let mut timeout_secs = DEFAULT_CONFIRM_TIMEOUT_SECS;
+    let mut tx_id: Option<String> = None;
+    let mut generation: u64 = 0;
+    let mut expected_mgmt = String::new();
+    let mut poll_ms = DEFAULT_TXGUARD_POLL_MS;
     let mut json = false;
     let mut do_commit = false;
     let mut do_check_expired = false;
@@ -124,6 +130,50 @@ pub fn run_cli(args: &[String]) -> i32 {
                     Ok(v) if v >= 1 => timeout_secs = v,
                     _ => {
                         eprintln!("zwrt-cfg: invalid --timeout '{}'", slice[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--tx-id" => {
+                i += 1;
+                if i >= slice.len() {
+                    eprintln!("zwrt-cfg: --tx-id requires an id");
+                    return 2;
+                }
+                tx_id = Some(slice[i].clone());
+            }
+            "--generation" => {
+                i += 1;
+                if i >= slice.len() {
+                    eprintln!("zwrt-cfg: --generation requires a number");
+                    return 2;
+                }
+                match slice[i].parse::<u64>() {
+                    Ok(v) => generation = v,
+                    Err(_) => {
+                        eprintln!("zwrt-cfg: invalid --generation '{}'", slice[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--expected-mgmt" => {
+                i += 1;
+                if i >= slice.len() {
+                    eprintln!("zwrt-cfg: --expected-mgmt requires a URL");
+                    return 2;
+                }
+                expected_mgmt = slice[i].clone();
+            }
+            "--poll-ms" => {
+                i += 1;
+                if i >= slice.len() {
+                    eprintln!("zwrt-cfg: --poll-ms requires milliseconds");
+                    return 2;
+                }
+                match slice[i].parse::<u64>() {
+                    Ok(v) if v >= 1 => poll_ms = v,
+                    _ => {
+                        eprintln!("zwrt-cfg: invalid --poll-ms '{}'", slice[i]);
                         return 2;
                     }
                 }
@@ -353,6 +403,37 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
             0
+        }
+        "txguard" => {
+            let Some(tx_id) = tx_id else {
+                eprintln!("zwrt-cfg: txguard requires --tx-id <id>");
+                return 2;
+            };
+            let mut opts = TxGuardRunOptions::new(tx_id, &state_dir, timeout_secs);
+            opts.generation = generation;
+            opts.expected_management_path = expected_mgmt;
+            opts.poll_interval_ms = poll_ms;
+            match run_txguard(&opts) {
+                Ok(rep) => {
+                    if json {
+                        println!("{}", rep.to_json());
+                    } else {
+                        println!(
+                            "TXGUARD {} tx_id={} phase={} state={} ({})",
+                            rep.outcome.as_str().to_ascii_uppercase(),
+                            rep.tx_id,
+                            rep.final_phase.as_str(),
+                            rep.state.as_str(),
+                            rep.message
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("zwrt-cfg: {e}");
+                    1
+                }
+            }
         }
         "migrate-uci" => {
             if do_report {

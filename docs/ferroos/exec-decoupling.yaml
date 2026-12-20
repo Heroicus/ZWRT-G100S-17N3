@@ -23,6 +23,91 @@ target_packages:
 
 orphaned_exec_files_target: 0
 
+headless_runtime_subpackages:
+  description: >-
+    Physical OpenWrt headless runtime subpackages implemented in Wave 3 to guarantee
+    zero regressions in Alpha (LuCI depends on runtime) and zero orphaned execution
+    files in GA (LuCI and istoreos-files removed cleanly).
+  packages:
+    - name: "zte-pon-core"
+      source_makefile: "package/zte/zte-pon-tools/Makefile"
+      replaces_runtime_from: "zte-pon-tools"
+      owns:
+        - "/etc/config/pon"
+        - "/lib/upgrade/keep.d/zte-pon-tools"
+        - "/etc/init.d/zte-pon-mac"
+        - "/etc/init.d/zte-pond"
+        - "/etc/uci-defaults/99-zte-onu-network"
+        - "/lib/preinit/99_09_zte_onu_diag"
+        - "/usr/bin/zte-onu-diag"
+        - "/usr/sbin/zte-pon-debug"
+        - "/usr/sbin/zte-onu-bridge-test"
+        - "/usr/sbin/zte-pond"
+        - "/usr/sbin/zte-ponctl"
+        - "/usr/sbin/zte-pon-calibrate"
+        - "/usr/bin/zte-pondctl"
+        - "/usr/bin/pondctl"
+    - name: "zte-pon-runtime"
+      source_makefile: "package/zte/luci-app-zte-pon/Makefile"
+      replaces_runtime_from: "luci-app-zte-pon"
+      owns:
+        - "/etc/config/multidial"
+        - "/etc/config/zwrt-olt"
+        - "/etc/init.d/zwrt-olt"
+        - "/etc/uci-defaults/99-zte-pon-wan-proto"
+        - "/usr/sbin/zte-pon-mgr"
+    - name: "zte-sqm-runtime"
+      source_makefile: "package/zte/luci-app-zte-sqm/Makefile"
+      replaces_runtime_from: "luci-app-zte-sqm"
+      owns:
+        - "/usr/sbin/zte-npu-status"
+    - name: "zte-wifi7-runtime"
+      source_makefile: "package/zte/luci-app-zte-sqm/Makefile"
+      replaces_runtime_from: "luci-app-zte-sqm"
+      owns:
+        - "/usr/sbin/zte-mru"
+        - "/usr/sbin/zte-wifi7"
+        - "/lib/upgrade/keep.d/zte-wifi7"
+    - name: "zte-iptv-runtime"
+      source_makefile: "package/zte/luci-app-zte-iptv/Makefile"
+      replaces_runtime_from: "luci-app-zte-iptv"
+      owns:
+        - "/etc/config/zte_iptv"
+        - "/etc/init.d/zte-iptv"
+        - "/etc/hotplug.d/iface/96-zte-iptv"
+        - "/etc/hotplug.d/net/96-zte-iptv"
+        - "/etc/udhcpc.user.d/50-zte-iptv"
+        - "/usr/sbin/zte-iptv-ctl"
+    - name: "zte-roam-runtime"
+      source_makefile: "package/zte/luci-app-zte-roam/Makefile"
+      replaces_runtime_from: "luci-app-zte-roam"
+      owns:
+        - "/etc/config/zte_roam"
+    - name: "ferro-base-defaults"
+      source_makefile: "package/istoreos-files/Makefile"
+      replaces_runtime_from: "istoreos-files"
+      owns:
+        - "/etc/board.d/10_system"
+        - "/etc/crontabs/root"
+        - "/etc/dropbear/dropbear_failsafe_host_key"
+        - "/etc/hotplug.d/block/09-blockmount"
+        - "/etc/hotplug.d/iface/19-fw-wan-input"
+        - "/etc/init.d/blockmount"
+        - "/etc/init.d/debug"
+        - "/etc/init.d/io_uring"
+        - "/etc/init.d/odhcpd-state"
+        - "/etc/init.d/wan_drop"
+        - "/etc/init.d/zprintk"
+        - "/etc/sysctl.d/12-nf-conntrack-max.conf"
+        - "/etc/sysctl.d/30-quic-go-buffer-size.conf"
+        - "/etc/uci-defaults/09_istoreos"
+        - "/etc/uci-defaults/41_upnp_force"
+        - "/etc/uci-defaults/99_fullcone_nat_fw4"
+        - "/lib/preinit/99_11_failsafe_dropbear_quick"
+        - "/usr/libexec/blockmount.sh"
+        - "/usr/libexec/blockphy.sh"
+        - "/usr/sbin/curl"
+
 packages:
   - legacy_package: "luci-app-zte-pon"
     source_makefile: "package/zte/luci-app-zte-pon/Makefile"

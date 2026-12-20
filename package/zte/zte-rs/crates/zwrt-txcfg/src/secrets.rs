@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use zte_sys::json::JsonWriter;
 
@@ -22,10 +22,50 @@ use crate::toml::{parse_toml, serialize_toml, TomlTable, TomlValue};
 pub const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
 pub const SECRET_REF_SCHEME: &str = "secret://";
 const VAULT_FILE_NAME: &str = "vault.toml";
+const VAULT_TMP_FILE_NAME: &str = "vault.toml.tmp";
 const VAULT_KEY_FILE_NAME: &str = "vault.key";
+const VAULT_KEY_VERSION_PREFIX: &str = "vault.key.v";
 const PBKDF2_ITERATIONS: u32 = 20_000;
 
 static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Overwrite sensitive bytes in memory using volatile writes + a compiler fence so
+/// dead-store elimination cannot elide scrubbing before deallocation or return.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively-borrowed mutable reference to a `u8`.
+        unsafe {
+            std::ptr::write_volatile(b as *mut u8, 0u8);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Sensitive 32-byte key wrapper with automatic volatile zeroization on `Drop` and redacted `Debug`.
+#[derive(Clone)]
+struct SecretKeyBytes([u8; 32]);
+
+impl SecretKeyBytes {
+    fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl Drop for SecretKeyBytes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretKeyBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_PLACEHOLDER)
+    }
+}
 
 /// Versioned secret reference URI: `secret://<domain>/<key>@v<N>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,12 +237,18 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(&ipad);
     inner.update(data);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
-    outer.finalize()
+    let out = outer.finalize();
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_digest);
+    out
 }
 
 /// Constant-time byte slice equality for MAC verification.
@@ -231,6 +277,8 @@ fn pbkdf2_hmac_sha256(passphrase: &[u8], salt: &[u8], iterations: u32) -> [u8; 3
             *o ^= *b;
         }
     }
+    zeroize_bytes(&mut u);
+    zeroize_bytes(&mut msg);
     out
 }
 
@@ -275,9 +323,11 @@ fn seal_authenticated(
     aad: &[u8],
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; 32]) {
-    let (k_enc, k_mac) = derive_subkeys(master_key);
+    let (mut k_enc, mut k_mac) = derive_subkeys(master_key);
     let ciphertext = keystream_xor(&k_enc, nonce, plaintext);
     let tag = compute_auth_tag(&k_mac, aad, nonce, &ciphertext);
+    zeroize_bytes(&mut k_enc);
+    zeroize_bytes(&mut k_mac);
     (ciphertext, tag)
 }
 
@@ -288,14 +338,19 @@ fn open_authenticated(
     ciphertext: &[u8],
     expected_tag: &[u8; 32],
 ) -> Result<Vec<u8>, SecretError> {
-    let (k_enc, k_mac) = derive_subkeys(master_key);
+    let (mut k_enc, mut k_mac) = derive_subkeys(master_key);
     let actual_tag = compute_auth_tag(&k_mac, aad, nonce, ciphertext);
     if !ct_eq(&actual_tag, expected_tag) {
+        zeroize_bytes(&mut k_enc);
+        zeroize_bytes(&mut k_mac);
         return Err(SecretError::IntegrityFailure(
             "authentication tag mismatch (tampered vault record or wrong key)".to_string(),
         ));
     }
-    Ok(keystream_xor(&k_enc, nonce, ciphertext))
+    let plain = keystream_xor(&k_enc, nonce, ciphertext);
+    zeroize_bytes(&mut k_enc);
+    zeroize_bytes(&mut k_mac);
+    Ok(plain)
 }
 
 fn fill_random_bytes(buf: &mut [u8]) -> Result<(), SecretError> {
@@ -345,15 +400,17 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, SecretError> {
 }
 
 fn hex_to_fixed<const N: usize>(hex: &str) -> Result<[u8; N], SecretError> {
-    let v = hex_to_bytes(hex)?;
+    let mut v = hex_to_bytes(hex)?;
     if v.len() != N {
+        let len = v.len();
+        zeroize_bytes(&mut v);
         return Err(SecretError::IntegrityFailure(format!(
-            "expected {N} bytes in vault field, got {}",
-            v.len()
+            "expected {N} bytes in vault field, got {len}"
         )));
     }
     let mut out = [0u8; N];
     out.copy_from_slice(&v);
+    zeroize_bytes(&mut v);
     Ok(out)
 }
 
@@ -450,6 +507,113 @@ fn verify_file_mode_0600(path: &Path) -> Result<(), SecretError> {
     Ok(())
 }
 
+/// Stage serialized `vault.toml` payload into `<vault_dir>/vault.toml.tmp` with strict `0600`
+/// permissions, `fsync` on the staged file, and `fsync` on `vault_dir` BEFORE commit rename.
+fn stage_vault_file_0600(vault_dir: &Path, content: &[u8]) -> Result<PathBuf, SecretError> {
+    ensure_secure_dir_0700(vault_dir)?;
+    let tmp_path = vault_dir.join(VAULT_TMP_FILE_NAME);
+    if fs::symlink_metadata(&tmp_path).is_ok() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| {
+                SecretError::Io(format!("failed to create '{}': {e}", tmp_path.display()))
+            })?;
+        if let Err(e) = f.write_all(content) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SecretError::Io(format!(
+                "failed to write '{}': {e}",
+                tmp_path.display()
+            )));
+        }
+        if let Err(e) = f.sync_all() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SecretError::Io(format!(
+                "failed to fsync '{}': {e}",
+                tmp_path.display()
+            )));
+        }
+    }
+    if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SecretError::Io(format!(
+            "failed to chmod 0600 '{}': {e}",
+            tmp_path.display()
+        )));
+    }
+    fsync_dir(vault_dir).map_err(SecretError::Io)?;
+    Ok(tmp_path)
+}
+
+/// Single atomic commit point: rename `<vault_dir>/vault.toml.tmp` over `<vault_dir>/vault.toml`
+/// and fsync the parent directory.
+pub(crate) fn commit_staged_vault_file(vault_dir: &Path, tmp_path: &Path) -> Result<(), SecretError> {
+    let final_path = vault_dir.join(VAULT_FILE_NAME);
+    fs::rename(tmp_path, &final_path).map_err(|e| {
+        SecretError::Io(format!(
+            "failed to atomically commit '{}' -> '{}': {e}",
+            tmp_path.display(),
+            final_path.display()
+        ))
+    })?;
+    fsync_dir(vault_dir).map_err(SecretError::Io)?;
+    Ok(())
+}
+
+/// Remove orphaned `vault.toml.tmp` and any key files that do not match `active_key_version`
+/// (including uncommitted newer `vault.key.v<N>` from a pre-commit power loss AND superseded
+/// `vault.key.v<N-1>` / legacy `vault.key` from a post-commit power loss).
+pub(crate) fn cleanup_stale_key_files(
+    vault_dir: &Path,
+    active_key_version: Option<u64>,
+) -> Result<usize, SecretError> {
+    let entries = match fs::read_dir(vault_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(SecretError::Io(format!(
+                "failed to scan vault dir '{}': {e}",
+                vault_dir.display()
+            )))
+        }
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let should_remove = if name == VAULT_TMP_FILE_NAME {
+            true
+        } else if name == VAULT_KEY_FILE_NAME {
+            // Keep legacy `vault.key` ONLY while active_key_version == Some(0).
+            active_key_version != Some(0)
+        } else if let Some(ver_str) = name.strip_prefix(VAULT_KEY_VERSION_PREFIX) {
+            if let Ok(ver) = ver_str.parse::<u64>() {
+                active_key_version != Some(ver)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_remove {
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        fsync_dir(vault_dir).map_err(SecretError::Io)?;
+    }
+    Ok(removed)
+}
+
 // ---------------------------------------------------------------------------
 // Vault Unlock Mode & Encrypted Persistent Store
 // ---------------------------------------------------------------------------
@@ -481,7 +645,7 @@ impl VaultUnlockMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct EncryptedSecretEntry {
     secret_ref: SecretRef,
     created_at_sec: u64,
@@ -490,58 +654,168 @@ struct EncryptedSecretEntry {
     tag: [u8; 32],
 }
 
+impl fmt::Debug for EncryptedSecretEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedSecretEntry")
+            .field("secret_ref", &self.secret_ref)
+            .field("created_at_sec", &self.created_at_sec)
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish()
+    }
+}
+
+/// Staged state for crash-safe versioned key rotation (`vault.key.v<N>` + `vault.toml.tmp`).
+/// Kept internal (`pub(crate)`) so crash-recovery tests can exercise pre-commit and post-commit
+/// power loss across the exact production commit point.
+pub(crate) struct PreparedRotation {
+    pub(crate) new_key_version: u64,
+    pub(crate) new_key_path: PathBuf,
+    pub(crate) tmp_vault_path: PathBuf,
+    new_salt: [u8; 16],
+    new_key_check_mac: [u8; 32],
+    new_master_key: SecretKeyBytes,
+    new_entries: BTreeMap<String, EncryptedSecretEntry>,
+}
+
+impl Drop for PreparedRotation {
+    fn drop(&mut self) {
+        self.new_master_key.zeroize();
+        zeroize_bytes(&mut self.new_salt);
+        zeroize_bytes(&mut self.new_key_check_mac);
+    }
+}
+
 /// Local `0600` encrypted versioned Secret Vault backing `SecretRef` resolution and rollback.
-#[derive(Clone, Debug)]
+///
+/// Security invariants:
+/// - Hand-written redacted `Debug` never emits `master_key`, `salt`, or `key_check_mac`.
+/// - `Drop` and `lock()` scrub in-memory key material via `std::ptr::write_volatile` + compiler fence.
+/// - Mode A key rotation uses versioned key files (`vault.key.v<N>`) with `rename(vault.toml.tmp, vault.toml)`
+///   as the single atomic commit point so power loss before or after commit never tears key/ciphertext state.
+#[derive(Clone)]
 pub struct SecretVault {
     vault_dir: PathBuf,
     unlock_mode: VaultUnlockMode,
+    key_version: u64,
     salt: [u8; 16],
     key_check_mac: [u8; 32],
-    master_key: Option<[u8; 32]>,
+    master_key: Option<SecretKeyBytes>,
     entries: BTreeMap<String, EncryptedSecretEntry>,
 }
 
+impl fmt::Debug for SecretVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretVault")
+            .field("vault_dir", &self.vault_dir)
+            .field("unlock_mode", &self.unlock_mode)
+            .field("key_version", &self.key_version)
+            .field("unlocked", &self.master_key.is_some())
+            .field("master_key", &REDACTED_PLACEHOLDER)
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Drop for SecretVault {
+    fn drop(&mut self) {
+        if let Some(ref mut mk) = self.master_key {
+            mk.zeroize();
+        }
+        self.master_key = None;
+        zeroize_bytes(&mut self.salt);
+        zeroize_bytes(&mut self.key_check_mac);
+    }
+}
+
 impl SecretVault {
+    /// Resolve the Mode A master key file path for `key_version`.
+    /// - `key_version == 0`: legacy unversioned `vault.key` (backward-compatible read/upgrade)
+    /// - `key_version >= 1`: versioned `vault.key.v<N>`
+    pub fn key_file_path_for_version(vault_dir: &Path, key_version: u64) -> PathBuf {
+        if key_version == 0 {
+            vault_dir.join(VAULT_KEY_FILE_NAME)
+        } else {
+            vault_dir.join(format!("{VAULT_KEY_VERSION_PREFIX}{key_version}"))
+        }
+    }
+
+    /// Return the active master key version (`>= 1` for versioned Mode A vaults, `0` for legacy or Mode B).
+    pub fn key_version(&self) -> u64 {
+        self.key_version
+    }
+
     /// Open an existing Mode A auto-boot vault or initialize a new one inside `vault_dir` (`0700`).
+    ///
+    /// On open, automatically recovers from any interrupted key rotation:
+    /// - Power loss BEFORE `rename(vault.toml.tmp, vault.toml)`: unlocks with old `vault.key.v<N-1>`
+    ///   and cleans up orphaned `vault.toml.tmp` and uncommitted `vault.key.v<N>`.
+    /// - Power loss AFTER `rename(vault.toml.tmp, vault.toml)`: unlocks with new `vault.key.v<N>`
+    ///   and cleans up superseded `vault.key.v<N-1>` (and legacy `vault.key`).
     pub fn open_or_init_auto(vault_dir: &Path) -> Result<Self, SecretError> {
         ensure_secure_dir_0700(vault_dir)?;
         let vault_path = vault_dir.join(VAULT_FILE_NAME);
-        let key_path = vault_dir.join(VAULT_KEY_FILE_NAME);
 
         if vault_path.exists() {
             verify_file_mode_0600(&vault_path)?;
             let mut vault = Self::load_file_locked(vault_dir)?;
             if vault.unlock_mode == VaultUnlockMode::ModeAAutoBoot {
+                let key_path = Self::key_file_path_for_version(vault_dir, vault.key_version);
                 verify_file_mode_0600(&key_path)?;
-                let key_hex = fs::read_to_string(&key_path)
+                let mut key_hex = fs::read_to_string(&key_path)
                     .map_err(|e| SecretError::Io(format!("failed to read vault key: {e}")))?;
-                let mk: [u8; 32] = hex_to_fixed(&key_hex)?;
+                let mk_res = hex_to_fixed::<32>(&key_hex);
+                // SAFETY: UTF-8 string buffer is dropped immediately after scrubbing with NUL bytes.
+                unsafe {
+                    zeroize_bytes(key_hex.as_bytes_mut());
+                }
+                let mut mk = mk_res?;
                 let check = hmac_sha256(&mk, &vault.salt);
                 if !ct_eq(&check, &vault.key_check_mac) {
+                    zeroize_bytes(&mut mk);
                     return Err(SecretError::IntegrityFailure(
                         "vault master key verification failed".to_string(),
                     ));
                 }
-                vault.master_key = Some(mk);
+                vault.master_key = Some(SecretKeyBytes(mk));
+                zeroize_bytes(&mut mk);
+                // Clean up any orphaned uncommitted temp/key files or superseded old keys.
+                let _ = cleanup_stale_key_files(vault_dir, Some(vault.key_version));
             }
             return Ok(vault);
         }
 
+        // Fresh initialization: clear any aborted prior init artifacts first.
+        let _ = cleanup_stale_key_files(vault_dir, None);
+
+        let initial_key_version = 1u64;
         let mut master_key = [0u8; 32];
         let mut salt = [0u8; 16];
         fill_random_bytes(&mut master_key)?;
         fill_random_bytes(&mut salt)?;
         let key_check_mac = hmac_sha256(&master_key, &salt);
 
-        write_secret_file_atomic_0600(&key_path, bytes_to_hex(&master_key).as_bytes())?;
+        let key_path = Self::key_file_path_for_version(vault_dir, initial_key_version);
+        let mut key_hex = bytes_to_hex(&master_key);
+        let write_key_res = write_secret_file_atomic_0600(&key_path, key_hex.as_bytes());
+        // SAFETY: `key_hex` is dropped right after zeroizing its backing bytes.
+        unsafe {
+            zeroize_bytes(key_hex.as_bytes_mut());
+        }
+        if let Err(e) = write_key_res {
+            zeroize_bytes(&mut master_key);
+            return Err(e);
+        }
+
         let vault = Self {
             vault_dir: vault_dir.to_path_buf(),
             unlock_mode: VaultUnlockMode::ModeAAutoBoot,
+            key_version: initial_key_version,
             salt,
             key_check_mac,
-            master_key: Some(master_key),
+            master_key: Some(SecretKeyBytes(master_key)),
             entries: BTreeMap::new(),
         };
+        zeroize_bytes(&mut master_key);
         vault.persist()?;
         Ok(vault)
     }
@@ -555,23 +829,22 @@ impl SecretVault {
         ensure_secure_dir_0700(vault_dir)?;
         let mut salt = [0u8; 16];
         fill_random_bytes(&mut salt)?;
-        let master_key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, PBKDF2_ITERATIONS);
+        let mut master_key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, PBKDF2_ITERATIONS);
         let key_check_mac = hmac_sha256(&master_key, &salt);
 
-        // Ensure no plaintext/auto-boot key file sits alongside a Mode B vault.
-        let key_path = vault_dir.join(VAULT_KEY_FILE_NAME);
-        if key_path.exists() {
-            let _ = fs::remove_file(&key_path);
-        }
+        // Ensure no plaintext/auto-boot key file (legacy or versioned) sits alongside a Mode B vault.
+        let _ = cleanup_stale_key_files(vault_dir, None);
 
         let vault = Self {
             vault_dir: vault_dir.to_path_buf(),
             unlock_mode: VaultUnlockMode::ModeBExternalUnlock,
+            key_version: 0,
             salt,
             key_check_mac,
-            master_key: Some(master_key),
+            master_key: Some(SecretKeyBytes(master_key)),
             entries: BTreeMap::new(),
         };
+        zeroize_bytes(&mut master_key);
         vault.persist()?;
         Ok(vault)
     }
@@ -594,19 +867,21 @@ impl SecretVault {
 
     pub fn lock(&mut self) {
         if let Some(ref mut mk) = self.master_key {
-            mk.fill(0);
+            mk.zeroize();
         }
         self.master_key = None;
     }
 
     /// Unlock a Mode B vault with the external admin passphrase.
     pub fn unlock_with_passphrase(&mut self, passphrase: &str) -> Result<(), SecretError> {
-        let candidate = pbkdf2_hmac_sha256(passphrase.as_bytes(), &self.salt, PBKDF2_ITERATIONS);
+        let mut candidate = pbkdf2_hmac_sha256(passphrase.as_bytes(), &self.salt, PBKDF2_ITERATIONS);
         let check = hmac_sha256(&candidate, &self.salt);
         if !ct_eq(&check, &self.key_check_mac) {
+            zeroize_bytes(&mut candidate);
             return Err(SecretError::InvalidPassphrase);
         }
-        self.master_key = Some(candidate);
+        self.master_key = Some(SecretKeyBytes(candidate));
+        zeroize_bytes(&mut candidate);
         Ok(())
     }
 
@@ -619,14 +894,21 @@ impl SecretVault {
         plaintext: &str,
         now_sec: u64,
     ) -> Result<SecretRef, SecretError> {
-        let mk = self.master_key.ok_or(SecretError::VaultLocked)?;
+        if !self.is_unlocked() {
+            return Err(SecretError::VaultLocked);
+        }
         let _ = SecretRef::new(domain, key, 1)?;
 
         let existing_versions = self.versions(domain, key);
         if let Some(&latest_ver) = existing_versions.last() {
             let latest_ref = SecretRef::new(domain, key, latest_ver)?;
-            if let Ok(existing_plain) = self.get(&latest_ref) {
-                if ct_eq(existing_plain.as_bytes(), plaintext.as_bytes()) {
+            if let Ok(mut existing_plain) = self.get(&latest_ref) {
+                let same = ct_eq(existing_plain.as_bytes(), plaintext.as_bytes());
+                // SAFETY: `existing_plain` is dropped immediately after scrubbing.
+                unsafe {
+                    zeroize_bytes(existing_plain.as_bytes_mut());
+                }
+                if same {
                     return Ok(latest_ref);
                 }
             }
@@ -637,7 +919,14 @@ impl SecretVault {
         let uri = secret_ref.to_uri();
         let mut nonce = [0u8; 16];
         fill_random_bytes(&mut nonce)?;
-        let (ciphertext, tag) = seal_authenticated(&mk, &nonce, uri.as_bytes(), plaintext.as_bytes());
+        let (ciphertext, tag) = {
+            let mk = self
+                .master_key
+                .as_ref()
+                .ok_or(SecretError::VaultLocked)?
+                .as_bytes();
+            seal_authenticated(mk, &nonce, uri.as_bytes(), plaintext.as_bytes())
+        };
 
         self.entries.insert(
             uri,
@@ -655,20 +944,26 @@ impl SecretVault {
 
     /// Resolve and authenticate a specific versioned `SecretRef` back to plaintext in memory.
     pub fn get(&self, secret_ref: &SecretRef) -> Result<String, SecretError> {
-        let mk = self.master_key.ok_or(SecretError::VaultLocked)?;
+        let mk = self
+            .master_key
+            .as_ref()
+            .ok_or(SecretError::VaultLocked)?
+            .as_bytes();
         let uri = secret_ref.to_uri();
         let entry = self
             .entries
             .get(&uri)
             .ok_or_else(|| SecretError::NotFound(uri.clone()))?;
         let plain_bytes = open_authenticated(
-            &mk,
+            mk,
             &entry.nonce,
             uri.as_bytes(),
             &entry.ciphertext,
             &entry.tag,
         )?;
-        String::from_utf8(plain_bytes).map_err(|_| {
+        String::from_utf8(plain_bytes).map_err(|e| {
+            let mut raw = e.into_bytes();
+            zeroize_bytes(&mut raw);
             SecretError::IntegrityFailure(format!("decrypted secret '{uri}' is not valid UTF-8"))
         })
     }
@@ -734,39 +1029,74 @@ impl SecretVault {
         Ok(removed)
     }
 
-    /// Rotate the Mode A master key and re-encrypt every stored revision (used for cross-board
-    /// migration rebind so factory identity material is never reused).
-    pub fn rotate_master_key_auto(&mut self) -> Result<(), SecretError> {
-        let old_mk = self.master_key.ok_or(SecretError::VaultLocked)?;
+    /// Stage a crash-safe versioned key rotation on disk WITHOUT touching `vault.toml` yet:
+    /// 1. Re-encrypt every entry under a fresh random master key `v<N>`.
+    /// 2. Write `vault.key.v<N>` (`0600` + `fsync` + parent dir `fsync`).
+    /// 3. Write `vault.toml.tmp` (`0600` + `fsync` + parent dir `fsync`) referencing `key_version = N`.
+    ///
+    /// The caller completes the rotation by atomically renaming `vault.toml.tmp -> vault.toml`
+    /// (single commit point) and then removing superseded `vault.key.v<N-1>`.
+    pub(crate) fn prepare_rotation_staged(&self) -> Result<PreparedRotation, SecretError> {
+        let old_mk = self
+            .master_key
+            .as_ref()
+            .ok_or(SecretError::VaultLocked)?
+            .as_bytes();
         if self.unlock_mode != VaultUnlockMode::ModeAAutoBoot {
             return Err(SecretError::IntegrityFailure(
                 "rotate_master_key_auto only applies to Mode A auto-boot vault".to_string(),
             ));
         }
 
-        let mut decrypted: Vec<(String, SecretRef, u64, Vec<u8>)> = Vec::with_capacity(self.entries.len());
+        let mut decrypted: Vec<(String, SecretRef, u64, Vec<u8>)> =
+            Vec::with_capacity(self.entries.len());
         for (uri, entry) in &self.entries {
-            let plain = open_authenticated(
-                &old_mk,
+            match open_authenticated(
+                old_mk,
                 &entry.nonce,
                 uri.as_bytes(),
                 &entry.ciphertext,
                 &entry.tag,
-            )?;
-            decrypted.push((uri.clone(), entry.secret_ref.clone(), entry.created_at_sec, plain));
+            ) {
+                Ok(plain) => decrypted.push((
+                    uri.clone(),
+                    entry.secret_ref.clone(),
+                    entry.created_at_sec,
+                    plain,
+                )),
+                Err(e) => {
+                    for (_, _, _, ref mut p) in &mut decrypted {
+                        zeroize_bytes(p);
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         let mut new_mk = [0u8; 32];
         let mut new_salt = [0u8; 16];
-        fill_random_bytes(&mut new_mk)?;
-        fill_random_bytes(&mut new_salt)?;
+        if let Err(e) = fill_random_bytes(&mut new_mk).and_then(|_| fill_random_bytes(&mut new_salt))
+        {
+            zeroize_bytes(&mut new_mk);
+            zeroize_bytes(&mut new_salt);
+            for (_, _, _, ref mut p) in &mut decrypted {
+                zeroize_bytes(p);
+            }
+            return Err(e);
+        }
         let new_check = hmac_sha256(&new_mk, &new_salt);
 
         let mut new_entries = BTreeMap::new();
-        for (uri, sref, created_at_sec, plain) in decrypted {
+        for (uri, sref, created_at_sec, mut plain) in decrypted {
             let mut nonce = [0u8; 16];
-            fill_random_bytes(&mut nonce)?;
+            if let Err(e) = fill_random_bytes(&mut nonce) {
+                zeroize_bytes(&mut plain);
+                zeroize_bytes(&mut new_mk);
+                zeroize_bytes(&mut new_salt);
+                return Err(e);
+            }
             let (ciphertext, tag) = seal_authenticated(&new_mk, &nonce, uri.as_bytes(), &plain);
+            zeroize_bytes(&mut plain);
             new_entries.insert(
                 uri,
                 EncryptedSecretEntry {
@@ -779,34 +1109,116 @@ impl SecretVault {
             );
         }
 
-        let key_path = self.vault_dir.join(VAULT_KEY_FILE_NAME);
-        write_secret_file_atomic_0600(&key_path, bytes_to_hex(&new_mk).as_bytes())?;
-        self.salt = new_salt;
-        self.key_check_mac = new_check;
-        self.master_key = Some(new_mk);
-        self.entries = new_entries;
-        self.persist()
+        let new_key_version = self
+            .key_version
+            .checked_add(1)
+            .ok_or_else(|| SecretError::Io("vault key_version overflow".to_string()))?;
+        let new_key_path = Self::key_file_path_for_version(&self.vault_dir, new_key_version);
+
+        // Step 1: Persist new versioned key file `vault.key.v<N>` (0600 + fsync + dir fsync).
+        let mut key_hex = bytes_to_hex(&new_mk);
+        let write_key_res = write_secret_file_atomic_0600(&new_key_path, key_hex.as_bytes());
+        // SAFETY: `key_hex` is dropped right after zeroizing.
+        unsafe {
+            zeroize_bytes(key_hex.as_bytes_mut());
+        }
+        if let Err(e) = write_key_res {
+            zeroize_bytes(&mut new_mk);
+            zeroize_bytes(&mut new_salt);
+            return Err(e);
+        }
+
+        // Step 2: Stage new `vault.toml.tmp` referencing `key_version = N` (0600 + fsync + dir fsync).
+        let toml_text = Self::serialize_vault_toml(
+            self.unlock_mode,
+            new_key_version,
+            &new_salt,
+            &new_check,
+            &new_entries,
+        );
+        let tmp_vault_path = match stage_vault_file_0600(&self.vault_dir, toml_text.as_bytes()) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&new_key_path);
+                let _ = fsync_dir(&self.vault_dir);
+                zeroize_bytes(&mut new_mk);
+                zeroize_bytes(&mut new_salt);
+                return Err(e);
+            }
+        };
+
+        let new_master_key = SecretKeyBytes(new_mk);
+        zeroize_bytes(&mut new_mk);
+
+        Ok(PreparedRotation {
+            new_key_version,
+            new_key_path,
+            tmp_vault_path,
+            new_salt,
+            new_key_check_mac: new_check,
+            new_master_key,
+            new_entries,
+        })
     }
 
-    fn persist(&self) -> Result<(), SecretError> {
+    /// Crash-safe Mode A master key rotation using versioned key files (`vault.key.v<N>`):
+    /// 1. Write `vault.key.v<N>` (`0600` + `fsync` + parent dir `fsync`).
+    /// 2. Stage `vault.toml.tmp` referencing `key_version = N` (`0600` + `fsync` + parent dir `fsync`).
+    /// 3. Atomically `rename(vault.toml.tmp -> vault.toml)` + parent dir `fsync` (single commit point).
+    /// 4. Remove superseded `vault.key.v<N-1>` (and legacy `vault.key` if migrating from v0).
+    ///
+    /// Power loss before step 3 cleanly reopens `vault.toml` at `v<N-1>`; power loss after step 3
+    /// cleanly reopens `vault.toml` at `v<N>` and purges the superseded key file.
+    pub fn rotate_master_key_auto(&mut self) -> Result<(), SecretError> {
+        let mut staged = self.prepare_rotation_staged()?;
+
+        // Step 3: Single atomic commit point — `vault.toml` atomically switches to `key_version = N`.
+        if let Err(e) = commit_staged_vault_file(&self.vault_dir, &staged.tmp_vault_path) {
+            let _ = fs::remove_file(&staged.tmp_vault_path);
+            let _ = fs::remove_file(&staged.new_key_path);
+            let _ = fsync_dir(&self.vault_dir);
+            return Err(e);
+        }
+
+        // Commit succeeded on disk: swap in-memory state (old master_key is zeroized via Drop).
+        let new_ver = staged.new_key_version;
+        self.key_version = new_ver;
+        self.salt = staged.new_salt;
+        self.key_check_mac = staged.new_key_check_mac;
+        self.master_key = Some(staged.new_master_key.clone());
+        self.entries = std::mem::take(&mut staged.new_entries);
+
+        // Step 4: Clean up superseded `vault.key.v<N-1>` (best-effort; also retried on next open).
+        let _ = cleanup_stale_key_files(&self.vault_dir, Some(new_ver));
+        Ok(())
+    }
+
+    fn serialize_vault_toml(
+        unlock_mode: VaultUnlockMode,
+        key_version: u64,
+        salt: &[u8; 16],
+        key_check_mac: &[u8; 32],
+        entries: &BTreeMap<String, EncryptedSecretEntry>,
+    ) -> String {
         let mut meta = TomlTable::new();
         meta.insert("schema".into(), TomlValue::String("ferro-vault/v1".to_string()));
         meta.insert(
             "unlock_mode".into(),
-            TomlValue::String(self.unlock_mode.as_str().to_string()),
+            TomlValue::String(unlock_mode.as_str().to_string()),
         );
-        meta.insert("salt_hex".into(), TomlValue::String(bytes_to_hex(&self.salt)));
+        meta.insert("key_version".into(), TomlValue::Int(key_version as i64));
+        meta.insert("salt_hex".into(), TomlValue::String(bytes_to_hex(salt)));
         meta.insert(
             "key_check_mac".into(),
-            TomlValue::String(bytes_to_hex(&self.key_check_mac)),
+            TomlValue::String(bytes_to_hex(key_check_mac)),
         );
 
         let mut root = TomlTable::new();
         root.insert("vault".into(), TomlValue::Table(meta));
 
-        if !self.entries.is_empty() {
-            let mut arr = Vec::with_capacity(self.entries.len());
-            for (uri, entry) in &self.entries {
+        if !entries.is_empty() {
+            let mut arr = Vec::with_capacity(entries.len());
+            for (uri, entry) in entries {
                 let mut t = TomlTable::new();
                 t.insert("ref".into(), TomlValue::String(uri.clone()));
                 t.insert(
@@ -830,9 +1242,19 @@ impl SecretVault {
             root.insert("secrets".into(), TomlValue::Array(arr));
         }
 
-        let toml_text = serialize_toml(&root);
-        let path = self.vault_dir.join(VAULT_FILE_NAME);
-        write_secret_file_atomic_0600(&path, toml_text.as_bytes())
+        serialize_toml(&root)
+    }
+
+    fn persist(&self) -> Result<(), SecretError> {
+        let toml_text = Self::serialize_vault_toml(
+            self.unlock_mode,
+            self.key_version,
+            &self.salt,
+            &self.key_check_mac,
+            &self.entries,
+        );
+        let tmp_path = stage_vault_file_0600(&self.vault_dir, toml_text.as_bytes())?;
+        commit_staged_vault_file(&self.vault_dir, &tmp_path)
     }
 
     fn load_file_locked(vault_dir: &Path) -> Result<Self, SecretError> {
@@ -850,6 +1272,10 @@ impl SecretVault {
                 .and_then(|v| v.as_str())
                 .unwrap_or("mode_a_auto_boot"),
         );
+        let key_version = meta
+            .get("key_version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let salt_hex = meta
             .get("salt_hex")
             .and_then(|v| v.as_str())
@@ -907,6 +1333,7 @@ impl SecretVault {
         Ok(Self {
             vault_dir: vault_dir.to_path_buf(),
             unlock_mode,
+            key_version,
             salt,
             key_check_mac,
             master_key: None,
@@ -1177,5 +1604,181 @@ mod tests {
         ] {
             assert!(SecretRef::parse(bad).is_err(), "must reject '{bad}'");
         }
+    }
+
+    fn test_tmp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("zwrt_secrets_test_{}_{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn secret_vault_debug_redacts_master_key_and_drop_zeroizes_bytes() {
+        let dir = test_tmp_dir("debug_zeroize");
+        let vault_dir = dir.join("vault");
+        let mut vault = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        let _ = vault.put("wan", "wan0.password", "ultra-secret-pppoe", 100).unwrap();
+
+        let mk_copy = *vault.master_key.as_ref().unwrap().as_bytes();
+        let mk_hex = bytes_to_hex(&mk_copy);
+        let salt_hex = bytes_to_hex(&vault.salt);
+        let mac_hex = bytes_to_hex(&vault.key_check_mac);
+        let mk_first4 = format!("{}, {}, {}, {}", mk_copy[0], mk_copy[1], mk_copy[2], mk_copy[3]);
+
+        let dbg_compact = format!("{:?}", vault);
+        let dbg_pretty = format!("{:#?}", vault);
+        for dbg in [&dbg_compact, &dbg_pretty] {
+            assert!(dbg.contains(REDACTED_PLACEHOLDER), "Debug must show REDACTED marker: {dbg}");
+            assert!(!dbg.contains(&mk_hex), "Debug leaked master_key hex: {dbg}");
+            assert!(!dbg.contains(&mk_first4), "Debug leaked master_key bytes: {dbg}");
+            assert!(!dbg.contains(&salt_hex), "Debug leaked salt: {dbg}");
+            assert!(!dbg.contains(&mac_hex), "Debug leaked key_check_mac: {dbg}");
+            assert!(!dbg.contains("ultra-secret-pppoe"), "Debug leaked plaintext: {dbg}");
+        }
+
+        // Verify `SecretKeyBytes::drop` scrubs all 32 key bytes in-place using volatile writes.
+        let mut slot = std::mem::MaybeUninit::new(SecretKeyBytes([0xA5u8; 32]));
+        unsafe {
+            let raw_ptr = slot.as_mut_ptr() as *mut [u8; 32];
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            let scrubbed = std::ptr::read_volatile(raw_ptr);
+            assert_eq!(scrubbed, [0u8; 32], "Drop must volatile-zero all 32 key bytes");
+        }
+
+        // Verify `lock()` scrubs and clears `master_key`.
+        vault.lock();
+        assert!(!vault.is_unlocked());
+        assert!(format!("{:?}", vault).contains("unlocked: false"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_vault_versioned_key_rotation_recovers_from_pre_and_post_commit_power_loss() {
+        let dir = test_tmp_dir("rotation_crash");
+        let vault_dir = dir.join("vault");
+
+        // Fresh Mode A vault starts at key_version = 1 with `vault.key.v1` (0600).
+        let mut vault = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(vault.key_version(), 1);
+        assert!(vault_dir.join("vault.key.v1").exists());
+        assert!(!vault_dir.join("vault.key").exists());
+
+        let r1 = vault.put("wan", "wan0.password", "pppoe-pass-v1", 1000).unwrap();
+        let r2 = vault.put("wifi", "radio1.key", "wifi7-5g-key-v1", 1001).unwrap();
+
+        // === Crash Simulation 1: Power loss BEFORE commit rename ===
+        // Stage `vault.key.v2` (0600 + fsync) + `vault.toml.tmp` (`key_version = 2`),
+        // then drop without calling `commit_staged_vault_file` (simulating abrupt power cut).
+        {
+            let staged = vault.prepare_rotation_staged().unwrap();
+            assert_eq!(staged.new_key_version, 2);
+            assert!(vault_dir.join("vault.key.v1").exists());
+            assert!(vault_dir.join("vault.key.v2").exists());
+            assert!(vault_dir.join("vault.toml.tmp").exists());
+            assert_eq!(
+                fs::symlink_metadata(vault_dir.join("vault.key.v2"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let tmp_txt = fs::read_to_string(vault_dir.join("vault.toml.tmp")).unwrap();
+            assert!(tmp_txt.contains("key_version = 2"));
+            let live_txt = fs::read_to_string(vault_dir.join("vault.toml")).unwrap();
+            assert!(live_txt.contains("key_version = 1"));
+            // Drop `staged` + `vault` to simulate process death before atomic rename.
+        }
+        drop(vault);
+
+        // Reboot recovery: must unlock cleanly at v1, decrypt both secrets, and purge uncommitted v2 + tmp.
+        let recovered_pre = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(recovered_pre.key_version(), 1);
+        assert_eq!(recovered_pre.get(&r1).unwrap(), "pppoe-pass-v1");
+        assert_eq!(recovered_pre.get(&r2).unwrap(), "wifi7-5g-key-v1");
+        assert!(vault_dir.join("vault.key.v1").exists());
+        assert!(!vault_dir.join("vault.key.v2").exists(), "uncommitted vault.key.v2 must be cleaned");
+        assert!(!vault_dir.join("vault.toml.tmp").exists(), "uncommitted vault.toml.tmp must be cleaned");
+
+        // === Crash Simulation 2: Power loss AFTER commit rename, BEFORE deleting old key ===
+        {
+            let staged = recovered_pre.prepare_rotation_staged().unwrap();
+            assert_eq!(staged.new_key_version, 2);
+            commit_staged_vault_file(&vault_dir, &staged.tmp_vault_path).unwrap();
+            // Simulate abrupt power loss BEFORE `cleanup_stale_key_files`: both v1 & v2 exist on disk!
+            assert!(vault_dir.join("vault.key.v1").exists());
+            assert!(vault_dir.join("vault.key.v2").exists());
+            assert!(!vault_dir.join("vault.toml.tmp").exists());
+        }
+        drop(recovered_pre);
+
+        // Reboot recovery: must unlock cleanly at v2 with `vault.key.v2`, decrypt all secrets,
+        // and purge superseded `vault.key.v1` from disk!
+        let mut recovered_post = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(recovered_post.key_version(), 2);
+        assert_eq!(recovered_post.get(&r1).unwrap(), "pppoe-pass-v1");
+        assert_eq!(recovered_post.get(&r2).unwrap(), "wifi7-5g-key-v1");
+        assert!(vault_dir.join("vault.key.v2").exists());
+        assert!(!vault_dir.join("vault.key.v1").exists(), "superseded vault.key.v1 must be removed");
+
+        // Subsequent normal rotation v2 -> v3 works cleanly end-to-end.
+        recovered_post.rotate_master_key_auto().unwrap();
+        assert_eq!(recovered_post.key_version(), 3);
+        assert!(vault_dir.join("vault.key.v3").exists());
+        assert!(!vault_dir.join("vault.key.v2").exists());
+        let reopened_v3 = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(reopened_v3.key_version(), 3);
+        assert_eq!(reopened_v3.get(&r1).unwrap(), "pppoe-pass-v1");
+        assert_eq!(reopened_v3.get(&r2).unwrap(), "wifi7-5g-key-v1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_vault_legacy_v0_unversioned_key_upgrades_cleanly_on_rotate() {
+        let dir = test_tmp_dir("legacy_v0_upgrade");
+        let vault_dir = dir.join("vault");
+        ensure_secure_dir_0700(&vault_dir).unwrap();
+
+        // Construct a legacy Wave 2 vault (no `key_version` field, unversioned `vault.key`).
+        let mk = [0x42u8; 32];
+        let salt = [0x11u8; 16];
+        let mac = hmac_sha256(&mk, &salt);
+        let nonce = [0x22u8; 16];
+        let sref = SecretRef::parse("secret://wan/wan0.password@v1").unwrap();
+        let (ct, tag) = seal_authenticated(&mk, &nonce, sref.to_uri().as_bytes(), b"legacy-pass");
+
+        write_secret_file_atomic_0600(&vault_dir.join("vault.key"), bytes_to_hex(&mk).as_bytes())
+            .unwrap();
+        let legacy_toml = format!(
+            "[vault]\nschema = \"ferro-vault/v1\"\nunlock_mode = \"mode_a_auto_boot\"\nsalt_hex = \"{}\"\nkey_check_mac = \"{}\"\n\n[[secrets]]\nref = \"{}\"\ncreated_at_sec = 500\nnonce_hex = \"{}\"\nciphertext_hex = \"{}\"\ntag_hex = \"{}\"\n",
+            bytes_to_hex(&salt),
+            bytes_to_hex(&mac),
+            sref.to_uri(),
+            bytes_to_hex(&nonce),
+            bytes_to_hex(&ct),
+            bytes_to_hex(&tag),
+        );
+        write_secret_file_atomic_0600(&vault_dir.join("vault.toml"), legacy_toml.as_bytes()).unwrap();
+
+        let mut v = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(v.key_version(), 0);
+        assert_eq!(v.get(&sref).unwrap(), "legacy-pass");
+        assert!(vault_dir.join("vault.key").exists());
+
+        // Rotating upgrades seamlessly to versioned `vault.key.v1` and removes legacy `vault.key`.
+        v.rotate_master_key_auto().unwrap();
+        assert_eq!(v.key_version(), 1);
+        assert!(vault_dir.join("vault.key.v1").exists());
+        assert!(!vault_dir.join("vault.key").exists());
+
+        let reopened = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(reopened.key_version(), 1);
+        assert_eq!(reopened.get(&sref).unwrap(), "legacy-pass");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

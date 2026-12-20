@@ -139,9 +139,10 @@ impl SseBus {
             if let Some(oldest) = st.history.front() {
                 if last_id + 1 < oldest.id {
                     // Gap exceeded history window: instruct client to resync full snapshot
+                    // Pure dot-separated lowercase event name per events.yaml:106-107
                     initial_queue.push_back(SseEvent {
                         id: st.next_event_id.saturating_sub(1),
-                        event: "stream.resync_required".to_string(),
+                        event: "stream.resync".to_string(),
                         data: format!(
                             "{{\"reason\":\"last_event_id_evicted\",\"oldest_id\":{}}}",
                             oldest.id
@@ -182,13 +183,16 @@ impl SseBus {
         })
     }
 
-    /// Publish one event to all subscribers without blocking.
-    /// Any subscriber whose bounded queue is full is independently evicted with
-    /// `SseCloseReason::SlowClientOverflow` so healthy subscribers are unaffected.
-    pub fn publish(&self, event: &str, data: String) -> u64 {
+    /// Publish one event with atomic sequence-number assignment under the bus lock so
+    /// `data.seq` and the SSE `id:` frame header can NEVER race or drift under concurrency.
+    pub fn publish_with_id<F>(&self, event: &str, build_data: F) -> u64
+    where
+        F: FnOnce(u64) -> String,
+    {
         let mut st = self.state.lock().unwrap();
         let id = st.next_event_id;
         st.next_event_id += 1;
+        let data = build_data(id);
         let ev = SseEvent {
             id,
             event: event.to_string(),
@@ -215,6 +219,13 @@ impl SseBus {
         }
         st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
         id
+    }
+
+    /// Publish one event to all subscribers without blocking.
+    /// Any subscriber whose bounded queue is full is independently evicted with
+    /// `SseCloseReason::SlowClientOverflow` so healthy subscribers are unaffected.
+    pub fn publish(&self, event: &str, data: String) -> u64 {
+        self.publish_with_id(event, |_| data)
     }
 
     /// Immediately disconnect every active SSE stream bound to `session_id` (e.g. on logout).

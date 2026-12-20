@@ -102,7 +102,17 @@ events:
     cadence: "immediate_on_logout_or_revoke"
     fields: ["reason"]
 
+  - event: "stream.resync"
+    topic: "system"
+    cadence: "immediate_on_last_event_id_gap"
+    fields: ["reason", "oldest_id"]
+
+  - event: "stream.closed"
+    topic: "system"
+    cadence: "immediate_on_stream_termination"
+    fields: ["reason"]
+
 event_naming_contract:
   style: "dot_separated_lowercase"
   underscore_names_forbidden: true
-  canonical_examples: ["auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state"]
+  canonical_examples: ["auth.revoked", "blackbox.event", "snapshot.delta", "hud.delta", "tx.state", "stream.resync", "stream.closed"]

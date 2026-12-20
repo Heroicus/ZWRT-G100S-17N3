@@ -293,6 +293,30 @@ impl BoardCapabilities {
     }
 
     pub fn write_json(&self, w: &mut JsonWriter) {
+        let now_ms = monotonic_ms();
+        let receipt = Receipt5D {
+            config_saved: true,
+            runtime_applied: true,
+            hw_programmed: HwProgrammed::NotApplicable,
+            evidence_verified: if self.board_id == "unknown" {
+                EvidenceLevel::Unknown
+            } else {
+                EvidenceLevel::Direct
+            },
+            rollback_ready: true,
+            stage: ExecutionStage::Observed,
+            health: HealthStatus::Healthy,
+            evidence: if self.board_id == "unknown" {
+                EvidenceLevel::Unknown
+            } else {
+                EvidenceLevel::Direct
+            },
+            freshness: Freshness::Fresh,
+            support: self.board_maturity,
+            sampled_mono_ms: now_ms,
+            ttl_ms: 5000,
+            summary: format!("probed board '{}' ({}) capabilities", self.board_id, self.compatible),
+        };
         w.begin_obj();
         w.kv_str("board_id", &self.board_id);
         w.kv_str("compatible", &self.compatible);
@@ -315,12 +339,19 @@ impl BoardCapabilities {
         w.kv_u64("cpu_opp_max_mhz", self.cpu_opp_max_mhz as u64);
         w.kv_u64("hw_rate_slots_max", self.hw_rate_slots_max as u64);
         w.kv_str("slot_33_policy", self.slot_33_policy);
-        w.key_obj("usb_wan_d22");
+        // Canonical OpenAPI CapabilitiesResponse enum string fields
+        w.kv_str("usb_wan_d22", self.usb_wan_d22.as_str());
+        w.kv_str("fttr_uni56", self.fttr_uni56.as_str());
+        w.kv_bool("nand_read_only_guard", self.nand_read_only_guard);
+        w.key("receipt");
+        receipt.write_json(w);
+        // Rich structured hardware probe details alongside canonical enum fields
+        w.key_obj("usb_wan_d22_detail");
         w.kv_str("support", self.usb_wan_d22.as_str());
         w.kv_str("status", &self.usb_wan_d22_status);
         w.kv_str("reason", &self.usb_wan_d22_reason);
         w.end_obj();
-        w.key_obj("fttr_uni56");
+        w.key_obj("fttr_detail");
         w.kv_str("support", self.fttr_uni56.as_str());
         w.kv_str("support_tier", self.fttr_matrix.support_tier.as_str());
         w.kv_bool("vlan_aware_tx", self.fttr_vlan_aware_tx);
@@ -330,7 +361,6 @@ impl BoardCapabilities {
             w.kv_raw("olt_ownership", &olt.to_json());
         }
         w.end_obj();
-        w.kv_bool("nand_read_only_guard", self.nand_read_only_guard);
         w.end_obj();
     }
 }
@@ -571,6 +601,10 @@ impl TruthSnapshot {
     }
 
     pub fn to_json(&self, cache_hits: u64, now_ms: u64) -> String {
+        self.to_json_with_gen(cache_hits, now_ms, 0)
+    }
+
+    pub fn to_json_with_gen(&self, cache_hits: u64, now_ms: u64, config_gen: u64) -> String {
         let age_ms = now_ms.saturating_sub(self.sampled_at_ms);
         let freshness = if !self.conntrack.complete && self.mem_avail_kb.is_none() {
             Freshness::Missing
@@ -580,8 +614,14 @@ impl TruthSnapshot {
             Freshness::Fresh
         };
 
-        let mut w = JsonWriter::with_capacity(2048);
+        let mut w = JsonWriter::with_capacity(2560);
         w.begin_obj();
+        // Canonical OpenAPI OverviewResponse top-level required fields
+        w.kv_str("board_id", &self.board.board_id);
+        w.kv_str("compatible", &self.board.compatible);
+        w.kv_u64("config_gen", config_gen);
+        w.key("receipt");
+        self.offload_receipt.write_json(&mut w);
         w.kv_u64("sample_seq", self.sample_seq);
         w.kv_u64("sampled_at_ms", self.sampled_at_ms);
         w.kv_u64("mono_ms", now_ms);

@@ -45,10 +45,11 @@ pub use toml::{flatten_toml, parse_toml, serialize_toml, TomlError, TomlTable, T
 pub use tx::{
     adopt_external_drift, begin_confirmed, begin_confirmed_at, begin_confirmed_for_path,
     begin_tx_at, check_expired, check_expired_at, confirm, confirm_tx_at, detect_external_drift,
-    recover_incomplete_tx, recover_incomplete_tx_at, rollback, rollback_tx_at, tx_journal,
-    tx_status, DriftKind, DriftReport, DriftedFile, HeadManifest, JournalTransition,
+    recover_incomplete_tx, recover_incomplete_tx_at, rollback, rollback_tx_at, run_txguard,
+    tx_journal, tx_status, DriftKind, DriftReport, DriftedFile, HeadManifest, JournalTransition,
     ManagedFileWrite, ManagedTargetRecord, RecoveryAction, RecoveryReport, TransactionState,
-    TxError, TxJournal, TxOptions, TxPhase, TxStatus, DEFAULT_CONFIRM_TIMEOUT_SECS,
+    TxError, TxGuardOutcome, TxGuardRunOptions, TxGuardRunReport, TxJournal, TxOptions, TxPhase,
+    TxStatus, DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_TXGUARD_POLL_MS,
 };
 pub use uci_import::{
     import_legacy_uci, import_uci_lossless, import_uci_lossless_with_registry, ImportReport,
@@ -1317,14 +1318,15 @@ config wifi-iface 'guest_radio0'
         let mut vault = SecretVault::open_or_init_auto(&vault_dir).expect("init Mode A vault");
         assert_eq!(vault.unlock_mode(), VaultUnlockMode::ModeAAutoBoot);
         assert!(vault.is_unlocked());
+        assert_eq!(vault.key_version(), 1);
 
-        // Verify strict 0700 directory and 0600 files!
+        // Verify strict 0700 directory and 0600 versioned key + vault files!
         assert_eq!(
             fs::symlink_metadata(&vault_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(
-            fs::symlink_metadata(vault_dir.join("vault.key"))
+            fs::symlink_metadata(vault_dir.join("vault.key.v1"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1400,9 +1402,21 @@ config wifi-iface 'guest_radio0'
         assert_eq!(removed, 1);
         assert_eq!(vault.versions("wan", "wan0.password"), vec![2]);
 
-        // Cross-board master key rotation re-encrypts all entries seamlessly
+        // Cross-board master key rotation re-encrypts all entries seamlessly using versioned key files
         vault.rotate_master_key_auto().unwrap();
+        assert_eq!(vault.key_version(), 2);
+        assert!(vault_dir.join("vault.key.v2").exists());
+        assert!(!vault_dir.join("vault.key.v1").exists());
+        assert_eq!(
+            fs::symlink_metadata(vault_dir.join("vault.key.v2"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         let after_rot = SecretVault::open_or_init_auto(&vault_dir).unwrap();
+        assert_eq!(after_rot.key_version(), 2);
         assert_eq!(
             after_rot
                 .get(&SecretRef::parse("secret://wan/wan0.password@v2").unwrap())
@@ -1464,6 +1478,7 @@ config wifi-iface 'guest_radio0'
             .expect("init Mode B");
         assert_eq!(vault.unlock_mode(), VaultUnlockMode::ModeBExternalUnlock);
         assert!(!vault_dir.join("vault.key").exists());
+        assert!(!vault_dir.join("vault.key.v1").exists());
 
         let sref = vault.put("vpn", "ipsec_psk", "super-strong-ikev2-psk", 2000).unwrap();
         vault.lock();
@@ -1599,6 +1614,212 @@ config wifi-iface 'guest_radio0'
         let reloaded = TxGuardHandshake::load(&dir).unwrap().expect("txguard persisted");
         assert_eq!(reloaded.state, TxGuardState::TriggeredAutoRollback);
         assert_eq!(reloaded.guard_pid, 4242);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Tests: On-Demand `txguard` Subprocess Executor (Auto-Rollback & Disarm)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn txguard_cli_arms_ready_and_auto_rolls_back_on_timeout() {
+        let dir = make_temp_dir("txguard_e2e_timeout");
+        let state_dir = dir.join("state");
+        let cfg_path = dir.join("config.toml");
+        let uci_net = dir.join("network");
+
+        // Establish baseline v1 config + managed UCI target file.
+        let mut v1 = ZwrtConfig::default();
+        v1.system.hostname = "Ferro-Baseline-V1".to_string();
+        v1.lan.ipaddr = "192.168.10.1".to_string();
+        v1.lan.cidr = "192.168.10.1/24".to_string();
+        v1.save_atomic(&cfg_path).unwrap();
+        let v1_uci = "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n";
+        fs::write(&uci_net, v1_uci).unwrap();
+        let v1_cfg_sha = sha256_file(&cfg_path).unwrap().0;
+
+        // Begin high-risk Managed transaction (changes LAN management IP + network UCI).
+        let mut v2 = v1.clone();
+        v2.system.hostname = "Ferro-Risky-V2".to_string();
+        v2.lan.ipaddr = "192.168.99.1".to_string();
+        v2.lan.cidr = "192.168.99.1/24".to_string();
+        let mut opts = TxOptions::default();
+        opts.timeout_secs = 1;
+        opts.extra_managed_writes.push(ManagedFileWrite {
+            package_name: "network".to_string(),
+            target_path: uci_net.clone(),
+            content: "config interface 'lan'\n\toption ipaddr '192.168.99.1'\n".to_string(),
+        });
+        let (st, _) = begin_tx_at(&state_dir, &cfg_path, &v2, &opts, 5000).unwrap();
+        assert_eq!(st.phase, TxPhase::Applied);
+        assert_eq!(ZwrtConfig::load_file(&cfg_path).unwrap().lan.ipaddr, "192.168.99.1");
+
+        // Run real CLI `zwrt-txcfg txguard --tx-id <ID> --state-dir <DIR> --timeout 1` in background.
+        let state_dir_cl = state_dir.clone();
+        let tx_id_cl = st.tx_id.clone();
+        let handle = std::thread::spawn(move || {
+            let args: Vec<String> = vec![
+                "zwrt-txcfg".into(),
+                "txguard".into(),
+                "--tx-id".into(),
+                tx_id_cl,
+                "--state-dir".into(),
+                state_dir_cl.to_string_lossy().to_string(),
+                "--timeout".into(),
+                "1".into(),
+                "--expected-mgmt".into(),
+                "http://192.168.99.1".into(),
+                "--poll-ms".into(),
+                "20".into(),
+                "--json".into(),
+            ];
+            run_cli(&args)
+        });
+
+        // Observe `txguard.toml` armed while watchdog is active.
+        let mut saw_armed = false;
+        let poll_start = std::time::Instant::now();
+        while poll_start.elapsed() < std::time::Duration::from_millis(900) {
+            if let Ok(Some(hs)) = TxGuardHandshake::load(&state_dir) {
+                if hs.tx_id == st.tx_id
+                    && matches!(hs.state, TxGuardState::Ready | TxGuardState::Observing)
+                {
+                    assert_eq!(hs.generation, st.generation);
+                    assert_eq!(hs.guard_pid, std::process::id());
+                    assert_eq!(hs.expected_management_path, "http://192.168.99.1");
+                    saw_armed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_armed, "txguard must atomically arm txguard.toml upon startup");
+
+        // Do not confirm -> wait for 1s timeout auto-rollback and clean exit.
+        let rc = handle.join().expect("txguard thread");
+        assert_eq!(rc, 0, "txguard CLI must exit 0 after completing auto-rollback");
+
+        // Verify active config + managed UCI target restored to exact baseline SHA-256.
+        assert_eq!(sha256_file(&cfg_path).unwrap().0, v1_cfg_sha);
+        assert_eq!(ZwrtConfig::load_file(&cfg_path).unwrap().lan.ipaddr, "192.168.10.1");
+        assert_eq!(fs::read_to_string(&uci_net).unwrap(), v1_uci);
+
+        // Verify WAL journal + txguard.toml terminal states.
+        let final_st = tx_status(&state_dir).unwrap();
+        assert_eq!(final_st.phase, TxPhase::Expired);
+        assert_eq!(final_st.status, TxStatus::Expired);
+        let final_hs = TxGuardHandshake::load(&state_dir).unwrap().expect("txguard.toml");
+        assert_eq!(final_hs.state, TxGuardState::TriggeredAutoRollback);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn txguard_cli_disarms_promptly_when_confirmed_before_timeout() {
+        let dir = make_temp_dir("txguard_e2e_confirm");
+        let state_dir = dir.join("state");
+        let cfg_path = dir.join("config.toml");
+
+        let v1 = ZwrtConfig::default();
+        v1.save_atomic(&cfg_path).unwrap();
+        let mut v2 = v1.clone();
+        v2.lan.ipaddr = "192.168.77.1".to_string();
+        v2.lan.cidr = "192.168.77.1/24".to_string();
+        let (st, _) = begin_tx_at(&state_dir, &cfg_path, &v2, &TxOptions::default(), 6000).unwrap();
+
+        let started = std::time::Instant::now();
+        let state_dir_cl = state_dir.clone();
+        let tx_id_cl = st.tx_id.clone();
+        let handle = std::thread::spawn(move || {
+            let args: Vec<String> = vec![
+                "zwrt-txcfg".into(),
+                "txguard".into(),
+                "--tx-id".into(),
+                tx_id_cl,
+                "--state-dir".into(),
+                state_dir_cl.to_string_lossy().to_string(),
+                "--timeout".into(),
+                "10".into(),
+                "--poll-ms".into(),
+                "20".into(),
+            ];
+            run_cli(&args)
+        });
+
+        // Wait until `txguard` writes READY handshake.
+        let mut ready_seen = false;
+        while started.elapsed() < std::time::Duration::from_secs(2) {
+            if let Ok(Some(hs)) = TxGuardHandshake::load(&state_dir) {
+                if hs.tx_id == st.tx_id
+                    && matches!(hs.state, TxGuardState::Ready | TxGuardState::Observing)
+                {
+                    ready_seen = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready_seen, "txguard must arm txguard.toml");
+
+        // Confirm transaction before timeout -> txguard must disarm and exit immediately.
+        let confirmed = confirm_tx_at(&state_dir, 6005).unwrap();
+        assert_eq!(confirmed.phase, TxPhase::Confirmed);
+
+        let rc = handle.join().expect("txguard thread");
+        assert_eq!(rc, 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "txguard must exit promptly upon confirm rather than waiting full 10s timeout"
+        );
+        assert_eq!(ZwrtConfig::load_file(&cfg_path).unwrap().lan.ipaddr, "192.168.77.1");
+        let final_hs = TxGuardHandshake::load(&state_dir).unwrap().expect("txguard.toml");
+        assert_eq!(final_hs.state, TxGuardState::DisarmedConfirmed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn txguard_fast_timeout_and_superseded_tx_isolation() {
+        let dir = make_temp_dir("txguard_isolation");
+        let state_dir = dir.join("state");
+        let cfg_path = dir.join("config.toml");
+
+        // CLI rejects missing `--tx-id` with exit code 2.
+        assert_eq!(run_cli(&["zwrt-txcfg".into(), "txguard".into()]), 2);
+
+        // Start & confirm gen 1, then start gen 2 (pending).
+        let v1 = ZwrtConfig::default();
+        v1.save_atomic(&cfg_path).unwrap();
+        let mut v2 = v1.clone();
+        v2.system.hostname = "Gen1-Host".to_string();
+        let (st1, _) = begin_tx_at(&state_dir, &cfg_path, &v2, &TxOptions::default(), 7000).unwrap();
+        confirm_tx_at(&state_dir, 7005).unwrap();
+
+        let mut v3 = v2.clone();
+        v3.system.hostname = "Gen2-Pending".to_string();
+        let (st2, _) = begin_tx_at(&state_dir, &cfg_path, &v3, &TxOptions::default(), 7010).unwrap();
+        assert_eq!(st2.generation, 2);
+
+        // A stale txguard invoked for old gen 1 MUST disarm immediately and NEVER roll back gen 2!
+        let mut stale_opts = TxGuardRunOptions::new(&st1.tx_id, &state_dir, 1);
+        stale_opts.generation = st1.generation;
+        stale_opts.poll_interval_ms = 10;
+        stale_opts.timeout_ms_override = Some(100);
+        let stale_rep = run_txguard(&stale_opts).unwrap();
+        assert_eq!(stale_rep.outcome, TxGuardOutcome::DisarmedAlreadyTerminal);
+        assert_eq!(tx_status(&state_dir).unwrap().phase, TxPhase::Applied);
+        assert_eq!(ZwrtConfig::load_file(&cfg_path).unwrap().system.hostname, "Gen2-Pending");
+
+        // Real fast-timeout txguard for gen 2 automatically rolls back gen 2 -> gen 1!
+        let mut g2_opts = TxGuardRunOptions::new(&st2.tx_id, &state_dir, 1);
+        g2_opts.poll_interval_ms = 15;
+        g2_opts.timeout_ms_override = Some(120);
+        let g2_rep = run_txguard(&g2_opts).unwrap();
+        assert_eq!(g2_rep.outcome, TxGuardOutcome::AutoRolledBack);
+        assert_eq!(g2_rep.final_phase, TxPhase::Expired);
+        assert_eq!(g2_rep.state, TxGuardState::TriggeredAutoRollback);
+        assert_eq!(ZwrtConfig::load_file(&cfg_path).unwrap().system.hostname, "Gen1-Host");
 
         let _ = fs::remove_dir_all(&dir);
     }
