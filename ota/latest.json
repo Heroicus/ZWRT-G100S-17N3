@@ -1,8 +1,39 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-21T12:49:27Z",
+  "generated_at": "2026-12-21T16:32:03Z",
   "channels": {
-    "stable": null,
+    "stable": {
+      "version": "4.2.0",
+      "published_at": "2026-12-21T16:32:03Z",
+      "notes": "FerroOS 4.2.0（升级序号 420 · 无下联 PON 公开正式版 · Linux 7.3.8 r27）1. 彻底移除下联 PON / FTTR / Mini-OLT（完整保留 2.5G LAN1、2.5G SFP Combo 与 XG-PON 上联 NPU 硬件加速）；2. 融合爱快级流控与网关能力（应用分流限速、终端分组与定时策略、多线分流、局域网认证/PPPoE 服务端、持久化流量统计与全局代理网关）；3. 推出中文分类软件中心与零 SSH 原生插件弹窗（Tailscale/FRPC/DDNSTO 等按需安装即用）；4. 完成全 9 域界面重构与核心修复：Wi-Fi 7 MLO 单一统一设置入口、禁用 MT7993 auto 信道防失联、修复频谱噪声采集/Mesh 纳管/会话脱敏与 3s 界面抖动；5. 配套发布官方签名软件源 kmods/v4.2.0。",
+      "min_version": "1.0.0",
+      "boards": {
+        "zte,g100p-17n3-256m": {
+          "filename": "G100SP-17N3-256M-sysupgrade.bin",
+          "size": 32358800,
+          "sha256": "f9013c8035155be549b14a6e3cd5e96a11b6696c01c89a6cd3a082bee6226af8",
+          "compat_version": "1.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.0/G100SP-17N3-256M-sysupgrade.bin"
+        },
+        "zte,g100p-17n6": {
+          "filename": "G100SP-17N6-512M-sysupgrade.bin",
+          "size": 32359024,
+          "sha256": "281cc8086e2ff8e65c5ac82031fe960a33833c79c5504062498821e4b2c7fc90",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.0/G100SP-17N6-512M-sysupgrade.bin"
+        },
+        "zte,g100s-17n3": {
+          "filename": "G100SP-17N3-512M-sysupgrade.bin",
+          "size": 32359066,
+          "sha256": "917908602d5f00ff033fbba9674e3915c629c5eb7db598ce3102c5d3c42442cb",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.0/G100SP-17N3-512M-sysupgrade.bin"
+        }
+      },
+      "build_id": "d9c36f51a2618744b96a6287a52c14d3092529ea",
+      "release_sequence": 420,
+      "expires_at": 1829406723
+    },
     "beta": null
   }
 }
