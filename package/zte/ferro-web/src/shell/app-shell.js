@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 4.0 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
 
-import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, renderForgeField } from '../lib/ui-kit.js';
+import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField } from '../lib/ui-kit.js';
 import {
   NAV_DOMAINS,
   SIDEBAR_SUBMENUS,
@@ -67,6 +67,9 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
 
   let sidebarHost, topbarHost, bannerHost, viewHost, drawerHost, modalHost, cmdkHost, toastHost, veilHost;
   let loginSubEl, loginModelEl, loginArt;
+  let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null;
+  let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
+  let txCountdownEl = null;
 
   function syncLoginBoard(st) {
     const b = extractBoardIdentity(st);
@@ -419,9 +422,34 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     shellMounted = true;
   }
 
+  function patchSidebarLive(st) {
+    if (!shellMounted) return;
+    const board = extractBoardIdentity(st);
+    const home = st.overview?.home || null;
+    const clientTotal = home?.clients?.total;
+    const uptime = home?.device?.uptime_sec;
+    if (sbClientCountEl) {
+      if (clientTotal != null) {
+        const txt = String(clientTotal);
+        if (sbClientCountEl.textContent !== txt) sbClientCountEl.textContent = txt;
+        if (sbClientCountEl.style.display === 'none') sbClientCountEl.style.display = '';
+      } else if (sbClientCountEl.style.display !== 'none') {
+        sbClientCountEl.style.display = 'none';
+      }
+    }
+    if (sbModelEl && sbModelEl.textContent !== board.model) {
+      sbModelEl.textContent = board.model;
+    }
+    if (sbUptimeEl) {
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.2';
+      if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
+    }
+  }
+
   function renderSidebar() {
     if (!sidebarHost) return;
     clear(sidebarHost);
+    sbClientCountEl = sbModelEl = sbUptimeEl = null;
     const st = store.getState();
     const board = extractBoardIdentity(st);
     const home = st.overview?.home || null;
@@ -442,7 +470,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.0')
+      h('span', { class: 'sb-ver' }, '4.2')
     );
 
     const groups = [
@@ -458,9 +486,14 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
         const isActive = dom.key === activeDomain;
         const subItems = SIDEBAR_SUBMENUS[dom.key] || [];
         const isOpen = subItems.length > 0 && expandedDomains.has(dom.key);
-        const badge = dom.key === 'clients' && clientTotal != null
-          ? h('span', { class: 'sb-count' }, String(clientTotal))
-          : null;
+        let badge = null;
+        if (dom.key === 'clients') {
+          sbClientCountEl = h('span', {
+            class: 'sb-count',
+            style: clientTotal == null ? { display: 'none' } : null,
+          }, clientTotal != null ? String(clientTotal) : '');
+          badge = sbClientCountEl;
+        }
 
         const primaryBtn = h(
           'button',
@@ -514,6 +547,8 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       }
     }
 
+    sbModelEl = h('b', null, board.model);
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.2');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -528,12 +563,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
           },
         },
         h('span', { class: 'sb-device-ic' }, renderNavIconSvg('router', 'nav-ic')),
-        h(
-          'div',
-          { style: { minWidth: 0 } },
-          h('b', null, board.model),
-          h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.0')
-        )
+        h('div', { style: { minWidth: 0 } }, sbModelEl, sbUptimeEl)
       )
     );
 
@@ -547,22 +577,51 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
   }
 
+  function patchTopbarLive(st) {
+    if (!shellMounted || !tbStatusEl) return;
+    const home = st.overview?.home || null;
+    const netUp = Boolean(home?.internet?.up ?? home?.wan?.up);
+    const pon = home?.pon || null;
+    const { online: ponUp, short: ponLbl } = ponInfo(pon);
+    const wanIf = String(home?.wan?.ifname || '').trim();
+    const ponState = ponUp
+      ? `${ponLbl} 在线`
+      : (!ponUp && (home?.wan?.up || netUp) && wanIf && !/^pon/i.test(wanIf) && wanIf !== 'eth0')
+        ? `WAN ${wanIf.toUpperCase()}`
+        : (pon?.state || '');
+    const rtt = home?.wan?.rtt_ms;
+
+    const statusText = !home ? '运行中' : netUp ? '已联网' : '外网未连接';
+    const nextCls = `tb-status${home ? (netUp ? '' : ' is-err') : ' is-warn'}`;
+    if (tbStatusEl.className !== nextCls) tbStatusEl.className = nextCls;
+    if (tbStatusTextEl && tbStatusTextEl.textContent !== statusText) tbStatusTextEl.textContent = statusText;
+    if (tbRttEl) {
+      if (netUp && rtt != null) {
+        const rttTxt = `· ${Number(rtt).toFixed(1)} ms`;
+        if (tbRttEl.textContent !== rttTxt) tbRttEl.textContent = rttTxt;
+        if (tbRttEl.style.display === 'none') tbRttEl.style.display = '';
+      } else if (tbRttEl.style.display !== 'none') {
+        tbRttEl.style.display = 'none';
+      }
+    }
+    if (tbSepEl && tbUptimeEl) {
+      if (ponState) {
+        if (tbUptimeEl.textContent !== ponState) tbUptimeEl.textContent = ponState;
+        if (tbSepEl.style.display === 'none') tbSepEl.style.display = '';
+        if (tbUptimeEl.style.display === 'none') tbUptimeEl.style.display = '';
+      } else {
+        if (tbSepEl.style.display !== 'none') tbSepEl.style.display = 'none';
+        if (tbUptimeEl.style.display !== 'none') tbUptimeEl.style.display = 'none';
+      }
+    }
+  }
+
   function renderTopbar() {
     if (!topbarHost) return;
     clear(topbarHost);
     const st = store.getState();
     const dom = findDomain(st.route.domain);
     const activeSub = resolveSidebarSubItem(st.route.domain, st.route.subRoute);
-    const home = st.overview?.home || null;
-    const netUp = Boolean(home?.internet?.up ?? home?.wan?.up);
-    const pon = home?.pon || null;
-    const { online: ponUp, short: ponLbl } = ponInfo(pon);
-    const wanIf = String(home?.wan?.ifname || '').trim();
-    const ponState = ponUp ? `${ponLbl} 在线` : (!ponUp && (home?.wan?.up || netUp) && wanIf && !/^pon/i.test(wanIf) && wanIf !== 'eth0') ? `WAN ${wanIf.toUpperCase()}` : (pon?.state || '');
-    const rtt = home?.wan?.rtt_ms;
-
-    const statusText = !home ? '运行中' : netUp ? '已联网' : '外网未连接';
-    const statusCls = home ? (netUp ? '' : 'is-err') : 'is-warn';
 
     topbarHost.appendChild(
       h(
@@ -578,14 +637,15 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       )
     );
     topbarHost.appendChild(h('h1', { class: 'tb-title' }, activeSub ? activeSub.title : dom.title));
-    topbarHost.appendChild(
-      h('span', { class: `tb-status ${statusCls}`.trim() }, h('i', { class: 'tb-dot' }), statusText,
-        netUp && rtt != null ? h('span', null, `· ${Number(rtt).toFixed(1)} ms`) : null)
-    );
-    if (ponState) {
-      topbarHost.appendChild(h('span', { class: 'tb-sep' }));
-      topbarHost.appendChild(h('span', { class: 'tb-uptime' }, ponState));
-    }
+    tbStatusTextEl = h('span', null, '');
+    tbRttEl = h('span', { style: { display: 'none' } }, '');
+    tbStatusEl = h('span', { class: 'tb-status is-warn' }, h('i', { class: 'tb-dot' }), tbStatusTextEl, tbRttEl);
+    tbSepEl = h('span', { class: 'tb-sep', style: { display: 'none' } });
+    tbUptimeEl = h('span', { class: 'tb-uptime', style: { display: 'none' } }, '');
+    topbarHost.appendChild(tbStatusEl);
+    topbarHost.appendChild(tbSepEl);
+    topbarHost.appendChild(tbUptimeEl);
+    patchTopbarLive(st);
 
     const tools = h(
       'div',
@@ -672,7 +732,40 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   function renderBanners() {
     if (!bannerHost) return;
     clear(bannerHost);
+    txCountdownEl = null;
     const st = store.getState();
+
+    if (st.viewMode === 'replay') {
+      const rf = st.replayFrame || null;
+      const meta = rf
+        ? `帧 #${rf.seq ?? '--'}${rf.ts_sec ? ` · ${fmtTimestamp(rf.ts_sec)}` : ''}`
+        : '历史快照';
+      bannerHost.appendChild(
+        h(
+          'div',
+          { class: 'replay-banner', role: 'status' },
+          h('span', null, `黑匣子只读回放模式（${meta}）· 当前已锁定所有修改操作`),
+          h(
+            'div',
+            { class: 'row' },
+            h('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              onClick: () => store.navigate('lab/blackbox'),
+            }, '返回时间轴'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              onClick: () => {
+                store.exitReplay();
+                store.toast('已退出回放，恢复实时状态', 'ok');
+              },
+            }, '退出回放 · 返回实时')
+          )
+        )
+      );
+    }
+
     const tx = st.txStatus;
     const isPending = Boolean(
       tx && (
@@ -689,40 +782,40 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
         const rawRem = Number(tx.deadline_remaining_s ?? tx.remaining_secs ?? 60);
         txRemainingLocal = Number.isFinite(rawRem) && rawRem > 0 ? Math.round(rawRem) : 60;
       }
+      const formatTxText = (sec) => `新配置正在生效确认期（剩余 ${sec} 秒），如网络正常请点击确认，否则将自动恢复。`;
+      txCountdownEl = h('span', null, formatTxText(txRemainingLocal));
       if (!txTickTimer) {
         txTickTimer = setInterval(() => {
           if (txRemainingLocal > 0) txRemainingLocal -= 1;
-          renderBanners();
+          if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal);
         }, 1000);
       }
+      const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
+      const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即恢复');
+      confirmBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = rollbackBtn.disabled = true;
+        try {
+          await api.post('/api/tx/confirm', {});
+          store.toast('配置已确认生效', 'ok');
+          await store.refreshTxStatus();
+        } catch (err) {
+          confirmBtn.disabled = rollbackBtn.disabled = false;
+          store.toast(`确认失败：${err?.message || err}`, 'danger');
+        }
+      });
+      rollbackBtn.addEventListener('click', async () => {
+        confirmBtn.disabled = rollbackBtn.disabled = true;
+        try {
+          await api.post('/api/tx/rollback', {});
+          store.toast('已撤销并恢复原配置', 'warn');
+          await store.refreshTxStatus();
+        } catch (err) {
+          confirmBtn.disabled = rollbackBtn.disabled = false;
+          store.toast(`恢复失败：${err?.message || err}`, 'danger');
+        }
+      });
       bannerHost.appendChild(
-        h(
-          'div',
-          { class: 'tx-banner' },
-          h('span', null, `新配置正在生效确认期（剩余 ${txRemainingLocal} 秒），如网络正常请点击确认，否则将自动恢复。`),
-          h(
-            'div',
-            { class: 'row' },
-            h('button', {
-              type: 'button',
-              class: 'btn btn-sm btn-primary',
-              onClick: async () => {
-                await api.post('/api/tx/confirm', {});
-                store.toast('配置已确认生效', 'ok');
-                await store.refreshTxStatus();
-              },
-            }, '确认保留'),
-            h('button', {
-              type: 'button',
-              class: 'btn btn-sm btn-danger',
-              onClick: async () => {
-                await api.post('/api/tx/rollback', {});
-                store.toast('已撤销并恢复原配置', 'warn');
-                await store.refreshTxStatus();
-              },
-            }, '立即恢复')
-          )
-        )
+        h('div', { class: 'tx-banner' }, txCountdownEl, h('div', { class: 'row' }, confirmBtn, rollbackBtn))
       );
     } else {
       txBannerKey = '';
@@ -742,7 +835,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     drawerHost.appendChild(
       h(
         'aside',
-        { class: 'drawer' },
+        { class: d.wide ? 'drawer drawer-wide' : 'drawer' },
         h(
           'div',
           { class: 'drawer-head' },
@@ -786,39 +879,66 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     if (!store.getState().cmdkOpen) return;
     const allRoutes = getSearchableRoutes();
     const listEl = h('div', { class: 'cmdk-list' });
+    let currentHits = [];
+    let selectedIdx = 0;
+    let itemEls = [];
+
+    function selectIndex(idx) {
+      if (!itemEls.length) return;
+      selectedIdx = (idx + itemEls.length) % itemEls.length;
+      for (let i = 0; i < itemEls.length; i++) {
+        itemEls[i].classList.toggle('is-selected', i === selectedIdx);
+      }
+      try { itemEls[selectedIdx]?.scrollIntoView?.({ block: 'nearest' }); } catch (_) {}
+    }
+
+    function openHit(r) {
+      if (!r) return;
+      store.setCmdkOpen(false);
+      store.setMobileNav(false);
+      store.navigate(r.route);
+    }
+
     const input = h('input', {
       type: 'text',
       class: 'cmdk-input',
-      placeholder: '输入功能名称快速跳转，例如：光模块、Wi-Fi、DHCP、限速、重启…',
+      placeholder: '输入功能名称快速跳转（↑↓ 选择，Enter 跳转）…',
       onInput: () => populate(input.value),
+      onKeydown: (ev) => {
+        if (ev.key === 'ArrowDown') { ev.preventDefault(); selectIndex(selectedIdx + 1); }
+        else if (ev.key === 'ArrowUp') { ev.preventDefault(); selectIndex(selectedIdx - 1); }
+        else if (ev.key === 'Enter' && currentHits[selectedIdx]) {
+          ev.preventDefault();
+          openHit(currentHits[selectedIdx]);
+        }
+      },
     });
 
     function populate(q) {
       clear(listEl);
+      itemEls = [];
+      selectedIdx = 0;
       const kw = String(q || '').trim().toLowerCase();
-      const hits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw)).slice(0, 18);
-      if (!hits.length) {
+      currentHits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw)).slice(0, 18);
+      if (!currentHits.length) {
         listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能'));
         return;
       }
-      for (const r of hits) {
-        listEl.appendChild(
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'cmdk-item',
-              onClick: () => {
-                store.setCmdkOpen(false);
-                store.setMobileNav(false);
-                store.navigate(r.route);
-              },
-            },
-            h('span', null, r.title),
-            h('small', null, r.domainTitle)
-          )
+      currentHits.forEach((r, i) => {
+        const btn = h(
+          'button',
+          {
+            type: 'button',
+            class: `cmdk-item${i === 0 ? ' is-selected' : ''}`,
+            onMouseenter: () => selectIndex(i),
+            onClick: () => openHit(r),
+          },
+          h('span', null, r.title),
+          h('small', null, r.domainTitle)
         );
-      }
+        itemEls.push(btn);
+        listEl.appendChild(btn);
+      });
     }
     populate('');
 
@@ -914,13 +1034,17 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
     const wasUnmounted = !shellMounted;
     ensureShellDom();
-    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'capabilities', 'health', 'mobileNavOpen'].includes(k))) {
+    if (wasUnmounted || changed.some((k) => ['route', 'capabilities', 'mobileNavOpen'].includes(k))) {
       renderSidebar();
+    } else if (changed.some((k) => k === 'overview' || k === 'health')) {
+      patchSidebarLive(st);
     }
-    if (wasUnmounted || changed.some((k) => ['route', 'overview', 'theme', 'mobileNavOpen', 'auth'].includes(k))) {
+    if (wasUnmounted || changed.some((k) => ['route', 'theme', 'mobileNavOpen', 'auth', 'viewMode'].includes(k))) {
       renderTopbar();
+    } else if (changed.includes('overview')) {
+      patchTopbarLive(st);
     }
-    if (wasUnmounted || changed.includes('txStatus')) renderBanners();
+    if (wasUnmounted || changed.some((k) => ['txStatus', 'viewMode', 'replayFrame'].includes(k))) renderBanners();
     if (wasUnmounted || changed.includes('drawer')) renderDrawer();
     if (wasUnmounted || changed.includes('modal')) renderModal();
     if (wasUnmounted || changed.includes('cmdkOpen')) renderCmdk();

@@ -12,15 +12,19 @@
 //! - Real backend wiring to `zwrt-txcfg`, `zte-sqm-ctl`, `zte-npu-ctl`, `zwrt-fw`,
 //!   `zwrt-netd`, `zte-ota`, `zte-hal`, and `zwrt-flight`
 
+pub mod app_store;
 pub mod auth;
 pub mod backend;
 pub mod crypto;
 pub mod ddnsto;
 pub mod domains_net;
 pub mod domains_ops;
+pub mod gateway_opt;
 pub mod http;
+pub mod ikuai_ctrl;
 pub mod ipsec_gw;
 pub mod live_hw;
+pub mod mwan_isp;
 pub mod pkg_mgr;
 pub mod receipt;
 pub mod server;
@@ -28,6 +32,7 @@ pub mod setup_wizard;
 pub mod snapshot;
 pub mod sse;
 pub mod storage_ksmbd;
+pub mod traffic_stats;
 pub mod wan_mode;
 pub mod wireguard;
 pub mod zmesh;

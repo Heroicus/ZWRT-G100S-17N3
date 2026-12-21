@@ -12,19 +12,22 @@
 //! - Protocol capability matrix (`zte_oem` / `easymesh` / `owrt_ubus` / `aimesh` / `tplink_tpds` / `zml2` / `zmesh_ext`)
 //! - Strict secret redaction: never echoes `passphrase`, `key`, `ubus_pass`, or `key_passphrase`
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use zte_sys::json::JsonWriter;
+use zwrt_txcfg::write_file_atomic;
 
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, extract_json_i64_flex, extract_json_u64_flex,
     find_json_array_body, is_live_openwrt_host, is_valid_uci_value, load_tsv_map, parse_uci_file,
-    run_uci, run_uci_set_kv, save_tsv_map, spawn_detached, split_json_array_objects,
+    run_uci, run_uci_quiet, run_uci_set_kv, save_tsv_map, spawn_detached, split_json_array_objects,
     write_board_header,
 };
 use crate::http::{
@@ -34,7 +37,175 @@ use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 pub const ZMESH_SOCK_PATH: &str = "/var/run/zmesh/zmeshd.sock";
+pub const MESH_ROOMS_REL_PATH: &str = "/etc/ferro/mesh-rooms.json";
 const ZMESH_RPC_MAX_BYTES: usize = 512 * 1024;
+static MESH_ROOMS_LOCK: Mutex<()> = Mutex::new(());
+
+fn parse_simple_json_string_map(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let parse_str = |pos: &mut usize| -> Option<String> {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos >= bytes.len() || bytes[*pos] != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let mut s = String::new();
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            *pos += 1;
+            if b == b'\\' && *pos < bytes.len() {
+                let esc = bytes[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    other => s.push(other as char),
+                }
+            } else if b == b'"' {
+                return Some(s);
+            } else {
+                // Collect raw UTF-8 bytes cleanly
+                let start = *pos - 1;
+                while *pos < bytes.len() && bytes[*pos] != b'"' && bytes[*pos] != b'\\' {
+                    *pos += 1;
+                }
+                s.push_str(&String::from_utf8_lossy(&bytes[start..*pos]));
+            }
+        }
+        None
+    };
+    while i < bytes.len() && bytes[i] != b'{' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return out;
+    }
+    i += 1;
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        let Some(k) = parse_str(&mut i) else {
+            break;
+        };
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        let Some(v) = parse_str(&mut i) else {
+            break;
+        };
+        if !k.is_empty() {
+            out.insert(k.to_ascii_lowercase(), v);
+        }
+    }
+    out
+}
+
+pub fn load_mesh_rooms(sysroot: Option<&Path>) -> BTreeMap<String, String> {
+    let path = resolve_in_sysroot(sysroot, MESH_ROOMS_REL_PATH);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    let obj = extract_json_object_raw(&raw, "rooms").unwrap_or(raw);
+    parse_simple_json_string_map(&obj)
+}
+
+pub fn save_mesh_rooms(
+    sysroot: Option<&Path>,
+    rooms: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let path = resolve_in_sysroot(sysroot, MESH_ROOMS_REL_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create mesh-rooms dir failed: {e}"))?;
+    }
+    let mut w = JsonWriter::with_capacity(256 + rooms.len() * 48);
+    w.begin_obj();
+    w.key_obj("rooms");
+    for (mac, label) in rooms {
+        w.kv_str(mac, label);
+    }
+    w.end_obj();
+    w.end_obj();
+    write_file_atomic(&path, &w.into_string())
+        .map_err(|e| format!("write mesh-rooms.json failed: {e}"))
+}
+
+pub(crate) fn is_zmeshd_active_engine() -> bool {
+    current_mesh_arch_mode(None) != "prplmesh"
+}
+
+fn current_mesh_arch_mode(sysroot: Option<&Path>) -> String {
+    let zmesh_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
+    let zsec = zmesh_uci
+        .iter()
+        .find(|s| s.name == "global")
+        .or_else(|| zmesh_uci.first());
+    if let Some(am) = zsec.and_then(|s| s.opt("arch_mode")).filter(|s| !s.is_empty()) {
+        return am.to_string();
+    }
+    let prpl_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/prplmesh"));
+    let prpl_en = prpl_uci
+        .iter()
+        .find(|s| s.name == "config")
+        .or_else(|| prpl_uci.first())
+        .map(|s| s.opt_bool("enabled", false))
+        .unwrap_or(false);
+    if prpl_en
+        || is_proc_running(
+            sysroot,
+            &[
+                "ieee1905_transport",
+                "beerocks_controller",
+                "beerocks_agent",
+            ],
+        )
+    {
+        "prplmesh".to_string()
+    } else {
+        "zmesh_hybrid".to_string()
+    }
+}
+
+/// Read the main router's active Wi-Fi key (>= 8 bytes) from `/etc/config/wireless` so blank-password
+/// Mesh sync/save NEVER downgrades encrypted Wi-Fi to open (`none`).
+fn read_primary_wifi_passphrase(sysroot: Option<&Path>) -> Option<String> {
+    let w_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
+    // 1. Prefer enabled MLO primary AP (`zte_wifi7_mlo` or `mlo='1'`)
+    if let Some(sec) = w_uci.iter().find(|s| {
+        s.stype == "wifi-iface"
+            && !s.opt_bool("disabled", false)
+            && (s.name == "zte_wifi7_mlo" || s.opt_bool("mlo", false))
+            && s.opt("key").is_some_and(|k| k.len() >= 8)
+    }) {
+        return sec.opt("key").map(|k| k.to_string());
+    }
+    // 2. Fallback: first enabled LAN AP with a valid passphrase
+    w_uci
+        .iter()
+        .find(|s| {
+            s.stype == "wifi-iface"
+                && !s.opt_bool("disabled", false)
+                && s.opt("mode").unwrap_or("ap") == "ap"
+                && s.opt("network").unwrap_or("lan") == "lan"
+                && s.opt("key").is_some_and(|k| k.len() >= 8)
+        })
+        .and_then(|s| s.opt("key").map(|k| k.to_string()))
+}
 
 /// Extract a balanced JSON object `{ ... }` value for a top-level or nested key.
 pub(crate) fn extract_json_object_raw(json: &str, key: &str) -> Option<String> {
@@ -322,21 +493,33 @@ fn fetch_legacy_mesh_status_json(sysroot: Option<&Path>) -> Option<String> {
     (t.starts_with('{') && t.ends_with('}')).then(|| t.to_string())
 }
 
+struct DiscoveredNodeTarget {
+    al_mac: String,
+    ip: String,
+    proto_id: String,
+}
+
 struct PartitionedNodes {
     managed_json: Vec<String>,
     discovered_json: Vec<String>,
+    discovered_targets: Vec<DiscoveredNodeTarget>,
     online_managed: u64,
 }
 
-fn normalize_and_partition_nodes(raw_nodes_result: &str) -> PartitionedNodes {
+fn normalize_and_partition_nodes(
+    raw_nodes_result: &str,
+    rooms: &BTreeMap<String, String>,
+) -> PartitionedNodes {
     let mut managed_json = Vec::new();
     let mut discovered_json = Vec::new();
+    let mut discovered_targets = Vec::new();
     let mut online_managed = 0u64;
 
     let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
         return PartitionedNodes {
             managed_json,
             discovered_json,
+            discovered_targets,
             online_managed,
         };
     };
@@ -408,12 +591,17 @@ fn normalize_and_partition_nodes(raw_nodes_result: &str) -> PartitionedNodes {
                 || !ip.is_empty()
                 || !al_mac.is_empty());
 
+        let room = rooms
+            .get(&al_mac.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or("");
         let mut w = JsonWriter::with_capacity(512);
         w.begin_obj();
         w.kv_str("node_id", &node_id);
         w.kv_str("al_mac", &al_mac);
         w.kv_str("mac", &al_mac);
         w.kv_str("name", &name);
+        w.kv_str("room", room);
         w.kv_str("vendor", &vendor);
         w.kv_str("model", &model);
         w.kv_str("serial_number", &serial_number);
@@ -470,6 +658,11 @@ fn normalize_and_partition_nodes(raw_nodes_result: &str) -> PartitionedNodes {
             }
             managed_json.push(entry);
         } else if is_discovered {
+            discovered_targets.push(DiscoveredNodeTarget {
+                al_mac: al_mac.clone(),
+                ip: ip.clone(),
+                proto_id: proto_id.clone(),
+            });
             discovered_json.push(entry);
         } else {
             managed_json.push(entry);
@@ -479,6 +672,7 @@ fn normalize_and_partition_nodes(raw_nodes_result: &str) -> PartitionedNodes {
     PartitionedNodes {
         managed_json,
         discovered_json,
+        discovered_targets,
         online_managed,
     }
 }
@@ -665,7 +859,7 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         .and_then(|j| extract_json_string(j, "ssid"))
         .filter(|s| !s.is_empty())
         .or_else(|| zsec.and_then(|s| s.opt("ssid")).map(|s| s.to_string()))
-        .unwrap_or_else(|| "ZMesh".to_string());
+        .unwrap_or_default();
     let encryption = zsec.and_then(|s| s.opt("encryption")).unwrap_or("sae-mixed");
     let has_passphrase = zsec
         .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
@@ -696,9 +890,10 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         })
         .unwrap_or(0);
 
+    let node_rooms = load_mesh_rooms(sysroot);
     let partitioned = live_znodes
         .as_deref()
-        .map(normalize_and_partition_nodes);
+        .map(|raw| normalize_and_partition_nodes(raw, &node_rooms));
     let legacy_nodes_arr = if partitioned.is_none() {
         legacy_live
             .as_deref()
@@ -838,6 +1033,12 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         w.end_arr();
     }
 
+    let node_rooms = load_mesh_rooms(sysroot);
+    w.key_obj("node_rooms");
+    for (mac, room) in &node_rooms {
+        w.kv_str(mac, room);
+    }
+    w.end_obj();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -936,8 +1137,11 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
     }
 
     if let Some(ssid) = extract_json_string(body, "ssid") {
-        if !ssid.is_empty() && ssid.len() <= 32 && is_valid_uci_value(&ssid) {
-            let _ = run_uci_set_kv("zmesh.global.ssid", &ssid);
+        let trimmed = ssid.trim();
+        if trimmed.is_empty() {
+            let _ = run_uci_quiet(&["delete", "zmesh.global.ssid"]);
+        } else if trimmed.len() <= 32 && is_valid_uci_value(trimmed) {
+            let _ = run_uci_set_kv("zmesh.global.ssid", trimmed);
         }
     }
     if let Some(enc) = extract_json_string(body, "encryption") {
@@ -945,11 +1149,34 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
             let _ = run_uci_set_kv("zmesh.global.encryption", &enc);
         }
     }
+    let existing_psk = existing_sec
+        .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
+        .filter(|k| k.len() >= 8)
+        .map(|k| k.to_string());
     if extract_json_bool(body, "clear_passphrase") == Some(true) {
-        let _ = run_uci_set_kv("zmesh.global.passphrase", "");
+        // NEVER clear passphrase into empty string (sync-local-wifi.uc downgrades empty passphrase
+        // to open/none encryption!). Inherit primary router key instead, or reject safely.
+        if let Some(main_key) = read_primary_wifi_passphrase(None) {
+            let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
+        } else {
+            return Err("无法清空 Mesh 同步密码：主路由未配置有效加密口令，避免降级为开放 Wi-Fi".to_string());
+        }
     } else if let Some(psk) = extract_json_string(body, "passphrase") {
-        if !psk.is_empty() && psk.len() <= 63 && is_valid_uci_value(&psk) {
+        if !psk.is_empty() {
+            if psk.len() < 8 || psk.len() > 63 || !is_valid_uci_value(&psk) {
+                return Err("Mesh 同步密码长度必须为 8 至 63 字节".to_string());
+            }
             let _ = run_uci_set_kv("zmesh.global.passphrase", &psk);
+        } else if existing_psk.is_none() {
+            // Blank passphrase submitted with no existing Mesh key -> inherit primary router key
+            if let Some(main_key) = read_primary_wifi_passphrase(None) {
+                let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
+            }
+        }
+    } else if existing_psk.is_none() {
+        // Omitted passphrase with no existing Mesh key -> inherit primary router key
+        if let Some(main_key) = read_primary_wifi_passphrase(None) {
+            let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
         }
     }
 
@@ -980,6 +1207,7 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
             let _ = run_uci_set_kv("zte_roam.global.ieee80211k", if v { "1" } else { "0" });
         }
         if let Some(v) = extract_json_bool(body, "roam_11v") {
+            let _ = run_uci_set_kv("zte_roam.global.bss_transition", if v { "1" } else { "0" });
             let _ = run_uci_set_kv("zte_roam.global.ieee80211v", if v { "1" } else { "0" });
         }
         if let Some(v) = extract_json_bool(body, "roam_11r") {
@@ -988,6 +1216,7 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
         if let Some(rssi) = extract_json_i64_flex(body, "roam_rssi_threshold") {
             let clamped = rssi.clamp(-95, -40);
             let _ = run_uci_set_kv("zte_roam.global.roam_rssi_threshold", &clamped.to_string());
+            let _ = run_uci_set_kv("zte_roam.global.roam_rssi_5g", &clamped.to_string());
         }
         let _ = run_uci(&["commit", "zte_roam"]);
     }
@@ -1102,22 +1331,21 @@ fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
     }
 }
 
-fn ensure_zmeshd_socket_ready_live(body: &str) -> Result<(), String> {
+fn ensure_zmeshd_socket_ready_live(_body: &str) -> Result<(), String> {
+    // P0 guard: NEVER kill or overwrite prplMesh when user has selected prplmesh engine!
+    if current_mesh_arch_mode(None) == "prplmesh" {
+        return Err(
+            "PRPLMESH_PROTECTED: 当前 Mesh 引擎为 prplMesh，拒绝在操作中自动切换回 zmesh_hybrid"
+                .to_string(),
+        );
+    }
     if zmesh_rpc_call(None, "zmesh.status", None, 1000).is_ok() {
         return Ok(());
     }
     if Path::new("/etc/init.d/zmeshd").exists() {
-        // Auto-enable zmeshd on demand when user triggers pair/scan/sync/adopt
-        if Path::new("/etc/config/prplmesh").exists() {
-            let _ = run_uci_set_kv("prplmesh.config.enabled", "0");
-            let _ = run_uci(&["commit", "prplmesh"]);
-        }
-        if Path::new("/etc/init.d/prplmesh").exists() {
-            let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/prplmesh", &["stop"], 4000);
-        }
+        // Only start zmeshd on demand when already configured in zmesh_hybrid mode.
         let _ = run_uci_set_kv("zmesh.global", "zmesh");
         let _ = run_uci_set_kv("zmesh.global.enabled", "1");
-        let _ = run_uci_set_kv("zmesh.global.arch_mode", "zmesh_hybrid");
         let _ = run_uci(&["commit", "zmesh"]);
         chmod_0600_quiet(Path::new("/etc/config/zmesh"));
         let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["enable"], 5000);
@@ -1128,10 +1356,38 @@ fn ensure_zmeshd_socket_ready_live(body: &str) -> Result<(), String> {
                 return Ok(());
             }
         }
-        return Err("zmeshd started but /var/run/zmesh/zmeshd.sock did not become ready within 3s".to_string());
+        return Err(
+            "zmeshd started but /var/run/zmesh/zmeshd.sock did not become ready within 3s"
+                .to_string(),
+        );
     }
-    let _ = body;
     Err("zmeshd is not installed on this device".to_string())
+}
+
+/// Ensure `/etc/config/zmesh` holds a valid >= 8-byte passphrase (inheriting main router Wi-Fi key
+/// when blank) before invoking `sync-local-wifi`, so blank-password sync NEVER sets open/none Wi-Fi.
+fn ensure_zmesh_sync_passphrase_safe_live() -> bool {
+    let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
+    let zsec = z_uci
+        .iter()
+        .find(|s| s.name == "global")
+        .or_else(|| z_uci.first());
+    let has_valid_psk = zsec
+        .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
+        .is_some_and(|k| k.len() >= 8);
+    if has_valid_psk {
+        return true;
+    }
+    if let Some(main_key) = read_primary_wifi_passphrase(None) {
+        let _ = run_uci_set_kv("zmesh.global", "zmesh");
+        if run_uci_set_kv("zmesh.global.passphrase", &main_key).is_ok()
+            && run_uci(&["commit", "zmesh"]).is_ok()
+        {
+            chmod_0600_quiet(Path::new("/etc/config/zmesh"));
+            return true;
+        }
+    }
+    false
 }
 
 fn dispatch_zmesh_rpc_action(
@@ -1140,25 +1396,32 @@ fn dispatch_zmesh_rpc_action(
     body: &str,
     live_host: bool,
 ) -> Result<String, String> {
-    match action {
-        "open_pair_window" | "scan" => {
-            let arch = extract_json_string(body, "arch_mode").unwrap_or_else(|| {
-                let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
-                uci.iter()
-                    .find(|s| s.name == "global")
-                    .and_then(|s| s.opt("arch_mode"))
-                    .unwrap_or("zmesh_hybrid")
-                    .to_string()
-            });
-            if live_host && arch == "prplmesh" && Path::new("/usr/sbin/prplmesh-ctl").exists() {
-                let (code, out, err) =
-                    crate::live_hw::run_cmd_capture_timeout("/usr/sbin/prplmesh-ctl", &["wps"], 8000)?;
-                if code != 0 {
-                    return Err(format!("prplmesh-ctl wps failed ({code}): {}", err.trim()));
+    let active_arch = current_mesh_arch_mode(sysroot);
+    if active_arch == "prplmesh" {
+        match action {
+            "open_pair_window" | "scan" => {
+                if live_host && Path::new("/usr/sbin/prplmesh-ctl").exists() {
+                    let (code, _out, err) = crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/prplmesh-ctl",
+                        &["wps"],
+                        8000,
+                    )?;
+                    if code != 0 {
+                        return Err(format!("prplmesh-ctl wps failed ({code}): {}", err.trim()));
+                    }
                 }
-                let _ = out;
                 return Ok(r#"{"ok":true,"pair_mode":"wps","pair_remaining":120}"#.to_string());
             }
+            _ => {
+                return Err(format!(
+                    "PRPLMESH_PROTECTED: 当前处于 prplMesh EasyMesh 引擎，不支持 ZMesh 动作 '{action}'（已拒绝隐式切换引擎）"
+                ));
+            }
+        }
+    }
+
+    match action {
+        "open_pair_window" | "scan" => {
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
             }
@@ -1173,11 +1436,26 @@ fn dispatch_zmesh_rpc_action(
             zmesh_rpc_call(sysroot, "zmesh.pair", Some(&pw.into_string()), 4000)
         }
         "stop_pair" | "close_pair_window" => {
+            if live_host {
+                ensure_zmeshd_socket_ready_live(body)?;
+            }
             zmesh_rpc_call(sysroot, "zmesh.pair", Some(r#"{"action":"stop"}"#), 3000)
         }
         "sync" | "sync_all" => {
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
+            }
+            let explicit_psk = extract_json_string(body, "passphrase").filter(|s| !s.is_empty());
+            if let Some(ref psk) = explicit_psk {
+                if psk.len() < 8 || psk.len() > 63 || !is_valid_uci_value(psk) {
+                    return Err("Mesh 同步密码长度必须为 8 至 63 字节".to_string());
+                }
+                if live_host {
+                    let _ = run_uci_set_kv("zmesh.global", "zmesh");
+                    let _ = run_uci_set_kv("zmesh.global.passphrase", psk);
+                    let _ = run_uci(&["commit", "zmesh"]);
+                    chmod_0600_quiet(Path::new("/etc/config/zmesh"));
+                }
             }
             let mut pw = JsonWriter::with_capacity(128);
             pw.begin_obj();
@@ -1185,9 +1463,9 @@ fn dispatch_zmesh_rpc_action(
                 pw.kv_str("ssid", &ssid);
             }
             // IMPORTANT: Only send passphrase when explicitly non-empty so zmeshd preserves
-            // its 0600 zmeshd.json passphrase when caller omits it.
-            if let Some(psk) = extract_json_string(body, "passphrase").filter(|s| !s.is_empty()) {
-                pw.kv_str("passphrase", &psk);
+            // its 0600 zmeshd.json passphrase (or main router inherited key) when caller omits it.
+            if let Some(ref psk) = explicit_psk {
+                pw.kv_str("passphrase", psk);
             }
             if let Some(enc) = extract_json_string(body, "encryption").filter(|s| !s.is_empty()) {
                 pw.kv_str("encryption", &enc);
@@ -1198,9 +1476,106 @@ fn dispatch_zmesh_rpc_action(
                 && extract_json_bool(body, "sync_local") != Some(false)
                 && Path::new("/usr/libexec/zmesh/sync-local-wifi").exists()
             {
-                spawn_detached("/usr/libexec/zmesh/sync-local-wifi", &[]);
+                // P0 guard: NEVER invoke sync-local-wifi unless zmesh has a valid >=8-char passphrase
+                // (inheriting current main router key if blank), preventing downgrade to open Wi-Fi!
+                if ensure_zmesh_sync_passphrase_safe_live() {
+                    spawn_detached("/usr/libexec/zmesh/sync-local-wifi", &[]);
+                }
             }
             Ok(res)
+        }
+        "adopt_all_discovered" | "adopt_all" => {
+            if live_host {
+                ensure_zmeshd_socket_ready_live(body)?;
+            }
+            let raw_nodes = fetch_zmesh_nodes_json(sysroot)
+                .ok_or_else(|| "无法读取待纳管节点列表 (zmesh.nodes.list)".to_string())?;
+            let rooms = load_mesh_rooms(sysroot);
+            let partitioned = normalize_and_partition_nodes(&raw_nodes, &rooms);
+            let username = extract_json_string(body, "username")
+                .or_else(|| extract_json_string(body, "user"))
+                .unwrap_or_default();
+            let password = extract_json_string(body, "password")
+                .or_else(|| extract_json_string(body, "pass"))
+                .unwrap_or_default();
+            let proto_override = extract_json_string(body, "proto")
+                .or_else(|| extract_json_string(body, "proto_id"))
+                .unwrap_or_default();
+            if !is_valid_proto_id(&proto_override) {
+                return Err(format!("unsupported mesh protocol: {proto_override}"));
+            }
+
+            let mut attempted = 0u64;
+            let mut adopted = 0u64;
+            let mut failed = 0u64;
+            let mut res_items: Vec<String> = Vec::new();
+
+            for target in &partitioned.discovered_targets {
+                if target.al_mac.is_empty() && target.ip.is_empty() {
+                    continue;
+                }
+                attempted += 1;
+                let eff_proto = if !proto_override.is_empty() {
+                    proto_override.as_str()
+                } else if is_valid_proto_id(&target.proto_id) {
+                    target.proto_id.as_str()
+                } else {
+                    ""
+                };
+                let mut pw = JsonWriter::with_capacity(256);
+                pw.begin_obj();
+                pw.kv_str("host", &target.ip);
+                pw.kv_str("profile", "");
+                pw.kv_str("proto", eff_proto);
+                pw.kv_str("username", &username);
+                pw.kv_str("password", &password);
+                pw.kv_str("al_mac", &target.al_mac);
+                pw.kv_u64("port", 0);
+                pw.end_obj();
+
+                let mut item = JsonWriter::with_capacity(192);
+                item.begin_obj();
+                item.kv_str("al_mac", &target.al_mac);
+                item.kv_str("ip", &target.ip);
+                item.kv_str("proto", eff_proto);
+                match zmesh_rpc_call(sysroot, "zmesh.nodes.adopt", Some(&pw.into_string()), 8000) {
+                    Ok(rpc_res) => {
+                        let ok = extract_json_bool(&rpc_res, "ok").unwrap_or(true);
+                        if ok {
+                            adopted += 1;
+                            item.kv_bool("ok", true);
+                            item.kv_str("error", "");
+                        } else {
+                            failed += 1;
+                            let err_msg = extract_json_string(&rpc_res, "error")
+                                .unwrap_or_else(|| "node adopt rejected".to_string());
+                            item.kv_bool("ok", false);
+                            item.kv_str("error", &err_msg);
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        item.kv_bool("ok", false);
+                        item.kv_str("error", &e);
+                    }
+                }
+                item.end_obj();
+                res_items.push(item.into_string());
+            }
+
+            let mut out = JsonWriter::with_capacity(256 + res_items.len() * 128);
+            out.begin_obj();
+            out.kv_bool("ok", failed == 0);
+            out.kv_u64("attempted", attempted);
+            out.kv_u64("adopted", adopted);
+            out.kv_u64("failed", failed);
+            out.key_arr("results");
+            for it in &res_items {
+                out.val_raw(it);
+            }
+            out.end_arr();
+            out.end_obj();
+            Ok(out.into_string())
         }
         "adopt" | "onboard" => {
             let host = extract_json_string(body, "host")
@@ -1315,6 +1690,9 @@ pub fn handle_wireless_mesh_post(
             | "sync_all"
             | "adopt"
             | "onboard"
+            | "adopt_all_discovered"
+            | "adopt_all"
+            | "set_node_room"
             | "unpair"
             | "forget"
             | "unbind"
@@ -1326,6 +1704,65 @@ pub fn handle_wireless_mesh_post(
             "unsupported mesh action",
             request_id,
         );
+    }
+
+    if action == "set_node_room" {
+        let al_mac = extract_json_string(body, "al_mac")
+            .or_else(|| extract_json_string(body, "mac"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !is_valid_mac_colon(&al_mac) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "set_node_room requires valid al_mac/mac (xx:xx:xx:xx:xx:xx)",
+                request_id,
+            );
+        }
+        let room_raw = extract_json_string(body, "room")
+            .or_else(|| extract_json_string(body, "zone"))
+            .or_else(|| extract_json_string(body, "label"))
+            .unwrap_or_default();
+        let room = room_raw.trim();
+        if room.chars().count() > 64 || room.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "room label must be <= 64 chars with no control characters",
+                request_id,
+            );
+        }
+        let _guard = MESH_ROOMS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rooms = load_mesh_rooms(sysroot);
+        if room.is_empty() {
+            rooms.remove(&al_mac);
+        } else {
+            rooms.insert(al_mac.clone(), room.to_string());
+        }
+        if let Err(e) = save_mesh_rooms(sysroot, &rooms) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        let receipt = build_write_receipt(
+            board,
+            HwProgrammed::NotApplicable,
+            format!("mesh node {al_mac} room label saved"),
+        );
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_str("domain", "mesh");
+        w.kv_str("action", "set_node_room");
+        w.kv_str("al_mac", &al_mac);
+        w.kv_str("mac", &al_mac);
+        w.kv_str("room", room);
+        w.kv_bool("ok", true);
+        w.kv_bool("saved", true);
+        w.kv_bool("applied_live", true);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
     }
 
     // Validate parameters upfront (works in both offline test sysroot and live OpenWrt host)
@@ -1488,6 +1925,17 @@ pub fn handle_wireless_mesh_post(
                 Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
             }
         }
+    } else if current_mesh_arch_mode(sysroot) == "prplmesh"
+        && !matches!(action.as_str(), "open_pair_window" | "scan")
+    {
+        return HttpResponse::error_json(
+            409,
+            "ENGINE_ACTION_UNSUPPORTED",
+            &format!(
+                "当前处于 prplMesh EasyMesh 引擎，不支持 ZMesh 动作 '{action}'（已拒绝隐式切换或停止 prplMesh）"
+            ),
+            request_id,
+        );
     } else if live_host || has_test_sock {
         match dispatch_zmesh_rpc_action(sysroot, &action, body, live_host) {
             Ok(res_json) => {
@@ -1495,7 +1943,17 @@ pub fn handle_wireless_mesh_post(
                 rpc_result = Some(res_json);
                 crate::live_hw::invalidate_live_caches_for_pkg("zmesh");
             }
-            Err(e) => return HttpResponse::error_json(500, "ZMESH_RPC_ERROR", &e, request_id),
+            Err(e) => {
+                if let Some(msg) = e.strip_prefix("PRPLMESH_PROTECTED:") {
+                    return HttpResponse::error_json(
+                        409,
+                        "ENGINE_ACTION_UNSUPPORTED",
+                        msg.trim(),
+                        request_id,
+                    );
+                }
+                return HttpResponse::error_json(500, "ZMESH_RPC_ERROR", &e, request_id);
+            }
         }
     }
 
@@ -1532,7 +1990,22 @@ pub fn handle_wireless_mesh_post(
         if let Some(mac) = extract_json_string(res, "al_mac") {
             w.kv_str("al_mac", &mac);
         }
+        if let Some(att) = extract_json_u64(res, "attempted") {
+            w.kv_u64("attempted", att);
+        }
+        if let Some(ad) = extract_json_u64(res, "adopted") {
+            w.kv_u64("adopted", ad);
+        }
+        if let Some(fl) = extract_json_u64(res, "failed") {
+            w.kv_u64("failed", fl);
+        }
     }
+    let node_rooms = load_mesh_rooms(sysroot);
+    w.key_obj("node_rooms");
+    for (mac, room) in &node_rooms {
+        w.kv_str(mac, room);
+    }
+    w.end_obj();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1751,6 +2224,117 @@ mod tests {
         );
         assert!(reqs[5].contains(r#""method":"zmesh.nodes.adopt""#));
         assert!(reqs[6].contains(r#""action":"unbind""#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_prplmesh_protection_node_rooms_and_adopt_all_discovered() {
+        let dir = tmp_dir("v420_mesh");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        // 1. prplMesh engine protection: NEVER switch arch_mode or run zmesh-only RPCs
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'prplmesh'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-iface 'default_radio1'\n\toption mode 'ap'\n\toption ssid 'MainRouter'\n\toption key 'MainWifiSecret88'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_primary_wifi_passphrase(Some(&sys)).as_deref(),
+            Some("MainWifiSecret88")
+        );
+
+        let board = BoardCapabilities::g100p_17n6();
+        for forbidden in [
+            r#"{"action":"sync_all"}"#,
+            r#"{"action":"adopt","host":"192.168.10.2"}"#,
+            r#"{"action":"adopt_all_discovered"}"#,
+            r#"{"action":"unpair","al_mac":"11:22:33:44:55:66"}"#,
+        ] {
+            let r = handle_wireless_mesh_post(&make_req(forbidden), Some(&sys), &tx, &board, "prpl-guard");
+            assert_eq!(r.status, 409, "{forbidden} -> {}", String::from_utf8_lossy(&r.body));
+            assert!(String::from_utf8_lossy(&r.body).contains("ENGINE_ACTION_UNSUPPORTED"));
+        }
+        // set_node_room still works cleanly under prplMesh
+        let r_room = handle_wireless_mesh_post(
+            &make_req(r#"{"action":"set_node_room","al_mac":"11:22:33:44:55:66","room":"主卧"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "room-1",
+        );
+        assert_eq!(r_room.status, 200, "{}", String::from_utf8_lossy(&r_room.body));
+        assert!(String::from_utf8_lossy(&r_room.body).contains(r#""room":"主卧""#));
+
+        // 2. Switch fixture to zmesh_hybrid + mock Unix socket to test room merge & adopt_all_discovered
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n\toption ssid 'FerroHome'\n",
+        )
+        .unwrap();
+        let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while count < 6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                cap_srv.lock().unwrap().push(line.clone());
+                let reply = if line.contains("zmesh.status") {
+                    r#"{"id":1,"ok":true,"result":{"arch_mode":"zmesh_hybrid","role":"controller","nodes_total":1,"nodes_online":1}}"#
+                } else if line.contains("zmesh.nodes.list") {
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"count":3,"nodes":[{"node_id":"fttr-1","al_mac":"11:22:33:44:55:66","ip":"192.168.10.2","model":"G1612-C","role":"agent","online":true,"encrypted_ready":true,"ssh_managed":false,"proto_id":"zte_oem"},{"node_id":"disc-1","al_mac":"aa:bb:cc:dd:ee:01","ip":"192.168.10.31","model":"AX6000","role":"agent","online":true,"encrypted_ready":false,"ssh_managed":false,"proto_id":"owrt_ubus"},{"node_id":"disc-2","al_mac":"aa:bb:cc:dd:ee:02","ip":"192.168.10.32","model":"AX3000","role":"agent","online":true,"encrypted_ready":false,"ssh_managed":false,"proto_id":"owrt_ubus"}]}}"#
+                } else if line.contains("zmesh.modules.list") {
+                    r#"{"id":3,"ok":true,"result":{"modules":[]}}"#
+                } else if line.contains("zmesh.nodes.adopt") {
+                    r#"{"id":4,"ok":true,"result":{"adopted":true}}"#
+                } else {
+                    r#"{"id":9,"ok":true,"result":{}}"#
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.write_all(b"\n").unwrap();
+                stream.flush().unwrap();
+                count += 1;
+            }
+        });
+
+        let get_resp = handle_wireless_mesh_get(Some(&sys), &board);
+        assert_eq!(get_resp.status, 200);
+        let gb = String::from_utf8_lossy(&get_resp.body);
+        assert!(gb.contains(r#""room":"主卧""#), "{gb}");
+        assert!(gb.contains(r#""node_rooms":{"11:22:33:44:55:66":"主卧"}"#), "{gb}");
+
+        let batch = handle_wireless_mesh_post(
+            &make_req(r#"{"action":"adopt_all_discovered"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "batch-1",
+        );
+        assert_eq!(batch.status, 200, "{}", String::from_utf8_lossy(&batch.body));
+        let bb = String::from_utf8_lossy(&batch.body);
+        assert!(bb.contains(r#""attempted":2"#), "{bb}");
+        assert!(bb.contains(r#""adopted":2"#), "{bb}");
+        assert!(bb.contains(r#""failed":0"#), "{bb}");
+
+        srv.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 6);
+        assert!(reqs[4].contains(r#""method":"zmesh.nodes.adopt""#));
+        assert!(reqs[5].contains(r#""method":"zmesh.nodes.adopt""#));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -13,7 +13,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use zte_sys::json::JsonWriter;
@@ -315,14 +314,6 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
         tags: "xfs 硬盘 磁盘 驱动 文件系统",
     },
     CuratedPkg {
-        name: "kmod-fs-btrfs",
-        zh_name: "Btrfs 内核文件系统驱动",
-        zh_desc: "仅安装 Btrfs 内核挂载模块（如需格式化请安装上方「Btrfs 磁盘格式支持」）",
-        category: "drivers_fs",
-        install_pkgs: &["kmod-fs-btrfs"],
-        tags: "btrfs 驱动 硬盘 文件系统",
-    },
-    CuratedPkg {
         name: "etherwake",
         zh_name: "EtherWake 网卡唤醒",
         zh_desc: "通过指定网口向目标 MAC 地址发送局域网唤醒帧",
@@ -332,12 +323,44 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
     },
     // 代理与安全 (proxy_sec)
     CuratedPkg {
+        name: "ferro-ipsec-gw",
+        zh_name: "硬件加速 IPsec 全局/分流网关",
+        zh_desc: "调用 ZX279133 BTTL SEC AES-GCM 硬件加密引擎，支持智能大陆分流与全局代理一键切换",
+        category: "proxy_sec",
+        install_pkgs: &["ferro-ipsec-gw"],
+        tags: "全局 代理 梯子 ipsec 分流 硬件加速",
+    },
+    CuratedPkg {
         name: "sing-box",
         zh_name: "sing-box 通用代理核心",
-        zh_desc: "新一代多协议高性能网络代理与智能分流引擎",
+        zh_desc: "新一代多协议高性能透明代理与智能分流引擎，支持原生配置面板",
         category: "proxy_sec",
         install_pkgs: &["sing-box"],
-        tags: "代理 分流 科学 隧道",
+        tags: "代理 分流 梯子 全局 隧道 tproxy",
+    },
+    CuratedPkg {
+        name: "xray-core",
+        zh_name: "Xray-core 代理核心",
+        zh_desc: "支持 VLESS / VMess / Trojan / Reality 等协议的轻量透明代理引擎",
+        category: "proxy_sec",
+        install_pkgs: &["xray-core"],
+        tags: "xray v2ray 代理 梯子 分流",
+    },
+    CuratedPkg {
+        name: "rp-pppoe-server",
+        zh_name: "PPPoE 内网拨号服务器",
+        zh_desc: "爱快风格内网 PPPoE 服务端，支持账号管理、固定 IP、限速与在线踢出（默认关闭）",
+        category: "mesh_remote",
+        install_pkgs: &["rp-pppoe-server"],
+        tags: "pppoe 拨号 服务器 账号 爱快 认证",
+    },
+    CuratedPkg {
+        name: "kmod-nft-connlimit",
+        zh_name: "单机连接数限制内核模块",
+        zh_desc: "为爱快风格单机最大并发连接数限制提供 nftables 内核级支撑",
+        category: "net_tools",
+        install_pkgs: &["kmod-nft-connlimit"],
+        tags: "连接数 限制 nft connlimit 爱快",
     },
     CuratedPkg {
         name: "smartdns",
@@ -355,14 +378,6 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
         install_pkgs: &["adguardhome"],
         tags: "去广告 拦截 dns 隐私",
     },
-    CuratedPkg {
-        name: "prplmesh",
-        zh_name: "prplMesh 协议核心引擎",
-        zh_desc: "EasyMesh 核心运行包（推荐安装「组网远程」中的 prplMesh 完整插件）",
-        category: "proxy_sec",
-        install_pkgs: &["prplmesh"],
-        tags: "mesh easymesh prplmesh",
-    },
 ];
 
 pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str) {
@@ -377,7 +392,11 @@ pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str)
         "zmeshd" => Some(("ZMesh 多协议组网主控", "轻量级多厂商统一 Mesh 控制器", "mesh_remote")),
         "zmeshd-ir" => Some(("ZMesh 协议翻译库", "多品牌 Mesh 协议转换运行库", "mesh_remote")),
         "zmesh-ctl" => Some(("ZMesh 命令行工具", "ZMesh 组网状态查询与配对控制工具", "mesh_remote")),
-        "zmesh-agent" => Some(("ZMesh 组网节点代理", "子路由节点纳管代理程序", "mesh_remote")),
+        "zmesh-agent" => Some(("ZMesh 组网节点代理", "子路由与 FTTR 节点纳管代理程序", "mesh_remote")),
+        "prplmesh" => Some(("prplMesh 协议核心引擎", "EasyMesh 协议栈核心运行包", "mesh_remote")),
+        "kmod-fs-btrfs" => Some(("Btrfs 内核文件系统驱动", "Btrfs 内核文件系统挂载驱动模块", "drivers_fs")),
+        "zte-fttrd" => Some(("FTTR 从光猫管理服务", "管理下联 FTTR 光口、从光猫注册与带宽分配", "mesh_remote")),
+        "zte-miniolt" => Some(("内置 Mini-OLT 引擎", "下行 GPON 光口底层控制组件", "mesh_remote")),
         "zte-pon-core" | "zte-pon-tools" | "zte-pon-runtime" => Some(("光口 PON 核心组件", "上联 XG-PON / GPON / EPON 认证与光模块诊断工具", "system_core")),
         "zte-iptv-runtime" | "zte-iptv-omcproxy" | "zte-iptv-msd" => Some(("IPTV 组播与转发组件", "运营商 IPTV 单线复用、组播代理与 UDP 转 HTTP", "net_tools")),
         "zte-sqm-runtime" | "sqm-npu-policy" | "npu-qos" => Some(("NPU 硬件流控与 QoS", "ZX279133 硬件 8 队列调度与低延迟抗缓冲膨胀", "net_tools")),
@@ -519,6 +538,31 @@ pub struct ApkSearchHit {
     pub installed: bool,
 }
 
+/// Strip trailing OpenWrt/APK release suffix `-r<digits>` (e.g. `-r1`, `-r27`).
+fn strip_apk_rev_suffix(pkg_ver: &str) -> &str {
+    if let Some(pos) = pkg_ver.rfind("-r") {
+        let rev = &pkg_ver[pos + 2..];
+        if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) {
+            return &pkg_ver[..pos];
+        }
+    }
+    pkg_ver
+}
+
+/// Split an OpenWrt APK `name-version` token from the RIGHT so package names containing
+/// hyphen+digit segments (e.g. `ntfs-3g-2022.10.3-r1`, `kmod-8021q-7.3.8-r27`,
+/// `kmod-fs-9p-7.3.8-r1`, `python3-2to3-3.11.9-r1`) are never truncated.
+pub fn split_apk_name_version(pkg_ver: &str) -> (&str, &str) {
+    let stem = strip_apk_rev_suffix(pkg_ver);
+    let bytes = stem.as_bytes();
+    for i in (1..bytes.len().saturating_sub(1)).rev() {
+        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+            return (&pkg_ver[..i], &pkg_ver[i + 1..]);
+        }
+    }
+    (pkg_ver, "")
+}
+
 /// Parse `apk search -v <query>` lines (`pkg-1.2.3-r1 - Short description`).
 pub fn parse_apk_search_output(raw: &str, installed_set: &HashSet<String>) -> Vec<ApkSearchHit> {
     let mut hits = Vec::new();
@@ -534,19 +578,7 @@ pub fn parse_apk_search_output(raw: &str, installed_set: &HashSet<String>) -> Ve
         if pkg_ver.is_empty() {
             continue;
         }
-        // Split `name-version` at the last `-` followed by an ASCII digit.
-        let mut split_at: Option<usize> = None;
-        let bytes = pkg_ver.as_bytes();
-        for i in 1..bytes.len().saturating_sub(1) {
-            if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
-                split_at = Some(i);
-                break;
-            }
-        }
-        let (name, version) = match split_at {
-            Some(idx) => (&pkg_ver[..idx], &pkg_ver[idx + 1..]),
-            None => (pkg_ver, ""),
-        };
+        let (name, version) = split_apk_name_version(pkg_ver);
         if name.is_empty() {
             continue;
         }
@@ -597,18 +629,10 @@ fn read_apk_repos(sysroot: Option<&Path>) -> Vec<String> {
 }
 
 fn run_apk_command(args: &[&str]) -> Result<(i32, String), String> {
-    let out = Command::new("/usr/bin/apk")
-        .args(args)
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to execute /usr/bin/apk: {e}"))?;
+    let (code, mut combined, stderr) =
+        crate::live_hw::run_cmd_capture_timeout("/usr/bin/apk", args, 90_000)
+            .map_err(|e| format!("failed to execute /usr/bin/apk: {e}"))?;
 
-    let code = out.status.code().unwrap_or(1);
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr);
     if !stderr.trim().is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -726,7 +750,7 @@ pub fn handle_system_packages_post(
         .trim()
         .to_ascii_lowercase();
 
-    let _guard = APK_LOCK.lock().unwrap();
+    let _guard = APK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     match action.as_str() {
         "update" => {
@@ -745,6 +769,7 @@ pub fn handle_system_packages_post(
             w.kv_str("compatible", &board.compatible);
             w.kv_str("action", "update");
             w.kv_i64("exit_code", exit_code as i64);
+            w.kv_bool("repo_error", exit_code != 0);
             w.kv_bool("applied_live", applied_live);
             w.kv_str("output", &output);
             w.kv_str(
@@ -851,6 +876,7 @@ pub fn handle_system_packages_post(
             w.kv_str("action", "search");
             w.kv_str("query", &query);
             w.kv_i64("exit_code", exit_code as i64);
+            w.kv_bool("repo_error", exit_code != 0);
             w.kv_bool("applied_live", applied_live);
             w.key_arr("results");
             for h in &hits {
@@ -944,6 +970,7 @@ pub fn handle_system_packages_post(
             w.kv_str("action", "install");
             w.kv_str("package", &pkg_joined);
             w.kv_i64("exit_code", exit_code as i64);
+            w.kv_bool("repo_error", exit_code != 0);
             w.kv_bool("applied_live", applied_live);
             w.kv_str("output", &output);
             w.kv_str(
@@ -996,6 +1023,7 @@ pub fn handle_system_packages_post(
             w.kv_str("action", "remove");
             w.kv_str("package", &pkg);
             w.kv_i64("exit_code", exit_code as i64);
+            w.kv_bool("repo_error", exit_code != 0);
             w.kv_bool("applied_live", applied_live);
             w.kv_str("output", &output);
             w.kv_str(
@@ -1157,5 +1185,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apk_search_splitter_preserves_hyphen_digit_package_names_and_catalog_dedup() {
+        // Right-to-left OpenWrt APK name-version splitting (P0 fix for ntfs-3g / kmod-8021q / xfrpc).
+        let cases = [
+            ("ntfs-3g-2022.10.3-r1", "ntfs-3g", "2022.10.3-r1"),
+            ("kmod-8021q-7.3.8-r27", "kmod-8021q", "7.3.8-r27"),
+            ("xfrpc-3.04.888-r1", "xfrpc", "3.04.888-r1"),
+            ("kmod-fs-9p-7.3.8-r1", "kmod-fs-9p", "7.3.8-r1"),
+            ("python3-2to3-3.11.9-r1", "python3-2to3", "3.11.9-r1"),
+            ("sing-box-1.10.7-r1", "sing-box", "1.10.7-r1"),
+            ("foo-1.2.3-rc1-r2", "foo", "1.2.3-rc1-r2"),
+            ("my-2d-tool-1-r0", "my-2d-tool", "1-r0"),
+            ("plain-1.0.0", "plain", "1.0.0"),
+        ];
+        for (input, exp_name, exp_ver) in cases {
+            assert_eq!(
+                split_apk_name_version(input),
+                (exp_name, exp_ver),
+                "unexpected split for {input}"
+            );
+        }
+
+        let raw = "\
+ntfs-3g-2022.10.3-r1 - Stable Read/Write NTFS Driver\n\
+kmod-8021q-7.3.8-r27 - 802.1Q VLAN support\n\
+xfrpc-3.04.888-r1 - Lightweight FRP client\n";
+        let installed: HashSet<String> = ["kmod-8021q".to_string()].into_iter().collect();
+        let hits = parse_apk_search_output(raw, &installed);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].name, "ntfs-3g");
+        assert_eq!(hits[0].version, "2022.10.3-r1");
+        assert!(!hits[0].installed);
+        assert_eq!(hits[1].name, "kmod-8021q");
+        assert_eq!(hits[1].version, "7.3.8-r27");
+        assert!(hits[1].installed);
+        assert_eq!(hits[2].name, "xfrpc");
+        assert_eq!(hits[2].version, "3.04.888-r1");
+        assert!(!hits[2].installed);
+
+        // Catalog must keep one-click complete entries `prplmesh-helper` & `btrfs-progs`
+        // and drop duplicate `prplmesh` & `kmod-fs-btrfs` clutter.
+        assert!(CURATED_CATALOG.iter().any(|c| c.name == "prplmesh-helper"));
+        assert!(CURATED_CATALOG.iter().any(|c| c.name == "btrfs-progs"));
+        assert!(!CURATED_CATALOG.iter().any(|c| c.name == "prplmesh"));
+        assert!(!CURATED_CATALOG.iter().any(|c| c.name == "kmod-fs-btrfs"));
     }
 }

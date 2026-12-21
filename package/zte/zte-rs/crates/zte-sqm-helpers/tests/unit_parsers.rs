@@ -193,11 +193,33 @@ channel 44 (5220 MHz), width: 160 MHz, center1: 5250 MHz
     assert_eq!(parsed[1].as_ref().unwrap().channel, 44);
     assert_eq!(parsed[1].as_ref().unwrap().width_mhz, Some(160));
 
-    // Ambiguous band rejected.
-    let amb = format!("{inv}Interface ap5\ntype AP\nchannel 44 (5220 MHz), width: 80 MHz,\n");
-    let parsed_amb = parse_iw_inventory(&amb);
-    assert!(parsed_amb[0].is_some());
-    assert!(parsed_amb[1].is_none());
+    // Multi-SSID on the same band preserves the primary/MLD AP and its width_mhz (Issue #35 #4).
+    let multi = format!("{inv}Interface ap5\ntype AP\nchannel 44 (5220 MHz), width: 80 MHz,\n");
+    let parsed_multi = parse_iw_inventory(&multi);
+    assert_eq!(parsed_multi[0].as_ref().unwrap().width_mhz, Some(20));
+    assert_eq!(parsed_multi[1].as_ref().unwrap().dev, "mld");
+    assert_eq!(parsed_multi[1].as_ref().unwrap().width_mhz, Some(160));
+
+    // Multi-SSID non-MLD (e.g. primary + guest SSID on 5 GHz) retains primary AP width_mhz.
+    let multi_non_mld = "\
+Interface phy0.0-ap0
+type AP
+channel 6 (2437 MHz), width: 40 MHz, center1: 2447 MHz
+Interface phy0.0-ap1
+type AP
+channel 6 (2437 MHz), width: 40 MHz, center1: 2447 MHz
+Interface phy0.1-ap0
+type AP
+channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz
+Interface phy0.1-ap1
+type AP
+channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz
+";
+    let parsed_non_mld = parse_iw_inventory(multi_non_mld);
+    assert_eq!(parsed_non_mld[0].as_ref().unwrap().dev, "phy0.0-ap0");
+    assert_eq!(parsed_non_mld[0].as_ref().unwrap().width_mhz, Some(40));
+    assert_eq!(parsed_non_mld[1].as_ref().unwrap().dev, "phy0.1-ap0");
+    assert_eq!(parsed_non_mld[1].as_ref().unwrap().width_mhz, Some(160));
 
     assert_eq!(
         parse_hostapd_status("state=ENABLED\nfreq=5220\nchannel=44\nlink_id=1\n", "mld", "1", 44, 5220)

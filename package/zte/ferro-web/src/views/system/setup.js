@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 ForgeUI Animated Full-Speed Setup Wizard
+// FerroOS 4.2 ForgeUI Guided Network Optimization Wizard (Safe Fixed-Channel MT7993 MLO)
 
 import {
   h, clearEl, ponInfo, renderRadarGrid, renderSwitchRow as swRow, renderForgeField,
@@ -10,430 +10,329 @@ import { renderForgeCheckSvg, renderUiIconSvg } from '../../lib/icons.js';
 
 const BAD = /[\x00-\x1f\x7f"'`;$|]/;
 const NA = '未采集';
-const RO_MSG = '只读回放模式下禁止写入';
+const RO = '只读回放模式禁止写入';
 const API = '/api/system/setup/';
 const API_R = '/api/overview/radar';
 
-const STEPS = [
-  [1, '接入与带宽', 'WAN / 签约速率', 'globe'],
-  [2, 'Wi-Fi 7 与加速', '硬解 / IRQ / DNS', 'wifi'],
-  [3, '体检清单与生效', '逐项核验 · 应用', 'shield'],
-];
-
-const BW = [
-  [300, 30, '300M / 30M'],
-  [500, 50, '500M / 50M'],
-  [1000, 50, '1000M / 50M（主流千兆）'],
-  [1000, 100, '1000M / 100M'],
-  [2000, 100, '2000M / 100M（2.5G）'],
-];
-
+const STEPS = [[1, '接入与带宽', 'WAN / 签约速率', 'globe'], [2, 'Wi-Fi 7 与加速', '固定信道 / 卸载 / DNS', 'wifi'], [3, '确认更改与生效', '核验 · 应用', 'shield']];
+const BW = [[300, 30, '300M/30M'], [500, 50, '500M/50M'], [1000, 50, '1000M/50M (主流)'], [1000, 100, '1000M/100M'], [2000, 100, '2000M/100M (2.5G)']];
 const MODES = [
-  ['max_speed', '极速模式（推荐）', '测速首选', 'info', 'NPU 与 WOE 硬件卸载，双核中断隔离'],
-  ['gaming', '电竞低延迟模式', '低抖动', 'ok', '自动调速抑制排队延迟，优先处理游戏流量'],
-  ['balanced', '均衡省心模式', '全家共享', 'muted', '多设备影音、办公与下载平稳兼顾'],
+  ['max_speed', '极速模式（推荐）', '测速', 'info', 'NPU/WOE 卸载 + 双核 IRQ 隔离'],
+  ['gaming', '电竞低延迟', '低抖动', 'ok', '抑排队延迟，优先游戏流量'],
+  ['balanced', '均衡省心', '共享', 'muted', '影音办公下载兼顾'],
 ];
-
-const DNS = [
-  ['cn_fast', '公共 DNS · 223.5.5.5 / 119.29.29.29'],
-  ['isp', '运营商原生 DNS'],
-  ['keep', '保持当前 DNS'],
-];
-
-const WANS = [
-  ['keep', '保持当前上网设置（推荐）', '不断网、不改账号'],
-  ['pppoe', '重新设置 PPPoE 拨号', '新装或更换宽带账号'],
-  ['dhcp', '自动获取 DHCP', '上级路由 / 光猫拨号'],
-];
-
-const STM = {
-  optimal: ['ok', '最优'], warn: ['warn', '待优化'], critical: ['danger', '限速瓶颈'],
-  applied: ['ok', '已生效'], skipped: ['muted', '跳过'], failed: ['danger', '失败'],
-};
-
-const DEF = {
-  wan_action: 'keep', pppoe_user: '', pppoe_pass: '', down_mbps: 1000, up_mbps: 50,
-  wifi_optimize: true, wifi_mlo: true, wifi_ssid: '', wifi_password: '',
-  profile: 'max_speed', hw_offload_optimize: true, qos_optimize: true, dns_optimize: true, dns_preset: 'cn_fast',
-};
+const DNS = [['cn_fast', '公共 DNS · 223.5.5.5 / 119.29.29.29'], ['isp', '运营商 DNS'], ['keep', '保持当前']];
+const WANS = [['keep', '保持当前（推荐）', '不断网不改账号'], ['pppoe', '重设 PPPoE', '新装或换账号'], ['dhcp', '自动 DHCP', '上级路由/光猫拨号']];
+const STM = { optimal: ['ok', '正常'], warn: ['warn', '待优化'], critical: ['danger', '瓶颈'], applied: ['ok', '已应用'], skipped: ['muted', '保持'], failed: ['danger', '失败'] };
+const DEF = { wan_action: 'keep', pppoe_user: '', pppoe_pass: '', down_mbps: 1000, up_mbps: 50, wifi_optimize: true, wifi_mlo: true, wifi_ssid: '', wifi_password: '', profile: 'max_speed', hw_offload_optimize: true, qos_optimize: true, dns_optimize: true, dns_preset: 'cn_fast' };
 
 const okN = (v) => v != null && v !== '' && Number.isFinite(+v);
 const clp = (v, lo, hi, fb) => (okN(v) ? Math.max(lo, Math.min(hi, Math.round(+v))) : fb);
 const numF = (v, d = 1) => (okN(v) ? (+v).toFixed(d) : null);
 const dv = (c, ...k) => h('div', c ? { class: c } : null, ...k);
-const sub = t => dv('section-sub', t);
+const sub = (t) => dv('section-sub', t);
 const bt = (c, t, fn, x) => h('button', { type: 'button', class: c, onClick: fn, ...x }, t);
 const bdg = (k) => { const m = STM[k]; return B(m ? m[0] : 'muted', m ? m[1] : NA); };
 const pName = (id) => (MODES.find((m) => m[0] === id)?.[1] || MODES[0][1]).replace('（推荐）', '');
-const optical = c => {
-  const info = ponInfo({ mode: c.pon_mode, state: c.pon_o_state, service_ready: c.service_ready || c.pon_service_ready, auth_status: c.pon_auth_status || c.auth_status });
-  return { label: info.hasMode ? info.label : '', online: c.pon_online ?? info.online };
-};
-const isEthWan = c => c.pon_disabled === true || (c.pon_disabled == null &&
-  (c.pon_enabled === false || c.wan_mode === 'eth_wan' || c.pure_router === true || c.pon_o_state === 'DISABLED'));
-const wanLabel = c => `纯路由 WAN (${c.wan_device || 'lan1'})`;
-const encoder = new TextEncoder();
-const bytes = v => encoder.encode(v).length;
-const validName = v => !BAD.test(v) && bytes(v.trim()) <= 32;
-const validKey = v => !v || (!BAD.test(v) && bytes(v) >= 8 && bytes(v) <= 63);
-const markDone = () => {
-  try { localStorage.setItem('ferro_setup_done', '1'); } catch (_) {}
-  try { window.dispatchEvent(new CustomEvent('ferro:setup-done')); } catch (_) {}
-};
-
-const scInfo = (s) => (!okN(s) ? ['var(--muted)', NA] : +s >= 95 ? ['var(--green-dot)', '满速最优'] : +s >= 70 ? ['var(--blue)', '可再提速'] : +s >= 50 ? ['var(--amber-dot)', '存在瓶颈'] : ['var(--red-dot)', '明显限速']);
+const isAuto = (ch) => { const s = String(ch || '').trim().toLowerCase(); return !s || s === 'auto' || s === '0'; };
+const optical = (c) => { const i = ponInfo({ mode: c.pon_mode, state: c.pon_o_state, service_ready: c.service_ready || c.pon_service_ready, auth_status: c.pon_auth_status || c.auth_status }); return { l: i.hasMode ? i.label : '', on: c.pon_online ?? i.online }; };
+const isEth = (c) => c.pon_disabled === true || (c.pon_disabled == null && (c.pon_enabled === false || c.wan_mode === 'eth_wan' || c.pure_router === true || c.pon_o_state === 'DISABLED'));
+const wanL = (c) => `纯路由 WAN (${c.wan_device || 'lan1'})`;
+const enc = new TextEncoder();
+const bLen = (v) => enc.encode(v).length;
+const okSsid = (v) => !BAD.test(v) && bLen(v.trim()) <= 32;
+const okKey = (v) => !v || (!BAD.test(v) && bLen(v) >= 8 && bLen(v) <= 63);
+const markDone = () => { try { localStorage.setItem('ferro_setup_done', '1'); } catch (_) {} try { window.dispatchEvent(new CustomEvent('ferro:setup-done')); } catch (_) {} };
+const scInfo = (s) => (!okN(s) ? ['var(--muted)', NA] : +s >= 95 ? ['var(--green-dot)', '状态良好'] : +s >= 70 ? ['var(--blue)', '可优化'] : +s >= 50 ? ['var(--amber-dot)', '有瓶颈'] : ['var(--red-dot)', '限速']);
 
 function ringSvg(score) {
-  const v = clp(score, 0, 100, null), [color, label] = scInfo(v);
-  const circle = { cx: 50, cy: 50, r: 43, fill: 'none', 'stroke-width': 7 };
-  return svgEl('svg', { class: 'score-ring', viewBox: '0 0 100 100', role: 'img', 'aria-label': v == null ? NA : `满速评分 ${v} / 100` },
-    svgEl('circle', { ...circle, stroke: 'var(--border)' }),
-    v ? svgEl('circle', { ...circle, class: 'score-arc', stroke: color, pathLength: 100,
-      'stroke-linecap': 'round', 'stroke-dasharray': 100, 'stroke-dashoffset': 100 - v, transform: 'rotate(-90 50 50)' }) : null,
+  const v = clp(score, 0, 100, null);
+  const [col, lbl] = scInfo(v);
+  const ci = { cx: 50, cy: 50, r: 43, fill: 'none', 'stroke-width': 7 };
+  return svgEl('svg', { class: 'score-ring', viewBox: '0 0 100 100', role: 'img', 'aria-label': v == null ? NA : `评分 ${v}/100` },
+    svgEl('circle', { ...ci, stroke: 'var(--border)' }),
+    v ? svgEl('circle', { ...ci, class: 'score-arc', stroke: col, pathLength: 100, 'stroke-linecap': 'round', 'stroke-dasharray': 100, 'stroke-dashoffset': 100 - v, transform: 'rotate(-90 50 50)' }) : null,
     svgEl('text', { x: 50, y: 52, fill: 'var(--ink)' }, v ?? '--'),
-    svgEl('text', { x: 50, y: 69, fill: 'var(--muted)' }, label));
+    svgEl('text', { x: 50, y: 69, fill: 'var(--muted)' }, lbl));
 }
 
-function heroBadges(c = {}) {
-  const rx = numF(c.pon_rx_dbm), pon = optical(c);
-  const status = (key, value, yes, no, tone = 'warn') => value == null
-    ? B('muted', `${key} · ${NA}`) : value ? B('ok', yes) : B(tone, no);
-  const cpu = [c.cpu_governor, c.cpu_cur_mhz ? `${c.cpu_cur_mhz} MHz` : ''].filter(Boolean).join(' · ');
+function heroBdgs(c = {}) {
+  const rx = numF(c.pon_rx_dbm); const pon = optical(c);
+  const st = (k, v, y, n, t = 'warn') => (v == null ? B('muted', `${k}·${NA}`) : v ? B('ok', y) : B(t, n));
+  const cpu = [c.cpu_governor, c.cpu_cur_mhz ? `${c.cpu_cur_mhz}MHz` : ''].filter(Boolean).join(' · ');
   return [
-    isEthWan(c) ? B(c.wan_ipv4 ? 'ok' : 'muted', wanLabel(c))
-      : c.pon_o_state ? B(pon.online ? 'ok' : 'warn',
-        `${pon.label || '光口'} ${c.pon_o_state}${rx ? ` · ${rx} dBm` : ''}`) : B('muted', `光口 · ${NA}`),
-    status('NPU', c.npu_ready, 'NPU 就绪', 'NPU 未就绪', 'danger'),
-    status('WOE', c.woe_active, 'WOE 活跃', 'WOE 未活跃'),
-    c.wifi_mlo_supported === false ? B('muted', 'MLO 暂不可用')
-      : c.wifi_mlo_active ? B('ok', 'MLO 已激活')
-      : c.wifi_mlo ? B('info', c.wifi_mlo_active === false ? 'MLO 待激活' : 'MLO 已配置')
-      : c.wifi_mlo === false ? B('warn', 'MLO 未开') : B('muted', `MLO · ${NA}`),
-    h('span', { class: 'badge badge-info' }, renderUiIconSvg('cpu'), cpu || `CPU · ${NA}`),
-    c.ipsec_gw_dns_active === true ? B('ok', 'IPsec 分流 DNS 保护中') : null,
+    isEth(c) ? B(c.wan_ipv4 ? 'ok' : 'muted', wanL(c)) : c.pon_o_state ? B(pon.on ? 'ok' : 'warn', `${pon.l || '光口'} ${c.pon_o_state}${rx ? ` · ${rx}dBm` : ''}`) : B('muted', `光口·${NA}`),
+    st('NPU', c.npu_ready, 'NPU 就绪', 'NPU 未就绪', 'danger'),
+    st('WOE', c.woe_active, 'WOE 活跃', 'WOE 未活跃'),
+    c.wifi_mlo_supported === false ? B('muted', 'MLO 不可用') : c.wifi_mlo_active ? B('ok', 'MLO 活跃') : c.wifi_mlo ? B('info', c.wifi_mlo_active === false ? 'MLO 待激活' : 'MLO 已配') : c.wifi_mlo === false ? B('warn', 'MLO 未开') : B('muted', `MLO·${NA}`),
+    h('span', { class: 'badge badge-info' }, renderUiIconSvg('cpu'), cpu || `CPU·${NA}`),
+    c.ipsec_gw_dns_active === true ? B('ok', 'IPsec 分流 DNS 保护') : null,
   ];
 }
 
 export async function renderSetupWizardView(ctx) {
   const { api, store } = ctx || {};
-  const bar = dv('forge-bar');
-  const hero = dv('spread wizard-hero');
-  const steps = h('div', { class: 'wizard-stepper', role: 'tablist', 'aria-label': '配置向导步骤' });
+  const bar = dv('forge-bar'); const hero = dv('spread wizard-hero');
+  const steps = h('div', { class: 'wizard-stepper', role: 'tablist', 'aria-label': '配置向导' });
   const card = dv('forge-card', dv('forge-progress', bar), hero, steps);
   let panels = [];
   const wrap = dv('stack', dv('forge-bezel', card));
   const ro = () => Boolean(api?.isReplayMode?.() || store?.getState?.()?.viewMode === 'replay');
   const toast = (m, t = 'info') => store?.toast?.(m, t);
-  const st = {
-    step: 1, loading: false, busy: false, rdrLoad: false, done: false, err: '', shake: false,
-    audit: null, radar: null, res: null, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF },
-  };
-  // Preserve the focused step and progress rail while replacing only the open panel.
+  const st = { step: 1, load: false, busy: false, wait: 0, rLoad: false, rErr: '', done: false, err: '', shake: false, audit: null, radar: null, res: null, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF } };
+  let rTm = null;
+
   const tabs = STEPS.map(([id, title, hint, icon]) => {
     const tick = renderForgeCheckSvg();
-    const tab = h('button', {
-      type: 'button', role: 'tab', dataset: { step: id },
-      onClick: () => { st.step = id; paint(); },
-    }, h('span', { class: 'step-orb' }, renderUiIconSvg(icon, 18)),
-    dv(null, h('strong', null, `${id}. ${title}`), sub(hint)), tick);
+    const tab = h('button', { type: 'button', role: 'tab', dataset: { step: id }, onClick: () => { st.step = id; paint(); } },
+      h('span', { class: 'step-orb' }, renderUiIconSvg(icon, 18)), dv(null, h('strong', null, `${id}. ${title}`), sub(hint)), tick);
     steps.appendChild(tab);
     return { id, tab, tick };
   });
 
   const set = (k, v, rd) => { st.f[k] = v; st.dirty = true; if (rd) paint(); };
-  const field = (key, label, icon, isValid, attrs = {}, pw) => {
+  const field = (key, lbl, icon, isValid, attrs = {}, pw) => {
     const id = `setup-${key}`;
-    const control = renderForgeField({
-      id, icon, isValid, value: st.f[key], disabled: ro(), onVal: v => set(key, v), ...attrs,
-      ...(pw && { type: 'password', autocomplete: 'new-password', visible: st[pw], onToggle: v => { st[pw] = v; } }),
-    });
-    return { ...control, el: dv('field', h('label', { for: id }, label), control.shell) };
+    const c = renderForgeField({ id, icon, isValid, value: String(st.f[key] ?? ''), disabled: ro(), onVal: (v) => set(key, v), ...attrs, ...(pw && { type: 'password', autocomplete: 'new-password', visible: st[pw], onToggle: (v) => { st[pw] = v; } }) });
+    return { ...c, el: dv('field', h('label', { for: id }, lbl), c.shell) };
   };
-  const chk = (k, rd, dis) => { const e = h('input', { type: 'checkbox', checked: st.f[k], disabled: dis, 'data-mutates-hw': 'true', onChange: () => set(k, e.checked, rd) }); return e; };
-
-  function triggerShake() {
-    st.shake = true;
-    paint();
-    setTimeout(() => { st.shake = false; card.className = 'forge-card'; }, 380);
-  }
+  const chk = (k, rd, dis) => { const e = h('input', { type: 'checkbox', class: 'apple-switch', checked: st.f[k], disabled: dis, 'data-mutates-hw': 'true', onChange: () => set(k, e.checked, rd) }); e.checked = Boolean(st.f[k]); return e; };
+  const shake = () => { st.shake = true; paint(); setTimeout(() => { st.shake = false; card.className = 'forge-card'; }, 380); };
 
   async function fetchAudit(say) {
-    st.loading = true; st.err = ''; paint(true);
+    st.load = true; st.err = ''; paint(true);
     try {
-      const d = await api.get(`${API}audit`);
+      const d = await api.get(`${API}audit`, { timeoutMs: 20000 });
       if (!d || typeof d !== 'object') throw new Error('未收到体检数据');
       st.audit = d;
-      if (st.audit.setup_completed === true) { st.done = true; markDone(); }
+      if (d.setup_completed === true) { st.done = true; markDone(); }
       if (!st.dirty) {
-        const c = st.audit.current || {};
+        const c = d.current || {};
         if (c.wan_username) st.f.pppoe_user = String(c.wan_username);
-        st.f.down_mbps = +c.down_mbps >= 300 ? Math.round(+c.down_mbps) : 1000;
-        st.f.up_mbps = +c.up_mbps >= 20 ? Math.round(+c.up_mbps) : 50;
+        st.f.down_mbps = +c.down_mbps >= 10 ? Math.round(+c.down_mbps) : 1000;
+        st.f.up_mbps = +c.up_mbps >= 5 ? Math.round(+c.up_mbps) : 50;
       }
-      if (st.audit?.current?.wifi_mlo_supported === false) st.f.wifi_mlo = false;
+      if (d.current?.wifi_mlo_supported === false) st.f.wifi_mlo = false;
       if (say) toast('体检完成', 'ok');
-    } catch (e) {
-      st.err = String(e?.message || e || '接口不可用');
-      if (say) toast(`体检失败：${st.err}`, 'danger');
-    } finally {
-      st.loading = false; paint(true);
-    }
+    } catch (e) { st.err = String(e?.message || e || '接口不可用'); if (say) toast(`体检失败：${st.err}`, 'danger'); }
+    finally { st.load = false; paint(true); }
   }
 
   async function fetchRadar() {
-    st.rdrLoad = true; paint();
-    try { st.radar = await api.get(API_R); } catch (_) { st.radar = { targets: [] }; }
-    st.rdrLoad = false; paint();
+    st.rLoad = true; st.rErr = ''; paint();
+    try { st.radar = await api.get(API_R, { timeoutMs: 15000 }); }
+    catch (e) { st.rErr = String(e?.message || e); st.radar = null; }
+    st.rLoad = false; paint();
   }
 
   function checkForm(f) {
     if (f.wan_action === 'pppoe') {
-      const u = f.pppoe_user.trim();
-      if (!u) return [1, '请填写 PPPoE 宽带账号'];
-      if (BAD.test(u) || BAD.test(f.pppoe_pass)) return [1, '宽带账号或密码含非法字符'];
+      const u = String(f.pppoe_user || '').trim();
+      if (!u) return [1, '请填 PPPoE 账号'];
+      if (BAD.test(u) || BAD.test(String(f.pppoe_pass || ''))) return [1, '宽带账号或密码含非法字符'];
     }
+    const dn = +f.down_mbps; const up = +f.up_mbps;
+    if (!Number.isFinite(dn) || dn < 10 || dn > 10000) return [1, '下行须 10~10000 Mbps'];
+    if (!Number.isFinite(up) || up < 5 || up > 10000) return [1, '上行须 5~10000 Mbps'];
     if (f.wifi_optimize) {
-      if (!validName(f.wifi_ssid)) return [2, 'Wi-Fi 名称须在 32 字节内且无非法字符'];
-      if (!validKey(f.wifi_password)) return [2, 'Wi-Fi 密码须为 8–63 字节且无非法字符'];
+      if (!okSsid(String(f.wifi_ssid || ''))) return [2, '主 Wi-Fi 名称须 <=32 字节且无非法字符'];
+      if (!okKey(String(f.wifi_password || ''))) return [2, '主 Wi-Fi 密码须 8–63 字节且无非法字符'];
     }
     return null;
   }
 
-  async function runApply(ovr) {
-    if (ro()) return toast(RO_MSG, 'warn');
-    const f = ovr || st.f, bad = checkForm(f);
-    if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); triggerShake(); return; }
+  async function postRefresh() {
+    const [a, r] = await Promise.allSettled([api.get(`${API}audit`, { timeoutMs: 20000 }), api.get(API_R, { timeoutMs: 15000 })]);
+    if (a.status === 'fulfilled' && a.value) st.audit = a.value;
+    if (r.status === 'fulfilled' && r.value) { st.radar = r.value; st.rErr = ''; } else if (r.status === 'rejected') st.rErr = String(r.reason?.message || r.reason);
+    Promise.resolve(store?.refreshOverview?.()).catch(() => {});
+  }
+
+  async function runApply() {
+    if (ro()) return toast(RO, 'warn');
+    if (st.err || !st.audit) return toast('请先完成体检', 'warn');
+    const f = st.f;
+    const bad = checkForm(f);
+    if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
     const b = {
-      ...f, down_mbps: clp(f.down_mbps, 10, 10000, 1000), up_mbps: clp(f.up_mbps, 5, 5000, 50),
+      ...f, down_mbps: clp(f.down_mbps, 10, 10000, 1000), up_mbps: clp(f.up_mbps, 5, 10000, 50),
       wifi_mlo: f.wifi_optimize && f.wifi_mlo && st.audit?.current?.wifi_mlo_supported !== false,
-      pppoe_user: f.wan_action === 'pppoe' ? f.pppoe_user.trim() : '',
-      pppoe_pass: f.wan_action === 'pppoe' ? f.pppoe_pass : '',
-      wifi_ssid: f.wifi_optimize ? f.wifi_ssid.trim() : '',
-      wifi_password: f.wifi_optimize ? f.wifi_password : '',
+      pppoe_user: f.wan_action === 'pppoe' ? String(f.pppoe_user || '').trim() : '', pppoe_pass: f.wan_action === 'pppoe' ? String(f.pppoe_pass || '') : '',
+      wifi_ssid: f.wifi_optimize ? String(f.wifi_ssid || '').trim() : '', wifi_password: f.wifi_optimize ? String(f.wifi_password || '') : '',
     };
     for (const k of ['pppoe_user', 'pppoe_pass', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
 
-    st.step = 3; st.busy = true; st.res = null; st.pre = st.audit?.score ?? null; paint(true);
+    st.step = 3; st.busy = true; st.res = null; st.pre = st.audit?.score ?? null; st.wait = 0; paint(true);
     try {
-      const res = await api.post(`${API}optimize`, b, { timeoutMs: 25000 });
-      if (typeof res?.ok !== 'boolean') throw new Error('未收到有效回执');
-      st.res = res;
-      st.f.pppoe_pass = ''; st.f.wifi_password = ''; st.wPw = false; st.fPw = false;
-      const aN = +(st.res.applied_count ?? 0), fN = +(st.res.failed_count ?? 0), w = st.res.ok === false || fN > 0;
-      if (res.applied_live !== false && (!w || res.setup_completed)) { st.done = true; markDone(); }
-      if (res.applied_live === false) toast('仅预演，未写入设备');
-      else toast(w ? `生效 ${aN}，失败 ${fN}` : `已应用配置（${aN} 项）`, w ? 'warn' : 'ok');
-      const [a, r] = await Promise.allSettled([api.get(`${API}audit`), api.get(API_R)]);
-      if (a.status === 'fulfilled' && a.value) st.audit = a.value;
-      if (r.status === 'fulfilled' && r.value) st.radar = r.value;
-      Promise.resolve(store?.refreshOverview?.()).catch(() => {});
-    } catch (e) {
-      toast(`应用失败：${e?.message || e}`, 'danger');
-    } finally {
-      st.busy = false; paint(true);
-    }
+      const r = await api.post(`${API}optimize`, b, { timeoutMs: 35000 });
+      if (typeof r?.ok !== 'boolean') throw new Error('无效回执');
+      st.res = r; st.f.pppoe_pass = ''; st.f.wifi_password = ''; st.wPw = false; st.fPw = false;
+      const aN = +(r.applied_count ?? 0); const fN = +(r.failed_count ?? 0); const w = r.ok === false || fN > 0;
+      if (r.applied_live !== false && (!w || r.setup_completed)) { st.done = true; markDone(); }
+      toast(r.applied_live === false ? '已完成演练（未写设备）' : w ? `应用 ${aN}，失败 ${fN}` : `已提交 (${aN} 项)`, r.applied_live === false ? 'info' : w ? 'warn' : 'ok');
+      const eta = r.reload_pending ? Math.min(12, Math.max(3, +(r.reload_eta_sec || 6))) : 0;
+      if (eta > 0 && r.applied_live !== false) {
+        st.wait = eta; st.busy = false; paint(true);
+        if (rTm) clearInterval(rTm);
+        rTm = setInterval(async () => {
+          if (!wrap.isConnected) { clearInterval(rTm); rTm = null; return; }
+          st.wait -= 1;
+          if (st.wait <= 0) { clearInterval(rTm); rTm = null; st.wait = 0; await postRefresh(); paint(true); }
+          else paint(false);
+        }, 1000);
+        return;
+      }
+      await postRefresh();
+    } catch (e) { toast(`应用失败：${e?.message || e}`, 'danger'); }
+    finally { st.busy = false; paint(true); }
   }
 
-  function oneClick() {
-    if (ro()) return toast(RO_MSG, 'warn');
-    const mloDis = st.audit?.current?.wifi_mlo_supported === false;
-    const pre = { ...DEF, wifi_mlo: !mloDis, down_mbps: clp(st.f.down_mbps, 10, 10000, 1000), up_mbps: clp(st.f.up_mbps, 5, 5000, 50) };
-    const go = () => { store?.closeModal?.(); st.f = { ...st.f, ...pre }; st.dirty = true; runApply(pre); };
+  function confirmApply() {
+    if (ro()) return toast(RO, 'warn');
+    if (st.err || !st.audit) return toast('请先完成体检', 'warn');
+    const bad = checkForm(st.f);
+    if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
+    const f = st.f;
+    const sum = [
+      `${pName(f.profile)} (${f.down_mbps}M/${f.up_mbps}M)`,
+      f.wifi_optimize ? `主 Wi-Fi 固定信道 2.4G:6/5G:36 (禁用 auto)${f.wifi_mlo ? '+MLO' : ''}（不影响访客/IoT）` : '无线不变',
+      f.hw_offload_optimize ? 'NPU 卸载 + IRQ 隔离' : '加速不变',
+      f.dns_optimize ? `DNS: ${DNS.find((d) => d[0] === f.dns_preset)?.[1] || f.dns_preset}` : 'DNS 不变',
+    ].join('；');
+    const go = () => { store?.closeModal?.(); runApply(); };
     if (typeof store?.openModal !== 'function') return go();
-    store.openModal('一键满速自动调优',
-      A('info', '保留上网账号、无线密码与 IPsec 分流 DNS', `按 ${pre.down_mbps}M/${pre.up_mbps}M 优化硬件卸载、双核 IRQ 隔离和 160 MHz${mloDis ? '' : ' / MLO'}，保留已有 CN、HK、US 地区设置。DNS 缓存设为 2000 条。`),
-      dv('row', bt('btn', '取消', () => store.closeModal()), bt('btn btn-primary', [renderUiIconSvg('bolt'), '确认立即优化'], go, { disabled: ro(), 'data-mutates-hw': 'true' }))
-    );
+    store.openModal('确认应用优化方案', A('info', '保留分流 DNS 与其他热点', sum),
+      dv('row', bt('btn', '取消', () => store.closeModal()), bt('btn btn-primary', [renderUiIconSvg('bolt'), '确认应用'], go, { disabled: ro(), 'data-mutates-hw': 'true' })));
   }
 
-  async function dismissTopbar() {
-    if (ro()) return toast(RO_MSG, 'warn');
+  async function dismiss() {
+    if (ro()) return toast(RO, 'warn');
     st.busy = true; paint(true);
-    try {
-      const r = await api.post(`${API}optimize`, { action: 'dismiss' });
-      if (r?.ok === true) { st.done = true; if (st.audit) st.audit.setup_completed = true; markDone(); toast('已隐藏顶栏提示', 'ok'); }
-    } catch (e) { toast(`${e?.message || e}`, 'danger'); }
+    try { const r = await api.post(`${API}optimize`, { action: 'dismiss' }, { timeoutMs: 15000 }); if (r?.ok === true) { st.done = true; if (st.audit) st.audit.setup_completed = true; markDone(); toast('已隐藏提醒', 'ok'); } }
+    catch (e) { toast(`${e?.message || e}`, 'danger'); }
     st.busy = false; paint(true);
   }
 
-  function ctaBtn(label, busyLabel, onClick) {
-    const dis = ro() || st.busy || st.loading;
-    return h('button', { type: 'button', class: 'btn btn-primary', disabled: dis, 'data-mutates-hw': 'true', onClick },
-      st.busy ? h('span', { class: 'forge-spin', 'aria-hidden': 'true' }) : renderUiIconSvg('bolt', 16),
-      st.busy ? busyLabel : label
-    );
-  }
-
   function step1() {
-    const c = st.audit?.current || {}, f = st.f, rx = numF(c.pon_rx_dbm, 2), locked = ro();
-    const eth = isEthWan(c), pon = optical(c), low = Boolean(c.sqm_enabled && +c.down_mbps > 0 && +c.down_mbps < 300);
-    const pills = [], sync = () => pills.forEach(([b, d, u]) => { b.className = `scenario-pill${+f.down_mbps === d && +f.up_mbps === u ? ' active' : ''}`; });
-    const rate = (key, label, icon, min, max) => field(key, label, icon,
-      v => +v >= min && +v <= max, {
-        type: 'number', min, max, class: 'mono',
-        onVal: v => { if (+v > 0) set(key, Math.round(+v)); sync(); },
-      });
+    const c = st.audit?.current || {}; const f = st.f; const rx = numF(c.pon_rx_dbm, 2);
+    const dis = ro(); const pon = optical(c); const low = Boolean(c.sqm_enabled && +c.down_mbps > 0 && +c.down_mbps < 300);
+    const pills = [];
+    const sync = () => pills.forEach(([b, d, u]) => { b.className = `scenario-pill${+f.down_mbps === d && +f.up_mbps === u ? ' active' : ''}`; });
+    const rate = (k, l, ic, mn, mx) => field(k, l, ic, (v) => v !== '' && +v >= mn && +v <= mx, { type: 'number', min: mn, max: mx, class: 'mono', onVal: (v) => { set(k, v === '' ? '' : Math.round(+v)); sync(); } });
     const dn = rate('down_mbps', '下行带宽 (Mbps)', 'down', 10, 10000);
-    const up = rate('up_mbps', '上行带宽 (Mbps)', 'up', 5, 5000);
-
+    const up = rate('up_mbps', '上行带宽 (Mbps)', 'up', 5, 10000);
     return dv('stack forge-stagger',
       dv('grid-3 forge-stagger forge-d1',
-        eth
-          ? S('接入模式', wanLabel(c), c.wan_ipv4 ? '已获取地址' : '暂未获取地址', c.wan_ipv4 ? 'ok' : 'neutral')
-          : S('PON 注册态', c.pon_o_state || NA, [pon.label, rx ? `${rx} dBm` : ''].filter(Boolean).join(' · ') || NA, c.pon_o_state ? (pon.online ? 'ok' : 'warn') : 'neutral'),
+        isEth(c) ? S('接入模式', wanL(c), c.wan_ipv4 ? '已获地址' : '未获地址', c.wan_ipv4 ? 'ok' : 'neutral')
+          : S('PON 状态', c.pon_o_state || NA, [pon.l, rx ? `${rx}dBm` : ''].filter(Boolean).join(' · ') || NA, c.pon_o_state ? (pon.on ? 'ok' : 'warn') : 'neutral'),
         S('WAN IPv4', c.wan_ipv4 || NA, c.wan_proto ? String(c.wan_proto).toUpperCase() : NA, c.wan_ipv4 ? 'info' : 'neutral'),
-        S('流控带宽', c.down_mbps != null || c.up_mbps != null ? `${c.down_mbps ?? '--'}M/${c.up_mbps ?? '--'}M` : NA, low ? '偏低易限速' : c.sqm_enabled == null ? NA : c.sqm_enabled ? '已开' : '未开', low ? 'danger' : c.sqm_enabled ? 'ok' : 'neutral')
-      ),
-      dv('grid-3 forge-stagger forge-d2', ...WANS.map(([id, t, s]) => h('button', { type: 'button', class: `forge-opt${f.wan_action === id ? ' is-on' : ''}`, dataset: { wanAction: id }, disabled: locked, onClick: () => set('wan_action', id, true) }, h('strong', null, t), sub(s)))),
+        S('流控带宽', c.down_mbps != null || c.up_mbps != null ? `${c.down_mbps ?? '--'}M/${c.up_mbps ?? '--'}M` : NA, low ? '低于 300M 请核实' : c.sqm_enabled == null ? NA : c.sqm_enabled ? '已开启' : '未开启', low ? 'warn' : c.sqm_enabled ? 'ok' : 'neutral')),
+      dv('grid-3 forge-stagger forge-d2', ...WANS.map(([id, t, s]) => h('button', { type: 'button', class: `forge-opt${f.wan_action === id ? ' is-on' : ''}`, dataset: { wanAction: id }, disabled: dis, onClick: () => set('wan_action', id, true) }, h('strong', null, t), sub(s)))),
       f.wan_action === 'pppoe' ? dv('forge-fold', dv('form-grid',
-        field('pppoe_user', 'PPPoE 账号', 'user', v => v.trim() && !BAD.test(v), { placeholder: '宽带账号', autocomplete: 'username' }).el,
-        field('pppoe_pass', 'PPPoE 密码', 'lock', v => v && !BAD.test(v), { placeholder: '宽带密码（不回显）' }, 'wPw').el
-      )) : null,
+        field('pppoe_user', 'PPPoE 账号', 'user', (v) => v.trim() && !BAD.test(v), { placeholder: '宽带账号', autocomplete: 'username' }).el,
+        field('pppoe_pass', 'PPPoE 密码', 'lock', (v) => !v || !BAD.test(v), { placeholder: '留空沿用当前' }, 'wPw').el)) : null,
       dv('stack forge-stagger forge-d3',
-        dv('spread', h('strong', null, '签约带宽'), sub('填写真实签约速率，避免流控限速')),
+        dv('spread', h('strong', null, '签约带宽'), sub('填写真实速率防限速')),
         dv('scenario-pills', ...BW.map(([d, u, l]) => {
-          const b = bt(`scenario-pill${+f.down_mbps === d && +f.up_mbps === u ? ' active' : ''}`, l, () => {
-            f.down_mbps = d; f.up_mbps = u; st.dirty = true;
-            dn.input.value = String(d); up.input.value = String(u); dn.sync(); up.sync(); sync();
-          }, { dataset: { bwDown: d, bwUp: u }, disabled: locked });
-          pills.push([b, d, u]);
-          return b;
+          const b = bt(`scenario-pill${+f.down_mbps === d && +f.up_mbps === u ? ' active' : ''}`, l, () => { f.down_mbps = d; f.up_mbps = u; st.dirty = true; dn.input.value = String(d); up.input.value = String(u); dn.sync(); up.sync(); sync(); }, { dataset: { bwDown: d, bwUp: u }, disabled: dis });
+          pills.push([b, d, u]); return b;
         })),
-        dv('form-grid', dn.el, up.el)
-      )
-    );
+        dv('form-grid', dn.el, up.el)));
   }
 
   function step2() {
-    const c = st.audit?.current || {}, f = st.f, locked = ro(), wDis = locked || !f.wifi_optimize;
-    const mloDis = wDis || c.wifi_mlo_supported === false;
-    const dnsCur = Array.isArray(c.dns_servers) && c.dns_servers.length ? c.dns_servers.join(', ') : '默认';
-    const splitDns = c.ipsec_gw_dns_active === true;
-    const irq = c.packet_steering == null ? NA : c.packet_steering === 0
-      ? '软件 RPS 已关闭（packet_steering=0）' : '软件 RPS 已开启，建议关闭';
-    const max = c.cpu_max_mhz ? `${c.cpu_max_mhz} MHz` : NA;
-
+    const c = st.audit?.current || {}; const f = st.f; const dis = ro();
+    const mloDis = dis || !f.wifi_optimize || c.wifi_mlo_supported === false;
+    const c5 = c.wifi_5g_configured_channel || c.wifi_5g_channel || '';
+    const c2 = c.wifi_2g_channel || '';
     return dv('stack forge-stagger',
       dv('stack forge-stagger forge-d1',
-        swRow('5 GHz · 160 MHz 频宽', `当前 ${c.wifi_5g_htmode || NA} · 地区 ${c.wifi_country || NA}（保留 CN / HK / US 设置）`, chk('wifi_optimize', true, locked)),
-        swRow('Wi-Fi 7 MLO 双频聚合', c.wifi_mlo_supported === false ? (c.wifi_mlo_reason || '请先关闭 802.11r 快速漫游再开启 MLO') : '2.4GHz + 5GHz 双链路聚合', chk('wifi_mlo', false, mloDis)),
+        isAuto(c5) || isAuto(c2)
+          ? A('warn', '检测到自动信道 (auto) 风险', 'MT7993 MLO 禁开 auto 信道以防 ACS 冲突掉 5G。应用后锁定固定信道（2.4G: 6 · 5G: 36）。')
+          : A('info', '固定信道（MT7993）', `2.4G: 6 · 5G: 36(160M)/149(80M)，禁用 auto。当前 2.4G=${c2 || '6'} · 5G=${c5 || '36'}。`),
+        swRow('5G 160MHz 与固定信道', `当前 ${c.wifi_5g_htmode || NA} · ${c.wifi_country || NA}`, chk('wifi_optimize', true, dis)),
+        swRow('Wi-Fi 7 MLO 双频聚合', c.wifi_mlo_supported === false ? (c.wifi_mlo_reason || '需先关 802.11r') : '2.4G + 5G 聚合', chk('wifi_mlo', false, mloDis)),
         f.wifi_optimize ? dv('forge-fold',
-          dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '留空保持原名称与密码')),
+          dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '仅作用于主 Wi-Fi / MLO，不影响访客与 IoT 热点')),
           dv('form-grid',
-            field('wifi_ssid', '新 Wi-Fi 名称', 'wifi', validName, { maxlength: 32, placeholder: c.wifi_ssid || '留空不变' }).el,
-            field('wifi_password', '新 Wi-Fi 密码', 'lock', validKey, { placeholder: '8–63 字节，留空不变' }, 'fPw').el)
-        ) : null
-      ),
+            field('wifi_ssid', '主 Wi-Fi 名称', 'wifi', okSsid, { maxlength: 32, placeholder: c.wifi_ssid || '留空不变' }).el,
+            field('wifi_password', '主 Wi-Fi 密码', 'lock', okKey, { placeholder: '8–63 字节，留空不变' }, 'fPw').el)) : null),
       dv('stack forge-stagger forge-d2',
-        dv('grid-3', ...MODES.map(([id, t, tag, tone, desc]) => {
+        dv('spread', h('strong', null, '流控加速场景'), st.dirty ? bt('btn btn-sm btn-ghost', '恢复推荐值', () => { st.f = { ...DEF, down_mbps: st.f.down_mbps, up_mbps: st.f.up_mbps, wifi_mlo: c.wifi_mlo_supported !== false }; st.dirty = false; toast('已恢复推荐参数'); paint(true); }, { disabled: dis }) : null),
+        dv('grid-3', ...MODES.map(([id, t, tag, tone, d]) => {
           const on = f.profile === id;
-          return h('button', { type: 'button', class: `forge-opt${on ? ' is-on' : ''}`, disabled: locked, dataset: { profile: id }, onClick: () => set('profile', id, true) },
-            dv('spread', B(on ? 'info' : tone, tag), on ? B('info', '已选') : null),
-            h('strong', null, t),
-            sub(desc)
-          );
+          return h('button', { type: 'button', class: `forge-opt${on ? ' is-on' : ''}`, disabled: dis, dataset: { profile: id }, onClick: () => set('profile', id, true) },
+            dv('spread', B(on ? 'info' : tone, tag), on ? B('info', '已选') : null), h('strong', null, t), sub(d));
         })),
-        swRow('NPU 硬件卸载与双核 IRQ 隔离', `${irq} · CPU 上限 ${max}。优化后 CPU0 处理有线、PON 和 WOE，CPU1 处理 Wi-Fi 7。`, chk('hw_offload_optimize', false, locked))
-      ),
+        swRow('NPU 硬件卸载与双核 IRQ 隔离', `${c.packet_steering == null ? NA : c.packet_steering === 0 ? 'RPS 已关' : '建议关 RPS'} · CPU 上限 ${c.cpu_max_mhz ? `${c.cpu_max_mhz}MHz` : NA}`, chk('hw_offload_optimize', false, dis))),
       dv('stack forge-stagger forge-d3',
-        dv('spread', h('strong', null, 'DNS 加速与省内存缓存'), h('span', { class: 'mono section-sub' }, `${dnsCur} · 缓存 ${c.dns_cachesize ?? '--'}`)),
-        splitDns ? A('ok', 'IPsec 分流 DNS 保护中', f.dns_optimize ? '保留现有分流上游，仅调整缓存至 2000 条并开启重绑定保护。' : '保持当前上游与缓存不变。') : null,
-        dv('scenario-pills', ...DNS.map(([id, l]) => bt(`scenario-pill${f.dns_preset === id ? ' active' : ''}`, l, () => { f.dns_preset = id; f.dns_optimize = id !== 'keep'; st.dirty = true; paint(); }, { dataset: { dnsPreset: id }, disabled: locked })))
-      )
-    );
+        dv('spread', h('strong', null, 'DNS 加速'), h('span', { class: 'mono section-sub' }, `${Array.isArray(c.dns_servers) && c.dns_servers.length ? c.dns_servers.join(',') : '默认'} · 缓存 ${c.dns_cachesize ?? '--'}`)),
+        c.ipsec_gw_dns_active === true ? A('ok', 'IPsec 分流 DNS 保护中', '保留现有分流上游，仅优化缓存与防重绑定。') : null,
+        dv('scenario-pills', ...DNS.map(([id, l]) => bt(`scenario-pill${f.dns_preset === id ? ' active' : ''}`, l, () => { f.dns_preset = id; f.dns_optimize = id !== 'keep'; st.dirty = true; paint(); }, { dataset: { dnsPreset: id }, disabled: dis })))));
   }
 
   function receipt() {
     const r = st.res;
     if (!r) return null;
-    const pre = r.before_score ?? st.pre, aft = r.after_score ?? st.audit?.score ?? null, diff = okN(pre) && okN(aft) ? +aft - +pre : null;
-    const preview = r.applied_live === false, ok = r.ok && !r.failed_count;
+    const pre = r.before_score ?? st.pre; const aft = r.after_score ?? st.audit?.score ?? null;
+    const diff = okN(pre) && okN(aft) ? +aft - +pre : null;
+    const prev = r.applied_live === false; const ok = r.ok && !r.failed_count;
     const tg = Array.isArray(st.radar?.targets) ? st.radar.targets : [];
-
     return dv('forge-fold forge-stagger',
-      dv(`spread alert alert-${preview ? 'info' : ok ? 'ok' : 'warn'}`,
-        dv(null, dv('row', preview ? B('info', '配置预演') : B(ok ? 'ok' : 'warn', ok ? '优化完成' : '部分未生效'), h('strong', null, pName(r.profile || st.f.profile))),
-          dv('alert-body', `${preview ? '预演' : '生效'} ${+(r.applied_count ?? 0)} · 跳过 ${+(r.skipped_count ?? 0)} · 失败 ${+(r.failed_count ?? 0)}${r.note ? ` · ${r.note}` : ''}`)),
-        dv('row', h('span', { class: 'mono' }, `${pre ?? '--'} →`), h('strong', { class: 'mono receipt-score', style: { color: scInfo(aft)[0] } }, `${aft ?? '--'} 分`), diff > 0 ? B('ok', `+${diff}`) : null)
-      ),
-      T([
-        { label: '优化项', render: (x) => h('strong', null, x.title || x.id || '--') },
-        { label: '结果', render: (x) => preview && x.status === 'applied' ? B('info', '预演') : bdg(x.status) },
-        { key: 'detail', label: '详情' },
-      ], Array.isArray(r.steps) ? r.steps : [], '无明细'),
-      dv('spread', h('strong', null, '延迟雷达'), bt('btn btn-sm', st.rdrLoad ? '探测中…' : '刷新', fetchRadar, { disabled: st.rdrLoad })),
-      tg.length ? renderRadarGrid(tg) : dv('empty-box', st.rdrLoad ? '探测中…' : NA)
-    );
+      st.wait > 0 ? A('info', `无线 / 网络后台重载中（剩余约 ${st.wait} 秒）`, '完成后自动复检状态与延迟雷达。') : null,
+      dv(`spread alert alert-${prev ? 'info' : ok ? 'ok' : 'warn'}`,
+        dv(null, dv('row', prev ? B('info', '演练') : B(ok ? 'ok' : 'warn', st.wait > 0 ? '已提交待复检' : ok ? '已应用' : '部分失败'), h('strong', null, pName(r.profile || st.f.profile))),
+          dv('alert-body', `应用 ${+(r.applied_count ?? 0)} · 保持 ${+(r.skipped_count ?? 0)} · 失败 ${+(r.failed_count ?? 0)}${r.note ? ` · ${r.note}` : ''}`)),
+        dv('row', h('span', { class: 'mono' }, `${pre ?? '--'}→`), h('strong', { class: 'mono receipt-score', style: { color: scInfo(aft)[0] } }, `${aft ?? '--'}分`), diff > 0 ? B('ok', `+${diff}`) : null)),
+      T([{ label: '项', render: (x) => h('strong', null, x.title || x.id || '--') }, { label: '结果', render: (x) => (prev && x.status === 'applied' ? B('info', '演练') : bdg(x.status)) }, { key: 'detail', label: '详情' }], Array.isArray(r.steps) ? r.steps : [], '无明细'),
+      dv('spread', h('strong', null, '延迟雷达'), bt('btn btn-sm', st.rLoad ? '探测中…' : '刷新', fetchRadar, { disabled: st.rLoad || st.wait > 0 })),
+      st.rErr ? A('warn', '雷达探测失败', st.rErr) : (tg.length ? renderRadarGrid(tg) : dv('empty-box', st.rLoad ? '探测中…' : st.wait > 0 ? '等待重载后探测…' : NA)));
   }
 
   function step3() {
-    const chkList = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
-    const cards = chkList.length
-      ? dv('forge-audit forge-stagger forge-d1', ...chkList.map((r) => {
-          const isOpt = r.status === 'optimal', isCrit = r.status === 'critical', isWarn = r.status === 'warn';
-          return dv(`forge-chk-card${isCrit ? ' is-crit' : isWarn ? ' is-warn' : ''}`,
-            renderForgeCheckSvg(isOpt),
-            dv('stack',
-              dv('spread', h('strong', null, r.title || r.id || '--'), dv('row', bdg(r.status), !isOpt && r.auto_fixable ? B('info', '可优化') : null)),
-              h('div', { class: 'mono section-sub' }, `当前：${r.current ?? NA} → 推荐：${r.recommended ?? '--'}`),
-              r.impact ? sub(r.impact) : null
-            )
-          );
-        }))
-      : dv('empty-box', st.loading ? '正在体检…' : '暂无体检项');
-
+    const ls = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
+    const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit;
     return dv('stack forge-stagger',
-      cards,
+      ls.length ? dv('forge-audit forge-stagger forge-d1', ...ls.map((r) => {
+        const opt = r.status === 'optimal';
+        return dv(`forge-chk-card${r.status === 'critical' ? ' is-crit' : r.status === 'warn' ? ' is-warn' : ''}`, renderForgeCheckSvg(opt),
+          dv('stack', dv('spread', h('strong', null, r.title || r.id || '--'), dv('row', bdg(r.status), !opt && r.auto_fixable ? B('info', '可优化') : null)),
+            h('div', { class: 'mono section-sub' }, `${r.current ?? NA} → ${r.recommended ?? '--'}`), r.impact ? sub(r.impact) : null));
+      })) : dv('empty-box', st.load ? '体检中…' : '暂无体检项'),
       dv('spread forge-stagger forge-d2',
-        sub(ro() ? RO_MSG : '仅重载变更项，不断开已有配置与分流规则'),
-        ctaBtn('立即应用最优配置', '正在应用…', () => runApply())
-      ),
-      receipt()
-    );
+        sub(ro() ? RO : '仅重载变更项，保留固定信道且不影响访客/IoT 热点'),
+        h('button', { type: 'button', class: 'btn btn-primary', disabled: dis, 'data-mutates-hw': 'true', onClick: confirmApply },
+          st.busy ? h('span', { class: 'forge-spin', 'aria-hidden': 'true' }) : renderUiIconSvg('bolt', 16), st.busy ? '应用中…' : (st.dirty ? '应用当前配置' : '应用推荐配置'))),
+      receipt());
   }
 
   function paintHero() {
     clearEl(hero);
-    const a = st.audit, sc = a?.score ?? null, iss = okN(a?.issue_count) ? +a.issue_count : null;
-    const ttl = st.err ? '体检未完成' : !a ? '正在体检…' : iss > 0 ? `发现 ${iss} 项可优化设置` : !okN(sc) ? '待体检' : sc >= 95 ? '满速配置已达标' : '网络体检结果';
-    const done = st.done || a?.setup_completed === true, dis = ro() || st.busy || st.loading;
-    hero.appendChild(dv('wizard-hero', ringSvg(sc),
-      dv('stack',
-        h('h2', { class: 'section-title' }, ttl),
-        sub(st.err || (a ? `达标 ${a.optimal_count ?? '--'} 项 · 待优化 ${iss ?? '--'} 项` : '正在采集实时硬件与网络状态…')),
-        dv('row', ...heroBadges(a?.current))
-      )
-    ));
-    hero.appendChild(dv('row',
-      ctaBtn('一键满速优化', '优化中…', oneClick),
-      bt('btn', st.loading ? '体检中…' : '重新体检', () => fetchAudit(true), { disabled: st.loading || st.busy }),
-      !done ? bt('btn btn-ghost btn-sm', '不再顶栏提示', dismissTopbar, { disabled: dis, 'data-mutates-hw': 'true' }) : null
-    ));
+    const a = st.audit; const sc = a?.score ?? null; const iss = okN(a?.issue_count) ? +a.issue_count : null;
+    const ttl = st.err ? '体检未完成' : !a ? '体检中…' : iss > 0 ? `发现 ${iss} 项可优化` : !okN(sc) ? '待体检' : sc >= 95 ? '配置状态良好' : '体检结果';
+    hero.appendChild(dv('wizard-hero', ringSvg(sc), dv('stack', h('h2', { class: 'section-title' }, ttl), sub(st.err || (a ? `正常 ${a.optimal_count ?? '--'} · 可优化 ${iss ?? '--'}` : '采集中…')), dv('row', ...heroBdgs(a?.current)))));
+    hero.appendChild(dv('row', bt('btn', st.load ? '体检中…' : '重新体检', () => fetchAudit(true), { disabled: st.load || st.busy }),
+      !(st.done || a?.setup_completed === true) ? bt('btn btn-ghost btn-sm', '不再提醒', dismiss, { disabled: ro() || st.busy || st.load, 'data-mutates-hw': 'true' }) : null));
   }
 
-  function paint(refreshHero = false) {
-    if (refreshHero) paintHero();
-    const applied = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false;
-    const invalid = checkForm(st.f)?.[0];
-    bar.style.width = `${applied ? 100 : Math.round(st.step / 3 * 100)}%`;
+  function paint(rH = false) {
+    if (rH) paintHero();
+    const ap = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false;
+    const inv = checkForm(st.f)?.[0];
+    bar.style.width = `${ap ? 100 : Math.round((st.step / 3) * 100)}%`;
     card.className = `forge-card${st.shake ? ' is-shake' : ''}`;
     for (const { id, tab, tick } of tabs) {
-      const active = id === st.step;
-      tab.className = `forge-step-btn${active ? ' is-on' : ''}`;
-      tab.setAttribute('aria-selected', String(active));
-      tab.disabled = st.busy;
-      tick.setAttribute('class', `forge-check${applied || (st.step > id && invalid !== id) ? ' is-valid' : ''}`);
+      const on = id === st.step;
+      tab.className = `forge-step-btn${on ? ' is-on' : ''}`; tab.setAttribute('aria-selected', String(on)); tab.disabled = st.busy;
+      tick.setAttribute('class', `forge-check${ap || (st.step > id && inv !== id) ? ' is-valid' : ''}`);
     }
     for (const el of panels) if (el) card.removeChild(el);
     panels = [
-      ro() ? A('warn', RO_MSG, '请切回实时模式后再应用优化。') : null,
+      ro() ? A('warn', RO, '请切回实时模式。') : null,
       st.err ? A('danger', '体检失败', st.err) : null,
       st.step === 1 ? step1() : st.step === 2 ? step2() : step3(),
-      dv('spread',
-        bt('btn', '← 上一步', () => { st.step -= 1; paint(); }, { disabled: st.step <= 1 || st.busy }),
-        sub(`步骤 ${st.step} / 3`),
-        st.step < 3 ? bt('btn btn-primary', '下一步 →', () => { st.step += 1; paint(); }, { disabled: st.busy }) : bt('btn', '前往网络总览', () => store.navigate('overview'))
-      )
+      dv('spread', bt('btn', '← 上一步', () => { st.step -= 1; paint(); }, { disabled: st.step <= 1 || st.busy }), sub(`步骤 ${st.step}/3`),
+        st.step < 3 ? bt('btn btn-primary', '下一步 →', () => { st.step += 1; paint(); }, { disabled: st.busy }) : bt('btn', '前往网络总览', () => store.navigate('overview'))),
     ];
     for (const el of panels) if (el) card.appendChild(el);
   }

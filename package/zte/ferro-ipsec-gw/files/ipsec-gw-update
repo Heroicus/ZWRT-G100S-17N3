@@ -132,8 +132,14 @@ mv -f "$TMP/geoip_cn.nft" "$STATE/geoip_cn.nft"
 mv -f "$TMP/geoip6_cn.nft" "$STATE/geoip6_cn.nft"
 
 if [ "$NO_RESTART" != "1" ] && [ -f "$STATE/enabled" ]; then
-	nft -f "$STATE/ipsec_gw.nft" 2>/dev/null || true
-	[ -x "$STATE/fw-hook.sh" ] && "$STATE/fw-hook.sh"
+	if [ -x /usr/sbin/ipsec-gw-ctl ]; then
+		/usr/sbin/ipsec-gw-ctl reload-nft >/dev/null 2>&1 || true
+	elif command -v ipsec-gw-ctl >/dev/null 2>&1; then
+		ipsec-gw-ctl reload-nft >/dev/null 2>&1 || true
+	else
+		nft -f "$STATE/ipsec_gw.nft" 2>/dev/null || true
+		[ -x "$STATE/fw-hook.sh" ] && "$STATE/fw-hook.sh"
+	fi
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 fi
 command -v logger >/dev/null 2>&1 && logger -t ipsec-gw "split lists refreshed (mode=$DNS_MODE)"

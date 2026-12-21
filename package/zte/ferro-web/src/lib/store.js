@@ -51,7 +51,7 @@ export function createStore(initial = {}) {
     clients: null,
     txStatus: null,
     recentEvents: [],
-    drawer: { open: false, title: '', subtitle: '', content: null, onClose: null },
+    drawer: { open: false, title: '', subtitle: '', wide: false, content: null, onClose: null },
     modal: { open: false, title: '', content: null, footer: null },
     cmdkOpen: false,
     toasts: [],
@@ -121,6 +121,7 @@ export function createStore(initial = {}) {
         open: true,
         title: String(title || ''),
         subtitle: String(opts.subtitle || ''),
+        wide: Boolean(opts.wide),
         content,
         onClose: typeof opts.onClose === 'function' ? opts.onClose : null,
       },
@@ -132,7 +133,7 @@ export function createStore(initial = {}) {
       try { state.drawer.onClose(); } catch (_) {}
     }
     setState({
-      drawer: { open: false, title: '', subtitle: '', content: null, onClose: null },
+      drawer: { open: false, title: '', subtitle: '', wide: false, content: null, onClose: null },
     });
   }
 

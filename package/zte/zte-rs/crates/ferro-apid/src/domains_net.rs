@@ -29,6 +29,7 @@ use zte_npu_ctl::wan_ports::{
 };
 use zte_pon_core::uci_cfg::parse_factory_cache_str;
 use zte_sqm_ctl::hw_slots::{kbps_to_bit_s, HwRateSlotManager};
+use zte_sqm_ctl::oaf::{ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
@@ -620,7 +621,7 @@ pub(crate) fn run_uci(args: &[&str]) -> Result<String, String> {
     Ok(stdout.trim().to_string())
 }
 
-fn run_uci_quiet(args: &[&str]) -> bool {
+pub(crate) fn run_uci_quiet(args: &[&str]) -> bool {
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push("-q");
     full.extend_from_slice(args);
@@ -826,6 +827,188 @@ pub(crate) fn find_json_array_body<'a>(obj: &'a str, key: &str) -> Option<&'a st
         i += 1;
     }
     None
+}
+
+/// Find the slice inside `{ ... }` for a top-level object field inside a JSON object slice.
+pub(crate) fn find_json_object_body<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let needle = format!("\"{key}\"");
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            if depth == 1 && obj[i..].starts_with(&needle) {
+                let after = &obj[i + needle.len()..];
+                let after_ws = after.trim_start();
+                if let Some(after_colon) = after_ws.strip_prefix(':') {
+                    let v = after_colon.trim_start();
+                    if v.starts_with('{') {
+                        let start_offset =
+                            (v.as_ptr() as usize) - (obj.as_ptr() as usize) + 1;
+                        let mut odepth = 1i32;
+                        let mut o_in_str = false;
+                        let mut o_esc = false;
+                        let mut j = start_offset;
+                        while j < bytes.len() {
+                            let c = bytes[j];
+                            if o_in_str {
+                                if o_esc {
+                                    o_esc = false;
+                                } else if c == b'\\' {
+                                    o_esc = true;
+                                } else if c == b'"' {
+                                    o_in_str = false;
+                                }
+                            } else {
+                                match c {
+                                    b'"' => o_in_str = true,
+                                    b'{' => odepth += 1,
+                                    b'}' => {
+                                        odepth -= 1;
+                                        if odepth == 0 {
+                                            return Some(&obj[start_offset..j]);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split top-level `"key": { ... }` pairs inside an object body slice (without outer braces).
+fn split_json_object_entries(obj_body: &str) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    let bytes = obj_body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let key_start = i;
+        let mut esc = false;
+        while i < bytes.len() {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = obj_body[key_start..i].to_string();
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let val_start = i;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut vesc = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if in_str {
+                    if vesc {
+                        vesc = false;
+                    } else if c == b'\\' {
+                        vesc = true;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                out.push((key, &obj_body[val_start..=i]));
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            // Skip non-object value cleanly
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut vesc = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if in_str {
+                    if vesc {
+                        vesc = false;
+                    } else if c == b'\\' {
+                        vesc = true;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => depth -= 1,
+                        b',' if depth == 0 => break,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Split top-level `{ ... }` object slices inside a JSON array body.
@@ -1204,6 +1387,9 @@ struct ClientEntry {
     mac: String,
     ip: String,
     hostname: String,
+    dhcp_hostname: String,
+    note: String,
+    groups: Vec<String>,
     interface: String,
     access_type: String,
     online: bool,
@@ -1223,6 +1409,242 @@ struct ClientEntry {
     tx_rate_mbps: Option<f64>,
     wifi_standard: String,
     mld_sta: bool,
+}
+
+pub const CLIENT_META_REL_PATH: &str = "/etc/ferro/client-meta.json";
+static CLIENT_META_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientGroupRecord {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientMetaStore {
+    pub groups: Vec<ClientGroupRecord>,
+    pub notes: BTreeMap<String, String>,
+}
+
+fn parse_json_str_map_obj(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let parse_str = |pos: &mut usize| -> Option<String> {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos >= bytes.len() || bytes[*pos] != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let mut s = String::new();
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            *pos += 1;
+            if b == b'\\' && *pos < bytes.len() {
+                let esc = bytes[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    other => s.push(other as char),
+                }
+            } else if b == b'"' {
+                return Some(s);
+            } else {
+                let start = *pos - 1;
+                while *pos < bytes.len() && bytes[*pos] != b'"' && bytes[*pos] != b'\\' {
+                    *pos += 1;
+                }
+                s.push_str(&String::from_utf8_lossy(&bytes[start..*pos]));
+            }
+        }
+        None
+    };
+    while i < bytes.len() && bytes[i] != b'{' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return out;
+    }
+    i += 1;
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        let Some(k) = parse_str(&mut i) else {
+            break;
+        };
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        let Some(v) = parse_str(&mut i) else {
+            break;
+        };
+        if let Some(mb) = parse_mac_str(&k) {
+            out.insert(format_mac_str(&mb), v);
+        } else if !k.is_empty() {
+            out.insert(k.to_ascii_lowercase(), v);
+        }
+    }
+    out
+}
+
+pub fn load_client_meta(sysroot: Option<&Path>) -> ClientMetaStore {
+    let path = resolve_in_sysroot(sysroot, CLIENT_META_REL_PATH);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ClientMetaStore::default();
+    };
+    let mut store = ClientMetaStore::default();
+    if let Some(arr_body) = find_json_array_body(&raw, "groups") {
+        for obj in split_json_array_objects(arr_body) {
+            let name = extract_json_string(obj, "name").unwrap_or_default();
+            if name.trim().is_empty() {
+                continue;
+            }
+            let id = extract_json_string(obj, "id")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("grp_{}", fnv1a_64_hex(name.trim())));
+            let note = extract_json_string(obj, "note").unwrap_or_default();
+            let mut members: Vec<String> = Vec::new();
+            if let Some(raw_m) = extract_json_string_array(obj, "members") {
+                for m in raw_m {
+                    if let Some(mb) = parse_mac_str(&m) {
+                        let norm = format_mac_str(&mb);
+                        if !members.contains(&norm) {
+                            members.push(norm);
+                        }
+                    }
+                }
+            }
+            store.groups.push(ClientGroupRecord {
+                id,
+                name,
+                members,
+                note,
+            });
+        }
+    }
+    if let Some(notes_obj) = crate::zmesh::extract_json_object_raw(&raw, "notes")
+        .or_else(|| crate::zmesh::extract_json_object_raw(&raw, "remarks"))
+    {
+        store.notes = parse_json_str_map_obj(&notes_obj);
+    }
+    store
+}
+
+pub fn save_client_meta(
+    sysroot: Option<&Path>,
+    store: &ClientMetaStore,
+) -> Result<(), String> {
+    let path = resolve_in_sysroot(sysroot, CLIENT_META_REL_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create client-meta dir failed: {e}"))?;
+    }
+    let mut w = JsonWriter::with_capacity(512 + store.groups.len() * 128 + store.notes.len() * 48);
+    w.begin_obj();
+    w.key_arr("groups");
+    for g in &store.groups {
+        w.begin_obj();
+        w.kv_str("id", &g.id);
+        w.kv_str("name", &g.name);
+        w.key_arr("members");
+        for m in &g.members {
+            w.val_str(m);
+        }
+        w.end_arr();
+        w.kv_str("note", &g.note);
+        w.end_obj();
+    }
+    w.end_arr();
+    w.key_obj("notes");
+    for (mac, nick) in &store.notes {
+        w.kv_str(mac, nick);
+    }
+    w.end_obj();
+    w.end_obj();
+    write_file_atomic(&path, &w.into_string())
+        .map_err(|e| format!("atomic write client-meta.json failed: {e}"))
+}
+
+/// Extract all valid MAC addresses from BOTH `option mac` and `list mac` in a UCI section.
+fn uci_section_macs(sec: &UciSection) -> Vec<[u8; 6]> {
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        for tok in raw.split_ascii_whitespace() {
+            if let Some(mb) = parse_mac_str(tok) {
+                if !out.contains(&mb) {
+                    out.push(mb);
+                }
+            }
+        }
+    };
+    if let Some(opt_m) = sec.opt("mac") {
+        push_raw(opt_m);
+    }
+    if let Some(list_m) = sec.lists.get("mac") {
+        for item in list_m {
+            push_raw(item);
+        }
+    }
+    out
+}
+
+/// RFC 1123 ASCII hostname check (safe for dnsmasq `dhcp-host` `option name`).
+fn is_valid_rfc1123_hostname(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 63 {
+        return false;
+    }
+    let b = t.as_bytes();
+    if b[0] == b'-' || b[b.len() - 1] == b'-' {
+        return false;
+    }
+    b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+fn new_client_entry(mac: String, ip: String, hostname: String, interface: String, access_type: &str, online: bool, lease_expiry: u64) -> ClientEntry {
+    ClientEntry {
+        mac,
+        ip,
+        dhcp_hostname: hostname.clone(),
+        hostname,
+        note: String::new(),
+        groups: Vec::new(),
+        interface,
+        access_type: access_type.to_string(),
+        online,
+        lease_expiry,
+        active_conns: 0,
+        hw_offload_conns: 0,
+        upload_bit_s: 0,
+        download_bit_s: 0,
+        hw_slot_index: None,
+        blocked: false,
+        static_bound: false,
+        static_ip: String::new(),
+        signal_dbm: None,
+        noise_dbm: None,
+        snr: None,
+        rx_rate_mbps: None,
+        tx_rate_mbps: None,
+        wifi_standard: String::new(),
+        mld_sta: false,
+    }
 }
 
 fn collect_clients(
@@ -1255,30 +1677,7 @@ fn collect_clients(
             };
             by_mac.insert(
                 mac.clone(),
-                ClientEntry {
-                    mac,
-                    ip,
-                    hostname,
-                    interface: "br-lan".to_string(),
-                    access_type: "wired".to_string(),
-                    online: false,
-                    lease_expiry: expiry,
-                    active_conns: 0,
-                    hw_offload_conns: 0,
-                    upload_bit_s: 0,
-                    download_bit_s: 0,
-                    hw_slot_index: None,
-                    blocked: false,
-                    static_bound: false,
-                    static_ip: String::new(),
-                    signal_dbm: None,
-                    noise_dbm: None,
-                    snr: None,
-                    rx_rate_mbps: None,
-                    tx_rate_mbps: None,
-                    wifi_standard: String::new(),
-                    mld_sta: false,
-                },
+                new_client_entry(mac, ip, hostname, "br-lan".to_string(), "wired", false, expiry),
             );
         }
     }
@@ -1307,29 +1706,16 @@ fn collect_clients(
             } else {
                 "wired"
             };
-            let entry = by_mac.entry(mac.clone()).or_insert_with(|| ClientEntry {
-                mac,
-                ip: toks[0].to_string(),
-                hostname: String::new(),
-                interface: iface.clone(),
-                access_type: access.to_string(),
-                online: reachable,
-                lease_expiry: 0,
-                active_conns: 0,
-                hw_offload_conns: 0,
-                upload_bit_s: 0,
-                download_bit_s: 0,
-                hw_slot_index: None,
-                blocked: false,
-                static_bound: false,
-                static_ip: String::new(),
-                signal_dbm: None,
-                noise_dbm: None,
-                snr: None,
-                rx_rate_mbps: None,
-                tx_rate_mbps: None,
-                wifi_standard: String::new(),
-                mld_sta: false,
+            let entry = by_mac.entry(mac.clone()).or_insert_with(|| {
+                new_client_entry(
+                    mac,
+                    toks[0].to_string(),
+                    String::new(),
+                    iface.clone(),
+                    access,
+                    reachable,
+                    0,
+                )
             });
             if entry.ip.is_empty() {
                 entry.ip = toks[0].to_string();
@@ -1370,29 +1756,16 @@ fn collect_clients(
         let mgr = hw_slots.lock().unwrap();
         for slot in mgr.entries() {
             let mac = format_mac_str(&slot.mac);
-            let entry = by_mac.entry(mac.clone()).or_insert_with(|| ClientEntry {
-                mac,
-                ip: String::new(),
-                hostname: String::new(),
-                interface: "br-lan".to_string(),
-                access_type: "wired".to_string(),
-                online: slot.online,
-                lease_expiry: 0,
-                active_conns: 0,
-                hw_offload_conns: 0,
-                upload_bit_s: 0,
-                download_bit_s: 0,
-                hw_slot_index: None,
-                blocked: false,
-                static_bound: false,
-                static_ip: String::new(),
-                signal_dbm: None,
-                noise_dbm: None,
-                snr: None,
-                rx_rate_mbps: None,
-                tx_rate_mbps: None,
-                wifi_standard: String::new(),
-                mld_sta: false,
+            let entry = by_mac.entry(mac.clone()).or_insert_with(|| {
+                new_client_entry(
+                    mac,
+                    String::new(),
+                    String::new(),
+                    "br-lan".to_string(),
+                    "wired",
+                    slot.online,
+                    0,
+                )
             });
             entry.upload_bit_s = kbps_to_bit_s(slot.up_kbps);
             entry.download_bit_s = kbps_to_bit_s(slot.down_kbps);
@@ -1440,9 +1813,77 @@ fn collect_clients(
         }
     }
 
+    // 6. Join live Wi-Fi telemetry (iwinfo + hostapd MLD + zte.pon home) BEFORE metadata/DHCP merge
+    //    so pure Wi-Fi associated stations (static IP / IPv6-only / aged ARP) are ALWAYS included!
+    let wifi_map = crate::live_hw::fetch_wifi_clients_map(sysroot);
+    if !wifi_map.is_empty() {
+        any_source = true;
+        for (mac, winfo) in wifi_map {
+            let norm_mac = parse_mac_str(&mac)
+                .map(|mb| format_mac_str(&mb))
+                .unwrap_or(mac);
+            let default_if = if !winfo.ifname.is_empty() {
+                winfo.ifname.clone()
+            } else {
+                "br-lan".to_string()
+            };
+            let default_access = if winfo.is_wireless { "wifi" } else { "wired" };
+            let e = by_mac.entry(norm_mac.clone()).or_insert_with(|| {
+                new_client_entry(
+                    norm_mac,
+                    String::new(),
+                    String::new(),
+                    default_if,
+                    default_access,
+                    winfo.is_wireless,
+                    0,
+                )
+            });
+            if winfo.is_wireless {
+                e.access_type = "wifi".to_string();
+                if !winfo.ifname.is_empty() {
+                    e.interface = winfo.ifname;
+                }
+                e.online = true;
+            }
+            e.signal_dbm = winfo.signal_dbm;
+            e.noise_dbm = winfo.noise_dbm;
+            e.snr = winfo.snr;
+            e.rx_rate_mbps = winfo.rx_rate_mbps;
+            e.tx_rate_mbps = winfo.tx_rate_mbps;
+            if !winfo.wifi_standard.is_empty() {
+                e.wifi_standard = winfo.wifi_standard;
+            }
+            e.mld_sta = winfo.mld_sta;
+        }
+    }
+
+    // 6b. Merge live IPv4/IPv6 neighbors (fills IP for pure Wi-Fi / static-IP stations)
+    let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
+    for nb in neighbors {
+        let Some(mb) = parse_mac_str(&nb.mac) else {
+            continue;
+        };
+        let norm = format_mac_str(&mb);
+        if let Some(e) = by_mac.get_mut(&norm) {
+            if e.ip.is_empty() && !nb.ip.is_empty() && !nb.ip.starts_with("fe80:") {
+                e.ip = nb.ip;
+            }
+            if matches!(nb.state.as_str(), "REACHABLE" | "DELAY" | "PROBE") {
+                e.online = true;
+            }
+        }
+    }
+
     let sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
     for sec in sqm_uci.iter().filter(|s| s.stype == "mac_policy") {
-        if !sec.opt_bool("enabled", true) || sec.opt("action") != Some("block") {
+        if !sec.opt_bool("enabled", true) {
+            continue;
+        }
+        let is_block = sec.opt("mode") == Some("block")
+            || sec.opt("action") == Some("block")
+            || (sec.name.starts_with("ferro_blk_") && sec.opt("mode").is_none());
+        if !is_block {
             continue;
         }
         if let Some(mb) = sec.opt("mac").and_then(parse_mac_str) {
@@ -1453,25 +1894,25 @@ fn collect_clients(
         }
     }
 
+    // Read BOTH `option mac` AND `list mac` in `/etc/config/dhcp` so clients & services/dhcp align 100%
     let dhcp_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/dhcp"));
     for sec in dhcp_uci.iter().filter(|s| s.stype == "host") {
-        let Some(mac_raw) = sec.opt("mac") else {
-            continue;
-        };
-        let Some(mac_bytes) = parse_mac_str(mac_raw) else {
-            continue;
-        };
-        let mac = format_mac_str(&mac_bytes);
-        if let Some(e) = by_mac.get_mut(&mac) {
-            if let Some(ip) = sec.opt("ip").filter(|s| !s.is_empty()) {
-                e.static_bound = true;
-                e.static_ip = ip.to_string();
-                if e.ip.is_empty() {
-                    e.ip = ip.to_string();
+        for mac_bytes in uci_section_macs(sec) {
+            let mac = format_mac_str(&mac_bytes);
+            if let Some(e) = by_mac.get_mut(&mac) {
+                if let Some(ip) = sec.opt("ip").filter(|s| !s.is_empty()) {
+                    e.static_bound = true;
+                    e.static_ip = ip.to_string();
+                    if e.ip.is_empty() {
+                        e.ip = ip.to_string();
+                    }
                 }
-            }
-            if let Some(name) = sec.opt("name").filter(|s| !s.is_empty()) {
-                e.hostname = name.to_string();
+                if let Some(name) = sec.opt("name").filter(|s| !s.is_empty()) {
+                    e.dhcp_hostname = name.to_string();
+                    if e.hostname.is_empty() {
+                        e.hostname = name.to_string();
+                    }
+                }
             }
         }
     }
@@ -1485,9 +1926,37 @@ fn collect_clients(
                     e.ip = row[1].clone();
                 }
                 if let Some(name) = row.get(2).filter(|s| !s.is_empty() && s.as_str() != "host") {
+                    e.dhcp_hostname = name.clone();
                     e.hostname = name.clone();
                 }
             }
+        }
+    }
+
+    // Merge server-backed groups & friendly UTF-8 nicknames from `<sysroot>/etc/ferro/client-meta.json`
+    // WITHOUT polluting dnsmasq `dhcp-host` hostnames!
+    let client_meta = load_client_meta(sysroot);
+    for (mac, e) in by_mac.iter_mut() {
+        // Normalize access_type strictly to "wifi" or "wired"
+        e.access_type = if e.access_type == "wifi"
+            || e.access_type == "wireless"
+            || e.interface.starts_with("phy")
+            || e.interface.starts_with("wl")
+            || e.interface.starts_with("ra")
+            || e.interface.starts_with("zte-mld")
+        {
+            "wifi".to_string()
+        } else {
+            "wired".to_string()
+        };
+        for g in &client_meta.groups {
+            if g.members.iter().any(|m| m.eq_ignore_ascii_case(mac)) && !e.groups.contains(&g.name) {
+                e.groups.push(g.name.clone());
+            }
+        }
+        if let Some(nick) = client_meta.notes.get(mac).filter(|n| !n.trim().is_empty()) {
+            e.note = nick.clone();
+            e.hostname = nick.clone();
         }
     }
 
@@ -1495,34 +1964,8 @@ fn collect_clients(
     for (mac, name) in &custom_names {
         if !name.is_empty() {
             if let Some(e) = by_mac.get_mut(mac) {
+                e.note = name.clone();
                 e.hostname = name.clone();
-            }
-        }
-    }
-
-    // 6. Join live Wi-Fi telemetry (iwinfo + hostapd MLD + zte.pon home) so bridged wireless
-    //    stations are accurately classified as "wifi" with real RSSI, SNR, PHY rate & MLO state.
-    let wifi_map = crate::live_hw::fetch_wifi_clients_map(sysroot);
-    if !wifi_map.is_empty() {
-        any_source = true;
-        for (mac, winfo) in wifi_map {
-            if let Some(e) = by_mac.get_mut(&mac) {
-                if winfo.is_wireless {
-                    e.access_type = "wifi".to_string();
-                    if !winfo.ifname.is_empty() {
-                        e.interface = winfo.ifname;
-                    }
-                    e.online = true;
-                }
-                e.signal_dbm = winfo.signal_dbm;
-                e.noise_dbm = winfo.noise_dbm;
-                e.snr = winfo.snr;
-                e.rx_rate_mbps = winfo.rx_rate_mbps;
-                e.tx_rate_mbps = winfo.tx_rate_mbps;
-                if !winfo.wifi_standard.is_empty() {
-                    e.wifi_standard = winfo.wifi_standard;
-                }
-                e.mld_sta = winfo.mld_sta;
             }
         }
     }
@@ -1535,6 +1978,14 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
     w.kv_str("mac", &c.mac);
     w.kv_str("ip", &c.ip);
     w.kv_str("hostname", &c.hostname);
+    w.kv_str("dhcp_hostname", &c.dhcp_hostname);
+    w.kv_str("note", &c.note);
+    w.kv_str("nickname", &c.note);
+    w.key_arr("groups");
+    for g in &c.groups {
+        w.val_str(g);
+    }
+    w.end_arr();
     w.kv_str("interface", &c.interface);
     w.kv_str("access_type", &c.access_type);
     w.kv_bool("online", c.online);
@@ -1721,7 +2172,7 @@ pub fn handle_clients_policy(sysroot: Option<&Path>, board: &BoardCapabilities) 
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
     let policies: Vec<&UciSection> = uci
         .iter()
-        .filter(|s| s.stype == "mac_policy" || s.stype == "host_limit")
+        .filter(|s| s.stype == "mac_policy" || s.stype == "host_limit" || s.stype == "client_limit")
         .collect();
     let receipt = build_read_receipt(
         board,
@@ -1734,11 +2185,47 @@ pub fn handle_clients_policy(sysroot: Option<&Path>, board: &BoardCapabilities) 
     write_board_header(&mut w, board);
     w.key_arr("policies");
     for p in &policies {
+        let up_kbps = p
+            .opt("up_kbps")
+            .or_else(|| p.opt("upload"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let down_kbps = p
+            .opt("down_kbps")
+            .or_else(|| p.opt("download"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let raw_mode = p
+            .opt("mode")
+            .or_else(|| p.opt("action"))
+            .unwrap_or_else(|| {
+                if p.stype == "mac_policy" {
+                    "block"
+                } else {
+                    "rate_limit"
+                }
+            });
+        let is_block = p.name.starts_with("ferro_blk_")
+            || (p.stype == "mac_policy"
+                && (raw_mode.eq_ignore_ascii_case("block")
+                    || raw_mode.eq_ignore_ascii_case("drop")));
+        let action_kind = if is_block { "block" } else { "rate_limit" };
+        let up_str = up_kbps.to_string();
+        let dn_str = down_kbps.to_string();
+
         w.begin_obj();
         w.kv_str("name", &p.name);
+        w.kv_str("section_type", &p.stype);
         w.kv_str("mac", p.opt("mac").unwrap_or(""));
-        w.kv_str("upload", p.opt("upload").unwrap_or("0"));
-        w.kv_str("download", p.opt("download").unwrap_or("0"));
+        w.kv_str("action_kind", action_kind);
+        w.kv_str("action", action_kind);
+        w.kv_str("mode", if is_block { "block" } else { raw_mode });
+        w.kv_u64("up_kbps", up_kbps);
+        w.kv_u64("down_kbps", down_kbps);
+        w.kv_u64("upload_bit_s", up_kbps.saturating_mul(1000));
+        w.kv_u64("download_bit_s", down_kbps.saturating_mul(1000));
+        w.kv_str("upload", &up_str);
+        w.kv_str("download", &dn_str);
         w.kv_bool("enabled", p.opt_bool("enabled", true));
         w.end_obj();
     }
@@ -1749,42 +2236,379 @@ pub fn handle_clients_policy(sysroot: Option<&Path>, board: &BoardCapabilities) 
     HttpResponse::json(200, w.into_string())
 }
 
-pub fn handle_clients_groups(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
-    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
-    let groups: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "client_group").collect();
-    let receipt = build_read_receipt(
-        board,
-        !uci.is_empty(),
-        HwProgrammed::NotApplicable,
-        "client groups loaded from /etc/config/sqm-npu",
-    );
-    let mut w = JsonWriter::with_capacity(1024);
-    w.begin_obj();
-    write_board_header(&mut w, board);
+fn write_client_meta_groups_and_notes(
+    w: &mut JsonWriter,
+    groups: &[ClientGroupRecord],
+    notes: &BTreeMap<String, String>,
+) {
     w.key_arr("groups");
-    for g in &groups {
+    for g in groups {
         w.begin_obj();
+        w.kv_str("id", &g.id);
         w.kv_str("name", &g.name);
-        w.kv_str("label", g.opt("label").unwrap_or(&g.name));
-        w.kv_str("queue", g.opt("queue").unwrap_or("Q4"));
+        w.kv_str("label", &g.name);
+        w.kv_str("note", &g.note);
         w.key_arr("members");
-        if let Some(ms) = g.lists.get("mac") {
-            for m in ms {
-                w.val_str(m);
-            }
+        for m in &g.members {
+            w.val_str(m);
         }
         w.end_arr();
         w.end_obj();
     }
     w.end_arr();
+    w.key_obj("notes");
+    for (mac, nick) in notes {
+        w.kv_str(mac, nick);
+    }
+    w.end_obj();
+}
+
+pub fn handle_clients_groups(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    let meta = load_client_meta(sysroot);
+    let mut groups = meta.groups.clone();
+    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
+    for g in uci.iter().filter(|s| s.stype == "client_group") {
+        let label = g.opt("label").unwrap_or(&g.name);
+        if groups
+            .iter()
+            .any(|existing| existing.id == g.name || existing.name == label)
+        {
+            continue;
+        }
+        let mut members = Vec::new();
+        if let Some(ms) = g.lists.get("mac") {
+            for m in ms {
+                if let Some(mb) = parse_mac_str(m) {
+                    let norm = format_mac_str(&mb);
+                    if !members.contains(&norm) {
+                        members.push(norm);
+                    }
+                }
+            }
+        }
+        groups.push(ClientGroupRecord {
+            id: g.name.clone(),
+            name: label.to_string(),
+            members,
+            note: String::new(),
+        });
+    }
+    let receipt = build_read_receipt(
+        board,
+        !groups.is_empty() || !meta.notes.is_empty() || !uci.is_empty(),
+        HwProgrammed::NotApplicable,
+        "client groups & notes loaded from /etc/ferro/client-meta.json",
+    );
+    let mut w = JsonWriter::with_capacity(1024);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    write_client_meta_groups_and_notes(&mut w, &groups, &meta.notes);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
-/// Upsert a `config host` section in live `/etc/config/dhcp` matching `mac_lower` (or creating
-/// deterministic `dhcp.ferro_host_<hex12>`), commit `dhcp`, and reload `dnsmasq`.
+/// `POST /api/clients/groups`: Server-backed atomic CRUD for custom client groups and
+/// friendly UTF-8 client nicknames in `<sysroot>/etc/ferro/client-meta.json`.
+pub fn handle_clients_groups_post(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let body = std::str::from_utf8(&req.body).unwrap_or("");
+    let raw_action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
+    // Allow shorthand `{ "mac": "...", "note": "..." }` without explicit action
+    let action = if raw_action == "save"
+        && extract_json_string(body, "mac").is_some()
+        && extract_json_string(body, "members").is_none()
+        && find_json_array_body(body, "members").is_none()
+        && find_json_array_body(body, "groups").is_none()
+    {
+        "set_note".to_string()
+    } else {
+        raw_action
+    };
+
+    let _guard = CLIENT_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_client_meta(sysroot);
+
+    match action.as_str() {
+        "set_note" | "rename_note" | "rename" | "note" => {
+            let mac_raw = extract_json_string(body, "mac").unwrap_or_default();
+            let Some(mac_bytes) = parse_mac_str(&mac_raw) else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "set_note requires a valid unicast MAC address",
+                    request_id,
+                );
+            };
+            let norm = format_mac_str(&mac_bytes);
+            let note_raw = extract_json_string(body, "note")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| extract_json_string(body, "nickname").filter(|s| !s.trim().is_empty()))
+                .or_else(|| extract_json_string(body, "remark").filter(|s| !s.trim().is_empty()))
+                .or_else(|| extract_json_string(body, "name").filter(|s| !s.trim().is_empty()))
+                .unwrap_or_default();
+            let trimmed = note_raw.trim();
+            if trimmed.chars().count() > 64 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "client nickname must be <= 64 chars without control characters",
+                    request_id,
+                );
+            }
+            if trimmed.is_empty() {
+                store.notes.remove(&norm);
+            } else {
+                store.notes.insert(norm.clone(), trimmed.to_string());
+            }
+            if let Err(e) = save_client_meta(sysroot, &store) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!("client nickname for {norm} saved to client-meta.json"),
+            );
+            let mut w = JsonWriter::with_capacity(1024);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_bool("ok", true);
+            w.kv_bool("saved", true);
+            w.kv_str("action", "set_note");
+            w.kv_str("mac", &norm);
+            w.kv_str("note", trimmed);
+            write_client_meta_groups_and_notes(&mut w, &store.groups, &store.notes);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "delete" | "remove" | "delete_group" => {
+            let id_opt = extract_json_string(body, "id").filter(|s| !s.trim().is_empty());
+            let name_opt = extract_json_string(body, "name").filter(|s| !s.trim().is_empty());
+            if id_opt.is_none() && name_opt.is_none() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "delete requires group 'id' or 'name'",
+                    request_id,
+                );
+            }
+            let before = store.groups.len();
+            store.groups.retain(|g| {
+                let by_id = id_opt.as_deref().is_some_and(|id| g.id == id);
+                let by_name = name_opt.as_deref().is_some_and(|nm| g.name == nm);
+                !(by_id || by_name)
+            });
+            if store.groups.len() == before {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "client group not found",
+                    request_id,
+                );
+            }
+            if let Err(e) = save_client_meta(sysroot, &store) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                "client group deleted from client-meta.json",
+            );
+            let mut w = JsonWriter::with_capacity(1024);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_bool("ok", true);
+            w.kv_bool("deleted", true);
+            w.kv_str("action", "delete");
+            write_client_meta_groups_and_notes(&mut w, &store.groups, &store.notes);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "replace_all" => {
+            let Some(arr_body) = find_json_array_body(body, "groups") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "replace_all requires 'groups' array",
+                    request_id,
+                );
+            };
+            let mut new_groups = Vec::new();
+            for obj in split_json_array_objects(arr_body) {
+                let name = extract_json_string(obj, "name")
+                    .or_else(|| extract_json_string(obj, "label"))
+                    .unwrap_or_default();
+                let name_t = name.trim();
+                if name_t.is_empty()
+                    || name_t.chars().count() > 64
+                    || name_t.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid group name in groups array",
+                        request_id,
+                    );
+                }
+                let id = extract_json_string(obj, "id")
+                    .filter(|s| !s.trim().is_empty() && is_valid_uci_section(s.trim()))
+                    .unwrap_or_else(|| format!("grp_{}", fnv1a_64_hex(name_t)));
+                let note = extract_json_string(obj, "note").unwrap_or_default();
+                let mut members = Vec::new();
+                if let Some(raw_m) = extract_json_string_array(obj, "members") {
+                    for m in raw_m {
+                        let Some(mb) = parse_mac_str(&m) else {
+                            return HttpResponse::error_json(
+                                400,
+                                "VALIDATION_ERROR",
+                                &format!("invalid member MAC address: {m}"),
+                                request_id,
+                            );
+                        };
+                        let norm = format_mac_str(&mb);
+                        if !members.contains(&norm) {
+                            members.push(norm);
+                        }
+                    }
+                }
+                new_groups.push(ClientGroupRecord {
+                    id,
+                    name: name_t.to_string(),
+                    members,
+                    note: note.trim().to_string(),
+                });
+            }
+            store.groups = new_groups;
+            if let Err(e) = save_client_meta(sysroot, &store) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                "client groups replaced in client-meta.json",
+            );
+            let mut w = JsonWriter::with_capacity(1024);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_bool("ok", true);
+            w.kv_bool("saved", true);
+            w.kv_str("action", "replace_all");
+            write_client_meta_groups_and_notes(&mut w, &store.groups, &store.notes);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "save" | "upsert" | "create" | "update" | "save_group" => {
+            let name_raw = extract_json_string(body, "name")
+                .or_else(|| extract_json_string(body, "label"))
+                .unwrap_or_default();
+            let name = name_raw.trim();
+            if name.is_empty()
+                || name.chars().count() > 64
+                || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "group name is required (1..=64 chars, no control chars)",
+                    request_id,
+                );
+            }
+            let note_raw = extract_json_string(body, "note").unwrap_or_default();
+            let note = note_raw.trim();
+            if note.chars().count() > 128 || note.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "group note must be <= 128 chars without control characters",
+                    request_id,
+                );
+            }
+            let mut members = Vec::new();
+            if let Some(raw_m) = extract_json_string_array(body, "members") {
+                for m in raw_m {
+                    let t = m.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let Some(mb) = parse_mac_str(t) else {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            &format!("invalid member MAC address: {t}"),
+                            request_id,
+                        );
+                    };
+                    let norm = format_mac_str(&mb);
+                    if !members.contains(&norm) {
+                        members.push(norm);
+                    }
+                }
+            }
+            let id = extract_json_string(body, "id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && is_valid_uci_section(s))
+                .unwrap_or_else(|| format!("grp_{}", fnv1a_64_hex(name)));
+
+            let rec = ClientGroupRecord {
+                id: id.clone(),
+                name: name.to_string(),
+                members,
+                note: note.to_string(),
+            };
+            if let Some(slot) = store
+                .groups
+                .iter_mut()
+                .find(|g| g.id == id || g.name == name)
+            {
+                *slot = rec;
+            } else {
+                store.groups.push(rec);
+            }
+            if let Err(e) = save_client_meta(sysroot, &store) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!("client group '{name}' ({id}) saved to client-meta.json"),
+            );
+            let mut w = JsonWriter::with_capacity(1024);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_bool("ok", true);
+            w.kv_bool("saved", true);
+            w.kv_str("action", "save");
+            w.kv_str("id", &id);
+            w.kv_str("name", name);
+            write_client_meta_groups_and_notes(&mut w, &store.groups, &store.notes);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        _ => HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "unsupported clients/groups action (expected save|delete|set_note|replace_all)",
+            request_id,
+        ),
+    }
+}
+
+/// Upsert a `config host` section in live `/etc/config/dhcp` matching `mac_bytes` (checking BOTH
+/// `option mac` and `list mac` so `clients` and `services/dhcp` never create duplicate bindings),
+/// commit `dhcp`, and reload `dnsmasq`.
 fn apply_live_dhcp_host(
     mac_bytes: &[u8; 6],
     mac_lower: &str,
@@ -1795,13 +2619,7 @@ fn apply_live_dhcp_host(
     let existing_ref = dhcp_uci
         .iter()
         .enumerate()
-        .find(|(_, s)| {
-            s.stype == "host"
-                && s.opt("mac")
-                    .and_then(parse_mac_str)
-                    .map(|b| &b == mac_bytes)
-                    .unwrap_or(false)
-        })
+        .find(|(_, s)| s.stype == "host" && uci_section_macs(s).contains(mac_bytes))
         .map(|(idx, _)| canonical_uci_ref(&dhcp_uci, idx));
 
     let sec_ref = match existing_ref {
@@ -1809,19 +2627,38 @@ fn apply_live_dhcp_host(
         None => {
             let sec_name = format!("ferro_host_{}", mac_hex12(mac_bytes));
             run_uci_set_kv(&format!("dhcp.{sec_name}"), "host")?;
-            run_uci_set_kv(&format!("dhcp.{sec_name}.mac"), mac_lower)?;
+            run_uci(&["add_list", &format!("dhcp.{sec_name}.mac={mac_lower}")])?;
             sec_name
         }
     };
     if let Some(ip) = ip_opt.filter(|s| !s.is_empty()) {
         run_uci_set_kv(&format!("dhcp.{sec_ref}.ip"), ip)?;
     }
-    if let Some(name) = name_opt.filter(|s| !s.is_empty()) {
+    if let Some(name) = name_opt.filter(|s| is_valid_rfc1123_hostname(s)) {
         run_uci_set_kv(&format!("dhcp.{sec_ref}.name"), name)?;
     }
     run_uci(&["commit", "dhcp"])?;
     spawn_detached("/etc/init.d/dnsmasq", &["reload"]);
     Ok(())
+}
+
+fn apply_live_dhcp_unbind(mac_bytes: &[u8; 6]) -> Result<bool, String> {
+    let dhcp_uci = parse_uci_file(Path::new("/etc/config/dhcp"));
+    let mut removed = false;
+    // Delete in reverse order so anonymous indices stay valid
+    for idx in (0..dhcp_uci.len()).rev() {
+        let s = &dhcp_uci[idx];
+        if s.stype == "host" && uci_section_macs(s).contains(mac_bytes) {
+            let sec_ref = canonical_uci_ref(&dhcp_uci, idx);
+            let _ = run_uci_quiet(&["delete", &format!("dhcp.{sec_ref}")]);
+            removed = true;
+        }
+    }
+    if removed {
+        run_uci(&["commit", "dhcp"])?;
+        spawn_detached("/etc/init.d/dnsmasq", &["reload"]);
+    }
+    Ok(removed)
 }
 
 /// Apply or remove a real MAC block rule in live `/etc/config/firewall` + `/etc/config/sqm-npu`
@@ -1848,6 +2685,7 @@ fn apply_live_client_block(mac_bytes: &[u8; 6], block: bool) -> Result<(), Strin
         if Path::new("/etc/config/sqm-npu").exists() {
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}"), "mac_policy");
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.mac"), &mac_upper);
+            let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.mode"), "block");
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.action"), "block");
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1");
             let _ = run_uci(&["commit", "sqm-npu"]);
@@ -1951,11 +2789,11 @@ pub fn handle_client_action(
             let name = extract_json_string(body, "hostname")
                 .or_else(|| extract_json_string(body, "name"))
                 .unwrap_or_else(|| "host".to_string());
-            if ip.is_empty() || !is_valid_ip_token(&ip) {
+            if ip.parse::<std::net::Ipv4Addr>().is_err() {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "missing or invalid ip for static_bind",
+                    "missing or invalid IPv4 address for static_bind",
                     request_id,
                 );
             }
@@ -1983,9 +2821,19 @@ pub fn handle_client_action(
             }
             let mut applied_live = false;
             if live {
-                let opt_name = (!clean_name.is_empty()).then_some(clean_name.as_str());
-                if let Err(e) = apply_live_dhcp_host(&mac_bytes, &norm, Some(&ip), opt_name) {
+                let dns_safe_name = is_valid_rfc1123_hostname(&clean_name)
+                    .then_some(clean_name.as_str());
+                if let Err(e) = apply_live_dhcp_host(&mac_bytes, &norm, Some(&ip), dns_safe_name) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                if !clean_name.is_empty()
+                    && clean_name != "host"
+                    && dns_safe_name.is_none()
+                {
+                    let _g = CLIENT_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut store = load_client_meta(None);
+                    store.notes.insert(norm.clone(), clean_name.clone());
+                    let _ = save_client_meta(None, &store);
                 }
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(tx_state_dir.join("client_names.tsv"));
@@ -2016,6 +2864,44 @@ pub fn handle_client_action(
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
+        "unbind_static" => {
+            let Some(mac_bytes) = parse_mac_str(mac_raw) else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid MAC address",
+                    request_id,
+                );
+            };
+            let norm = format_mac_str(&mac_bytes);
+            let path = tx_state_dir.join("static_leases.tsv");
+            let mut rows = load_tsv_rows(&path);
+            rows.retain(|r| r.first().map(|s| s.as_str()) != Some(norm.as_str()));
+            let _ = save_tsv_rows(&path, &rows);
+            let mut applied_live = false;
+            if live {
+                if let Err(e) = apply_live_dhcp_unbind(&mac_bytes) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                applied_live = true;
+            }
+            let receipt = build_write_receipt(
+                board,
+                HwProgrammed::NotApplicable,
+                format!("static DHCP binding for {norm} removed"),
+            );
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            write_board_header(&mut w, board);
+            w.kv_str("mac", &norm);
+            w.kv_str("action", "unbind_static");
+            w.kv_bool("static_bound", false);
+            w.kv_bool("applied_live", applied_live);
+            w.key("receipt");
+            receipt.write_json(&mut w);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
         "rename" => {
             let Some(mac_bytes) = parse_mac_str(mac_raw) else {
                 return HttpResponse::error_json(
@@ -2026,35 +2912,39 @@ pub fn handle_client_action(
                 );
             };
             let norm = format_mac_str(&mac_bytes);
-            let raw_name = extract_json_string(body, "hostname")
-                .or_else(|| extract_json_string(body, "name"))
+            let raw_name = extract_json_string(body, "note")
+                .or_else(|| extract_json_string(body, "nickname"))
                 .or_else(|| extract_json_string(body, "remark"))
+                .or_else(|| extract_json_string(body, "hostname"))
+                .or_else(|| extract_json_string(body, "name"))
                 .unwrap_or_default();
             let clean_name = clean_tsv_cell(&raw_name);
-            if clean_name.is_empty() || clean_name.len() > 63 || !is_valid_uci_value(&clean_name) {
+            if clean_name.is_empty()
+                || clean_name.chars().count() > 64
+                || !is_valid_uci_value(&clean_name)
+            {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "missing or invalid hostname/name for rename (1..=63 chars)",
+                    "missing or invalid nickname/name for rename (1..=64 chars)",
                     request_id,
                 );
             }
-            let opt_ip = extract_json_string(body, "ip").filter(|s| is_valid_ip_token(s));
             let npath = tx_state_dir.join("client_names.tsv");
             let mut nmap = load_tsv_map(&npath);
             nmap.insert(norm.clone(), clean_name.clone());
             if let Err(e) = save_tsv_map(&npath, &nmap) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            // P0: Store friendly UTF-8 nickname in `/etc/ferro/client-meta.json` WITHOUT
+            // locking dynamic IP into `/etc/config/dhcp` or polluting dnsmasq hostnames!
             let mut applied_live = false;
             if live {
-                if let Err(e) = apply_live_dhcp_host(
-                    &mac_bytes,
-                    &norm,
-                    opt_ip.as_deref(),
-                    Some(&clean_name),
-                ) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                let _g = CLIENT_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = load_client_meta(None);
+                store.notes.insert(norm.clone(), clean_name.clone());
+                if let Err(e) = save_client_meta(None, &store) {
+                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
                 }
                 let _ = fs::remove_file(&npath);
                 applied_live = true;
@@ -2063,9 +2953,9 @@ pub fn handle_client_action(
                 board,
                 HwProgrammed::NotApplicable,
                 format!(
-                    "client {norm} renamed to '{clean_name}'{}",
+                    "client {norm} nickname set to '{clean_name}'{}",
                     if applied_live {
-                        " (committed to UCI dhcp & dnsmasq reloaded)"
+                        " (saved to /etc/ferro/client-meta.json)"
                     } else {
                         ""
                     }
@@ -2077,6 +2967,7 @@ pub fn handle_client_action(
             w.kv_str("mac", &norm);
             w.kv_str("hostname", &clean_name);
             w.kv_str("name", &clean_name);
+            w.kv_str("note", &clean_name);
             w.kv_str("action", "rename");
             w.kv_bool("applied_live", applied_live);
             w.key("receipt");
@@ -2127,11 +3018,16 @@ pub fn handle_traffic_qos_get(
         .get("enabled")
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| global.map(|g| g.opt_bool("enabled", true)).unwrap_or(true));
-    let profile = persisted
+    let raw_profile = persisted
         .get("profile")
         .cloned()
         .or_else(|| global.and_then(|g| g.opt("profile").map(|s| s.to_string())))
         .unwrap_or_else(|| "smart".to_string());
+    let profile = if raw_profile.eq_ignore_ascii_case("balanced") {
+        "smart".to_string()
+    } else {
+        raw_profile
+    };
     let upload_bit_s = persisted
         .get("upload_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
@@ -2146,11 +3042,14 @@ pub fn handle_traffic_qos_get(
         .get("autorate")
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| global.map(|g| g.opt_bool("autorate", false)).unwrap_or(false));
-    let aql_mode = persisted
+    let raw_aql = persisted
         .get("aql_mode")
         .cloned()
         .or_else(|| global.and_then(|g| g.opt("aql_mode").map(|s| s.to_string())))
-        .unwrap_or_else(|| "balanced".to_string());
+        .unwrap_or_else(|| "auto".to_string());
+    let aql_mode = map_aql_mode_for_lowlat(&raw_aql)
+        .unwrap_or("auto")
+        .to_string();
     let tcp_cc = read_sys_str(&resolve_in_sysroot(
         sysroot,
         "/proc/sys/net/ipv4/tcp_congestion_control",
@@ -2217,7 +3116,7 @@ pub fn handle_traffic_qos_get(
         w.begin_obj();
         w.kv_u64("id", i as u64);
         w.kv_str("name", QOS_QUEUE_LABELS[i]);
-        w.kv_str("mode", if i == 0 { "strict_priority" } else { "wrr" });
+        w.kv_str("mode", if i == 0 && strict_q0 { "strict_priority" } else { "wrr" });
         w.kv_u64("weight", *wt);
         w.end_obj();
     }
@@ -2240,6 +3139,22 @@ fn map_aql_mode_for_lowlat(mode: &str) -> Option<&'static str> {
     }
 }
 
+/// Normalize QoS profile: `"smart"` is the default smart 8-queue + OAF mode; legacy `"balanced"`
+/// is safely normalized to `"smart"` so it NEVER kills OAF/8-queue QoS in `zte-sqm-ctl`!
+/// Only explicit `"off"` / `"disabled"` disables smart SQM.
+fn normalize_qos_profile_input(raw: &str) -> (String, Option<bool>) {
+    let lc = raw.trim().to_ascii_lowercase();
+    match lc.as_str() {
+        "balanced" | "smart" => ("smart".to_string(), None),
+        "gaming" => ("gaming".to_string(), None),
+        "streaming" => ("streaming".to_string(), None),
+        "throughput" | "download" => ("throughput".to_string(), None),
+        "eco" => ("eco".to_string(), None),
+        "off" | "disabled" => ("off".to_string(), Some(false)),
+        _ => (lc, None),
+    }
+}
+
 pub fn handle_traffic_qos_set(
     req: &HttpRequest,
     tx_state_dir: &Path,
@@ -2250,8 +3165,8 @@ pub fn handle_traffic_qos_set(
     let path = tx_state_dir.join("qos_state.tsv");
     let mut map = load_tsv_map(&path);
 
-    let enabled_opt = extract_json_bool(body, "enabled");
-    let profile_opt = extract_json_string(body, "profile");
+    let mut enabled_opt = extract_json_bool(body, "enabled");
+    let raw_profile_opt = extract_json_string(body, "profile");
     let up_bits_opt = extract_json_u64_flex(body, "upload_bit_s")
         .or_else(|| extract_json_u64_flex(body, "upload_kbps").map(|k| k.saturating_mul(1000)));
     let dn_bits_opt = extract_json_u64_flex(body, "download_bit_s")
@@ -2261,26 +3176,37 @@ pub fn handle_traffic_qos_set(
     let tcp_cc_opt = extract_json_string(body, "tcp_cc");
     let aql_opt = extract_json_string(body, "aql_mode");
 
-    if let Some(ref p) = profile_opt {
+    if let Some(ref p) = raw_profile_opt {
         if !is_valid_uci_section(p) {
             return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid qos profile", request_id);
         }
     }
+    let profile_opt = raw_profile_opt.map(|p| {
+        let (norm, force_en) = normalize_qos_profile_input(&p);
+        if let Some(en_v) = force_en {
+            enabled_opt = Some(en_v);
+        }
+        norm
+    });
     if let Some(ref cc) = tcp_cc_opt {
         if !is_valid_uci_section(cc) {
             return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid tcp_cc", request_id);
         }
     }
-    if let Some(ref aql) = aql_opt {
-        if map_aql_mode_for_lowlat(aql).is_none() {
-            return HttpResponse::error_json(
-                400,
-                "VALIDATION_ERROR",
-                "aql_mode must be auto|balanced|lowlat|gaming|throughput",
-                request_id,
-            );
-        }
-    }
+    let canonical_aql_opt = match aql_opt {
+        Some(ref aql) => match map_aql_mode_for_lowlat(aql) {
+            Some(c) => Some(c.to_string()),
+            None => {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "aql_mode must be auto|balanced|lowlat|gaming|throughput",
+                    request_id,
+                );
+            }
+        },
+        None => None,
+    };
 
     if let Some(v) = enabled_opt {
         map.insert("enabled".to_string(), if v { "true" } else { "false" }.to_string());
@@ -2303,7 +3229,7 @@ pub fn handle_traffic_qos_set(
     if let Some(ref cc) = tcp_cc_opt {
         map.insert("tcp_cc".to_string(), cc.clone());
     }
-    if let Some(ref aql) = aql_opt {
+    if let Some(ref aql) = canonical_aql_opt {
         map.insert("aql_mode".to_string(), aql.clone());
     }
     if let Err(e) = save_tsv_map(&path, &map) {
@@ -2321,7 +3247,9 @@ pub fn handle_traffic_qos_set(
             sets.push(("sqm-npu.wan.enabled", if v { "1" } else { "0" }.to_string()));
         }
         if let Some(ref p) = profile_opt {
-            sets.push(("sqm-npu.wan.profile", p.clone()));
+            if p != "off" {
+                sets.push(("sqm-npu.wan.profile", p.clone()));
+            }
         }
         if let Some(uk) = upload_kbps {
             sets.push(("sqm-npu.wan.upload", uk.to_string()));
@@ -2335,10 +3263,8 @@ pub fn handle_traffic_qos_set(
         if let Some(v) = strict_q0_opt {
             sets.push(("sqm-npu.wan.strict_q0", if v { "1" } else { "0" }.to_string()));
         }
-        if let Some(ref aql) = aql_opt {
-            if let Some(mapped) = map_aql_mode_for_lowlat(aql) {
-                sets.push(("sqm-npu.wan.aql_mode", mapped.to_string()));
-            }
+        if let Some(ref aql) = canonical_aql_opt {
+            sets.push(("sqm-npu.wan.aql_mode", aql.clone()));
         }
         if !sets.is_empty() {
             let reload = if enabled_opt == Some(false) {
@@ -2350,10 +3276,8 @@ pub fn handle_traffic_qos_set(
                 return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
             }
         }
-        if let Some(ref aql) = aql_opt {
-            if let Some(mapped) = map_aql_mode_for_lowlat(aql) {
-                spawn_detached("/usr/sbin/zte-lowlat", &["set-aql", mapped]);
-            }
+        if let Some(ref aql) = canonical_aql_opt {
+            spawn_detached("/usr/sbin/zte-lowlat", &["set-aql", aql]);
         }
         if let Some(ref cc) = tcp_cc_opt {
             let avail = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
@@ -2380,6 +3304,12 @@ pub fn handle_traffic_qos_set(
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
+    if let Some(ref p) = profile_opt {
+        w.kv_str("profile", p);
+    }
+    if let Some(ref aql) = canonical_aql_opt {
+        w.kv_str("aql_mode", aql);
+    }
     if let Some(uk) = upload_kbps {
         w.kv_u64("upload_kbps", uk);
     }
@@ -2629,18 +3559,68 @@ pub fn handle_traffic_apps_get(
     HttpResponse::json(200, w.into_string())
 }
 
+/// Resolve a numeric OAF `app_id` directly (`"5018"` / `"oaf:5018"`) or by looking up
+/// application name (e.g. `"抖音"`, `"影音流媒 · 抖音"`) in `oaf.db`.
+fn resolve_oaf_app_id(sysroot: Option<&Path>, raw: &str) -> Option<(u16, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("oaf:")
+        .or_else(|| trimmed.strip_prefix("app:"))
+        .unwrap_or(trimmed);
+    let db_path = resolve_in_sysroot(sysroot, ZTE_OAF_DB_DEFAULT_PATH);
+    let db_bytes = fs::read(&db_path).ok();
+    let db = db_bytes.as_deref().and_then(|b| ZoafDb::from_bytes(b).ok());
+
+    if let Ok(aid) = stripped.parse::<u16>() {
+        if aid > 0 {
+            let name = db
+                .as_ref()
+                .and_then(|d| {
+                    d.apps()
+                        .iter()
+                        .find(|m| m.app_id == aid)
+                        .map(|m| d.str_at(m.name).to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| aid.to_string());
+            return Some((aid, name));
+        }
+    }
+
+    let db = db?;
+    let short_needle = trimmed
+        .rsplit_once('·')
+        .map(|(_, r)| r.trim())
+        .unwrap_or(trimmed);
+    for meta in db.apps() {
+        if meta.app_id == 0 {
+            continue;
+        }
+        let name = db.str_at(meta.name).trim();
+        if name.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(short_needle) {
+            return Some((meta.app_id, name.to_string()));
+        }
+    }
+    None
+}
+
 fn apply_live_traffic_app_override(
     app_id: &str,
+    numeric_aid: Option<u16>,
+    display_name: &str,
     action: &str,
     up_bit_s: u64,
     dn_bit_s: u64,
     reason: &str,
     queue: &str,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     let sec = app_override_uci_sec(app_id);
-    let numeric_aid = app_id.parse::<u16>().ok().filter(|&v| v > 0);
-    let up_kbps = up_bit_s / 1000;
-    let dn_kbps = dn_bit_s / 1000;
+    let up_kbps = (up_bit_s.saturating_add(999)) / 1000;
+    let dn_kbps = (dn_bit_s.saturating_add(999)) / 1000;
+    let label = if display_name.is_empty() { app_id } else { display_name };
 
     if action == "clear" {
         let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
@@ -2648,23 +3628,33 @@ fn apply_live_traffic_app_override(
             let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
         }
         run_uci(&["commit", "sqm-npu"])?;
+        let mut exit_code = 0i32;
         if let Some(aid) = numeric_aid {
-            let target = format!("app:{aid}");
-            let _ = crate::live_hw::run_cmd_capture_timeout(
-                "/usr/sbin/sqm-npu-ctl",
-                &["app-limit", "del", &target, "any"],
-                3000,
-            );
+            if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
+                let target = format!("app:{aid}");
+                let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                    "/usr/sbin/sqm-npu-ctl",
+                    &["app-limit", "del", &target, "any"],
+                    3000,
+                )?;
+                exit_code = code;
+                if code != 0 {
+                    return Err(format!(
+                        "sqm-npu-ctl app-limit del {target} exited {code}: {}",
+                        stderr.trim()
+                    ));
+                }
+            }
         }
         spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
-        return Ok(());
+        return Ok(exit_code);
     }
 
     let eff_queue = normalize_qos_queue(queue, action);
     run_uci_set_kv(&format!("sqm-npu.{sec}"), "app_rule")?;
     run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1")?;
     run_uci_set_kv(&format!("sqm-npu.{sec}.app_id"), app_id)?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.name"), app_id)?;
+    run_uci_set_kv(&format!("sqm-npu.{sec}.name"), label)?;
     run_uci_set_kv(&format!("sqm-npu.{sec}.action"), action)?;
     run_uci_set_kv(&format!("sqm-npu.{sec}.queue"), &eff_queue)?;
     run_uci_set_kv(&format!("sqm-npu.{sec}.upload_bit_s"), &up_bit_s.to_string())?;
@@ -2681,7 +3671,7 @@ fn apply_live_traffic_app_override(
             let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.mac"), "");
             let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.up_kbps"), &up_kbps.to_string());
             let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.down_kbps"), &dn_kbps.to_string());
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.name"), app_id);
+            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.name"), label);
         } else {
             let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
         }
@@ -2689,28 +3679,39 @@ fn apply_live_traffic_app_override(
 
     run_uci(&["commit", "sqm-npu"])?;
 
+    let mut exit_code = 0i32;
     if let Some(aid) = numeric_aid {
-        let target = format!("app:{aid}");
-        if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
-            let up_s = up_kbps.to_string();
-            let dn_s = dn_kbps.to_string();
-            let _ = crate::live_hw::run_cmd_capture_timeout(
-                "/usr/sbin/sqm-npu-ctl",
-                &["app-limit", "set", &target, "any", &up_s, &dn_s, app_id],
-                3000,
-            );
-        } else {
-            let _ = crate::live_hw::run_cmd_capture_timeout(
-                "/usr/sbin/sqm-npu-ctl",
-                &["app-limit", "del", &target, "any"],
-                3000,
-            );
+        if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
+            let target = format!("app:{aid}");
+            let (code, _, stderr) =
+                if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
+                    let up_s = up_kbps.to_string();
+                    let dn_s = dn_kbps.to_string();
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/sqm-npu-ctl",
+                        &["app-limit", "set", &target, "any", &up_s, &dn_s, label],
+                        3000,
+                    )?
+                } else {
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/sqm-npu-ctl",
+                        &["app-limit", "del", &target, "any"],
+                        3000,
+                    )?
+                };
+            exit_code = code;
+            if code != 0 {
+                return Err(format!(
+                    "sqm-npu-ctl app-limit ({target}) exited {code}: {}",
+                    stderr.trim()
+                ));
+            }
         }
     }
     if action != "ignore" {
         spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
     }
-    Ok(())
+    Ok(exit_code)
 }
 
 pub fn handle_traffic_apps_override(
@@ -2721,15 +3722,25 @@ pub fn handle_traffic_apps_override(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
-    let app_id = req
+    let raw_app_id = req
         .query_param("app_id")
         .map(|s| s.to_string())
-        .or_else(|| extract_json_string(body, "app_id"))
+        .or_else(|| extract_json_str_flex(body, "app_id"))
+        .or_else(|| extract_json_string(body, "app_name"))
         .unwrap_or_default();
-    let app_id = clean_tsv_cell(&app_id);
-    if app_id.is_empty() || !is_valid_uci_value(&app_id) {
+    let raw_app_id = clean_tsv_cell(&raw_app_id);
+    if raw_app_id.is_empty() || !is_valid_uci_value(&raw_app_id) {
         return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing or invalid app_id", request_id);
     }
+    let resolved = resolve_oaf_app_id(None, &raw_app_id);
+    let numeric_aid = resolved.as_ref().map(|(id, _)| *id);
+    let app_id = numeric_aid
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| raw_app_id.clone());
+    let display_name = extract_json_string(body, "app_name")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| resolved.as_ref().map(|(_, n)| n.clone()))
+        .unwrap_or_else(|| raw_app_id.clone());
     let action = if is_delete {
         "clear".to_string()
     } else {
@@ -2746,8 +3757,12 @@ pub fn handle_traffic_apps_override(
             request_id,
         );
     }
-    let up = extract_json_u64_flex(body, "upload_bit_s").unwrap_or(0);
-    let dn = extract_json_u64_flex(body, "download_bit_s").unwrap_or(0);
+    let up = extract_json_u64_flex(body, "upload_bit_s")
+        .or_else(|| extract_json_u64_flex(body, "up_kbps").map(|k| k.saturating_mul(1000)))
+        .unwrap_or(0);
+    let dn = extract_json_u64_flex(body, "download_bit_s")
+        .or_else(|| extract_json_u64_flex(body, "down_kbps").map(|k| k.saturating_mul(1000)))
+        .unwrap_or(0);
     let reason = clean_tsv_cell(
         &extract_json_string(body, "reason")
             .unwrap_or_else(|| "operator_false_positive_override".to_string()),
@@ -2759,7 +3774,10 @@ pub fn handle_traffic_apps_override(
 
     let path = tx_state_dir.join("app_overrides.tsv");
     let mut rows = load_tsv_rows(&path);
-    rows.retain(|r| r.first().map(|s| s.as_str()) != Some(app_id.as_str()));
+    rows.retain(|r| {
+        let first = r.first().map(|s| s.as_str());
+        first != Some(app_id.as_str()) && first != Some(raw_app_id.as_str())
+    });
     if action != "clear" {
         rows.push(vec![
             app_id.clone(),
@@ -2775,13 +3793,25 @@ pub fn handle_traffic_apps_override(
     }
 
     let mut applied_live = false;
+    let mut exit_code = 0i32;
     if is_live_openwrt_host(tx_state_dir) {
-        if let Err(e) = apply_live_traffic_app_override(&app_id, &action, up, dn, &reason, &queue) {
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        match apply_live_traffic_app_override(
+            &app_id,
+            numeric_aid,
+            &display_name,
+            &action,
+            up,
+            dn,
+            &reason,
+            &queue,
+        ) {
+            Ok(rc) => {
+                exit_code = rc;
+                let _ = fs::remove_file(&path);
+                applied_live = true;
+            }
+            Err(e) => return HttpResponse::error_json(502, "SQM_APP_LIMIT_ERROR", &e, request_id),
         }
-        // Keep `/etc/config/sqm-npu` as single persistent ground truth on live hardware
-        let _ = fs::remove_file(&path);
-        applied_live = true;
     }
 
     let receipt = build_write_receipt(
@@ -2792,7 +3822,7 @@ pub fn handle_traffic_apps_override(
             HwProgrammed::NotApplicable
         },
         if applied_live {
-            format!("app override {app_id} -> {action} committed to UCI sqm-npu and applied")
+            format!("app override {app_id} -> {action} committed to UCI sqm-npu and applied (exit={exit_code})")
         } else {
             format!("app override {app_id} -> {action} persisted (Issue #25 false-positive guard)")
         },
@@ -2801,10 +3831,17 @@ pub fn handle_traffic_apps_override(
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("app_id", &app_id);
+    if let Some(aid) = numeric_aid {
+        w.kv_u64("resolved_app_id", aid as u64);
+    } else {
+        w.kv_null("resolved_app_id");
+    }
+    w.kv_str("app_name", &display_name);
     w.kv_str("action", &action);
     w.kv_str("queue", &queue);
     w.kv_bool("ignored", action == "ignore");
     w.kv_bool("applied_live", applied_live);
+    w.kv_i64("exit_code", exit_code as i64);
     w.kv_u64("override_count", rows.len() as u64);
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -4488,29 +5525,30 @@ pub fn handle_wan_interfaces_get(
             .and_then(|v| v.parse::<u64>().ok())
             .or_else(|| ubus_st.and_then(|u| u.metric));
         let weight = sec.opt("weight").and_then(|v| v.parse::<u64>().ok());
-        let mut dns_servers: Vec<String> = Vec::new();
+        let mut config_dns: Vec<String> = Vec::new();
         if let Some(dl) = sec.lists.get("dns") {
             for item in dl {
                 for tok in item.split_ascii_whitespace() {
-                    if !tok.is_empty() && !dns_servers.iter().any(|d| d == tok) {
-                        dns_servers.push(tok.to_string());
+                    if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
+                        config_dns.push(tok.to_string());
                     }
                 }
             }
         }
         if let Some(dopt) = sec.opt("dns") {
             for tok in dopt.split_ascii_whitespace() {
-                if !tok.is_empty() && !dns_servers.iter().any(|d| d == tok) {
-                    dns_servers.push(tok.to_string());
+                if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
+                    config_dns.push(tok.to_string());
                 }
             }
         }
-        if dns_servers.is_empty() {
-            if let Some(u) = ubus_st {
-                dns_servers = u.dns_servers.clone();
-            }
-        }
-        let dns_joined = dns_servers.join(" ");
+        let runtime_dns: Vec<String> = ubus_st.map(|u| u.dns_servers.clone()).unwrap_or_default();
+        let dns_servers: Vec<String> = if !config_dns.is_empty() {
+            config_dns.clone()
+        } else {
+            runtime_dns.clone()
+        };
+        let dns_joined = config_dns.join(" ");
 
         w.begin_obj();
         w.kv_str("name", &sec.name);
@@ -4587,6 +5625,16 @@ pub fn handle_wan_interfaces_get(
         w.kv_bool("auto", sec.opt_bool("auto", true));
         w.kv_bool("disabled", sec.opt_bool("disabled", false));
         w.kv_str("dns", &dns_joined);
+        w.key_arr("config_dns");
+        for d in &config_dns {
+            w.val_str(d);
+        }
+        w.end_arr();
+        w.key_arr("runtime_dns");
+        for d in &runtime_dns {
+            w.val_str(d);
+        }
+        w.end_arr();
         w.key_arr("dns_servers");
         for d in &dns_servers {
             w.val_str(d);
@@ -5183,6 +6231,28 @@ pub(crate) fn execute_wan_redial(
     HttpResponse::json(200, w.into_string())
 }
 
+/// Token-boundary match so `?interface=wan` matches `'wan'` / `pppoe-wan` / `wan:` without matching `wan2` or `wan6`.
+fn log_line_matches_iface(lc_line: &str, iface_lc: &str) -> bool {
+    let bytes = lc_line.as_bytes();
+    let needle = iface_lc.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = lc_line[start..].find(iface_lc) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let prev_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 /// `GET /api/wan/dial-log` — return filtered, credential-redacted PPPoE/netifd/DHCP dial log lines.
 pub fn handle_wan_dial_log(
     req: &HttpRequest,
@@ -5196,6 +6266,7 @@ pub fn handle_wan_dial_log(
         .clamp(1, 200);
     let iface_filter = req
         .query_param("interface")
+        .or_else(|| req.query_param("name"))
         .filter(|s| is_valid_uci_section(s))
         .map(|s| s.to_ascii_lowercase());
 
@@ -5243,7 +6314,7 @@ pub fn handle_wan_dial_log(
             continue;
         }
         if let Some(ref iface) = iface_filter {
-            if !lc.contains(iface.as_str()) {
+            if !log_line_matches_iface(&lc, iface.as_str()) {
                 continue;
             }
         }
@@ -5642,6 +6713,14 @@ pub fn handle_wan_interfaces_set(
             }
             let ports_opt = extract_json_string_array(body, "ports");
             if let Some(ref ports) = ports_opt {
+                if name == "br-lan" && ports.is_empty() {
+                    return HttpResponse::error_json(
+                        409,
+                        "BR_LAN_EMPTY_PORTS",
+                        "拒绝将 br-lan 桥接端口清空（空 ports 会导致全部 LAN 管理口失联）",
+                        request_id,
+                    );
+                }
                 for p in ports {
                     if !is_valid_netdev_name(p) {
                         return HttpResponse::error_json(
@@ -5653,6 +6732,7 @@ pub fn handle_wan_interfaces_set(
                     }
                 }
             }
+            let mtu_clear = json_key_is_explicit_clear(body, "mtu");
             let mtu_opt = extract_json_u64_flex(body, "mtu");
             if let Some(m) = mtu_opt {
                 if !(576..=9000).contains(&m) {
@@ -5723,6 +6803,8 @@ pub fn handle_wan_interfaces_set(
                 }
                 if let Some(m) = mtu_opt {
                     let _ = run_uci_set_kv(&format!("network.{sec_ref}.mtu"), &m.to_string());
+                } else if mtu_clear {
+                    let _ = run_uci_quiet(&["delete", &format!("network.{sec_ref}.mtu")]);
                 }
                 if let Some(ref mac) = mac_opt {
                     let trimmed = mac.trim();
@@ -5939,6 +7021,22 @@ pub fn handle_wan_interfaces_set(
                     );
                 }
             }
+            if proto == "pppoe" {
+                let empty_user = match username_opt.as_deref() {
+                    Some(u) => u.trim().is_empty(),
+                    None => action == "create",
+                };
+                if empty_user {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "PPPoE 拨号用户名不能为空",
+                        request_id,
+                    );
+                }
+            }
+            let confirm_zone_change = extract_json_bool(body, "confirm_zone_change").unwrap_or(false);
+            let custom_dns_flag = extract_json_bool(body, "custom_dns").unwrap_or(false);
             if let Some(ref z) = zone_opt {
                 if !z.is_empty() && !is_valid_uci_section(z) {
                     return HttpResponse::error_json(
@@ -5947,6 +7045,20 @@ pub fn handle_wan_interfaces_set(
                         "invalid firewall zone name",
                         request_id,
                     );
+                }
+                let current_zone = if live {
+                    let (zmap, _) = parse_firewall_zone_map(None);
+                    zmap.get(&name).cloned()
+                } else {
+                    None
+                };
+                if let Err(msg) = validate_interface_zone_transition(
+                    &name,
+                    current_zone.as_deref(),
+                    (!z.is_empty()).then_some(z.as_str()),
+                    confirm_zone_change,
+                ) {
+                    return HttpResponse::error_json(409, "ZONE_ESCALATION_BLOCKED", &msg, request_id);
                 }
             }
             if let Some(ref dns_list) = dns_opt {
@@ -6089,11 +7201,39 @@ pub fn handle_wan_interfaces_set(
                         if v { "1" } else { "0" },
                     );
                 }
+                let mut skip_runtime_dns_freeze = false;
+                if let Some(ref dns_list) = dns_opt {
+                    if matches!(proto.as_str(), "dhcp" | "dhcpv6" | "pppoe")
+                        && peerdns_opt != Some(false)
+                        && !custom_dns_flag
+                        && !dns_list.is_empty()
+                    {
+                        let cur_net = parse_uci_file(Path::new("/etc/config/network"));
+                        let has_existing_uci_dns = cur_net
+                            .iter()
+                            .find(|s| s.stype == "interface" && s.name == name)
+                            .is_some_and(|s| {
+                                s.lists.get("dns").is_some_and(|l| !l.is_empty())
+                                    || s.opt("dns").is_some_and(|d| !d.trim().is_empty())
+                            });
+                        if !has_existing_uci_dns {
+                            if let Some(ubus_st) = fetch_live_ubus_interface_status(&name) {
+                                if !ubus_st.dns_servers.is_empty()
+                                    && dns_list == &ubus_st.dns_servers
+                                {
+                                    skip_runtime_dns_freeze = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(v) = peerdns_opt {
-                    let _ = run_uci_set_kv(
-                        &format!("network.{name}.peerdns"),
-                        if v { "1" } else { "0" },
-                    );
+                    if !(skip_runtime_dns_freeze && !v) {
+                        let _ = run_uci_set_kv(
+                            &format!("network.{name}.peerdns"),
+                            if v { "1" } else { "0" },
+                        );
+                    }
                 }
                 if let Some(v) = defaultroute_opt {
                     let _ = run_uci_set_kv(
@@ -6102,9 +7242,11 @@ pub fn handle_wan_interfaces_set(
                     );
                 }
                 if let Some(ref dns_list) = dns_opt {
-                    let _ = run_uci_quiet(&["delete", &format!("network.{name}.dns")]);
-                    for d in dns_list {
-                        let _ = run_uci(&["add_list", &format!("network.{name}.dns={d}")]);
+                    if !skip_runtime_dns_freeze {
+                        let _ = run_uci_quiet(&["delete", &format!("network.{name}.dns")]);
+                        for d in dns_list {
+                            let _ = run_uci(&["add_list", &format!("network.{name}.dns={d}")]);
+                        }
                     }
                 }
                 if let Err(e) = run_uci(&["commit", "network"]) {
@@ -6151,6 +7293,46 @@ pub fn handle_wan_interfaces_set(
             request_id,
         ),
     }
+}
+
+/// Prevent implicitly escalating a non-LAN / guest / WAN / IoT / DMZ interface into the trusted `lan`
+/// firewall zone when the user is only editing parameters like MTU.
+fn validate_interface_zone_transition(
+    iface_name: &str,
+    current_zone: Option<&str>,
+    requested_zone: Option<&str>,
+    confirm_zone_change: bool,
+) -> Result<(), String> {
+    if requested_zone != Some("lan") || iface_name == "lan" || confirm_zone_change {
+        return Ok(());
+    }
+    if let Some(cz) = current_zone {
+        if cz != "lan" {
+            return Err(format!(
+                "拒绝隐式将接口 '{iface_name}' 从防火墙区域 '{cz}' 提升到受信任区域 'lan'（如需修改请显式传 confirm_zone_change=true）"
+            ));
+        }
+        return Ok(());
+    }
+    let lc = iface_name.to_ascii_lowercase();
+    let is_untrusted_name = lc.starts_with("wan")
+        || lc.starts_with("guest")
+        || lc.starts_with("iot")
+        || lc.starts_with("dmz")
+        || lc.starts_with("iptv")
+        || lc.starts_with("modem")
+        || lc.starts_with("vpn")
+        || lc.starts_with("wg")
+        || lc.starts_with("wwan")
+        || lc.contains("guest")
+        || lc.contains("iot")
+        || lc.contains("dmz");
+    if is_untrusted_name {
+        return Err(format!(
+            "拒绝将非内网接口 '{iface_name}' 隐式划入受信任区域 'lan'（如需修改请显式传 confirm_zone_change=true）"
+        ));
+    }
+    Ok(())
 }
 
 pub fn handle_wan_ipv6(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
@@ -6230,6 +7412,41 @@ fn derive_iptv_laa_mac(sysroot: Option<&Path>, board: &BoardCapabilities, vlan_i
     )
 }
 
+fn discover_iptv_lan_ports(sysroot: Option<&Path>, net_uci: &[UciSection]) -> Vec<String> {
+    let mut ports = Vec::new();
+    let is_wired_lan = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with("phy")
+            && !p.starts_with("wl")
+            && !p.starts_with("ra")
+            && !p.starts_with("zte-mld")
+            && !p.starts_with("fttr")
+    };
+    if let Some(br) = net_uci
+        .iter()
+        .find(|s| s.stype == "device" && s.opt("name") == Some("br-lan"))
+    {
+        for p in device_section_ports(br) {
+            if is_wired_lan(&p) && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    if ports.is_empty() {
+        for p in read_brif_ports(sysroot, "br-lan") {
+            if is_wired_lan(&p) && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    if ports.is_empty() {
+        for p in ["lan1", "lan2", "lan3", "lan4"] {
+            ports.push(p.to_string());
+        }
+    }
+    ports
+}
+
 pub fn handle_wan_iptv_get(
     sysroot: Option<&Path>,
     tx_state_dir: &Path,
@@ -6242,21 +7459,36 @@ pub fn handle_wan_iptv_get(
     let net_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/network"));
     let net_iptv = net_uci
         .iter()
-        .find(|s| s.stype == "interface" && s.name == "iptv");
-    let msd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-msd"));
-    let omc_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-omcproxy"));
+        .find(|s| s.stype == "interface" && (s.name == "iptv_wan" || s.name == "iptv"));
+    // Real UCI package names are `zte_msd` and `zte_omcproxy` (fallback to legacy hyphenated names if present)
+    let mut msd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_msd"));
+    if msd_uci.is_empty() {
+        msd_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-msd"));
+    }
+    let mut omc_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_omcproxy"));
+    if omc_uci.is_empty() {
+        omc_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte-iptv-omcproxy"));
+    }
     let persisted = load_tsv_map(&tx_state_dir.join("iptv_preset.tsv"));
-    let sec = uci.first();
+    let sec = uci.iter().find(|s| s.name == "main").or_else(|| uci.first());
 
     let enabled = persisted
         .get("enabled")
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| sec.map(|s| s.opt_bool("enabled", false)).unwrap_or(false));
+    let auth_type_uci = sec
+        .and_then(|s| s.opt("auth_type"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     let preset = persisted
         .get("preset")
         .cloned()
         .or_else(|| {
-            sec.and_then(|s| s.opt("mode").or_else(|| s.opt("preset")).map(|v| v.to_string()))
+            if auth_type_uci == "pppoe" {
+                Some("pppoe_auth".to_string())
+            } else {
+                sec.and_then(|s| s.opt("mode").or_else(|| s.opt("preset")).map(|v| v.to_string()))
+            }
         })
         .unwrap_or_else(|| "ipoe_bridge".to_string());
     let vlan_id = persisted
@@ -6287,7 +7519,9 @@ pub fn handle_wan_iptv_get(
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| {
             msd_uci
-                .first()
+                .iter()
+                .find(|s| s.name == "main")
+                .or_else(|| msd_uci.first())
                 .map(|s| s.opt_bool("enabled", false))
                 .or_else(|| sec.map(|s| s.opt_bool("msd_enabled", false)))
                 .unwrap_or(false)
@@ -6297,28 +7531,67 @@ pub fn handle_wan_iptv_get(
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| {
             omc_uci
-                .first()
+                .iter()
+                .find(|s| s.name == "main")
+                .or_else(|| omc_uci.first())
                 .map(|s| s.opt_bool("enabled", false))
                 .or_else(|| sec.map(|s| s.opt_bool("omcproxy_enabled", false)))
                 .unwrap_or(false)
         });
+    let lan_ports: Vec<String> = match persisted.get("lan_ports") {
+        Some(v) if v == "__CLEARED__" => Vec::new(),
+        Some(v) => v
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => {
+            let mut list = Vec::new();
+            if let Some(s) = sec {
+                if let Some(ls) = s.lists.get("lan_ports") {
+                    for p in ls {
+                        for tok in p.split_ascii_whitespace() {
+                            if !tok.is_empty() && !list.iter().any(|x| x == tok) {
+                                list.push(tok.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(opt_p) = s.opt("lan_ports") {
+                    for tok in opt_p.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                        if !tok.is_empty() && !list.iter().any(|x| x == tok) {
+                            list.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+            list
+        }
+    };
+    let available_lan_ports = discover_iptv_lan_ports(sysroot, &net_uci);
     let pppoe_enabled = persisted
         .get("pppoe_enabled")
         .map(|v| v == "true" || v == "1")
         .unwrap_or_else(|| {
-            sec.and_then(|s| s.opt("pppoe_enabled").map(|v| v == "1" || v == "true"))
-                .unwrap_or_else(|| {
-                    preset == "pppoe_auth"
-                        || net_iptv.is_some_and(|n| {
-                            n.opt("proto") == Some("pppoe") && !n.opt_bool("disabled", false)
-                        })
-                })
+            if auth_type_uci == "pppoe" {
+                true
+            } else if auth_type_uci == "ipoe" {
+                false
+            } else {
+                sec.and_then(|s| s.opt("pppoe_enabled").map(|v| v == "1" || v == "true"))
+                    .unwrap_or_else(|| {
+                        preset == "pppoe_auth"
+                            || net_iptv.is_some_and(|n| {
+                                n.opt("proto") == Some("pppoe") && !n.opt_bool("disabled", false)
+                            })
+                    })
+            }
         });
     let pppoe_username = match persisted.get("pppoe_username") {
         Some(v) if v == "__CLEARED__" => String::new(),
         Some(v) => v.clone(),
         None => sec
-            .and_then(|s| s.opt("pppoe_username"))
+            .and_then(|s| s.opt("pppoe_user").or_else(|| s.opt("pppoe_username")))
             .or_else(|| net_iptv.and_then(|n| n.opt("username")))
             .unwrap_or("")
             .to_string(),
@@ -6327,7 +7600,7 @@ pub fn handle_wan_iptv_get(
         Some("1" | "true") => true,
         Some("0" | "false") => false,
         _ => sec
-            .and_then(|s| s.opt("pppoe_password"))
+            .and_then(|s| s.opt("pppoe_pass").or_else(|| s.opt("pppoe_password")))
             .or_else(|| net_iptv.and_then(|n| n.opt("password")))
             .is_some_and(|v| !v.is_empty()),
     };
@@ -6336,7 +7609,7 @@ pub fn handle_wan_iptv_get(
         Some(v) if v == "__CLEARED__" => String::new(),
         Some(v) => v.clone(),
         None => sec
-            .and_then(|s| s.opt("laa_mac"))
+            .and_then(|s| s.opt("macaddr").or_else(|| s.opt("laa_mac")))
             .or_else(|| net_iptv.and_then(|n| n.opt("macaddr")))
             .unwrap_or("")
             .to_string(),
@@ -6352,13 +7625,13 @@ pub fn handle_wan_iptv_get(
 
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty() || !persisted.is_empty(),
+        !uci.is_empty() || !persisted.is_empty() || !msd_uci.is_empty() || !omc_uci.is_empty(),
         if l2_mcast_offload {
             HwProgrammed::True
         } else {
             HwProgrammed::NotApplicable
         },
-        "IPTV / L2 multicast hardware offload preset",
+        "IPTV / L2 multicast hardware offload preset (zte_iptv + zte_msd + zte_omcproxy)",
     );
 
     let mut w = JsonWriter::with_capacity(1536);
@@ -6367,11 +7640,22 @@ pub fn handle_wan_iptv_get(
     w.kv_bool("enabled", enabled);
     w.kv_str("preset", &preset);
     w.kv_str("mode", &preset);
+    w.kv_str("auth_type", if pppoe_enabled { "pppoe" } else { "ipoe" });
     w.key_arr("available_presets");
     w.val_str("ipoe_bridge");
     w.val_str("ipoe_route");
     w.val_str("ipoe_wan_only");
     w.val_str("pppoe_auth");
+    w.end_arr();
+    w.key_arr("lan_ports");
+    for p in &lan_ports {
+        w.val_str(p);
+    }
+    w.end_arr();
+    w.key_arr("available_lan_ports");
+    for p in &available_lan_ports {
+        w.val_str(p);
+    }
     w.end_arr();
     w.kv_u64("vlan_id", vlan_id);
     w.kv_u64("mcast_vlan", mcast_vlan);
@@ -6410,17 +7694,41 @@ pub fn handle_wan_iptv_set(
         .or_else(|| extract_json_bool(body, "bridge_igmp_snooping"));
     let msd_opt = extract_json_bool(body, "msd_enabled");
     let omc_opt = extract_json_bool(body, "omcproxy_enabled");
+    let lan_ports_opt: Option<Vec<String>> = extract_json_string_array(body, "lan_ports")
+        .or_else(|| {
+            extract_json_string(body, "lan_port").map(|s| {
+                s.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+        });
     let pppoe_en_opt = extract_json_bool(body, "pppoe_enabled").or_else(|| {
         preset_opt
             .as_deref()
             .map(|p| p == "pppoe_auth")
     });
-    let pppoe_user_opt = extract_json_string(body, "pppoe_username");
-    let pppoe_pass_opt = extract_json_string(body, "pppoe_password");
+    let pppoe_user_opt = extract_json_string(body, "pppoe_username")
+        .or_else(|| extract_json_string(body, "pppoe_user"));
+    let pppoe_pass_opt = extract_json_string(body, "pppoe_password")
+        .or_else(|| extract_json_string(body, "pppoe_pass"));
     let clear_pppoe_pass = extract_json_bool(body, "clear_pppoe_password").unwrap_or(false);
-    let laa_mac_opt = extract_json_string(body, "laa_mac");
+    let laa_mac_opt = extract_json_string(body, "laa_mac")
+        .or_else(|| extract_json_string(body, "macaddr"));
     let auto_laa_mac = extract_json_bool(body, "auto_laa_mac").unwrap_or(false);
 
+    if let Some(ref ports) = lan_ports_opt {
+        for p in ports {
+            if !is_valid_netdev_name(p) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("invalid IPTV lan_ports entry: {p}"),
+                    request_id,
+                );
+            }
+        }
+    }
     if let Some(ref preset) = preset_opt {
         if !matches!(
             preset.as_str(),
@@ -6434,6 +7742,23 @@ pub fn handle_wan_iptv_set(
             );
         }
         map.insert("preset".to_string(), preset.clone());
+    }
+    let effective_enabled = enabled_opt
+        .unwrap_or_else(|| map.get("enabled").is_some_and(|v| v == "true" || v == "1"));
+    let effective_preset = preset_opt
+        .as_deref()
+        .or_else(|| map.get("preset").map(String::as_str))
+        .unwrap_or("ipoe_bridge");
+    if effective_enabled
+        && effective_preset == "ipoe_bridge"
+        && lan_ports_opt.as_ref().is_some_and(|p| p.is_empty())
+    {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "IPoE 桥接模式至少需要选择一个 IPTV 专口 (lan_ports)，否则 zte-iptv-ctl 将自动禁用",
+            request_id,
+        );
     }
     if let Some(en) = enabled_opt {
         map.insert("enabled".to_string(), if en { "true" } else { "false" }.to_string());
@@ -6458,6 +7783,16 @@ pub fn handle_wan_iptv_set(
     }
     if let Some(v) = omc_opt {
         map.insert("omcproxy_enabled".to_string(), if v { "true" } else { "false" }.to_string());
+    }
+    if let Some(ref ports) = lan_ports_opt {
+        map.insert(
+            "lan_ports".to_string(),
+            if ports.is_empty() {
+                "__CLEARED__".to_string()
+            } else {
+                ports.join(" ")
+            },
+        );
     }
     if let Some(ref u) = pppoe_user_opt {
         if !is_valid_uci_value(u) {
@@ -6557,7 +7892,14 @@ pub fn handle_wan_iptv_set(
             let _ = run_uci_set_kv(&format!("{pkg}.main.enabled"), if en { "1" } else { "0" });
         }
         if let Some(ref preset) = preset_opt {
-            let _ = run_uci_set_kv(&format!("{pkg}.main.mode"), preset);
+            // zte-iptv-ctl ONLY accepts mode in {ipoe_wan_only, ipoe_route, ipoe_bridge};
+            // authenticated IPTV PPPoE uses auth_type='pppoe' on zte_iptv.main instead of conflicting network.iptv!
+            let uci_mode = if preset == "pppoe_auth" {
+                "ipoe_wan_only"
+            } else {
+                preset.as_str()
+            };
+            let _ = run_uci_set_kv(&format!("{pkg}.main.mode"), uci_mode);
         }
         if let Some(v) = vlan_opt {
             let _ = run_uci_set_kv(&format!("{pkg}.main.vlan_id"), &v.to_string());
@@ -6575,110 +7917,100 @@ pub fn handle_wan_iptv_set(
                 if v { "1" } else { "0" },
             );
         }
-        if let Some(v) = pppoe_en_opt {
+        if let Some(ref ports) = lan_ports_opt {
+            let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.lan_ports")]);
+            for p in ports {
+                let _ = run_uci(&["add_list", &format!("{pkg}.main.lan_ports={p}")]);
+            }
+        }
+        // Route authenticated IPTV PPPoE through real `zte_iptv` options (`auth_type`, `pppoe_user`,
+        // `pppoe_pass`, `macaddr`, `pppoe_auto_mac`) managed by `zte-iptv-ctl` — NEVER write conflicting `network.iptv`!
+        if pppoe_en_opt.is_some() || preset_opt.is_some() {
             let _ = run_uci_set_kv(
-                &format!("{pkg}.main.pppoe_enabled"),
-                if v { "1" } else { "0" },
+                &format!("{pkg}.main.auth_type"),
+                if effective_pppoe { "pppoe" } else { "ipoe" },
             );
         }
         if let Some(ref u) = pppoe_user_opt {
             let t = u.trim();
             if t.is_empty() {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_user")]);
                 let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_username")]);
             } else {
-                let _ = run_uci_set_kv(&format!("{pkg}.main.pppoe_username"), t);
+                let _ = run_uci_set_kv(&format!("{pkg}.main.pppoe_user"), t);
             }
         }
         if clear_pppoe_pass {
+            let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_pass")]);
             let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_password")]);
         } else if let Some(ref pw) = pppoe_pass_opt {
             if !pw.is_empty() {
-                let _ = run_uci_set_kv(&format!("{pkg}.main.pppoe_password"), pw);
+                let _ = run_uci_set_kv(&format!("{pkg}.main.pppoe_pass"), pw);
             }
         }
         if let Some(ref m) = resolved_laa_mac {
             if m.is_empty() {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.macaddr")]);
                 let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.laa_mac")]);
+                let _ = run_uci_set_kv(&format!("{pkg}.main.pppoe_auto_mac"), "0");
             } else {
-                let _ = run_uci_set_kv(&format!("{pkg}.main.laa_mac"), m);
+                let _ = run_uci_set_kv(&format!("{pkg}.main.macaddr"), m);
+                let _ = run_uci_set_kv(
+                    &format!("{pkg}.main.pppoe_auto_mac"),
+                    if auto_laa_mac { "1" } else { "0" },
+                );
             }
         }
         if let Err(e) = run_uci(&["commit", pkg]) {
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
 
-        // Sync OpenWrt `/etc/config/network` `interface 'iptv'` for authenticated IPTV PPPoE
-        if pppoe_en_opt.is_some()
-            || pppoe_user_opt.is_some()
-            || pppoe_pass_opt.is_some()
-            || clear_pppoe_pass
-            || resolved_laa_mac.is_some()
-        {
-            if effective_pppoe {
-                let iptv_dev = if effective_vlan > 0 {
-                    format!("pon.{effective_vlan}")
-                } else {
-                    "pon".to_string()
-                };
-                let _ = run_uci_set_kv("network.iptv", "interface");
-                let _ = run_uci_set_kv("network.iptv.proto", "pppoe");
-                let _ = run_uci_set_kv("network.iptv.device", &iptv_dev);
-                let _ = run_uci_set_kv("network.iptv.auto", "1");
-                let _ = run_uci_set_kv("network.iptv.disabled", "0");
-                let _ = run_uci_set_kv("network.iptv.defaultroute", "0");
-                let _ = run_uci_set_kv("network.iptv.peerdns", "0");
-                if let Some(ref u) = pppoe_user_opt {
-                    let t = u.trim();
-                    if t.is_empty() {
-                        let _ = run_uci_quiet(&["delete", "network.iptv.username"]);
-                    } else {
-                        let _ = run_uci_set_kv("network.iptv.username", t);
-                    }
-                }
-                if clear_pppoe_pass {
-                    let _ = run_uci_quiet(&["delete", "network.iptv.password"]);
-                } else if let Some(ref pw) = pppoe_pass_opt {
-                    if !pw.is_empty() {
-                        let _ = run_uci_set_kv("network.iptv.password", pw);
-                    }
-                }
-                if let Some(ref m) = resolved_laa_mac {
-                    if !m.is_empty() {
-                        let _ = run_uci_set_kv("network.iptv.macaddr", m);
-                    }
-                }
-                if run_uci(&["commit", "network"]).is_ok() {
-                    crate::live_hw::invalidate_live_caches_for_pkg("network");
-                    spawn_detached("/etc/init.d/network", &["reload"]);
-                }
-            } else if run_uci_quiet(&["get", "network.iptv"]) {
-                let _ = run_uci_set_kv("network.iptv.auto", "0");
-                let _ = run_uci_set_kv("network.iptv.disabled", "1");
-                if run_uci(&["commit", "network"]).is_ok() {
-                    crate::live_hw::invalidate_live_caches_for_pkg("network");
-                    spawn_detached("/etc/init.d/network", &["reload"]);
-                }
+        // Disable legacy conflicting `network.iptv` section if present so `zte-iptv-ctl` owns IPTV cleanly
+        if run_uci_quiet(&["get", "network.iptv"]) {
+            let _ = run_uci_set_kv("network.iptv.auto", "0");
+            let _ = run_uci_set_kv("network.iptv.disabled", "1");
+            if run_uci(&["commit", "network"]).is_ok() {
+                crate::live_hw::invalidate_live_caches_for_pkg("network");
             }
         }
 
+        // Real UCI configs: `zte_msd` and `zte_omcproxy` (init scripts: `zte-iptv-msd`, `zte-iptv-omcproxy`)
         if let Some(msd) = msd_opt {
-            if Path::new("/etc/config/zte-iptv-msd").exists() {
-                let _ = run_uci_set_kv("zte-iptv-msd.main.enabled", if msd { "1" } else { "0" });
-                let _ = run_uci(&["commit", "zte-iptv-msd"]);
+            let msd_pkg = if Path::new("/etc/config/zte_msd").exists()
+                || !Path::new("/etc/config/zte-iptv-msd").exists()
+            {
+                "zte_msd"
+            } else {
+                "zte-iptv-msd"
+            };
+            let _ = run_uci_set_kv(&format!("{msd_pkg}.main"), "msd");
+            let _ = run_uci_set_kv(&format!("{msd_pkg}.main.enabled"), if msd { "1" } else { "0" });
+            let _ = run_uci(&["commit", msd_pkg]);
+            if Path::new("/etc/init.d/zte-iptv-msd").exists() {
                 spawn_detached("/etc/init.d/zte-iptv-msd", &["reload"]);
             }
         }
         if let Some(omc) = omc_opt {
-            if Path::new("/etc/config/zte-iptv-omcproxy").exists() {
-                let _ = run_uci_set_kv(
-                    "zte-iptv-omcproxy.main.enabled",
-                    if omc { "1" } else { "0" },
-                );
-                let _ = run_uci(&["commit", "zte-iptv-omcproxy"]);
+            let omc_pkg = if Path::new("/etc/config/zte_omcproxy").exists()
+                || !Path::new("/etc/config/zte-iptv-omcproxy").exists()
+            {
+                "zte_omcproxy"
+            } else {
+                "zte-iptv-omcproxy"
+            };
+            let _ = run_uci_set_kv(&format!("{omc_pkg}.main"), "proxy");
+            let _ = run_uci_set_kv(&format!("{omc_pkg}.main.enabled"), if omc { "1" } else { "0" });
+            let _ = run_uci(&["commit", omc_pkg]);
+            if Path::new("/etc/init.d/zte-iptv-omcproxy").exists() {
                 spawn_detached("/etc/init.d/zte-iptv-omcproxy", &["reload"]);
             }
         }
-        spawn_detached("/etc/init.d/zte-iptv", &["reload"]);
+
+        if Path::new("/usr/sbin/zte-iptv-ctl").exists() {
+            spawn_detached("/usr/sbin/zte-iptv-ctl", &["apply"]);
+        } else {
+            spawn_detached("/etc/init.d/zte-iptv", &["reload"]);
+        }
         let _ = fs::remove_file(&path);
         applied_live = true;
     }
@@ -6691,6 +8023,15 @@ pub fn handle_wan_iptv_set(
     let out_has_pw = map
         .get("has_pppoe_password")
         .is_some_and(|v| v == "1" || v == "true");
+    let out_lan_ports: Vec<&str> = map
+        .get("lan_ports")
+        .filter(|v| v.as_str() != "__CLEARED__")
+        .map(|v| {
+            v.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let receipt = build_write_receipt(
         board,
         if enabled_opt == Some(true) || map.get("enabled").map(|v| v == "true").unwrap_or(false) {
@@ -6699,7 +8040,7 @@ pub fn handle_wan_iptv_set(
             HwProgrammed::NotApplicable
         },
         if applied_live {
-            "IPTV multicast preset committed to UCI zte_iptv and service reloaded"
+            "IPTV multicast preset committed to UCI zte_iptv/zte_msd/zte_omcproxy and applied"
         } else {
             "IPTV multicast preset persisted"
         },
@@ -6711,6 +8052,11 @@ pub fn handle_wan_iptv_set(
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
     w.kv_str("preset", map.get("preset").map(|s| s.as_str()).unwrap_or("ipoe_bridge"));
+    w.key_arr("lan_ports");
+    for p in &out_lan_ports {
+        w.val_str(p);
+    }
+    w.end_arr();
     w.kv_bool("pppoe_enabled", effective_pppoe);
     w.kv_bool("has_pppoe_password", out_has_pw);
     w.kv_str("laa_mac", out_laa);
@@ -6985,6 +8331,105 @@ fn apply_live_wireless_mru(enabled: bool) -> Result<Option<String>, String> {
     }
 }
 
+fn match_live_band<'a>(
+    live_bands: &'a [crate::live_hw::LiveWifiBand],
+    band_opt: Option<&str>,
+    idx: usize,
+) -> Option<&'a crate::live_hw::LiveWifiBand> {
+    if let Some(band) = band_opt {
+        let bl = band.to_ascii_lowercase();
+        let want_2g = bl == "2g" || bl == "2.4g" || bl.contains("2.4");
+        let want_5g = bl == "5g" || bl.contains('5');
+        if let Some(found) = live_bands.iter().find(|lb| {
+            (want_2g && lb.channel >= 1 && lb.channel <= 14) || (want_5g && lb.channel >= 36)
+        }) {
+            return Some(found);
+        }
+    }
+    live_bands.get(idx)
+}
+
+/// P0 MT7993 `channel="auto"` kill fix & channel/htmode/country validator:
+/// NEVER allow writing `option channel 'auto'` to UCI; resolve `"auto"` / `""` / `"0"` to a
+/// safe fixed non-DFS channel (`6` for 2.4G, `36` for 5G@160MHz, `149` for 5G@<=80MHz), and
+/// validate channel/bandwidth legality (rejecting 160MHz on ch>=149, 40/80/160MHz on ch165, US/TW ch12/13).
+pub(crate) fn resolve_and_validate_radio_channel(
+    band: &str,
+    htmode: &str,
+    country: &str,
+    raw_channel: &str,
+) -> Result<String, String> {
+    let bl = band.trim().to_ascii_lowercase();
+    let is_2g = bl == "2g" || bl == "2.4g" || bl.contains("2.4");
+    let is_5g = !is_2g && (bl == "5g" || bl.contains('5'));
+    let ht_up = htmode.trim().to_ascii_uppercase();
+    let is_160 = ht_up.ends_with("160");
+    let is_20 = ht_up.ends_with("20");
+    let cc = country.trim().to_ascii_uppercase();
+    let t = raw_channel.trim();
+
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0" {
+        if is_2g {
+            return Ok("6".to_string());
+        }
+        if is_160 {
+            return Ok("36".to_string());
+        }
+        return Ok("149".to_string());
+    }
+
+    let ch = t
+        .parse::<u32>()
+        .map_err(|_| format!("无效无线信道 '{t}'（MT7993 不支持非法或非数字信道）"))?;
+
+    if is_2g {
+        if !(1..=13).contains(&ch) {
+            return Err(format!("2.4G 频段信道必须在 1–13 之间，收到 {ch}"));
+        }
+        if matches!(cc.as_str(), "US" | "TW") && ch > 11 {
+            return Err(format!(
+                "当前国家码 {cc} 不支持 2.4G 信道 {ch}，请改用 1–11 信道"
+            ));
+        }
+        return Ok(ch.to_string());
+    }
+
+    if is_5g {
+        const VALID_5G: &[u32] = &[
+            36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136,
+            140, 144, 149, 153, 157, 161, 165,
+        ];
+        if !VALID_5G.contains(&ch) {
+            return Err(format!("5G 频段不支持信道 {ch}"));
+        }
+        if ch == 165 && !is_20 && !ht_up.is_empty() {
+            return Err(
+                "5G 信道 165 仅支持 20MHz 频宽，不能搭配 40/80/160MHz（请改用 36/44/149 等信道）"
+                    .to_string(),
+            );
+        }
+        if is_160 && (ch >= 149 || (132..=144).contains(&ch)) {
+            return Err(format!(
+                "5G 160MHz 频宽不支持信道 {ch}（无连续 160MHz 频谱），请改用 36–64 信道或降为 80MHz"
+            ));
+        }
+        return Ok(ch.to_string());
+    }
+
+    Ok(ch.to_string())
+}
+
+fn infer_radio_band_from_name<'a>(radio_name: &str, band_opt: Option<&'a str>) -> &'a str {
+    if let Some(b) = band_opt.filter(|s| !s.trim().is_empty()) {
+        return b;
+    }
+    if radio_name.ends_with('0') || radio_name.contains("2g") {
+        "2g"
+    } else {
+        "5g"
+    }
+}
+
 pub fn handle_wireless_radios_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -7032,7 +8477,7 @@ pub fn handle_wireless_radios_get(
             matched_iface.copied(),
             &discovered_aps,
         );
-        let live_band = live_bands.get(idx);
+        let live_band = match_live_band(&live_bands, r.opt("band"), idx);
         let (ifname, mut ap_enabled, mut ready_state) =
             probe_hostapd_candidates(sysroot, &cands, disabled);
         if !disabled && !ap_enabled {
@@ -7270,15 +8715,23 @@ fn resolve_live_wifi_iface_ref(
 ) -> Option<String> {
     let uci = parse_uci_file(Path::new("/etc/config/wireless"));
     if let Some(req_name) = name_opt.filter(|s| !s.is_empty()) {
+        // First pass: exact canonical UCI reference (`@wifi-iface[N]` or named section)
         for (idx, sec) in uci.iter().enumerate() {
             if sec.stype != "wifi-iface" {
                 continue;
             }
             let uci_ref = canonical_uci_ref(&uci, idx);
-            if sec.name == req_name
-                || uci_ref == req_name
-                || sec.opt("ifname") == Some(req_name)
-            {
+            if uci_ref == req_name {
+                return Some(uci_ref);
+            }
+        }
+        // Second pass: named section or ifname match
+        for (idx, sec) in uci.iter().enumerate() {
+            if sec.stype != "wifi-iface" {
+                continue;
+            }
+            let uci_ref = canonical_uci_ref(&uci, idx);
+            if sec.name == req_name || sec.opt("ifname") == Some(req_name) {
                 return Some(uci_ref);
             }
         }
@@ -7296,73 +8749,361 @@ fn resolve_live_wifi_iface_ref(
     None
 }
 
+fn is_mlo_active_in_uci(uci: &[UciSection]) -> bool {
+    uci.iter().any(|s| {
+        s.stype == "wifi-iface"
+            && !s.opt_bool("disabled", false)
+            && (s.opt_bool("mlo", false)
+                || s.opt("mld").is_some_and(|m| !m.is_empty())
+                || s.lists.get("device").is_some_and(|l| l.len() > 1))
+    })
+}
+
+fn section_is_mlo_iface(sec: &UciSection) -> bool {
+    sec.opt_bool("mlo", false)
+        || sec.opt("mld").is_some_and(|m| !m.is_empty())
+        || sec.lists.get("device").is_some_and(|l| l.len() > 1)
+}
+
+/// P0 MLO enable/disable helper:
+/// - Before `zte-wifi7 set-mlo 1`, ALWAYS delete stale illegal `ieee80211v` on AP sections
+///   (migrating `ieee80211v='1'` -> `bss_transition='1'`) and pin any `auto`/missing radio channels.
+/// - If `disable_80211r: true` (or `force_disable_80211r: true`), clear `ieee80211r='0'` on affected
+///   wifi-iface sections and `zte_roam` before invoking `zte-wifi7 set-mlo 1`.
+fn apply_live_set_mlo(body: &str) -> Result<bool, String> {
+    let en = extract_json_bool(body, "mlo")
+        .or_else(|| extract_json_bool(body, "enabled"))
+        .unwrap_or(false);
+    let disable_11r = extract_json_bool(body, "disable_80211r")
+        .or_else(|| extract_json_bool(body, "force_disable_80211r"))
+        .unwrap_or(false);
+
+    if en {
+        let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+        let mut w_changed = false;
+        for (idx, sec) in w_uci.iter().enumerate() {
+            if sec.stype == "wifi-device" {
+                let raw_ch = sec.opt("channel").unwrap_or("auto");
+                if raw_ch.trim().is_empty()
+                    || raw_ch.eq_ignore_ascii_case("auto")
+                    || raw_ch.trim() == "0"
+                {
+                    let band = infer_radio_band_from_name(&sec.name, sec.opt("band"));
+                    let ht = sec.opt("htmode").unwrap_or(if band == "2g" { "EHT40" } else { "EHT160" });
+                    let cc = sec.opt("country").unwrap_or("CN");
+                    let safe_ch = resolve_and_validate_radio_channel(band, ht, cc, raw_ch)?;
+                    let uref = canonical_uci_ref(&w_uci, idx);
+                    run_uci_set_kv(&format!("wireless.{uref}.channel"), &safe_ch)?;
+                    w_changed = true;
+                }
+            } else if sec.stype == "wifi-iface" && sec.opt("mode").unwrap_or("ap") == "ap" {
+                let uref = canonical_uci_ref(&w_uci, idx);
+                if let Some(v11) = sec.opt("ieee80211v") {
+                    if v11 == "1" || v11.eq_ignore_ascii_case("true") {
+                        let _ = run_uci_set_kv(&format!("wireless.{uref}.bss_transition"), "1");
+                    }
+                    let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.ieee80211v")]);
+                    w_changed = true;
+                }
+                if disable_11r && sec.opt_bool("ieee80211r", false) {
+                    run_uci_set_kv(&format!("wireless.{uref}.ieee80211r"), "0")?;
+                    w_changed = true;
+                }
+            }
+        }
+        if w_changed {
+            run_uci(&["commit", "wireless"])?;
+        }
+        if disable_11r {
+            if Path::new("/etc/config/zte_roam").exists() {
+                let _ = run_uci_set_kv("zte_roam.global.ieee80211r", "0");
+                let _ = run_uci_quiet(&["delete", "zte_roam.global.ieee80211v"]);
+                let _ = run_uci(&["commit", "zte_roam"]);
+            }
+            if Path::new("/etc/config/zmesh").exists() {
+                let _ = run_uci_set_kv("zmesh.global.roam_11r", "0");
+                let _ = run_uci(&["commit", "zmesh"]);
+            }
+        }
+    }
+
+    spawn_detached("/usr/sbin/zte-wifi7", &["set-mlo", if en { "1" } else { "0" }]);
+    Ok(true)
+}
+
+#[derive(Clone, Debug)]
+struct ParsedRadioPatch {
+    name: String,
+    channel: Option<String>,
+    htmode: Option<String>,
+    txpower: Option<String>,
+    country: Option<String>,
+    disabled: Option<bool>,
+}
+
+/// Extract & strictly validate single or dual-radio payloads (including `save_mlo_unified` / `radios: {...}` / `radios: [...]`).
+fn parse_and_validate_radio_patches(
+    body: &str,
+    existing_uci: Option<&[UciSection]>,
+) -> Result<Vec<ParsedRadioPatch>, String> {
+    let global_country = extract_json_string(body, "country")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
+
+    let mut raw_entries: Vec<(String, &str)> = Vec::new();
+    if let Some(robj) = find_json_object_body(body, "radios") {
+        for (k, v) in split_json_object_entries(robj) {
+            raw_entries.push((k, v));
+        }
+    } else if let Some(rarr) = find_json_array_body(body, "radios") {
+        for obj in split_json_array_objects(rarr) {
+            let rname = extract_json_string(obj, "name")
+                .or_else(|| extract_json_string(obj, "device"))
+                .unwrap_or_default();
+            raw_entries.push((rname, obj));
+        }
+    } else {
+        let rname = extract_json_string(body, "name")
+            .or_else(|| extract_json_string(body, "device"))
+            .unwrap_or_default();
+        if !rname.is_empty() {
+            raw_entries.push((rname, body));
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for (rname, obj) in raw_entries {
+        if !is_valid_uci_section(&rname) {
+            return Err(format!("invalid radio section name: '{rname}'"));
+        }
+        let uci_sec = existing_uci.and_then(|u| {
+            u.iter()
+                .find(|s| s.stype == "wifi-device" && s.name == rname)
+        });
+        let band_str = extract_json_string(obj, "band")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| uci_sec.and_then(|s| s.opt("band").map(str::to_string)))
+            .unwrap_or_else(|| infer_radio_band_from_name(&rname, None).to_string());
+        let htmode_opt = extract_json_string(obj, "htmode").filter(|s| !s.is_empty());
+        if let Some(ref ht) = htmode_opt {
+            if !is_valid_uci_section(ht) {
+                return Err(format!("invalid htmode '{ht}' for {rname}"));
+            }
+        }
+        let eff_htmode = htmode_opt
+            .as_deref()
+            .or_else(|| uci_sec.and_then(|s| s.opt("htmode")))
+            .unwrap_or(if band_str.contains('2') { "EHT40" } else { "EHT80" });
+        let country_opt = extract_json_string(obj, "country")
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
+            .or_else(|| global_country.clone());
+        let eff_country = country_opt
+            .as_deref()
+            .or_else(|| uci_sec.and_then(|s| s.opt("country")))
+            .unwrap_or("CN");
+
+        // Resolve & validate channel if channel OR htmode OR country changed; NEVER allow "auto"!
+        let ch_in = extract_json_str_flex(obj, "channel");
+        let resolved_ch = if let Some(ref raw_ch) = ch_in {
+            Some(resolve_and_validate_radio_channel(
+                &band_str,
+                eff_htmode,
+                eff_country,
+                raw_ch,
+            )?)
+        } else if htmode_opt.is_some() || country_opt.is_some() {
+            if let Some(cur_ch) = uci_sec.and_then(|s| s.opt("channel")) {
+                Some(resolve_and_validate_radio_channel(
+                    &band_str,
+                    eff_htmode,
+                    eff_country,
+                    cur_ch,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let txpower = extract_json_str_flex(obj, "txpower").map(|p| p.trim().to_string());
+        if let Some(ref p) = txpower {
+            if !p.is_empty() && !p.eq_ignore_ascii_case("auto") && !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid txpower '{p}' for {rname}"));
+            }
+        }
+        let disabled = extract_json_bool(obj, "disabled")
+            .or_else(|| extract_json_bool(obj, "enabled").map(|en| !en));
+
+        out.push(ParsedRadioPatch {
+            name: rname,
+            channel: resolved_ch,
+            htmode: htmode_opt,
+            txpower,
+            country: country_opt,
+            disabled,
+        });
+    }
+    Ok(out)
+}
+
 fn apply_live_wireless_radios(body: &str) -> Result<bool, String> {
     let action = extract_json_string(body, "action").unwrap_or_default();
     if action == "set_mlo" {
-        let en = extract_json_bool(body, "mlo")
-            .or_else(|| extract_json_bool(body, "enabled"))
-            .unwrap_or(false);
-        spawn_detached("/usr/sbin/zte-wifi7", &["set-mlo", if en { "1" } else { "0" }]);
-        return Ok(true);
+        return apply_live_set_mlo(body);
     }
     if action == "reload" {
         spawn_full_wifi_restart();
         return Ok(true);
     }
-    let radio = extract_json_string(body, "name")
-        .or_else(|| extract_json_string(body, "device"))
-        .unwrap_or_default();
-    if radio.is_empty() {
+
+    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+    let patches = parse_and_validate_radio_patches(body, Some(&w_uci))?;
+    let is_unified = action == "save_mlo_unified"
+        || action == "save_all"
+        || find_json_object_body(body, "radios").is_some()
+        || find_json_array_body(body, "radios").is_some();
+
+    if patches.is_empty() && !is_unified {
         spawn_full_wifi_restart();
         return Ok(true);
     }
-    if !is_valid_uci_section(&radio) {
-        return Err("invalid radio section name".to_string());
-    }
-    if let Some(ch) = extract_json_str_flex(body, "channel") {
-        if !ch.is_empty() && is_valid_uci_value(&ch) {
-            run_uci_set_kv(&format!("wireless.{radio}.channel"), ch.trim())?;
+
+    // Apply all radio patches in ONE atomic UCI transaction
+    for p in &patches {
+        if let Some(ref ch) = p.channel {
+            run_uci_set_kv(&format!("wireless.{}.channel", p.name), ch)?;
+        }
+        if let Some(ref ht) = p.htmode {
+            run_uci_set_kv(&format!("wireless.{}.htmode", p.name), ht)?;
+        }
+        if let Some(ref pwr) = p.txpower {
+            if pwr.is_empty() || pwr.eq_ignore_ascii_case("auto") {
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{}.txpower", p.name)]);
+            } else {
+                run_uci_set_kv(&format!("wireless.{}.txpower", p.name), pwr)?;
+            }
+        }
+        if let Some(ref cc) = p.country {
+            run_uci_set_kv(&format!("wireless.{}.country", p.name), cc)?;
+        }
+        if let Some(dis) = p.disabled {
+            run_uci_set_kv(
+                &format!("wireless.{}.disabled", p.name),
+                if dis { "1" } else { "0" },
+            )?;
         }
     }
-    if let Some(ht) = extract_json_string(body, "htmode") {
-        if !ht.is_empty() && is_valid_uci_section(&ht) {
-            run_uci_set_kv(&format!("wireless.{radio}.htmode"), &ht)?;
+
+    // If unified MLO payload also carries SSID / key / hidden / encryption, update primary MLO/AP iface in the SAME commit!
+    let unified_ssid = is_unified.then(|| extract_json_string(body, "ssid")).flatten();
+    let unified_key = is_unified.then(|| extract_json_string(body, "key")).flatten();
+    let unified_hidden = is_unified.then(|| extract_json_bool(body, "hidden")).flatten();
+    let unified_enc = is_unified
+        .then(|| extract_json_string(body, "encryption"))
+        .flatten();
+    if unified_ssid.is_some()
+        || unified_key.is_some()
+        || unified_hidden.is_some()
+        || unified_enc.is_some()
+    {
+        let target_ifaces: Vec<(String, bool, bool)> = {
+            let mlo_targets: Vec<(String, bool, bool)> = w_uci
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.stype == "wifi-iface"
+                        && s.opt("mode").unwrap_or("ap") == "ap"
+                        && section_is_mlo_iface(s)
+                })
+                .map(|(i, s)| {
+                    (
+                        canonical_uci_ref(&w_uci, i),
+                        true,
+                        s.opt("key").is_some_and(|k| !k.is_empty()),
+                    )
+                })
+                .collect();
+            if !mlo_targets.is_empty() {
+                mlo_targets
+            } else {
+                w_uci
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.stype == "wifi-iface"
+                            && s.opt("mode").unwrap_or("ap") == "ap"
+                            && !s.opt_bool("disabled", false)
+                    })
+                    .take(2)
+                    .map(|(i, s)| {
+                        (
+                            canonical_uci_ref(&w_uci, i),
+                            false,
+                            s.opt("key").is_some_and(|k| !k.is_empty()),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        for (uref, is_mlo, has_existing_key) in &target_ifaces {
+            if let Some(ref enc) = unified_enc {
+                if *is_mlo && enc != "sae" {
+                    return Err(
+                        "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，不支持 sae-mixed/WPA2"
+                            .to_string(),
+                    );
+                }
+                if enc != "none"
+                    && enc != "owe"
+                    && !has_existing_key
+                    && unified_key.as_deref().map(str::is_empty).unwrap_or(true)
+                {
+                    return Err("启用加密时必须填写至少 8 位 Wi-Fi 密码".to_string());
+                }
+                if matches!(
+                    enc.as_str(),
+                    "sae" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
+                ) {
+                    run_uci_set_kv(&format!("wireless.{uref}.encryption"), enc)?;
+                }
+            }
+            if let Some(ref s) = unified_ssid {
+                if !s.trim().is_empty() && is_valid_uci_value(s) {
+                    run_uci_set_kv(&format!("wireless.{uref}.ssid"), s)?;
+                }
+            }
+            if let Some(ref k) = unified_key {
+                if !k.is_empty() {
+                    if k.len() < 8 || !is_valid_uci_value(k) {
+                        return Err("Wi-Fi 密码长度至少为 8 位且不能包含控制字符".to_string());
+                    }
+                    run_uci_set_kv(&format!("wireless.{uref}.key"), k)?;
+                }
+            }
+            if let Some(hid) = unified_hidden {
+                run_uci_set_kv(
+                    &format!("wireless.{uref}.hidden"),
+                    if hid { "1" } else { "0" },
+                )?;
+            }
         }
     }
-    if let Some(pwr) = extract_json_str_flex(body, "txpower") {
-        let t = pwr.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
-            let _ = run_uci_quiet(&["delete", &format!("wireless.{radio}.txpower")]);
-        } else if t.bytes().all(|b| b.is_ascii_digit()) {
-            run_uci_set_kv(&format!("wireless.{radio}.txpower"), t)?;
-        }
-    }
-    if let Some(country) = extract_json_string(body, "country") {
-        let c = country.trim().to_ascii_uppercase();
-        if c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()) {
-            run_uci_set_kv(&format!("wireless.{radio}.country"), &c)?;
-        }
-    }
-    let disabled_opt = extract_json_bool(body, "disabled")
-        .or_else(|| extract_json_bool(body, "enabled").map(|en| !en));
-    if let Some(dis) = disabled_opt {
-        run_uci_set_kv(
-            &format!("wireless.{radio}.disabled"),
-            if dis { "1" } else { "0" },
-        )?;
-    }
+
     run_uci(&["commit", "wireless"])?;
+    if is_unified {
+        if let Some(mru_en) = extract_json_bool(body, "mru") {
+            let _ = apply_live_wireless_mru(mru_en);
+        }
+    }
     spawn_full_wifi_restart();
     Ok(true)
 }
 
 fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
     if action == "set_mlo" {
-        let en = extract_json_bool(body, "mlo")
-            .or_else(|| extract_json_bool(body, "enabled"))
-            .unwrap_or(false);
-        spawn_detached("/usr/sbin/zte-wifi7", &["set-mlo", if en { "1" } else { "0" }]);
-        return Ok(true);
+        return apply_live_set_mlo(body);
     }
 
     let name_opt = extract_json_string(body, "uci_section")
@@ -7379,6 +9120,7 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
         return Ok(true);
     }
 
+    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
     let sec_ref = if action == "create" {
         let custom = name_opt
             .as_deref()
@@ -7395,6 +9137,48 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
         resolve_live_wifi_iface_ref(name_opt.as_deref(), ssid_opt.as_deref())
             .ok_or_else(|| "target wifi-iface not found".to_string())?
     };
+
+    let existing_sec = if action != "create" {
+        w_uci
+            .iter()
+            .enumerate()
+            .find(|(idx, _)| canonical_uci_ref(&w_uci, *idx) == sec_ref)
+            .map(|(_, s)| s)
+    } else {
+        None
+    };
+    let existing_is_mlo = existing_sec.is_some_and(section_is_mlo_iface);
+    let has_existing_key = existing_sec
+        .and_then(|s| s.opt("key"))
+        .is_some_and(|k| !k.is_empty());
+    let req_mlo = extract_json_bool(body, "mlo").unwrap_or(existing_is_mlo);
+
+    let enc_opt = extract_json_string(body, "encryption");
+    let key_opt = extract_json_string(body, "key");
+    let eff_enc = enc_opt
+        .as_deref()
+        .or_else(|| existing_sec.and_then(|s| s.opt("encryption")))
+        .unwrap_or(if req_mlo { "sae" } else { "sae-mixed" });
+
+    // P0 MLO encryption guard: MLO requires pure WPA3-SAE (`sae`), NEVER `sae-mixed`/WPA2!
+    if req_mlo && matches!(eff_enc, "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp") {
+        return Err(
+            "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，禁止写入 sae-mixed/WPA2".to_string(),
+        );
+    }
+
+    // P0 Empty password guard when enabling/switching to encryption without an existing key
+    if !matches!(eff_enc, "none" | "owe") {
+        let provided_nonempty = key_opt.as_deref().is_some_and(|k| !k.is_empty());
+        if !has_existing_key && !provided_nonempty {
+            return Err("当前无线网络尚未设置密码，开启加密前请填写至少 8 位 Wi-Fi 密码".to_string());
+        }
+        if let Some(ref k) = key_opt {
+            if !k.is_empty() && (k.len() < 8 || !is_valid_uci_value(k)) {
+                return Err("Wi-Fi 密码长度至少为 8 位且不能包含控制字符".to_string());
+            }
+        }
+    }
 
     if action == "create" {
         run_uci_set_kv(&format!("wireless.{sec_ref}.mode"), "ap")?;
@@ -7428,7 +9212,6 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
             run_uci_set_kv(&format!("wireless.{sec_ref}.ssid"), ssid)?;
         }
     }
-    let enc_opt = extract_json_string(body, "encryption");
     if let Some(ref enc) = enc_opt {
         if matches!(
             enc.as_str(),
@@ -7440,11 +9223,14 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
             }
         }
     } else if action == "create" {
-        run_uci_set_kv(&format!("wireless.{sec_ref}.encryption"), "sae-mixed")?;
+        run_uci_set_kv(
+            &format!("wireless.{sec_ref}.encryption"),
+            if req_mlo { "sae" } else { "sae-mixed" },
+        )?;
     }
-    if let Some(key) = extract_json_string(body, "key") {
-        if !key.is_empty() && is_valid_uci_value(&key) && enc_opt.as_deref() != Some("none") {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.key"), &key)?;
+    if let Some(ref key) = key_opt {
+        if !key.is_empty() && is_valid_uci_value(key) && enc_opt.as_deref() != Some("none") {
+            run_uci_set_kv(&format!("wireless.{sec_ref}.key"), key)?;
         }
     }
     if let Some(net) = extract_json_string(body, "network") {
@@ -7468,7 +9254,9 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
             if iso { "1" } else { "0" },
         )?;
     }
-    if let Some(dis) = extract_json_bool(body, "disabled") {
+    let disabled_opt = extract_json_bool(body, "disabled")
+        .or_else(|| extract_json_bool(body, "enabled").map(|en| !en));
+    if let Some(dis) = disabled_opt {
         run_uci_set_kv(
             &format!("wireless.{sec_ref}.disabled"),
             if dis { "1" } else { "0" },
@@ -7480,13 +9268,9 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
             if mlo { "1" } else { "0" },
         )?;
     }
-    if let Some(mld) = extract_json_string(body, "mld") {
-        let t = mld.trim();
-        if t.is_empty() {
-            let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.mld")]);
-        } else if is_valid_netdev_name(t) {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.mld"), t)?;
-        }
+    // NEVER write spurious `option mld` on OpenWrt 25.12 mt7996e (only clean up stale `mld` if present on MLO edit)
+    if existing_is_mlo && existing_sec.and_then(|s| s.opt("mld")).is_some() {
+        let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.mld")]);
     }
 
     run_uci(&["commit", "wireless"])?;
@@ -7495,11 +9279,18 @@ fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, String> {
 }
 
 fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
+    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+    let mlo_active = is_mlo_active_in_uci(&w_uci);
+
     let en_opt = extract_json_bool(body, "enabled");
-    let r_opt = extract_json_bool(body, "ieee80211r");
+    let r_opt = extract_json_bool(body, "ieee80211r")
+        .or_else(|| mlo_active.then_some(false));
     let k_opt = extract_json_bool(body, "ieee80211k");
-    let v_opt = extract_json_bool(body, "ieee80211v");
-    let rssi_opt = extract_json_i64_flex(body, "roam_rssi_threshold");
+    let bss_opt = extract_json_bool(body, "bss_transition")
+        .or_else(|| extract_json_bool(body, "ieee80211v"));
+    let rssi_5g_opt = extract_json_i64_flex(body, "roam_rssi_5g")
+        .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"));
+    let rssi_2g_opt = extract_json_i64_flex(body, "roam_rssi_2g");
     let prof_opt = extract_json_string(body, "profile");
 
     let _ = run_uci_set_kv("zte_roam.global", "roam");
@@ -7512,15 +9303,22 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
     if let Some(v) = k_opt {
         let _ = run_uci_set_kv("zte_roam.global.ieee80211k", if v { "1" } else { "0" });
     }
-    if let Some(v) = v_opt {
-        let _ = run_uci_set_kv("zte_roam.global.ieee80211v", if v { "1" } else { "0" });
+    if let Some(v) = bss_opt {
+        let _ = run_uci_set_kv("zte_roam.global.bss_transition", if v { "1" } else { "0" });
     }
-    if let Some(rssi) = rssi_opt {
+    // Always clean up any legacy illegal `ieee80211v` key in `zte_roam`
+    let _ = run_uci_quiet(&["delete", "zte_roam.global.ieee80211v"]);
+    if let Some(rssi) = rssi_5g_opt {
         let clamped = rssi.clamp(-95, -40);
+        let _ = run_uci_set_kv("zte_roam.global.roam_rssi_5g", &clamped.to_string());
         let _ = run_uci_set_kv("zte_roam.global.roam_rssi_threshold", &clamped.to_string());
     }
+    if let Some(rssi2) = rssi_2g_opt {
+        let clamped = rssi2.clamp(-95, -40);
+        let _ = run_uci_set_kv("zte_roam.global.roam_rssi_2g", &clamped.to_string());
+    }
     if let Some(ref p) = prof_opt {
-        if is_valid_uci_section(p) {
+        if matches!(p.as_str(), "aggressive" | "balanced" | "conservative") {
             let _ = run_uci_set_kv("zte_roam.global.profile", p);
         }
     }
@@ -7533,15 +9331,17 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
         if let Some(v) = k_opt {
             let _ = run_uci_set_kv("zmesh.global.roam_11k", if v { "1" } else { "0" });
         }
-        if let Some(v) = v_opt {
+        if let Some(v) = bss_opt {
             let _ = run_uci_set_kv("zmesh.global.roam_11v", if v { "1" } else { "0" });
         }
-        if let Some(rssi) = rssi_opt {
+        if let Some(rssi) = rssi_5g_opt {
             let clamped = rssi.clamp(-95, -40);
             let _ = run_uci_set_kv("zmesh.global.roam_rssi_threshold", &clamped.to_string());
         }
         let _ = run_uci(&["commit", "zmesh"]);
-        if Path::new("/etc/init.d/zmeshd").exists() {
+        if Path::new("/etc/init.d/zmeshd").exists()
+            && crate::zmesh::is_zmeshd_active_engine()
+        {
             spawn_detached("/etc/init.d/zmeshd", &["reload"]);
         }
     }
@@ -7553,10 +9353,10 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
         if let Some(v) = k_opt {
             let _ = run_uci_set_kv("zte_mesh.global.ieee80211k", if v { "1" } else { "0" });
         }
-        if let Some(v) = v_opt {
-            let _ = run_uci_set_kv("zte_mesh.global.ieee80211v", if v { "1" } else { "0" });
+        if let Some(v) = bss_opt {
+            let _ = run_uci_set_kv("zte_mesh.global.bss_transition", if v { "1" } else { "0" });
         }
-        if let Some(rssi) = rssi_opt {
+        if let Some(rssi) = rssi_5g_opt {
             let clamped = rssi.clamp(-95, -40);
             let _ = run_uci_set_kv("zte_mesh.global.rssi_steer_threshold", &clamped.to_string());
         }
@@ -7566,40 +9366,42 @@ fn apply_live_wireless_roaming(body: &str) -> Result<bool, String> {
         }
     }
 
-    if r_opt.is_some() || k_opt.is_some() || v_opt.is_some() {
-        let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
-        let mut w_changed = false;
-        for (idx, sec) in w_uci.iter().enumerate() {
-            if sec.stype != "wifi-iface" || sec.opt("mode").unwrap_or("ap") != "ap" {
-                continue;
-            }
-            let uref = canonical_uci_ref(&w_uci, idx);
-            if let Some(v) = r_opt {
-                let _ = run_uci_set_kv(
-                    &format!("wireless.{uref}.ieee80211r"),
-                    if v { "1" } else { "0" },
-                );
-                w_changed = true;
-            }
-            if let Some(v) = k_opt {
-                let _ = run_uci_set_kv(
-                    &format!("wireless.{uref}.ieee80211k"),
-                    if v { "1" } else { "0" },
-                );
-                w_changed = true;
-            }
-            if let Some(v) = v_opt {
-                let _ = run_uci_set_kv(
-                    &format!("wireless.{uref}.ieee80211v"),
-                    if v { "1" } else { "0" },
-                );
-                w_changed = true;
-            }
+    // Write valid OpenWrt hostapd options (`bss_transition`, NEVER illegal `ieee80211v`) and purge stale `ieee80211v`!
+    let mut w_changed = false;
+    for (idx, sec) in w_uci.iter().enumerate() {
+        if sec.stype != "wifi-iface" || sec.opt("mode").unwrap_or("ap") != "ap" {
+            continue;
         }
-        if w_changed {
-            let _ = run_uci(&["commit", "wireless"]);
-            spawn_full_wifi_restart();
+        let uref = canonical_uci_ref(&w_uci, idx);
+        if sec.opt("ieee80211v").is_some() {
+            let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.ieee80211v")]);
+            w_changed = true;
         }
+        if let Some(v) = r_opt {
+            let _ = run_uci_set_kv(
+                &format!("wireless.{uref}.ieee80211r"),
+                if v { "1" } else { "0" },
+            );
+            w_changed = true;
+        }
+        if let Some(v) = k_opt {
+            let _ = run_uci_set_kv(
+                &format!("wireless.{uref}.ieee80211k"),
+                if v { "1" } else { "0" },
+            );
+            w_changed = true;
+        }
+        if let Some(v) = bss_opt {
+            let _ = run_uci_set_kv(
+                &format!("wireless.{uref}.bss_transition"),
+                if v { "1" } else { "0" },
+            );
+            w_changed = true;
+        }
+    }
+    if w_changed {
+        let _ = run_uci(&["commit", "wireless"]);
+        spawn_full_wifi_restart();
     }
 
     if Path::new("/etc/init.d/usteer").exists() {
@@ -7688,6 +9490,41 @@ pub fn handle_wireless_state_post(
         return HttpResponse::json(200, w.into_string());
     }
 
+    // Validate radio channels & atomic MLO unified payloads BEFORE staging TSV/UCI
+    let mut validated_radio_patches: Vec<ParsedRadioPatch> = Vec::new();
+    if domain == "radios" && !matches!(action.as_str(), "set_mlo" | "reload") {
+        let existing_uci = is_live_openwrt_host(tx_state_dir)
+            .then(|| parse_uci_file(Path::new("/etc/config/wireless")));
+        match parse_and_validate_radio_patches(body, existing_uci.as_deref()) {
+            Ok(patches) => validated_radio_patches = patches,
+            Err(msg) => {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+            }
+        }
+        if matches!(action.as_str(), "save_mlo_unified" | "save_all") {
+            if let Some(ref enc) = extract_json_string(body, "encryption") {
+                if matches!(enc.as_str(), "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp") {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，不支持 sae-mixed/WPA2",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref k) = extract_json_string(body, "key") {
+                if !k.is_empty() && (k.len() < 8 || !is_valid_uci_value(k)) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "Wi-Fi 密码长度至少为 8 位且不能包含控制字符",
+                        request_id,
+                    );
+                }
+            }
+        }
+    }
+
     if domain == "ssids" {
         if !matches!(
             action.as_str(),
@@ -7709,6 +9546,49 @@ pub fn handle_wireless_state_post(
                     "missing or invalid ssid for create",
                     request_id,
                 );
+            }
+        }
+        if matches!(action.as_str(), "create" | "save") {
+            let enc_opt = extract_json_string(body, "encryption");
+            let key_opt = extract_json_string(body, "key");
+            let mlo_flag = extract_json_bool(body, "mlo").unwrap_or(false);
+            if mlo_flag {
+                if let Some(ref enc) = enc_opt {
+                    if matches!(enc.as_str(), "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp") {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "Wi-Fi 7 MLO 网络必须使用 WPA3-SAE (sae) 加密，禁止写入 sae-mixed/WPA2",
+                            request_id,
+                        );
+                    }
+                }
+            }
+            let has_existing_key = extract_json_bool(body, "has_existing_key")
+                .or_else(|| extract_json_bool(body, "has_key"))
+                .unwrap_or(action != "create");
+            if let Some(ref enc) = enc_opt {
+                if !matches!(enc.as_str(), "none" | "owe") {
+                    let key_empty = key_opt.as_deref().map(str::is_empty).unwrap_or(true);
+                    if !has_existing_key && key_empty {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "当前无线网络尚未设置密码，开启加密前请填写至少 8 位 Wi-Fi 密码",
+                            request_id,
+                        );
+                    }
+                }
+            }
+            if let Some(ref k) = key_opt {
+                if !k.is_empty() && (k.len() < 8 || !is_valid_uci_value(k)) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "Wi-Fi 密码长度至少为 8 位且不能包含控制字符",
+                        request_id,
+                    );
+                }
             }
         }
         if action == "delete" {
@@ -7761,18 +9641,19 @@ pub fn handle_wireless_state_post(
         "name",
         "device",
         "band",
-        "channel",
         "htmode",
         "txpower",
         "country",
         "ssid",
         "encryption",
-        "mld",
         "mode",
         "network",
         "role",
         "backhaul",
+        "profile",
         "roam_rssi_threshold",
+        "roam_rssi_5g",
+        "roam_rssi_2g",
         "action",
     ] {
         if let Some(v) = extract_json_str_flex(body, key) {
@@ -7781,16 +9662,32 @@ pub fn handle_wireless_state_post(
             }
         }
     }
+    // Store resolved non-"auto" channels for radios
+    for p in &validated_radio_patches {
+        if let Some(ref ch) = p.channel {
+            map.insert(format!("channel_{}", p.name), ch.clone());
+            if validated_radio_patches.len() == 1 {
+                map.insert("channel".to_string(), ch.clone());
+            }
+        }
+        if let Some(ref ht) = p.htmode {
+            map.insert(format!("htmode_{}", p.name), ht.clone());
+        }
+        if let Some(ref pwr) = p.txpower {
+            map.insert(format!("txpower_{}", p.name), pwr.clone());
+        }
+    }
     for key in [
         "disabled",
         "enabled",
         "mlo",
+        "mru",
         "hidden",
         "isolate",
         "guest",
         "ieee80211r",
         "ieee80211k",
-        "ieee80211v",
+        "bss_transition",
     ] {
         if let Some(v) = extract_json_bool(body, key) {
             map.insert(
@@ -7798,6 +9695,10 @@ pub fn handle_wireless_state_post(
                 if v { "true" } else { "false" }.to_string(),
             );
         }
+    }
+    if let Some(v) = extract_json_bool(body, "ieee80211v") {
+        map.entry("bss_transition".to_string())
+            .or_insert_with(|| if v { "true" } else { "false" }.to_string());
     }
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -7833,6 +9734,18 @@ pub fn handle_wireless_state_post(
     w.kv_str("action", &action);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
+    if !validated_radio_patches.is_empty() {
+        if let Some(first_ch) = validated_radio_patches[0].channel.as_deref() {
+            w.kv_str("resolved_channel", first_ch);
+        }
+        w.key_obj("resolved_channels");
+        for p in &validated_radio_patches {
+            if let Some(ref ch) = p.channel {
+                w.kv_str(&p.name, ch);
+            }
+        }
+        w.end_obj();
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -7847,6 +9760,9 @@ pub fn handle_wireless_roaming_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    let w_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
+    let mlo_active = is_mlo_active_in_uci(&w_uci);
+
     let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_roam"));
     let mut from_zmesh = false;
     if uci.is_empty() {
@@ -7856,57 +9772,69 @@ pub fn handle_wireless_roaming_get(
         uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
         from_zmesh = !uci.is_empty();
     }
-    let sec = uci.first();
-    let receipt = build_read_receipt(
-        board,
-        !uci.is_empty(),
-        HwProgrammed::NotApplicable,
-        "802.11k/v/r roaming & steering configuration",
-    );
-    let mut w = JsonWriter::with_capacity(512);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.kv_bool(
-        "enabled",
-        sec.map(|s| s.opt_bool("enabled", !from_zmesh)).unwrap_or(false),
-    );
-    w.kv_bool(
-        "ieee80211r",
-        sec.map(|s| {
+    let sec = uci.iter().find(|s| s.name == "global").or_else(|| uci.first());
+    let enabled = sec.map(|s| s.opt_bool("enabled", !from_zmesh)).unwrap_or(false);
+    // Default ieee80211r to false when unset (especially critical when Wi-Fi 7 MLO is active!)
+    // while still reporting true honestly if UCI explicitly has ieee80211r='1'.
+    let ieee80211r = sec
+        .map(|s| {
             if from_zmesh {
                 s.opt_bool("roam_11r", false)
             } else {
-                s.opt_bool("ieee80211r", true)
+                s.opt_bool("ieee80211r", false)
             }
         })
-        .unwrap_or(true),
-    );
-    w.kv_bool(
-        "ieee80211k",
-        sec.map(|s| {
+        .unwrap_or(false);
+    let ieee80211k = sec
+        .map(|s| {
             if from_zmesh {
                 s.opt_bool("roam_11k", true)
             } else {
                 s.opt_bool("ieee80211k", true)
             }
         })
-        .unwrap_or(true),
-    );
-    w.kv_bool(
-        "ieee80211v",
-        sec.map(|s| {
+        .unwrap_or(true);
+    let bss_transition = sec
+        .map(|s| {
             if from_zmesh {
                 s.opt_bool("roam_11v", true)
+            } else if s.opt("bss_transition").is_some() {
+                s.opt_bool("bss_transition", true)
             } else {
                 s.opt_bool("ieee80211v", true)
             }
         })
-        .unwrap_or(true),
+        .unwrap_or(true);
+    let profile = sec
+        .and_then(|s| s.opt("profile"))
+        .filter(|p| !p.is_empty())
+        .unwrap_or("balanced");
+    let roam_rssi_5g = sec
+        .and_then(|s| s.opt("roam_rssi_5g").or_else(|| s.opt("roam_rssi_threshold")))
+        .unwrap_or("-72");
+    let roam_rssi_2g = sec
+        .and_then(|s| s.opt("roam_rssi_2g"))
+        .unwrap_or("-78");
+
+    let receipt = build_read_receipt(
+        board,
+        !uci.is_empty(),
+        HwProgrammed::NotApplicable,
+        "802.11k/v/r roaming & steering configuration (zte_roam / usteer)",
     );
-    w.kv_str(
-        "roam_rssi_threshold",
-        sec.and_then(|s| s.opt("roam_rssi_threshold")).unwrap_or("-72"),
-    );
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("enabled", enabled);
+    w.kv_str("profile", profile);
+    w.kv_bool("ieee80211r", ieee80211r);
+    w.kv_bool("ieee80211k", ieee80211k);
+    w.kv_bool("bss_transition", bss_transition);
+    w.kv_bool("ieee80211v", bss_transition);
+    w.kv_str("roam_rssi_threshold", roam_rssi_5g);
+    w.kv_str("roam_rssi_5g", roam_rssi_5g);
+    w.kv_str("roam_rssi_2g", roam_rssi_2g);
+    w.kv_bool("mlo_active", mlo_active);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -7943,7 +9871,7 @@ fn parse_nl80211_survey_metrics(
     use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
 
     const NL80211_CMD_NEW_SURVEY_RESULTS: u8 = 51;
-    const NL80211_ATTR_SURVEY_INFO: u16 = 82;
+    const NL80211_ATTR_SURVEY_INFO: u16 = 84;
     const NL80211_SURVEY_INFO_FREQUENCY: u16 = 1;
     const NL80211_SURVEY_INFO_NOISE: u16 = 2;
     const NL80211_SURVEY_INFO_IN_USE: u16 = 3;
@@ -8249,11 +10177,12 @@ pub fn handle_wireless_spectrum(sysroot: Option<&Path>, board: &BoardCapabilitie
             &discovered_aps,
         );
         let survey = query_radio_survey(sysroot, &cands, band);
-        let live_band = live_bands.get(idx);
+        let live_band = match_live_band(&live_bands, Some(band), idx);
         let active_channel = live_band
             .filter(|lb| lb.channel > 0)
             .map(|lb| lb.channel.to_string())
             .unwrap_or_else(|| r.opt("channel").unwrap_or("auto").to_string());
+        let active_width = live_band.filter(|lb| lb.width_mhz > 0).map(|lb| lb.width_mhz);
         let has_telemetry = survey
             .as_ref()
             .is_some_and(|s| s.noise_dbm.is_some() || s.busy_pct.is_some());
@@ -8266,6 +10195,10 @@ pub fn handle_wireless_spectrum(sysroot: Option<&Path>, board: &BoardCapabilitie
         rw.kv_str("band", band);
         rw.kv_str("channel", &active_channel);
         rw.kv_str("htmode", r.opt("htmode").unwrap_or("EHT80"));
+        match active_width {
+            Some(wm) => rw.kv_u64("active_width_mhz", wm),
+            None => rw.kv_null("active_width_mhz"),
+        }
         if let Some(ifn) = cands.first() {
             rw.kv_str("ifname", ifn);
         }
@@ -9263,7 +11196,7 @@ mod tests {
         put_attr(&mut nested, 4, &1000u64.to_ne_bytes()); // TIME
         put_attr(&mut nested, 5, &250u64.to_ne_bytes()); // TIME_BUSY
         let mut payload = vec![51u8, 1, 0, 0]; // NL80211_CMD_NEW_SURVEY_RESULTS
-        put_attr(&mut payload, 82, &nested); // NL80211_ATTR_SURVEY_INFO
+        put_attr(&mut payload, 84, &nested); // NL80211_ATTR_SURVEY_INFO (uapi nl80211.h = 84)
         let total = (16 + payload.len()) as u32;
         let mut nlmsg = Vec::new();
         nlmsg.extend_from_slice(&total.to_ne_bytes());
@@ -9347,6 +11280,403 @@ mod tests {
         let none_st = crate::live_hw::read_sfp_combo_state(Some(&sys)).unwrap();
         assert!(!none_st.supported);
         assert!(crate::live_hw::write_sfp_combo_mode(Some(&sys), "auto").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_wireless_no_auto_channel_unified_mlo_save_roaming_and_spectrum() {
+        let dir = temp_dir("v420_wifi");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. P0 MT7993 channel="auto" resolution & channel/htmode/country validation
+        assert_eq!(resolve_and_validate_radio_channel("2g", "EHT40", "CN", "auto").unwrap(), "6");
+        assert_eq!(resolve_and_validate_radio_channel("5g", "EHT160", "CN", "auto").unwrap(), "36");
+        assert_eq!(resolve_and_validate_radio_channel("5g", "EHT80", "CN", "auto").unwrap(), "149");
+        assert!(resolve_and_validate_radio_channel("5g", "EHT160", "CN", "149").is_err());
+        assert!(resolve_and_validate_radio_channel("5g", "EHT80", "CN", "165").is_err());
+        assert_eq!(resolve_and_validate_radio_channel("5g", "EHT20", "CN", "165").unwrap(), "165");
+        assert!(resolve_and_validate_radio_channel("2g", "EHT40", "US", "13").is_err());
+
+        // Single radio save with channel="auto" pins safe fixed channel (never writes "auto")
+        let r_auto = handle_wireless_state_post(
+            "radios",
+            &make_req(r#"{"action":"save","name":"radio1","band":"5g","channel":"auto","htmode":"EHT160"}"#),
+            &tx,
+            &board,
+            "w-auto",
+        );
+        assert_eq!(r_auto.status, 200, "{}", resp_body(&r_auto));
+        assert!(resp_body(&r_auto).contains(r#""resolved_channel":"36""#), "{}", resp_body(&r_auto));
+        let r_tsv = fs::read_to_string(tx.join("wireless_radios.tsv")).unwrap();
+        assert!(!r_tsv.contains("\tauto"), "channel='auto' leaked to TSV: {r_tsv}");
+
+        // Reject illegal 5G 160MHz + ch149 combo
+        let r_bad = handle_wireless_state_post(
+            "radios",
+            &make_req(r#"{"action":"save","name":"radio1","band":"5g","channel":"149","htmode":"EHT160"}"#),
+            &tx,
+            &board,
+            "w-bad-ch",
+        );
+        assert_eq!(r_bad.status, 400);
+
+        // 2. P0 Atomic MLO dual-band save (`save_mlo_unified`)
+        let r_uni = handle_wireless_state_post(
+            "radios",
+            &make_req(
+                r#"{"action":"save_mlo_unified","country":"CN","mru":true,"ssid":"Ferro-MLO",
+                    "encryption":"sae","key":"UltraMloPass99","hidden":false,
+                    "radios":{"radio0":{"band":"2g","channel":"auto","htmode":"EHT40","txpower":"20"},
+                              "radio1":{"band":"5g","channel":"auto","htmode":"EHT160","txpower":"23"}}}"#,
+            ),
+            &tx,
+            &board,
+            "w-uni",
+        );
+        assert_eq!(r_uni.status, 200, "{}", resp_body(&r_uni));
+        let uni_b = resp_body(&r_uni);
+        assert!(uni_b.contains(r#""radio0":"6""#), "{uni_b}");
+        assert!(uni_b.contains(r#""radio1":"36""#), "{uni_b}");
+        let uni_tsv = fs::read_to_string(tx.join("wireless_radios.tsv")).unwrap();
+        assert!(!uni_tsv.contains("UltraMloPass99"), "MLO key leaked to TSV!");
+
+        // Reject sae-mixed on MLO unified save & SSID save
+        let r_uni_bad = handle_wireless_state_post(
+            "radios",
+            &make_req(
+                r#"{"action":"save_mlo_unified","encryption":"sae-mixed",
+                    "radios":{"radio0":{"band":"2g","channel":"6"},"radio1":{"band":"5g","channel":"36"}}}"#,
+            ),
+            &tx,
+            &board,
+            "w-uni-bad",
+        );
+        assert_eq!(r_uni_bad.status, 400);
+
+        let s_mlo_bad = handle_wireless_state_post(
+            "ssids",
+            &make_req(r#"{"action":"save","name":"default_mlo","mlo":true,"encryption":"sae-mixed","key":"ValidPass99"}"#),
+            &tx,
+            &board,
+            "s-mlo-bad",
+        );
+        assert_eq!(s_mlo_bad.status, 400);
+
+        // Reject empty password when switching open -> encrypted without existing key
+        let s_empty_pw = handle_wireless_state_post(
+            "ssids",
+            &make_req(r#"{"action":"save","name":"guest_ap","encryption":"sae","has_existing_key":false,"key":""}"#),
+            &tx,
+            &board,
+            "s-empty-pw",
+        );
+        assert_eq!(s_empty_pw.status, 400);
+
+        // 3. P0 Roaming defaults (ieee80211r=false, bss_transition, profile, roam_rssi_5g/2g, mlo_active)
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT40'\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\
+             config wifi-iface 'mld0'\n\tlist device 'radio0'\n\tlist device 'radio1'\n\toption mlo '1'\n\toption ssid 'Ferro-MLO'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/zte_roam"),
+            "config roam 'global'\n\toption enabled '1'\n\toption profile 'aggressive'\n\toption bss_transition '1'\n\toption roam_rssi_5g '-68'\n\toption roam_rssi_2g '-75'\n",
+        )
+        .unwrap();
+        let roam_body = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(roam_body.contains(r#""ieee80211r":false"#), "{roam_body}");
+        assert!(roam_body.contains(r#""bss_transition":true"#), "{roam_body}");
+        assert!(roam_body.contains(r#""profile":"aggressive""#), "{roam_body}");
+        assert!(roam_body.contains(r#""roam_rssi_5g":"-68""#), "{roam_body}");
+        assert!(roam_body.contains(r#""roam_rssi_2g":"-75""#), "{roam_body}");
+        assert!(roam_body.contains(r#""mlo_active":true"#), "{roam_body}");
+
+        // 4. P0 Spectrum: attr 82 ignored (real uapi is 84) + active_width_mhz emitted
+        let put_attr = |dst: &mut Vec<u8>, ty: u16, val: &[u8]| {
+            let len = (4 + val.len()) as u16;
+            dst.extend_from_slice(&len.to_ne_bytes());
+            dst.extend_from_slice(&ty.to_ne_bytes());
+            dst.extend_from_slice(val);
+            while dst.len() % 4 != 0 {
+                dst.push(0);
+            }
+        };
+        let mut nested = Vec::new();
+        put_attr(&mut nested, 1, &5180u32.to_ne_bytes());
+        put_attr(&mut nested, 2, &[(-90i8) as u8]);
+        put_attr(&mut nested, 3, &[]);
+        let mut bad_payload = vec![51u8, 1, 0, 0];
+        put_attr(&mut bad_payload, 82, &nested); // legacy wrong attr id 82 MUST NOT parse
+        let total = (16 + bad_payload.len()) as u32;
+        let mut nlmsg = Vec::new();
+        nlmsg.extend_from_slice(&total.to_ne_bytes());
+        nlmsg.extend_from_slice(&28u16.to_ne_bytes());
+        nlmsg.extend_from_slice(&0u16.to_ne_bytes());
+        nlmsg.extend_from_slice(&1u32.to_ne_bytes());
+        nlmsg.extend_from_slice(&0u32.to_ne_bytes());
+        nlmsg.extend_from_slice(&bad_payload);
+        let mut iu = None;
+        let mut any = None;
+        parse_nl80211_survey_metrics(&nlmsg, "5g", &mut iu, &mut any);
+        assert!(iu.is_none() && any.is_none(), "legacy attr 82 must not match NL80211_ATTR_SURVEY_INFO=84");
+
+        let spec_body = resp_body(&handle_wireless_spectrum(Some(&sys), &board));
+        assert!(spec_body.contains(r#""active_width_mhz""#), "{spec_body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_clients_groups_crud_notes_dhcp_list_mac_and_policy_block() {
+        let dir = temp_dir("v420_clients");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1735000000 aa:bb:cc:dd:ee:01 192.168.100.11 iphone-16 *\n",
+        )
+        .unwrap();
+        // DHCP config using `list mac` (OpenWrt 25.12 standard)
+        fs::write(
+            sys.join("etc/config/dhcp"),
+            "config host 'h_phone'\n\tlist mac 'AA:BB:CC:DD:EE:01'\n\toption ip '192.168.100.11'\n\toption name 'iphone-16'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config mac_policy 'ferro_blk_aabbccddee01'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption mode 'block'\n\toption enabled '1'\n\
+             config host_limit 'hl_aabbccddee02'\n\toption mac 'aa:bb:cc:dd:ee:02'\n\toption up_kbps '500'\n\toption down_kbps '2500'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let hw = Mutex::new(HwRateSlotManager::new());
+
+        // 1. POST /api/clients/groups: save_group + set_note (UTF-8 nickname)
+        let g_save = handle_clients_groups_post(
+            &make_req(r#"{"action":"save_group","name":"儿童设备","members":["AA:BB:CC:DD:EE:01"],"note":"晚上10点断网"}"#),
+            Some(&sys),
+            &board,
+            "cg-1",
+        );
+        assert_eq!(g_save.status, 200, "{}", resp_body(&g_save));
+
+        let n_save = handle_clients_groups_post(
+            &make_req(r#"{"action":"set_note","mac":"aa:bb:cc:dd:ee:01","name":"小明的 iPhone","note":""}"#),
+            Some(&sys),
+            &board,
+            "cg-2",
+        );
+        assert_eq!(n_save.status, 200, "{}", resp_body(&n_save));
+
+        // GET /api/clients/groups echoes both groups & notes
+        let g_get = resp_body(&handle_clients_groups(Some(&sys), &board));
+        assert!(g_get.contains(r#""name":"儿童设备""#), "{g_get}");
+        assert!(g_get.contains(r#""label":"儿童设备""#), "{g_get}");
+        assert!(g_get.contains(r#""aa:bb:cc:dd:ee:01":"小明的 iPhone""#), "{g_get}");
+
+        // GET /api/clients/list merges UTF-8 nickname, groups, DHCP list mac static_bound, and block
+        let list_b = resp_body(&handle_clients_list(Some(&sys), &tx, &hw, &board));
+        assert!(list_b.contains(r#""hostname":"小明的 iPhone""#), "{list_b}");
+        assert!(list_b.contains(r#""dhcp_hostname":"iphone-16""#), "{list_b}");
+        assert!(list_b.contains(r#""groups":["儿童设备"]"#), "{list_b}");
+        assert!(list_b.contains(r#""static_bound":true"#), "{list_b}");
+        assert!(list_b.contains(r#""blocked":true"#), "{list_b}");
+        assert!(list_b.contains(r#""access_type":"wired""#), "{list_b}");
+        // dnsmasq /etc/config/dhcp must NOT have been polluted with UTF-8 nickname
+        let dhcp_raw = fs::read_to_string(sys.join("etc/config/dhcp")).unwrap();
+        assert!(!dhcp_raw.contains("小明"), "dnsmasq dhcp config polluted!");
+
+        // GET /api/clients/policy properly distinguishes block vs rate_limit with real up_kbps/down_kbps
+        let pol_b = resp_body(&handle_clients_policy(Some(&sys), &board));
+        assert!(pol_b.contains(r#""name":"ferro_blk_aabbccddee01""#), "{pol_b}");
+        assert!(pol_b.contains(r#""action_kind":"block""#), "{pol_b}");
+        assert!(pol_b.contains(r#""up_kbps":500"#), "{pol_b}");
+        assert!(pol_b.contains(r#""down_kbps":2500"#), "{pol_b}");
+
+        // delete_group removes group cleanly
+        let g_del = handle_clients_groups_post(
+            &make_req(r#"{"action":"delete_group","name":"儿童设备"}"#),
+            Some(&sys),
+            &board,
+            "cg-3",
+        );
+        assert_eq!(g_del.status, 200, "{}", resp_body(&g_del));
+        let g_after = resp_body(&handle_clients_groups(Some(&sys), &board));
+        assert!(!g_after.contains("儿童设备"), "{g_after}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_qos_smart_profile_aql_roundtrip_and_apps_override_numeric_id() {
+        let dir = temp_dir("v420_qos_apps");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // "balanced" MUST map to "smart" (never disabling SQM/OAF); "lowlat" normalizes to "gaming"
+        let r_bal = handle_traffic_qos_set(
+            &make_req(r#"{"profile":"balanced","aql_mode":"lowlat","upload_bit_s":100000000,"download_bit_s":1000000000}"#),
+            &tx,
+            &board,
+            "q-bal",
+        );
+        assert_eq!(r_bal.status, 200, "{}", resp_body(&r_bal));
+        let q_get = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(q_get.contains(r#""enabled":true"#), "{q_get}");
+        assert!(q_get.contains(r#""profile":"smart""#), "{q_get}");
+        assert!(q_get.contains(r#""aql_mode":"gaming""#), "{q_get}");
+
+        // Explicit "off" disables SQM
+        let r_off = handle_traffic_qos_set(
+            &make_req(r#"{"profile":"off"}"#),
+            &tx,
+            &board,
+            "q-off",
+        );
+        assert_eq!(r_off.status, 200, "{}", resp_body(&r_off));
+        let q_off = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(q_off.contains(r#""enabled":false"#), "{q_off}");
+        assert!(q_off.contains(r#""profile":"off""#), "{q_off}");
+
+        // Numeric JSON app_id (unquoted integer) accepted in /api/traffic/apps/override
+        let r_ov = handle_traffic_apps_override(
+            &make_req(r#"{"app_id":5002,"action":"prioritize","queue":"Q0"}"#),
+            &tx,
+            &board,
+            false,
+            "ov-num",
+        );
+        assert_eq!(r_ov.status, 200, "{}", resp_body(&r_ov));
+        assert!(resp_body(&r_ov).contains(r#""app_id":"5002""#), "{}", resp_body(&r_ov));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_wan_iptv_real_uci_dial_log_name_and_interfaces_safety() {
+        let dir = temp_dir("v420_wan_iptv");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("var/log")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. IPTV reads real `zte_msd` & `zte_omcproxy` + `lan_ports` + `zte_iptv` PPPoE fields
+        fs::write(
+            sys.join("etc/config/zte_iptv"),
+            "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_bridge'\n\tlist lan_ports 'lan2'\n\toption auth_type 'pppoe'\n\toption pppoe_user 'itv_real'\n\toption pppoe_pass 'RealSecret!'\n\toption macaddr '02:11:22:33:44:55'\n",
+        )
+        .unwrap();
+        fs::write(sys.join("etc/config/zte_msd"), "config msd 'main'\n\toption enabled '1'\n").unwrap();
+        fs::write(sys.join("etc/config/zte_omcproxy"), "config proxy 'main'\n\toption enabled '1'\n").unwrap();
+        let iptv_b = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+        assert!(iptv_b.contains(r#""msd_enabled":true"#), "{iptv_b}");
+        assert!(iptv_b.contains(r#""omcproxy_enabled":true"#), "{iptv_b}");
+        assert!(iptv_b.contains(r#""lan_ports":["lan2"]"#), "{iptv_b}");
+        assert!(iptv_b.contains(r#""pppoe_username":"itv_real""#), "{iptv_b}");
+        assert!(iptv_b.contains(r#""has_pppoe_password":true"#), "{iptv_b}");
+        assert!(!iptv_b.contains("RealSecret!"), "IPTV secret leaked!");
+
+        // Reject ipoe_bridge with explicit empty lan_ports when enabled
+        let bad_iptv = handle_wan_iptv_set(
+            &make_req(r#"{"enabled":true,"preset":"ipoe_bridge","lan_ports":[]}"#),
+            &tx,
+            &board,
+            "iptv-bad",
+        );
+        assert_eq!(bad_iptv.status, 400);
+
+        // Save lan_ports=["lan3"] succeeds
+        let ok_iptv = handle_wan_iptv_set(
+            &make_req(r#"{"enabled":true,"preset":"ipoe_bridge","lan_ports":["lan3"]}"#),
+            &tx,
+            &board,
+            "iptv-ok",
+        );
+        assert_eq!(ok_iptv.status, 200, "{}", resp_body(&ok_iptv));
+        assert!(resp_body(&ok_iptv).contains(r#""lan_ports":["lan3"]"#));
+
+        // 2. Dial log supports `?name=wan` AND boundary-matches (excludes `wan2`)
+        fs::write(
+            sys.join("var/log/messages"),
+            "Dec 21 10:00:01 router netifd: Interface 'wan' is setting up\n\
+             Dec 21 10:00:02 router pppd[10]: pppoe-wan LCP up\n\
+             Dec 21 10:00:03 router netifd: Interface 'wan2' is now down\n",
+        )
+        .unwrap();
+        let dl_req = HttpRequest {
+            method: "GET".to_string(),
+            target: "/api/wan/dial-log?name=wan&lines=50".to_string(),
+            path: "/api/wan/dial-log".to_string(),
+            query: "name=wan&lines=50".to_string(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let dl_b = resp_body(&handle_wan_dial_log(&dl_req, Some(&sys), &board));
+        assert!(dl_b.contains(r#""count":2"#), "{dl_b}");
+        assert!(dl_b.contains("pppoe-wan"), "{dl_b}");
+        assert!(!dl_b.contains("wan2"), "boundary match failed: {dl_b}");
+
+        // 3. Interfaces safety guards: empty PPPoE username, br-lan empty ports, guest->lan zone escalation
+        let empty_pppoe = handle_wan_interfaces_set(
+            &make_req(r#"{"action":"create","name":"wan3","proto":"pppoe","device":"pon.43","username":""}"#),
+            &tx,
+            &board,
+            "if-pppoe-empty",
+        );
+        assert_eq!(empty_pppoe.status, 400);
+
+        let empty_br = handle_wan_interfaces_set(
+            &make_req(r#"{"action":"save_device","name":"br-lan","type":"bridge","ports":[]}"#),
+            &tx,
+            &board,
+            "if-br-empty",
+        );
+        assert_eq!(empty_br.status, 409);
+        assert!(resp_body(&empty_br).contains("BR_LAN_EMPTY_PORTS"));
+
+        let zone_esc = handle_wan_interfaces_set(
+            &make_req(r#"{"action":"save","name":"lan_guest","proto":"static","mtu":1480,"zone":"lan"}"#),
+            &tx,
+            &board,
+            "if-zone-esc",
+        );
+        assert_eq!(zone_esc.status, 409);
+        assert!(resp_body(&zone_esc).contains("ZONE_ESCALATION_BLOCKED"));
+
+        let zone_esc_ok = handle_wan_interfaces_set(
+            &make_req(r#"{"action":"save","name":"lan_guest","proto":"static","mtu":1480,"zone":"lan","confirm_zone_change":true}"#),
+            &tx,
+            &board,
+            "if-zone-ok",
+        );
+        assert_eq!(zone_esc_ok.status, 200, "{}", resp_body(&zone_esc_ok));
+
+        // 4. GET /api/wan/interfaces emits separated config_dns & runtime_dns
+        fs::write(
+            sys.join("etc/config/network"),
+            "config interface 'wan'\n\toption proto 'dhcp'\n\toption device 'pon'\n",
+        )
+        .unwrap();
+        let if_b = resp_body(&handle_wan_interfaces_get(Some(&sys), &board));
+        assert!(if_b.contains(r#""config_dns":[]"#), "{if_b}");
+        assert!(if_b.contains(r#""runtime_dns":[]"#), "{if_b}");
 
         let _ = fs::remove_dir_all(&dir);
     }

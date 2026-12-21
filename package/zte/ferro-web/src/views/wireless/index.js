@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.0 Wireless & Optical Mesh Hub
+// FerroOS 4.2 Wireless & Optical Mesh Hub
 
 import { renderRadiosTab } from './radios.js';
 import { renderRoamingTab } from './roaming.js';

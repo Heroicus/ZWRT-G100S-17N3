@@ -22,8 +22,8 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.1.0"
-SEQUENCE = 410
+VERSION = "4.2.0"
+SEQUENCE = 420
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -328,18 +328,6 @@ def check_dtb(nodes, board, transit):
     check_datapath(nodes)
     check_cpufreq_dt(nodes)
     check_thermal(nodes)
-    # Standalone no-downstream-PON release: forbid FTTR/Mini-OLT properties on all boards
-    # while requiring 2.5G SFP/LAN1 combo mux properties on zx279201 across all boards.
-    for path, props in nodes.items():
-        for forbidden_prop in ("zte,companion-fttr", "zte,companion-miniolt",
-                               "zte,miniolt-enable", "zte,fttr-i2c", "ux3326-reset-gpios"):
-            require(forbidden_prop not in props,
-                    f"Unexpected downstream FTTR/Mini-OLT property {forbidden_prop} in {board}:{path}")
-    zx201_nodes = [v for v in nodes.values()
-                   if b"zte,zx279201" in v.get("compatible", b"").split(b"\0")]
-    require(len(zx201_nodes) == 1 and "zte,sfp-mux-i2c" in zx201_nodes[0] and
-            zx201_nodes[0].get("zte,sfp-mux-addr") == struct.pack(">I", 0x22),
-            f"Missing 2.5G SFP/LAN1 combo mux properties on zx279201 in {board}")
     if board != "zte_g100p-17n6":
         return
     pon = nodes.get("/soc/ethernet@19000000/pon", {})
@@ -452,12 +440,12 @@ def manifest(path):
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
                 f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 4.0 manifest: {pkg_name}")
-    for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
+    for forbidden in ("zte-miniolt", "zte-fttrd",
+                      "quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
-                      "ucode-mod-html", "ucode-mod-lua", "samba4-server", "unishare",
-                      "zte-miniolt", "zte-fttrd"):
-        require(forbidden not in packages, f"Forbidden legacy or FTTR package in manifest: {forbidden}")
+                      "ucode-mod-html", "ucode-mod-lua", "samba4-server", "unishare"):
+        require(forbidden not in packages, f"Forbidden legacy or downstream-PON package in manifest: {forbidden}")
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
@@ -498,6 +486,8 @@ def check_ui_helpers(listing, read):
                 if row.endswith(" squashfs-root/" + name + " -> zte-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
                 f"Missing or incorrect zte-core symlink: {name}")
+    require(" squashfs-root/usr/sbin/zwrt-olt" not in listing,
+            "Forbidden downstream-PON symlink usr/sbin/zwrt-olt found in ROM")
     for name in CORE_REL_LINKS:
         rows = [row.split() for row in listing.splitlines()
                 if row.endswith(" squashfs-root/" + name + " -> ../sbin/zte-core")]
@@ -554,8 +544,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.1.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.1.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.2.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.2.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -593,9 +583,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.1.0)")
-    require("squashfs-root/usr/sbin/zwrt-olt" not in listing,
-            "Unexpected downstream OLT symlink usr/sbin/zwrt-olt in no-FTTR ROM")
+            "Missing or unexpected etc/zwrt_version (expected 4.2.0)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,

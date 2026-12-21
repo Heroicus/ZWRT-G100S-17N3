@@ -44,6 +44,11 @@ load_cfg() {
 	[ -n "$CFG_OVERSEAS_DNS" ] || CFG_OVERSEAS_DNS="1.1.1.1 8.8.8.8 2606:4700:4700::1111"
 	CFG_DNS_MODE="$(uci_get dns_mode)"
 	[ -n "$CFG_DNS_MODE" ] || CFG_DNS_MODE="compact"
+	CFG_ROUTE_MODE="$(uci_get route_mode)"
+	case "$CFG_ROUTE_MODE" in
+		global) ;;
+		*) CFG_ROUTE_MODE="split" ;;
+	esac
 	CFG_WAN_DEV="$(uci_get wan_dev)"
 	if [ -z "$CFG_WAN_DEV" ]; then
 		if ip link show pppoe-wan >/dev/null 2>&1; then
@@ -124,6 +129,8 @@ sync_managed_swanctl() {
 	mkdir -p "$SWAN_DIR"
 	local lid="${CFG_LOCAL_ID:-ferro-router}"
 	local rid="${CFG_REMOTE_ID:-$remotes}"
+	local psk_esc
+	psk_esc="$(printf '%s' "$CFG_PSK" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 	umask 077
 	cat > "$MANAGED_CONF" <<EOF
 # Managed by FerroOS ferro-ipsec-gw (do not edit if configuring via Web UI).
@@ -159,7 +166,7 @@ secrets {
     ike-ferro-gw {
         id-local = $lid
         id-remote = $rid
-        secret = "$CFG_PSK"
+        secret = "$psk_esc"
     }
 }
 EOF
@@ -221,18 +228,79 @@ run_fw_hook() {
 	[ -x "$STATE_DIR/fw-hook.sh" ] && "$STATE_DIR/fw-hook.sh"
 }
 
+apply_nft_rules() {
+	[ -f "$STATE_DIR/ipsec_gw.nft" ] || return 0
+	local tmp="/tmp/ipsec-gw-active.nft.$$"
+	local rc=0
+	if [ "$CFG_ROUTE_MODE" = "global" ]; then
+		awk -v rv4="$CFG_REMOTE_V4" -v rv6="$CFG_REMOTE_V6" '
+			/^[[:space:]]*include[[:space:]]+".*geoip_cn\.nft"/ { next }
+			/^[[:space:]]*include[[:space:]]+".*geoip6_cn\.nft"/ { next }
+			/ip[[:space:]]+daddr[[:space:]]+@china_ip[[:space:]]+return/ { next }
+			/ip6[[:space:]]+daddr[[:space:]]+@china_ip6[[:space:]]+return/ { next }
+			{ print }
+			/ip6[[:space:]]+daddr[[:space:]]+@reserved_v6[[:space:]]+return/ {
+				if (rv4 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+					print "        ip daddr " rv4 " return"
+				}
+				if (rv6 ~ /^[0-9A-Fa-f:]+$/ && index(rv6, ":") > 0) {
+					print "        ip6 daddr " rv6 " return"
+				}
+			}
+		' "$STATE_DIR/ipsec_gw.nft" > "$tmp"
+		nft -f "$tmp"
+		rc=$?
+		rm -f "$tmp"
+		return "$rc"
+	elif [ -n "$CFG_REMOTE_V4" ] || [ -n "$CFG_REMOTE_V6" ]; then
+		awk -v rv4="$CFG_REMOTE_V4" -v rv6="$CFG_REMOTE_V6" '
+			{ print }
+			/ip6[[:space:]]+daddr[[:space:]]+@reserved_v6[[:space:]]+return/ {
+				if (rv4 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+					print "        ip daddr " rv4 " return"
+				}
+				if (rv6 ~ /^[0-9A-Fa-f:]+$/ && index(rv6, ":") > 0) {
+					print "        ip6 daddr " rv6 " return"
+				}
+			}
+		' "$STATE_DIR/ipsec_gw.nft" > "$tmp"
+		nft -f "$tmp"
+		rc=$?
+		rm -f "$tmp"
+		return "$rc"
+	else
+		nft -f "$STATE_DIR/ipsec_gw.nft"
+	fi
+}
+
+find_wan_fw_zone() {
+	local i=0 zname
+	while zname="$(uci -q get "firewall.@zone[$i].name" 2>/dev/null)"; do
+		if [ "$zname" = "wan" ]; then
+			echo "firewall.@zone[$i]"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	echo "firewall.@zone[1]"
+}
+
 apply_fw_zone() {
-	if ! uci -q get firewall.@zone[1].device 2>/dev/null | grep -qw xfrm0; then
-		uci add_list firewall.@zone[1].device='xfrm0' 2>/dev/null || true
+	local zref
+	zref="$(find_wan_fw_zone)"
+	if ! uci -q get "${zref}.device" 2>/dev/null | grep -qw xfrm0; then
+		uci add_list "${zref}.device=xfrm0" 2>/dev/null || true
 		uci commit firewall 2>/dev/null || true
 		/etc/init.d/firewall reload >/dev/null 2>&1 || true
 	fi
 }
 
 remove_fw_zone() {
+	local zref
+	zref="$(find_wan_fw_zone)"
 	uci -q delete firewall.ipsec_gw_hook 2>/dev/null || true
-	if uci -q get firewall.@zone[1].device 2>/dev/null | grep -qw xfrm0; then
-		uci del_list firewall.@zone[1].device='xfrm0' 2>/dev/null || true
+	if uci -q get "${zref}.device" 2>/dev/null | grep -qw xfrm0; then
+		uci del_list "${zref}.device=xfrm0" 2>/dev/null || true
 		uci commit firewall 2>/dev/null || true
 		/etc/init.d/firewall reload >/dev/null 2>&1 || true
 	else
@@ -260,12 +328,24 @@ cmd_up() {
 
 	[ -x /usr/sbin/npu-qos ] && /usr/sbin/npu-qos tun enable=0 >/dev/null 2>&1 || true
 
-	if [ ! -f "$STATE_DIR/dhcp.pre.bak" ] && [ -f /etc/config/dhcp ]; then
-		cp -p /etc/config/dhcp "$STATE_DIR/dhcp.pre.bak"
+	# Save ONLY dnsmasq DNS keys (never whole-file /etc/config/dhcp backup) so user DHCP
+	# static leases, pools, and custom domains created later are 100% preserved on down/restart.
+	if [ ! -f "$STATE_DIR/dns.pre.state" ]; then
+		local p_noresolv p_servers p_redirect p_confdir
+		p_noresolv="$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null || true)"
+		p_servers="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)"
+		p_redirect="$(uci -q get dhcp.@dnsmasq[0].dns_redirect 2>/dev/null || true)"
+		p_confdir="$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null || true)"
+		{
+			printf "prev_noresolv='%s'\n" "$(printf '%s' "$p_noresolv" | sed "s/'/'\\\\''/g")"
+			printf "prev_servers='%s'\n" "$(printf '%s' "$p_servers" | sed "s/'/'\\\\''/g")"
+			printf "prev_dns_redirect='%s'\n" "$(printf '%s' "$p_redirect" | sed "s/'/'\\\\''/g")"
+			printf "prev_confdir='%s'\n" "$(printf '%s' "$p_confdir" | sed "s/'/'\\\\''/g")"
+		} > "$STATE_DIR/dns.pre.state"
 	fi
 	uci set dhcp.@dnsmasq[0].noresolv='1'
-	uci -q delete dhcp.@dnsmasq[0].server || true
 	for ns in $CFG_OVERSEAS_DNS; do
+		uci -q del_list "dhcp.@dnsmasq[0].server=$ns" 2>/dev/null || true
 		uci add_list "dhcp.@dnsmasq[0].server=$ns"
 	done
 	uci set dhcp.@dnsmasq[0].confdir="$STATE_DIR/dnsmasq.d"
@@ -278,7 +358,7 @@ cmd_up() {
 	setup_xfrm_dev
 	setup_routes
 	apply_fw_zone
-	[ -f "$STATE_DIR/ipsec_gw.nft" ] && nft -f "$STATE_DIR/ipsec_gw.nft"
+	apply_nft_rules
 	run_fw_hook
 
 	local i=0
@@ -306,7 +386,7 @@ cmd_boot() {
 
 	setup_xfrm_dev
 	setup_routes
-	[ -f "$STATE_DIR/ipsec_gw.nft" ] && nft -f "$STATE_DIR/ipsec_gw.nft" 2>/dev/null || true
+	apply_nft_rules 2>/dev/null || true
 	run_fw_hook
 
 	if [ -n "$conf" ]; then
@@ -338,19 +418,62 @@ cmd_down() {
 	/etc/init.d/swanctl stop >/dev/null 2>&1 || true
 	/etc/init.d/swanctl disable >/dev/null 2>&1 || true
 
-	if [ -f "$STATE_DIR/dhcp.pre.bak" ]; then
-		cp -p "$STATE_DIR/dhcp.pre.bak" /etc/config/dhcp
-	else
-		uci -q delete dhcp.@dnsmasq[0].confdir || true
-		uci -q delete dhcp.@dnsmasq[0].noresolv || true
-		uci -q delete dhcp.@dnsmasq[0].server || true
-		uci commit dhcp 2>/dev/null || true
+	# NEVER copy dhcp.pre.bak over /etc/config/dhcp: surgically undo ONLY managed
+	# dnsmasq confdir / overseas DNS overrides so user static leases & DNS edits survive.
+	uci -q del_list "dhcp.@dnsmasq[0].confdir=$STATE_DIR/dnsmasq.d" 2>/dev/null || true
+	if [ "$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null || true)" = "$STATE_DIR/dnsmasq.d" ]; then
+		uci -q delete dhcp.@dnsmasq[0].confdir 2>/dev/null || true
 	fi
+	for ns in $CFG_OVERSEAS_DNS; do
+		uci -q del_list "dhcp.@dnsmasq[0].server=$ns" 2>/dev/null || true
+	done
+	if [ -f "$STATE_DIR/dns.pre.state" ]; then
+		local prev_noresolv="" prev_servers="" prev_dns_redirect="" prev_confdir=""
+		. "$STATE_DIR/dns.pre.state" 2>/dev/null || true
+		if [ -n "$prev_confdir" ] && [ "$prev_confdir" != "$STATE_DIR/dnsmasq.d" ]; then
+			uci -q set "dhcp.@dnsmasq[0].confdir=$prev_confdir" 2>/dev/null || true
+		fi
+		for ns in $prev_servers; do
+			if ! uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -Fwq "$ns"; then
+				uci -q add_list "dhcp.@dnsmasq[0].server=$ns" 2>/dev/null || true
+			fi
+		done
+		if [ -n "$prev_noresolv" ]; then
+			uci -q set "dhcp.@dnsmasq[0].noresolv=$prev_noresolv" 2>/dev/null || true
+		elif [ -z "$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)" ]; then
+			uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null || true
+		fi
+		if [ -n "$prev_dns_redirect" ]; then
+			uci -q set "dhcp.@dnsmasq[0].dns_redirect=$prev_dns_redirect" 2>/dev/null || true
+		else
+			uci -q delete dhcp.@dnsmasq[0].dns_redirect 2>/dev/null || true
+		fi
+		rm -f "$STATE_DIR/dns.pre.state"
+	else
+		if [ -z "$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)" ]; then
+			uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null || true
+		fi
+	fi
+	rm -f "$STATE_DIR/dhcp.pre.bak"
+	uci commit dhcp 2>/dev/null || true
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 }
 
+cmd_reload_nft() {
+	[ -f "$FLAG" ] || return 0
+	load_cfg
+	local conf
+	conf="$(active_swanctl_conf || true)"
+	[ -n "$conf" ] && discover_remotes_from_conf "$conf"
+	setup_routes
+	apply_nft_rules
+	run_fw_hook
+}
+
 cmd_status() {
+	load_cfg
 	echo "ENABLED=$([ -f "$FLAG" ] && echo 1 || echo 0)"
+	echo "ROUTE_MODE=$CFG_ROUTE_MODE"
 	ip -o -4 addr show xfrm0 2>/dev/null | awk '{print "XFRM0_V4="$4}'
 	ip -o -6 addr show xfrm0 2>/dev/null | awk '{print "XFRM0_V6="$4}'
 	swanctl --list-sas 2>/dev/null | head -n 12 || true
@@ -362,7 +485,8 @@ case "${1:-status}" in
 	up|enable) cmd_up ;;
 	down|disable) cmd_down ;;
 	restart) cmd_down; sleep 1; cmd_up ;;
+	reload-nft|reload_nft) cmd_reload_nft ;;
 	boot) cmd_boot ;;
 	status) cmd_status ;;
-	*) echo "Usage: $0 {up|down|enable|disable|restart|boot|status}" >&2; exit 1 ;;
+	*) echo "Usage: $0 {up|down|enable|disable|restart|reload-nft|boot|status}" >&2; exit 1 ;;
 esac

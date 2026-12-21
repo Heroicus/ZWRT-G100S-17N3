@@ -342,6 +342,169 @@ fn is_valid_port_spec(s: &str) -> bool {
     }
 }
 
+fn is_valid_port_spec_multi(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with(',') || trimmed.ends_with(',')
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for tok in trimmed.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if !is_valid_port_spec(tok) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn is_valid_fw_proto(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    let norm: Vec<&str> = lower.split_ascii_whitespace().collect();
+    matches!(
+        norm.as_slice(),
+        ["tcp"]
+            | ["udp"]
+            | ["tcp", "udp"]
+            | ["udp", "tcp"]
+            | ["all"]
+            | ["any"]
+            | ["icmp"]
+            | ["icmpv6"]
+            | ["esp"]
+            | ["ah"]
+            | ["gre"]
+    )
+}
+
+/// Strict UCI named section identifier: ASCII alphanumeric + `_` only (rejects `-`).
+fn is_valid_uci_section_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strict RFC 1123 hostname validation (forbids `_`, leading/trailing `-`, empty labels).
+fn is_valid_rfc1123_hostname(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 63 {
+        return false;
+    }
+    for label in t.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_dns_host_domain(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 253 {
+        return false;
+    }
+    for label in t.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_lan_ipv4(s: &str) -> bool {
+    let Ok(ip) = s.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_broadcast() && !ip.is_multicast()
+}
+
+fn is_valid_ipv4_netmask(s: &str) -> bool {
+    let Ok(ip) = s.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let bits = u32::from(ip);
+    if bits == 0 || bits == u32::MAX {
+        return false;
+    }
+    let inv = !bits;
+    inv.checked_add(1).map(|v| v.is_power_of_two()).unwrap_or(false)
+}
+
+fn is_valid_dns_server(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 128 {
+        return false;
+    }
+    if t.bytes().any(|b| {
+        b <= 0x20 || b == 0x7f || matches!(b, b'\'' | b'"' | b'`' | b'$' | b';' | b'|' | b'&')
+    }) {
+        return false;
+    }
+    let addr_part = if let Some(rest) = t.strip_prefix('/') {
+        let Some((dom, addr)) = rest.split_once('/') else {
+            return false;
+        };
+        if dom.is_empty()
+            || !dom
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+        if addr.is_empty() {
+            return true;
+        }
+        addr
+    } else {
+        t
+    };
+    let (ip_str, port_opt) = match addr_part.split_once('#') {
+        Some((ip, p)) => (ip, Some(p)),
+        None => (addr_part, None),
+    };
+    if let Some(p) = port_opt {
+        if p.parse::<u16>().map(|n| n == 0).unwrap_or(true) {
+            return false;
+        }
+    }
+    ip_str.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn is_valid_dhcp_leasetime(s: &str) -> bool {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("infinite") {
+        return true;
+    }
+    if t.is_empty() || t.len() > 16 {
+        return false;
+    }
+    let num_part = t
+        .strip_suffix(|c: char| {
+            matches!(c, 's' | 'm' | 'h' | 'd' | 'w' | 'S' | 'M' | 'H' | 'D' | 'W')
+        })
+        .unwrap_or(t);
+    !num_part.is_empty()
+        && num_part.bytes().all(|b| b.is_ascii_digit())
+        && num_part.parse::<u64>().map(|n| n > 0).unwrap_or(false)
+}
+
 fn is_safe_uci_value(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -558,13 +721,14 @@ pub fn handle_security_firewall_post(
             if !snat_ip.trim().is_empty() && snat_ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
                 return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的 snat_ip 地址", request_id);
             }
-            if !snat_port.trim().is_empty() && !is_valid_port_spec(&snat_port) {
+            if !snat_port.trim().is_empty() && !is_valid_port_spec_multi(&snat_port) {
                 return HttpResponse::error_json(400, "VALIDATION_ERROR", "无效的 snat_port 端口范围", request_id);
             }
         }
 
         let path = tx_state_dir.join("firewall_snat.tsv");
         let mut rows = load_tsv_rows(&path);
+        let before_len = rows.len();
         rows.retain(|r| {
             let first = r.first().map(|s| s.as_str());
             let second = r.get(1).map(|s| s.as_str());
@@ -581,13 +745,24 @@ pub fn handle_security_firewall_post(
                         || s.opt("name") == Some(name.as_str())
                 })
             };
-            let apply = (|| -> Result<(), String> {
-                if is_del {
-                    if let Some(sec_ref) = find_snat() {
-                        run_uci_cmd(&["delete", &sec_ref])?;
-                        uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
-                    }
-                } else {
+            if is_del {
+                let Some(sec_ref) = find_snat() else {
+                    return HttpResponse::error_json(
+                        404,
+                        "NOT_FOUND",
+                        "未找到指定的 SNAT 规则",
+                        request_id,
+                    );
+                };
+                let apply = (|| -> Result<(), String> {
+                    run_uci_cmd(&["delete", &sec_ref])?;
+                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+                })();
+                if let Err(e) = apply {
+                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+                }
+            } else {
+                let apply = (|| -> Result<(), String> {
                     let sec_ref = if action == "edit_snat" {
                         match find_snat() {
                             Some(r) => r,
@@ -624,15 +799,22 @@ pub fn handle_security_firewall_post(
                         &format!("{sec_ref}.enabled"),
                         if enabled { "1" } else { "0" },
                     )?;
-                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+                })();
+                if let Err(e) = apply {
+                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
                 }
-                Ok(())
-            })();
-            if let Err(e) = apply {
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
             let _ = save_tsv_rows(&path, &rows);
         } else {
+            if is_del && rows.len() == before_len {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "未找到指定的 SNAT 规则",
+                    request_id,
+                );
+            }
             if !is_del {
                 rows.push(vec![
                     name.clone(),
@@ -898,7 +1080,7 @@ pub fn handle_security_nat_get(
             w.kv_str("dest", "lan");
             w.kv_str("dest_ip", &row[3]);
             w.kv_str("dest_port", &row[4]);
-            w.kv_bool("enabled", true);
+            w.kv_bool("enabled", row.get(5).map(|v| v != "0").unwrap_or(true));
             w.end_obj();
         }
     }
@@ -1013,34 +1195,97 @@ pub fn handle_security_nat_post(
         return HttpResponse::json(200, w.into_string());
     }
 
-    let id = extract_json_string(body, "id").unwrap_or_default();
-    let old_name = extract_json_string(body, "old_name").unwrap_or_default();
+    let id = extract_json_string(body, "id").unwrap_or_default().trim().to_string();
+    let old_name = extract_json_string(body, "old_name")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let name = extract_json_string(body, "name")
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| (!id.is_empty()).then(|| id.clone()))
         .unwrap_or_else(|| next_task_id("nat"));
 
-    let proto = extract_json_string(body, "proto").unwrap_or_else(|| "tcp".to_string());
-    let src = extract_json_string(body, "src").unwrap_or_else(|| "wan".to_string());
-    let dest = extract_json_string(body, "dest").unwrap_or_else(|| "lan".to_string());
-    let src_dport = extract_json_string(body, "src_dport").unwrap_or_default();
-    let dest_ip = extract_json_string(body, "dest_ip").unwrap_or_default();
+    let proto = extract_json_string(body, "proto")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tcp".to_string());
+    let src = extract_json_string(body, "src")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wan".to_string());
+    let dest = extract_json_string(body, "dest")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "lan".to_string());
+    let src_dport = extract_json_string(body, "src_dport")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let dest_ip = extract_json_string(body, "dest_ip")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let dest_port = extract_json_string(body, "dest_port")
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| src_dport.clone());
     let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(true);
 
-    if action != "delete" && (src_dport.is_empty() || dest_ip.is_empty()) {
-        return HttpResponse::error_json(
-            400,
-            "VALIDATION_ERROR",
-            "src_dport and dest_ip are required",
-            request_id,
-        );
+    if action != "delete" {
+        if !is_safe_uci_value(&name) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "端口转发规则名称包含非法字符",
+                request_id,
+            );
+        }
+        if !is_valid_fw_proto(&proto) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的协议 proto（仅支持 tcp、udp、tcp udp、all 等）",
+                request_id,
+            );
+        }
+        if !is_valid_uci_ident(&src) || !is_valid_uci_ident(&dest) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的源/目标防火墙区域名",
+                request_id,
+            );
+        }
+        if src_dport.is_empty() || !is_valid_port_spec_multi(&src_dport) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的外部端口 src_dport（范围 1-65535）",
+                request_id,
+            );
+        }
+        if dest_ip.is_empty() || dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的内部目标 IPv4 地址 dest_ip",
+                request_id,
+            );
+        }
+        if !dest_port.is_empty() && !is_valid_port_spec_multi(&dest_port) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的内部端口 dest_port（范围 1-65535）",
+                request_id,
+            );
+        }
     }
 
     let path = tx_state_dir.join("nat_rules.tsv");
     let mut rows = load_tsv_rows(&path);
+    let before_len = rows.len();
     rows.retain(|r| {
         let first = r.first().map(|s| s.as_str());
         first != Some(name.as_str())
@@ -1049,26 +1294,56 @@ pub fn handle_security_nat_post(
     });
 
     if live {
+        // Strictly exclude `ferro_dmz` from regular redirect lookup & tighten precedence.
         let find_redirect = || {
-            find_live_uci_section_ref("firewall", "redirect", |s| {
-                (!id.is_empty() && (s.name == id || s.opt("name") == Some(id.as_str())))
-                    || (!old_name.is_empty()
-                        && (s.name == old_name || s.opt("name") == Some(old_name.as_str())))
-                    || s.name == name
-                    || s.opt("name") == Some(name.as_str())
-                    || (!src_dport.is_empty()
-                        && !dest_ip.is_empty()
-                        && s.opt("src_dport") == Some(src_dport.as_str())
-                        && s.opt("dest_ip") == Some(dest_ip.as_str()))
-            })
-        };
-        let apply = (|| -> Result<(), String> {
-            if action == "delete" {
-                if let Some(sec_ref) = find_redirect() {
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+            if !id.is_empty() {
+                if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
+                    s.name != "ferro_dmz"
+                        && (s.name == id || s.opt("name") == Some(id.as_str()))
+                }) {
+                    return Some(r);
                 }
-            } else {
+            }
+            if !old_name.is_empty() {
+                if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
+                    s.name != "ferro_dmz"
+                        && (s.name == old_name || s.opt("name") == Some(old_name.as_str()))
+                }) {
+                    return Some(r);
+                }
+            }
+            if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
+                s.name != "ferro_dmz" && (s.name == name || s.opt("name") == Some(name.as_str()))
+            }) {
+                return Some(r);
+            }
+            if !src_dport.is_empty() && !dest_ip.is_empty() {
+                return find_live_uci_section_ref("firewall", "redirect", |s| {
+                    s.name != "ferro_dmz"
+                        && s.opt("src_dport") == Some(src_dport.as_str())
+                        && s.opt("dest_ip") == Some(dest_ip.as_str())
+                });
+            }
+            None
+        };
+        if action == "delete" {
+            let Some(sec_ref) = find_redirect() else {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "未找到指定的端口转发规则",
+                    request_id,
+                );
+            };
+            let apply = (|| -> Result<(), String> {
+                run_uci_cmd(&["delete", &sec_ref])?;
+                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        } else {
+            let apply = (|| -> Result<(), String> {
                 let sec_ref = if action == "edit" {
                     match find_redirect() {
                         Some(r) => r,
@@ -1089,16 +1364,23 @@ pub fn handle_security_nat_post(
                     &format!("{sec_ref}.enabled"),
                     if enabled { "1" } else { "0" },
                 )?;
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
-            Ok(())
-        })();
-        if let Err(e) = apply {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
         // Keep TSV clean on live router so `GET /api/security/nat` never duplicates UCI entries.
         let _ = save_tsv_rows(&path, &rows);
     } else {
+        if action == "delete" && rows.len() == before_len {
+            return HttpResponse::error_json(
+                404,
+                "NOT_FOUND",
+                "未找到指定的端口转发规则",
+                request_id,
+            );
+        }
         if action != "delete" {
             rows.push(vec![
                 name.clone(),
@@ -1210,25 +1492,83 @@ pub fn handle_security_rules_mut(
     } else {
         extract_json_string(body, "action").unwrap_or_else(|| "add".to_string())
     };
-    let src = extract_json_string(body, "src").unwrap_or_else(|| "wan".to_string());
-    let dest = extract_json_string(body, "dest").unwrap_or_default();
-    let proto = extract_json_string(body, "proto").unwrap_or_else(|| "tcp".to_string());
-    let target = extract_json_string(body, "target").unwrap_or_else(|| "ACCEPT".to_string());
-    let dport = extract_json_string(body, "dest_port").unwrap_or_default();
+    let src = extract_json_string(body, "src")
+        .unwrap_or_else(|| "wan".to_string())
+        .trim()
+        .to_string();
+    let dest = extract_json_string(body, "dest")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let proto = extract_json_string(body, "proto")
+        .unwrap_or_else(|| "tcp".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let target = extract_json_string(body, "target")
+        .unwrap_or_else(|| "ACCEPT".to_string())
+        .trim()
+        .to_ascii_uppercase();
+    let dport = extract_json_string(body, "dest_port")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(true);
 
-    if action != "delete" && !is_valid_zone_policy(&target) {
-        return HttpResponse::error_json(
-            400,
-            "VALIDATION_ERROR",
-            "rule target must be ACCEPT, DROP, or REJECT",
-            request_id,
-        );
+    if action != "delete" {
+        if !is_safe_uci_value(&name) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "规则名称包含非法字符",
+                request_id,
+            );
+        }
+        if !is_valid_zone_policy(&target) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "rule target must be ACCEPT, DROP, or REJECT",
+                request_id,
+            );
+        }
+        if !src.is_empty() && src != "*" && !is_valid_uci_ident(&src) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的源区域 src",
+                request_id,
+            );
+        }
+        if !dest.is_empty() && dest != "*" && !is_valid_uci_ident(&dest) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的目标区域 dest",
+                request_id,
+            );
+        }
+        if !proto.is_empty() && !is_valid_fw_proto(&proto) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的协议 proto",
+                request_id,
+            );
+        }
+        if !dport.is_empty() && !is_valid_port_spec_multi(&dport) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的目标端口 dest_port",
+                request_id,
+            );
+        }
     }
 
     let live = is_live_openwrt_for_tx(tx_state_dir);
     let path = tx_state_dir.join("fw_rules.tsv");
     let mut rows = load_tsv_rows(&path);
+    let before_len = rows.len();
     rows.retain(|r| {
         let first = r.first().map(|s| s.as_str());
         first != Some(id.as_str()) && first != Some(name.as_str())
@@ -1243,13 +1583,24 @@ pub fn handle_security_rules_mut(
                     || s.opt("name") == Some(name.as_str())
             })
         };
-        let apply = (|| -> Result<(), String> {
-            if action == "delete" {
-                if let Some(sec_ref) = find_rule() {
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
-                }
-            } else {
+        if action == "delete" {
+            let Some(sec_ref) = find_rule() else {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "未找到指定的防火墙规则",
+                    request_id,
+                );
+            };
+            let apply = (|| -> Result<(), String> {
+                run_uci_cmd(&["delete", &sec_ref])?;
+                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+        } else {
+            let apply = (|| -> Result<(), String> {
                 let sec_ref = if action == "edit" {
                     match find_rule() {
                         Some(r) => r,
@@ -1261,6 +1612,8 @@ pub fn handle_security_rules_mut(
                 uci_set(&format!("{sec_ref}.name"), &name)?;
                 if !src.is_empty() && src != "*" {
                     uci_set(&format!("{sec_ref}.src"), &src)?;
+                } else {
+                    uci_delete_quiet(&format!("{sec_ref}.src"));
                 }
                 if !dest.is_empty() && dest != "*" {
                     uci_set(&format!("{sec_ref}.dest"), &dest)?;
@@ -1282,15 +1635,22 @@ pub fn handle_security_rules_mut(
                     &format!("{sec_ref}.enabled"),
                     if enabled { "1" } else { "0" },
                 )?;
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])?;
+                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
+            })();
+            if let Err(e) = apply {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
-            Ok(())
-        })();
-        if let Err(e) = apply {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
         let _ = save_tsv_rows(&path, &rows);
     } else {
+        if action == "delete" && rows.len() == before_len {
+            return HttpResponse::error_json(
+                404,
+                "NOT_FOUND",
+                "未找到指定的防火墙规则",
+                request_id,
+            );
+        }
         if action != "delete" {
             rows.push(vec![
                 id.clone(),
@@ -1628,31 +1988,38 @@ pub fn handle_security_access_get(
         "root_password_auth",
         db_sec.map(|s| s.opt_bool("RootPasswordAuth", true)).unwrap_or(true),
     );
-    w.kv_str("interface", db_sec.and_then(|s| s.opt("Interface")).unwrap_or("lan"));
+    w.kv_str("interface", db_sec.and_then(|s| s.opt("Interface")).unwrap_or(""));
     w.end_obj();
+    let force_https = uh_sec
+        .map(|s| s.opt_bool("redirect_https", false))
+        .unwrap_or(false);
     w.key_obj("uhttpd");
-    w.kv_bool(
-        "redirect_https",
-        uh_sec.map(|s| s.opt_bool("redirect_https", true)).unwrap_or(true),
-    );
+    w.kv_bool("redirect_https", force_https);
+    w.kv_bool("force_https", force_https);
     w.kv_str("home", uh_sec.and_then(|s| s.opt("home")).unwrap_or("/www"));
     w.end_obj();
     w.key_arr("ssh_keys");
-    for (idx, line) in ak_raw.lines().enumerate() {
+    let mut active_key_idx: u64 = 0;
+    for line in ak_raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
         let toks: Vec<&str> = t.split_ascii_whitespace().collect();
         let key_type = toks.first().copied().unwrap_or("unknown");
-        let comment = toks.get(2).copied().unwrap_or("");
+        let comment = if toks.len() > 2 {
+            toks[2..].join(" ")
+        } else {
+            String::new()
+        };
         let fp_hex = bytes_to_hex(&sha256(t.as_bytes()));
         w.begin_obj();
-        w.kv_u64("index", idx as u64);
+        w.kv_u64("index", active_key_idx);
         w.kv_str("type", key_type);
-        w.kv_str("comment", comment);
+        w.kv_str("comment", &comment);
         w.kv_str("fingerprint", &format!("SHA256:{}", &fp_hex[..32]));
         w.end_obj();
+        active_key_idx += 1;
     }
     w.end_arr();
     w.key("receipt");
@@ -1673,7 +2040,9 @@ pub fn handle_security_access_post(
         || extract_json_u64_flex(body, "ssh_port").is_some()
         || extract_json_bool_flex(body, "password_auth").is_some()
         || extract_json_bool_flex(body, "root_password_auth").is_some()
-        || extract_json_bool_flex(body, "redirect_https").is_some();
+        || extract_json_string(body, "interface").is_some()
+        || extract_json_bool_flex(body, "redirect_https").is_some()
+        || extract_json_bool_flex(body, "force_https").is_some();
 
     let action = explicit_action.unwrap_or_else(|| {
         if has_access_settings && extract_json_string(body, "key").is_none() {
@@ -1699,10 +2068,28 @@ pub fn handle_security_access_post(
         let pw_auth = extract_json_bool_flex(body, "password_auth");
         let root_pw_auth = extract_json_bool_flex(body, "root_password_auth");
         let iface = extract_json_string(body, "interface");
-        let redirect_https = extract_json_bool_flex(body, "redirect_https");
+        if let Some(ref ifn) = iface {
+            let trimmed = ifn.trim();
+            if !trimmed.is_empty() && !is_valid_uci_ident(trimmed) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid SSH interface name",
+                    request_id,
+                );
+            }
+        }
+        let redirect_https = extract_json_bool_flex(body, "redirect_https")
+            .or_else(|| extract_json_bool_flex(body, "force_https"));
 
         let live = is_live_openwrt_sysroot(sysroot);
+        let mut schedule_https_reload = false;
         if live {
+            let prev_rh = parse_uci_file(Path::new("/etc/config/uhttpd"))
+                .iter()
+                .find(|s| s.stype == "uhttpd")
+                .map(|s| s.opt_bool("redirect_https", false))
+                .unwrap_or(false);
             let apply = (|| -> Result<(), String> {
                 if port.is_some() || pw_auth.is_some() || root_pw_auth.is_some() || iface.is_some()
                 {
@@ -1721,8 +2108,11 @@ pub fn handle_security_access_post(
                         )?;
                     }
                     if let Some(ref ifn) = iface {
-                        if !ifn.is_empty() && is_valid_uci_ident(ifn) {
-                            uci_set(&format!("{db_ref}.Interface"), ifn)?;
+                        let trimmed = ifn.trim();
+                        if trimmed.is_empty() {
+                            uci_delete_quiet(&format!("{db_ref}.Interface"));
+                        } else {
+                            uci_set(&format!("{db_ref}.Interface"), trimmed)?;
                         }
                     }
                     uci_commit_and_reload("dropbear", &[("/etc/init.d/dropbear", &["reload"])])?;
@@ -1734,12 +2124,27 @@ pub fn handle_security_access_post(
                     .or_else(|| find_live_uci_section_ref("uhttpd", "uhttpd", |_| true))
                     .unwrap_or_else(|| "uhttpd.main".to_string());
                     uci_set(&format!("{uh_ref}.redirect_https"), if rh { "1" } else { "0" })?;
-                    uci_commit_and_reload("uhttpd", &[("/etc/init.d/uhttpd", &["reload"])])?;
+                    run_uci_cmd(&["commit", "uhttpd"])?;
+                    if rh != prev_rh {
+                        schedule_https_reload = true;
+                    } else if rh && Path::new("/etc/init.d/uhttpd").exists() {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/uhttpd",
+                            &["reload"],
+                            5000,
+                        );
+                    }
                 }
                 Ok(())
             })();
             if let Err(e) = apply {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            if schedule_https_reload {
+                // Delay 1s so HTTP 200 completes before ferro-apid + uhttpd hand off port 80/443.
+                let _ = spawn_detached_shell_cmd(
+                    "sleep 1 && (/etc/init.d/uhttpd reload 2>/dev/null || true); /etc/init.d/ferro-apid reload",
+                );
             }
         }
         let receipt = build_write_receipt(
@@ -1753,6 +2158,7 @@ pub fn handle_security_access_post(
         w.kv_str("action", &action);
         w.kv_bool("saved", true);
         w.kv_bool("applied_live", live);
+        w.kv_bool("reloading_http_plane", schedule_https_reload);
         w.key("receipt");
         receipt.write_json(&mut w);
         w.end_obj();
@@ -1801,8 +2207,19 @@ pub fn handle_security_access_post(
                 h != fp
             });
         } else if let Some(idx) = idx_opt {
-            if (idx as usize) < lines.len() {
-                lines.remove(idx as usize);
+            let mut active_pos: u64 = 0;
+            let mut remove_at: Option<usize> = None;
+            for (i, line) in lines.iter().enumerate() {
+                if !line.starts_with('#') {
+                    if active_pos == idx {
+                        remove_at = Some(i);
+                        break;
+                    }
+                    active_pos += 1;
+                }
+            }
+            if let Some(pos) = remove_at {
+                lines.remove(pos);
             }
         }
     }
@@ -1831,6 +2248,15 @@ pub fn handle_security_access_post(
     HttpResponse::json(200, w.into_string())
 }
 
+/// Derive a non-reversible opaque reference for a session ID so the raw `ferro_session`
+/// HttpOnly cookie token is NEVER exposed to frontend JS.
+pub fn session_ref_from_id(session_id: &str) -> String {
+    let mut pre = String::with_capacity(20 + session_id.len());
+    pre.push_str("ferro-session-ref:");
+    pre.push_str(session_id);
+    bytes_to_hex(&sha256(pre.as_bytes()))[..12].to_string()
+}
+
 pub fn handle_security_sessions_get(
     auth: &AuthEngine,
     now_sec: u64,
@@ -1842,16 +2268,17 @@ pub fn handle_security_sessions_get(
         board,
         true,
         HwProgrammed::NotApplicable,
-        "live ferro-apid server-side sessions",
+        "live ferro-apid server-side sessions (opaque session_ref; raw cookie never exposed)",
     );
     let mut w = JsonWriter::with_capacity(1024);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("sessions");
     for s in &sessions {
+        let sref = session_ref_from_id(&s.session_id);
         w.begin_obj();
-        w.kv_str("session_id", &s.session_id);
-        w.kv_str("id", &s.session_id);
+        w.kv_str("session_ref", &sref);
+        w.kv_str("id", &sref);
         w.kv_str("username", &s.username);
         w.kv_u64("created_at_sec", s.created_at_sec);
         w.kv_u64("expires_at_sec", s.expires_at_sec);
@@ -1866,17 +2293,29 @@ pub fn handle_security_sessions_get(
 }
 
 pub fn handle_security_session_revoke(
-    session_id: &str,
+    session_ref_or_id: &str,
     auth: &AuthEngine,
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let revoked = auth.revoke_session(session_id);
-    if !revoked {
-        return HttpResponse::error_json(404, "NOT_FOUND", "session_id not found", request_id);
-    }
-    let disconnected_sse = sse.disconnect_session(session_id);
+    let resolved_sid = if auth.revoke_session(session_ref_or_id) {
+        Some(session_ref_or_id.to_string())
+    } else {
+        let matched = auth
+            .list_sessions(0)
+            .into_iter()
+            .find(|s| session_ref_from_id(&s.session_id) == session_ref_or_id)
+            .map(|s| s.session_id);
+        match matched {
+            Some(real_sid) if auth.revoke_session(&real_sid) => Some(real_sid),
+            _ => None,
+        }
+    };
+    let Some(real_sid) = resolved_sid else {
+        return HttpResponse::error_json(404, "NOT_FOUND", "session not found", request_id);
+    };
+    let disconnected_sse = sse.disconnect_session(&real_sid);
     let receipt = build_write_receipt(
         board,
         HwProgrammed::NotApplicable,
@@ -1920,13 +2359,14 @@ pub fn handle_upnp_get(
     w.kv_bool("enabled", enabled);
     w.key_arr("leases");
     for line in leases_raw.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
+        let parts: Vec<&str> = line.splitn(6, ':').collect();
         if parts.len() >= 5 {
             w.begin_obj();
             w.kv_str("proto", parts[0]);
             w.kv_str("ext_port", parts[1]);
             w.kv_str("int_ip", parts[2]);
             w.kv_str("int_port", parts[3]);
+            w.kv_str("expiry", parts[4]);
             w.kv_str("description", parts.get(5).copied().unwrap_or(""));
             w.end_obj();
         }
@@ -1953,14 +2393,28 @@ pub fn handle_upnp_post(
                 .unwrap_or_else(|| "upnpd.config".to_string());
             let apply = (|| -> Result<(), String> {
                 uci_set(&format!("{sec_ref}.enabled"), if en { "1" } else { "0" })?;
-                uci_commit_and_reload(
-                    "upnpd",
-                    &[("/etc/init.d/miniupnpd", &[if en { "restart" } else { "stop" }]) ],
-                )
+                if en {
+                    uci_commit_and_reload(
+                        "upnpd",
+                        &[
+                            ("/etc/init.d/miniupnpd", &["enable"]),
+                            ("/etc/init.d/miniupnpd", &["restart"]),
+                        ],
+                    )
+                } else {
+                    uci_commit_and_reload(
+                        "upnpd",
+                        &[
+                            ("/etc/init.d/miniupnpd", &["stop"]),
+                            ("/etc/init.d/miniupnpd", &["disable"]),
+                        ],
+                    )
+                }
             })();
             if let Err(e) = apply {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            let _ = fs::remove_file(tx_state_dir.join("upnp_state.tsv"));
         }
     } else {
         let path = tx_state_dir.join("upnp_state.tsv");
@@ -2026,9 +2480,21 @@ pub fn handle_services_dhcp_get(
     for p in &pools {
         let pname = p.name.as_str();
         let ov = |k: &str| staged_pools.get(&format!("{pname}.{k}")).map(|s| s.as_str());
+        let ignore = ov("ignore")
+            .map(|v| matches!(v, "1" | "true"))
+            .unwrap_or_else(|| p.opt_bool("ignore", false));
+        // Never fabricate `ra='server'` / `dhcpv6='server'` when absent in UCI (e.g. `dhcp.wan`).
+        let dhcpv6 = ov("dhcpv6")
+            .or_else(|| p.opt("dhcpv6"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or("disabled");
+        let ra = ov("ra")
+            .or_else(|| p.opt("ra"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or("disabled");
         let ra_slaac = ov("ra_slaac")
             .map(|v| matches!(v, "1" | "true"))
-            .unwrap_or_else(|| p.opt_bool("ra_slaac", true));
+            .unwrap_or_else(|| p.opt_bool("ra_slaac", ra != "disabled"));
         let ra_flags: Vec<String> = if let Some(ov_flags) = ov("ra_flags") {
             ov_flags
                 .split(',')
@@ -2062,8 +2528,8 @@ pub fn handle_services_dhcp_get(
         w.kv_str("start", ov("start").or_else(|| p.opt("start")).unwrap_or("100"));
         w.kv_str("limit", ov("limit").or_else(|| p.opt("limit")).unwrap_or("150"));
         w.kv_str("leasetime", ov("leasetime").or_else(|| p.opt("leasetime")).unwrap_or("12h"));
-        w.kv_str("dhcpv6", ov("dhcpv6").or_else(|| p.opt("dhcpv6")).unwrap_or("server"));
-        w.kv_str("ra", ov("ra").or_else(|| p.opt("ra")).unwrap_or("server"));
+        w.kv_str("dhcpv6", dhcpv6);
+        w.kv_str("ra", ra);
         w.kv_bool("ra_slaac", ra_slaac);
         w.key_arr("ra_flags");
         for fl in &ra_flags {
@@ -2072,7 +2538,7 @@ pub fn handle_services_dhcp_get(
         w.end_arr();
         w.kv_str("ndp", ndp);
         w.kv_str("ra_default", ra_default);
-        w.kv_bool("ignore", p.opt_bool("ignore", false));
+        w.kv_bool("ignore", ignore);
         w.end_obj();
     }
     w.end_arr();
@@ -2110,7 +2576,7 @@ pub fn handle_services_dhcp_get(
             w.kv_str("name", &row[2]);
             w.kv_str("mac", &row[0]);
             w.kv_str("ip", &row[1]);
-            w.kv_str("hostid", "");
+            w.kv_str("hostid", row.get(3).map(|s| s.as_str()).unwrap_or(""));
             w.end_obj();
         }
     }
@@ -2166,6 +2632,56 @@ pub fn handle_services_dhcp_post(
             .or_else(|| extract_json_u64_flex(body, "ra_default").map(|v| v.to_string()));
         let ignore = extract_json_bool_flex(body, "ignore");
 
+        if let Some(v) = start {
+            if v > 65534 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "DHCP start 必须 <= 65534",
+                    request_id,
+                );
+            }
+        }
+        if let Some(v) = limit {
+            if v > 65534 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "DHCP limit 必须 <= 65534",
+                    request_id,
+                );
+            }
+        }
+        if let Some(ref v) = leasetime {
+            if !v.trim().is_empty() && !is_valid_dhcp_leasetime(v) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "无效的 DHCP 租期 leasetime（示例：12h、30m、infinite）",
+                    request_id,
+                );
+            }
+        }
+        if let Some(ref v) = dhcpv6 {
+            if !v.is_empty() && !matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "dhcpv6 仅支持 server、relay、hybrid 或 disabled",
+                    request_id,
+                );
+            }
+        }
+        if let Some(ref v) = ra {
+            if !v.is_empty() && !matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "ra 仅支持 server、relay、hybrid 或 disabled",
+                    request_id,
+                );
+            }
+        }
         if let Some(ref flags) = ra_flags {
             for fl in flags {
                 if !matches!(
@@ -2304,6 +2820,12 @@ pub fn handle_services_dhcp_post(
                     map.insert(format!("{pool_name}.ra_default"), v);
                 }
             }
+            if let Some(ig) = ignore {
+                map.insert(
+                    format!("{pool_name}.ignore"),
+                    if ig { "1" } else { "0" }.to_string(),
+                );
+            }
             if let Err(e) = save_tsv_map(&path, &map) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
@@ -2333,7 +2855,8 @@ pub fn handle_services_dhcp_post(
     let name = extract_json_string(body, "name")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "host".into());
-    let hostid = extract_json_string(body, "hostid").unwrap_or_default();
+    let hostid_opt = extract_json_string(body, "hostid");
+    let hostid = hostid_opt.clone().unwrap_or_default();
     let is_delete = matches!(action.as_str(), "delete_static" | "delete_static_lease");
 
     if !is_delete {
@@ -2350,6 +2873,23 @@ pub fn handle_services_dhcp_post(
                 400,
                 "VALIDATION_ERROR",
                 "invalid MAC address format",
+                request_id,
+            );
+        }
+        if ip.trim().parse::<std::net::Ipv4Addr>().is_err() {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid IPv4 address for static lease",
+                request_id,
+            );
+        }
+        let hid = hostid.trim();
+        if !hid.is_empty() && (hid.len() > 16 || !hid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid IPv6 hostid (expected 1-16 hex digits)",
                 request_id,
             );
         }
@@ -2393,7 +2933,13 @@ pub fn handle_services_dhcp_post(
             if is_delete {
                 if let Some(sec_ref) = find_host() {
                     run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])?;
+                    uci_commit_and_reload(
+                        "dhcp",
+                        &[
+                            ("/etc/init.d/dnsmasq", &["reload"]),
+                            ("/etc/init.d/odhcpd", &["reload"]),
+                        ],
+                    )?;
                 }
             } else {
                 let sec_ref = if action == "edit_static" {
@@ -2410,12 +2956,22 @@ pub fn handle_services_dhcp_post(
                 uci_set(&format!("{sec_ref}.name"), &name)?;
                 uci_delete_quiet(&format!("{sec_ref}.mac"));
                 uci_add_list(&format!("{sec_ref}.mac"), &mac_norm)?;
-                uci_set(&format!("{sec_ref}.ip"), &ip)?;
+                uci_set(&format!("{sec_ref}.ip"), ip.trim())?;
                 uci_set(&format!("{sec_ref}.dns"), "1")?;
-                if !hostid.trim().is_empty() {
-                    uci_set(&format!("{sec_ref}.hostid"), hostid.trim())?;
+                if hostid_opt.is_some() {
+                    if !hostid.trim().is_empty() {
+                        uci_set(&format!("{sec_ref}.hostid"), hostid.trim())?;
+                    } else {
+                        uci_delete_quiet(&format!("{sec_ref}.hostid"));
+                    }
                 }
-                uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])?;
+                uci_commit_and_reload(
+                    "dhcp",
+                    &[
+                        ("/etc/init.d/dnsmasq", &["reload"]),
+                        ("/etc/init.d/odhcpd", &["reload"]),
+                    ],
+                )?;
             }
             Ok(())
         })();
@@ -2426,7 +2982,7 @@ pub fn handle_services_dhcp_post(
         let _ = save_tsv_rows(&path, &rows);
     } else {
         if !is_delete {
-            rows.push(vec![mac_norm, ip, name]);
+            rows.push(vec![mac_norm, ip.trim().to_string(), name, hostid.trim().to_string()]);
         }
         if let Err(e) = save_tsv_rows(&path, &rows) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -2464,9 +3020,10 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("device", lan.and_then(|s| s.opt("device")).unwrap_or("br-lan"));
-    w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or("192.168.100.1"));
+    w.kv_str("ipaddr", lan.and_then(|s| s.opt("ipaddr")).unwrap_or("192.168.10.1"));
     w.kv_str("netmask", lan.and_then(|s| s.opt("netmask")).unwrap_or("255.255.255.0"));
-    w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or("60"));
+    // Never overwrite an explicitly cleared/absent `ip6assign` with a fabricated default `"60"`.
+    w.kv_str("ip6assign", lan.and_then(|s| s.opt("ip6assign")).unwrap_or(""));
     w.key_arr("routes6");
     for r in &uci_routes6 {
         let tgt = r.opt("target").unwrap_or("");
@@ -2495,29 +3052,57 @@ pub fn handle_services_dns_get(
     let dnsmasq = uci.iter().find(|s| s.stype == "dnsmasq");
     let domains: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "domain").collect();
     let staged_hosts = load_tsv_rows(&tx_state_dir.join("dns_hosts.tsv"));
+    let staged_cfg = load_tsv_map(&tx_state_dir.join("dns_settings.tsv"));
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty(),
+        !uci.is_empty() || !staged_cfg.is_empty(),
         HwProgrammed::NotApplicable,
         "dnsmasq upstreams, cachesize & custom host mappings",
     );
 
+    let cachesize = staged_cfg
+        .get("cachesize")
+        .map(|s| s.as_str())
+        .or_else(|| dnsmasq.and_then(|d| d.opt("cachesize")))
+        .unwrap_or("1500");
+    let rebind_protection = staged_cfg
+        .get("rebind_protection")
+        .map(|v| matches!(v.as_str(), "1" | "true"))
+        .unwrap_or_else(|| {
+            dnsmasq
+                .map(|d| d.opt_bool("rebind_protection", true))
+                .unwrap_or(true)
+        });
+    let noresolv = staged_cfg
+        .get("noresolv")
+        .map(|v| matches!(v.as_str(), "1" | "true"))
+        .unwrap_or_else(|| {
+            dnsmasq
+                .map(|d| d.opt_bool("noresolv", false))
+                .unwrap_or(false)
+        });
+    let servers: Vec<String> = if let Some(staged_srv) = staged_cfg.get("servers") {
+        staged_srv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        dnsmasq
+            .and_then(|d| d.lists.get("server"))
+            .cloned()
+            .unwrap_or_default()
+    };
+
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str(
-        "cachesize",
-        dnsmasq.and_then(|d| d.opt("cachesize")).unwrap_or("1500"),
-    );
-    w.kv_bool(
-        "rebind_protection",
-        dnsmasq.map(|d| d.opt_bool("rebind_protection", true)).unwrap_or(true),
-    );
+    w.kv_str("cachesize", cachesize);
+    w.kv_bool("rebind_protection", rebind_protection);
+    w.kv_bool("noresolv", noresolv);
     w.key_arr("servers");
-    if let Some(servers) = dnsmasq.and_then(|d| d.lists.get("server")) {
-        for s in servers {
-            w.val_str(s);
-        }
+    for s in &servers {
+        w.val_str(s);
     }
     w.end_arr();
     w.key_arr("hosts");
@@ -2530,8 +3115,13 @@ pub fn handle_services_dns_get(
     }
     for row in &staged_hosts {
         if row.len() >= 2 {
+            let row_id = row
+                .get(2)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("{}|{}", row[0], row[1]));
             w.begin_obj();
-            w.kv_str("id", &row[0]);
+            w.kv_str("id", &row_id);
             w.kv_str("domain", &row[0]);
             w.kv_str("ip", &row[1]);
             w.end_obj();
@@ -2555,18 +3145,28 @@ pub fn handle_services_dns_post(
     let live = is_live_openwrt_for_tx(tx_state_dir);
 
     if matches!(action.as_str(), "add_host" | "edit_host" | "delete_host") {
+        let id = extract_json_string(body, "id")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let domain = extract_json_string(body, "domain")
             .or_else(|| extract_json_string(body, "name"))
-            .unwrap_or_default();
-        let old_domain = extract_json_string(body, "old_domain").unwrap_or_default();
-        let ip = extract_json_string(body, "ip").unwrap_or_default();
-        let path = tx_state_dir.join("dns_hosts.tsv");
-        let mut rows = load_tsv_rows(&path);
-        rows.retain(|r| {
-            let first = r.first().map(|s| s.as_str());
-            first != Some(domain.as_str())
-                && (old_domain.is_empty() || first != Some(old_domain.as_str()))
-        });
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let old_domain = extract_json_string(body, "old_domain")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let ip = extract_json_string(body, "ip")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let old_ip = extract_json_string(body, "old_ip")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
         if action != "delete_host" {
             if domain.is_empty() || ip.is_empty() {
                 return HttpResponse::error_json(
@@ -2576,47 +3176,206 @@ pub fn handle_services_dns_post(
                     request_id,
                 );
             }
-            if !is_valid_host_or_ip(&domain) || !is_valid_host_or_ip(&ip) {
+            if !is_valid_dns_host_domain(&domain) || ip.parse::<std::net::IpAddr>().is_err() {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "invalid domain or IP format",
+                    "invalid domain or IPv4/IPv6 address format",
                     request_id,
                 );
             }
         }
+
+        let new_is_v6 = ip.parse::<std::net::Ipv6Addr>().is_ok();
+        let target_old_dom = if !old_domain.is_empty() {
+            old_domain.as_str()
+        } else {
+            domain.as_str()
+        };
+
+        let path = tx_state_dir.join("dns_hosts.tsv");
+        let mut rows = load_tsv_rows(&path);
+        let before_len = rows.len();
+
+        // Preserve co-existing A + AAAA records for the same domain:
+        // - `add_host` only replaces exact `(domain, ip)` match
+        // - `edit_host` matches by `id`, or `(old_domain, old_ip)`, or same-family `(old_domain, v4/v6)`
+        // - `delete_host` matches by `id`, or exact `(domain, ip)` if `ip` provided, else `domain`
+        let row_matches_id = |r: &Vec<String>, target_id: &str| -> bool {
+            if target_id.is_empty() {
+                return false;
+            }
+            if r.get(2).map(|s| s.as_str()) == Some(target_id) {
+                return true;
+            }
+            if r.len() >= 2 && format!("{}|{}", r[0], r[1]) == target_id {
+                return true;
+            }
+            false
+        };
+        if action == "add_host" {
+            rows.retain(|r| {
+                !(r.first().map(|s| s.eq_ignore_ascii_case(&domain)).unwrap_or(false)
+                    && r.get(1).map(|s| s.as_str()) == Some(ip.as_str()))
+            });
+        } else if action == "edit_host" {
+            let mut removed = false;
+            rows.retain(|r| {
+                if removed {
+                    return true;
+                }
+                let matched = if !id.is_empty() {
+                    row_matches_id(r, &id)
+                } else if !old_ip.is_empty() {
+                    r.first()
+                        .map(|s| s.eq_ignore_ascii_case(target_old_dom))
+                        .unwrap_or(false)
+                        && r.get(1).map(|s| s.as_str()) == Some(old_ip.as_str())
+                } else {
+                    let row_is_v6 = r
+                        .get(1)
+                        .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+                        .is_some();
+                    r.first()
+                        .map(|s| s.eq_ignore_ascii_case(target_old_dom))
+                        .unwrap_or(false)
+                        && row_is_v6 == new_is_v6
+                };
+                if matched {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            // delete_host
+            rows.retain(|r| {
+                if !id.is_empty() {
+                    return !row_matches_id(r, &id);
+                }
+                let dom_eq = r
+                    .first()
+                    .map(|s| s.eq_ignore_ascii_case(&domain))
+                    .unwrap_or(false);
+                if !ip.is_empty() {
+                    !(dom_eq && r.get(1).map(|s| s.as_str()) == Some(ip.as_str()))
+                } else {
+                    !dom_eq
+                }
+            });
+        }
+
         if live {
-            let find_dom = || {
+            let find_dom_for_add = || {
                 find_live_uci_section_ref("dhcp", "domain", |s| {
-                    (!old_domain.is_empty() && s.opt("name") == Some(old_domain.as_str()))
-                        || s.opt("name") == Some(domain.as_str())
+                    s.opt("name")
+                        .map(|n| n.eq_ignore_ascii_case(&domain))
+                        .unwrap_or(false)
+                        && s.opt("ip") == Some(ip.as_str())
+                })
+            };
+            let find_dom_for_edit = || {
+                if !id.is_empty() && !id.starts_with('@') {
+                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| s.name == id) {
+                        return Some(r);
+                    }
+                }
+                if !old_ip.is_empty() {
+                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| {
+                        s.opt("name")
+                            .map(|n| n.eq_ignore_ascii_case(target_old_dom))
+                            .unwrap_or(false)
+                            && s.opt("ip") == Some(old_ip.as_str())
+                    }) {
+                        return Some(r);
+                    }
+                }
+                find_live_uci_section_ref("dhcp", "domain", |s| {
+                    let sec_is_v6 = s
+                        .opt("ip")
+                        .and_then(|v| v.parse::<std::net::Ipv6Addr>().ok())
+                        .is_some();
+                    s.opt("name")
+                        .map(|n| n.eq_ignore_ascii_case(target_old_dom))
+                        .unwrap_or(false)
+                        && sec_is_v6 == new_is_v6
+                })
+            };
+            let find_dom_for_delete = || {
+                if !id.is_empty() && !id.starts_with('@') {
+                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| s.name == id) {
+                        return Some(r);
+                    }
+                }
+                if !ip.is_empty() {
+                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| {
+                        s.opt("name")
+                            .map(|n| n.eq_ignore_ascii_case(&domain))
+                            .unwrap_or(false)
+                            && s.opt("ip") == Some(ip.as_str())
+                    }) {
+                        return Some(r);
+                    }
+                }
+                find_live_uci_section_ref("dhcp", "domain", |s| {
+                    s.opt("name")
+                        .map(|n| n.eq_ignore_ascii_case(&domain))
+                        .unwrap_or(false)
                         || s.name == domain
                 })
             };
-            let apply = (|| -> Result<(), String> {
-                if action == "delete_host" {
-                    if let Some(sec_ref) = find_dom() {
-                        run_uci_cmd(&["delete", &sec_ref])?;
-                        uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])?;
-                    }
-                } else {
-                    let sec_ref = match find_dom() {
-                        Some(r) => r,
-                        None => uci_add_section("dhcp", "domain")?,
+
+            if action == "delete_host" {
+                let Some(sec_ref) = find_dom_for_delete() else {
+                    return HttpResponse::error_json(
+                        404,
+                        "NOT_FOUND",
+                        "未找到指定的 DNS 主机记录",
+                        request_id,
+                    );
+                };
+                let apply = (|| -> Result<(), String> {
+                    run_uci_cmd(&["delete", &sec_ref])?;
+                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
+                })();
+                if let Err(e) = apply {
+                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+                }
+            } else {
+                let apply = (|| -> Result<(), String> {
+                    let sec_ref = if action == "edit_host" {
+                        match find_dom_for_edit() {
+                            Some(r) => r,
+                            None => uci_add_section("dhcp", "domain")?,
+                        }
+                    } else {
+                        match find_dom_for_add() {
+                            Some(r) => r,
+                            None => uci_add_section("dhcp", "domain")?,
+                        }
                     };
                     uci_set(&format!("{sec_ref}.name"), &domain)?;
                     uci_set(&format!("{sec_ref}.ip"), &ip)?;
-                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])?;
+                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
+                })();
+                if let Err(e) = apply {
+                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
                 }
-                Ok(())
-            })();
-            if let Err(e) = apply {
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
             let _ = save_tsv_rows(&path, &rows);
         } else {
+            if action == "delete_host" && rows.len() == before_len {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "未找到指定的 DNS 主机记录",
+                    request_id,
+                );
+            }
             if action != "delete_host" {
-                rows.push(vec![domain, ip]);
+                let rec_id = format!("{domain}|{ip}");
+                rows.push(vec![domain, ip, rec_id]);
             }
             if let Err(e) = save_tsv_rows(&path, &rows) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -2626,6 +3385,29 @@ pub fn handle_services_dns_post(
         let cachesize = extract_json_u64_flex(body, "cachesize");
         let rebind = extract_json_bool_flex(body, "rebind_protection");
         let servers = extract_json_string_list(body, "servers");
+        let noresolv_explicit = extract_json_bool_flex(body, "noresolv");
+
+        if let Some(ref srv_list) = servers {
+            for srv in srv_list {
+                if !is_valid_dns_server(srv) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        &format!("无效的上游 DNS 服务器格式: {srv}"),
+                        request_id,
+                    );
+                }
+            }
+        }
+
+        // Sync `noresolv` cleanly when custom upstream servers are toggled:
+        // explicit `noresolv` wins; otherwise non-empty custom servers => `noresolv=1`, empty => `noresolv=0`.
+        let effective_noresolv = noresolv_explicit.or_else(|| {
+            servers
+                .as_ref()
+                .map(|list| list.iter().any(|s| !s.trim().is_empty()))
+        });
+
         if live {
             let sec_ref = find_live_uci_section_ref("dhcp", "dnsmasq", |_| true)
                 .unwrap_or_else(|| "dhcp.@dnsmasq[0]".to_string());
@@ -2640,27 +3422,35 @@ pub fn handle_services_dns_post(
                     uci_delete_quiet(&format!("{sec_ref}.server"));
                     for srv in srv_list {
                         let clean = srv.trim();
-                        if !clean.is_empty() && clean.len() <= 128 && !clean.bytes().any(|b| b < 0x20) {
+                        if !clean.is_empty() {
                             uci_add_list(&format!("{sec_ref}.server"), clean)?;
                         }
                     }
+                }
+                if let Some(nr) = effective_noresolv {
+                    uci_set(&format!("{sec_ref}.noresolv"), if nr { "1" } else { "0" })?;
                 }
                 uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
             })();
             if let Err(e) = apply {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            let _ = fs::remove_file(tx_state_dir.join("dns_settings.tsv"));
         } else {
             let path = tx_state_dir.join("dns_settings.tsv");
             let mut map = load_tsv_map(&path);
             if let Some(cs) = cachesize {
-                map.insert("cachesize".to_string(), cs.to_string());
+                map.insert("cachesize".to_string(), cs.min(100_000).to_string());
             }
             if let Some(rb) = rebind {
                 map.insert("rebind_protection".to_string(), if rb { "1" } else { "0" }.to_string());
             }
             if let Some(ref srv_list) = servers {
-                map.insert("servers".to_string(), srv_list.join(","));
+                let clean: Vec<&str> = srv_list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                map.insert("servers".to_string(), clean.join(","));
+            }
+            if let Some(nr) = effective_noresolv {
+                map.insert("noresolv".to_string(), if nr { "1" } else { "0" }.to_string());
             }
             if let Err(e) = save_tsv_map(&path, &map) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -2809,24 +3599,60 @@ pub fn handle_services_routes_post(
     let live = is_live_openwrt_for_tx(tx_state_dir);
 
     if action == "edit_lan" {
-        let ipaddr = extract_json_string(body, "ipaddr").unwrap_or_default();
-        let netmask = extract_json_string(body, "netmask").unwrap_or_else(|| "255.255.255.0".into());
-        let ip6assign = extract_json_string(body, "ip6assign");
-        if ipaddr.is_empty() || !is_valid_host_or_ip(&ipaddr) {
+        let ipaddr = extract_json_string(body, "ipaddr")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let netmask = extract_json_string(body, "netmask")
+            .unwrap_or_else(|| "255.255.255.0".into())
+            .trim()
+            .to_string();
+        let ip6assign = extract_json_string(body, "ip6assign")
+            .or_else(|| extract_json_u64(body, "ip6assign").map(|n| n.to_string()));
+        if !is_valid_lan_ipv4(&ipaddr) {
             return HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
-                "valid LAN ipaddr required",
+                "无效的 LAN IPv4 地址（不能为广播、回环或未指定地址）",
                 request_id,
             );
         }
+        if !is_valid_ipv4_netmask(&netmask) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "无效的 LAN 子网掩码（须为合法连续 IPv4 掩码，如 255.255.255.0）",
+                request_id,
+            );
+        }
+        let ip6assign_norm: Option<Option<String>> = if let Some(ref p6) = ip6assign {
+            let trimmed = p6.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                Some(None)
+            } else {
+                match trimmed.parse::<u8>() {
+                    Ok(n) if (1..=64).contains(&n) => Some(Some(n.to_string())),
+                    _ => {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "无效的 IPv6 前缀分配长度 ip6assign（留空/0 表示禁用，或填写 1..=64）",
+                            request_id,
+                        );
+                    }
+                }
+            }
+        } else {
+            None
+        };
         if live {
             let apply = (|| -> Result<(), String> {
                 uci_set("network.lan.ipaddr", &ipaddr)?;
                 uci_set("network.lan.netmask", &netmask)?;
-                if let Some(ref p6) = ip6assign {
-                    if !p6.trim().is_empty() {
-                        uci_set("network.lan.ip6assign", p6.trim())?;
+                if let Some(ref opt_v) = ip6assign_norm {
+                    match opt_v {
+                        Some(v) => uci_set("network.lan.ip6assign", v)?,
+                        None => uci_delete_quiet("network.lan.ip6assign"),
                     }
                 }
                 uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])
@@ -3143,6 +3969,7 @@ pub fn handle_services_ddns_get(
             );
             w.kv_str("username", s.opt("username").unwrap_or(""));
             w.kv_str("interface", s.opt("interface").unwrap_or("wan"));
+            w.kv_bool("use_ipv6", s.opt_bool("use_ipv6", false));
             w.kv_bool("enabled", s.opt_bool("enabled", false));
             w.kv_bool("has_password", s.opt("password").is_some());
             w.end_obj();
@@ -3173,13 +4000,28 @@ pub fn handle_services_ddns_post(
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "force_update".into());
     let name = extract_json_string(body, "name")
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "default".into());
-    if !is_valid_uci_ident(&name) {
+    // UCI named section identifiers only allow `[a-zA-Z0-9_]` (hyphens `-` are illegal in UCI).
+    if !is_valid_uci_section_name(&name) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "invalid DDNS service section name",
+            "DDNS 配置名称仅支持字母、数字与下划线（禁止使用连字符 -）",
+            request_id,
+        );
+    }
+
+    let interface = extract_json_string(body, "interface")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wan".into());
+    if matches!(action.as_str(), "add" | "edit" | "save") && !is_valid_uci_ident(&interface) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "invalid DDNS interface name",
             request_id,
         );
     }
@@ -3197,12 +4039,13 @@ pub fn handle_services_ddns_post(
                         .or_else(|| extract_json_string(body, "lookup_host"))
                         .unwrap_or_default();
                     let service_name = extract_json_string(body, "service_name").unwrap_or_default();
-                    let username = extract_json_string(body, "username").unwrap_or_default();
+                    let username_opt = extract_json_string(body, "username");
                     let password = extract_json_string(body, "password").unwrap_or_default();
-                    let interface = extract_json_string(body, "interface")
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "wan".into());
+                    let clear_password =
+                        extract_json_bool_flex(body, "clear_password").unwrap_or(false);
                     let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(true);
+                    let use_ipv6 = extract_json_bool_flex(body, "use_ipv6")
+                        .unwrap_or_else(|| interface.eq_ignore_ascii_case("wan6"));
                     uci_set(&format!("ddns.{name}"), "service")?;
                     if !service_name.trim().is_empty() {
                         uci_set(&format!("ddns.{name}.service_name"), service_name.trim())?;
@@ -3211,25 +4054,55 @@ pub fn handle_services_ddns_post(
                         uci_set(&format!("ddns.{name}.domain"), domain.trim())?;
                         uci_set(&format!("ddns.{name}.lookup_host"), domain.trim())?;
                     }
-                    if !username.trim().is_empty() {
-                        uci_set(&format!("ddns.{name}.username"), username.trim())?;
+                    if let Some(ref u) = username_opt {
+                        if u.trim().is_empty() {
+                            uci_delete_quiet(&format!("ddns.{name}.username"));
+                        } else {
+                            uci_set(&format!("ddns.{name}.username"), u.trim())?;
+                        }
                     }
-                    if !password.is_empty() && password != "***REDACTED***" {
+                    if clear_password {
+                        uci_delete_quiet(&format!("ddns.{name}.password"));
+                    } else if !password.is_empty() && password != "***REDACTED***" {
                         uci_set(&format!("ddns.{name}.password"), &password)?;
                     }
-                    uci_set(&format!("ddns.{name}.interface"), interface.trim())?;
+                    uci_set(&format!("ddns.{name}.interface"), &interface)?;
                     uci_set(&format!("ddns.{name}.ip_source"), "network")?;
-                    uci_set(&format!("ddns.{name}.ip_network"), interface.trim())?;
+                    uci_set(&format!("ddns.{name}.ip_network"), &interface)?;
+                    uci_set(
+                        &format!("ddns.{name}.use_ipv6"),
+                        if use_ipv6 { "1" } else { "0" },
+                    )?;
                     uci_set(
                         &format!("ddns.{name}.enabled"),
                         if enabled { "1" } else { "0" },
                     )?;
-                    uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
+                    if enabled {
+                        uci_commit_and_reload(
+                            "ddns",
+                            &[
+                                ("/etc/init.d/ddns", &["enable"]),
+                                ("/etc/init.d/ddns", &["reload"]),
+                            ],
+                        )?;
+                    } else {
+                        uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
+                    }
                 }
                 "toggle" => {
                     if let Some(en) = extract_json_bool_flex(body, "enabled") {
                         uci_set(&format!("ddns.{name}.enabled"), if en { "1" } else { "0" })?;
-                        uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
+                        if en {
+                            uci_commit_and_reload(
+                                "ddns",
+                                &[
+                                    ("/etc/init.d/ddns", &["enable"]),
+                                    ("/etc/init.d/ddns", &["reload"]),
+                                ],
+                            )?;
+                        } else {
+                            uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
+                        }
                     }
                 }
                 _ => {
@@ -3445,20 +4318,20 @@ pub fn handle_services_tools_run(
             );
         }
         let cmd_res = match tool.as_str() {
-            "ping" => crate::live_hw::run_cmd_capture_timeout(
+            "ping" => crate::live_hw::run_cmd_capture_timeout_partial(
                 "ping",
-                &["-c", "4", "-W", "2", target_clean],
-                8000,
+                &["-n", "-c", "4", "-W", "2", target_clean],
+                10_000,
             ),
             "nslookup" => {
-                crate::live_hw::run_cmd_capture_timeout("nslookup", &[target_clean], 8000)
+                crate::live_hw::run_cmd_capture_timeout_partial("nslookup", &[target_clean], 8000)
             }
-            "traceroute" => crate::live_hw::run_cmd_capture_timeout(
+            "traceroute" => crate::live_hw::run_cmd_capture_timeout_partial(
                 "traceroute",
-                &["-m", "15", "-w", "2", target_clean],
-                8000,
+                &["-n", "-m", "15", "-w", "2", target_clean],
+                15_000,
             ),
-            "wol" => crate::live_hw::run_cmd_capture_timeout(
+            "wol" => crate::live_hw::run_cmd_capture_timeout_partial(
                 "etherwake",
                 &["-i", "br-lan", target_clean],
                 4000,
@@ -3466,14 +4339,21 @@ pub fn handle_services_tools_run(
             _ => Err("unsupported diagnostic tool".to_string()),
         };
 
-        let (status_str, exit_code, stdout, stderr) = match cmd_res {
-            Ok((code, out, err)) => (
-                if code == 0 { "completed" } else { "failed" },
+        let (status_str, exit_code, stdout, stderr, timed_out) = match cmd_res {
+            Ok((code, out, err, to)) => (
+                if to {
+                    "timeout"
+                } else if code == 0 {
+                    "completed"
+                } else {
+                    "failed"
+                },
                 code,
                 out,
                 err,
+                to,
             ),
-            Err(e) => ("failed", -1, String::new(), e),
+            Err(e) => ("failed", -1, String::new(), e, false),
         };
         let combined = if stderr.trim().is_empty() {
             stdout.clone()
@@ -3508,6 +4388,7 @@ pub fn handle_services_tools_run(
         w.kv_str("tool", &tool);
         w.kv_str("target", target_clean);
         w.kv_str("status", status_str);
+        w.kv_bool("timed_out", timed_out);
         w.kv_i64("exit_code", exit_code as i64);
         w.kv_str("output", &combined);
         w.kv_str("stdout", &stdout);
@@ -3787,9 +4668,13 @@ pub fn handle_lab_hwdiag(
     w.kv_u64("conntrack_total", snap.conntrack.total as u64);
     w.kv_u64("conntrack_hw_offload", snap.conntrack.hw_offload as u64);
     w.kv_u64("conntrack_sw_offload", snap.conntrack.sw_offload as u64);
-    w.kv_bool("hw_offload_zero_warning", snap.conntrack.total > 0 && snap.conntrack.hw_offload == 0);
+    w.kv_bool("conntrack_complete", snap.conntrack.complete);
+    w.kv_bool(
+        "hw_offload_zero_warning",
+        snap.conntrack.complete && snap.conntrack.total > 0 && snap.conntrack.hw_offload == 0,
+    );
     w.kv_u64("hw_rate_slots_used", slots_used as u64);
-    w.kv_u64("hw_rate_slots_max", 32);
+    w.kv_u64("hw_rate_slots_max", board.hw_rate_slots_max as u64);
     match snap.mem_avail_kb {
         Some(v) => w.kv_u64("mem_available_kib", v),
         None => w.kv_null("mem_available_kib"),
@@ -4261,16 +5146,33 @@ pub fn handle_system_general_post(
     let zonename = extract_json_string(body, "zonename");
 
     if let Some(ref h) = hostname {
-        let t = h.trim();
-        if t.is_empty()
-            || t.len() > 63
-            || t.starts_with('-')
-            || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        {
+        if !is_valid_rfc1123_hostname(h) {
             return HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
-                "invalid hostname format",
+                "无效的主机名（须符合 RFC 1123，仅支持字母、数字、连字符和点号，禁用下划线 _）",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref tz) = timezone {
+        let t = tz.trim();
+        if !t.is_empty() && !is_safe_uci_value(t) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid timezone format",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref zn) = zonename {
+        let t = zn.trim();
+        if !t.is_empty() && !is_safe_uci_value(t) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid zonename format",
                 request_id,
             );
         }
@@ -4514,6 +5416,14 @@ fn sync_optional_plugin_uci_live(name: &str, turn_on: bool) {
                 let _ = run_uci_cmd(&["commit", "upnpd"]);
             }
         }
+        "zte-fttrd" => {
+            if Path::new("/etc/config/zte_fttr").exists() {
+                let sec = find_live_uci_section_ref("zte_fttr", "fttr", |_| true)
+                    .unwrap_or_else(|| "zte_fttr.global".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "zte_fttr"]);
+            }
+        }
         "sqm-npu" => {
             if Path::new("/etc/config/sqm-npu").exists() {
                 let sec = find_live_uci_section_ref("sqm-npu", "wan", |_| true)
@@ -4707,6 +5617,11 @@ pub fn handle_system_services_get(
                     && read_uci_opt_bool(sysroot, "/etc/config/upnpd", "upnpd", "enabled")
                         .unwrap_or(true)
             }
+            "zte-fttrd" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/zte_fttr", "fttr", "enabled")
+                        .unwrap_or(true)
+            }
             "sqm-npu" => {
                 rc_enabled
                     && read_uci_opt_bool(sysroot, "/etc/config/sqm-npu", "wan", "enabled")
@@ -4790,11 +5705,14 @@ pub fn handle_system_service_action(
             "ddnsto_token_missing",
         );
     }
-    if name == "zte-fttrd" && action == "on" && board.fttr_uni56 == SupportLevel::Unsupported {
+    if name == "zte-fttrd"
+        && action == "on"
+        && board.fttr_uni56 == crate::receipt::SupportLevel::Unsupported
+    {
         return HttpResponse::error_json_reason(
             409,
             "BOARD_CAPABILITY_UNSUPPORTED",
-            "当前无下联 PON 独立版固件未启用 FTTR 从光猫控制",
+            "当前主板硬件不支持 FTTR 从光猫控制",
             request_id,
             "fttr_unsupported_on_board",
         );
@@ -4850,12 +5768,53 @@ pub fn handle_system_service_action(
     HttpResponse::json(200, w.into_string())
 }
 
+fn read_crontab_strict(path: &Path) -> Result<(String, bool), String> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok((s, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(e) => Err(format!("failed to read crontab {}: {e}", path.display())),
+    }
+}
+
+/// Strip ONLY FerroOS-managed auto-reboot cron entries (marked with `# ferro-auto-reboot`
+/// / `# ferro-scheduled-reboot` or legacy `# FerroOS 定时重启` header + following reboot command),
+/// strictly preserving every other user cron job.
+fn strip_managed_reboot_cron_lines(existing: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut drop_next_legacy_reboot = false;
+    for raw_line in existing.lines() {
+        let t = raw_line.trim();
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("# ferro-auto-reboot") || lower.contains("# ferro-scheduled-reboot") {
+            drop_next_legacy_reboot = false;
+            continue;
+        }
+        if t == "# FerroOS 定时重启" || lower == "# ferro-auto-reboot" || lower == "# ferro-scheduled-reboot" {
+            drop_next_legacy_reboot = true;
+            continue;
+        }
+        if drop_next_legacy_reboot {
+            drop_next_legacy_reboot = false;
+            if t.contains("/sbin/reboot") && t.contains("touch /etc/banner") {
+                continue;
+            }
+        }
+        kept.push(raw_line.to_string());
+    }
+    kept
+}
+
 pub fn handle_system_cron_get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let cron_path = resolve_in_sysroot(sysroot, "/etc/crontabs/root");
-    let content = fs::read_to_string(&cron_path).unwrap_or_default();
+    let (content, exists) = match read_crontab_strict(&cron_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return HttpResponse::error_json(500, "IO_ERROR", &e, "cron-get");
+        }
+    };
     let receipt = build_read_receipt(
         board,
-        cron_path.exists(),
+        exists,
         HwProgrammed::NotApplicable,
         "root crontab read from /etc/crontabs/root",
     );
@@ -4876,7 +5835,107 @@ pub fn handle_system_cron_post(
     request_id: &str,
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
-    let Some(content) = extract_json_string(body, "content") else {
+    let action = extract_json_string(body, "action").unwrap_or_default();
+    let raw_content = extract_json_string(body, "content");
+    let reboot_mode_opt = extract_json_string(body, "reboot_mode")
+        .or_else(|| {
+            if matches!(action.as_str(), "set_reboot" | "scheduled_reboot") {
+                extract_json_string(body, "mode")
+            } else {
+                None
+            }
+        });
+
+    let cron_path = resolve_in_sysroot(sysroot, "/etc/crontabs/root");
+
+    if matches!(action.as_str(), "set_reboot" | "scheduled_reboot")
+        || (raw_content.is_none() && reboot_mode_opt.is_some())
+    {
+        let (existing, _) = match read_crontab_strict(&cron_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return HttpResponse::error_json(500, "IO_ERROR", &e, request_id);
+            }
+        };
+        let mode = reboot_mode_opt
+            .unwrap_or_else(|| "off".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let mut lines = strip_managed_reboot_cron_lines(&existing);
+        match mode.as_str() {
+            "off" | "disabled" | "none" | "" => {}
+            "daily" | "weekly" => {
+                let hour = extract_json_u64_flex(body, "hour").unwrap_or(4);
+                let minute = extract_json_u64_flex(body, "minute").unwrap_or(0);
+                if hour > 23 || minute > 59 {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "定时重启时间无效（hour 需在 0..=23，minute 需在 0..=59）",
+                        request_id,
+                    );
+                }
+                let dow_field = if mode == "weekly" {
+                    let dow = extract_json_u64_flex(body, "dow")
+                        .or_else(|| extract_json_u64_flex(body, "weekday"))
+                        .unwrap_or(0);
+                    if dow > 7 {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "定时重启星期无效（dow 需在 0..=7）",
+                            request_id,
+                        );
+                    }
+                    dow.to_string()
+                } else {
+                    "*".to_string()
+                };
+                lines.push(format!(
+                    "{minute} {hour} * * {dow_field} sleep 70 && touch /etc/banner && /sbin/reboot # ferro-auto-reboot"
+                ));
+            }
+            _ => {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "reboot_mode 仅支持 off、daily 或 weekly",
+                    request_id,
+                );
+            }
+        }
+        let mut final_content = lines.join("\n");
+        if !final_content.is_empty() && !final_content.ends_with('\n') {
+            final_content.push('\n');
+        }
+        if let Some(p) = cron_path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if let Err(e) = write_file_atomic(&cron_path, &final_content) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        let _ = fs::set_permissions(&cron_path, fs::Permissions::from_mode(0o600));
+        if is_live_openwrt_sysroot(sysroot) && Path::new("/etc/init.d/cron").exists() {
+            let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/cron", &["reload"], 5000);
+        }
+        let receipt = build_write_receipt(
+            board,
+            HwProgrammed::NotApplicable,
+            format!("scheduled reboot updated ({mode}); existing user cron entries preserved"),
+        );
+        let mut w = JsonWriter::with_capacity(1024);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("saved", true);
+        w.kv_str("reboot_mode", &mode);
+        w.kv_str("content", &final_content);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
+    let Some(content) = raw_content else {
         return HttpResponse::error_json(400, "VALIDATION_ERROR", "missing crontab content", request_id);
     };
     if content.contains('\0') || content.len() > 16 * 1024 {
@@ -4896,7 +5955,6 @@ pub fn handle_system_cron_post(
             );
         }
     }
-    let cron_path = resolve_in_sysroot(sysroot, "/etc/crontabs/root");
     if let Some(p) = cron_path.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -4905,13 +5963,7 @@ pub fn handle_system_cron_post(
     }
     let _ = fs::set_permissions(&cron_path, fs::Permissions::from_mode(0o600));
     if is_live_openwrt_sysroot(sysroot) && Path::new("/etc/init.d/cron").exists() {
-        let _ = Command::new("/etc/init.d/cron")
-            .arg("reload")
-            .env_remove("LD_PRELOAD")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/cron", &["reload"], 5000);
     }
     let receipt = build_write_receipt(board, HwProgrammed::NotApplicable, "root crontab written atomically");
     let mut w = JsonWriter::with_capacity(512);
@@ -7284,7 +8336,7 @@ mod tests {
         let on_ok = handle_system_service_action("ddnsto", "on", Some(&sysroot), &board, "req-on");
         assert_eq!(on_ok.status, 200);
 
-        // `zte-fttrd` `on` rejected (409) on all boards in no-downstream-PON standalone build
+        // Standalone No-Downstream-PON release: `zte-fttrd` `on` rejected (409) across all boards
         let fttr_17n6 =
             handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board_17n6, "req-f6");
         assert_eq!(fttr_17n6.status, 409);
@@ -7317,6 +8369,386 @@ mod tests {
                 "{svc} off"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_security_services_and_cron_hardening() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_v420_ops_test_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let sysroot = dir.join("sysroot");
+        let state = dir.join("state");
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/crontabs")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let board = BoardCapabilities::detect(Some(&sysroot));
+
+        // 1. P0 Raw Cookie Leak: sessions GET emits opaque session_ref, NEVER raw session_id;
+        //    DELETE accepts either session_ref or raw session_id and disconnects SSE stream.
+        let auth = AuthEngine::new(crate::auth::AuthConfig::for_test_only("root", "SecPass123!"));
+        let sse = Arc::new(SseBus::new(8, 16));
+        let sess1 = auth.login("root", "SecPass123!", 1000).unwrap();
+        let _sub1 = sse.subscribe(sess1.session_id.clone(), None).unwrap();
+        let sref1 = session_ref_from_id(&sess1.session_id);
+        let list_resp = handle_security_sessions_get(&auth, 1001, Some(&sess1.session_id), &board);
+        assert_eq!(list_resp.status, 200);
+        let list_body = resp_body(&list_resp);
+        assert!(list_body.contains(&format!("\"session_ref\":\"{sref1}\"")), "{list_body}");
+        assert!(!list_body.contains(&sess1.session_id), "raw session_id leaked: {list_body}");
+
+        let rev_ref = handle_security_session_revoke(&sref1, &auth, &sse, &board, "rev-1");
+        assert_eq!(rev_ref.status, 200);
+        assert!(resp_body(&rev_ref).contains("\"disconnected_sse\":1"));
+        assert_eq!(auth.active_session_count(), 0);
+        assert_eq!(
+            handle_security_session_revoke(&sref1, &auth, &sse, &board, "rev-miss").status,
+            404
+        );
+
+        // Revoking by raw session_id remains backward compatible
+        let sess2 = auth.login("root", "SecPass123!", 1002).unwrap();
+        assert_eq!(
+            handle_security_session_revoke(&sess2.session_id, &auth, &sse, &board, "rev-raw").status,
+            200
+        );
+
+        // 2. NAT/SNAT/Rules strict validation & 404 on deleting missing entries
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post(
+                    "/api/security/nat",
+                    r#"{"action":"add","name":"bad_ip","proto":"tcp","src_dport":"80","dest_ip":"999.1.1.1"}"#,
+                ),
+                &state,
+                &board,
+                "nat-bad1",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post(
+                    "/api/security/nat",
+                    r#"{"action":"add","name":"bad_port","proto":"tcp","src_dport":"0","dest_ip":"192.168.10.20"}"#,
+                ),
+                &state,
+                &board,
+                "nat-bad2",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post(
+                    "/api/security/nat",
+                    r#"{"action":"add","name":"bad_proto","proto":"invalid","src_dport":"80","dest_ip":"192.168.10.20"}"#,
+                ),
+                &state,
+                &board,
+                "nat-bad3",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post(
+                    "/api/security/nat",
+                    r#"{"action":"add","name":"multi","proto":"tcp udp","src_dport":"80,443,8000-8010","dest_ip":"192.168.10.20","dest_port":"80,443,8000-8010"}"#,
+                ),
+                &state,
+                &board,
+                "nat-ok",
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_security_nat_post(
+                &make_post("/api/security/nat", r#"{"action":"delete","name":"nonexistent"}"#),
+                &state,
+                &board,
+                "nat-404",
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            handle_security_firewall_post(
+                &make_post("/api/security/firewall", r#"{"action":"del_snat","name":"nonexistent"}"#),
+                &state,
+                &board,
+                "snat-404",
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            handle_security_rules_mut(
+                &make_post("/api/security/rules", r#"{"action":"delete","name":"nonexistent"}"#),
+                &state,
+                &board,
+                true,
+                "rule-404",
+            )
+            .status,
+            404
+        );
+
+        // 3. SSH empty interface ("全部接口") & redirect_https honest default=false
+        let acc_get = resp_body(&handle_security_access_get(Some(&sysroot), &auth, &board));
+        assert!(acc_get.contains(r#""interface":"""#), "{acc_get}");
+        assert!(acc_get.contains(r#""redirect_https":false"#), "{acc_get}");
+        assert!(acc_get.contains(r#""force_https":false"#), "{acc_get}");
+        assert_eq!(
+            handle_security_access_post(
+                &make_post("/api/security/access", r#"{"interface":""}"#),
+                Some(&sysroot),
+                &board,
+                "ssh-all",
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_security_access_post(
+                &make_post("/api/security/access", r#"{"interface":"lan;reboot"}"#),
+                Some(&sysroot),
+                &board,
+                "ssh-bad",
+            )
+            .status,
+            400
+        );
+
+        // 4. Hostname RFC1123 rejects underscore `_`
+        assert_eq!(
+            handle_system_general_post(
+                &make_post("/api/system/general", r#"{"hostname":"bad_host"}"#),
+                &state,
+                &board,
+                "hn-bad",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_system_general_post(
+                &make_post("/api/system/general", r#"{"hostname":"Ferro-G100.lan"}"#),
+                &state,
+                &board,
+                "hn-ok",
+            )
+            .status,
+            200
+        );
+
+        // 5. DHCP `wan` pool MUST NOT fabricate ra='server' / dhcpv6='server'
+        fs::write(
+            sysroot.join("etc/config/dhcp"),
+            "config dhcp 'wan'\n\toption interface 'wan'\n\toption ignore '1'\n",
+        )
+        .unwrap();
+        let dhcp_wan = resp_body(&handle_services_dhcp_get(Some(&sysroot), &state, &board));
+        assert!(dhcp_wan.contains(r#""dhcpv6":"disabled""#), "{dhcp_wan}");
+        assert!(dhcp_wan.contains(r#""ra":"disabled""#), "{dhcp_wan}");
+
+        // 6. LAN ip6assign absent => "" (NEVER "60"); strict IPv4 + contiguous netmask validation
+        fs::write(
+            sysroot.join("etc/config/network"),
+            "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n",
+        )
+        .unwrap();
+        let lan_body = resp_body(&handle_services_lan(Some(&sysroot), &board));
+        assert!(lan_body.contains(r#""ip6assign":"""#), "{lan_body}");
+        assert_eq!(
+            handle_services_routes_post(
+                &make_post(
+                    "/api/services/routes",
+                    r#"{"action":"edit_lan","ipaddr":"192.168.10.1","netmask":"255.0.255.0"}"#,
+                ),
+                &state,
+                &board,
+                "lan-badmask",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_services_routes_post(
+                &make_post(
+                    "/api/services/routes",
+                    r#"{"action":"edit_lan","ipaddr":"255.255.255.255","netmask":"255.255.255.0"}"#,
+                ),
+                &state,
+                &board,
+                "lan-badip",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_services_routes_post(
+                &make_post(
+                    "/api/services/routes",
+                    r#"{"action":"edit_lan","ipaddr":"192.168.10.1","netmask":"255.255.255.0","ip6assign":"0"}"#,
+                ),
+                &state,
+                &board,
+                "lan-clear6",
+            )
+            .status,
+            200
+        );
+
+        // 7. DNS noresolv sync, injection rejection, co-existing A + AAAA for same domain
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"servers":["8.8.8.8; id"]}"#),
+                &state,
+                &board,
+                "dns-bad",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"servers":["223.5.5.5"]}"#),
+                &state,
+                &board,
+                "dns-on",
+            )
+            .status,
+            200
+        );
+        assert!(resp_body(&handle_services_dns_get(Some(&sysroot), &state, &board)).contains(r#""noresolv":true"#));
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"servers":[]}"#),
+                &state,
+                &board,
+                "dns-off",
+            )
+            .status,
+            200
+        );
+        assert!(resp_body(&handle_services_dns_get(Some(&sysroot), &state, &board)).contains(r#""noresolv":false"#));
+
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"action":"add_host","domain":"nas.lan","ip":"192.168.10.50"}"#),
+                &state,
+                &board,
+                "dns-a",
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"action":"add_host","domain":"nas.lan","ip":"fd00::50"}"#),
+                &state,
+                &board,
+                "dns-aaaa",
+            )
+            .status,
+            200
+        );
+        let dns_dual = resp_body(&handle_services_dns_get(Some(&sysroot), &state, &board));
+        assert!(dns_dual.contains("192.168.10.50"), "{dns_dual}");
+        assert!(dns_dual.contains("fd00::50"), "{dns_dual}");
+        // Deleting only AAAA preserves A record
+        assert_eq!(
+            handle_services_dns_post(
+                &make_post("/api/services/dns", r#"{"action":"delete_host","domain":"nas.lan","ip":"fd00::50"}"#),
+                &state,
+                &board,
+                "dns-del6",
+            )
+            .status,
+            200
+        );
+        let dns_after = resp_body(&handle_services_dns_get(Some(&sysroot), &state, &board));
+        assert!(dns_after.contains("192.168.10.50"), "{dns_after}");
+        assert!(!dns_after.contains("fd00::50"), "{dns_after}");
+
+        // 8. DDNS section name rejects `-`, accepts `[a-zA-Z0-9_]`
+        assert_eq!(
+            handle_services_ddns_post(
+                &make_post("/api/services/ddns", r#"{"action":"add","name":"my-ddns","interface":"wan6"}"#),
+                &state,
+                &board,
+                "ddns-bad",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_services_ddns_post(
+                &make_post("/api/services/ddns", r#"{"action":"add","name":"my_ddns_6","interface":"wan6"}"#),
+                &state,
+                &board,
+                "ddns-ok",
+            )
+            .status,
+            200
+        );
+
+        // 9. Crontab: read error returns 500 (never silently empty); turning off scheduled reboot
+        //    removes ONLY `# ferro-auto-reboot` and preserves user cron jobs.
+        let cron_file = sysroot.join("etc/crontabs/root");
+        fs::create_dir(&cron_file).unwrap(); // directory -> read_to_string fails with IsADirectory!
+        assert_eq!(handle_system_cron_get(Some(&sysroot), &board).status, 500);
+        assert_eq!(
+            handle_system_cron_post(
+                &make_post("/api/system/cron", r#"{"action":"set_reboot","reboot_mode":"off"}"#),
+                Some(&sysroot),
+                &board,
+                "cron-err",
+            )
+            .status,
+            500
+        );
+        fs::remove_dir(&cron_file).unwrap();
+
+        fs::write(
+            &cron_file,
+            "0 3 * * * /usr/bin/logger reboot-check\n*/5 * * * * /usr/bin/keepalive\n",
+        )
+        .unwrap();
+        let rb_on = handle_system_cron_post(
+            &make_post(
+                "/api/system/cron",
+                r#"{"action":"set_reboot","reboot_mode":"daily","hour":4,"minute":30}"#,
+            ),
+            Some(&sysroot),
+            &board,
+            "cron-on",
+        );
+        assert_eq!(rb_on.status, 200);
+        let after_on = fs::read_to_string(&cron_file).unwrap();
+        assert!(after_on.contains("30 4 * * * sleep 70 && touch /etc/banner && /sbin/reboot # ferro-auto-reboot"), "{after_on}");
+        assert!(after_on.contains("/usr/bin/logger reboot-check"), "{after_on}");
+        assert!(after_on.contains("/usr/bin/keepalive"), "{after_on}");
+
+        let rb_off = handle_system_cron_post(
+            &make_post("/api/system/cron", r#"{"action":"set_reboot","reboot_mode":"off"}"#),
+            Some(&sysroot),
+            &board,
+            "cron-off",
+        );
+        assert_eq!(rb_off.status, 200);
+        let after_off = fs::read_to_string(&cron_file).unwrap();
+        assert!(!after_off.contains("# ferro-auto-reboot"), "{after_off}");
+        assert!(after_off.contains("0 3 * * * /usr/bin/logger reboot-check"), "{after_off}");
+        assert!(after_off.contains("*/5 * * * * /usr/bin/keepalive"), "{after_off}");
 
         let _ = fs::remove_dir_all(&dir);
     }

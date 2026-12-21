@@ -41,6 +41,7 @@ pub fn is_allowed_ap_option(opt: &str) -> bool {
             | "ieee80211r"
             | "ocv"
             | "ieee80211k"
+            | "ieee80211v"
             | "bss_transition"
             | "hidden"
             | "isolate"

@@ -97,6 +97,8 @@ struct AuditCurrent {
     wifi_2g_radio: String,
     wifi_5g_htmode: String,
     wifi_5g_channel: String,
+    wifi_5g_configured_channel: String,
+    wifi_2g_channel: String,
     wifi_5g_disabled: bool,
     wifi_2g_disabled: bool,
     wifi_country: String,
@@ -480,8 +482,14 @@ fn detect_radios(wireless_uci: &[UciSection]) -> (Option<&UciSection>, Option<&U
 fn parse_offload_summary_ready(sysroot: Option<&Path>) -> Option<bool> {
     let raw = read_trimmed_file(&resolve_in_sysroot(
         sysroot,
-        "/sys/devices/platform/19000000.ethernet/offload_summary",
-    ))?;
+        "/sys/devices/platform/soc/19000000.ethernet/offload_summary",
+    ))
+    .or_else(|| {
+        read_trimmed_file(&resolve_in_sysroot(
+            sysroot,
+            "/sys/devices/platform/19000000.ethernet/offload_summary",
+        ))
+    })?;
     if raw.contains("ready=1") {
         Some(true)
     } else if raw.contains("ready=0") {
@@ -489,6 +497,172 @@ fn parse_offload_summary_ready(sysroot: Option<&Path>) -> Option<bool> {
     } else {
         None
     }
+}
+
+fn is_auto_or_zero_channel(ch: &str) -> bool {
+    let t = ch.trim();
+    t.eq_ignore_ascii_case("auto") || t == "0"
+}
+
+/// Resolve unsafe/auto/empty channels to safe non-DFS fixed channels for MT7993 single-wiphy
+/// (prevents concurrent ACS `-EBUSY` dropping the 5 GHz radio):
+/// - 2.4 GHz: `"auto"` / `"0"` / `""` -> `"6"`
+/// - 5 GHz `EHT160` / `HE160`: `"auto"` / `"0"` / `""` or `>= 149` -> `"36"` (UNII-1 160 MHz)
+/// - 5 GHz `EHT80` / `HE80` / `VHT80`: `"auto"` / `"0"` / `""` -> `"149"` (UNII-3 non-DFS 80 MHz)
+fn resolve_safe_fixed_channel(
+    band: &str,
+    htmode: &str,
+    current_channel: &str,
+) -> Option<&'static str> {
+    let ch = current_channel.trim();
+    let is_auto = ch.is_empty() || is_auto_or_zero_channel(ch);
+    if band.eq_ignore_ascii_case("2g") {
+        if is_auto {
+            return Some("6");
+        }
+        return match ch.parse::<u32>() {
+            Ok(n) if (1..=13).contains(&n) => None,
+            _ => Some("6"),
+        };
+    }
+    let is_160 = htmode.trim().to_ascii_uppercase().ends_with("160");
+    let safe_5g = if is_160 { "36" } else { "149" };
+    if is_auto {
+        return Some(safe_5g);
+    }
+    match ch.parse::<u32>() {
+        Ok(n) if is_160 && n >= 149 => Some("36"),
+        Ok(n) if n < 36 => Some(safe_5g),
+        Ok(_) => None,
+        Err(_) => Some(safe_5g),
+    }
+}
+
+fn is_mlo_wifi_iface(sec: &UciSection) -> bool {
+    sec.name == "zte_wifi7_mlo"
+        || sec.name == "zte_mld0"
+        || sec.opt("mld").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        || sec.opt_bool("mlo", false)
+        || sec.lists.get("device").map(|l| l.len() >= 2).unwrap_or(false)
+}
+
+fn is_primary_wifi_ap_candidate(sec: &UciSection) -> bool {
+    if sec.stype != "wifi-iface" || sec.opt_bool("disabled", false) {
+        return false;
+    }
+    let is_ap = sec.opt("mode").unwrap_or("ap").eq_ignore_ascii_case("ap");
+    let is_lan = sec.opt("network").unwrap_or("lan").eq_ignore_ascii_case("lan");
+    let is_isolated = sec.opt_bool("isolate", false) || sec.opt_bool("guest", false);
+    if !is_ap || !is_lan || is_isolated {
+        return false;
+    }
+    if is_mlo_wifi_iface(sec) {
+        return true;
+    }
+    let lname = sec.name.to_ascii_lowercase();
+    !lname.contains("guest") && !lname.contains("iot") && !lname.contains("backhaul")
+}
+
+fn iface_uses_radio(sec: &UciSection, radio: &str) -> bool {
+    if radio.is_empty() {
+        return false;
+    }
+    sec.opt("device") == Some(radio)
+        || sec
+            .lists
+            .get("device")
+            .map(|l| l.iter().any(|d| d == radio))
+            .unwrap_or(false)
+}
+
+/// Select ONLY the primary AP / MLO `wifi-iface` target(s) for main Wi-Fi edits.
+/// NEVER batch-overwrites unrelated guest, IoT, office, or secondary LAN SSIDs, and NEVER
+/// blindly falls back to an arbitrary first `wifi-iface`.
+fn select_primary_wifi_ap_refs(
+    wifi_uci: &[UciSection],
+    r5_name: &str,
+    r2_name: &str,
+) -> Vec<(String, String)> {
+    // 1. If an active MLO AP exists, it owns the unified primary SSID across both bands.
+    let mlo_candidates: Vec<(usize, &UciSection)> = wifi_uci
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_primary_wifi_ap_candidate(s) && is_mlo_wifi_iface(s))
+        .collect();
+    if !mlo_candidates.is_empty() {
+        let best = mlo_candidates
+            .iter()
+            .copied()
+            .find(|(_, s)| {
+                s.opt("zte_owner").is_some()
+                    || s.name == "zte_wifi7_mlo"
+                    || s.name == "zte_mld0"
+            })
+            .unwrap_or(mlo_candidates[0]);
+        return vec![(
+            canonical_uci_ref(wifi_uci, "wireless", best.0),
+            best.1.opt("encryption").unwrap_or("").to_string(),
+        )];
+    }
+
+    // 2. Non-MLO: pick the single primary AP per band (`default_<radio>` preferred, else first eligible).
+    let pick_band = |radio: &str| -> Option<(usize, &UciSection)> {
+        if radio.is_empty() {
+            return None;
+        }
+        let default_name = format!("default_{radio}");
+        let band_cands: Vec<(usize, &UciSection)> = wifi_uci
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| is_primary_wifi_ap_candidate(s) && iface_uses_radio(s, radio))
+            .collect();
+        band_cands
+            .iter()
+            .copied()
+            .find(|(_, s)| s.name == default_name)
+            .or_else(|| band_cands.first().copied())
+    };
+
+    let p5 = pick_band(r5_name);
+    let p2 = if r2_name != r5_name {
+        pick_band(r2_name)
+    } else {
+        None
+    };
+
+    let mut targets = Vec::new();
+    match (p5, p2) {
+        (Some((i5, s5)), Some((i2, s2))) => {
+            targets.push((
+                canonical_uci_ref(wifi_uci, "wireless", i5),
+                s5.opt("encryption").unwrap_or("").to_string(),
+            ));
+            let ssid5 = s5.opt("ssid").unwrap_or("").trim();
+            let ssid2 = s2.opt("ssid").unwrap_or("").trim();
+            // Only co-update 2.4G primary AP when it shares the same primary SSID as 5G
+            // (so a dedicated 2.4G IoT SSID like "Home-IoT" is NEVER overwritten!).
+            if ssid5.is_empty() || ssid2 == ssid5 {
+                targets.push((
+                    canonical_uci_ref(wifi_uci, "wireless", i2),
+                    s2.opt("encryption").unwrap_or("").to_string(),
+                ));
+            }
+        }
+        (Some((i5, s5)), None) => {
+            targets.push((
+                canonical_uci_ref(wifi_uci, "wireless", i5),
+                s5.opt("encryption").unwrap_or("").to_string(),
+            ));
+        }
+        (None, Some((i2, s2))) => {
+            targets.push((
+                canonical_uci_ref(wifi_uci, "wireless", i2),
+                s2.opt("encryption").unwrap_or("").to_string(),
+            ));
+        }
+        (None, None) => {}
+    }
+    targets
 }
 
 fn normalize_o_state(raw: &str) -> String {
@@ -681,11 +855,13 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         cur.wifi_5g_radio = r5.name.clone();
         cur.wifi_5g_htmode = r5.opt("htmode").unwrap_or("").to_string();
         cur.wifi_5g_channel = r5.opt("channel").unwrap_or("").to_string();
+        cur.wifi_5g_configured_channel = cur.wifi_5g_channel.clone();
         cur.wifi_5g_disabled = r5.opt_bool("disabled", false);
         cur.wifi_country = r5.opt("country").unwrap_or("").to_ascii_uppercase();
     }
     if let Some(r2) = r2_opt {
         cur.wifi_2g_radio = r2.name.clone();
+        cur.wifi_2g_channel = r2.opt("channel").unwrap_or("").to_string();
         cur.wifi_2g_disabled = r2.opt_bool("disabled", false);
         if cur.wifi_country.is_empty() {
             cur.wifi_country = r2.opt("country").unwrap_or("").to_ascii_uppercase();
@@ -725,31 +901,25 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         cur.wifi_mlo_reason = "原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string();
     }
 
-    // Pick primary SSID: prefer active MLO AP -> active 5G AP -> first active AP -> any AP with SSID
-    let pick_ssid = |pred: &dyn Fn(&UciSection) -> bool| -> Option<String> {
-        wifi_ifaces
-            .iter()
-            .copied()
-            .find(|s| pred(s) && s.opt("ssid").map(|v| !v.is_empty()).unwrap_or(false))
-            .and_then(|s| s.opt("ssid").map(|v| v.to_string()))
-    };
-    let r5_name = cur.wifi_5g_radio.clone();
-    cur.wifi_ssid = pick_ssid(&|s| {
-        !s.opt_bool("disabled", false)
-            && (s.opt("mld").is_some()
-                || s.opt_bool("mlo", false)
-                || s.lists.get("device").map(|l| l.len() >= 2).unwrap_or(false))
-    })
-    .or_else(|| {
-        pick_ssid(&|s| {
-            !s.opt_bool("disabled", false)
-                && !r5_name.is_empty()
-                && s.opt("device") == Some(r5_name.as_str())
+    // Pick primary SSID using strict primary AP selection (prefer active MLO -> primary 5G -> primary 2.4G).
+    let primary_refs = select_primary_wifi_ap_refs(&wifi_uci, &cur.wifi_5g_radio, &cur.wifi_2g_radio);
+    cur.wifi_ssid = primary_refs
+        .iter()
+        .find_map(|(pref, _)| {
+            wifi_uci
+                .iter()
+                .enumerate()
+                .find(|(idx, _)| canonical_uci_ref(&wifi_uci, "wireless", *idx) == *pref)
+                .and_then(|(_, s)| s.opt("ssid").filter(|v| !v.is_empty()).map(|v| v.to_string()))
         })
-    })
-    .or_else(|| pick_ssid(&|s| !s.opt_bool("disabled", false)))
-    .or_else(|| pick_ssid(&|_| true))
-    .unwrap_or_default();
+        .or_else(|| {
+            wifi_ifaces
+                .iter()
+                .copied()
+                .find(|s| !s.opt_bool("disabled", false) && s.opt("ssid").map(|v| !v.is_empty()).unwrap_or(false))
+                .and_then(|s| s.opt("ssid").map(|v| v.to_string()))
+        })
+        .unwrap_or_default();
 
     // 5. SQM QoS & Lowlat / TCP CC
     if let Some(wan_sqm) = sqm_uci
@@ -956,9 +1126,9 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
             }
         }
 
-        // Active 5G channel / MLD from live bands
+        // Active 5G channel / MLD from live bands — NEVER overwrite configured `"auto"`!
         if let Some(band5) = live_bands.iter().find(|b| b.channel >= 36) {
-            if cur.wifi_5g_channel.is_empty() || cur.wifi_5g_channel.eq_ignore_ascii_case("auto") {
+            if cur.wifi_5g_channel.is_empty() {
                 cur.wifi_5g_channel = band5.channel.to_string();
             }
             if cur.woe_active.is_none() && (band5.hw_free > 0 || band5.batches > 0) {
@@ -991,9 +1161,15 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
                 }
             }
         } else if !live_bands.is_empty() {
-            let any_mld = live_bands.iter().any(|b| b.mld && b.ap_state == "ENABLED");
-            if any_mld {
+            // Genuine MLO requires BOTH 2.4G + 5G MLD links ENABLED (never report active on 1 link).
+            let active_mld_links = live_bands
+                .iter()
+                .filter(|b| b.mld && b.ap_state == "ENABLED")
+                .count();
+            if active_mld_links >= 2 {
                 cur.wifi_mlo_active = Some(true);
+            } else if live_bands.iter().any(|b| b.mld) {
+                cur.wifi_mlo_active = Some(false);
             }
         }
 
@@ -1157,11 +1333,23 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
         let is_160 = ht_upper == "EHT160" || ht_upper == "HE160";
         let is_80 = ht_upper == "EHT80" || ht_upper == "HE80" || ht_upper == "VHT80";
         let is_high_pwr = is_high_power_country(&cur.wifi_country);
+        let has_auto_ch = is_auto_or_zero_channel(&cur.wifi_5g_configured_channel)
+            || is_auto_or_zero_channel(&cur.wifi_5g_channel)
+            || is_auto_or_zero_channel(&cur.wifi_2g_channel);
 
         let (status, pts, cur_desc) = if !cur.has_wireless_uci {
             ("critical", 0, "未读取到无线配置 (/etc/config/wireless)".to_string())
         } else if cur.wifi_5g_disabled {
             ("critical", 0, "5GHz 射频已禁用，终端只能连接 2.4GHz 慢速频段".to_string())
+        } else if has_auto_ch {
+            (
+                "warn",
+                10,
+                format!(
+                    "检测到无线信道设为 auto（单 wiphy 硬件并发 ACS 易触发 5G 掉线），建议固定为非 DFS 安全信道（2.4G: 6，5G: {}）",
+                    if is_160 { "36" } else { "149" }
+                ),
+            )
         } else if is_160 && is_high_pwr {
             (
                 "optimal",
@@ -1928,6 +2116,8 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     w.kv_str("wifi_ssid", &report.current.wifi_ssid);
     w.kv_str("wifi_5g_htmode", &report.current.wifi_5g_htmode);
     w.kv_str("wifi_5g_channel", &report.current.wifi_5g_channel);
+    w.kv_str("wifi_5g_configured_channel", &report.current.wifi_5g_configured_channel);
+    w.kv_str("wifi_2g_channel", &report.current.wifi_2g_channel);
     w.kv_str("wifi_country", &report.current.wifi_country);
     w.kv_bool("wifi_mlo", report.current.wifi_mlo);
     match report.current.wifi_mlo_active {
@@ -2592,26 +2782,47 @@ pub fn handle_setup_optimize(
         } else {
             "CN".to_string()
         };
+        let mut pinned_5g_ch: Option<&'static str> = resolve_safe_fixed_channel(
+            "5g",
+            "EHT160",
+            if !before_cur.wifi_5g_configured_channel.is_empty() {
+                &before_cur.wifi_5g_configured_channel
+            } else {
+                &before_cur.wifi_5g_channel
+            },
+        );
+        let mut pinned_2g_ch: Option<&'static str> =
+            resolve_safe_fixed_channel("2g", "EHT40", &before_cur.wifi_2g_channel);
 
         if live {
             let wifi_uci = parse_uci_file(Path::new("/etc/config/wireless"));
-            let has_r5 = wifi_uci
+            let r5_sec = wifi_uci
                 .iter()
-                .any(|s| s.stype == "wifi-device" && s.name == r5_name);
-            let has_r2 = wifi_uci
+                .find(|s| s.stype == "wifi-device" && s.name == r5_name);
+            let r2_sec = wifi_uci
                 .iter()
-                .any(|s| s.stype == "wifi-device" && s.name == r2_name);
+                .find(|s| s.stype == "wifi-device" && s.name == r2_name);
+            let has_r5 = r5_sec.is_some();
+            let has_r2 = r2_sec.is_some();
+
+            if let Some(sec) = r5_sec {
+                let raw_ch5 = sec.opt("channel").unwrap_or("");
+                pinned_5g_ch = resolve_safe_fixed_channel("5g", "EHT160", raw_ch5);
+            }
+            if let Some(sec) = r2_sec {
+                let raw_ch2 = sec.opt("channel").unwrap_or("");
+                let r2_ht = sec.opt("htmode").unwrap_or("EHT40");
+                pinned_2g_ch = resolve_safe_fixed_channel("2g", r2_ht, raw_ch2);
+            }
 
             let res = (|| -> Result<(), String> {
                 let mut uci_dirty = false;
                 if has_r5 || wifi_uci.is_empty() {
                     uci_set_live(&format!("wireless.{r5_name}.htmode"), "EHT160", false)?;
-                    // Channels >= 149 only allow 80MHz max; move to UNII-1 ch 36 for real 160MHz!
-                    if let Ok(ch_num) = before_cur.wifi_5g_channel.trim().parse::<u32>() {
-                        if ch_num >= 149 {
-                            uci_set_live(&format!("wireless.{r5_name}.channel"), "36", false)?;
-                            uci_dirty = true;
-                        }
+                    // NEVER leave channel="auto"/"0"/empty or >=149 on MT7993 single-wiphy EHT160!
+                    if let Some(safe_ch5) = pinned_5g_ch {
+                        uci_set_live(&format!("wireless.{r5_name}.channel"), safe_ch5, false)?;
+                        uci_dirty = true;
                     }
                     // Respect existing high-power country codes (CN/HK/US/AU/SG/TW); only fill CN if empty/00/low-power.
                     if !preserve_country {
@@ -2626,6 +2837,11 @@ pub fn handle_setup_optimize(
                     }
                 }
                 if has_r2 && r2_name != r5_name {
+                    // NEVER leave 2.4G channel="auto"/"0"/empty on MT7993 single-wiphy!
+                    if let Some(safe_ch2) = pinned_2g_ch {
+                        uci_set_live(&format!("wireless.{r2_name}.channel"), safe_ch2, false)?;
+                        uci_dirty = true;
+                    }
                     if !preserve_country {
                         uci_set_live(&format!("wireless.{r2_name}.country"), &target_country, false)?;
                         uci_dirty = true;
@@ -2636,29 +2852,12 @@ pub fn handle_setup_optimize(
                     }
                 }
 
-                // Update primary LAN AP SSID / key ONLY when explicitly provided (non-empty)
+                // Update ONLY the primary AP / MLO wifi-iface when SSID / key explicitly provided
+                // (NEVER batch-overwrite unrelated guest/IoT/office SSIDs!).
                 if !wifi_ssid.is_empty() || !wifi_password.is_empty() {
-                    let mut target_ap_refs: Vec<(String, String)> = Vec::new();
-                    for (idx, sec) in wifi_uci.iter().enumerate() {
-                        if sec.stype != "wifi-iface" {
-                            continue;
-                        }
-                        let is_ap = sec.opt("mode").unwrap_or("ap") == "ap";
-                        let is_lan = sec.opt("network").unwrap_or("lan") == "lan";
-                        let is_guest = sec.opt_bool("isolate", false);
-                        if is_ap && is_lan && !is_guest && !sec.opt_bool("disabled", false) {
-                            target_ap_refs.push((
-                                canonical_uci_ref(&wifi_uci, "wireless", idx),
-                                sec.opt("encryption").unwrap_or("").to_string(),
-                            ));
-                        }
-                    }
+                    let target_ap_refs = select_primary_wifi_ap_refs(&wifi_uci, &r5_name, &r2_name);
                     if target_ap_refs.is_empty() {
-                        if let Some(first_ref) =
-                            find_uci_section_ref(&wifi_uci, "wireless", "wifi-iface", |_| true)
-                        {
-                            target_ap_refs.push((first_ref, String::new()));
-                        }
+                        return Err("未找到可安全修改的主 Wi-Fi AP 接口（已保护访客/IoT 等独立热点不被覆盖）".to_string());
                     }
                     for (ap_ref, enc) in &target_ap_refs {
                         if !wifi_ssid.is_empty() {
@@ -2690,12 +2889,8 @@ pub fn handle_setup_optimize(
                 // Fallback UCI mlo flag when zte-wifi7 helper is absent
                 let has_wifi7_bin = Path::new("/usr/sbin/zte-wifi7").exists();
                 if !has_wifi7_bin && !mlo_unsupported {
-                    if let Some(ap_ref) = find_uci_section_ref(
-                        &wifi_uci,
-                        "wireless",
-                        "wifi-iface",
-                        |s| !s.opt_bool("disabled", false),
-                    ) {
+                    let primary_refs = select_primary_wifi_ap_refs(&wifi_uci, &r5_name, &r2_name);
+                    if let Some((ap_ref, _)) = primary_refs.first() {
                         uci_set_live(
                             &format!("{ap_ref}.mlo"),
                             if effective_want_mlo { "1" } else { "0" },
@@ -2727,6 +2922,13 @@ pub fn handle_setup_optimize(
             let mlo_unsupported = wifi_mlo && before_cur.wifi_mlo_supported == Some(false);
             projected.has_wireless_uci = true;
             projected.wifi_5g_htmode = "EHT160".to_string();
+            if let Some(safe_ch5) = pinned_5g_ch {
+                projected.wifi_5g_channel = safe_ch5.to_string();
+                projected.wifi_5g_configured_channel = safe_ch5.to_string();
+            }
+            if let Some(safe_ch2) = pinned_2g_ch {
+                projected.wifi_2g_channel = safe_ch2.to_string();
+            }
             projected.wifi_country = target_country.clone();
             projected.wifi_5g_disabled = false;
             projected.wifi_2g_disabled = false;
@@ -2765,6 +2967,12 @@ pub fn handle_setup_optimize(
                     "Wi-Fi 7 MLO 已按需关闭".to_string()
                 },
             ];
+            if let Some(safe_ch5) = pinned_5g_ch {
+                parts.push(format!("5GHz 信道已固定为安全非 DFS 信道 {safe_ch5}"));
+            }
+            if let Some(safe_ch2) = pinned_2g_ch {
+                parts.push(format!("2.4GHz 信道已固定为安全信道 {safe_ch2}"));
+            }
             if !wifi_ssid.is_empty() {
                 parts.push(format!("主 SSID 已更新为「{wifi_ssid}」"));
             }
@@ -2985,6 +3193,9 @@ pub fn handle_setup_optimize(
         ),
     );
 
+    let reload_pending = live && (wifi_reload_plan != WifiReloadPlan::None || need_network_reload);
+    let reload_eta_sec: u64 = if reload_pending { 8 } else { 0 };
+
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
@@ -2992,6 +3203,8 @@ pub fn handle_setup_optimize(
     w.kv_bool("setup_completed", setup_completed);
     w.kv_str("profile", profile.as_str());
     w.kv_bool("applied_live", live);
+    w.kv_bool("reload_pending", reload_pending);
+    w.kv_u64("reload_eta_sec", reload_eta_sec);
     w.kv_u64("applied_count", applied_count);
     w.kv_u64("skipped_count", skipped_count);
     w.kv_u64("failed_count", failed_count);
@@ -3788,5 +4001,132 @@ mod tests {
         assert!(pr_body.contains("纯路由模式：物理 WAN 已联网"), "{pr_body}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_p0_auto_channel_primary_wifi_scope_and_soc_offload_dual_path() {
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. MT7993 channel="auto" resolution: NEVER skip auto/0/empty!
+        assert_eq!(resolve_safe_fixed_channel("2g", "EHT40", "auto"), Some("6"));
+        assert_eq!(resolve_safe_fixed_channel("2g", "EHT40", "0"), Some("6"));
+        assert_eq!(resolve_safe_fixed_channel("2g", "EHT40", ""), Some("6"));
+        assert_eq!(resolve_safe_fixed_channel("2g", "EHT40", "11"), None);
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT160", "auto"), Some("36"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT160", "0"), Some("36"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT160", ""), Some("36"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT160", "149"), Some("36"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT160", "36"), None);
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "auto"), Some("149"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "0"), Some("149"));
+        assert_eq!(resolve_safe_fixed_channel("5g", "EHT80", "149"), None);
+
+        // Audit warns on `channel='auto'` and optimize resolves it to safe fixed channels.
+        let dir = make_temp_dir("v420_p0");
+        setup_optimal_uci_sysroot(&dir);
+        write_file(
+            &dir,
+            "/etc/config/wireless",
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel 'auto'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel 'auto'\n\toption htmode 'EHT160'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zte_wifi7_mlo'\n\toption zte_owner 'wifi7'\n\tlist device 'radio0'\n\tlist device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption mlo '1'\n\toption ssid 'MainWiFi'\n\toption encryption 'sae'\n\n\
+             config wifi-iface 'iot_2g'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home-IoT'\n\toption encryption 'psk2'\n\n\
+             config wifi-iface 'office_5g'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home-Office'\n\toption encryption 'psk2'\n\n\
+             config wifi-iface 'guest_ap'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption isolate '1'\n\toption ssid 'Home-Guest'\n",
+        );
+        let audit_auto = handle_setup_audit(Some(&dir), &board);
+        let auto_body = String::from_utf8(audit_auto.body).unwrap();
+        assert!(auto_body.contains("channel") || auto_body.contains("auto"), "{auto_body}");
+        assert!(auto_body.contains("建议固定为非 DFS 安全信道"), "{auto_body}");
+
+        let tx = dir.join("tx");
+        fs::create_dir_all(&tx).unwrap();
+        let opt_auto = handle_setup_optimize(
+            &post_req(r#"{"profile":"max_speed","wifi_optimize":true}"#),
+            Some(&dir),
+            &tx,
+            &board,
+            "req-auto",
+        );
+        assert_eq!(opt_auto.status, 200);
+        let opt_body = String::from_utf8(opt_auto.body).unwrap();
+        assert!(opt_body.contains("5GHz 信道已固定为安全非 DFS 信道 36"), "{opt_body}");
+        assert!(opt_body.contains("2.4GHz 信道已固定为安全信道 6"), "{opt_body}");
+
+        // 2. Primary Wi-Fi edit scope: MLO selects ONLY the single MLO AP (never IoT/Office/Guest!).
+        let mlo_uci = parse_uci_file(&dir.join("etc/config/wireless"));
+        let mlo_targets = select_primary_wifi_ap_refs(&mlo_uci, "radio1", "radio0");
+        assert_eq!(mlo_targets.len(), 1, "MLO must target only the MLO AP: {mlo_targets:?}");
+        assert_eq!(mlo_targets[0].0, "wireless.zte_wifi7_mlo");
+
+        // Non-MLO with separate 2.4G IoT SSID and unisolated Office SSID on LAN:
+        // ONLY `default_radio1` ("Home") is modified — Home-IoT and Home-Office stay untouched!
+        write_file(
+            &dir,
+            "/etc/config/wireless_nonmlo",
+            "config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home-IoT'\n\toption encryption 'psk2'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home'\n\toption encryption 'sae-mixed'\n\n\
+             config wifi-iface 'office_5g'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home-Office'\n\toption encryption 'psk2'\n",
+        );
+        let nonmlo_uci = parse_uci_file(&dir.join("etc/config/wireless_nonmlo"));
+        let nonmlo_targets = select_primary_wifi_ap_refs(&nonmlo_uci, "radio1", "radio0");
+        assert_eq!(
+            nonmlo_targets.len(),
+            1,
+            "separate 2.4G IoT & Office SSIDs must NOT be overwritten: {nonmlo_targets:?}"
+        );
+        assert_eq!(nonmlo_targets[0].0, "wireless.default_radio1");
+
+        // Non-MLO unified dual-band primary SSID ("Home" on both default_radio0 & default_radio1)
+        // plus extra unisolated LAN AP ("Home-Office"): updates ONLY default_radio1 & default_radio0!
+        write_file(
+            &dir,
+            "/etc/config/wireless_dual",
+            "config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home'\n\toption encryption 'sae-mixed'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home'\n\toption encryption 'sae-mixed'\n\n\
+             config wifi-iface 'office_5g'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Home-Office'\n\toption encryption 'psk2'\n",
+        );
+        let dual_uci = parse_uci_file(&dir.join("etc/config/wireless_dual"));
+        let dual_targets = select_primary_wifi_ap_refs(&dual_uci, "radio1", "radio0");
+        let dual_refs: Vec<&str> = dual_targets.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(dual_refs, vec!["wireless.default_radio1", "wireless.default_radio0"]);
+
+        // Only guest/isolated AP present -> NEVER fall back to overwriting it!
+        write_file(
+            &dir,
+            "/etc/config/wireless_guest_only",
+            "config wifi-iface 'guest_ap'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption isolate '1'\n\toption ssid 'Guest'\n",
+        );
+        let guest_uci = parse_uci_file(&dir.join("etc/config/wireless_guest_only"));
+        assert!(select_primary_wifi_ap_refs(&guest_uci, "radio1", "radio0").is_empty());
+
+        // 3. `offload_summary` dual-path probe: `/soc/` primary + legacy fallback.
+        let soc_dir = make_temp_dir("v420_soc_only");
+        write_file(
+            &soc_dir,
+            "/sys/devices/platform/soc/19000000.ethernet/offload_summary",
+            "version=1 generation=9 ready=1 zcam_used=88 zcam_capacity=5120\n",
+        );
+        assert_eq!(parse_offload_summary_ready(Some(&soc_dir)), Some(true));
+
+        let legacy_dir = make_temp_dir("v420_legacy_only");
+        write_file(
+            &legacy_dir,
+            "/sys/devices/platform/19000000.ethernet/offload_summary",
+            "version=1 generation=9 ready=1 zcam_used=12 zcam_capacity=5120\n",
+        );
+        assert_eq!(parse_offload_summary_ready(Some(&legacy_dir)), Some(true));
+
+        // `/soc/` takes precedence over legacy path if both exist.
+        write_file(
+            &legacy_dir,
+            "/sys/devices/platform/soc/19000000.ethernet/offload_summary",
+            "version=1 generation=10 ready=0 zcam_used=0 zcam_capacity=5120\n",
+        );
+        assert_eq!(parse_offload_summary_ready(Some(&legacy_dir)), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&soc_dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
     }
 }

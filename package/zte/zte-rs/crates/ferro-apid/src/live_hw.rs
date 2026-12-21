@@ -6,7 +6,7 @@
 //! ALL hot-path collectors (overview, clients, wireless status, SQM/DPI, NPU, lowlat,
 //! FTTR OLT, neighbor table, interface addresses, and Wi-Fi station telemetry) execute
 //! 100% in-process with ZERO `fork+exec`:
-//! - Direct workspace crate calls (`zte-sqm-helpers`, `zte-sqm-ctl`, `zte-npu-ctl`)
+//! - Direct workspace crate calls (`zte-sqm-helpers`, `zte-sqm-ctl`, `zte-npu-ctl`, `zwrt-olt`)
 //! - Lock-free SeqLock mmap reader (`zte-pon-core::pon_shm::ShmReader`) + `/proc`/`/sys`
 //! - Pure-Rust RTNETLINK (`zwrt-netd::netlink::RtNetlinkSocket`)
 //! - Pure-Rust Generic Netlink `nl80211` (`NETLINK_GENERIC`)
@@ -152,12 +152,13 @@ impl<T> TtlCache<T> {
 }
 
 /// Execute an external command with a hard wall-clock deadline (`timeout_ms`), killing the
-/// child process if it hangs so API worker threads can never be wedged by stuck write commands.
-pub fn run_cmd_capture_timeout(
+/// child process if it hangs. Returns `(exit_code, stdout, stderr, timed_out)` and preserves
+/// any partial stdout/stderr collected before timeout (critical for `traceroute` / `ping`).
+pub fn run_cmd_capture_timeout_partial(
     program: &str,
     args: &[&str],
     timeout_ms: u64,
-) -> Result<(i32, String, String), String> {
+) -> Result<(i32, String, String, bool), String> {
     let mut child = Command::new(program)
         .args(args)
         .env_remove("LD_PRELOAD")
@@ -204,10 +205,26 @@ pub fn run_cmd_capture_timeout(
 
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    let code = if timed_out {
+        124
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(-1)
+    };
+    Ok((code, stdout, stderr, timed_out))
+}
+
+/// Execute an external command with a hard wall-clock deadline (`timeout_ms`), killing the
+/// child process if it hangs so API worker threads can never be wedged by stuck write commands.
+pub fn run_cmd_capture_timeout(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<(i32, String, String), String> {
+    let (code, stdout, stderr, timed_out) =
+        run_cmd_capture_timeout_partial(program, args, timeout_ms)?;
     if timed_out {
         return Err(format!("{program} timed out after {timeout_ms}ms"));
     }
-    let code = status.and_then(|s| s.code()).unwrap_or(-1);
     Ok((code, stdout, stderr))
 }
 
@@ -2019,7 +2036,9 @@ fn build_pon_home_json_in_process() -> Option<String> {
     } else {
         w.kv_null("zcam_used");
     }
-    if let Some(line) = read_line_trimmed("/sys/devices/platform/19000000.ethernet/offload_summary")
+    if let Some(line) =
+        read_line_trimmed("/sys/devices/platform/soc/19000000.ethernet/offload_summary")
+            .or_else(|| read_line_trimmed("/sys/devices/platform/19000000.ethernet/offload_summary"))
     {
         if let Some(cap) = parse_after_token_u64(&line, "zcam_capacity=").filter(|&v| v > 0) {
             w.kv_u64("zcam_capacity", cap);
@@ -2085,7 +2104,11 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.kv_bool("sfp_present", sfp.present);
             w.kv_bool("sfp_link", sfp.link);
             w.kv_u64("sfp_speed", sfp.speed_mbps);
+        } else {
+            w.kv_bool("sfp_combo", false);
         }
+    } else {
+        w.kv_bool("sfp_combo", false);
     }
     w.end_obj();
 
@@ -4200,26 +4223,28 @@ fn wan_ring() -> &'static Mutex<WanHistoryRing> {
     })
 }
 
-/// Sample one 1 Hz WAN throughput point directly from `/sys/class/net/{pppoe-wan,<phys-wan>,pon}/statistics`.
+/// Sample one 1 Hz WAN throughput point directly from the active primary WAN interface
+/// (unified with `select_home_wan_cand` so DHCP / static / multi-WAN / PPPoE all agree).
 pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     if sysroot.is_some() {
         return;
     }
-    let (dev, rx, tx): (String, u64, u64) = if let Some((r, t)) = read_netdev_bytes("pppoe-wan") {
-        ("pppoe-wan".to_string(), r, t)
-    } else {
-        let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
-        let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
-        if let Some(cand) =
-            select_home_wan_cand(&dev_text, &rt_text, &net_uci, |n| netdev_is_up(n, true))
-        {
-            (cand.name, cand.rx_bytes, cand.tx_bytes)
-        } else if let Some((r, t)) = read_netdev_bytes("pon") {
-            ("pon".to_string(), r, t)
-        } else {
+    let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
+    let (dev, rx, tx): (String, u64, u64) = if let Some(cand) =
+        select_home_wan_cand(&dev_text, &rt_text, &net_uci, |n| netdev_is_up(n, true))
+    {
+        (cand.name, cand.rx_bytes, cand.tx_bytes)
+    } else if netdev_is_up("pppoe-wan", true) {
+        let Some((r, t)) = read_netdev_bytes("pppoe-wan") else {
             return;
-        }
+        };
+        ("pppoe-wan".to_string(), r, t)
+    } else if let Some((r, t)) = read_netdev_bytes("pon") {
+        ("pon".to_string(), r, t)
+    } else {
+        return;
     };
     let now_ms = monotonic_ms();
     let ts = realtime_sec();
@@ -4242,6 +4267,109 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     g.last_ms = now_ms;
     g.last_rx = rx;
     g.last_tx = tx;
+}
+
+/// Return the latest 1 Hz WAN throughput sample in kbps (O(1) in-memory read, zero I/O).
+pub fn latest_wan_rate_kbps() -> Option<(u32, u32)> {
+    let g = wan_ring().lock().ok()?;
+    let &(_, rx_bps, tx_bps) = g.samples.back()?;
+    let rx_kbps = (rx_bps / 1000).min(u32::MAX as u64) as u32;
+    let tx_kbps = (tx_bps / 1000).min(u32::MAX as u64) as u32;
+    Some((rx_kbps, tx_kbps))
+}
+
+/// Read-only `zte-pon.shm` snapshot WITHOUT touching `viewer_ms` (preserves 0-viewer silence).
+fn read_pon_shm_readonly() -> Option<zte_pon_shm> {
+    use std::os::unix::fs::MetadataExt;
+    static RO_SHM: OnceLock<Mutex<CachedShm>> = OnceLock::new();
+    let mtx = RO_SHM.get_or_init(|| {
+        Mutex::new(CachedShm {
+            reader: None,
+            ino: 0,
+        })
+    });
+    let meta_ino = fs::metadata(ZTE_PON_SHM_PATH).ok().map(|m| m.ino())?;
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if g.reader.is_none() || g.ino != meta_ino {
+        g.reader = zte_pon_core::pon_shm::ShmReader::open(ZTE_PON_SHM_PATH, false).ok();
+        g.ino = meta_ino;
+    }
+    g.reader.as_ref()?.read_snapshot()
+}
+
+/// Enrich a 1 Hz blackbox `RawBlackboxInput` with genuine O(1) CPU, SoftIRQ, zRAM, thermal,
+/// WAN throughput, and read-only PON optical power readings (strictly zero-fork, zero NAND write,
+/// and zero SHM viewer-heartbeat touch).
+pub fn enrich_blackbox_raw_o1(raw: &mut zwrt_flight::RawBlackboxInput) {
+    // 1. CPU total & SoftIRQ percentage (x10) via O(1) `/proc/stat` first-line delta
+    static BB_CPU_PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
+    if let Some(first) = read_line_trimmed("/proc/stat") {
+        if first.starts_with("cpu ") {
+            let nums: Vec<u64> = first
+                .split_ascii_whitespace()
+                .skip(1)
+                .filter_map(|t| t.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 7 {
+                let total: u64 = nums.iter().copied().sum();
+                let idle_all = nums[3].saturating_add(nums[4]);
+                let softirq = nums[6];
+                let mut prev = BB_CPU_PREV
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((pt, pi, ps)) = *prev {
+                    let dt = total.saturating_sub(pt);
+                    if dt > 0 {
+                        let di = idle_all.saturating_sub(pi);
+                        let ds = softirq.saturating_sub(ps);
+                        let busy = dt.saturating_sub(di);
+                        let cpu_x10 = ((busy.saturating_mul(1000)) / dt).min(1000) as u16;
+                        let sirq_x10 = ((ds.saturating_mul(1000)) / dt).min(1000) as u16;
+                        raw.cpu_total_x10 = Some(cpu_x10);
+                        raw.cpu_softirq_x10 = Some(sirq_x10);
+                    }
+                }
+                *prev = Some((total, idle_all, softirq));
+            }
+        }
+    }
+
+    // 2. zRAM physical memory used (KiB) via O(1) `/sys/block/zram0/mm_stat`
+    if let Some(line) = read_line_trimmed("/sys/block/zram0/mm_stat") {
+        if let Some((_, _, phys_bytes, _, _)) = parse_zram_mm_stat(&line) {
+            raw.zram_used_kb = Some((phys_bytes / 1024).min(u32::MAX as u64) as u32);
+        }
+    }
+
+    // 3. WAN Rx/Tx throughput (kbps) from the 1 Hz ring updated right before this call
+    if let Some((rx_kbps, tx_kbps)) = latest_wan_rate_kbps() {
+        raw.wan_rx_kbps = Some(rx_kbps);
+        raw.wan_tx_kbps = Some(tx_kbps);
+    }
+
+    // 4. SoC temperature (0.1 C) & PON optical Rx/Tx power (0.01 dBm)
+    let shm_opt = read_pon_shm_readonly();
+    if let Some(ref s) = shm_opt {
+        if s.sys_temp_cpu_x10 > -1000 && s.sys_temp_cpu_x10 < 2000 {
+            raw.soc_temp_c_x10 = Some(s.sys_temp_cpu_x10 as i16);
+        }
+        if s.opt_valid_ddm != 0 {
+            raw.optical_rx_dbm_x100 = Some(s.opt_rx_dbm_x100 as i16);
+            raw.optical_tx_dbm_x100 = Some(s.opt_tx_dbm_x100 as i16);
+        }
+    }
+    if raw.soc_temp_c_x10.is_none() {
+        let mdeg = read_i32_file("/sys/class/thermal/thermal_zone0/temp", -999_999);
+        if mdeg > -100_000 && mdeg < 200_000 {
+            let tenths = if mdeg >= 0 {
+                (mdeg + 50) / 100
+            } else {
+                (mdeg - 50) / 100
+            };
+            raw.soc_temp_c_x10 = Some(tenths.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+        }
+    }
 }
 
 /// Export the rolling 90s WAN throughput history as a compact JSON array.
@@ -4285,10 +4413,56 @@ pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
     cached_string(&CACHE, 12_000, || {
         let addrs = fetch_live_iface_addrs(None);
-        let wan_gw = addrs
-            .get("pppoe-wan")
+        let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
+        let primary_wan = select_home_wan_cand(&dev_text, &rt_text, &net_uci, |n| {
+            netdev_is_up(n, true)
+        })
+        .map(|c| c.name);
+        let wan_gw = primary_wan
+            .as_deref()
+            .and_then(|ifn| addrs.get(ifn))
             .map(|a| a.gateway.clone())
-            .filter(|g| !g.is_empty());
+            .filter(|g| !g.is_empty())
+            .or_else(|| {
+                addrs
+                    .get("pppoe-wan")
+                    .map(|a| a.gateway.clone())
+                    .filter(|g| !g.is_empty())
+            })
+            .or_else(|| {
+                addrs
+                    .iter()
+                    .find(|(k, a)| {
+                        !a.gateway.is_empty()
+                            && *k != "br-lan"
+                            && *k != "lo"
+                            && !k.starts_with("wg")
+                            && !k.starts_with("xfrm")
+                    })
+                    .map(|(_, a)| a.gateway.clone())
+            })
+            .or_else(|| {
+                // Fallback: decode default route gateway directly from `/proc/net/route`
+                for line in rt_text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+                    if cols.len() >= 3 && cols[1] == "00000000" && cols[2] != "00000000" {
+                        if let Ok(v) = u32::from_str_radix(cols[2], 16) {
+                            let ip = std::net::Ipv4Addr::new(
+                                (v & 0xff) as u8,
+                                ((v >> 8) & 0xff) as u8,
+                                ((v >> 16) & 0xff) as u8,
+                                ((v >> 24) & 0xff) as u8,
+                            );
+                            if !ip.is_unspecified() {
+                                return Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            });
         let has_xfrm = Path::new("/sys/class/net/xfrm0").exists();
         let mut specs: Vec<(&'static str, String)> = Vec::new();
         if let Some(gw) = wan_gw {

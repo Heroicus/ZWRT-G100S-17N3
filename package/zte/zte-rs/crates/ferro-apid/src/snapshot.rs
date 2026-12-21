@@ -766,11 +766,18 @@ fn read_zram_used_kb(sysroot: Option<&Path>) -> Option<u64> {
 }
 
 fn read_offload_summary(sysroot: Option<&Path>) -> (Option<bool>, Option<u32>, u32) {
-    let path = resolve_in_sysroot(
+    let soc_path = resolve_in_sysroot(
+        sysroot,
+        "/sys/devices/platform/soc/19000000.ethernet/offload_summary",
+    );
+    let legacy_path = resolve_in_sysroot(
         sysroot,
         "/sys/devices/platform/19000000.ethernet/offload_summary",
     );
-    if let Ok(text) = fs::read_to_string(path) {
+    let text_opt = fs::read_to_string(&soc_path)
+        .ok()
+        .or_else(|| fs::read_to_string(&legacy_path).ok());
+    if let Some(text) = text_opt {
         let mut ready = None;
         let mut used = None;
         let mut cap = 5120u32;

@@ -60,7 +60,7 @@ async function bootstrap() {
       txStatus: txRes.status === 'fulfilled' ? txRes.value : store.getState().txStatus,
       blackboxFrames: bbRes.status === 'fulfilled' && Array.isArray(bbRes.value?.frames) ? bbRes.value.frames : store.getState().blackboxFrames,
     });
-    sse.connect('snapshot,hud,overview,tx,blackbox');
+    sse.connect('snapshot,hud,overview,clients,tx,blackbox');
   }
 
   sse = createSseClient({

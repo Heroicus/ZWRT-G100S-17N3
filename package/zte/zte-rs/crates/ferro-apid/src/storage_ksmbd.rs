@@ -1377,7 +1377,15 @@ pub fn handle_services_storage_post(
                         request_id,
                     );
                 }
-                if let Err(e) = run_clean_status("/usr/bin/mount", &[dev_trim, &mp]) {
+                let Some(mount_bin) = find_system_bin("mount") else {
+                    return HttpResponse::error_json(
+                        409,
+                        "NOT_INSTALLED",
+                        "未找到系统 mount 命令 (/bin/mount 或 /usr/bin/mount)",
+                        request_id,
+                    );
+                };
+                if let Err(e) = run_clean_status(&mount_bin.to_string_lossy(), &[dev_trim, &mp]) {
                     return HttpResponse::error_json(500, "MOUNT_ERROR", &e, request_id);
                 }
                 true
@@ -1426,7 +1434,15 @@ pub fn handle_services_storage_post(
             };
 
             let applied_live = if sysroot.is_none() {
-                if let Err(e) = run_clean_status("/usr/bin/umount", &[&target]) {
+                let Some(umount_bin) = find_system_bin("umount") else {
+                    return HttpResponse::error_json(
+                        409,
+                        "NOT_INSTALLED",
+                        "未找到系统 umount 命令 (/bin/umount 或 /usr/bin/umount)",
+                        request_id,
+                    );
+                };
+                if let Err(e) = run_clean_status(&umount_bin.to_string_lossy(), &[&target]) {
                     return HttpResponse::error_json(500, "UMOUNT_ERROR", &e, request_id);
                 }
                 true
@@ -1482,7 +1498,9 @@ pub fn handle_services_storage_post(
                     }
                 }
                 if let Some(ref d) = description {
-                    if !d.is_empty() {
+                    if d.is_empty() {
+                        g.delete_option("description");
+                    } else {
                         g.set_option("description", d);
                     }
                 }
@@ -1602,7 +1620,9 @@ pub fn handle_services_storage_post(
             sec.set_option("browseable", if browseable { "yes" } else { "no" });
             sec.set_option("create_mask", "0666");
             sec.set_option("dir_mask", "0777");
-            if !users.is_empty() {
+            if users.is_empty() {
+                sec.delete_option("users");
+            } else {
                 sec.set_option("users", &users);
             }
 
@@ -1656,7 +1676,9 @@ pub fn handle_services_storage_post(
                 if s.stype != "share" {
                     return true;
                 }
-                let match_name = !name.is_empty() && s.get_option("name") == Some(name.as_str());
+                let match_name = !name.is_empty()
+                    && (s.get_option("name") == Some(name.as_str())
+                        || s.name.as_deref() == Some(name.as_str()));
                 let match_path = !path.is_empty() && s.get_option("path") == Some(path.as_str());
                 !(match_name || (name.is_empty() && match_path))
             });
@@ -1923,7 +1945,9 @@ pub fn handle_services_storage_post(
             let applied_live = if sysroot.is_none() {
                 if let Some(ref target_mp) = removed_mp {
                     if is_safe_mountpoint(target_mp) {
-                        let _ = run_clean_status("/usr/bin/umount", &[target_mp]);
+                        if let Some(umount_bin) = find_system_bin("umount") {
+                            let _ = run_clean_status(&umount_bin.to_string_lossy(), &[target_mp]);
+                        }
                     }
                 }
                 let _ = run_clean_status("uci", &["commit", "cifs"]);
@@ -2065,7 +2089,15 @@ pub fn handle_services_storage_post(
                 );
             }
             let applied_live = if sysroot.is_none() {
-                if let Err(e) = run_clean_status("/usr/bin/umount", &[&mountpoint]) {
+                let Some(umount_bin) = find_system_bin("umount") else {
+                    return HttpResponse::error_json(
+                        409,
+                        "NOT_INSTALLED",
+                        "未找到系统 umount 命令 (/bin/umount 或 /usr/bin/umount)",
+                        request_id,
+                    );
+                };
+                if let Err(e) = run_clean_status(&umount_bin.to_string_lossy(), &[&mountpoint]) {
                     return HttpResponse::error_json(500, "CIFS_UMOUNT_ERROR", &e, request_id);
                 }
                 true
@@ -2105,8 +2137,22 @@ pub fn handle_services_storage_post(
                         request_id,
                     );
                 };
-                match run_capture_both_clean(&bin.to_string_lossy(), &["-H", "-A", &disk]) {
-                    Ok((c, out)) => (c, out, true),
+                let bin_str = bin.to_string_lossy().into_owned();
+                match run_capture_both_clean(&bin_str, &["-H", "-A", &disk]) {
+                    Ok((c, out)) => {
+                        let parsed0 = parse_smartctl_output(&out);
+                        if c != 0 && parsed0.health == "unknown" && disk.starts_with("/dev/sd") {
+                            if let Ok((c2, out2)) =
+                                run_capture_both_clean(&bin_str, &["-d", "sat", "-H", "-A", &disk])
+                            {
+                                (c2, out2, true)
+                            } else {
+                                (c, out, true)
+                            }
+                        } else {
+                            (c, out, true)
+                        }
+                    }
                     Err(e) => return HttpResponse::error_json(500, "SMART_ERROR", &e, request_id),
                 }
             };
@@ -2377,11 +2423,31 @@ pub fn handle_services_filetransfer_get(
         }
         match fs::read(&target) {
             Ok(bytes) => {
+                let ascii_safe: String = trimmed
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_graphic()
+                            && !matches!(c, '"' | '\\' | ';')
+                        {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let mut rfc5987 = String::with_capacity(trimmed.len() * 3);
+                for b in trimmed.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+                        rfc5987.push(*b as char);
+                    } else {
+                        rfc5987.push_str(&format!("%{:02X}", b));
+                    }
+                }
                 return HttpResponse::binary(200, bytes)
                     .with_header("Content-Type", "application/octet-stream")
                     .with_header(
                         "Content-Disposition",
-                        format!("attachment; filename=\"{trimmed}\""),
+                        format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{rfc5987}"),
                     );
             }
             Err(e) => {

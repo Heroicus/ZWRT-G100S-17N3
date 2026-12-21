@@ -986,9 +986,20 @@ impl BlackboxEngine {
         self.nand_writes
     }
 
-    /// Pure in-memory binary export (`"F4BB"` + u16 version + u16 count + N x 128B frames).
-    pub fn export_binary(&self) -> Vec<u8> {
-        let frames = self.ring.chronological();
+    /// True when the two-phase freeze window holds at least one captured frame.
+    pub fn has_freeze_frames(&self) -> bool {
+        !self.freeze.all_frames().is_empty()
+    }
+
+    /// Pure in-memory binary export (`"F4BB"` + u16 version + u16 count + N x 128B frames)
+    /// from either the rolling 1024-slot ring (`use_freeze = false`) or the preserved
+    /// 512-slot freeze window (`use_freeze = true`).
+    pub fn export_binary_source(&self, use_freeze: bool) -> Vec<u8> {
+        let frames: Vec<FlightFrame128> = if use_freeze {
+            self.freeze.all_frames().to_vec()
+        } else {
+            self.ring.chronological()
+        };
         let mut out = Vec::with_capacity(8 + frames.len() * BLACKBOX_FRAME_BYTES);
         out.extend_from_slice(&BLACKBOX_EXPORT_MAGIC);
         out.extend_from_slice(&BLACKBOX_FRAME_VERSION.to_le_bytes());
@@ -997,6 +1008,11 @@ impl BlackboxEngine {
             out.extend_from_slice(&f.to_bytes());
         }
         out
+    }
+
+    /// Pure in-memory binary export (`"F4BB"` + u16 version + u16 count + N x 128B frames).
+    pub fn export_binary(&self) -> Vec<u8> {
+        self.export_binary_source(false)
     }
 
     /// Decode a binary export back into verified `FlightFrame128` frames.
@@ -1026,12 +1042,30 @@ impl BlackboxEngine {
         Ok(frames)
     }
 
-    /// Pure in-memory JSON export of up to `limit` latest frames + freeze metadata.
-    pub fn export_json(&self, since_seq: u64, limit: usize) -> String {
-        let frames = self.ring.frames_since(since_seq, limit);
+    /// Pure in-memory JSON export of up to `limit` latest frames + freeze metadata,
+    /// selecting either the rolling ring (`use_freeze = false`) or the preserved
+    /// freeze window (`use_freeze = true`).
+    pub fn export_json_source(&self, since_seq: u64, limit: usize, use_freeze: bool) -> String {
+        let frames: Vec<FlightFrame128> = if use_freeze {
+            let filtered: Vec<FlightFrame128> = self
+                .freeze
+                .all_frames()
+                .iter()
+                .copied()
+                .filter(|f| f.seq > since_seq)
+                .collect();
+            if limit == 0 || filtered.len() <= limit {
+                filtered
+            } else {
+                filtered[filtered.len() - limit..].to_vec()
+            }
+        } else {
+            self.ring.frames_since(since_seq, limit)
+        };
         let fmeta = self.freeze.metadata();
         let mut w = JsonWriter::with_capacity(512 + frames.len() * 320);
         w.begin_obj();
+        w.kv_str("source", if use_freeze { "freeze" } else { "ring" });
         w.kv_u64("frame_bytes", BLACKBOX_FRAME_BYTES as u64);
         w.kv_u64("ring_capacity", BLACKBOX_RING_CAPACITY as u64);
         w.kv_u64("ring_ram_bytes", self.ring.ram_bytes() as u64);
@@ -1060,6 +1094,11 @@ impl BlackboxEngine {
         w.end_obj();
         w.into_string()
     }
+
+    /// Pure in-memory JSON export of up to `limit` latest frames + freeze metadata.
+    pub fn export_json(&self, since_seq: u64, limit: usize) -> String {
+        self.export_json_source(since_seq, limit, false)
+    }
 }
 
 /// Filesystem paths for low-cost O(1) unattended 1 Hz background sampling.
@@ -1085,6 +1124,27 @@ impl UnattendedPaths {
             proc_netstat: root.join("proc/net/netstat"),
         }
     }
+}
+
+fn read_offload_summary_dual(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    const SOC_SUFFIX: &str = "sys/devices/platform/soc/19000000.ethernet/offload_summary";
+    const LEGACY_SUFFIX: &str = "sys/devices/platform/19000000.ethernet/offload_summary";
+    if let Some(prefix) = s.strip_suffix(LEGACY_SUFFIX) {
+        let soc_path = PathBuf::from(format!("{prefix}{SOC_SUFFIX}"));
+        if let Ok(text) = fs::read_to_string(&soc_path) {
+            return Some(text);
+        }
+        return fs::read_to_string(path).ok();
+    }
+    if let Some(prefix) = s.strip_suffix(SOC_SUFFIX) {
+        if let Ok(text) = fs::read_to_string(path) {
+            return Some(text);
+        }
+        let legacy_path = PathBuf::from(format!("{prefix}{LEGACY_SUFFIX}"));
+        return fs::read_to_string(&legacy_path).ok();
+    }
+    fs::read_to_string(path).ok()
 }
 
 /// Performs one low-cost O(1) unattended tick (never scans `nf_conntrack` and never writes NAND).
@@ -1116,7 +1176,7 @@ pub fn sample_unattended_o1(
         }
     }
 
-    if let Ok(summary) = fs::read_to_string(&paths.offload_summary) {
+    if let Some(summary) = read_offload_summary_dual(&paths.offload_summary) {
         let mut ready = false;
         let mut zcam_used = None;
         let mut sync_err = None;
@@ -1142,4 +1202,102 @@ pub fn sample_unattended_o1(
     }
 
     raw
+}
+
+#[cfg(test)]
+mod v420_tests {
+    use super::*;
+
+    #[test]
+    fn offload_summary_dual_path_prefers_soc_and_falls_back_to_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "zwrt_flight_dual_offload_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let soc_file = base.join("sys/devices/platform/soc/19000000.ethernet/offload_summary");
+        let legacy_file = base.join("sys/devices/platform/19000000.ethernet/offload_summary");
+        fs::create_dir_all(soc_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+
+        // Only legacy exists -> must read legacy
+        fs::write(&legacy_file, "ready=1 zcam_used=11 sync_error=2\n").unwrap();
+        let paths = UnattendedPaths::from_root(&base);
+        let raw_legacy = sample_unattended_o1(&paths, 1, 1);
+        assert_eq!(raw_legacy.zcam_used, Some(11));
+        assert_eq!(raw_legacy.zcam_sync_err_total, Some(2));
+
+        // When /soc/ path also exists -> /soc/ takes priority (real G100 kernel path)
+        fs::write(&soc_file, "ready=1 zcam_used=42 sync_error=5\n").unwrap();
+        let raw_soc = sample_unattended_o1(&paths, 1, 1);
+        assert_eq!(raw_soc.zcam_used, Some(42));
+        assert_eq!(raw_soc.zcam_sync_err_total, Some(5));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_source_freeze_preserves_frozen_frames_across_json_and_binary() {
+        let mut bb = BlackboxEngine::new();
+        for i in 1..=5u32 {
+            let raw = RawBlackboxInput {
+                ts_sec: 1_700_000_000 + i as u64,
+                uptime_ms: i as u64 * 1000,
+                mem_avail_kb: Some(100_000 + i),
+                zcam_used: Some(i as u16),
+                ..RawBlackboxInput::default()
+            };
+            bb.record_raw(raw, 0);
+        }
+        assert!(!bb.has_freeze_frames());
+        let meta = bb.trigger_freeze("incident_test", 10);
+        assert!(meta.active);
+        assert!(bb.has_freeze_frames());
+
+        // Record 2 post-trigger frames and seal
+        for i in 6..=7u32 {
+            bb.record_raw(
+                RawBlackboxInput {
+                    ts_sec: 1_700_000_000 + i as u64,
+                    uptime_ms: i as u64 * 1000,
+                    zcam_used: Some(i as u16),
+                    ..RawBlackboxInput::default()
+                },
+                0,
+            );
+        }
+        bb.seal_freeze();
+        assert!(bb.freeze().metadata().sealed);
+
+        // Push more ring frames after seal — frozen snapshot must remain unchanged
+        for i in 8..=12u32 {
+            bb.record_raw(
+                RawBlackboxInput {
+                    ts_sec: 1_700_000_000 + i as u64,
+                    uptime_ms: i as u64 * 1000,
+                    zcam_used: Some(i as u16),
+                    ..RawBlackboxInput::default()
+                },
+                0,
+            );
+        }
+
+        let freeze_json = bb.export_json_source(0, 1024, true);
+        assert!(freeze_json.contains("\"source\":\"freeze\""), "{freeze_json}");
+        assert!(freeze_json.contains("\"seq\":7,"), "{freeze_json}");
+        assert!(!freeze_json.contains("\"seq\":8,"), "{freeze_json}");
+        let ring_json = bb.export_json_source(0, 1024, false);
+        assert!(ring_json.contains("\"source\":\"ring\""), "{ring_json}");
+        assert!(ring_json.contains("\"seq\":12,"), "{ring_json}");
+
+        let freeze_bin = bb.export_binary_source(true);
+        let decoded_freeze = BlackboxEngine::decode_binary_export(&freeze_bin).unwrap();
+        assert_eq!(decoded_freeze.len(), 7);
+        assert_eq!(decoded_freeze.last().unwrap().seq, 7);
+
+        let ring_bin = bb.export_binary_source(false);
+        let decoded_ring = BlackboxEngine::decode_binary_export(&ring_bin).unwrap();
+        assert_eq!(decoded_ring.len(), 12);
+    }
 }

@@ -852,16 +852,33 @@ impl Wifi7Context {
                     continue;
                 }
                 let mut sec = sec.clone();
-                // ACS can leave the 5 GHz MLD link down. Pin only the candidate radio.
+                // MT7993 single-wiphy concurrent ACS can kill the 5 GHz link and stall 2.4 GHz.
+                // Pin any missing/'auto' channel on BOTH MLD radios to safe non-DFS fixed channels:
+                // 2.4 GHz -> '6'; 5 GHz -> '36' for 160 MHz (UNII-3 149+ cannot do 160 MHz), else '149'.
                 if sec.stype == "wifi-device"
-                    && sec.id() == self.plan.high_dev
-                    && (sec.get_entry("channel").is_none() || sec.get_option("channel") == Some("auto"))
+                    && (sec.get_entry("channel").is_none()
+                        || sec.get_option("channel") == Some("auto")
+                        || sec.get_option("channel") == Some(""))
                 {
-                    sec.entries.retain(|entry| entry.key != "channel");
-                    sec.entries.push(UciEntry {
-                        key: "channel".into(),
-                        value: UciValue::Option("149".into()),
-                    });
+                    if sec.id() == self.plan.high_dev {
+                        let ht = sec.get_option("htmode").unwrap_or("");
+                        let pinned = if ht.to_ascii_uppercase().ends_with("160") {
+                            "36"
+                        } else {
+                            "149"
+                        };
+                        sec.entries.retain(|entry| entry.key != "channel");
+                        sec.entries.push(UciEntry {
+                            key: "channel".into(),
+                            value: UciValue::Option(pinned.into()),
+                        });
+                    } else if sec.id() == self.plan.low_dev {
+                        sec.entries.retain(|entry| entry.key != "channel");
+                        sec.entries.push(UciEntry {
+                            key: "channel".into(),
+                            value: UciValue::Option("6".into()),
+                        });
+                    }
                 }
                 remaining.sections.push(sec);
             }
@@ -2060,10 +2077,18 @@ ssid[0]=ParityHome"
     #[test]
     fn enable_pins_only_automatic_5g_channel_and_disable_restores_original() {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (channel, expected) in [("auto", "149"), ("", "149"), ("36", "36")] {
+        for (htmode, channel, expected_5g) in [
+            ("EHT160", "auto", "36"),
+            ("EHT160", "", "36"),
+            ("EHT80", "auto", "149"),
+            ("EHT80", "", "149"),
+            ("EHT160", "36", "36"),
+        ] {
             let env = TestEnvGuard::new("wifi7-channel-");
             env.install_mock_bins();
-            let mut cfg = make_wireless_cfg("", "").replace("band '2g'", "band '2g'\n\toption channel 'auto'");
+            let mut cfg = make_wireless_cfg("", "")
+                .replace("band '2g'", "band '2g'\n\toption channel 'auto'")
+                .replace("htmode 'EHT160'", &format!("htmode '{htmode}'"));
             if !channel.is_empty() {
                 cfg = cfg.replace("band '5g'", &format!("band '5g'\n\toption channel '{channel}'"));
             }
@@ -2077,8 +2102,8 @@ ssid[0]=ParityHome"
             fs::write(resolve_path(CFG_PATH), &ctx.candidate_bytes).unwrap();
             ctx.prepare();
             let doc = &ctx.plan.snapshot_doc;
-            assert_eq!(doc.section_by_name("radio0").unwrap().get_option("channel"), Some("auto"));
-            assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some(expected));
+            assert_eq!(doc.section_by_name("radio0").unwrap().get_option("channel"), Some("6"));
+            assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some(expected_5g));
             assert!(!ctx.state.reason.contains("auto"));
             assert!(ctx.make_candidate(0));
             assert_eq!(ctx.candidate_bytes, cfg.as_bytes());
@@ -2091,6 +2116,7 @@ ssid[0]=ParityHome"
         let env = TestEnvGuard::new("wifi7-auto-");
         let mut ctx = managed_ap(&env, &[]);
         let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap()
+            .replace("channel '36'", "channel 'auto'")
             .replace("channel '149'", "channel 'auto'")
             .replace("ParityHome", "Edited");
         env.write("etc/config/wireless", &cfg, false);

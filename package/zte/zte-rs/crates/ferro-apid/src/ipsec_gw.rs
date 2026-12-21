@@ -32,6 +32,7 @@ const DEFAULT_TUNNEL_V6: &str = "fd25::2/126";
 const DEFAULT_IF_ID: &str = "42";
 const DEFAULT_CN_DNS: &str = "223.5.5.5";
 const DEFAULT_OVERSEAS_DNS: &str = "8.8.8.8";
+const DEFAULT_ROUTE_MODE: &str = "split";
 
 static IPSEC_GW_LOCK: Mutex<()> = Mutex::new(());
 
@@ -543,6 +544,8 @@ pub fn parse_swanctl_sas(text: &str) -> (bool, String) {
     (tunnel_up, summary)
 }
 
+const MANAGED_SWANCTL_CONF: &str = "ferro-ipsec-gw.conf";
+
 fn list_custom_swanctl_files(dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
@@ -552,7 +555,11 @@ fn list_custom_swanctl_files(dir: &Path) -> Vec<String> {
         .filter_map(|e| {
             let name = e.file_name();
             let s = name.to_string_lossy();
-            if !s.starts_with('.') && s.ends_with(".conf") && e.path().is_file() {
+            if !s.starts_with('.')
+                && s.ends_with(".conf")
+                && s != MANAGED_SWANCTL_CONF
+                && e.path().is_file()
+            {
                 Some(s.into_owned())
             } else {
                 None
@@ -585,6 +592,7 @@ struct IpsecGwConfig {
     cn_dns: String,
     overseas_dns: String,
     block_dot: bool,
+    route_mode: String,
 }
 
 fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
@@ -599,6 +607,11 @@ fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
         Some(v) => is_truthy(Some(v)),
         None => true,
     };
+    let route_mode = sec
+        .and_then(|s| s.get_option("route_mode"))
+        .filter(|m| matches!(*m, "split" | "global"))
+        .unwrap_or(DEFAULT_ROUTE_MODE)
+        .to_string();
 
     IpsecGwConfig {
         uci_enabled: is_truthy(sec.and_then(|s| s.get_option("enabled"))),
@@ -646,6 +659,7 @@ fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
             .unwrap_or(DEFAULT_OVERSEAS_DNS)
             .to_string(),
         block_dot,
+        route_mode,
     }
 }
 
@@ -780,6 +794,7 @@ fn collect_ipsec_gw_json(
     w.kv_str("cn_dns", &cfg.cn_dns);
     w.kv_str("overseas_dns", &cfg.overseas_dns);
     w.kv_bool("block_dot", cfg.block_dot);
+    w.kv_str("route_mode", &cfg.route_mode);
     if let Some(act) = extra_action {
         w.kv_str("action", act);
     }
@@ -907,11 +922,68 @@ pub fn handle_security_ipsec_gw_post(
                 200,
                 collect_ipsec_gw_json(sysroot, board, Some(action), Some(applied_live), Some(msg)),
             );
+        } else if action == "set_mode" {
+            let mode = extract_json_string(&body, "route_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(mode.as_str(), "split" | "global") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "route_mode must be 'split' or 'global'",
+                    request_id,
+                );
+            }
+            let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+            {
+                let sec = doc.ensure_ipsec_gw_mut();
+                sec.set_option("route_mode", &mode);
+            }
+            let rendered = doc.render();
+            if let Err(e) = write_atomic_0600(&cfg_path, &rendered) {
+                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+            }
+            let enabled_live = resolve_path(sysroot, "/etc/ipsec-gw/enabled").exists();
+            let applied_live = if sysroot.is_none() {
+                if let Err(e) = run_clean_status("uci", &["commit", "ipsec_gw"]) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                if enabled_live && ctl_path.exists() {
+                    if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["reload-nft"]) {
+                        return HttpResponse::error_json(
+                            500,
+                            "NFT_RELOAD_ERROR",
+                            &e,
+                            request_id,
+                        );
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            let msg = match (mode.as_str(), enabled_live) {
+                ("global", true) => "已切换为全局代理模式并热重载 nftables 路由规则",
+                ("global", false) => "已保存全局代理模式（开启隧道后生效）",
+                (_, true) => "已切换为智能大陆分流模式并热重载 nftables 路由规则",
+                (_, false) => "已保存智能大陆分流模式（开启隧道后生效）",
+            };
+            return HttpResponse::json(
+                200,
+                collect_ipsec_gw_json(
+                    sysroot,
+                    board,
+                    Some("set_mode"),
+                    Some(applied_live),
+                    Some(msg),
+                ),
+            );
         } else if action != "save" {
             return HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
-                "action must be up, down, restart, update_rules, or save",
+                "action must be up, down, restart, update_rules, set_mode, or save",
                 request_id,
             );
         }
@@ -1053,9 +1125,26 @@ pub fn handle_security_ipsec_gw_post(
     } else {
         None
     };
+    let route_mode_upd = if json_has_key(&body, "route_mode") {
+        let mode = extract_json_string(&body, "route_mode")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(mode.as_str(), "split" | "global") {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "route_mode must be 'split' or 'global'",
+                request_id,
+            );
+        }
+        Some(mode)
+    } else {
+        None
+    };
 
     let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
     let mut doc = UciDoc::parse(&raw);
+    let prev_route_mode = read_ipsec_gw_config(&doc).route_mode;
     {
         let sec = doc.ensure_ipsec_gw_mut();
         if let Some(b) = enabled_upd {
@@ -1091,6 +1180,9 @@ pub fn handle_security_ipsec_gw_post(
         if let Some(b) = block_dot_upd {
             sec.set_option("block_dot", if b { "1" } else { "0" });
         }
+        if let Some(ref rm) = route_mode_upd {
+            sec.set_option("route_mode", rm);
+        }
     }
 
     let rendered = doc.render();
@@ -1098,9 +1190,21 @@ pub fn handle_security_ipsec_gw_post(
         return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
     }
 
+    let mode_changed = route_mode_upd
+        .as_deref()
+        .map(|m| m != prev_route_mode)
+        .unwrap_or(false);
     let applied_live = if sysroot.is_none() {
         if let Err(e) = run_clean_status("uci", &["commit", "ipsec_gw"]) {
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        if mode_changed
+            && resolve_path(sysroot, "/etc/ipsec-gw/enabled").exists()
+            && ctl_path.exists()
+        {
+            if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["reload-nft"]) {
+                return HttpResponse::error_json(500, "NFT_RELOAD_ERROR", &e, request_id);
+            }
         }
         true
     } else {
@@ -1316,6 +1420,71 @@ table inet ipsec_gw {
             "# hand-tuned vps conf\n",
             "existing swanctl vps.conf must never be overwritten"
         );
+
+        // 4. route_mode defaults to "split", supports set_mode/save to "global" and back, rejects invalid.
+        assert!(s0.contains("\"route_mode\":\"split\""));
+        assert_eq!(
+            handle_security_ipsec_gw_post(
+                &make_req("{\"action\":\"set_mode\",\"route_mode\":\"bogus\"}"),
+                Some(&dir),
+                &board,
+                "r4"
+            )
+            .status,
+            400
+        );
+        let p_global = handle_security_ipsec_gw_post(
+            &make_req("{\"action\":\"set_mode\",\"route_mode\":\"global\"}"),
+            Some(&dir),
+            &board,
+            "r5",
+        );
+        assert_eq!(p_global.status, 200);
+        let sg = String::from_utf8_lossy(&p_global.body);
+        assert!(sg.contains("\"route_mode\":\"global\""));
+        assert!(sg.contains("\"action\":\"set_mode\""));
+        assert!(fs::read_to_string(dir.join("etc/config/ipsec_gw"))
+            .unwrap()
+            .contains("option route_mode 'global'"));
+
+        let p_split = handle_security_ipsec_gw_post(
+            &make_req("{\"action\":\"save\",\"route_mode\":\"split\"}"),
+            Some(&dir),
+            &board,
+            "r6",
+        );
+        assert_eq!(p_split.status, 200);
+        assert!(String::from_utf8_lossy(&p_split.body).contains("\"route_mode\":\"split\""));
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/swanctl/conf.d/vps.conf")).unwrap(),
+            "# hand-tuned vps conf\n",
+            "set_mode/save must never alter custom swanctl files"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_ferro_ipsec_gw_conf_is_excluded_from_custom_swanctl_detection() {
+        let dir = setup_sysroot("managed_excl");
+        let conf_dir = dir.join("etc/swanctl/conf.d");
+        let _ = fs::remove_file(conf_dir.join("vps.conf"));
+        fs::write(conf_dir.join("ferro-ipsec-gw.conf"), "# managed by FerroOS\n").unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let g_only_managed = handle_security_ipsec_gw_get(Some(&dir), &board);
+        assert_eq!(g_only_managed.status, 200);
+        let s1 = String::from_utf8_lossy(&g_only_managed.body);
+        assert!(s1.contains("\"custom_swanctl\":false"), "{s1}");
+        assert!(s1.contains("\"custom_swanctl_files\":[]"), "{s1}");
+
+        // Adding a genuine user custom file must be detected while still excluding managed file
+        fs::write(conf_dir.join("custom-peer.conf"), "# custom user conf\n").unwrap();
+        let g_with_custom = handle_security_ipsec_gw_get(Some(&dir), &board);
+        let s2 = String::from_utf8_lossy(&g_with_custom.body);
+        assert!(s2.contains("\"custom_swanctl\":true"), "{s2}");
+        assert!(s2.contains("\"custom_swanctl_files\":[\"custom-peer.conf\"]"), "{s2}");
+        assert!(!s2.contains("ferro-ipsec-gw.conf"), "{s2}");
 
         let _ = fs::remove_dir_all(&dir);
     }

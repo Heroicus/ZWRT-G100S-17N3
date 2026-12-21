@@ -488,7 +488,6 @@ pub fn parse_iw_inventory(text: &str) -> [Option<RadioInv>; 2] {
     let mut ap = false;
     let mut mld = false;
     let mut id = "-";
-    let mut count = [0u32; 2];
     let mut record: [Option<RadioInv>; 2] = [None, None];
     let mut line_no = 0usize;
 
@@ -547,41 +546,57 @@ pub fn parse_iw_inventory(text: &str) -> [Option<RadioInv>; 2] {
             } else {
                 continue;
             };
-            count[b] += 1;
             if !is_valid_dev(dev) || !is_positive_uint(toks[1]) || (mld && id.is_empty()) {
                 continue;
             }
             let Ok(ch) = toks[1].parse::<u64>() else {
                 continue;
             };
-            let width = if toks.get(4) == Some(&"width:")
-                && toks
-                    .get(5)
-                    .map_or(false, |w| matches!(*w, "5" | "10" | "20" | "40" | "80" | "160" | "320"))
-                && toks.get(6).map_or(false, |u| u.starts_with("MHz"))
-            {
-                toks[5].parse::<u64>().ok()
-            } else {
-                None
-            };
-            record[b] = Some(RadioInv {
+            let width = toks
+                .iter()
+                .position(|&t| t == "width:")
+                .and_then(|wi| {
+                    let val = toks.get(wi + 1)?;
+                    let unit = toks.get(wi + 2)?;
+                    if matches!(*val, "5" | "10" | "20" | "40" | "80" | "160" | "320")
+                        && unit.starts_with("MHz")
+                    {
+                        val.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                });
+            let cand = RadioInv {
                 band: b,
                 dev: dev.to_string(),
                 link_id: id.to_string(),
                 channel: ch,
                 freq: f,
                 width_mhz: width,
-            });
+            };
+            // Multi-SSID safe selection: prefer MLD primary link, then entries with known width_mhz,
+            // otherwise keep the first (primary) AP on each band rather than discarding the band.
+            let should_replace = match record[b].as_ref() {
+                None => true,
+                Some(prev) => {
+                    let prev_mld = prev.link_id != "-";
+                    let cand_mld = cand.link_id != "-";
+                    if cand_mld && !prev_mld {
+                        true
+                    } else if cand_mld == prev_mld {
+                        prev.width_mhz.is_none() && cand.width_mhz.is_some()
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_replace {
+                record[b] = Some(cand);
+            }
         }
     }
 
-    let mut out: [Option<RadioInv>; 2] = [None, None];
-    for b in 0..2 {
-        if count[b] == 1 {
-            out[b] = record[b].take();
-        }
-    }
-    out
+    record
 }
 
 /// Parse `hostapd_cli status` identically to `radio_state`.

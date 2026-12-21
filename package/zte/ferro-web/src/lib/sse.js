@@ -115,6 +115,8 @@ export function createSseClient({
           'lowlat_live',
           'sqm_live',
           'traffic_history',
+          'live_apps',
+          'live_apps_warming',
           'memory',
           'npu',
           'wan',

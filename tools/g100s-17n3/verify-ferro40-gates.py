@@ -40,7 +40,7 @@ ZTE_RS = REPO_ROOT / "package" / "zte" / "zte-rs"
 ZTE_CORE_MK = REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile"
 
 FIRST_SCREEN_GZIP_HARD_BYTES = 96 * 1024  # 98,304 B
-FULL_SITE_GZIP_HARD_BYTES = 288 * 1024    # 294,912 B (9 domains / 45 routes incl. ForgeUI, Mesh & online OTA)
+FULL_SITE_GZIP_HARD_BYTES = 320 * 1024    # 327,680 B (9 domains / 45 routes incl. iKuai suite, Global Proxy & App Store)
 EXPECTED_DISPLAY_ORDER = ["M1", "M3", "M4", "M2", "M5", "M6", "M7", "M9", "M8"]
 EXPECTED_DOMAIN_VIEWS = [
     "overview",
@@ -205,7 +205,7 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
         )
     if full_site_bytes > FULL_SITE_GZIP_HARD_BYTES:
         errors.append(
-            f"full-site gzip {full_site_bytes} B exceeds 288 KiB hard cap ({FULL_SITE_GZIP_HARD_BYTES} B)"
+            f"full-site gzip {full_site_bytes} B exceeds 320 KiB hard cap ({FULL_SITE_GZIP_HARD_BYTES} B)"
         )
 
     # Zero external CDN or runtime npm framework imports

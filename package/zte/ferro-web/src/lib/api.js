@@ -120,7 +120,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     }
 
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeoutMs = Number(opts.timeoutMs || 10000);
+    const timeoutMs = Number(opts.timeoutMs ?? (mutating ? 25000 : 12000));
     const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
 
     let res;

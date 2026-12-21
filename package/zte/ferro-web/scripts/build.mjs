@@ -14,7 +14,7 @@ const WEB_ROOT = path.resolve(__dirname, '..');
 const SRC_DIR = path.join(WEB_ROOT, 'src');
 
 const FIRST_SCREEN_BUDGET_BYTES = 96 * 1024; // 98,304 B gzip
-const FULL_SITE_BUDGET_BYTES = 288 * 1024;   // 294,912 B gzip (9 domains / 45 routes incl. ForgeUI, Mesh & online OTA)
+const FULL_SITE_BUDGET_BYTES = 320 * 1024;   // 327,680 B gzip (9 domains / 45 routes incl. iKuai suite, Global Proxy & App Store)
 
 const FIRST_SCREEN_REL_PATHS = new Set([
   'index.html',

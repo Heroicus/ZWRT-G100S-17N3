@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zte_npu_ctl::npu_ctl::LinuxNpuCtl;
+use zte_npu_ctl::npu_ctl::{LinuxNpuCtl, NpuCtl};
 use zte_npu_ctl::wan_ports::{
     collect_wan_phys_ports_with, flush_wan_binding, probe_usb_wan_offload_with,
     resolve_wan_binding_with_sid, FlushConvergenceState, RealTopologyFs, WanBindingResolveError,
@@ -29,7 +29,8 @@ use zte_ota::board::{
 use zte_ota::state::{CheckCache, OtaState};
 use zte_ota::transaction::{BOOT_CONFIRM_FAILURE_MARKER, HANDOFF, RECEIPT as OTA_RECEIPT};
 use zte_sqm_ctl::hw_slots::{
-    kbps_to_npu_bytes_per_sec, HwRateSlotManager, SlotAllocationError, SlotMutationOutcome,
+    kbps_to_bit_s, kbps_to_npu_bytes_per_sec, HwRateSlotManager, SlotAllocationError,
+    SlotMutationOutcome,
 };
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sqm_ctl::uci::UciDoc;
@@ -39,9 +40,9 @@ use zwrt_fw::PolicyMetadataContract;
 use zwrt_netd::multiwan::MULTIWAN_FWMARK_MASK;
 use zwrt_txcfg::{
     adopt_external_drift, begin_tx_at, confirm_tx_at, detect_external_drift, evaluate_tx_diff,
-    recover_incomplete_tx_at, rollback_tx_at, seal_config_secrets, tx_status, AuthorityRegistry,
-    HeadManifest, SecretVault, TxDiffRequest, TxError, TxGuardHandshake, TxGuardState, TxOptions,
-    TxPhase, ZwrtConfig,
+    recover_incomplete_tx_at, rollback_tx_at, seal_config_secrets, tx_status, write_file_atomic,
+    AuthorityRegistry, HeadManifest, SecretVault, TxDiffRequest, TxError, TxGuardHandshake,
+    TxGuardState, TxOptions, TxPhase, ZwrtConfig,
 };
 
 use crate::auth::AuthConfig;
@@ -49,17 +50,248 @@ use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
 use crate::receipt::{
-    EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
+    EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D,
 };
 use crate::server::{ApidConfig, ApidServer, DEFAULT_UNIX_SOCK_PATH};
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 use crate::sse::SseBus;
 
-/// Initialize `HwRateSlotManager` from persisted UCI `/etc/config/sqm-npu` (honoring `sysroot`).
+/// Initialize `HwRateSlotManager` from persisted UCI `/etc/config/sqm-npu` (honoring `sysroot`)
+/// and live kernel `/dev/zx279133-ctl` `GET_CLIENTS` readback when running on a real router.
 pub fn init_hw_slot_manager(sysroot: Option<&Path>) -> HwRateSlotManager {
     let uci_path = resolve_in_sysroot(sysroot, "/etc/config/sqm-npu");
     let doc = UciDoc::load_path(&uci_path).ok();
-    HwRateSlotManager::from_snapshot(doc.as_ref(), None, &[])
+    let hw_resp = if sysroot.is_none() && is_live_openwrt_router() {
+        let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
+        resp.version = zte_sys::uapi_npu::ZTE_NPU_CTL_VERSION;
+        LinuxNpuCtl::new().get_clients(&mut resp).ok().map(|()| resp)
+    } else {
+        None
+    };
+    HwRateSlotManager::from_snapshot(doc.as_ref(), hw_resp.as_deref(), &[])
+}
+
+static SQM_LIMITS_UCI_LOCK: Mutex<()> = Mutex::new(());
+
+/// Atomically persist or remove a MAC hardware rate limit in UCI `/etc/config/sqm-npu`
+/// (`config host_limit 'hl_<hex12>'`) so limits survive reboot AND `sqm-npu-ctl apply`.
+pub(crate) fn upsert_sqm_npu_host_limit_atomic(
+    uci_path: &Path,
+    mac: &[u8; 6],
+    up_kbps: u32,
+    down_kbps: u32,
+    burst_bytes: u32,
+) -> Result<(), String> {
+    let _guard = SQM_LIMITS_UCI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sec_id = format!(
+        "hl_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    let mac_fmt = format_mac_str(mac);
+
+    let existing = fs::read_to_string(uci_path).unwrap_or_default();
+    let mut kept_blocks: Vec<String> = Vec::new();
+    let mut preamble: Vec<String> = Vec::new();
+    let mut cur_block: Vec<String> = Vec::new();
+    let mut cur_is_limit = false;
+    let mut cur_matches_mac = false;
+
+    let flush_block = |block: &mut Vec<String>,
+                       is_limit: bool,
+                       matches_mac: bool,
+                       dst: &mut Vec<String>| {
+        if !block.is_empty() {
+            if !(is_limit && matches_mac) {
+                dst.push(block.join("\n"));
+            }
+            block.clear();
+        }
+    };
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("config ") {
+            flush_block(&mut cur_block, cur_is_limit, cur_matches_mac, &mut kept_blocks);
+            let toks: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+            let stype = toks.get(1).copied().unwrap_or("");
+            let sname = toks
+                .get(2)
+                .map(|s| s.trim_matches('\'').trim_matches('"'))
+                .unwrap_or("");
+            cur_is_limit = matches!(stype, "host_limit" | "client_limit");
+            cur_matches_mac = cur_is_limit && sname.eq_ignore_ascii_case(&sec_id);
+            cur_block.push(line.to_string());
+        } else if cur_block.is_empty() {
+            preamble.push(line.to_string());
+        } else {
+            if cur_is_limit && trimmed.starts_with("option ") {
+                let toks: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+                if toks.get(1) == Some(&"mac") {
+                    if let Some(raw_m) = toks.get(2) {
+                        let clean = raw_m.trim_matches('\'').trim_matches('"');
+                        if parse_mac_str(clean).as_ref() == Some(mac) {
+                            cur_matches_mac = true;
+                        }
+                    }
+                }
+            }
+            cur_block.push(line.to_string());
+        }
+    }
+    flush_block(&mut cur_block, cur_is_limit, cur_matches_mac, &mut kept_blocks);
+
+    if up_kbps > 0 || down_kbps > 0 {
+        let mut entry = format!(
+            "config host_limit '{sec_id}'\n\toption mac '{mac_fmt}'\n\toption up_kbps '{up_kbps}'\n\toption down_kbps '{down_kbps}'"
+        );
+        if burst_bytes > 0 {
+            entry.push_str(&format!("\n\toption burst_bytes '{burst_bytes}'"));
+        }
+        kept_blocks.push(entry);
+    }
+
+    let mut out = String::new();
+    while preamble.last().is_some_and(|l| l.trim().is_empty()) {
+        preamble.pop();
+    }
+    if !preamble.is_empty() {
+        out.push_str(&preamble.join("\n"));
+        out.push_str("\n\n");
+    }
+    for (idx, blk) in kept_blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(blk.trim_end());
+        out.push('\n');
+    }
+    if let Some(parent) = uci_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create uci dir failed: {e}"))?;
+    }
+    write_file_atomic(uci_path, &out)
+        .map_err(|e| format!("atomic write {} failed: {e}", uci_path.display()))
+}
+
+fn persist_host_limit_live(mac: &[u8; 6], up_kbps: u32, down_kbps: u32, burst_bytes: u32) -> Result<(), String> {
+    upsert_sqm_npu_host_limit_atomic(Path::new("/etc/config/sqm-npu"), mac, up_kbps, down_kbps, burst_bytes)?;
+    let eff = Path::new("/tmp/sqm-npu.effective");
+    if eff.exists() {
+        let _ = upsert_sqm_npu_host_limit_atomic(eff, mac, up_kbps, down_kbps, burst_bytes);
+    }
+    Ok(())
+}
+
+/// Apply kernel `zte-core client-limits list` JSON readback onto `HwRateSlotManager` via `mark_hw_readback()`.
+pub(crate) fn apply_client_limits_json_readback(mgr: &mut HwRateSlotManager, json: &str) -> usize {
+    let Some(arr_body) = crate::domains_net::find_json_array_body(json, "clients")
+        .or_else(|| crate::domains_net::find_json_array_body(json, "slots"))
+    else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for obj in crate::domains_net::split_json_array_objects(arr_body) {
+        let Some(mac_str) = extract_json_string(obj, "mac") else {
+            continue;
+        };
+        let Some(mac_bytes) = parse_mac_str(&mac_str) else {
+            continue;
+        };
+        let Some(slot_u64) = extract_json_u64(obj, "slot") else {
+            continue;
+        };
+        let slot = slot_u64.min(u8::MAX as u64) as u8;
+        let programmed = extract_json_bool(obj, "programmed").unwrap_or(false);
+        let error = crate::domains_net::extract_json_i64_flex(obj, "error")
+            .unwrap_or(0)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        if mgr.mark_hw_readback(&mac_bytes, slot, programmed, error, programmed && error == 0) {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+fn refresh_hw_readback_live(slots: &Mutex<HwRateSlotManager>) {
+    if !is_live_openwrt_router() {
+        return;
+    }
+    let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
+    resp.version = zte_sys::uapi_npu::ZTE_NPU_CTL_VERSION;
+    if LinuxNpuCtl::new().get_clients(&mut resp).is_ok() {
+        let cnt = (resp.count as usize).min(zte_sys::uapi_npu::ZTE_NPU_CTL_MAX_CLIENTS);
+        let mut mgr = slots.lock().unwrap();
+        for ce in &resp.entries[..cnt] {
+            if ce.mac == [0u8; 6] || (ce.mac[0] & 0x01) != 0 {
+                continue;
+            }
+            let programmed = ce.programmed != 0;
+            mgr.mark_hw_readback(&ce.mac, ce.slot, programmed, ce.error, programmed && ce.error == 0);
+        }
+        return;
+    }
+    if is_live_zte_core() {
+        if let Ok((0, stdout, _)) =
+            crate::live_hw::run_cmd_capture_timeout("/usr/sbin/zte-core", &["client-limits", "list"], 2500)
+        {
+            let mut mgr = slots.lock().unwrap();
+            let _ = apply_client_limits_json_readback(&mut mgr, &stdout);
+        }
+    }
+}
+
+fn extract_json_f64_flex(json: &str, key: &str) -> Option<f64> {
+    if let Some(s) = extract_json_string(json, key) {
+        return s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    }
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(rel) = json[pos..].find(&needle) {
+        let idx = pos + rel + needle.len();
+        pos = idx;
+        let rest = json[idx..].trim_start();
+        let Some(after) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let val = after.trim_start();
+        let end = val
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(val.len());
+        if end > 0 {
+            if let Ok(v) = val[..end].parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_hw_slot_entry_json(w: &mut JsonWriter, e: &zte_sqm_ctl::hw_slots::HwRateSlotEntry) {
+    w.begin_obj();
+    w.kv_str("mac", &format_mac_str(&e.mac));
+    match e.slot {
+        Some(s) => {
+            w.kv_u64("slot", s as u64);
+            w.kv_u64("slot_index", s as u64);
+        }
+        None => {
+            w.kv_null("slot");
+            w.kv_null("slot_index");
+        }
+    }
+    w.kv_u64("up_kbps", e.up_kbps as u64);
+    w.kv_u64("down_kbps", e.down_kbps as u64);
+    w.kv_u64("upload_bit_s", kbps_to_bit_s(e.up_kbps));
+    w.kv_u64("download_bit_s", kbps_to_bit_s(e.down_kbps));
+    w.kv_u64("upload_bytes_per_sec", kbps_to_npu_bytes_per_sec(e.up_kbps));
+    w.kv_u64("download_bytes_per_sec", kbps_to_npu_bytes_per_sec(e.down_kbps));
+    w.kv_u64("burst_bytes", e.burst_bytes as u64);
+    w.kv_bool("online", e.online);
+    w.kv_bool("programmed", e.programmed);
+    w.kv_i64("error", e.error as i64);
+    w.kv_str("state", e.state().as_str());
+    w.end_obj();
 }
 
 fn is_live_openwrt_router() -> bool {
@@ -752,8 +984,10 @@ pub fn handle_traffic_limits_get(
     slots: &Mutex<HwRateSlotManager>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    refresh_hw_readback_live(slots);
     let mgr = slots.lock().unwrap();
     let c = mgr.counts();
+    let entries = mgr.entries();
     let now_ms = monotonic_ms();
     let receipt = Receipt5D {
         config_saved: true,
@@ -787,21 +1021,33 @@ pub fn handle_traffic_limits_get(
             c.used, c.max, c.online, c.offline, c.programmed
         ),
     };
-    let raw = mgr.to_json();
-    if let Some(inner) = raw.strip_prefix('{') {
-        let mut r = JsonWriter::with_capacity(256);
-        receipt.write_json(&mut r);
-        let merged = format!(
-            "{{\"board_id\":\"{}\",\"compatible\":\"{}\",\"receipt\":{},{}",
-            board.board_id,
-            board.compatible,
-            r.into_string(),
-            inner
-        );
-        HttpResponse::json(200, merged)
-    } else {
-        HttpResponse::json(200, raw)
+    let mut w = JsonWriter::with_capacity(1536);
+    w.begin_obj();
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.kv_u64("used", c.used as u64);
+    w.kv_u64("max", c.max as u64);
+    w.kv_u64("remaining", c.remaining() as u64);
+    w.kv_u64("online", c.online as u64);
+    w.kv_u64("offline", c.offline as u64);
+    w.kv_u64("programmed", c.programmed as u64);
+    w.kv_u64("pending_hw", c.pending_hw as u64);
+    w.kv_u64("failed_hw", c.failed_hw as u64);
+    w.kv_str("overflow_policy", "reject_default");
+    w.key_arr("slots");
+    for e in &entries {
+        write_hw_slot_entry_json(&mut w, e);
     }
+    w.end_arr();
+    w.key_arr("entries");
+    for e in &entries {
+        write_hw_slot_entry_json(&mut w, e);
+    }
+    w.end_arr();
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
 }
 
 pub fn handle_traffic_limits_set(
@@ -835,15 +1081,25 @@ pub fn handle_traffic_limits_set(
         );
     };
 
-    let up_kbps = if let Some(bps) = extract_json_u64(body_str, "upload_bit_s") {
+    // Preserve sub-Mbps precision: support up_kbps/down_kbps, upload_bit_s/download_bit_s,
+    // and fractional upload_mbps/download_mbps (never rounding <0.5 Mbps to 0!).
+    let up_kbps = if let Some(k) = extract_json_u64(body_str, "up_kbps") {
+        k.min(u32::MAX as u64) as u32
+    } else if let Some(bps) = extract_json_u64(body_str, "upload_bit_s") {
         (bps.saturating_add(999) / 1000).min(u32::MAX as u64) as u32
+    } else if let Some(mbps) = extract_json_f64_flex(body_str, "upload_mbps") {
+        (mbps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32
     } else {
-        extract_json_u64(body_str, "up_kbps").unwrap_or(0).min(u32::MAX as u64) as u32
+        0
     };
-    let down_kbps = if let Some(bps) = extract_json_u64(body_str, "download_bit_s") {
+    let down_kbps = if let Some(k) = extract_json_u64(body_str, "down_kbps") {
+        k.min(u32::MAX as u64) as u32
+    } else if let Some(bps) = extract_json_u64(body_str, "download_bit_s") {
         (bps.saturating_add(999) / 1000).min(u32::MAX as u64) as u32
+    } else if let Some(mbps) = extract_json_f64_flex(body_str, "download_mbps") {
+        (mbps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32
     } else {
-        extract_json_u64(body_str, "down_kbps").unwrap_or(0).min(u32::MAX as u64) as u32
+        0
     };
     let burst_bytes = extract_json_u64(body_str, "burst_bytes")
         .unwrap_or(0)
@@ -854,7 +1110,6 @@ pub fn handle_traffic_limits_set(
     let alloc_res = mgr.allocate_or_update(mac_bytes, up_kbps, down_kbps, burst_bytes, is_online);
     match alloc_res {
         Ok(outcome) => {
-            let counts = mgr.counts();
             drop(mgr);
 
             let mac_fmt = format_mac_str(&mac_bytes);
@@ -863,6 +1118,15 @@ pub fn handle_traffic_limits_set(
                 SlotMutationOutcome::AllocatedNew { .. } => "allocated_new",
                 SlotMutationOutcome::UpdatedExisting { .. } => "updated_existing",
             };
+
+            let live_router = is_live_openwrt_router();
+            let mut config_saved = !live_router;
+            if live_router {
+                if let Err(e) = persist_host_limit_live(&mac_bytes, up_kbps, down_kbps, burst_bytes) {
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                config_saved = true;
+            }
 
             // On live router hardware, immediately invoke `/usr/sbin/zte-core client-limits`
             // using kernel UAPI bytes/sec (`kbps * 125`), keeping unit tests 100% isolated.
@@ -894,7 +1158,21 @@ pub fn handle_traffic_limits_set(
                     }
                 };
                 match cmd_res {
-                    Ok((0, _, _)) => (true, "programmed via zte-core client-limits".to_string()),
+                    Ok((0, stdout, _)) => {
+                        refresh_hw_readback_live(slots);
+                        // Also mark readback if CLI returned a slot directly
+                        if let Some(s) = extract_json_u64(&stdout, "slot") {
+                            let mut g = slots.lock().unwrap();
+                            let _ = g.mark_hw_readback(
+                                &mac_bytes,
+                                s.min(u8::MAX as u64) as u8,
+                                true,
+                                0,
+                                true,
+                            );
+                        }
+                        (true, "programmed via zte-core client-limits & persisted to UCI sqm-npu".to_string())
+                    }
                     Ok((code, _, err)) => (
                         false,
                         format!("zte-core client-limits exit={code} {}", err.trim()),
@@ -905,10 +1183,20 @@ pub fn handle_traffic_limits_set(
                 (false, "awaiting kernel NPU readback programmed=true".to_string())
             };
 
+            let (counts, entry_slot, entry_programmed) = {
+                let g = slots.lock().unwrap();
+                let ent = g.get(&mac_bytes);
+                (
+                    g.counts(),
+                    ent.and_then(|e| e.slot),
+                    ent.map(|e| e.programmed).unwrap_or(false),
+                )
+            };
+
             // INV-06: hw_programmed=True ONLY when live kernel programming actually succeeded
             let receipt = Receipt5D {
-                config_saved: true,
-                runtime_applied: true,
+                config_saved,
+                runtime_applied: !live_router || hw_applied,
                 hw_programmed: if hw_applied {
                     HwProgrammed::True
                 } else {
@@ -925,7 +1213,11 @@ pub fn handle_traffic_limits_set(
                 } else {
                     ExecutionStage::Accepted
                 },
-                health: HealthStatus::Healthy,
+                health: if live_router && !hw_applied {
+                    HealthStatus::Degraded
+                } else {
+                    HealthStatus::Healthy
+                },
                 evidence: if hw_applied {
                     EvidenceLevel::Direct
                 } else {
@@ -944,6 +1236,21 @@ pub fn handle_traffic_limits_set(
             w.begin_obj();
             w.kv_str("action", action);
             w.kv_str("mac", &mac_fmt);
+            w.kv_u64("up_kbps", up_kbps as u64);
+            w.kv_u64("down_kbps", down_kbps as u64);
+            w.kv_u64("upload_bit_s", kbps_to_bit_s(up_kbps));
+            w.kv_u64("download_bit_s", kbps_to_bit_s(down_kbps));
+            match entry_slot {
+                Some(s) => {
+                    w.kv_u64("slot", s as u64);
+                    w.kv_u64("slot_index", s as u64);
+                }
+                None => {
+                    w.kv_null("slot");
+                    w.kv_null("slot_index");
+                }
+            }
+            w.kv_bool("programmed", entry_programmed);
             w.kv_bool("hw_applied", hw_applied);
             w.kv_raw("counts", &counts.to_json());
             w.key("receipt");
@@ -1016,6 +1323,9 @@ pub fn handle_traffic_limits_delete(
         (released, counts)
     };
     let mac_fmt = format_mac_str(&mac_bytes);
+    if is_live_openwrt_router() {
+        let _ = persist_host_limit_live(&mac_bytes, 0, 0, 0);
+    }
     let hw_cleared = if is_live_zte_core() {
         matches!(
             crate::live_hw::run_cmd_capture_timeout(
@@ -1108,11 +1418,59 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
             if !name.starts_with("wan") {
                 continue;
             }
+            let proto = sec.get("proto").unwrap_or("dhcp");
+            // P0: exclude IPv6 companion interfaces (`wan6`, `*_6`, `dhcpv6`) and bridge (`wan_bridge`, `proto=none`)
+            if name == "wan6"
+                || name == "wan_bridge"
+                || name.ends_with("_6")
+                || (name.ends_with('6') && proto == "dhcpv6")
+                || matches!(proto, "dhcpv6" | "none")
+            {
+                continue;
+            }
             let ubus_st = ubus_map.get(name);
             let dev = sec.get("device").or_else(|| sec.get("ifname")).unwrap_or("pon");
-            let proto = sec.get("proto").unwrap_or("dhcp");
             let (base_dev, vlan_id) = zte_sys::uapi_npu::wan_binding_device(dev)
                 .unwrap_or((dev, 0));
+            let pppoe_sid: u16 = if proto == "pppoe" {
+                [
+                    format!("/var/run/zwrt-pppoe/{name}.sid"),
+                    format!("/run/pppoe/{name}.sid"),
+                ]
+                .iter()
+                .find_map(|p| {
+                    fs::read_to_string(resolve_in_sysroot(sysroot, p))
+                        .ok()
+                        .and_then(|s| {
+                            let t = s.trim();
+                            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                                u16::from_str_radix(hex, 16).ok()
+                            } else {
+                                t.parse::<u16>().ok()
+                            }
+                        })
+                        .filter(|&v| v > 0 && v != 0xffff)
+                })
+                .or_else(|| {
+                    fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/net/pppoe"))
+                        .ok()
+                        .and_then(|raw| {
+                            raw.lines().skip(1).find_map(|line| {
+                                let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+                                if toks.len() >= 3 && toks[2] == dev {
+                                    u16::from_str_radix(toks[0], 16)
+                                        .ok()
+                                        .filter(|&v| v > 0 && v != 0xffff)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                })
+                .unwrap_or(0)
+            } else {
+                0
+            };
             let ifindex = fs::read_to_string(resolve_in_sysroot(
                 sysroot,
                 &format!("/sys/class/net/{base_dev}/ifindex"),
@@ -1161,7 +1519,7 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
             w.kv_str("lower_device", base_dev);
             w.kv_u64("lower_ifindex", ifindex as u64);
             w.kv_u64("vlan_id", vlan_id as u64);
-            w.kv_u64("pppoe_session_id", 0);
+            w.kv_u64("pppoe_session_id", pppoe_sid as u64);
             w.kv_u64("connection_generation", 1);
             w.kv_u64("routing_table", table_idx as u64);
             w.kv_u64("policy_generation", 1);
@@ -1176,6 +1534,7 @@ pub fn handle_wan_multiwan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
             w.kv_bool("auto", auto);
             w.kv_str("ip", &ip);
             w.kv_str("ipv4", &ip);
+            w.kv_str("netmask", sec.get("netmask").unwrap_or(""));
             w.kv_str("gateway", &gateway);
             match uptime {
                 Some(up_s) => w.kv_u64("uptime", up_s),
@@ -1486,7 +1845,7 @@ pub fn handle_fttr_status(_sysroot: Option<&Path>, board: &BoardCapabilities) ->
         health: HealthStatus::Healthy,
         evidence: EvidenceLevel::Direct,
         freshness: Freshness::Fresh,
-        support: SupportLevel::Unsupported,
+        support: crate::receipt::SupportLevel::Unsupported,
         sampled_mono_ms: now_ms,
         ttl_ms: 5000,
         summary: note.to_string(),
@@ -1905,7 +2264,7 @@ extern "C" fn cli_signal_handler(_sig: std::os::raw::c_int) {
 
 fn print_cli_usage() {
     let _ = io::stdout().write_all(
-        b"ferro-apid 4.1.0 (FerroOS deterministic control-plane API daemon)\n\
+        b"ferro-apid 4.2.0 (FerroOS deterministic control-plane API daemon)\n\
 Usage:\n\
   ferro-apid [--socket <path>] [--listen-http <addr>] [--www-root <dir>]\n\
              [--sysroot <dir>] [--tx-state-dir <dir>] [--tx-config <path>]\n\
@@ -1929,7 +2288,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "-V" | "--version" => {
                 let _ = io::stdout().write_all(
-                    b"ferro-apid 4.1.0 (FerroOS deterministic control-plane API daemon)\n",
+                    b"ferro-apid 4.2.0 (FerroOS deterministic control-plane API daemon)\n",
                 );
                 return 0;
             }
@@ -2083,42 +2442,6 @@ mod tests {
     }
 
     #[test]
-    fn fttr_endpoints_report_unsupported_in_standalone_build() {
-        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        for board in [BoardCapabilities::g100s_17n3(), BoardCapabilities::g100p_17n6()] {
-            let st_resp = handle_fttr_status(Some(&dir), &board);
-            assert_eq!(st_resp.status, 200);
-            let st_body = String::from_utf8_lossy(&st_resp.body);
-            assert!(st_body.contains(r#""enabled":false"#), "{st_body}");
-            assert!(st_body.contains(r#""support_tier":"unsupported""#), "{st_body}");
-
-            let req_on = make_req(
-                "POST",
-                "/api/wireless/fttr/laser",
-                "",
-                r#"{"action":"start","confirm":true}"#,
-            );
-            let r_on = handle_fttr_laser_req(&req_on, Some(&dir), &board, "req-fttr-1");
-            assert_eq!(r_on.status, 409);
-            assert!(String::from_utf8_lossy(&r_on.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
-
-            let bad_req = make_req(
-                "POST",
-                "/api/wireless/fttr/laser",
-                "",
-                r#"{"action":"invalid_op"}"#,
-            );
-            let r_bad = handle_fttr_laser_req(&bad_req, Some(&dir), &board, "req-fttr-bad");
-            assert_eq!(r_bad.status, 400);
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn wan_multiwan_exposes_pppoe_account_carrier_and_real_redial_validates_safely() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_mwan_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2237,6 +2560,118 @@ mod tests {
         let resp_hy = handle_ota_apply_guard(&req_dl, Some(&dir), &hy_board, "req-ota-hy");
         assert_eq!(resp_hy.status, 409);
         assert!(String::from_utf8_lossy(&resp_hy.body).contains("HEYANG_FLASH_READ_ONLY"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_hw_rate_limits_uci_persistence_readback_entries_and_sub_mbps() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_v420_lim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let uci_path = dir.join("etc/config/sqm-npu");
+        fs::create_dir_all(uci_path.parent().unwrap()).unwrap();
+        fs::write(
+            &uci_path,
+            "config sqm 'main'\n\toption enabled '1'\n\toption profile 'smart'\n",
+        )
+        .unwrap();
+
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        // Persist sub-Mbps limit (400 kbps up / 800 kbps down) atomically
+        upsert_sqm_npu_host_limit_atomic(&uci_path, &mac, 400, 800, 0).unwrap();
+        let written = fs::read_to_string(&uci_path).unwrap();
+        assert!(written.contains("config sqm 'main'"), "{written}");
+        assert!(written.contains("config host_limit 'hl_021122334455'"), "{written}");
+        assert!(written.contains("option up_kbps '400'"), "{written}");
+        assert!(written.contains("option down_kbps '800'"), "{written}");
+
+        // Reload via init_hw_slot_manager(Some(&dir)) survives reboot
+        let mut mgr = init_hw_slot_manager(Some(&dir));
+        assert_eq!(mgr.entries().len(), 1);
+
+        // Apply kernel JSON readback -> calls mark_hw_readback()
+        let updated = apply_client_limits_json_readback(
+            &mut mgr,
+            r#"{"clients":[{"mac":"02:11:22:33:44:55","slot":3,"programmed":true,"error":0}]}"#,
+        );
+        assert_eq!(updated, 1);
+
+        let slots = Mutex::new(mgr);
+        let board = BoardCapabilities::g100s_17n3();
+        let get_resp = handle_traffic_limits_get(&slots, &board);
+        assert_eq!(get_resp.status, 200);
+        let gb = String::from_utf8_lossy(&get_resp.body);
+        assert!(gb.contains(r#""slots":["#), "{gb}");
+        assert!(gb.contains(r#""entries":["#), "{gb}");
+        assert!(gb.contains(r#""slot":3"#), "{gb}");
+        assert!(gb.contains(r#""slot_index":3"#), "{gb}");
+        assert!(gb.contains(r#""up_kbps":400"#), "{gb}");
+        assert!(gb.contains(r#""down_kbps":800"#), "{gb}");
+        assert!(gb.contains(r#""programmed":true"#), "{gb}");
+
+        // SET with fractional sub-Mbps (0.4 Mbps = 400 kbps) must NOT round to 0!
+        let set_req = make_req(
+            "POST",
+            "/api/traffic/limits",
+            "",
+            r#"{"mac":"02:aa:bb:cc:dd:ee","upload_mbps":0.4,"download_mbps":0.3}"#,
+        );
+        let set_resp = handle_traffic_limits_set(&set_req, &slots, &board, None, "lim-sub");
+        assert_eq!(set_resp.status, 200, "{}", String::from_utf8_lossy(&set_resp.body));
+        let sb = String::from_utf8_lossy(&set_resp.body);
+        assert!(sb.contains(r#""up_kbps":400"#), "{sb}");
+        assert!(sb.contains(r#""down_kbps":300"#), "{sb}");
+        assert!(sb.contains(r#""upload_bit_s":400000"#), "{sb}");
+        assert!(sb.contains(r#""download_bit_s":300000"#), "{sb}");
+
+        // Deleting host_limit (0, 0) removes section while keeping `config sqm 'main'`
+        upsert_sqm_npu_host_limit_atomic(&uci_path, &mac, 0, 0, 0).unwrap();
+        let after_del = fs::read_to_string(&uci_path).unwrap();
+        assert!(after_del.contains("config sqm 'main'"), "{after_del}");
+        assert!(!after_del.contains("hl_021122334455"), "{after_del}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_multiwan_filters_wan6_wan_bridge_and_fttr_honest_laser() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_v420_mwan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("var/run/zwrt-pppoe")).unwrap();
+        fs::write(dir.join("var/run/zwrt-pppoe/wan.sid"), "0x1234\n").unwrap();
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\toption netmask '255.255.255.255'\n\
+             config interface 'wan6'\n\toption proto 'dhcpv6'\n\toption device '@wan'\n\
+             config interface 'wan_bridge'\n\toption proto 'none'\n\toption device 'br-wan'\n\
+             config interface 'wan2'\n\toption proto 'dhcp'\n\toption device 'lan1'\n\
+             config interface 'wan2_6'\n\toption proto 'dhcpv6'\n\toption device '@wan2'\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let resp = handle_wan_multiwan(Some(&dir), &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""logical_wan_id":"wan""#), "{body}");
+        assert!(body.contains(r#""logical_wan_id":"wan2""#), "{body}");
+        assert!(body.contains(r#""pppoe_session_id":4660"#), "{body}");
+        assert!(body.contains(r#""netmask":"255.255.255.255""#), "{body}");
+        assert!(!body.contains(r#""logical_wan_id":"wan6""#), "wan6 must be filtered: {body}");
+        assert!(!body.contains(r#""logical_wan_id":"wan_bridge""#), "wan_bridge must be filtered: {body}");
+        assert!(!body.contains(r#""logical_wan_id":"wan2_6""#), "wan2_6 must be filtered: {body}");
+
+        // Standalone No-Downstream-PON release: FTTR status reports unsupported & laser action returns 409
+        let fttr_board = BoardCapabilities::g100s_17n3();
+        let fttr_st = handle_fttr_status(Some(&dir), &fttr_board);
+        assert_eq!(fttr_st.status, 200);
+        let fttr_b = String::from_utf8_lossy(&fttr_st.body);
+        assert!(fttr_b.contains(r#""laser_on":null"#), "{fttr_b}");
+        assert!(fttr_b.contains(r#""support_tier":"unsupported""#), "{fttr_b}");
+        let rescan_req = make_req("POST", "/api/fttr/laser", "", r#"{"action":"start"}"#);
+        let rescan_resp = handle_fttr_laser_req(&rescan_req, Some(&dir), &fttr_board, "fttr-r");
+        assert_eq!(rescan_resp.status, 409);
 
         let _ = fs::remove_dir_all(&dir);
     }

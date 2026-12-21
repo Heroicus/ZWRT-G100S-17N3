@@ -360,7 +360,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.1.0/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.0/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.
@@ -401,6 +401,14 @@ if [ -f /etc/rc.local ] && [ ! -L /etc/rc.local ] && \
 	else
 		rm -f "$_rc_tmp"
 	fi
+fi
+
+# Persist FerroOS v4.2+ iKuai/Portal/PPPoE/Proxy/Traffic state across keep-config sysupgrades
+mkdir -p /etc/ferro
+if [ -f /etc/sysupgrade.conf ]; then
+	grep -qxF '/etc/ferro' /etc/sysupgrade.conf || echo '/etc/ferro' >> /etc/sysupgrade.conf
+else
+	echo '/etc/ferro' > /etc/sysupgrade.conf
 fi
 
 # Start CPU0/CPU1 core isolation, PON/WOE IRQ affinity, and MT7993 low-latency AQL

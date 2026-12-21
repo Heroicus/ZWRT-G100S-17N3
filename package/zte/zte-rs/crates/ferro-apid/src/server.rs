@@ -39,14 +39,14 @@ use crate::backend::{
 };
 use crate::domains_net::{
     build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
-    handle_clients_groups, handle_clients_list, handle_clients_policy, handle_overview_connections,
-    handle_traffic_apps_get, handle_traffic_apps_override, handle_traffic_lowlat,
-    handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
-    handle_wan_dial_log, handle_wan_interfaces_get, handle_wan_interfaces_set,
-    handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6, handle_wan_pon_get,
-    handle_wan_pon_set, handle_wan_tunnels, handle_wireless_mesh_get, handle_wireless_radios_get,
-    handle_wireless_roaming_get, handle_wireless_spectrum, handle_wireless_ssids_get,
-    handle_wireless_state_post, has_pon_hardware_node,
+    handle_clients_groups, handle_clients_groups_post, handle_clients_list, handle_clients_policy,
+    handle_overview_connections, handle_traffic_apps_get, handle_traffic_apps_override,
+    handle_traffic_lowlat, handle_traffic_qos_get, handle_traffic_qos_set,
+    handle_traffic_routing_set, handle_wan_dial_log, handle_wan_interfaces_get,
+    handle_wan_interfaces_set, handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6,
+    handle_wan_pon_get, handle_wan_pon_set, handle_wan_tunnels, handle_wireless_mesh_get,
+    handle_wireless_radios_get, handle_wireless_roaming_get, handle_wireless_spectrum,
+    handle_wireless_ssids_get, handle_wireless_state_post, has_pon_hardware_node,
 };
 use crate::domains_ops::{
     handle_artifacts_export, handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
@@ -148,11 +148,16 @@ fn hash_json_ignoring_volatile_ts(s: &str) -> u64 {
     const VOLATILE_KEYS: &[&str] = &[
         "\"mono_ms\":",
         "\"ts_ms\":",
+        "\"ts_sec\":",
+        "\"ts\":",
+        "\"uptime_sec\":",
+        "\"uptime\":",
         "\"age_ms\":",
         "\"shared_cache_hits\":",
         "\"rpc_us\":",
         "\"sampled_mono_ms\":",
         "\"sampled_at_ms\":",
+        "\"sample_seq\":",
     ];
     let bytes = s.as_bytes();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -168,13 +173,31 @@ fn hash_json_ignoring_volatile_ts(s: &str) -> u64 {
             }
             if matched_len > 0 {
                 i += matched_len;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit()
-                        || bytes[i] == b'.'
-                        || bytes[i] == b'-'
-                        || bytes[i].is_ascii_whitespace())
-                {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_digit()
+                            || bytes[i] == b'.'
+                            || bytes[i] == b'-'
+                            || bytes[i].is_ascii_whitespace())
+                    {
+                        i += 1;
+                    }
                 }
                 continue;
             }
@@ -649,6 +672,13 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     let cap_rev_u16 = board_caps.capability_rev_u16();
     let cap_rev_str = board_caps.capability_rev_str();
 
+    // One-shot boot restore for user-enabled v4.2.0 policies/services (zero-op when default OFF or under sysroot tests)
+    if shared.cfg.sysroot.is_none() {
+        crate::mwan_isp::restore_on_boot(None);
+        crate::ikuai_ctrl::restore_on_boot(None);
+        crate::gateway_opt::restore_on_boot(None);
+    }
+
     let (lock, cvar) = &shared.stop_signal;
     let mut prev_viewers: usize = 0;
     let mut last_overview_ms: u64 = 0;
@@ -662,12 +692,30 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         let active_viewers = shared.sse.active_clients();
         let sysroot = shared.snapshots.sysroot();
         crate::live_hw::sample_wan_throughput_tick(sysroot);
+        crate::traffic_stats::sample_tick(sysroot);
+        crate::ikuai_ctrl::schedule_tick(sysroot);
         let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
-        let raw = sample_unattended_o1(
+        let mut raw = sample_unattended_o1(
             &bb_paths,
             config_gen.min(u32::MAX as u64) as u32,
             cap_rev_u16 as u32,
         );
+        if sysroot.is_none() {
+            // Strictly O(1), zero-fork, zero-SHM-viewer-touch live enrichment so the 17-min
+            // unattended flight recorder captures real CPU/temp/mem/WAN/ZCAM fields.
+            crate::live_hw::enrich_blackbox_raw_o1(&mut raw);
+            raw.hw_rate_slots_used = Some(shared.hw_slots.lock().unwrap().counts().used as u16);
+            let freeze_active = shared.blackbox.lock().unwrap().freeze().is_active();
+            if active_viewers > 0 || freeze_active {
+                let (snap, _) = shared.snapshots.get_or_refresh();
+                raw.conntrack = Some(zwrt_flight::ConntrackObservation {
+                    complete: snap.conntrack.complete,
+                    total: snap.conntrack.total as u32,
+                    hw_offload: snap.conntrack.hw_offload as u32,
+                    sw_offload: snap.conntrack.sw_offload as u32,
+                });
+            }
+        }
         let frame = {
             let mut bb = shared.blackbox.lock().unwrap();
             bb.record_raw(raw, active_viewers)
@@ -786,6 +834,19 @@ impl ConnStream {
                 .peer_addr()
                 .map(|a| is_trusted_proxy_ip(a.ip()))
                 .unwrap_or(false),
+        }
+    }
+
+    fn peer_ip_string(&self) -> Option<String> {
+        match self {
+            Self::Uds(_) => None,
+            Self::Tcp(s) => s.peer_addr().ok().map(|a| match a.ip() {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(|v4| v4.to_string())
+                    .unwrap_or_else(|| v6.to_string()),
+            }),
         }
     }
 
@@ -1305,12 +1366,82 @@ fn serve_static_www(req: &HttpRequest, www_root: &Path, req_id: &str) -> HttpRes
     read_static_file_response(&canon, content_type, is_html, false, req_id)
 }
 
+/// Streaming wrapper around `ConnStream` that inspects only the HTTP request line
+/// and immediately grants a generous 60s read timeout (and 30s write timeout) for
+/// large multipart/binary upload endpoints (`/api/services/filetransfer`,
+/// `/api/system/ota/upload`, `/api/system/backup/restore`) while keeping the strict
+/// 5s default timeout for all normal requests.
+struct UploadTimeoutReader<'a> {
+    stream: &'a mut ConnStream,
+    head_buf: Vec<u8>,
+    decided: bool,
+}
+
+impl<'a> UploadTimeoutReader<'a> {
+    fn new(stream: &'a mut ConnStream) -> Self {
+        Self {
+            stream,
+            head_buf: Vec::with_capacity(128),
+            decided: false,
+        }
+    }
+
+    fn maybe_extend_timeout(&mut self) {
+        if self.decided {
+            return;
+        }
+        if let Some(pos) = self.head_buf.windows(2).position(|w| w == b"\r\n") {
+            self.decided = true;
+            if let Ok(req_line) = std::str::from_utf8(&self.head_buf[..pos]) {
+                let mut parts = req_line.split_ascii_whitespace();
+                let method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("");
+                let raw_path = raw_target.split('?').next().unwrap_or(raw_target);
+                let norm_path = normalize_api_path(raw_path);
+                if method == "POST"
+                    && matches!(
+                        norm_path.as_str(),
+                        "/api/services/filetransfer"
+                            | "/api/system/ota/upload"
+                            | "/api/system/backup/restore"
+                    )
+                {
+                    let _ = self.stream.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = self.stream.set_write_timeout(Some(Duration::from_secs(30)));
+                }
+            }
+            self.head_buf.clear();
+            self.head_buf.shrink_to_fit();
+        } else if self.head_buf.len() >= 512 {
+            self.decided = true;
+            self.head_buf.clear();
+            self.head_buf.shrink_to_fit();
+        }
+    }
+}
+
+impl<'a> Read for UploadTimeoutReader<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if !self.decided && n > 0 {
+            let take = n.min(512usize.saturating_sub(self.head_buf.len()));
+            self.head_buf.extend_from_slice(&buf[..take]);
+            self.maybe_extend_timeout();
+        }
+        Ok(n)
+    }
+}
+
 fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut req = match read_http_request(&mut stream) {
+    let req_res = {
+        let mut reader = UploadTimeoutReader::new(&mut stream);
+        read_http_request(&mut reader)
+    };
+    let mut req = match req_res {
         Ok(r) => r,
         Err(ReadHttpError::Http(status, code, msg)) => {
             let req_id = next_request_id();
@@ -1321,6 +1452,16 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     };
 
     let trusted_proxy_peer = stream.is_trusted_proxy_peer();
+    let direct_peer_ip = stream.peer_ip_string();
+    let trusted_forwarded_ip = if trusted_proxy_peer && !stream.is_direct_tcp() {
+        req.header("x-real-ip")
+            .or_else(|| req.header("x-forwarded-for").and_then(|v| v.split(',').next()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let client_peer_ip = direct_peer_ip.or(trusted_forwarded_ip);
     let trusted_forwarded_host = if trusted_proxy_peer {
         req.header("x-forwarded-host")
             .and_then(|v| v.split(',').next())
@@ -1359,6 +1500,56 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     // 1-line transparent legacy `/api/v2/...` -> canonical `/api/...` compatibility
     req.path = normalize_api_path(&req.path);
 
+    // Public Captive Portal guest endpoints (unauthenticated by design; default OFF)
+    if (req.path == "/portal" || req.path == "/portal/")
+        && (req.method == "GET" || req.method == "HEAD")
+    {
+        let resp = crate::gateway_opt::handle_portal_public_page(shared.snapshots.sysroot());
+        let _ = if req.method == "HEAD" {
+            resp.write_head_to(&mut stream)
+        } else {
+            resp.write_to(&mut stream)
+        };
+        return;
+    }
+    if req.path == "/api/portal/auth" && req.method == "POST" {
+        let resp = crate::gateway_opt::handle_portal_public_auth(
+            &req,
+            client_peer_ip.as_deref(),
+            shared.snapshots.sysroot(),
+        );
+        let _ = resp.write_to(&mut stream);
+        return;
+    }
+
+    // Captive Portal CNA redirect: when Portal is enabled and a direct plain-HTTP client
+    // hits any foreign Host (not router LAN IP / hostname / localhost / 127.0.0.1),
+    // return 302 Found -> http://<lan_ip>/portal so phone/laptop CNA popup triggers cleanly.
+    if stream.is_direct_tcp() && !req.is_forwarded_https() {
+        if let Some(loc) =
+            crate::gateway_opt::portal_captive_redirect_target(&req, shared.snapshots.sysroot())
+        {
+            let resp = HttpResponse::redirect(302, &loc)
+                .with_header("Cache-Control", "no-store, no-cache");
+            let _ = if req.method == "HEAD" {
+                resp.write_head_to(&mut stream)
+            } else {
+                resp.write_to(&mut stream)
+            };
+            return;
+        }
+    }
+
+    // Grant generous write timeout for large archive / file downloads
+    if req.method == "GET"
+        && matches!(
+            req.path.as_str(),
+            "/api/services/filetransfer" | "/api/system/backup/archive"
+        )
+    {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    }
+
     // Non-API requests serve hardened `/www/ferro/` static assets (enabling native HTTP :80)
     if !req.path.starts_with("/api/") && req.path != "/api" {
         let resp = serve_static_www(&req, &shared.cfg.www_root, &req_id);
@@ -1383,6 +1574,7 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
         shared,
         trusted_forwarded_host.as_deref(),
         trusted_proxy_peer,
+        client_peer_ip.as_deref(),
     );
     let _ = if req.method == "HEAD" {
         resp.write_head_to(&mut stream)
@@ -1534,6 +1726,7 @@ fn dispatch_rest(
     shared: &Arc<SharedState>,
     trusted_forwarded_host: Option<&str>,
     allow_proxy_host: bool,
+    client_peer_ip: Option<&str>,
 ) -> HttpResponse {
     let now_sec = realtime_sec();
     let now_ms = monotonic_ms();
@@ -1858,11 +2051,19 @@ fn dispatch_rest(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(120)
                 .min(1024);
-            let raw = shared
-                .blackbox
-                .lock()
-                .unwrap()
-                .export_json(since_seq, limit);
+            let source_param = req.query_param("source");
+            let raw = {
+                let bb = shared.blackbox.lock().unwrap();
+                let use_freeze = match source_param {
+                    Some("freeze") => true,
+                    Some("ring") => false,
+                    _ => {
+                        bb.has_freeze_frames()
+                            && (bb.freeze().is_active() || bb.freeze().metadata().sealed)
+                    }
+                };
+                bb.export_json_source(since_seq, limit, use_freeze)
+            };
             HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
         }
         ("GET", "/api/flight/events") => handle_flight_events(&shared.blackbox, &board),
@@ -1883,15 +2084,46 @@ fn dispatch_rest(
             w.kv_u64("pre_trigger_count", meta.pre_trigger_count as u64);
             w.kv_u64("post_trigger_count", meta.post_trigger_count as u64);
             w.kv_bool("active", meta.active);
+            w.kv_bool("sealed", meta.sealed);
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        ("POST", "/api/blackbox/freeze/seal") | ("POST", "/api/flight/freeze/seal") => {
+            let meta = {
+                let mut bb = shared.blackbox.lock().unwrap();
+                bb.seal_freeze();
+                bb.freeze().metadata().clone()
+            };
+            let mut w = JsonWriter::with_capacity(256);
+            w.begin_obj();
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
+            w.kv_u64("freeze_id", meta.freeze_id);
+            w.kv_str("reason", &meta.reason);
+            w.kv_u64("trigger_seq", meta.trigger_seq);
+            w.kv_u64("pre_trigger_count", meta.pre_trigger_count as u64);
+            w.kv_u64("post_trigger_count", meta.post_trigger_count as u64);
+            w.kv_bool("active", meta.active);
+            w.kv_bool("sealed", meta.sealed);
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
         ("GET", "/api/blackbox/export") => {
+            let source_param = req.query_param("source");
+            let bb = shared.blackbox.lock().unwrap();
+            let use_freeze = match source_param {
+                Some("freeze") => true,
+                Some("ring") => false,
+                _ => {
+                    bb.has_freeze_frames()
+                        && (bb.freeze().is_active() || bb.freeze().metadata().sealed)
+                }
+            };
             if req.query_param("format") == Some("json") {
-                let raw = shared.blackbox.lock().unwrap().export_json(0, 1024);
+                let raw = bb.export_json_source(0, 1024, use_freeze);
                 HttpResponse::json(200, inject_board_into_json_obj(raw, &board))
             } else {
-                let bytes = shared.blackbox.lock().unwrap().export_binary();
+                let bytes = bb.export_binary_source(use_freeze);
                 HttpResponse::binary(200, bytes)
             }
         }
@@ -1975,6 +2207,12 @@ fn dispatch_rest(
             handle_wan_iptv_set(req, &shared.tx_state_dir, &board, req_id)
         }
         ("GET", "/api/wan/tunnels") => handle_wan_tunnels(sysroot, &board),
+        ("GET", "/api/wan/mwan-policy") => {
+            crate::mwan_isp::handle_mwan_policy_get(sysroot, &board)
+        }
+        ("POST", "/api/wan/mwan-policy") => {
+            crate::mwan_isp::handle_mwan_policy_post(req, sysroot, &board, req_id)
+        }
 
         // --- M3 Clients ---
         ("GET", "/api/clients") | ("GET", "/api/clients/list") => {
@@ -1982,6 +2220,9 @@ fn dispatch_rest(
         }
         ("GET", "/api/clients/policy") => handle_clients_policy(sysroot, &board),
         ("GET", "/api/clients/groups") => handle_clients_groups(sysroot, &board),
+        ("POST", "/api/clients/groups") => {
+            handle_clients_groups_post(req, sysroot, &board, req_id)
+        }
 
         // --- M4 Traffic (32-Slot HW Rate Limits, QoS, Apps Override, Lowlat, Routing) ---
         ("GET", "/api/traffic/limits") => handle_traffic_limits_get(&shared.hw_slots, &board),
@@ -2014,6 +2255,19 @@ fn dispatch_rest(
             handle_traffic_apps_override(req, &shared.tx_state_dir, &board, true, req_id)
         }
         ("GET", "/api/traffic/lowlat") => handle_traffic_lowlat(sysroot, &board),
+        ("GET", "/api/traffic/history") => {
+            crate::traffic_stats::handle_traffic_history_get(req, sysroot, &board)
+        }
+        ("POST", "/api/traffic/history") => {
+            crate::traffic_stats::handle_traffic_history_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/traffic/history/export") => {
+            crate::traffic_stats::handle_traffic_history_export(req, sysroot)
+        }
+        ("GET", "/api/traffic/ikuai") => crate::ikuai_ctrl::handle_ikuai_get(sysroot, &board),
+        ("POST", "/api/traffic/ikuai") => {
+            crate::ikuai_ctrl::handle_ikuai_post(req, sysroot, &board, req_id)
+        }
 
         // --- M5 Wireless & FTTR ---
         ("GET", "/api/wireless/radios") | ("GET", "/api/wireless/wifi7") => {
@@ -2097,6 +2351,24 @@ fn dispatch_rest(
         }
         ("GET", "/api/security/ddnsto/logs") => {
             crate::ddnsto::handle_security_ddnsto_logs(sysroot, &board)
+        }
+        ("GET", "/api/security/portal") => {
+            crate::gateway_opt::handle_portal_admin_get(sysroot, &board)
+        }
+        ("POST", "/api/security/portal") => {
+            crate::gateway_opt::handle_portal_admin_post_with_peer(
+                req,
+                client_peer_ip,
+                sysroot,
+                &board,
+                req_id,
+            )
+        }
+        ("GET", "/api/security/pppoe-server") => {
+            crate::gateway_opt::handle_pppoe_server_get(sysroot, &board)
+        }
+        ("POST", "/api/security/pppoe-server") => {
+            crate::gateway_opt::handle_pppoe_server_post(req, sysroot, &board, req_id)
         }
         ("GET", "/api/security/access") | ("GET", "/api/security/ssh") => {
             handle_security_access_get(sysroot, &shared.auth, &board)
@@ -2222,6 +2494,12 @@ fn dispatch_rest(
         }
         ("POST", "/api/system/packages") | ("POST", "/api/system/extensions") => {
             crate::pkg_mgr::handle_system_packages_post(req, sysroot, &board, req_id)
+        }
+        ("GET", "/api/system/app-config") => {
+            crate::app_store::handle_app_config_get(req, sysroot, &board)
+        }
+        ("POST", "/api/system/app-config") => {
+            crate::app_store::handle_app_config_post(req, sysroot, &board, req_id)
         }
         ("POST", "/api/system/reboot") => {
             handle_system_power_action("reboot", req, &board, req_id)
@@ -2946,6 +3224,128 @@ mod tests {
         );
 
         handle_https.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v420_volatile_hash_ignores_uptime_and_ts_fields() {
+        let a = r#"{"mono_ms":1000,"ts_sec":1700000001,"ts":1,"uptime_sec":120,"uptime":"2m 0s","cpu_pct":12}"#;
+        let b = r#"{"mono_ms":4000,"ts_sec":1700000004,"ts":4,"uptime_sec":123,"uptime":"2m 3s","cpu_pct":12}"#;
+        let c = r#"{"mono_ms":4000,"ts_sec":1700000004,"ts":4,"uptime_sec":123,"uptime":"2m 3s","cpu_pct":15}"#;
+        assert_eq!(hash_json_ignoring_volatile_ts(a), hash_json_ignoring_volatile_ts(b));
+        assert_ne!(hash_json_ignoring_volatile_ts(a), hash_json_ignoring_volatile_ts(c));
+    }
+
+    #[test]
+    fn v420_tcp_portal_cna_redirect_and_blackbox_freeze_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_apid_v420_test_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("etc/ferro")).unwrap();
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("www/ferro")).unwrap();
+        fs::write(dir.join("www/ferro/index.html"), "<!doctype html><h1>OK</h1>").unwrap();
+        fs::write(
+            sys.join("etc/config/network"),
+            "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/ferro/portal.json"),
+            r#"{"enabled":true,"auth_mode":"click","iface":"br-lan","subnet":"192.168.10.0/24","session_timeout_min":240,"title":"Guest Wi-Fi","welcome":"Welcome","redirect_url":"","password_hash":"","whitelist_macs":[],"whitelist_ips":[]}"#,
+        )
+        .unwrap();
+
+        let mut auth_cfg = AuthConfig::for_test_only("root", "PortalPass1!");
+        auth_cfg.secure_cookie = false;
+        let cfg = ApidConfig {
+            socket_path: dir.join("apid.sock"),
+            listen_http: Some("127.0.0.1:0".to_string()),
+            www_root: dir.join("www"),
+            sysroot: Some(sys.clone()),
+            auth: auth_cfg,
+            blackbox_interval_ms: 25,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+        let tcp_addr = handle.tcp_local_addr().expect("tcp addr");
+        let send_tcp = |raw: &str| -> String {
+            let mut s = TcpStream::connect(tcp_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+
+        // 1. Foreign Host -> 302 Found to http://192.168.10.1/portal
+        let cna = send_tcp("GET /hotspot-detect.html HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n");
+        assert!(cna.starts_with("HTTP/1.1 302 "), "expected 302 CNA redirect, got: {cna}");
+        assert!(
+            cna.contains("Location: http://192.168.10.1/portal\r\n"),
+            "missing Location header: {cna}"
+        );
+
+        // 2. `/portal` itself MUST NOT redirect loop
+        let portal_pg = send_tcp("GET /portal HTTP/1.1\r\nHost: captive.apple.com\r\n\r\n");
+        assert!(portal_pg.starts_with("HTTP/1.1 200 OK"), "portal page: {portal_pg}");
+
+        // 3. Router/local host is untouched
+        let local_hz = send_tcp("GET /api/healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(local_hz.starts_with("HTTP/1.1 200 OK"), "healthz: {local_hz}");
+
+        // 4. Blackbox `?source=freeze` & default-to-freeze when frozen
+        thread::sleep(Duration::from_millis(90));
+        let login_body = r#"{"username":"root","password":"PortalPass1!"}"#;
+        let login_resp = send_tcp(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        assert!(login_resp.starts_with("HTTP/1.1 200 OK"), "{login_resp}");
+        let cookie = login_resp
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .and_then(|v| v.split(';').next())
+            .unwrap()
+            .to_string();
+        let csrf = extract_json_string(&login_resp, "csrf_token").unwrap();
+
+        let freeze_body = r#"{"reason":"v420_freeze"}"#;
+        let fr = send_tcp(&format!(
+            "POST /api/blackbox/freeze HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            freeze_body.len(),
+            freeze_body
+        ));
+        assert!(fr.starts_with("HTTP/1.1 200 OK"), "{fr}");
+        assert!(fr.contains(r#""active":true"#), "{fr}");
+
+        let def_frames = send_tcp(&format!(
+            "GET /api/blackbox/frames?limit=20 HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(def_frames.contains(r#""source":"freeze""#), "{def_frames}");
+
+        let ring_frames = send_tcp(&format!(
+            "GET /api/blackbox/frames?source=ring&limit=20 HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(ring_frames.contains(r#""source":"ring""#), "{ring_frames}");
+
+        let exp_freeze = send_tcp(&format!(
+            "GET /api/blackbox/export?source=freeze&format=json HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(exp_freeze.contains(r#""source":"freeze""#), "{exp_freeze}");
+
+        let seal_resp = send_tcp(&format!(
+            "POST /api/blackbox/freeze/seal HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(seal_resp.starts_with("HTTP/1.1 200 OK"), "{seal_resp}");
+        assert!(seal_resp.contains(r#""sealed":true"#), "{seal_resp}");
+
+        handle.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }
