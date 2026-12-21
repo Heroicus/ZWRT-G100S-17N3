@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-21T01:41:07Z",
+  "generated_at": "2026-12-21T04:15:05Z",
   "channels": {
     "stable": {
-      "version": "4.0.4",
-      "published_at": "2026-12-21T01:41:07Z",
-      "notes": "FerroOS 4.0.4（升级序号 404 · 修复远程 HTTPS 反向代理与 DDNSTO 登录报 403）\n1. 彻底修复通过 DDNSTO、Lucky、Nginx、Caddy、Cloudflare Tunnel、FRP 等 HTTPS 反向代理或内网穿透访问路由器 :80 端口时登录与写操作报「403 cross-origin or scheme-downgrade login rejected」的问题；\n2. 零安全退化：仅对回环/内网/CGNAT 受信任代理对端兼容 TLS 终止反代（含非标端口如 :8443）与改写 Host 时的 Sec-Fetch-Site: same-origin 校验，继续严格拦截真跨站 CSRF 与 HTTPS 协议降级，且直连 HTTP 绝不误发 Secure Cookie；\n3. 内核 Linux 7.3.8 r26 ABI 与 4.0.1/4.0.2/4.0.3 逐位一致，同布局保留配置直接升级。",
+      "version": "4.0.5",
+      "published_at": "2026-12-21T04:15:05Z",
+      "notes": "FerroOS 4.0.5（升级序号 405 · 全站 ForgeUI 动效视觉 · 黑色 5 天线真机插画 · 单排真实时活跃应用墙 · 一键满速优化 4 项硬件对齐）\n1. 全站 9 域 45 路由全面升级 ForgeUI 动效视觉与高审美硬件/光口图标，重绘黑色 5 天线企业级 ZTE G100S/G100P 真机插画，重做「一键满速优化」双层磨砂向导与动效校验清单（全站 gzip 仅 253.14 KiB，首屏 80.06 KiB）；\n2. 首页「当前活跃应用墙」升级为 20 秒真实时增量滑动窗口单排展示（最多 6 项，零额外 fork/ioctl），彻底剔除历史停跑应用，弹窗展示应用与设备实时速率；\n3. 修正一键满速优化 4 项与真实硬件/瘦身矛盾的误报：双核硬件 IRQ 隔离（packet_steering=0 + NPU 硬解 + performance@1200MHz）判满分、DNS 缓存对齐 2000 并保护 ipsec-gw 分流 DNS、尊重 CN/HK/US/AU/SG/TW 高功率地区码、兼容关闭内置 PON 的纯路由物理 WAN；\n4. 内核 Linux 7.3.8 r26 ABI 与 4.0.1–4.0.4 逐位一致，同布局保留配置直接升级。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
-          "size": 37018000,
-          "sha256": "b87feef8f7b44ef244cf1b038eb92a9ae72252b3e5a627c7aad7b8f3d970a413",
+          "size": 37028240,
+          "sha256": "d4cfb11f539ff47494ede633043438f0cb339193ca7a2ee7ce0f500f7b7b7c75",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.5/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
-          "size": 37018224,
-          "sha256": "b0ba1761180b3c594b40990a986dc69c7735cf48461bea74be53c7b5d2033769",
+          "size": 37028464,
+          "sha256": "b26b97e684af0157ccb3f1d9dc66ff80255042f104699ec47919b388f4bbe004",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.5/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
-          "size": 37018266,
-          "sha256": "e773c78e33a6582bf02c2c0d6d6a8573d2015bcce7ff9168e1f4bcbd9e942e6e",
+          "size": 37028506,
+          "sha256": "cdff09ab26850a8bb7d26ea07e7f1dd4664ee3f05b1f222c6d9eea690f767333",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.5/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "7e19ec17e4b9763f3d400e21b949e13fd2966764",
-      "release_sequence": 404,
-      "expires_at": 1829353267
+      "build_id": "481b2368a96bacc2fafe949567f624bb3e24486a",
+      "release_sequence": 405,
+      "expires_at": 1829362505
     },
     "beta": null
   }
