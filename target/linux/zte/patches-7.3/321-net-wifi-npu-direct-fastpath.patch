@@ -24,7 +24,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #endif
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -5804,4 +5804,14 @@
+@@ -5824,4 +5824,14 @@
  		atomic_long_add((VAL), &(DEV)->stats.__##FIELD)
  #define DEV_STATS_READ(DEV, FIELD) atomic_long_read(&(DEV)->stats.__##FIELD)
  
@@ -41,7 +41,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #endif	/* _LINUX_NETDEVICE_H */
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
-@@ -4859,6 +4859,39 @@
+@@ -4862,6 +4862,39 @@
  	return netdev_get_tx_queue(dev, queue_index);
  }
  
@@ -81,7 +81,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  /**
   * __dev_queue_xmit() - transmit a buffer
   * @skb:	buffer to transmit
-@@ -4934,6 +4967,17 @@
+@@ -4937,6 +4970,17 @@
  			txq = netdev_tx_queue_mapping(dev, skb);
  	}
  #endif
@@ -99,7 +99,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	/* If device/qdisc don't need skb->dst, release it right now while
  	 * its hot in this cpu cache.
  	 */
-@@ -6100,6 +6144,39 @@
+@@ -6105,6 +6149,39 @@
  	return 0;
  }
  
@@ -139,7 +139,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
  				    struct packet_type **ppt_prev)
  {
-@@ -6132,6 +6209,17 @@
+@@ -6137,6 +6214,17 @@
  		skb_reset_transport_header(skb);
  #endif
  	skb_reset_mac_len(skb);

@@ -1,0 +1,318 @@
+From: ZWRT Team <dev@zwrt.local>
+Subject: [PATCH] net: zte: zx279133: G100S FTTR compatibility (fttr_gem_list, companion_miniolt_enable)
+
+Upstream 739 (60bf50b6) supersedes the old in-netdev 0x0702 FTTR datapath
+with the ZFP SDT 0x0c hardware-offloaded fttr0 implementation. Keep the
+G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
+- fttr_gem_list (0600): active traffic GEM list written by libctsgw and
+  read by zte-miniolt-ctl; a non-empty list gates RX GEM delivery.
+- fttr_mac_table (0400): read-only dump of the learned fttr FDB.
+- companion_miniolt_enable (0600) on the eth device: report whether the
+  companion mini-OLT/fttr netdevs exist and allow the OEM scripts to
+  verify/enable/disable them at runtime.
+---
+--- a/drivers/net/ethernet/zte/zx279133-fttr.c
++++ b/drivers/net/ethernet/zte/zx279133-fttr.c
+@@ -1122,6 +1122,137 @@ static struct zx279133_eth *zx279133_fttr_eth_from_dev(struct device *dev)
+ 	return svc ? container_of(svc, struct zx279133_eth, lan_service) : NULL;
+ }
+ 
++bool zx279133_fttr_gem_allowed(struct zx279133_eth *eth, u16 gemport)
++{
++	const struct zx279133_fttr_gems *gems;
++	u16 i;
++
++	if (gemport < 0x0100U || gemport >= 0x0ffdU)
++		return true;
++	rcu_read_lock();
++	gems = rcu_dereference(eth->fttr_gems);
++	if (!gems || !gems->count) {
++		rcu_read_unlock();
++		return true;
++	}
++	for (i = 0; i < gems->count; i++) {
++		if (gems->gems[i] == gemport) {
++			rcu_read_unlock();
++			return true;
++		}
++	}
++	rcu_read_unlock();
++	return false;
++}
++
++static ssize_t fttr_gem_list_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	const struct zx279133_fttr_gems *gems;
++	int len = 0;
++	u16 i;
++
++	if (!eth)
++		return -ENODEV;
++	rcu_read_lock();
++	gems = rcu_dereference(eth->fttr_gems);
++	if (gems) {
++		for (i = 0; i < gems->count; i++)
++			len += sysfs_emit_at(buf, len, "%s%u", i ? " " : "",
++					     gems->gems[i]);
++	}
++	rcu_read_unlock();
++	len += sysfs_emit_at(buf, len, "\n");
++	return len;
++}
++
++static ssize_t fttr_gem_list_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	struct zx279133_fttr_gems *new_gems, *old_gems;
++	char *copy, *p, *tok;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!eth)
++		return -ENODEV;
++	new_gems = kzalloc(sizeof(*new_gems), GFP_KERNEL);
++	if (!new_gems)
++		return -ENOMEM;
++	copy = kstrndup(buf, count, GFP_KERNEL);
++	if (!copy) {
++		kfree(new_gems);
++		return -ENOMEM;
++	}
++	p = copy;
++	while ((tok = strsep(&p, " \t\r\n,")) != NULL) {
++		u16 gem_id, i;
++		bool dup = false;
++
++		if (!*tok)
++			continue;
++		if (kstrtou16(tok, 10, &gem_id) || gem_id < ZX279133_FTTR_GEM_MIN ||
++		    gem_id > ZX279133_FTTR_GEM_MAX) {
++			kfree(copy);
++			kfree(new_gems);
++			return -EINVAL;
++		}
++		for (i = 0; i < new_gems->count; i++) {
++			if (new_gems->gems[i] == gem_id) {
++				dup = true;
++				break;
++			}
++		}
++		if (dup)
++			continue;
++		if (new_gems->count >= ZX279133_FTTR_MAX_GEMS) {
++			kfree(copy);
++			kfree(new_gems);
++			return -E2BIG;
++		}
++		new_gems->gems[new_gems->count++] = gem_id;
++	}
++	kfree(copy);
++	spin_lock_bh(&eth->fttr_fdb_lock);
++	old_gems = rcu_dereference_protected(eth->fttr_gems,
++					     lockdep_is_held(&eth->fttr_fdb_lock));
++	rcu_assign_pointer(eth->fttr_gems, new_gems);
++	spin_unlock_bh(&eth->fttr_fdb_lock);
++	if (old_gems)
++		kfree_rcu(old_gems, rcu);
++	return count;
++}
++static DEVICE_ATTR(fttr_gem_list, 0600, fttr_gem_list_show,
++		   fttr_gem_list_store);
++
++static ssize_t fttr_mac_table_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	struct zx279133_fttr_fdb_entry *e;
++	unsigned int bkt;
++	int len = 0;
++
++	if (!eth)
++		return -ENODEV;
++	rcu_read_lock();
++	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
++		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[bkt], hnode) {
++			if (len > (int)PAGE_SIZE - 64)
++				break;
++			len += sysfs_emit_at(buf, len, "%pM vid=%u gem=%u onu=%u\n",
++					     e->addr, e->vid, e->gemport,
++					     e->onu_id);
++		}
++	}
++	rcu_read_unlock();
++	return len;
++}
++static DEVICE_ATTR(fttr_mac_table, 0400, fttr_mac_table_show, NULL);
++
+ static ssize_t fttr_enable_show(struct device *dev,
+ 				struct device_attribute *attr, char *buf)
+ {
+@@ -1339,6 +1470,8 @@ static struct attribute *zx279133_fttr_attrs[] = {
+ 	&dev_attr_fttr_onu_mask.attr,
+ 	&dev_attr_fttr_flush_onu.attr,
+ 	&dev_attr_fttr_fdb_count.attr,
++	&dev_attr_fttr_gem_list.attr,
++	&dev_attr_fttr_mac_table.attr,
+ 	NULL,
+ };
+ 
+@@ -1383,10 +1516,16 @@ static void zx279133_fttr_cleanup(void *data)
+ {
+ 	struct zx279133_eth *eth = data;
+ 	struct zte_nppt *np;
++	struct zx279133_fttr_gems *old_gems;
+ 
+ 	spin_lock_bh(&eth->fttr_fdb_lock);
+ 	WRITE_ONCE(eth->fttr_stopping, true);
++	old_gems = rcu_dereference_protected(eth->fttr_gems,
++					     lockdep_is_held(&eth->fttr_fdb_lock));
++	RCU_INIT_POINTER(eth->fttr_gems, NULL);
+ 	spin_unlock_bh(&eth->fttr_fdb_lock);
++	if (old_gems)
++		kfree_rcu(old_gems, rcu);
+ 
+ 	zx279133_fttr_flush_onu(eth, 0xffU);
+ 	cancel_work_sync(&eth->fttr_zcam_work);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1923,6 +1923,12 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 						dev_kfree_skb_any(skb);
+ 						goto release_desc;
+ 					}
++					if (in_gem &&
++					    !zx279133_fttr_gem_allowed(eth, in_gem)) {
++						rcu_read_unlock();
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
+ 					if (in_gem) {
+ 						zx279133_fttr_skb_mark_ingress(skb, in_gem);
+ 						zx279133_fttr_learn_rx(eth, skb->data + ETH_ALEN,
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1578,6 +1578,74 @@ static const struct attribute_group zx279133_accel_group = {
+ 	.attrs = zx279133_accel_attrs,
+ };
+ 
++/*
++ * G100S companion mini-OLT runtime compatibility node. The companion
++ * netdevs are created at probe when DTS carries zte,companion-miniolt /
++ * zte,companion-fttr; this node lets the existing OEM mini-OLT scripts
++ * verify and (re)enable that state without reloading the module.
++ */
++static ssize_t companion_miniolt_enable_show(struct device *dev,
++					     struct device_attribute *attr,
++					     char *buf)
++{
++	struct zx279133_eth *eth = zx279133_eth_from_dev(dev);
++
++	if (!eth)
++		return -ENODEV;
++	return sysfs_emit(buf, "%u\n",
++			  (rcu_access_pointer(eth->miniolt_ndev) &&
++			   rcu_access_pointer(eth->companion_fttr_ndev)) ? 1U : 0U);
++}
++
++static ssize_t companion_miniolt_enable_store(struct device *dev,
++					      struct device_attribute *attr,
++					      const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_eth_from_dev(dev);
++	struct net_device *miniolt, *fttr;
++	bool enable;
++	int ret;
++
++	if (!eth)
++		return -ENODEV;
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	ret = kstrtobool(buf, &enable);
++	if (ret)
++		return ret;
++	if (!eth->zx201_tagging)
++		return -EOPNOTSUPP;
++
++	rtnl_lock();
++	miniolt = rcu_dereference_protected(eth->miniolt_ndev,
++					    lockdep_rtnl_is_held());
++	fttr = rcu_dereference_protected(eth->companion_fttr_ndev,
++					 lockdep_rtnl_is_held());
++	if (enable) {
++		if (!miniolt || !fttr)
++			ret = -ENODEV;
++	} else {
++		if (fttr && netif_running(fttr))
++			dev_close(fttr);
++		if (miniolt && netif_running(miniolt))
++			dev_close(miniolt);
++	}
++	rtnl_unlock();
++	return ret ? : count;
++}
++static DEVICE_ATTR(companion_miniolt_enable, 0600,
++		   companion_miniolt_enable_show,
++		   companion_miniolt_enable_store);
++
++static struct attribute *zx279133_miniolt_ctrl_attrs[] = {
++	&dev_attr_companion_miniolt_enable.attr,
++	NULL,
++};
++
++static const struct attribute_group zx279133_miniolt_ctrl_group = {
++	.attrs = zx279133_miniolt_ctrl_attrs,
++};
++
+ static int zx279133_eth_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2016,6 +2084,11 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ret = devm_device_add_group(dev, &zx279133_accel_group);
+ 	if (ret)
+ 		return ret;
++	if (eth->zx201_tagging) {
++		ret = devm_device_add_group(dev, &zx279133_miniolt_ctrl_group);
++		if (ret)
++			return ret;
++	}
+ 	INIT_WORK(&eth->tun_refresh_work, zx279133_tun_refresh_work_fn);
+ 	eth->tun_netdev_nb.notifier_call = zx279133_tun_netdev_event;
+ 	ret = register_netdevice_notifier(&eth->tun_netdev_nb);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -298,6 +298,16 @@
+ #define ZX279133_ZX201_RJ45_RX_PORT	58U
+ #define ZX279133_ZX201_FTTR_BC_GEM	0x0ffeU
+ #define ZX279133_ZX201_FTTR_MC_GEM	0x0ffdU
++/* G100S companion mini-OLT compatibility: active traffic GEM list */
++#define ZX279133_FTTR_MAX_GEMS		100U
++#define ZX279133_FTTR_GEM_MIN		1U
++#define ZX279133_FTTR_GEM_MAX		4095U
++
++struct zx279133_fttr_gems {
++	struct rcu_head rcu;
++	u16 count;
++	u16 gems[ZX279133_FTTR_MAX_GEMS];
++};
+ #define ZX279133_L2BR_FTTR_SLOT_BIT	7U
+ #define ZX279133_DATAPATH_USER_WAN	BIT(0)
+ #define ZX279133_DATAPATH_USER_LAN	BIT(1)
+@@ -1286,6 +1296,7 @@ struct zx279133_eth {
+ 	struct net_device __rcu *companion_lan_ndev;
+ 	int companion_lan_speed;
+ 	struct net_device __rcu *companion_fttr_ndev;
++	struct zx279133_fttr_gems __rcu *fttr_gems;
+ 	spinlock_t fttr_fdb_lock;
+ 	struct mutex fttr_isolate_lock;
+ #if IS_ENABLED(CONFIG_NET_SWITCHDEV)
+@@ -2020,6 +2031,7 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
+ void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
+ void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);
++bool zx279133_fttr_gem_allowed(struct zx279133_eth *eth, u16 gemport);
+ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;

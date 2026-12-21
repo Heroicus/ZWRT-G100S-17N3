@@ -1,13 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Pure BOSA calibration format parsers (OEM ASCII LUT, UX3361/UX3360 INI,
-//! GN28L95/GN28L96 1028B/1024B binary),
-//! SFF-8472 DDM math, IEEE CRC32 verification, and MTD TAGH0201 parser.
+//! GN28L95/GN28L96 1028B/1024B binary, UX3326S 5744B FTTR binary + bit-packing),
+//! SFF-8472 & UX3326S DDM math, IEEE CRC32 verification, and MTD TAGH0201 parser.
 
 use crate::common::crc32_ieee;
 use std::fmt;
 use zte_sys::uapi_pon::{
     ZTE_PON_MODE_10GEPON_ASYM, ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON, ZTE_PON_MODE_XGPON,
 };
+
+pub const UX3326S_FILE_SIZE: usize = 5744;
+pub const UX3326S_PAYLOAD_SIZE: usize = 5740;
+pub const UX3326S_OFF_LOWER_A2: usize = 0x0100;
+pub const UX3326S_LEN_LOWER_A2: usize = 108;
+pub const UX3326S_OFF_PAGE80: usize = 0x0200;
+pub const UX3326S_LEN_PAGE80: usize = 44;
+pub const UX3326S_OFF_PAGE81: usize = 0x0A00;
+pub const UX3326S_CNT_PAGE81: usize = 84;
+pub const UX3326S_LEN_PAGE81: usize = 105;
+pub const UX3326S_OFF_PAGE82: usize = 0x0B00;
+pub const UX3326S_CNT_PAGE82: usize = 84;
+pub const UX3326S_LEN_PAGE82: usize = 105;
+pub const UX3326S_OFF_PAGE84: usize = 0x0C00;
+pub const UX3326S_CNT_PAGE84: usize = 42;
+pub const UX3326S_LEN_PAGE84: usize = 53;
+pub const UX3326S_OFF_PAGE83: usize = 0x0D00;
+pub const UX3326S_CNT_PAGE83: usize = 42;
+pub const UX3326S_LEN_PAGE83: usize = 53;
+pub const UX3326S_OFF_PAGE85: usize = 0x0F00;
+pub const UX3326S_CNT_PAGE85: usize = 42;
+pub const UX3326S_LEN_PAGE85: usize = 32;
 
 pub const DDM_FLOOR_DBM: f64 = -40.0;
 
@@ -531,7 +553,86 @@ pub(crate) fn validate_bin_for_mode(
     Ok(val)
 }
 
-/* --- Optical DDM Decoding Math (SFF-8472) --- */
+/* --- UX3326S 5744B FTTR BOSA Validation & Bit Packing --- */
+
+/// Validate 5744-byte `bob_ux3326s.bin` blob against its trailing IEEE CRC32 LE.
+pub fn ux3326s_validate_calib_blob(buf: &[u8]) -> Result<(u32, u32), CalibError> {
+    if buf.len() != UX3326S_FILE_SIZE {
+        return Err(CalibError::InvalidSize(buf.len()));
+    }
+    let stored = u32::from_le_bytes([
+        buf[UX3326S_PAYLOAD_SIZE],
+        buf[UX3326S_PAYLOAD_SIZE + 1],
+        buf[UX3326S_PAYLOAD_SIZE + 2],
+        buf[UX3326S_PAYLOAD_SIZE + 3],
+    ]);
+    let calc = crc32_ieee(&buf[..UX3326S_PAYLOAD_SIZE]);
+    if stored != calc {
+        return Err(CalibError::BadCrc {
+            expected: stored,
+            actual: calc,
+        });
+    }
+    Ok((stored, calc))
+}
+
+/// Exact match to OEM `UX3326S.ko:filedata_to_reg10bit`: packs `count` BE16 low-10b values MSB-first.
+pub fn ux3326s_pack_10bit(src_be16: &[u8], count: usize) -> Vec<u8> {
+    let mut dst = Vec::with_capacity((count * 10 + 7) / 8);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for i in 0..count {
+        if 2 * i + 1 >= src_be16.len() {
+            break;
+        }
+        let val = (((src_be16[2 * i] as u32) << 8) | (src_be16[2 * i + 1] as u32)) & 0x3ff;
+        acc = (acc << 10) | val;
+        bits += 10;
+        while bits >= 8 {
+            bits -= 8;
+            dst.push(((acc >> bits) & 0xff) as u8);
+            acc = if bits == 0 {
+                0
+            } else {
+                acc & ((1u32 << bits) - 1)
+            };
+        }
+    }
+    if bits > 0 {
+        dst.push(((acc << (8 - bits)) & 0xff) as u8);
+    }
+    dst
+}
+
+/// Exact match to OEM `UX3326S.ko:filedata_to_reg6bit`: packs `count` low-6b values MSB-first.
+pub fn ux3326s_pack_6bit(src_u16: &[u8], count: usize) -> Vec<u8> {
+    let mut dst = Vec::with_capacity((count * 6 + 7) / 8);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for i in 0..count {
+        if 2 * i + 1 >= src_u16.len() {
+            break;
+        }
+        let val = (src_u16[2 * i + 1] as u32) & 0x3f;
+        acc = (acc << 6) | val;
+        bits += 6;
+        while bits >= 8 {
+            bits -= 8;
+            dst.push(((acc >> bits) & 0xff) as u8);
+            acc = if bits == 0 {
+                0
+            } else {
+                acc & ((1u32 << bits) - 1)
+            };
+        }
+    }
+    if bits > 0 {
+        dst.push(((acc << (8 - bits)) & 0xff) as u8);
+    }
+    dst
+}
+
+/* --- Optical DDM Decoding Math (SFF-8472 + UX3326S) --- */
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DdmReading {
@@ -567,6 +668,33 @@ pub fn decode_sff8472_ddm(a2_60: &[u8; 10]) -> Option<DdmReading> {
         tx_bias_ma: bias_raw as f64 * 0.002,
         tx_power_dbm: mw_to_dbm(tx_raw as f64 * 0.0001),
         rx_power_dbm: mw_to_dbm(rx_raw as f64 * 0.0001),
+    })
+}
+
+/// Decode UX3326S FTTR downstream BOSA 10-byte DDM (`0x60:0x6D..0x76`) with calibration guard.
+pub fn decode_ux3326s_ddm(raw_6d: &[u8; 10], calibrated: bool) -> Option<DdmReading> {
+    if !calibrated {
+        return None;
+    }
+    let temp_raw = i16::from_be_bytes([raw_6d[0], raw_6d[1]]);
+    let vcc_raw = u16::from_be_bytes([raw_6d[2], raw_6d[3]]);
+    let bias_raw = u16::from_be_bytes([raw_6d[4], raw_6d[5]]);
+    let tx_raw = u16::from_be_bytes([raw_6d[6], raw_6d[7]]);
+    let rx_raw = u16::from_be_bytes([raw_6d[8], raw_6d[9]]);
+    Some(DdmReading {
+        temp_c: temp_raw as f64 / 256.0,
+        vcc_v: vcc_raw as f64 * 0.0001,
+        tx_bias_ma: bias_raw as f64 / 500.0,
+        tx_power_dbm: if tx_raw == 0 {
+            DDM_FLOOR_DBM
+        } else {
+            10.0 * (tx_raw as f64 * 0.0001).log10()
+        },
+        rx_power_dbm: if rx_raw == 0 {
+            DDM_FLOOR_DBM
+        } else {
+            10.0 * (rx_raw as f64 * 0.0001).log10()
+        },
     })
 }
 

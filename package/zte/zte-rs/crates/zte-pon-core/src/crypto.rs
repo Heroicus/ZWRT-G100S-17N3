@@ -442,19 +442,3 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     secure_zero(&mut inner);
     mac
 }
-
-/// IEEE 802.3 CRC32 (polynomial `0xedb88320`, standard test vector `"123456789"` -> `0xcbf43926`).
-pub fn crc32_ieee(buf: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in buf {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    crc ^ 0xffff_ffff
-}

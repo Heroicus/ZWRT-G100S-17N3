@@ -16,6 +16,7 @@ dependencies = [
  "zwrt-flight",
  "zwrt-fw",
  "zwrt-netd",
+ "zwrt-olt",
  "zwrt-txcfg",
 ]
 
@@ -38,6 +39,7 @@ dependencies = [
  "zte-iptv",
  "zte-mcp",
  "zte-mesh",
+ "zte-miniolt",
  "zte-npu-ctl",
  "zte-ota",
  "zte-pon-mgr",
@@ -52,6 +54,7 @@ dependencies = [
  "zwrt-fw",
  "zwrt-init",
  "zwrt-netd",
+ "zwrt-olt",
  "zwrt-sandbox",
  "zwrt-sysupgrade",
  "zwrt-txcfg",
@@ -90,6 +93,14 @@ dependencies = [
 name = "zte-mesh"
 version = "3.3.1"
 dependencies = [
+ "zte-sys",
+]
+
+[[package]]
+name = "zte-miniolt"
+version = "3.3.1"
+dependencies = [
+ "zte-pon-core",
  "zte-sys",
 ]
 
@@ -193,6 +204,10 @@ version = "3.3.1"
 dependencies = [
  "zte-sys",
 ]
+
+[[package]]
+name = "zwrt-olt"
+version = "3.3.1"
 
 [[package]]
 name = "zwrt-sandbox"

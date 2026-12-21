@@ -1,6 +1,6 @@
 # FerroOS 4.0 内置硬件加速 IPsec（BTTL SEC）分流网关使用指南
 
-> **开箱即用范围**：自 `FerroOS v4.0.1` 起（当前最新 `v4.1.0`），**`G100S/P-17N3 512M`、`G100P-17N3 256M`、`G100P-17N6 512M` 三款官方固件已全部内置** `ferro-ipsec-gw`、`strongSwan 6.0.7`、`xfrm` 及全套 `kmod-ipsec*` / `kmod-nft-xfrm` 模块。
+> **开箱即用范围**：自 `FerroOS v4.0.1` 起（当前最新 `v4.0.9`），**`G100S/P-17N3 512M`、`G100P-17N3 256M`、`G100P-17N6 512M` 三款官方固件已全部内置** `ferro-ipsec-gw`、`strongSwan 6.0.7`、`xfrm` 及全套 `kmod-ipsec*` / `kmod-nft-xfrm` 模块。
 > **默认状态与隐私声明**：出厂默认**关闭不常驻（占 `0 MB` 内存）**，固件内**不含任何服务器地址、账号或密钥**；只需在网页后台填入你自己的 VPS 节点信息即可一键开启硬件加解密分流，保留配置 OTA 升级自动保留 `/etc/ipsec-gw/` 与 `/etc/swanctl/`。
 
 本文涵盖：方案对比与硬件边界、**VPS 服务端部署**、**FerroOS 4.0 网页端 3 分钟配置教程**、实测性能数据与实战避坑记录。

@@ -3,11 +3,15 @@
 
 use crate::calib_bin::{gn28l95_count_a2_writes, gn28l96_count_a2_writes};
 use crate::ctx::{EnhPskSrc, EnhRowMode, FactoryInfo, PondCtx, UciCfg};
-use zte_pon_core::crypto::{aes128_cmac, aes128_encrypt, bytes_to_hex, crc32_ieee, hex_to_bytes, hmac_sha256, sha256};
+use zte_pon_core::crypto::{aes128_cmac, aes128_encrypt, bytes_to_hex, hex_to_bytes, hmac_sha256, sha256};
 use zte_pon_core::epon_oam;
 use zte_pon_core::pon_shm::{sample_conntrack_text, ShmEngine};
 use zte_pon_core::types::{mode_from_str, mode_to_str, parse_mac_str, parse_sn_8b};
 use zte_pon_core::uci_cfg::{load_uci_cfg, parse_paramtag_buf};
+use zte_pon_core::ux3326s_fttr::{
+    self as fttr, crc32_ieee, decode_ddm, pack_10bit, pack_6bit, validate_calib_blob, FttrStatus,
+    Ux3326sState as FttrUx3326sState, ZTE_FTTR_CALIB_FILE_SIZE, ZTE_FTTR_CALIB_PAYLOAD_SIZE,
+};
 use crate::omci_flow::{
     build_datapath, format_datapath_json, format_events_json, format_status_json,
     resolve_flows_with_subif_check,
@@ -770,7 +774,7 @@ fn test_epon_oam_ctc30_discovery_auth_churning_and_ext_get_set() {
 }
 
 #[test]
-fn test_factory_paramtag_uci_and_gn28l96_calib() {
+fn test_factory_paramtag_uci_fttr_and_gn28l96_calib() {
     /* TAGH0201 factory paramtag synthetic image (20B header + 6B LE TLV records) */
     let mut blob = vec![0xffu8; 512];
     blob[0..8].copy_from_slice(b"TAGH0201");
@@ -819,6 +823,38 @@ fn test_factory_paramtag_uci_and_gn28l96_calib() {
     assert_eq!(mode_from_str("10gepon_sym"), ZTE_PON_MODE_10GEPON_SYM);
     assert_eq!(parse_mac_str("28:77:77:11:22:33"), Some([0x28, 0x77, 0x77, 0x11, 0x22, 0x33]));
     assert!(parse_mac_str("01:00:5e:00:00:01").is_none()); // reject multicast
+
+    /* UX3326S bit packing & 5744B CRC32 blob validation + DDM */
+    let out10 = pack_10bit(&[0x03, 0xff, 0x00, 0x01, 0x02, 0xaa, 0x01, 0x55], 4);
+    assert_eq!(out10.len(), 5);
+    assert_eq!(out10[0], 0xff);
+    let out6 = pack_6bit(&[0x00, 0x3f, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x15], 4);
+    assert_eq!(out6, vec![0xfc, 0x0a, 0x95]);
+
+    let mut fttr_blob = vec![0x5au8; ZTE_FTTR_CALIB_FILE_SIZE];
+    let crc = crc32_ieee(&fttr_blob[..ZTE_FTTR_CALIB_PAYLOAD_SIZE]);
+    fttr_blob[ZTE_FTTR_CALIB_PAYLOAD_SIZE..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(validate_calib_blob(&fttr_blob), Ok((crc, crc)));
+    fttr_blob[10] ^= 0xff;
+    assert!(validate_calib_blob(&fttr_blob).is_err());
+
+    let mut bosa = FttrUx3326sState::default();
+    assert!(decode_ddm(
+        &[0x28, 0x00, 0x80, 0xe8, 0x1d, 0x4c, 0x27, 0x10, 0x03, 0xe8],
+        true,
+        &mut bosa
+    ));
+    assert!((bosa.temp_c - 40.0).abs() < 0.01);
+    assert!((bosa.vcc_v - 3.3).abs() < 0.01);
+    assert!((bosa.tx_bias_ma - 15.0).abs() < 0.01);
+    assert!((bosa.tx_power_dbm - 0.0).abs() < 0.05);
+    assert!((bosa.rx_power_dbm - (-10.0)).abs() < 0.05);
+
+    let mut fst = FttrStatus::default();
+    fst.present = true;
+    fst.mode = String::from("standby");
+    let fjson = fttr::format_json(&fst);
+    assert!(fjson.contains("\"present\":true"));
 
     /* GN28L96 & GN28L95 register write counts */
     assert_eq!(gn28l96_count_a2_writes(), 854);

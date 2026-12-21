@@ -237,7 +237,11 @@ export async function renderPonTab(ctx) {
       h('span', { class: 'hint' }, l), h('strong', { class: 'mono', style: { fontSize: '15px', color: c || 'var(--ink)' } }, v), h('span', { class: 'hint' }, s));
 
     const fttrLive = fttr?.olt_live || {};
-    const fttrLink = null;
+    const fttrLink = fttr?.capabilities?.supported
+      ? renderButton(
+          fttrLive['在线从光猫数'] != null ? `下行 FTTR（在线 ${fttrLive['在线从光猫数']}/${fttrLive['已登记从光猫总数'] ?? fttrLive['在线从光猫数']}）· 管理 →` : '下行 FTTR 光网 · 管理 →',
+          'btn-sm', () => ctx.store.navigate('wireless/fttr'))
+      : null;
 
     heroHost.appendChild(renderCard(
       mkHead('光模块与 PON', renderBadge(st.tone, st.label), refB),

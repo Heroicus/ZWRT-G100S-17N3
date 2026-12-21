@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Comprehensive parity test suite for `zte-pon-core`:
-//! - SeqLock mmap SHM v4 (3224B) roundtrip, viewer heartbeat, sparkline ring, FEC, ZX201
-//! - TAGH0201 factory partition parser, UCI config precedence, RFC crypto vectors & IEEE CRC32
+//! - SeqLock mmap SHM v4 (3224B) roundtrip, viewer heartbeat, sparkline ring, FEC, ZX201/FTTR
+//! - TAGH0201 factory partition parser, UCI config precedence, RFC crypto vectors
 //! - IEEE 802.3ah + CTC 3.0 10G-EPON Sym OAM wire-level regression (mirrors `tests/pon/epon_oam_test.c`)
+//! - UX3326S CRC32, 10b/6b LUT packing, SFF-8472 DDM math, JSON parity, laser safety interlock
 
 use std::fs;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use zte_pon_core::crypto::{aes128_cmac, aes128_encrypt, crc32_ieee, hmac_sha256, sha256};
+use zte_pon_core::crypto::{aes128_cmac, aes128_encrypt, hmac_sha256, sha256};
 use zte_pon_core::epon_oam::{
     oam_periodic_with, oam_process_frame_with, oam_reset_state, OamTransport, SLOW_PROTO_MAC,
 };
 use zte_pon_core::pon_shm::{
     compute_epon_fec_flags, compute_static_hash, init_stage_shm, parse_firewall_uci,
     parse_meminfo_text, parse_swaps_text, parse_temp_x10, push_optical_ddm_sample,
-    read_zx201_links, sample_conntrack_text, sample_zx201_into, shm_read_snapshot, shm_write_begin,
-    shm_write_end, zte_pon_shm, ShmEngine, ShmReader, ShmWriter, SHM_FAST_INTERVAL_MS,
-    SHM_IDLE_INTERVAL_MS, ZTE_EPON_FEC_VALID, ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN,
-    ZTE_PON_SHM_MAGIC, ZTE_PON_SHM_VERSION, ZTE_ZX201_PHY_VALID, ZTE_ZX201_SPI_LINKS,
-    ZTE_ZX201_XMAC3_UP,
+    sample_conntrack_text, sample_zx201_into, shm_read_snapshot, shm_write_begin, shm_write_end,
+    store_fttr_into, zte_pon_shm, ShmEngine, ShmReader, ShmWriter, SHM_FAST_INTERVAL_MS,
+    SHM_IDLE_INTERVAL_MS, ZTE_EPON_FEC_VALID, ZTE_FTTR_CDR_LOCKED, ZTE_FTTR_COUNTS_VALID,
+    ZTE_FTTR_ENABLED, ZTE_FTTR_GPON_VALID, ZTE_FTTR_PLL_LOCKED, ZTE_FTTR_RX_LOS,
+    ZTE_FTTR_SERDES_VALID, ZTE_FTTR_TX_VALID, ZTE_FTTR_UDBR_DONE, ZTE_FTTR_URXR_DONE,
+    ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN, ZTE_PON_SHM_MAGIC, ZTE_PON_SHM_VERSION,
+    ZTE_ZX201_PHY_VALID, ZTE_ZX201_SPI_LINKS, ZTE_ZX201_XMAC3_UP,
 };
-use zte_pon_core::sys_linux::ENODATA;
+use zte_pon_core::sys_linux::{EBADMSG, ENODATA};
 use zte_pon_core::types::{
     parse_mac_str, parse_sn_8b, EnhPskSrc, EnhRowMode, PonRuntimeState, UciCfg,
 };
@@ -29,7 +32,13 @@ use zte_pon_core::uci_cfg::{
     finalize_uci_cfg, format_factory_cache, parse_factory_cache_str, parse_mtd_proc_text,
     parse_paramtag_buf, parse_uci_text,
 };
-use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EINVAL};
+use zte_pon_core::ux3326s_fttr::{
+    assert_laser_tx_disable_paths, crc32_ieee, decode_ddm, format_json, pack_10bit, pack_6bit,
+    parse_sysfs_file, read_spi, read_zx201_links, validate_calib_blob, FttrStatus, Ux3326sState,
+    UX3326S_CHIP_ID_MAGIC, UX3326S_LEN_PAGE81, UX3326S_LEN_PAGE83, UX3326S_LEN_PAGE85,
+    ZTE_FTTR_CALIB_FILE_SIZE, ZTE_FTTR_CALIB_PAYLOAD_SIZE,
+};
+use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EACCES, EINVAL};
 use zte_sys::uapi_pon::{
     zte_pon_epon_churning, zte_pon_epon_ctrl, zte_pon_epon_info, zte_pon_info,
     ZTE_PON_EPON_CTRL_F_SILENCE, ZTE_PON_EPON_CTRL_F_WAN_EN, ZTE_PON_EPON_INFO_VERSION,
@@ -246,12 +255,16 @@ config zone
 }
 
 #[test]
-fn test_pon_shm_zx201_links_parity() {
+fn test_pon_shm_zx201_and_fttr_links_parity() {
+    // Exact mirror of tests/pon/links.c!
     let dir = make_temp_dir("zx201-links");
     let spi = dir.join("spi4.2");
     fs::create_dir_all(spi.join("of_node")).unwrap();
     let compat = spi.join("of_node/compatible");
     let links = spi.join("ethernet_links");
+    let serdes = spi.join("miniolt_serdes");
+    let gpon = spi.join("miniolt_gpon");
+    let fttr_status = dir.join("fttr_status");
     let root = dir.to_str().unwrap();
 
     const LOCKED: &str =
@@ -276,6 +289,65 @@ fn test_pon_shm_zx201_links_parity() {
 
     // Multi-string NUL-separated compatible containing exact "zte,zx279201"
     fs::write(&compat, b"vendor,unrelated\0zte,zx279201\0").unwrap();
+
+    // FTTR SPI checks: Ethernet status must never be used as optical status
+    assert!(read_spi(root).is_none());
+    fs::write(&serdes, "enabled=0 pll_locked=0 rx_los=1 cdr_locked=0\n").unwrap();
+    fs::write(&gpon, "urxr_init_done=0 udbr_init_done=1\n").unwrap();
+    let mut ft = FttrStatus::default();
+    ft.zx201 = read_spi(root).expect("spi read 1");
+    ft.present = ft.zx201.present;
+    store_fttr_into(&mut st, &ft);
+    assert!(st.fttr_present != 0 && st.fttr_zx201_ready == 0);
+    assert_eq!(
+        st.fttr_flags,
+        ZTE_FTTR_SERDES_VALID | ZTE_FTTR_RX_LOS | ZTE_FTTR_GPON_VALID | ZTE_FTTR_UDBR_DONE
+    );
+    let j_dis = format_json(&ft);
+    assert!(j_dis.contains("\"serdes_enabled\":false"));
+    assert!(j_dis.contains("\"rx_los\":true"));
+    assert!(j_dis.contains("\"ready\":null"));
+    assert!(j_dis.contains("\"tx_disable\":null"));
+
+    fs::write(&serdes, "enabled=1 pll_locked=1 rx_los=0 cdr_locked=1\n").unwrap();
+    fs::write(&gpon, "urxr_init_done=1 udbr_init_done=1\n").unwrap();
+    ft.zx201 = read_spi(root).expect("spi read 2");
+    store_fttr_into(&mut st, &ft);
+    assert_eq!(
+        st.fttr_flags,
+        ZTE_FTTR_SERDES_VALID
+            | ZTE_FTTR_ENABLED
+            | ZTE_FTTR_PLL_LOCKED
+            | ZTE_FTTR_CDR_LOCKED
+            | ZTE_FTTR_GPON_VALID
+            | ZTE_FTTR_URXR_DONE
+            | ZTE_FTTR_UDBR_DONE
+    );
+
+    // Malformed serdes/gpon rejected independently
+    fs::write(&serdes, "enabled=1 pll_locked=2 rx_los=0 cdr_locked=1\n").unwrap();
+    let zx_part = read_spi(root).expect("gpon still valid");
+    assert_eq!(zx_part.flags, ZTE_FTTR_GPON_VALID | ZTE_FTTR_URXR_DONE | ZTE_FTTR_UDBR_DONE);
+    fs::write(&gpon, "urxr_init_done=1 udbr_init_done=10\n").unwrap();
+    assert!(read_spi(root).is_none());
+
+    // Legacy fttr_status checks
+    fs::write(&fttr_status, "ready=1 tx_disable=2\n").unwrap();
+    let zx_bad_tx = parse_sysfs_file(fttr_status.to_str().unwrap()).unwrap();
+    assert_eq!(zx_bad_tx.flags & ZTE_FTTR_TX_VALID, 0);
+
+    fs::write(&fttr_status, "ready=1 tx_disable=0\n").unwrap();
+    ft.zx201 = parse_sysfs_file(fttr_status.to_str().unwrap()).unwrap();
+    ft.onu_counts_valid = true;
+    ft.onu_online = 0;
+    ft.onu_total = 2;
+    store_fttr_into(&mut st, &ft);
+    assert!((st.fttr_flags & ZTE_FTTR_TX_VALID) != 0 && st.fttr_tx_disable == 0);
+    assert!((st.fttr_flags & ZTE_FTTR_COUNTS_VALID) != 0 && st.fttr_onu_total == 2);
+    ft.onu_online = 3; // > onu_total -> invalid
+    store_fttr_into(&mut st, &ft);
+    assert_eq!(st.fttr_flags & ZTE_FTTR_COUNTS_VALID, 0);
+    assert_eq!(st.fttr_onu_online, 0);
 
     // ZX279201 SPI ethernet_links checks
     st.ports[1].speed_mbps = 2500;
@@ -821,12 +893,131 @@ fn test_epon_oam_1g_churning_mac_only_and_vlan_modes() {
 }
 
 // ============================================================================
-// 4. IEEE 802.3 CRC32 standard vector check
+// 4. ux3326s_fttr: CRC32, 10b/6b packing, DDM math, JSON, laser safety interlock
 // ============================================================================
 
 #[test]
-fn test_crc32_ieee_vector() {
+fn test_ux3326s_fttr_math_ddm_and_laser_interlock() {
+    // 1. IEEE CRC32 standard vector
     assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+
+    // 2. 5,744-byte calibration blob CRC validation + tamper rejection
+    let mut blob = vec![0u8; ZTE_FTTR_CALIB_FILE_SIZE];
+    for (i, b) in blob[..ZTE_FTTR_CALIB_PAYLOAD_SIZE].iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xff) as u8;
+    }
+    let calc = crc32_ieee(&blob[..ZTE_FTTR_CALIB_PAYLOAD_SIZE]);
+    blob[5740..5744].copy_from_slice(&calc.to_le_bytes());
+    let (s, c) = validate_calib_blob(&blob).expect("valid blob");
+    assert_eq!(s, c);
+    blob[100] ^= 0x01;
+    assert_eq!(validate_calib_blob(&blob), Err(-EBADMSG));
+    assert_eq!(validate_calib_blob(&blob[..100]), Err(-EINVAL));
+
+    // 3. 10-bit packing bit-exact verification (84 -> 105B, 42 -> 53B)
+    let mut src10 = vec![0u8; 84 * 2];
+    for i in 0..84usize {
+        let v = ((i * 11 + 0x155) & 0x3ff) as u16;
+        src10[2 * i] = (v >> 8) as u8;
+        src10[2 * i + 1] = (v & 0xff) as u8;
+    }
+    let dst105 = pack_10bit(&src10, 84);
+    assert_eq!(dst105.len(), UX3326S_LEN_PAGE81);
+    let dst53 = pack_10bit(&src10, 42);
+    assert_eq!(dst53.len(), UX3326S_LEN_PAGE83);
+    assert_eq!(dst53[52] & 0x0f, 0);
+    for i in 0..84usize {
+        let mut got = 0u32;
+        for b in 0..10usize {
+            let bp = i * 10 + b;
+            let bit = ((dst105[bp / 8] >> (7 - (bp % 8))) & 1) as u32;
+            got = (got << 1) | bit;
+        }
+        assert_eq!(got, ((i * 11 + 0x155) & 0x3ff) as u32);
+    }
+
+    // 4. 6-bit packing bit-exact verification (42 -> 32B, high byte ignored)
+    let mut src6 = vec![0u8; 42 * 2];
+    for i in 0..42usize {
+        src6[2 * i] = 0xaa;
+        src6[2 * i + 1] = ((i * 5 + 3) & 0x3f) as u8;
+    }
+    let dst32 = pack_6bit(&src6, 42);
+    assert_eq!(dst32.len(), UX3326S_LEN_PAGE85);
+    assert_eq!(dst32[31] & 0x0f, 0);
+    for i in 0..42usize {
+        let mut got = 0u32;
+        for b in 0..6usize {
+            let bp = i * 6 + b;
+            let bit = ((dst32[bp / 8] >> (7 - (bp % 8))) & 1) as u32;
+            got = (got << 1) | bit;
+        }
+        assert_eq!(got, ((i * 5 + 3) & 0x3f) as u32);
+    }
+
+    // 5. DDM decoding: uncalibrated POR guard vs calibrated SFF-8472 scaling
+    let por_raw = [0x47, 0xc0, 0x89, 0x40, 0x00, 0x40, 0x00, 0x08, 0x02, 0x00];
+    let cal_raw = [0x28, 0x80, 0x80, 0xe8, 0x18, 0x6a, 0x4e, 0x20, 0x00, 0x64];
+    let mut bosa = Ux3326sState::default();
+    assert!(!decode_ddm(&por_raw, false, &mut bosa));
+    assert!(!bosa.valid_ddm);
+    assert!(decode_ddm(&cal_raw, true, &mut bosa));
+    assert!(bosa.valid_ddm);
+    assert!((bosa.temp_c - 40.50).abs() < 0.01);
+    assert!((bosa.vcc_v - 3.3000).abs() < 0.0005);
+    assert!((bosa.tx_bias_ma - 12.50).abs() < 0.01);
+    assert!((bosa.tx_power_dbm - 3.0103).abs() < 0.01);
+    assert!((bosa.rx_power_dbm - (-20.00)).abs() < 0.01);
+
+    // 6. Dual-register laser safety interlock verification + JSON parity
+    let dir = make_temp_dir("fttr-laser");
+    let ctrl_p = dir.join("fttr_ctrl");
+    let status_p = dir.join("fttr_status");
+
+    // Case A: hardware confirms tx_disable=1 -> interlock passes
+    fs::write(
+        &status_p,
+        "ready=1 chip_id=0x201d0000 uid=00112233445566778899aabb\n\
+         tx_disable=1 tx_disable_reg=0x00000001 fttr_ctrl_en=0\n\
+         die_temp_raw=0x00000456\n",
+    )
+    .unwrap();
+    assert_laser_tx_disable_paths(ctrl_p.to_str().unwrap(), status_p.to_str().unwrap())
+        .expect("laser interlock passes when tx_disable=1 confirmed");
+    assert_eq!(fs::read_to_string(&ctrl_p).unwrap(), "tx_disable=1\n");
+
+    // Case B: hardware reports tx_disable=0 -> interlock MUST fail with -EACCES!
+    fs::write(&status_p, "ready=1 chip_id=0x201d0000 tx_disable=0\n").unwrap();
+    assert_eq!(
+        assert_laser_tx_disable_paths(ctrl_p.to_str().unwrap(), status_p.to_str().unwrap()),
+        Err(-EACCES)
+    );
+
+    // Case C: hardware omits tx_disable -> interlock MUST fail with -EACCES!
+    fs::write(&status_p, "ready=1 chip_id=0x201d0000\n").unwrap();
+    assert_eq!(
+        assert_laser_tx_disable_paths(ctrl_p.to_str().unwrap(), status_p.to_str().unwrap()),
+        Err(-EACCES)
+    );
+
+    // JSON formatting matches ux3326s_fttr.c self-test assertions
+    let mut ft = FttrStatus::default();
+    ft.present = true;
+    ft.zx201 = parse_sysfs_file(status_p.to_str().unwrap()).unwrap();
+    ft.bosa.present = true;
+    ft.bosa.i2c_bus = 1;
+    ft.bosa.i2c_addr = 0x60;
+    ft.bosa.chip = UX3326S_CHIP_ID_MAGIC.to_string();
+    ft.bosa.calib_status = "uncalibrated".to_string();
+    ft.bosa.calib_part = "mtd3:parameter tags".to_string();
+    decode_ddm(&por_raw, false, &mut ft.bosa);
+
+    let json = format_json(&ft);
+    assert!(json.contains("\"chip_id\":\"0x201d0000\""));
+    assert!(json.contains("\"temp_c\":null"));
+    assert!(json.contains("\"raw_ddm_hex\":\"47c08940004000080200\""));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -851,6 +1042,10 @@ fn test_pon_shm_live_c_binary_interop() {
     stage.static_gen = 9;
     stage.drv_present = 1;
     stage.epon_fec_flags = ZTE_EPON_FEC_VALID | 0x03;
+    stage.fttr_present = 1;
+    stage.fttr_flags = ZTE_FTTR_SERDES_VALID | ZTE_FTTR_ENABLED | ZTE_FTTR_COUNTS_VALID;
+    stage.fttr_onu_online = 2;
+    stage.fttr_onu_total = 4;
     stage.npu_zx201_flags = ZTE_ZX201_SPI_LINKS | ZTE_ZX201_XMAC3_UP;
     stage.port_count = 6;
     copy_str_to_buf(&mut stage.ports[0].name, "pon");

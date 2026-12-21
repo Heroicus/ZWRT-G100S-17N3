@@ -17,6 +17,7 @@ use zte_sys::uci::UciPackage;
 
 pub const ZTE_PON_CALIB_LOCK: &str = "/var/lock/zte-pon-calib.lock";
 pub const ZTE_PON_CALIB_STATE: &str = "/var/run/zte-pon-calib.state";
+pub const ZTE_FTTR_CTRL_PATH: &str = "/sys/devices/platform/soc/19000000.ethernet/zx279201_fttr_ctrl";
 
 /* --- Directory Lock (compatible with zte_is_calib_lock_active) --- */
 

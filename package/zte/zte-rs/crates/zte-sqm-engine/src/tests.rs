@@ -685,7 +685,7 @@ fn test_sqm_hist_rtcless_guard_zero_nand_and_no_double_count() {
  * ========================================================================= */
 
 #[test]
-fn test_pon_calibrate_crc32_and_ddm() {
+fn test_pon_calibrate_crc32_ddm_and_ux3326s_packing() {
     // IEEE 802.3 CRC32 standard test vector
     assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
 
@@ -704,6 +704,68 @@ fn test_pon_calibrate_crc32_and_ddm() {
     let dark = decode_sff8472_ddm(&dark_raw).unwrap();
     assert_eq!(dark.tx_power_dbm, -40.0);
     assert_eq!(dark.rx_power_dbm, -40.0);
+
+    // UX3326S uncalibrated POR guard vs calibrated decoding
+    let por_raw: [u8; 10] = [0x47, 0xc0, 0x89, 0x40, 0x00, 0x40, 0x00, 0x08, 0x02, 0x00];
+    assert!(decode_ux3326s_ddm(&por_raw, false).is_none());
+    let ux_cal = decode_ux3326s_ddm(&cal_raw, true).unwrap();
+    assert!((ux_cal.temp_c - 40.50).abs() < 0.01);
+    assert!((ux_cal.tx_power_dbm - 3.0103).abs() < 0.01);
+
+    // UX3326S 5744B blob validation + tamper rejection
+    let mut blob = vec![0u8; UX3326S_FILE_SIZE];
+    for (i, b) in blob[..UX3326S_PAYLOAD_SIZE].iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xff) as u8;
+    }
+    let crc = crc32_ieee(&blob[..UX3326S_PAYLOAD_SIZE]);
+    blob[UX3326S_PAYLOAD_SIZE..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(ux3326s_validate_calib_blob(&blob), Ok((crc, crc)));
+    blob[100] ^= 0x01;
+    assert!(matches!(
+        ux3326s_validate_calib_blob(&blob),
+        Err(CalibError::BadCrc { .. })
+    ));
+
+    // UX3326S 10-bit packing bit-exact round-trip (84 -> 105B, 42 -> 53B w/ low 4b zero)
+    let mut src10 = vec![0u8; 84 * 2];
+    for i in 0..84usize {
+        let v = ((i * 11 + 0x155) & 0x3ff) as u16;
+        src10[2 * i] = (v >> 8) as u8;
+        src10[2 * i + 1] = (v & 0xff) as u8;
+    }
+    let p105 = ux3326s_pack_10bit(&src10, 84);
+    let p53 = ux3326s_pack_10bit(&src10, 42);
+    assert_eq!(p105.len(), 105);
+    assert_eq!(p53.len(), 53);
+    assert_eq!(p53[52] & 0x0f, 0);
+    for i in 0..84usize {
+        let mut got = 0u32;
+        for b in 0..10usize {
+            let bp = i * 10 + b;
+            let bit = (p105[bp / 8] >> (7 - (bp % 8))) & 1;
+            got = (got << 1) | (bit as u32);
+        }
+        assert_eq!(got, ((i * 11 + 0x155) & 0x3ff) as u32);
+    }
+
+    // UX3326S 6-bit packing bit-exact round-trip (42 -> 32B w/ low 4b zero)
+    let mut src6 = vec![0u8; 42 * 2];
+    for i in 0..42usize {
+        src6[2 * i] = 0xaa; // ignored high byte
+        src6[2 * i + 1] = ((i * 5 + 3) & 0x3f) as u8;
+    }
+    let p32 = ux3326s_pack_6bit(&src6, 42);
+    assert_eq!(p32.len(), 32);
+    assert_eq!(p32[31] & 0x0f, 0);
+    for i in 0..42usize {
+        let mut got = 0u32;
+        for b in 0..6usize {
+            let bp = i * 6 + b;
+            let bit = (p32[bp / 8] >> (7 - (bp % 8))) & 1;
+            got = (got << 1) | (bit as u32);
+        }
+        assert_eq!(got, ((i * 5 + 3) & 0x3f) as u32);
+    }
 
     // Exact write count constants for GN28L95 (756) and GN28L96 (854)
     assert_eq!(gn28l95_count_a2_writes(), 756);
@@ -825,7 +887,7 @@ impl BosaI2c for MockBosaChip {
 }
 
 #[test]
-fn test_pon_calibrate_mock_i2c_gn28l95_and_gn28l96() {
+fn test_pon_calibrate_mock_i2c_gn28l95_gn28l96_and_ux3326s() {
     // 1. GN28L96 1028B binary programming + idempotency guard
     let mut blob96 = vec![0u8; 1028];
     for (i, b) in blob96[..1024].iter_mut().enumerate() {
@@ -863,6 +925,25 @@ fn test_pon_calibrate_mock_i2c_gn28l95_and_gn28l96() {
     assert_eq!(chip95.pages[&0x02][0x88 - 0x80], 0x6a);
     let res95_2 = program_gn28l95_bin(&mut chip95, &blob95, v95.crc32, false).unwrap();
     assert!(res95_2.already_calibrated);
+
+    // 3. UX3326S 5744B binary programming + 7-page readback verification + idempotency guard
+    let mut blob_ux = vec![0u8; UX3326S_FILE_SIZE];
+    for (i, b) in blob_ux[..UX3326S_PAYLOAD_SIZE].iter_mut().enumerate() {
+        *b = ((i * 29 + 5) & 0xff) as u8;
+    }
+    let crc_ux = crc32_ieee(&blob_ux[..UX3326S_PAYLOAD_SIZE]);
+    blob_ux[UX3326S_PAYLOAD_SIZE..].copy_from_slice(&crc_ux.to_le_bytes());
+
+    let mut chip_ux = MockBosaChip::new(false);
+    chip_ux.pages.entry(0x80).or_insert([0; 128])[0xc4 - 0x80..0xcb - 0x80]
+        .copy_from_slice(b"UX3326S");
+    let res_ux = program_ux3326s_bin(&mut chip_ux, &blob_ux, false, true).unwrap();
+    assert!(!res_ux.already_calibrated);
+    assert_eq!(res_ux.pages_verified, 7);
+    assert_eq!(res_ux.wrote, 105 + 105 + 53 + 53 + 32 + 44 + 108);
+    // Second run detects non-zero coeffs 0x2c..0x53 -> already_calibrated
+    let res_ux_2 = program_ux3326s_bin(&mut chip_ux, &blob_ux, false, true).unwrap();
+    assert!(res_ux_2.already_calibrated);
 }
 
 #[test]

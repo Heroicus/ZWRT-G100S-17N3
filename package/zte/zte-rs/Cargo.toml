@@ -13,6 +13,8 @@ members = [
     "crates/zwrt-fw",
     "crates/zwrt-wifid",
     "crates/zte-mesh",
+    "crates/zte-miniolt",
+    "crates/zwrt-olt",
     "crates/zte-agentd",
     "crates/zte-mcp",
     "crates/ferro-apid",

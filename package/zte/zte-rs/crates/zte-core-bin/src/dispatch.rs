@@ -31,6 +31,7 @@ pub const SYMLINK_ALIASES: &[(&str, &str)] = &[
     ("msd", "zte-iptv-msd"),
     ("zwrt-agentd", "zte-agentd"),
     ("zwrt-mesh", "zte-mesh"),
+    ("zwrt-miniolt", "zte-miniolt"),
     ("zwrt-mcp", "zte-mcp"),
     ("zte-hal", "zwrt-hal"),
     ("zwrt-txcfg", "zwrt-cfg"),

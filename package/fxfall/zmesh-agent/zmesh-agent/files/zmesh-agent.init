@@ -1,7 +1,8 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
-# zmesh-agent — Mandatory-resident zero-touch Mesh Agent (EasyMesh R2 + ZMesh-Ext v1)
-# Always enabled when configured as Mesh Agent; auto-recovers interrupted network adoption on crash/power-loss.
+# zmesh-agent — Mandatory-resident zero-touch Mesh Agent (EasyMesh R2 + ZMesh-Ext v1 + FTTR)
+# Always enabled at boot; automatically yields when local board runs as Mesh Controller
+# or active FTTR Master, and auto-recovers interrupted network adoption on crash/power-loss.
 
 START=86
 STOP=15
@@ -13,7 +14,7 @@ BACKUP_DIR=/etc/zmesh-adopt-backup
 
 recover_pending_net_adopt() {
 	[ -f "$PENDING_SENTINEL" ] || return 0
-	logger -t zmesh-agent -p daemon.warn "Found interrupted net adoption sentinel at boot; rolling back"
+	logger -t zmesh-agent -p daemon.warn "Found interrupted FTTR net adoption sentinel at boot; rolling back"
 	if [ -d "$BACKUP_DIR" ]; then
 		for f in network dhcp firewall wireless zmesh zte_mesh; do
 			[ -f "$BACKUP_DIR/$f" ] && cp -f "$BACKUP_DIR/$f" "/etc/config/$f"
@@ -30,18 +31,20 @@ start_service() {
 	# Crash-safe recovery if power was cut mid-adoption before 2PC confirm
 	recover_pending_net_adopt
 
-	# On-demand activation: stay stopped (0 RAM) when zmesh is disabled;
-	# start only when explicitly enabled as agent (or agent_enabled='1'),
+	# On-demand activation (FerroOS): stay stopped (0 RAM) when zmesh is disabled;
+	# start when adopted as FTTR slave (fttr_slave='1', preserving 4239dd45a0),
+	# or explicitly enabled as agent (or agent_enabled='1'),
 	# and yield whenever prplmesh is active or agent_disabled='1'.
-	local enabled role agent_enabled agent_disabled bridge backend udp_port
+	local enabled role fttr_slave agent_enabled agent_disabled bridge backend fttr_opt udp_port
 	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
 	agent_disabled=$(uci -q get zmesh.global.agent_disabled 2>/dev/null)
 	[ -n "$agent_disabled" ] || agent_disabled=$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null)
 	[ "$agent_disabled" = "1" ] && return 0
 	enabled=$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)
 	role=$(uci -q get zmesh.global.role 2>/dev/null || echo controller)
+	fttr_slave=$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)
 	agent_enabled=$(uci -q get zmesh.global.agent_enabled 2>/dev/null || echo 0)
-	[ "$agent_enabled" = "1" ] || { [ "$enabled" = "1" ] && [ "$role" = "agent" ]; } || return 0
+	[ "$fttr_slave" = "1" ] || [ "$agent_enabled" = "1" ] || { [ "$enabled" = "1" ] && [ "$role" = "agent" ]; } || return 0
 
 	bridge=$(uci -q get zmesh.global.bridge 2>/dev/null)
 	[ -n "$bridge" ] || bridge="br-lan"
@@ -49,9 +52,15 @@ start_service() {
 	[ -n "$backend" ] || backend="zwrt"
 	udp_port=$(uci -q get zmesh.global.agent_udp_port 2>/dev/null)
 	[ -n "$udp_port" ] || udp_port="0"
+	fttr_opt="--fttr-adopt"
+	if [ "$(uci -q get zmesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ] || \
+	   [ "$(uci -q get zte_mesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ]; then
+		fttr_opt=""
+	fi
 
 	procd_open_instance
 	procd_set_param command "$PROG" --backend "$backend" --bridge "$bridge" --udp-port "$udp_port" -v
+	[ -n "$fttr_opt" ] && procd_append_param command "$fttr_opt"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1

@@ -43,7 +43,8 @@ BASE_SRCS := \
 	src/common/zmesh_1905.c \
 	src/agent/zmesh_agent_core.c \
 	src/agent/zmesh_agent_modules.c \
-	src/agent/zmesh_agent_net.c
+	src/agent/zmesh_agent_net.c \
+	src/agent/zmesh_fttr_adopt.c
 
 QWRT_SRCS := \
 	$(BASE_SRCS) \
@@ -96,6 +97,11 @@ test:
 		$(QWRT_SRCS) tests/test_qwrt_e2e.c \
 		-o $(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
 	$(BUILD_DIR)/tests/test_qwrt_e2e_nowsc
+	# 7. ZWRT OpenWrt 25.12 backend + FTTR Scheme A 3-layer counter-proof suite
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) tests/test_zwrt_fttr.c \
+		-o $(BUILD_DIR)/tests/test_zwrt_fttr
+	$(BUILD_DIR)/tests/test_zwrt_fttr
 
 cross-aarch64:
 	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc

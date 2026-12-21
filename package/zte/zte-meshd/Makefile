@@ -64,6 +64,7 @@ define Package/zte-meshd/install
 	$(INSTALL_DATA) ./files/backends/ath12k.uc $(1)/usr/share/zte-mesh/backends/ath12k.uc
 	$(INSTALL_DATA) ./files/backends/mtwifi.uc $(1)/usr/share/zte-mesh/backends/mtwifi.uc
 	$(INSTALL_DATA) ./files/backends/mac80211-generic.uc $(1)/usr/share/zte-mesh/backends/mac80211-generic.uc
+	$(INSTALL_DATA) ./files/backends/fttr-omci.uc $(1)/usr/share/zte-mesh/backends/fttr-omci.uc
 	$(INSTALL_DATA) ./files/protocols/registry.uc $(1)/usr/share/zte-mesh/protocols/registry.uc
 	$(INSTALL_DATA) ./files/protocols/l2_generic.uc $(1)/usr/share/zte-mesh/protocols/l2_generic.uc
 	$(INSTALL_CONF) ./files/zte_mesh.config $(1)/etc/config/zte_mesh

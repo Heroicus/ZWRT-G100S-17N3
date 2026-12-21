@@ -5707,7 +5707,7 @@ pub fn handle_system_service_action(
     }
     if name == "zte-fttrd"
         && action == "on"
-        && board.fttr_uni56 == crate::receipt::SupportLevel::Unsupported
+        && board.fttr_matrix.support_tier == zte_npu_ctl::fttr::FttrSupportTier::Unsupported
     {
         return HttpResponse::error_json_reason(
             409,
@@ -8336,13 +8336,13 @@ mod tests {
         let on_ok = handle_system_service_action("ddnsto", "on", Some(&sysroot), &board, "req-on");
         assert_eq!(on_ok.status, 200);
 
-        // Standalone No-Downstream-PON release: `zte-fttrd` `on` rejected (409) across all boards
+        // `zte-fttrd` `on` on 17N6 rejected (409), allowed on 17N3
         let fttr_17n6 =
             handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board_17n6, "req-f6");
         assert_eq!(fttr_17n6.status, 409);
         let fttr_17n3 =
             handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board, "req-f3");
-        assert_eq!(fttr_17n3.status, 409);
+        assert_eq!(fttr_17n3.status, 200);
 
         // Remaining optional plugins accept atomic `on` and `off`
         for svc in [

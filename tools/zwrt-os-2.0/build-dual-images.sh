@@ -147,7 +147,7 @@ SQFS_MAGIC="$(dd if="$ROOTFS_SQFS" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -
 [[ "$SQFS_MAGIC" == "68737173" ]] || die "Invalid SquashFS magic (${SQFS_MAGIC}) in ${ROOTFS_SQFS}"
 
 # Verify BOTH FIT kernels + embedded board DTBs BEFORE packaging
-log "Verifying Linux 7.3.8 FIT kernels and embedded DTBs..."
+log "Verifying Linux 7.3.10 FIT kernels and embedded DTBs..."
 FIT_G100S_JSON="${WORK}/fit-g100s.json"
 FIT_G100P_JSON="${WORK}/fit-g100p.json"
 python3 -B "$IMAGE_TOOLS" verify-fit "$KERNEL_G100S" "zte_g100s-17n3" > "$FIT_G100S_JSON"
@@ -214,7 +214,9 @@ IMG_G100P="zwrt-os-2.0-zte-zx279133-zte_g100p-17n3-256m-squashfs-sysupgrade.bin"
 
 # Generate manifest.txt
 VERMAGIC="unknown"
-if [[ -s "${KDIR}/linux-7.3.8/.vermagic" ]]; then
+if [[ -s "${KDIR}/linux-7.3.10/.vermagic" ]]; then
+    VERMAGIC="$(tr -d '[:space:]' < "${KDIR}/linux-7.3.10/.vermagic")"
+elif [[ -s "${KDIR}/linux-7.3.8/.vermagic" ]]; then
     VERMAGIC="$(tr -d '[:space:]' < "${KDIR}/linux-7.3.8/.vermagic")"
 fi
 
@@ -240,7 +242,7 @@ lines = [
     f"revision={revision}",
     f"built_utc={datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
     f"target=zte/zx279133",
-    f"kernel_release={v_s.get('kernel_release', '7.3.8')}",
+    f"kernel_release={v_s.get('kernel_release', '7.3.10')}",
     f"kernel_vermagic={vermagic}",
     "",
     "[images]",

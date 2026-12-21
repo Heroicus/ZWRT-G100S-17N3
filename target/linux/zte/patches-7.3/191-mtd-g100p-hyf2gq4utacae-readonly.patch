@@ -92,7 +92,7 @@ Subject: [PATCH] mtd: spi-nand: scope read-only HYF2GQ4UTACAE to the 256 MiB G10
 +};
 --- a/drivers/mtd/nand/spi/core.c
 +++ b/drivers/mtd/nand/spi/core.c
-@@ -1147,6 +1147,24 @@
+@@ -1155,6 +1155,24 @@
  	if (ret)
  		return true;
  
@@ -117,7 +117,7 @@ Subject: [PATCH] mtd: spi-nand: scope read-only HYF2GQ4UTACAE to the 256 MiB G10
  	ret = spinand_read_page(spinand, &req);
  	if (ret == -EOPNOTSUPP) {
  		/* Retry with ECC in case raw access is not supported */
-@@ -1189,6 +1207,9 @@
+@@ -1198,6 +1216,9 @@
  		.mode = MTD_OPS_RAW,
  	};
  	int ret;
@@ -127,7 +127,7 @@ Subject: [PATCH] mtd: spi-nand: scope read-only HYF2GQ4UTACAE to the 256 MiB G10
  
  	ret = spinand_select_target(spinand, pos->target);
  	if (ret)
-@@ -1437,6 +1458,27 @@
+@@ -1446,6 +1467,27 @@
  	unsigned int i;
  	int ret;
  

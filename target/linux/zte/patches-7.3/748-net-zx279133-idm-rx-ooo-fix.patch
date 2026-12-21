@@ -1,11 +1,9 @@
 From: ZWRT <dev@zwrt.local>
 Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.0 ZFP_RSS0/1/2
 ---
-diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
-index 93f77886d..ed16c9323 100644
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -2158,6 +2158,16 @@ static const u8 zx279133_idm_rx_poll_order[ZX279133_IDM_CPU_RX_QUEUES] = {
+@@ -2250,6 +2250,16 @@ static const u8 zx279133_idm_rx_poll_order[ZX279133_IDM_CPU_RX_QUEUES] = {
  	7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9, 0, 8,
  };
  
@@ -22,7 +20,7 @@ index 93f77886d..ed16c9323 100644
  void zx279133_idm_poll_wifi_rls_ring(struct zx279133_eth *eth, u32 ring)
  {
  	static const u32 ring_offs[ZX279133_WIFI_MAX_RLS_RINGS] = {
-@@ -2319,25 +2329,95 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
+@@ -2411,25 +2421,95 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
  			}
  		}
  
@@ -137,8 +135,6 @@ index 93f77886d..ed16c9323 100644
  		}
  		if (!group && work < budget) {
  			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
-diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
-index cc547bad9..096533c93 100644
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
 @@ -70,6 +70,23 @@ int zx279133_sqm_global_sync(bool enabled)
@@ -165,8 +161,6 @@ index cc547bad9..096533c93 100644
  static void zx279133_sqm_primary_clear(void *data)
  {
  	struct zx279133_eth *eth = data;
-diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 5f46bbdfc..8fd847cbe 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -15,6 +15,7 @@
@@ -295,7 +289,7 @@ index 5f46bbdfc..8fd847cbe 100644
  	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
  				     &zx279133_wanid_fops);
  	ret = devm_add_action_or_reset(eth->dev,
-@@ -5250,6 +5350,42 @@ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
+@@ -5295,6 +5395,42 @@ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
  	return 0;
  }
  
@@ -338,7 +332,7 @@ index 5f46bbdfc..8fd847cbe 100644
  static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  					const struct firmware *fw,
  					bool *esp_active)
-@@ -5262,6 +5398,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+@@ -5307,6 +5443,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  	const struct zx279133_rx_hash_program *programs = rx_hash_ipv6 ?
  		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
  	bool want_esp = rx_hash_ipv6 && rx_hash_esp;
@@ -346,7 +340,7 @@ index 5f46bbdfc..8fd847cbe 100644
  	unsigned int which, i;
  	int ret;
  
-@@ -5350,9 +5487,13 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+@@ -5395,9 +5532,13 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  
  				if (offset < i || offset >= i + 4)
  					continue;
@@ -363,7 +357,7 @@ index 5f46bbdfc..8fd847cbe 100644
  			}
  			ret = zx279133_ppu_hash_write(eth, p->start + i, block);
  			if (ret)
-@@ -8746,34 +8887,17 @@ static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
+@@ -8897,37 +9038,17 @@ static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
  	memzero_explicit(tmpl, sizeof(tmpl));
  }
  
@@ -389,7 +383,10 @@ index 5f46bbdfc..8fd847cbe 100644
 -			return 0;
 -		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
 -		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
--		/* N-15: WAN (port 0) -> CPU0 (Q12..15), LAN (port 1) -> CPU1 (Q4..7) */
+-		/* N-15: IDM queue masks are anti-symmetric in BIT(28)^BIT(27):
+-		 * BIT(27)=1 maps WAN (port 0, Q8..15) to Q12..15 (DIRECT_RX -> CPU0)
+-		 * and LAN (port 1, Q0..7) to Q4..7 (LOCAL_MASK -> CPU1).
+-		 */
 -		target_map[0] = 0xffU;
 -		target_map[1] = 0xffU;
 -	} else {
@@ -402,7 +399,7 @@ index 5f46bbdfc..8fd847cbe 100644
  	for (which = 0; which < ARRAY_SIZE(zx279133_rx_hash_programs); which++) {
  		const struct zx279133_rx_hash_program *p = &programs[which];
  
-@@ -8802,15 +8926,78 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
+@@ -8956,15 +9077,78 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
  
  				if (off < i || off >= i + 4)
  					continue;
@@ -484,11 +481,9 @@ index 5f46bbdfc..8fd847cbe 100644
  
  	eth->rx_rss_map[0] = target_map[0];
  	eth->rx_rss_map[1] = target_map[1];
-diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
-index 631812a59..e69a8950e 100644
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1479,6 +1479,9 @@ struct zx279133_eth {
+@@ -1534,6 +1534,9 @@ struct zx279133_eth {
  	bool se_frontend_prepared;
  	bool se_hash_prepared;
  	bool se_age_done;
@@ -498,7 +493,7 @@ index 631812a59..e69a8950e 100644
  	bool ppu_mcode_prepared;
  	bool ppu_prolog_active;
  	bool ppu_ddr4_chain_active;
-@@ -1783,6 +1786,9 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
+@@ -1847,6 +1850,9 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
  int zx279133_se_parser_sdt_write(struct zx279133_eth *eth,
  				 u32 sdt_no, const u32 *node);
  bool zx279133_np_esp_rss_enabled(void);

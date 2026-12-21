@@ -148,6 +148,11 @@ chmod 0755 "$ROOT/init"
 # consumed by g100_verify_signature on every board; never take a key from the upgrade tar.
 key=usr/share/zte-ota/keys/release-current.pub
 install -Dm0644 "$TOPDIR/package/zte/zte-core/files/$key" "$ROOT/rom/$key"
+# Match OpenWrt prepare_rootfs files/ overlay for keyless cloud builds where
+# the official APK public key is overlaid at files/etc/apk/keys/public-key.pem.
+if [ -f "$TOPDIR/files/etc/apk/keys/public-key.pem" ]; then
+	install -Dm0644 "$TOPDIR/files/etc/apk/keys/public-key.pem" "$ROOT/etc/apk/keys/public-key.pem"
+fi
 chmod 0755 \
 	"$ROOT/usr/sbin/zwrt-env-init-cfg" \
 	"$ROOT/usr/sbin/zwrt-boot-main" \

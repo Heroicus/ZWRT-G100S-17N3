@@ -9145,7 +9145,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  		__wsum		csum;
 --- a/include/linux/if_vlan.h
 +++ b/include/linux/if_vlan.h
-@@ -212,6 +212,9 @@
+@@ -214,6 +214,9 @@
  {
  	struct vlan_priority_tci_mapping *mp;
  	u16 vlan_qos = 0;

@@ -7,6 +7,7 @@ native-os zwrt-dnsdhcp zwrt_dnsdhcp::run_cli -
 native-os zwrt-fw zwrt_fw::run_cli -
 native-os zwrt-wifid zwrt_wifid::run_cli -
 native-os zte-mesh zte_mesh::run_cli -
+native-os zte-miniolt zte_miniolt::run_cli -
 cockpit zte-mcp adapters::run_mcp -
 native-os zwrt-cfg zwrt_txcfg::run_cli -
 native-os zwrt-flight zwrt_flight::run_cli -
@@ -16,6 +17,7 @@ native-os zwrt-hal zte_hal::run_cli -
 cockpit zwrt-cockpit zwrt_cockpit::run_cli -
 ferro-api ferro-apid ferro_apid::run_cli sbin
 production zte-ota zte_ota::run_cli sbin
+production zwrt-olt zwrt_olt::run_cli sbin
 production npu-qos zte_npu_ctl::main_npu_qos -
 production client-limits zte_npu_ctl::main_client_limits sbin
 production zx279133-wan-ports zte_npu_ctl::main_wan_ports libexec

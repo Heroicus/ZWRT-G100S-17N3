@@ -54,7 +54,7 @@ mod tests {
     #[cfg(all(not(feature = "native-os"), not(feature = "ferro-api")))]
     #[test]
     fn production_has_no_alternate_init_or_flash_path() {
-        assert_eq!(APPLETS.len(), 24);
+        assert_eq!(APPLETS.len(), 25);
         for name in [
             "init",
             "sysupgrade",
@@ -63,17 +63,18 @@ mod tests {
             "zte-mcp",
             "zwrt-cockpit",
             "ferro-apid",
-            "zwrt-olt",
         ] {
             assert!(dispatch::find_applet(APPLETS, name).is_none());
         }
+        assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
     }
 
     #[cfg(all(feature = "ferro-api", not(feature = "native-os")))]
     #[test]
     fn ferro_api_registers_ferro_apid_and_excludes_ai_mcp_and_alternate_init() {
-        assert_eq!(APPLETS.len(), 25);
+        assert_eq!(APPLETS.len(), 26);
         assert!(dispatch::find_applet(APPLETS, "ferro-apid").is_some());
+        assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
         assert!(dispatch::find_applet(APPLETS, "zte-ota").is_some());
         for forbidden in [
             "init",
@@ -82,7 +83,6 @@ mod tests {
             "zte-agentd",
             "zte-mcp",
             "zwrt-cockpit",
-            "zwrt-olt",
         ] {
             assert!(
                 dispatch::find_applet(APPLETS, forbidden).is_none(),
@@ -103,8 +103,8 @@ mod tests {
 
     #[cfg(feature = "cockpit")]
     #[test]
-    fn registers_all_39_unique_applets_and_preserves_all_legacy_symlinks() {
-        let expected_len = if cfg!(feature = "ferro-api") { 40 } else { 39 };
+    fn registers_all_41_unique_applets_and_preserves_all_legacy_symlinks() {
+        let expected_len = if cfg!(feature = "ferro-api") { 42 } else { 41 };
         assert_eq!(APPLETS.len(), expected_len);
         let expected_2_0 = [
             "init",
@@ -115,6 +115,7 @@ mod tests {
             "zwrt-fw",
             "zwrt-wifid",
             "zte-mesh",
+            "zte-miniolt",
             "zte-mcp",
             "zwrt-cfg",
             "zwrt-flight",
@@ -123,6 +124,7 @@ mod tests {
             "zwrt-hal",
             "zwrt-cockpit",
             "zte-ota",
+            "zwrt-olt",
         ];
         let expected_legacy = [
             "npu-qos",
@@ -185,6 +187,10 @@ mod tests {
         );
         assert_eq!(
             run(&["/usr/sbin/zte-ota".into(), "--help".into()]),
+            0
+        );
+        assert_eq!(
+            run(&["/usr/sbin/zwrt-olt".into(), "--help".into()]),
             0
         );
     }

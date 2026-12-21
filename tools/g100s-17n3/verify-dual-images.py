@@ -22,8 +22,8 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.2.0"
-SEQUENCE = 420
+VERSION = "4.2.1"
+SEQUENCE = 421
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -55,7 +55,7 @@ CORE_LINKS = (
     "usr/sbin/zte-npu-status", "usr/sbin/zte-mru", "usr/sbin/zte-wifi7",
     "usr/sbin/zte-pon-mgr", "usr/sbin/zte-iptv-ctl",
     "usr/sbin/zte-iptv-omcproxy", "usr/sbin/zte-iptv-msd",
-    "usr/sbin/zte-ota",
+    "usr/sbin/zte-ota", "usr/sbin/zwrt-olt",
     "usr/sbin/zte-lowlat", "usr/sbin/zte-diag",
 )
 CORE_REL_LINKS = (
@@ -419,7 +419,7 @@ def manifest(path):
         packages[name] = version
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
                  "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
-                 "usteer", "zte-core", "ferro-web", "ferro-base-defaults",
+                 "usteer", "zte-core", "ferro-web", "ferro-base-defaults", "zte-miniolt",
                  "netifd", "kmod-npu-tun", "rpcd", "uhttpd",
                  "zte-pon-core", "zte-pon-tools", "zte-pon-runtime",
                  "zte-sqm-runtime", "zte-wifi7-runtime", "zte-roam-runtime", "zte-iptv-runtime",
@@ -440,31 +440,30 @@ def manifest(path):
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
                 f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 4.0 manifest: {pkg_name}")
-    for forbidden in ("zte-miniolt", "zte-fttrd",
-                      "quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
+    for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
                       "ucode-mod-html", "ucode-mod-lua", "samba4-server", "unishare"):
-        require(forbidden not in packages, f"Forbidden legacy or downstream-PON package in manifest: {forbidden}")
+        require(forbidden not in packages, f"Forbidden legacy package in manifest: {forbidden}")
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 27), ("kmod-zte-npu", 27), ("kmod-zte-npu-pon", 27),
-                          ("kmod-zte-zx279201", 27), ("kmod-nf-flow", 27),
-                          ("kmod-nft-offload", 27), ("kmod-npu-tun", 27),
-                          ("kmod-fs-ksmbd", 27),
+    for name, minimum in (("kernel", 28), ("kmod-zte-npu", 28), ("kmod-zte-npu-pon", 28),
+                          ("kmod-zte-zx279201", 28), ("kmod-nf-flow", 28),
+                          ("kmod-nft-offload", 28), ("kmod-npu-tun", 28),
+                          ("kmod-fs-ksmbd", 28),
                           ("kmod-mt7996e", 22), ("kmod-mac80211", 12), ("wpad-openssl", 11),
-                          ("usteer", 5), ("zte-core", 1), ("ferro-web", 1),
-                          ("netifd", 3), ("zte-pon-core", 19), ("zte-pon-tools", 19),
+                          ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 5),
+                          ("netifd", 3), ("firewall4", 4), ("zte-pon-core", 19), ("zte-pon-tools", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 6),
                           ("sqm-npu-policy", 29), ("zte-iptv-msd", 6),
-                          ("zmeshd", 1), ("zmeshd-ir", 1), ("zmesh-ctl", 1),
-                          ("zmesh-agent", 1),
-                          ("ferro-ipsec-gw", 3),
+                          ("zmeshd", 7), ("zmeshd-ir", 7), ("zmesh-ctl", 7),
+                          ("zmesh-agent", 4),
+                          ("zte-fttrd", 16), ("ferro-ipsec-gw", 3),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
@@ -486,8 +485,6 @@ def check_ui_helpers(listing, read):
                 if row.endswith(" squashfs-root/" + name + " -> zte-core")]
         require(len(rows) == 1 and rows[0][:2] == ["lrwxrwxrwx", "0/0"],
                 f"Missing or incorrect zte-core symlink: {name}")
-    require(" squashfs-root/usr/sbin/zwrt-olt" not in listing,
-            "Forbidden downstream-PON symlink usr/sbin/zwrt-olt found in ROM")
     for name in CORE_REL_LINKS:
         rows = [row.split() for row in listing.splitlines()
                 if row.endswith(" squashfs-root/" + name + " -> ../sbin/zte-core")]
@@ -544,8 +541,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.2.0/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.2.0 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.2.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.2.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -583,7 +580,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.2.0)")
+            "Missing or unexpected etc/zwrt_version (expected 4.2.1)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,

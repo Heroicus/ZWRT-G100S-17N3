@@ -1206,7 +1206,7 @@ mod tests {
         assert_eq!(g100s.compatible, "zte,g100s-17n3");
         assert_eq!(g100s.tcf_pool_mib, 18);
         assert_eq!(g100s.usb_wan_d22, SupportLevel::Unsupported);
-        assert_eq!(g100s.fttr_uni56, SupportLevel::Unsupported);
+        assert_eq!(g100s.fttr_uni56, SupportLevel::Experimental);
         assert!(!g100s.fttr_vlan_aware_tx);
         assert!(!g100s.fttr_live_onu_verified);
         assert_eq!(g100s.hw_rate_slots_max, 32);

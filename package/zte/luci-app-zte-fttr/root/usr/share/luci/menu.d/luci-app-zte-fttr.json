@@ -1,0 +1,48 @@
+{
+	"admin/ont/olt": {
+		"title": "下联光口（FTTR）",
+		"order": 25,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-fttr" ],
+			"uci": { "zte_fttr": true }
+		}
+	},
+	"admin/ont/olt/overview": {
+		"title": "概览与光纤拓扑",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zte-fttr/overview"
+		}
+	},
+	"admin/ont/olt/provision": {
+		"title": "从光猫准入与业务",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "zte-fttr/provision"
+		}
+	},
+	"admin/ont/olt/optical": {
+		"title": "光路遥测与诊断",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "zte-fttr/optical"
+		}
+	},
+	"admin/ont/olt/oem": {
+		"title": "OEM Mini-OLT（回退）",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "zte-pon/olt"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-pon" ]
+		}
+	}
+}

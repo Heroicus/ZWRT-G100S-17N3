@@ -4,13 +4,14 @@
 import { renderRadiosTab } from './radios.js';
 import { renderRoamingTab } from './roaming.js';
 import { renderMeshTab } from './mesh.js';
+import { renderFttrTab } from './fttr.js';
 
-const VALID_SUBS = new Set(['radios', 'roaming', 'mesh']);
+const VALID_SUBS = new Set(['radios', 'roaming', 'mesh', 'fttr']);
 
 export async function renderView(ctx, subRoute) {
   const openSpectrum = subRoute === 'spectrum';
   const norm =
-    subRoute === 'wifi7' || subRoute === 'ssids' || subRoute === 'spectrum' || subRoute === 'fttr'
+    subRoute === 'wifi7' || subRoute === 'ssids' || subRoute === 'spectrum'
       ? 'radios'
       : subRoute === 'roam'
         ? 'roaming'
@@ -19,5 +20,6 @@ export async function renderView(ctx, subRoute) {
 
   if (active === 'radios') return renderRadiosTab(ctx, { openSpectrum });
   if (active === 'roaming') return renderRoamingTab(ctx);
-  return renderMeshTab(ctx);
+  if (active === 'mesh') return renderMeshTab(ctx);
+  return renderFttrTab(ctx);
 }

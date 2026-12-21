@@ -182,6 +182,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'wireless/radios', title: 'Wi-Fi 设置' },
     { route: 'wireless/mesh', title: 'Mesh 组网' },
     { route: 'wireless/roaming', title: '无缝漫游' },
+    { route: 'wireless/fttr', title: 'FTTR 从光猫' },
   ],
   security: [
     { route: 'security/proxy', title: '全局代理' },
@@ -229,7 +230,6 @@ const SIDEBAR_SUB_ALIASES = {
   'wireless/wifi7': 'wireless/radios',
   'wireless/spectrum': 'wireless/radios',
   'wireless/roam': 'wireless/roaming',
-  'wireless/fttr': 'wireless/radios',
   'security/rules': 'security/firewall',
   'security/ipsec': 'security/vpn',
   'security/wireguard': 'security/vpn',

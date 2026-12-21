@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Pure telemetry parsing, sparkline ring updates, ZX201 link mapping, and
+//! Pure telemetry parsing, sparkline ring updates, FTTR/ZX201 mapping, and
 //! conntrack/firewall/system metric computation.
 
-use std::fs;
+use crate::ux3326s_fttr::FttrStatus;
 use std::io::BufRead;
-use std::path::Path;
 use zte_sys::libc_ffi::copy_str_to_buf;
 use zte_sys::uapi_shm::{
-    zte_pon_shm, ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN, ZTE_ZX201_CPU_VALID,
-    ZTE_ZX201_LAN1_INDEX, ZTE_ZX201_PHY_VALID, ZTE_ZX201_READY_VALID, ZTE_ZX201_SPI_LINKS,
-    ZTE_ZX201_XMAC3_UP, ZTE_ZX201_XMAC3_VALID,
+    zte_pon_shm, ZTE_FTTR_COUNTS_VALID, ZTE_PON_SHM_DBM_INVALID, ZTE_PON_SHM_HIST_LEN,
+    ZTE_ZX201_CPU_VALID, ZTE_ZX201_LAN1_INDEX, ZTE_ZX201_PHY_VALID, ZTE_ZX201_READY_VALID,
+    ZTE_ZX201_SPI_LINKS, ZTE_ZX201_XMAC3_UP, ZTE_ZX201_XMAC3_VALID,
 };
-
-pub const ZTE_ZX201_SPI_ROOT: &str = "/sys/bus/spi/devices";
 
 const PORT_RATE_HIST_CAP: usize = 16;
 const PORT_RATE_WIN_MS: u64 = 6_000;
@@ -477,40 +474,58 @@ pub fn sample_zx201_into(st: &mut zte_pon_shm, spi_links: Option<&str>, legacy: 
         | if phy >= 0 { ZTE_ZX201_PHY_VALID } else { 0 };
 }
 
-fn of_compatible_matches_zx201(compat_bytes: &[u8]) -> bool {
-    compat_bytes
-        .split(|&b| b == 0)
-        .any(|s| s == b"zte,zx279201")
-}
-
-fn read_text_bounded(path: &Path, max_len: usize) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() + 1 >= max_len || bytes.contains(&0) {
-        return None;
+/// Copies `FttrStatus` into `zte_pon_shm` (100% parity with `shm_store_fttr` & `tests/pon/links.c`).
+pub fn store_fttr_into(st: &mut zte_pon_shm, ft: &FttrStatus) {
+    st.fttr_present = u8::from(ft.present);
+    st.fttr_flags = 0;
+    st.fttr_onu_online = 0;
+    st.fttr_onu_total = 0;
+    if !ft.present {
+        return;
     }
-    String::from_utf8(bytes).ok()
-}
 
-/// Reads `ethernet_links` from a compatible `zte,zx279201` SPI device under `root`.
-pub fn read_zx201_links(root: &str) -> Option<String> {
-    let entries = fs::read_dir(root).ok()?;
-    for ent in entries.flatten() {
-        let fname = ent.file_name().to_string_lossy().into_owned();
-        if !fname.starts_with("spi") {
-            continue;
-        }
-        let compat_bytes = match fs::read(ent.path().join("of_node").join("compatible")) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if !of_compatible_matches_zx201(&compat_bytes) {
-            continue;
-        }
-        if let Some(val) = read_text_bounded(&ent.path().join("ethernet_links"), 512) {
-            return Some(val);
-        }
+    copy_str_to_buf(&mut st.fttr_mode, &ft.mode);
+    copy_str_to_buf(&mut st.fttr_phase, &ft.miniolt_phase);
+    st.fttr_flags = ft.zx201.flags;
+    if ft.onu_counts_valid && ft.onu_online <= ft.onu_total {
+        st.fttr_flags |= ZTE_FTTR_COUNTS_VALID;
+        st.fttr_onu_online = ft.onu_online;
+        st.fttr_onu_total = ft.onu_total;
     }
-    None
+    st.fttr_zx201_ready = u8::from(ft.zx201.ready);
+    st.fttr_zx201_chip_id = ft.zx201.chip_id;
+    st.fttr_pon_abs = u8::from(ft.zx201.pon_abs);
+    st.fttr_bob_rst_n = u8::from(ft.zx201.bob_reset_n);
+    st.fttr_tx_disable = u8::from(ft.zx201.tx_disable);
+    st.fttr_ctrl_en = u8::from(ft.zx201.fttr_ctrl_en);
+    st.fttr_die_temp_raw = ft.zx201.die_temp_raw;
+
+    st.fttr_bosa_present = u8::from(ft.bosa.present);
+    st.fttr_bosa_calibrated = u8::from(ft.bosa.calibrated);
+    st.fttr_bosa_valid_ddm = u8::from(ft.bosa.valid_ddm);
+    st.fttr_bosa_bus = if ft.bosa.i2c_bus >= 0 {
+        ft.bosa.i2c_bus as u8
+    } else {
+        1
+    };
+    st.fttr_bosa_addr = ft.bosa.i2c_addr as u16;
+    copy_str_to_buf(
+        &mut st.fttr_bosa_chip,
+        if ft.bosa.chip.is_empty() {
+            "UX3326S"
+        } else {
+            &ft.bosa.chip
+        },
+    );
+    copy_str_to_buf(&mut st.fttr_calib_part, &ft.bosa.calib_part);
+    st.fttr_raw_ddm = ft.bosa.raw_ddm;
+    if ft.bosa.valid_ddm {
+        st.fttr_temp_x100 = (ft.bosa.temp_c * 100.0).round() as i32;
+        st.fttr_vcc_mv = (ft.bosa.vcc_v * 1000.0).round() as i32;
+        st.fttr_bias_ua10 = (ft.bosa.tx_bias_ma * 100.0).round() as i32;
+        st.fttr_tx_dbm_x100 = (ft.bosa.tx_power_dbm * 100.0).round() as i32;
+        st.fttr_rx_dbm_x100 = (ft.bosa.rx_power_dbm * 100.0).round() as i32;
+    }
 }
 
 /// Decodes raw 10-byte upstream BOSA SFF-8472 A2h DDM registers and appends to the

@@ -10,7 +10,7 @@ use crate::crypto::bytes_to_hex_buf;
 use crate::pon_shm::samplers::{
     compute_port_rates, extract_kv_token, parse_firewall_uci, parse_meminfo_text,
     parse_swaps_text, parse_temp_x10, push_optical_ddm_sample, parse_offload_summary,
-    read_zx201_links, sample_zx201_into, PortPrev, ZTE_ZX201_SPI_ROOT,
+    sample_zx201_into, store_fttr_into, PortPrev,
 };
 use crate::pon_shm::seqlock::{compute_static_hash, init_stage_shm, read_epon_fec, ShmWriter};
 use crate::sys_linux::MSG_DONTWAIT;
@@ -21,6 +21,7 @@ use crate::types::{
     ZTE_POND_VERSION, ZTE_PON_CALIB_STATE,
 };
 use crate::uci_cfg::{find_mtd_dev, is_calib_lock_active, read_bosa_ddm_raw};
+use crate::ux3326s_fttr::{collect_status as fttr_collect_status, read_zx201_links, ZTE_ZX201_SPI_ROOT};
 use std::fs;
 use std::os::raw::{c_int, c_void};
 use zte_sys::libc_ffi::{self, copy_str_to_buf, cstr_from_buf};
@@ -433,9 +434,12 @@ impl ShmEngine {
             }
         }
 
-        // 5. Optical DDM, NPU/System, 6-Port Matrix, ZX201, PON VLANs
+        // 5. Optical DDM, FTTR (slow cadence), NPU/System, 6-Port Matrix, ZX201, PON VLANs
         self.sample_optical(ctx, do_slow);
-        self.stage.fttr_present = 0;
+        if do_slow {
+            let ft = fttr_collect_status(None, None);
+            store_fttr_into(&mut self.stage, &ft);
+        }
         self.sample_npu_and_system(do_slow);
         let counts = self.home.poll(viewer_ms, now_ms);
         self.stage.npu_conntrack_total = counts.map_or(u32::MAX, |c| c.total);

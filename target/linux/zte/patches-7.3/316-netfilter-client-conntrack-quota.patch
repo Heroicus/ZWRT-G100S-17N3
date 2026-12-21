@@ -82,7 +82,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  	/* Timeout is relative to confirmation time, not original
  	   setting time, otherwise we'd get timer wrap in
  	   weird delay cases. */
-@@ -2513,6 +2529,7 @@
+@@ -2514,6 +2530,7 @@
  	flush_work(&conntrack_gc_work.dwork.work);
  
  	list_for_each_entry(net, net_exit_list, exit_list) {
@@ -90,7 +90,7 @@ Subject: [PATCH] netfilter: enforce SR1010 client quotas at conntrack admission
  		warn_on_keymap_list_leak(net);
  		nf_conntrack_ecache_pernet_fini(net);
  		nf_conntrack_expect_pernet_fini(net);
-@@ -2761,9 +2778,15 @@
+@@ -2762,9 +2779,15 @@
  	nf_conntrack_tstamp_pernet_init(net);
  	nf_conntrack_ecache_pernet_init(net);
  	nf_conntrack_proto_pernet_init(net);

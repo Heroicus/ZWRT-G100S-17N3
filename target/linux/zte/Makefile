@@ -23,7 +23,8 @@ KERNEL_PATCHVER:=7.3
 # v3.3.1 adds CO-RE eBPF/BTF/kprobes and signed feed kmods (sched-bpf, netlink-diag, xdp-sockets-diag).
 # v4.0.1 adds 759 zx279133 HW Wi-Fi BA reorder window alignment & read-only reorder debugfs (#371/#373).
 # v4.0.6 adds upstream 260 PHY/mt76/mac80211 hardening & 757 FTTR Width-1 SDT 0x0c + pure-L2 keepalive (Issue #33).
-LINUX_RELEASE:=27
+# v4.2.1 bumps Linux 7.3.8 -> 7.3.10, adds software-only kernel tunnel flowtable offload (14f245b501/2fcd4bdb1d) & zmesh r7/r4.
+LINUX_RELEASE:=28
 
 DEVICE_TYPE:=basic
 

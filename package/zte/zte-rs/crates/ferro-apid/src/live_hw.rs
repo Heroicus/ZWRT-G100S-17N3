@@ -2421,6 +2421,94 @@ pub fn fetch_lowlat_status_json(sysroot: Option<&Path>) -> Option<String> {
     })
 }
 
+fn parse_zwrt_olt_state_json(raw: &str, proc_root_for_pid_check: Option<&Path>) -> Option<String> {
+    if raw.len() > 512 * 1024 || !is_valid_json_obj(raw) {
+        return None;
+    }
+    if extract_json_value_raw(raw, "running") != Some("true") {
+        return None;
+    }
+    if let Some(proc_root) = proc_root_for_pid_check {
+        if let Some(pid_raw) = extract_json_value_raw(raw, "pid") {
+            let pid = pid_raw.trim().parse::<u32>().ok()?;
+            if pid == 0 {
+                return None;
+            }
+            let pdir = proc_root.join(pid.to_string());
+            if !pdir.exists() {
+                return None;
+            }
+            if let Ok(st) = fs::read_to_string(pdir.join("status")) {
+                if st.lines().any(|l| {
+                    l.starts_with("State:") && l["State:".len()..].trim_start().starts_with('Z')
+                }) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let status_raw = extract_json_value_raw(raw, "status")?.trim();
+    if !is_valid_json_obj(status_raw) {
+        return None;
+    }
+    let inner = status_raw[1..status_raw.len() - 1].trim();
+    let mut out = String::with_capacity(raw.len() + 64);
+    out.push('{');
+    let mut has_fields = !inner.is_empty();
+    if has_fields {
+        out.push_str(inner);
+    }
+    for key in ["onus", "alarms", "diag", "policy"] {
+        if let Some(val) = extract_json_value_raw(raw, key) {
+            let vt = val.trim();
+            if !vt.is_empty() {
+                if has_fields {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(key);
+                out.push_str("\":");
+                out.push_str(vt);
+                has_fields = true;
+            }
+        }
+    }
+    out.push('}');
+    is_valid_json_obj(&out).then_some(out)
+}
+
+fn read_zwrt_olt_serve_state_json(sysroot: Option<&Path>) -> Option<String> {
+    let state_path = match sysroot {
+        Some(root) => root.join("var/run/zwrt-olt/state.json"),
+        None => PathBuf::from("/var/run/zwrt-olt/state.json"),
+    };
+    let raw = fs::read_to_string(&state_path).ok()?;
+    let proc_check = if sysroot.is_none() {
+        Some(Path::new("/proc"))
+    } else {
+        None
+    };
+    parse_zwrt_olt_state_json(&raw, proc_check)
+}
+
+/// Zero-fork in-process `zwrt-olt` status JSON (FTTR OLT UX3326S optical DDM & ONU registry).
+/// Prefers live `/var/run/zwrt-olt/state.json` emitted by running `zwrt-olt serve` (verified
+/// against `/proc/<pid>` on live systems) before falling back to passive `zwrt_olt::status_json()`.
+pub fn fetch_fttr_olt_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return read_zwrt_olt_serve_state_json(sysroot);
+    }
+    static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
+    cached_string(&CACHE, 3000, || {
+        if let Some(live_state) = read_zwrt_olt_serve_state_json(None) {
+            return Some(live_state);
+        }
+        let s = zwrt_olt::status_json()?;
+        is_valid_json_obj(&s).then_some(s)
+    })
+}
+
 /// Parsed ground-truth PON status from `/usr/sbin/zte-ponctl status`.
 #[derive(Clone, Debug, Default)]
 pub struct LivePonDetail {
@@ -4810,6 +4898,46 @@ Daemon Datapath    : {"service_ready":true,"count":5,"candidates":[]}
             extract_json_value_raw(stats, "apps"),
             Some(r#"{"available":true,"apps":[{"name":"抖音"}]}"#)
         );
+    }
+
+    #[test]
+    fn zwrt_olt_serve_state_json_flattens_safely_and_validates_pid() {
+        let dir = PathBuf::from(format!("/tmp/ferro_olt_state_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("var/run/zwrt-olt")).unwrap();
+        fs::create_dir_all(dir.join("proc/4242")).unwrap();
+        fs::write(dir.join("proc/4242/status"), "Name:\tzwrt-olt\nState:\tS (sleeping)\n").unwrap();
+        fs::create_dir_all(dir.join("proc/4243")).unwrap();
+        fs::write(dir.join("proc/4243/status"), "Name:\tzwrt-olt\nState:\tZ (zombie)\n").unwrap();
+
+        // 1. Live running state with full status + onus/alarms/diag/policy merges cleanly
+        let running_json = r#"{"running":true,"pid":4242,"status":{"运行状态":"running","下行激光已开启":true,"在线从光猫数":1},"onus":{"总数":1,"从光猫列表":[{"编号":1}]},"alarms":{"总数":0},"diag":{"光功率dBm":3.2},"policy":{"mode":"bridge"},"updated_at":1735000000}"#;
+        fs::write(dir.join("var/run/zwrt-olt/state.json"), running_json).unwrap();
+        let flat = fetch_fttr_olt_json(Some(&dir)).expect("sysroot state.json");
+        assert!(flat.starts_with(r#"{"运行状态":"running""#), "{flat}");
+        assert!(flat.contains(r#""onus":{"总数":1"#), "{flat}");
+        assert!(flat.contains(r#""alarms":{"总数":0}"#), "{flat}");
+        assert!(flat.contains(r#""diag":{"光功率dBm":3.2}"#), "{flat}");
+        assert!(flat.contains(r#""policy":{"mode":"bridge"}"#), "{flat}");
+        assert!(!flat.contains("{,"), "must never emit leading comma: {flat}");
+
+        // 2. Empty `status: {}` MUST NOT emit malformed `{,"onus":...}`
+        let empty_status = r#"{"running":true,"pid":4242,"status":{},"onus":{"总数":2},"diag":{"ok":true}}"#;
+        let flat_empty = parse_zwrt_olt_state_json(empty_status, Some(&dir.join("proc")))
+            .expect("empty status with onus");
+        assert_eq!(flat_empty, r#"{"onus":{"总数":2},"diag":{"ok":true}}"#);
+
+        // 3. `running: false`, missing PID in `/proc`, or zombie PID all rejected -> None
+        let stopped = r#"{"running":false,"pid":4242,"status":{"运行状态":"stopped"}}"#;
+        assert!(parse_zwrt_olt_state_json(stopped, Some(&dir.join("proc"))).is_none());
+
+        let dead_pid = r#"{"running":true,"pid":99999,"status":{"运行状态":"running"}}"#;
+        assert!(parse_zwrt_olt_state_json(dead_pid, Some(&dir.join("proc"))).is_none());
+
+        let zombie_pid = r#"{"running":true,"pid":4243,"status":{"运行状态":"running"}}"#;
+        assert!(parse_zwrt_olt_state_json(zombie_pid, Some(&dir.join("proc"))).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

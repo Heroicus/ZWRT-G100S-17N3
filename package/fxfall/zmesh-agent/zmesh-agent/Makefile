@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zmesh-agent
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=1
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/include $(CURDIR)/src $(CURDIR)/files
 PKG_CONFIG_DEPENDS:= \
@@ -31,10 +31,11 @@ endef
 define Package/zmesh-agent/config
 	if PACKAGE_zmesh-agent
 	config ZMESH_AGENT_MOD_ZWRT
-		bool "Include native ZWRT OpenWrt 25.12 (mac80211/mt76) backend"
+		bool "Include native ZWRT OpenWrt 25.12 (mac80211/mt76) backend & FTTR adopt"
 		default y
 		help
-		  Enables the native ZWRT OpenWrt 25.12 backend (mac80211/mt76/UCI/ubus).
+		  Enables the native ZWRT OpenWrt 25.12 backend (mac80211/mt76/UCI/ubus)
+		  and FTTR Sub-ONT 3-layer zero-false-positive auto-adoption (Scheme A).
 
 	config ZMESH_AGENT_MOD_QWRT
 		bool "Include unified qwrt compatibility backend (QWRT QCOM + MTK + AN7581)"
@@ -79,6 +80,7 @@ AGENT_SRCS := \
 	$(PKG_BUILD_DIR)/src/agent/zmesh_agent_core.c \
 	$(PKG_BUILD_DIR)/src/agent/zmesh_agent_modules.c \
 	$(PKG_BUILD_DIR)/src/agent/zmesh_agent_net.c \
+	$(PKG_BUILD_DIR)/src/agent/zmesh_fttr_adopt.c \
 	$(PKG_BUILD_DIR)/src/agent/zmesh_agent_main.c
 
 ifneq ($(or $(CONFIG_ZMESH_AGENT_MOD_QWRT),$(CONFIG_ZMESH_AGENT_MOD_QWRT_QCOM)),)

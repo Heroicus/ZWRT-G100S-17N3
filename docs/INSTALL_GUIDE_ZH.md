@@ -1,9 +1,9 @@
-# 中兴 G100S / G100P-17N3 & 17N6 464 MiB 版安装与升级指南（FerroOS `v4.1.0` 无下联 PON 独立版）
+# 中兴 G100S / G100P-17N3 & 17N6 464 MiB 版安装与升级指南（FerroOS `v4.0.9`）
 
 > **遇到打不开网页、密码错误、获取不到 IP、光路未上线（`O2/O3/EPON_WAIT_LINK`）或插件安装问题，请先查 [常见问题与排障速查手册](FAQ_TROUBLESHOOTING_ZH.md)。**
 
-- **最新独立版下载**：[Releases / v4.1.0](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.1.0)
-- **签名在线 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.1.0/packages.adb`
+- **最新正式版下载**：[Releases / v4.0.9](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.0.9)（如需传统 LuCI / iStoreOS 界面，请选 [v3.3.1](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v3.3.1)）
+- **签名在线 `kmod` 源**：`https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.0.9/packages.adb`
 - **全新刷机默认后台**：
   - `G100S/P-17N3 512M`：`http://192.168.100.1/`（自动跳转 `/ferro/`，**默认空密码，不是 `password`**，留空登录后按弹窗设密码）
   - `G100P-17N6 512M`：`http://192.168.1.1/`（自动跳转 `/ferro/`，**默认空密码**）
@@ -57,7 +57,7 @@
 
 ## 二、准备文件与校验 SHA-256
 
-从 **[v4.1.0 Release](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.1.0)** 下载下列文件到电脑同一目录（日常升级只需 `G100SP-17N3-512M-sysupgrade.bin` 与 `SHA256SUMS.txt`）：
+从 **[v4.0.9 Release](https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.0.9)** 下载下列文件到电脑同一目录（日常升级只需 `G100SP-17N3-512M-sysupgrade.bin` 与 `SHA256SUMS.txt`）：
 
 - `G100SP-17N3-512M-sysupgrade.bin`（正式版 464M 固件）
 - `G100SP-17N3-512M-transit.itb`（轻量内存过渡 / 救砖镜像，**不要用于网页升级**）
@@ -85,7 +85,7 @@
 
 ### 步骤 1：开启原厂 Telnet 并备份原厂关键分区
 
-1. 开启光猫原厂 Telnet，电脑网线直连 LAN 口（假设电脑 IP 为 `192.168.1.100`，按实际替换）。
+1. 开启光猫原厂 Telnet（参考 [Heroicus/G100S-17N3-Telnet-Persistence](https://github.com/Heroicus/G100S-17N3-Telnet-Persistence)），电脑网线直连 LAN 口（假设电脑 IP 为 `192.168.1.100`，按实际替换）。
 2. 登录原厂后台提前抄录：**原光猫光制式（XG-PON / GPON / 10G-EPON）**、**12 位 PON SN**、**PON MAC**、**LOID 及密码**、**宽带拨号 VLAN ID**、**PPPoE 账号密码**。
 3. Telnet 登录 `192.168.1.1`，运行 `cat /proc/mtd` 核对原厂分区（确认 `whole flash` 为 `20000000`、`mtd1` 为 `u-boot`、`mtd9` 为 `kernel1 @ 0x1c00000`、`mtd10` 为 `kernel2 @ 0x5c00000`），并备份关键分区保存到电脑：
 
@@ -152,7 +152,7 @@ cmp -s /tmp/env_stage1.bin /tmp/rb_env.bin && echo "ENV_VERIFY_OK"
 
 > **安全检查**：必须同时看到 **`ITB_VERIFY_OK`** 和 **`ENV_VERIFY_OK`** 后，再执行 `sync && reboot`。等待约 **35–45 秒**，设备将启动至内存过渡系统（IP **`192.168.1.1`**，免密 SSH `root`）。
 
-### 步骤 4：在内存过渡系统写入 `v4.1.0` 正式固件
+### 步骤 4：在内存过渡系统写入 `v4.0.9` 正式固件
 
 #### 方式 1：macOS / Linux / Git Bash（一键脚本，推荐）
 ```bash
@@ -243,7 +243,7 @@ chmod +x g100s-migrate-464m.sh
 
 ### 3. Wi-Fi 7、可选插件与系统维护
 - **无线设置（`无线与组网 → Wi-Fi 7 与射频`）**：支持一键开启/关闭 **MLO 双频聚合** 与 **MRU 前导码打孔**；开启 MLO 后自动合并为单一双频热点配置防误触。
-- **可选插件按需开关（`系统设置 → 后台服务管理`）**：DDNSTO 远程控制、硬件加速 IPsec/VPN、网页终端 `ttyd`、SMB 共享、UPnP、DDNS、漫游、ZMesh、SQM、低延迟加速均支持一键启停并实时查看内存占用。
+- **可选插件按需开关（`系统设置 → 后台服务管理`）**：DDNSTO 远程控制、硬件加速 IPsec/VPN、网页终端 `ttyd`、SMB 共享、UPnP、DDNS、漫游、FTTR、SQM、低延迟加速均支持一键启停并实时查看内存占用。
 - **软件包管理（`系统设置 → 软件包管理`）**：可直接搜索、安装与卸载 OpenWrt APK 软件与对应版本签名 `kmods`。
 
 ---
@@ -262,7 +262,7 @@ tftpboot 0x88000000 G100SP-17N3-512M-transit.itb
 bootm 0x88000000#config-1
 ```
 
-3. 等待约 **35 秒**，系统将从内存启动（IP `192.168.1.1`，SSH 免密 `root`），按 **[步骤 4](#步骤-4在内存过渡系统写入-v410-正式固件)** 重新写入 `*-sysupgrade.bin` 即可完整恢复。
+3. 等待约 **35 秒**，系统将从内存启动（IP `192.168.1.1`，SSH 免密 `root`），按 **[步骤 4](#步骤-4在内存过渡系统写入-v404-正式固件)** 重新写入 `*-sysupgrade.bin` 即可完整恢复。
 
 ---
 

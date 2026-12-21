@@ -3,7 +3,7 @@
 //!
 //! Architecture:
 //! - [`seqlock`] — safe RAII `ShmWriter` / `ShmReader`, EPON FEC flag calculator, FNV-1a static hash
-//! - [`samplers`] — pure parsers & telemetry transformers (optical sparkline ring, ZX201,
+//! - [`samplers`] — pure parsers & telemetry transformers (optical sparkline ring, FTTR, ZX201,
 //!   bounded conntrack reader, firewall UCI, meminfo/swaps, port rate math)
 //! - [`engine`] — Linux adaptive `ShmEngine` (2s viewer / 30s idle / `NETLINK_ROUTE` instant wakeup)
 
@@ -18,9 +18,8 @@ pub use engine::{
 };
 pub use samplers::{
     compute_port_rates, extract_kv_token, parse_firewall_uci, parse_meminfo_text, parse_swaps_text,
-    parse_temp_x10, parse_zx201_bit, push_optical_ddm_sample, read_zx201_links,
-    sample_conntrack_reader, sample_conntrack_text, sample_zx201_into, PortPrev,
-    ZTE_ZX201_SPI_ROOT,
+    parse_temp_x10, parse_zx201_bit, push_optical_ddm_sample, sample_conntrack_reader,
+    sample_conntrack_text, sample_zx201_into, store_fttr_into, PortPrev,
 };
 pub use seqlock::{
     compute_epon_fec_flags, compute_static_hash, init_stage_shm, read_epon_fec, ShmReader,

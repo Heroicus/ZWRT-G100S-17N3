@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! BOSA Optical Calibration CLI (`main_pon_calibrate`): GN28L95/GN28L96/GN28L97/UX3360/UX3361
-//! I2C calibration, SFF-8472 DDM reading, MTD TAGH0201 factory parameter parsing, and CRC32 check.
+//! BOSA Optical Calibration CLI (`main_pon_calibrate`): GN28L95/GN28L96/GN28L97/UX3360/UX3361/UX3326S
+//! I2C calibration, SFF-8472/UX3326S DDM reading, MTD TAGH0201 factory parameter parsing, and CRC32 check.
 
 pub mod format;
 pub mod i2c;
 pub mod sources;
 
 pub use format::{
-    bytes_all_zero, decode_sff8472_ddm, find_mtd_in_proc_text, gn28l95_count_a2_writes,
-    gn28l96_count_a2_writes, gn28l96_lower_writable, gn28l96_page81_writable,
-    gn28l96_upper_writable, is_gn28l95_blob, is_valid_gpon_sn12, mw_to_dbm, parse_ascii_reg_table,
-    parse_bob_config_text, parse_hex_token_byte, parse_ini_section_bytes,
-    parse_oem_scalar_int_text, parse_paramtag_buf, pon_mode_from_str, pon_mode_is_epon,
+    bytes_all_zero, decode_sff8472_ddm, decode_ux3326s_ddm, find_mtd_in_proc_text,
+    gn28l95_count_a2_writes, gn28l96_count_a2_writes, gn28l96_lower_writable,
+    gn28l96_page81_writable, gn28l96_upper_writable, is_gn28l95_blob, is_valid_gpon_sn12,
+    mw_to_dbm, parse_ascii_reg_table, parse_bob_config_text, parse_hex_token_byte,
+    parse_ini_section_bytes, parse_oem_scalar_int_text, parse_paramtag_buf, pon_mode_from_str,
+    pon_mode_is_epon, ux3326s_pack_10bit, ux3326s_pack_6bit, ux3326s_validate_calib_blob,
     validate_bosa_1k_blob, Bosa1kValidation, CalibCfgMap, CalibError, DdmReading, FactoryInfo,
-    DDM_FLOOR_DBM, GN28L95_A2_LOWER_MASK, GN28L95_TABLE2_MASK,
+    DDM_FLOOR_DBM, GN28L95_A2_LOWER_MASK, GN28L95_TABLE2_MASK, UX3326S_FILE_SIZE,
+    UX3326S_PAYLOAD_SIZE,
 };
 pub use i2c::{
     program_gn28l95_ascii, program_gn28l95_bin, program_gn28l96_bin, program_gn28l97_ascii,
-    program_ux_ini, BosaI2c, LinuxI2cDev, ProgramOutcome, BOSA_I2C_ADDR_A0, BOSA_I2C_ADDR_A2,
+    program_ux3326s_bin, program_ux_ini, BosaI2c, LinuxI2cDev, ProgramOutcome, BOSA_I2C_ADDR_A0,
+    BOSA_I2C_ADDR_A2, UX3326S_I2C_ADDR,
 };
-pub use sources::{find_mtd_dev, find_pon_i2c_bus, ZTE_PON_CALIB_LOCK, ZTE_PON_CALIB_STATE};
+pub use sources::{
+    find_mtd_dev, find_pon_i2c_bus, ZTE_FTTR_CTRL_PATH, ZTE_PON_CALIB_LOCK, ZTE_PON_CALIB_STATE,
+};
 
 use crate::common::{ensure_netdev_up, has_mock_root, resolve_sys_path, sleep_us};
 use sources::{
@@ -185,24 +190,40 @@ fn cmd_verify_bin(blob_path: &str) -> i32 {
             return 1;
         }
     };
-    match validate_bosa_1k_blob(blob_path, &data) {
-        Ok(v) => {
-            let chip = if v.is_gn28l95 { "GN28L95" } else { "GN28L96" };
-            let bytes = if v.is_gn28l95 {
-                gn28l95_count_a2_writes()
-            } else {
-                gn28l96_count_a2_writes()
-            };
-            println!(
-                "calib_status=verified\ncalib_chip={chip}\ncalib_size={}\ncalib_crc32=0x{:08x}\ncalib_bytes={bytes}",
-                data.len(),
-                v.crc32
-            );
-            0
+    if data.len() == UX3326S_FILE_SIZE {
+        match ux3326s_validate_calib_blob(&data) {
+            Ok((_stored, calc)) => {
+                println!(
+                    "calib_status=verified\ncalib_chip=UX3326S\ncalib_size={}\ncalib_crc32=0x{calc:08x}",
+                    data.len()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("zte-pon-calibrate: UX3326S verify failed: {e}");
+                1
+            }
         }
-        Err(e) => {
-            eprintln!("zte-pon-calibrate: BOSA binary verify failed: {e}");
-            1
+    } else {
+        match validate_bosa_1k_blob(blob_path, &data) {
+            Ok(v) => {
+                let chip = if v.is_gn28l95 { "GN28L95" } else { "GN28L96" };
+                let bytes = if v.is_gn28l95 {
+                    gn28l95_count_a2_writes()
+                } else {
+                    gn28l96_count_a2_writes()
+                };
+                println!(
+                    "calib_status=verified\ncalib_chip={chip}\ncalib_size={}\ncalib_crc32=0x{:08x}\ncalib_bytes={bytes}",
+                    data.len(),
+                    v.crc32
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("zte-pon-calibrate: BOSA binary verify failed: {e}");
+                1
+            }
         }
     }
 }
@@ -264,12 +285,57 @@ fn run_bin_calib_file(
     Ok(res)
 }
 
+fn assert_ux3326s_tx_disable() {
+    let ctrl = resolve_sys_path(None, ZTE_FTTR_CTRL_PATH);
+    if ctrl.exists() {
+        let _ = fs::write(ctrl, "tx_disable 1\n");
+    }
+}
+
+fn cmd_ux3326s_calibrate(blob_path: &str, bus: i32, force: bool, verify: bool) -> i32 {
+    let data = match fs::read(blob_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("zte-pon-calibrate: cannot open {blob_path}: {e}");
+            return 1;
+        }
+    };
+    assert_ux3326s_tx_disable();
+    let mut dev = match LinuxI2cDev::open(bus) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("zte-pon-calibrate: cannot open /dev/i2c-{bus}: {e}");
+            return 1;
+        }
+    };
+    match program_ux3326s_bin(&mut dev, &data, force, verify) {
+        Ok(res) => {
+            assert_ux3326s_tx_disable();
+            println!(
+                "fttr_calib_status={}\nfttr_chip={}\nfttr_crc32=0x{:08x}\nfttr_bytes_written={}\nfttr_pages_verified={}",
+                if res.already_calibrated { "already-calibrated" } else { "calibrated" },
+                res.chip,
+                res.crc32,
+                res.wrote,
+                res.pages_verified
+            );
+            0
+        }
+        Err(e) => {
+            assert_ux3326s_tx_disable();
+            eprintln!("zte-pon-calibrate: UX3326S calibration failed: {e}");
+            1
+        }
+    }
+}
+
 /// Multi-call applet entry point for `zte-pon-calibrate` (C-style `args[0]` = applet basename).
 pub fn main_pon_calibrate(args: &[String]) -> i32 {
     let mut force = false;
     let mut step_arg = "all".to_string();
     let mut bus_arg: Option<i32> = None;
     let mut as_json = false;
+    let mut verify = true;
     let mut subcmd: Option<String> = None;
     let mut sub_arg: Option<String> = None;
 
@@ -278,7 +344,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--force" | "-f" => force = true,
             "--json" | "-j" => as_json = true,
-            "--no-verify" => {}
+            "--no-verify" => verify = false,
             "--step" if i + 1 < args.len() => {
                 i += 1;
                 step_arg = args[i].clone();
@@ -294,7 +360,7 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             "-h" | "--help" => {
                 println!(
                     "Usage: zte-pon-calibrate [--force] [--bus N] [--step all|1..8] [bus]\n\
-                     Subcommands: ddm | factory [--file <path>] | verify-bin <blob> | calibrate-bin <blob> [bus]"
+                     Subcommands: ddm | factory [--file <path>] | verify-bin <blob> | calibrate-bin <blob> [bus] | ux3326s <bob_ux3326s.bin> [--bus N]"
                 );
                 return 0;
             }
@@ -346,6 +412,15 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
                         1
                     }
                 };
+            }
+            "ux3326s" | "fttr" => {
+                let Some(path) = sub_arg.as_deref() else {
+                    eprintln!("zte-pon-calibrate: ux3326s requires <bob_ux3326s.bin>");
+                    return 2;
+                };
+                let bus = bus_arg.unwrap_or(1);
+                let _lock = CalibLockGuard::acquire(None);
+                return cmd_ux3326s_calibrate(path, bus, force, verify);
             }
             _ => {}
         }

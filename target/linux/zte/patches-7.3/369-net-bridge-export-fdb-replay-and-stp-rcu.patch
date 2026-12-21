@@ -157,7 +157,7 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  					 const void *ctx,
 --- a/net/bridge/br_mdb.c
 +++ b/net/bridge/br_mdb.c
-@@ -1732,3 +1732,52 @@
+@@ -1731,3 +1731,52 @@
  	spin_unlock_bh(&br->multicast_lock);
  	return err;
  }

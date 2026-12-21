@@ -88,8 +88,8 @@ if [[ -z "$KERNEL_RELEASE" ]]; then
     mapfile -t kdirs < <(find "${ROOT_SRC}/lib/modules" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*.[0-9]*' | sort)
     if (( ${#kdirs[@]} == 1 )); then
         KERNEL_RELEASE="$(basename "${kdirs[0]}")"
-    elif [[ -d "${ROOT_SRC}/lib/modules/7.3.8" ]]; then
-        KERNEL_RELEASE="7.3.8"
+    elif [[ -d "${ROOT_SRC}/lib/modules/7.3.10" ]]; then
+        KERNEL_RELEASE="7.3.10"
     else
         die "Cannot auto-detect unique kernel release under ${ROOT_SRC}/lib/modules (pass --kernel-release)"
     fi

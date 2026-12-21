@@ -6,6 +6,7 @@
  *  - Ethernet: 1x 2.5GbE (Realtek RTL8226B/RTL8221B C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0)
  *              4x 1GbE   (Internal GE PHY 0xa..0xd @ MDIO0 -> SMAC0..3)
  *  - Optical:  10G XG-PON Asymmetric BOSA (Semtech GN28L95 on hardware &i2c0)
+ *              FTTR Downstream Mini-OLT (ZX279201 HOL V2 + UX3326S on &i2c1 @ 0x60)
  *  - Wi-Fi 7:  MediaTek MT7993-BE3600-7976C (PCIe 14c3:7993 on &pcie0 x2 Gen2)
  *  - Expander: 2x NXP PCA9535 @ 0x21 / 0x22 on bitbang I2C (gpio1.9/gpio1.10)
  *  - USB:      1x USB 3.0 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000)
@@ -267,6 +268,17 @@
 };
 
 /*
+ * G100S-17N3 uses a fixed CPU Vcore rail and never enables PWM1, so keep
+ * p0-8/p0-9 out of the PWM pin group: those pads carry the downstream FTTR
+ * optical I2C1 bus (p0-8 = SDA, p0-9 = SCL). &pwm itself stays disabled.
+ */
+#ifndef G100_NO_FTTR
+&pwm_pins {
+	pins = "p0-13";
+};
+#endif
+
+/*
  * Verified live pad configuration on G100S-17N3 (vid=14):
  *  - 0x10e20058 = 0x228628a2: optical I2C1 (p0-8/p0-9 = gpio0.9/gpio0.10) drive
  *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
@@ -290,9 +302,31 @@
 	status = "okay";
 };
 
+/*
+ * Hardware I2C1 (14f04000.i2c, p0-8/p0-9, 100 kHz) connects exclusively to
+ * the downstream FTTR OLT BOSA (UX3326S at 7-bit 0x60 / 8-bit 0xC0; 0x50 and
+ * 0x51 do not physically exist on i2c-1). Per-unit factory calibration resides
+ * in mtd3 ("parameter tags") /bob_ux3326s.bin (5744 B, IEEE 802.3 CRC32 LE).
+ *
+ * G100S-17N3 wires the BOSA to the hardware I2C1 controller (unlike the
+ * bit-banged GPIO bus used on G7615AV5), so fttr_i2c is an extra label on
+ * &i2c1 rather than a new i2c-gpio node: zte-pon-tools keeps opening
+ * /dev/i2c-1 by alias, and zte-fttrd can now resolve zte,fttr-i2c through
+ * this adapter's DT phandle. i2c1_pins muxes p0-8/p0-9 as function "i2c1"
+ * explicitly in Linux; the &pinctrl zte,pad-cfg entry above keeps the
+ * live-verified pad drive/bias (0x58 = 0x228628a2).
+ */
+#ifndef G100_NO_FTTR
+fttr_i2c: &i2c1 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+};
+#else
 &i2c1 {
 	status = "okay";
 };
+#endif
 
 /* Keep PON_POWER_ON (gpio2.4, raw GPIO 36) asserted high for BOSA supply. */
 &gpio2 {
@@ -362,6 +396,21 @@
 		zte,split-write;
 		zte,frame-gap-us = <12>;
 		phy-handle = <&rtl8221b>;
+#ifndef G100_NO_FTTR
+		/*
+		 * Downstream FTTR mini-OLT: ZX279201 GPIO 6 is UX3326S RST_N,
+		 * active-low. Stock G100S-17N3 (vid=14) initialises the
+		 * companion GPIO block at 0x000038 to 0xffa70058, keeping
+		 * GPIO 6 an output. zx279201.c asserts TX disable and holds
+		 * UX3326S in reset at probe until userspace explicitly powers
+		 * the downstream port up (laser stays dark by default).
+		 */
+		zte,miniolt-enable;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,fttr-i2c = <&fttr_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+#endif
 		/*
 		 * 2.5G SFP/RJ45 Combo on G100S-17N3: SGM7300AN SEL is PCA9535
 		 * @ 0x22 P1_2 (register 0x03 bit 2); P1_1 is SERDES_EN (active
@@ -391,7 +440,14 @@
 				};
 			};
 
-			/* XMAC2: unused internal port; keep disabled. */
+			/*
+			 * XMAC2: downstream FTTR mini-OLT internal PON channel.
+			 * The user-facing datapath is fttr0 (0x0702 TPID, UNI56)
+			 * plus mini-olt (0x0701 OMCI); it is registered by
+			 * zte,companion-miniolt / zte,companion-fttr on &nppt,
+			 * not as a standalone Ethernet netdev for this port.
+			 * Keep it disabled like upstream G7615AV5/G7615V2.
+			 */
 			port@2 {
 				reg = <2>;
 				phy-mode = "10gbase-r";
@@ -448,6 +504,18 @@
 	label = "eth0";
 	zte,companion-port;
 	zte,companion-lan = <&zx201_lan>;
+#ifndef G100_NO_FTTR
+	/*
+	 * zte,companion-miniolt lets the local zx279133 driver create the
+	 * mini-olt (0x0701) and fttr0 (0x0702) netdevs at probe and arm the
+	 * 0x0702 datapath; zte,companion-fttr is the equivalent gate used
+	 * by upstream next and checked by zte-fttrd / 96_zte-fttr-bridge.
+	 * Both stacks still leave the laser disabled until explicitly enabled
+	 * (zte_fttr.global.enabled=0, zte-miniolt.main.enabled=0 by default).
+	 */
+	zte,companion-miniolt;
+	zte,companion-fttr;
+#endif
 	phy-mode = "10gbase-r";
 
 	fixed-link {

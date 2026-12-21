@@ -76,7 +76,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #include <linux/etherdevice.h>
  #include <linux/netlink.h>
  #include <linux/netfilter.h>
-@@ -124,6 +125,7 @@
+@@ -142,6 +143,7 @@
  		__u16	id;
  		__be16	proto;
  	} encap[NF_FLOW_TABLE_ENCAP_MAX];
@@ -84,7 +84,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u8 num_encaps;
  	struct flow_offload_tunnel in_tun;
  	struct flow_offload_out_tunnel out_tun;
-@@ -141,7 +143,8 @@
+@@ -159,7 +161,8 @@
  
  static int nft_dev_path_info(struct net_device_path_stack *stack,
  			     struct nft_forward_info *info,
@@ -94,7 +94,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  {
  	const struct net_device_path *path;
  	int i;
-@@ -186,6 +189,15 @@
+@@ -204,6 +207,15 @@
  					path->encap.id;
  				info->encap[info->num_encaps].proto =
  					path->encap.proto;
@@ -110,7 +110,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				info->num_encaps++;
  			}
  			if (path->type == DEV_PATH_PPPOE) {
-@@ -211,6 +223,7 @@
+@@ -229,6 +241,7 @@
  
  				info->encap[info->num_encaps].id = path->bridge.vlan_id;
  				info->encap[info->num_encaps].proto = path->bridge.vlan_proto;
@@ -118,7 +118,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				info->num_encaps++;
  				break;
  			case DEV_PATH_BR_VLAN_UNTAG:
-@@ -277,7 +290,8 @@
+@@ -301,7 +314,8 @@
  				struct nf_flow_route *route,
  				const struct nf_conn *ct,
  				enum ip_conntrack_dir dir,
@@ -128,7 +128,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  {
  	const struct dst_entry *dst = route->tuple[dir].dst;
  	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
-@@ -306,17 +320,27 @@
+@@ -330,17 +344,27 @@
  		if (!tun_dst)
  			return -ENOENT;
  
@@ -158,7 +158,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			dst_release(tun_dst);
  			return -ENOENT;
  		}
-@@ -330,6 +354,7 @@
+@@ -354,6 +378,7 @@
  
  		info.tun_dst = tun_dst;
  		info.num_tuns = 1;
@@ -166,7 +166,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		info.out_tun.src_v6 = tun_path.tun.src_v6;
  		info.out_tun.dst_v6 = tun_path.tun.dst_v6;
  		info.out_tun.label = tun_path.tun.label;
-@@ -351,7 +376,7 @@
+@@ -375,7 +400,7 @@
  		if (nft_is_valid_ether_device(info.dev) &&
  		    !is_zero_ether_addr(info.h_dest))
  			info.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
@@ -175,7 +175,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		return -ENOENT;
  	}
  
-@@ -362,6 +387,7 @@
+@@ -386,6 +411,7 @@
  	for (i = 0; i < info.num_encaps; i++) {
  		route->tuple[!dir].in.encap[i].id = info.encap[i].id;
  		route->tuple[!dir].in.encap[i].proto = info.encap[i].proto;
@@ -183,7 +183,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	}
  
  	if (info.num_tuns) {
-@@ -449,11 +475,12 @@
+@@ -473,11 +499,12 @@
  	nft_default_forward_path(route, other_dst, !dir);
  
  	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
@@ -563,3 +563,78 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	}
  
  	switch (proto) {
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -310,6 +310,10 @@
+ 		dev = dev_get_by_index(net, other_tuple->iifidx);
+ 		if (!dev)
+ 			return -ENOENT;
++		if (dev->flags & IFF_NOARP) {
++			dev_put(dev);
++			return -EOPNOTSUPP;
++		}
+ 
+ 		addr = dev->dev_addr;
+ 		break;
+@@ -362,6 +366,10 @@
+ 		other_tuple = &flow->tuplehash[!dir].tuple;
+ 		daddr = &other_tuple->src_v4;
+ 		dst_cache = this_tuple->dst_cache;
++		if (!dst_cache || !dst_cache->dev)
++			return -ENOENT;
++		if (dst_cache->dev->flags & IFF_NOARP)
++			return -EOPNOTSUPP;
+ 		n = dst_neigh_lookup(dst_cache, daddr);
+ 		if (!n)
+ 			return -ENOENT;
+@@ -790,15 +798,18 @@
+ 	const struct flow_offload_tuple *other_tuple;
+ 	const struct flow_offload_tuple *tuple;
+ 	bool keep_in_vlan, keep_out_vlan;
+-	int i;
++	int err, i;
+ 
+ 	if (flow_offload_decap_tunnel(flow, dir, flow_rule) < 0 ||
+ 	    flow_offload_encap_tunnel(flow, dir, flow_rule) < 0)
+ 		return -1;
+ 
+-	if (flow_offload_eth_src(net, flow, dir, flow_rule) < 0 ||
+-	    flow_offload_eth_dst(net, flow, dir, flow_rule) < 0)
+-		return -1;
++	err = flow_offload_eth_src(net, flow, dir, flow_rule);
++	if (err < 0)
++		return err == -EOPNOTSUPP ? -EOPNOTSUPP : -1;
++	err = flow_offload_eth_dst(net, flow, dir, flow_rule);
++	if (err < 0)
++		return err == -EOPNOTSUPP ? -EOPNOTSUPP : -1;
+ 
+ 	tuple = &flow->tuplehash[dir].tuple;
+ 	keep_in_vlan = tuple->in_vlan_ingress &&
+@@ -1285,7 +1296,7 @@
+ 		.error = -ENODEV,
+ 		.reason = "no hardware offload callback",
+ 	};
+-	bool had_error = false;
++	bool had_error = false, failure_has_msg = false;
+ 	int err, i = 0;
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+@@ -1340,11 +1351,16 @@
+ 		if (err < 0) {
+ 			/*
+ 			 * One transiently unavailable backend must not be hidden
+-			 * by another backend's permanent EOPNOTSUPP.
++			 * by another backend's permanent EOPNOTSUPP. A
++			 * software-only member device refuses without a message;
++			 * the backend that explains its refusal keeps the reason.
+ 			 */
+ 			if (!had_error ||
+-			    (failure.error == -EOPNOTSUPP && err != -EOPNOTSUPP)) {
++			    (failure.error == -EOPNOTSUPP && err != -EOPNOTSUPP) ||
++			    (err == failure.error && !failure_has_msg &&
++			     extack._msg)) {
+ 				failure.error = err;
++				failure_has_msg = !!extack._msg;
+ 				strscpy(failure.reason,
+ 					extack._msg ?: nf_flow_hw_error_message(err),
+ 					sizeof(failure.reason));

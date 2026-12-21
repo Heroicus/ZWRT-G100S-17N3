@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Decoupled I2C BOSA programming trait (`BosaI2c`), Linux `/dev/i2c-N` `I2C_RDWR` adapter,
-//! and exact OEM register sequences for GN28L97, GN28L95, GN28L96, UX3361, and UX3360.
+//! and exact OEM register sequences for GN28L97, GN28L95, GN28L96, UX3361, UX3360, and UX3326S.
 
 use super::format::{
     bytes_all_zero, gn28l95_count_a2_writes, gn28l96_count_a2_writes, gn28l96_lower_writable,
     gn28l96_page81_writable, gn28l96_upper_writable, parse_ascii_reg_table,
-    parse_ini_section_bytes, GN28L95_A2_LOWER_MASK, GN28L95_TABLE2_MASK,
+    parse_ini_section_bytes, ux3326s_pack_10bit, ux3326s_pack_6bit, ux3326s_validate_calib_blob,
+    GN28L95_A2_LOWER_MASK, GN28L95_TABLE2_MASK, UX3326S_CNT_PAGE81, UX3326S_CNT_PAGE82,
+    UX3326S_CNT_PAGE83, UX3326S_CNT_PAGE84, UX3326S_CNT_PAGE85, UX3326S_LEN_LOWER_A2,
+    UX3326S_LEN_PAGE80, UX3326S_LEN_PAGE81, UX3326S_LEN_PAGE82, UX3326S_LEN_PAGE83,
+    UX3326S_LEN_PAGE84, UX3326S_LEN_PAGE85, UX3326S_OFF_LOWER_A2, UX3326S_OFF_PAGE80,
+    UX3326S_OFF_PAGE81, UX3326S_OFF_PAGE82, UX3326S_OFF_PAGE83, UX3326S_OFF_PAGE84,
+    UX3326S_OFF_PAGE85,
 };
 use crate::common::{has_mock_root, sleep_us};
 use std::fs;
@@ -16,7 +22,8 @@ use zte_sys::libc_ffi;
 
 pub const BOSA_I2C_ADDR_A0: u8 = 0x50;
 pub const BOSA_I2C_ADDR_A2: u8 = 0x51;
-const BOSA_I2C_READ_CHUNK: usize = 16;
+pub const UX3326S_I2C_ADDR: u8 = 0x60;
+const UX3326S_I2C_READ_CHUNK: usize = 16;
 
 /// Hardware-abstract I2C transport trait for deterministic unit testing and real Linux I2C.
 pub trait BosaI2c {
@@ -56,7 +63,7 @@ impl BosaI2c for LinuxI2cDev {
     fn read(&mut self, addr: u8, reg: u8, out: &mut [u8]) -> io::Result<()> {
         let mut off = 0usize;
         while off < out.len() {
-            let chunk = (out.len() - off).min(BOSA_I2C_READ_CHUNK);
+            let chunk = (out.len() - off).min(UX3326S_I2C_READ_CHUNK);
             let mut r = reg.wrapping_add(off as u8);
             let mut msgs = [
                 libc_ffi::i2c_msg {
@@ -713,5 +720,125 @@ pub fn program_gn28l96_bin(
     write_delay(i2c, BOSA_I2C_ADDR_A2, 0x8d, 0x01, 10_000, None)?;
     let _ = select_page_51(i2c, 0x00, 50_000);
     let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut out.a2_60);
+    Ok(out)
+}
+
+/* --- 6. UX3326S 5744B FTTR Downstream BOSA Programmer --- */
+
+fn ux3326s_write_seq_verify(
+    i2c: &mut dyn BosaI2c,
+    page: u8,
+    start_reg: u8,
+    data: &[u8],
+    verify: bool,
+    out: &mut ProgramOutcome,
+) -> io::Result<()> {
+    write_delay(i2c, UX3326S_I2C_ADDR, 0x7f, page, 5000, None)?;
+    for (i, &b) in data.iter().enumerate() {
+        write_delay(
+            i2c,
+            UX3326S_I2C_ADDR,
+            start_reg.wrapping_add(i as u8),
+            b,
+            1000,
+            Some(&mut out.wrote),
+        )?;
+    }
+    if verify {
+        let mut rb = vec![0u8; data.len()];
+        i2c.read(UX3326S_I2C_ADDR, start_reg, &mut rb)?;
+        if rb != data {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("UX3326S readback mismatch on page 0x{page:02x}"),
+            ));
+        }
+        out.pages_verified += 1;
+    }
+    Ok(())
+}
+
+/// Safe UX3326S 5744B programmer (CRC32 verified, 10b/6b bit-packed, chip ID check, latch pulse).
+pub fn program_ux3326s_bin(
+    i2c: &mut dyn BosaI2c,
+    blob: &[u8],
+    force: bool,
+    verify_readback: bool,
+) -> io::Result<ProgramOutcome> {
+    let (_stored, calc) = ux3326s_validate_calib_blob(blob)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+    let p81 = ux3326s_pack_10bit(&blob[UX3326S_OFF_PAGE81..], UX3326S_CNT_PAGE81);
+    let p82 = ux3326s_pack_10bit(&blob[UX3326S_OFF_PAGE82..], UX3326S_CNT_PAGE82);
+    let p83 = ux3326s_pack_10bit(&blob[UX3326S_OFF_PAGE83..], UX3326S_CNT_PAGE83);
+    let p84 = ux3326s_pack_10bit(&blob[UX3326S_OFF_PAGE84..], UX3326S_CNT_PAGE84);
+    let p85 = ux3326s_pack_6bit(&blob[UX3326S_OFF_PAGE85..], UX3326S_CNT_PAGE85);
+    if p81.len() != UX3326S_LEN_PAGE81
+        || p82.len() != UX3326S_LEN_PAGE82
+        || p83.len() != UX3326S_LEN_PAGE83
+        || p84.len() != UX3326S_LEN_PAGE84
+        || p85.len() != UX3326S_LEN_PAGE85
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UX3326S pack length mismatch"));
+    }
+
+    let mut out = ProgramOutcome {
+        chip: "UX3326S".to_string(),
+        crc32: calc,
+        ..ProgramOutcome::default()
+    };
+
+    if !force {
+        let mut coeff = [0u8; 40];
+        i2c.read(UX3326S_I2C_ADDR, 0x2c, &mut coeff)?;
+        if !bytes_all_zero(&coeff) {
+            out.already_calibrated = true;
+            return Ok(out);
+        }
+    }
+
+    // Unlock UX3326S (0x7B..0x7E = {0x66, 0x99, 0x55, 0xAA}) & verify "UX3326S" @ Page 0x80:0xC4
+    const UNLOCK: [u8; 4] = [0x66, 0x99, 0x55, 0xaa];
+    for (i, &b) in UNLOCK.iter().enumerate() {
+        write_delay(i2c, UX3326S_I2C_ADDR, 0x7b + i as u8, b, 1000, None)?;
+    }
+    write_delay(i2c, UX3326S_I2C_ADDR, 0x7f, 0x80, 5000, None)?;
+    let mut chip_id = [0u8; 7];
+    i2c.read(UX3326S_I2C_ADDR, 0xc4, &mut chip_id)?;
+    if &chip_id != b"UX3326S" {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "UX3326S chip ID mismatch"));
+    }
+
+    // Upload LUTs & tables in exact OEM order
+    ux3326s_write_seq_verify(i2c, 0x81, 0x80, &p81, verify_readback, &mut out)?;
+    ux3326s_write_seq_verify(i2c, 0x82, 0x80, &p82, verify_readback, &mut out)?;
+    ux3326s_write_seq_verify(i2c, 0x83, 0x80, &p83, verify_readback, &mut out)?;
+    ux3326s_write_seq_verify(i2c, 0x84, 0x80, &p84, verify_readback, &mut out)?;
+    ux3326s_write_seq_verify(i2c, 0x85, 0x80, &p85, verify_readback, &mut out)?;
+    ux3326s_write_seq_verify(
+        i2c,
+        0x80,
+        0x80,
+        &blob[UX3326S_OFF_PAGE80..UX3326S_OFF_PAGE80 + UX3326S_LEN_PAGE80],
+        verify_readback,
+        &mut out,
+    )?;
+    ux3326s_write_seq_verify(
+        i2c,
+        0x80,
+        0x00,
+        &blob[UX3326S_OFF_LOWER_A2..UX3326S_OFF_LOWER_A2 + UX3326S_LEN_LOWER_A2],
+        verify_readback,
+        &mut out,
+    )?;
+
+    // Commit latch pulse (Page 0x80 reg 0x90 bit 3)
+    write_delay(i2c, UX3326S_I2C_ADDR, 0x7f, 0x80, 5000, None)?;
+    let mut reg90 = [0u8; 1];
+    i2c.read(UX3326S_I2C_ADDR, 0x90, &mut reg90)?;
+    i2c.delay_us(5000);
+    write_delay(i2c, UX3326S_I2C_ADDR, 0x90, reg90[0] | 0x08, 5000, None)?;
+    write_delay(i2c, UX3326S_I2C_ADDR, 0x90, reg90[0] & !0x08, 5000, None)?;
+    let _ = i2c.read(UX3326S_I2C_ADDR, 0x6d, &mut out.a2_60);
     Ok(out)
 }

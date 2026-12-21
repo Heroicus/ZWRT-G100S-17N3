@@ -8,6 +8,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use zte_npu_ctl::fttr::{
+    inspect_olt_ownership_with_root, probe_fttr_capabilities_with, FttrBoardId,
+    FttrCapabilityMatrix, FttrSupportTier, OltOwnershipSnapshot,
+};
 use zte_npu_ctl::wan_ports::{
     probe_usb_wan_offload_with, RealTopologyFs, UsbWanCapabilityReport, UsbWanOffload,
 };
@@ -49,6 +53,8 @@ pub struct BoardCapabilities {
     pub fttr_uni56: SupportLevel,
     pub fttr_vlan_aware_tx: bool,
     pub fttr_live_onu_verified: bool,
+    pub fttr_matrix: FttrCapabilityMatrix,
+    pub olt_ownership: Option<OltOwnershipSnapshot>,
     pub nand_read_only_guard: bool,
 }
 
@@ -140,9 +146,24 @@ impl BoardCapabilities {
             }
         }
 
-        // Standalone No-Downstream-PON release: FTTR is disabled across all boards.
-        base.fttr_uni56 = SupportLevel::Unsupported;
-        base.fttr_vlan_aware_tx = false;
+        // Cross-check live `zte-npu-ctl` FTTR capability truth matrix + OLT ownership
+        let live_fttr = probe_fttr_capabilities_with(&fs_ops);
+        if live_fttr.board_id != FttrBoardId::Unknown("device-tree-unavailable".to_string()) {
+            // If DTB explicitly marks companion-fttr or board is 17N6, adopt live matrix;
+            // on minimal test sysroots lacking soc/ethernet@19000000/zte,companion-fttr,
+            // keep static board matrix for 17N3 while ALWAYS enforcing Unsupported on 17N6.
+            if matches!(live_fttr.board_id, FttrBoardId::G100p17n6)
+                || live_fttr.dt_companion_fttr_present
+            {
+                base.fttr_matrix = live_fttr;
+            }
+        }
+        base.fttr_uni56 = match base.fttr_matrix.support_tier {
+            FttrSupportTier::ExperimentalUni56 => SupportLevel::Experimental,
+            FttrSupportTier::Unsupported => SupportLevel::Unsupported,
+        };
+        base.fttr_vlan_aware_tx = base.fttr_matrix.vlan_aware_tx;
+        base.olt_ownership = Some(inspect_olt_ownership_with_root(sysroot));
 
         base
     }
@@ -165,9 +186,11 @@ impl BoardCapabilities {
             usb_wan_d22: SupportLevel::Unsupported,
             usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
             usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
-            fttr_uni56: SupportLevel::Unsupported,
+            fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3),
+            olt_ownership: None,
             nand_read_only_guard: false,
         }
     }
@@ -190,9 +213,11 @@ impl BoardCapabilities {
             usb_wan_d22: SupportLevel::Unsupported,
             usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
             usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
-            fttr_uni56: SupportLevel::Unsupported,
+            fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n3_256m),
+            olt_ownership: None,
             nand_read_only_guard: true,
         }
     }
@@ -218,6 +243,8 @@ impl BoardCapabilities {
             fttr_uni56: SupportLevel::Unsupported,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n6),
+            olt_ownership: None,
             nand_read_only_guard: false,
         }
     }
@@ -243,6 +270,10 @@ impl BoardCapabilities {
             fttr_uni56: SupportLevel::Unsupported,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
+            fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(
+                "unknown".to_string(),
+            )),
+            olt_ownership: None,
             nand_read_only_guard: false,
         }
     }
@@ -322,9 +353,13 @@ impl BoardCapabilities {
         w.end_obj();
         w.key_obj("fttr_detail");
         w.kv_str("support", self.fttr_uni56.as_str());
-        w.kv_str("support_tier", "unsupported");
+        w.kv_str("support_tier", self.fttr_matrix.support_tier.as_str());
         w.kv_bool("vlan_aware_tx", self.fttr_vlan_aware_tx);
         w.kv_bool("live_onu_verified", self.fttr_live_onu_verified);
+        w.kv_raw("matrix", &self.fttr_matrix.to_json());
+        if let Some(ref olt) = self.olt_ownership {
+            w.kv_raw("olt_ownership", &olt.to_json());
+        }
         w.end_obj();
         w.end_obj();
     }
@@ -842,24 +877,6 @@ mod tests {
         cache.invalidate();
         let (_s3, _h3) = cache.get_or_refresh();
         assert_eq!(cache.sample_count(), 2);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn no_fttr_dtb_without_companion_fttr_marks_g100s_fttr_unsupported() {
-        let dir = std::env::temp_dir().join(format!("fa4_no_fttr_dtb_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("proc/device-tree/soc/ethernet@19000000")).unwrap();
-        fs::write(
-            dir.join("proc/device-tree/compatible"),
-            b"zte,g100s-17n3\0zte,zx279133\0",
-        )
-        .unwrap();
-
-        let board = BoardCapabilities::detect(Some(&dir));
-        assert_eq!(board.board_id, "g100s-17n3");
-        assert_eq!(board.fttr_uni56, SupportLevel::Unsupported);
 
         let _ = fs::remove_dir_all(&dir);
     }

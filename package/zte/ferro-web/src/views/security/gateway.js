@@ -311,90 +311,125 @@ function renderIpsecGwSection(ctx, gw, reload, activeTp) {
   );
 }
 
+const APP_API = '/api/system/app-config';
 const PROXY_CORES = [
-  { id: 'sing-box', title: 'Sing-box', sub: '多协议透明代理 (JSON)', cfg: '/etc/sing-box/config.json', official: true, defWebui: 9090, defTproxy: 7895, json: true, hasWebui: true },
-  { id: 'xray-core', title: 'Xray-core', sub: 'VLESS / Reality (JSON)', cfg: '/etc/xray/config.json', official: true, defWebui: 0, defTproxy: 12345, json: true, hasWebui: false },
-  { id: 'mihomo', title: 'Mihomo', sub: 'Clash Meta 规则核 (YAML)', cfg: '/etc/mihomo/config.yaml', official: false, defWebui: 9090, defTproxy: 7893, json: false, hasWebui: true },
+  { id: 'mihomo', t: 'Mihomo', sub: 'Clash Meta 规则核 · 推荐 Clash YAML 订阅', cfg: '/etc/mihomo/config.yaml', dw: 9090, dt: 7893, wu: 1, rec: 1 },
+  { id: 'sing-box', t: 'Sing-box', sub: '多协议透明代理 (JSON)', cfg: '/etc/sing-box/config.json', off: 1, dw: 9090, dt: 7895, json: 1, wu: 1 },
+  { id: 'xray-core', t: 'Xray-core', sub: 'VLESS / Reality (JSON)', cfg: '/etc/xray/config.json', off: 1, dw: 0, dt: 12345, json: 1 },
 ];
 const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明代理（推荐）' }, { value: 'tun', label: 'TUN 网卡' }, { value: 'mixed', label: 'Mixed 混合端口' }];
+const validSubUrl = (u) => { const s = String(u || '').trim(); const l = s.toLowerCase(); return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
 
 function openMihomoModal(ctx) {
-  ctx.store.openModal('手动部署 Mihomo', stk(
-    renderAlert('info', '官方源暂未内置 Mihomo', '放入 ARM64 二进制后刷新本页即可托管启停与配置。'),
-    h('div', { class: 'stack', style: { gap: '8px', ...SOFT_BOX } }, h('pre', { class: 'code-block' }, 'chmod +x /usr/bin/mihomo\n/usr/bin/mihomo -v'), muted('配置文件：/etc/mihomo/config.yaml（0600）。'))
+  ctx.store.openModal('手动上传 Mihomo', stk(
+    renderAlert('info', '离线部署说明', '也可点「一键安装 Mihomo」自动下载 ARM64 二进制。'),
+    h('div', { class: 'stack', style: { gap: '8px', ...SOFT_BOX } }, h('pre', { class: 'code-block' }, 'chmod +x /usr/bin/mihomo\n/usr/bin/mihomo -v'), muted('配置：/etc/mihomo/config.yaml（0600）'))
   ), rowBox(8, mkBtn('关闭', 'btn-primary', () => ctx.store.closeModal())));
 }
 
-async function openProxyDrawer(ctx, c, reload) {
-  const rp = isReplay(ctx);
-  const body = stk(h('div', { class: 'empty-box' }, `正在加载 ${c.title}…`));
-  ctx.store.openDrawer(`${c.title} · 配置与启停`, body, { subtitle: c.sub, wide: true });
+async function installMihomo(ctx, btn, reload) {
+  if (isReplay(ctx)) return;
+  const o = btn.textContent; btn.disabled = true; btn.textContent = '安装中…';
+  try {
+    const r = await ctx.api.post(APP_API, { app: 'mihomo', action: 'install_mihomo' }, LONG_OPTS);
+    if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
+    ctx.store.toast(r?.message || `Mihomo${r?.version ? ` ${r.version}` : ''} 已安装`, 'ok'); await reload();
+  } catch (e) { ctx.store.toast(`安装失败：${errMsg(e)}`, 'danger'); btn.disabled = isReplay(ctx); btn.textContent = o; }
+}
 
-  const paint = async (errBanner = null) => {
+async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false) {
+  const rp = isReplay(ctx);
+  const body = stk(h('div', { class: 'empty-box' }, `正在加载 ${c.t}…`));
+  ctx.store.openDrawer(`${c.t} · 配置与启停`, body, { subtitle: c.sub, wide: true });
+
+  const paint = async (errBanner = null, wantFocus = false) => {
     try {
-      const d = await ctx.api.get(`/api/system/app-config?app=${encodeURIComponent(c.id)}`);
+      const d = await ctx.api.get(`${APP_API}?app=${encodeURIComponent(c.id)}`);
       const cfg = d?.config && typeof d.config === 'object' ? d.config : d || {};
       const run = Boolean(d?.running);
       const mark = String(d?.self_mark || '0xff');
+      const hasSub = Boolean(d?.has_sub_url);
+      const subPrev = String(d?.sub_url_preview || d?.sub_url_host || '');
       const fmtLog = (r) => (Array.isArray(r?.logs) ? r.logs.join('\n') : String(r?.logs || r?.log || '')).trim();
       const errHost = h('div', null, errBanner ? renderAlert('danger', '启动或应用异常', errBanner) : null);
 
-      const enSw = mkSwitch('开机自启动', '重启后自动拉起', cfg.enabled ?? d?.enabled ?? false, null, rp);
-      const modeS = mkSelect(PROXY_MODES, String(cfg.mode || d?.mode || 'tproxy').toLowerCase(), { disabled: rp });
-      const tpIn = nIn(cfg.tproxy_port ?? d?.tproxy_port ?? c.defTproxy, 1, 65535, String(c.defTproxy), rp);
-      const wuIn = c.hasWebui ? nIn(cfg.webui_port ?? d?.webui_port ?? c.defWebui, 0, 65535, '0 关闭', rp) : null;
-      const tpField = mkField('TPROXY 端口', tpIn, renderBadge('info', `self_mark: ${mark}`), `出站标记须设为 ${mark} (255) 防环`);
-      const syncM = () => { tpField.style.display = modeS.value === 'tproxy' ? 'flex' : 'none'; };
-      modeS.addEventListener('change', syncM);
-      syncM();
-
-      const area = h('textarea', { class: 'textarea mono', rows: 11, spellcheck: false, disabled: rp, placeholder: `完整 ${c.json ? 'JSON' : 'YAML'} 配置（<= 512 KiB）`, style: { fontSize: '12px', lineHeight: '1.5' } });
-      area.value = String(d?.config_content ?? cfg.config_content ?? d?.raw_config ?? '');
-      const szB = renderBadge('muted', `${fmtBytes(utf8ByteLen(area.value))} / 512 KB`);
-      area.addEventListener('input', () => { const b = utf8ByteLen(area.value); szB.textContent = `${fmtBytes(b)} / 512 KB`; szB.className = `badge badge-${b > 524288 ? 'danger' : 'muted'}`; });
-
-      const pre = h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, fmtLog(d) || '暂无日志。');
-      const logB = mkBtn('刷新日志', 'btn-sm', async (ev) => {
-        ev.preventDefault(); ev.stopPropagation(); logB.disabled = true;
-        try {
-          const lr = rp ? await ctx.api.get(`/api/system/app-config?app=${encodeURIComponent(c.id)}`) : await ctx.api.post('/api/system/app-config', { app: c.id, action: 'logs' });
-          pre.textContent = fmtLog(lr) || '暂无日志。';
-        } catch (e) { pre.textContent = `日志失败：${errMsg(e)}`; } finally { logB.disabled = false; }
-      });
-
-      const applyCore = async (payload, label, checkRun, btn) => {
+      const applyCore = async (pl, lbl, chkRun, btn) => {
         if (rp) return;
         if (btn) btn.disabled = true;
         clearEl(errHost);
         try {
-          const r = await ctx.api.post('/api/system/app-config', { app: c.id, ...payload }, LONG_OPTS);
-          if (r?.ok === false) throw new Error(r?.message || r?.error || `${label}失败`);
-          if (checkRun && r?.running === false) {
-            const msg = r?.message || `${c.title} 进程未存活（已撤回 TPROXY 防断网），请查看日志`;
-            ctx.store.toast(msg, 'danger'); await reload(); await paint(msg); return;
+          const r = await ctx.api.post(APP_API, { app: c.id, ...pl }, LONG_OPTS);
+          if (r?.ok === false) throw new Error(r?.message || r?.error || `${lbl}失败`);
+          if (chkRun && r?.running === false) {
+            const m = r?.message || `${c.t} 未存活（已撤回 TPROXY 防断网），请看日志`;
+            ctx.store.toast(m, 'danger'); await reload(); await paint(m); return;
           }
-          ctx.store.toast(r?.message || `${c.title} 已${label}`, 'ok'); await reload(); await paint();
-        } catch (e) { const msg = errMsg(e); ctx.store.toast(`${label}失败：${msg}`, 'danger'); errHost.appendChild(renderAlert('danger', `${label}失败`, msg)); if (btn) btn.disabled = false; }
+          ctx.store.toast(r?.message || `${c.t} 已${lbl}`, 'ok'); await reload(); await paint();
+        } catch (e) { const m = errMsg(e); ctx.store.toast(`${lbl}失败：${m}`, 'danger'); errHost.appendChild(renderAlert('danger', `${lbl}失败`, m)); if (btn) btn.disabled = false; }
       };
 
+      const guardIpsec = (fn) => (!ipsecOn ? fn() : confirmModal(ctx, {
+        title: '硬件 IPsec 互斥提醒', confirmLabel: '仍要启动', tone: 'primary',
+        message: '方案一硬件 IPsec 已开启，建议先关闭避免路由冲突。仍要启动吗？', onConfirm: fn,
+      }));
+
+      const subIn = mkInput({ class: 'input mono', type: 'url', disabled: rp, style: { flex: '1', minWidth: 0 }, placeholder: hasSub ? '已保存（留空刷新或粘贴覆盖）' : `粘贴${c.rec ? 'Clash YAML' : 'JSON'}订阅 (${P_HTTPS}...)` });
+      const subB = sBtn('立即拉取订阅', 'btn-sm btn-primary', async () => {
+        const u = subIn.value.trim();
+        if (u && !validSubUrl(u)) return warn(ctx, `须以 ${P_HTTP}/${P_HTTPS} 开头`, subIn);
+        if (!u && !hasSub) return warn(ctx, '请先粘贴订阅链接', subIn);
+        const o = subB.textContent; subB.textContent = '拉取中…';
+        await applyCore({ action: 'fetch_sub', ...(u ? { sub_url: u } : {}) }, '拉取订阅', false, subB);
+        subB.textContent = o;
+      }, rp);
+      const subBox = h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '8px', ...(c.rec || wantFocus ? { background: 'var(--hl)', borderColor: 'var(--hl-border)' } : {}) } },
+        spread(rowBox(8, h('strong', { style: { fontSize: '13.5px' } }, c.rec ? 'Clash 订阅导入' : '订阅导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
+        hasSub && subPrev ? muted(subPrev, true) : null,
+        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } }, subIn, subB),
+        muted(c.rec ? '拉取 Clash YAML（<=2 MiB，Token 脱敏），运行中自动重载。' : '拉取 JSON 订阅（<=2 MiB）或下方手填。')
+      );
+
+      const enSw = mkSwitch('开机自启动', '重启自动拉起', cfg.enabled ?? d?.enabled ?? false, null, rp);
+      const modeS = mkSelect(PROXY_MODES, String(cfg.mode || d?.mode || 'tproxy').toLowerCase(), { disabled: rp });
+      const tpIn = nIn(cfg.tproxy_port ?? d?.tproxy_port ?? c.dt, 1, 65535, String(c.dt), rp);
+      const wuIn = c.wu ? nIn(cfg.webui_port ?? d?.webui_port ?? c.dw, 0, 65535, '0 关闭', rp) : null;
+      const tpField = mkField('TPROXY 端口', tpIn, renderBadge('info', `self_mark: ${mark}`), `出站标记须设为 ${mark} (255)`);
+      const syncM = () => { tpField.style.display = modeS.value === 'tproxy' ? 'flex' : 'none'; };
+      modeS.addEventListener('change', syncM); syncM();
+
+      const area = h('textarea', { class: 'textarea mono', rows: 10, spellcheck: false, disabled: rp, placeholder: `完整 ${c.json ? 'JSON' : 'YAML'} 配置（<= 512 KiB，订阅 <= 2 MiB）`, style: { fontSize: '12px', lineHeight: '1.5' } });
+      area.value = String(d?.config_content ?? cfg.config_content ?? d?.raw_config ?? '');
+      let dirty = false;
+      const szB = renderBadge('muted', `${fmtBytes(utf8ByteLen(area.value))} / 512 KB`);
+      area.addEventListener('input', () => { dirty = true; const b = utf8ByteLen(area.value); szB.textContent = `${fmtBytes(b)} / 512 KB`; szB.className = `badge badge-${b > 524288 ? 'danger' : 'muted'}`; });
+
+      const pre = h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, fmtLog(d) || '暂无日志。');
+      const logB = mkBtn('刷新日志', 'btn-sm', async (ev) => {
+        ev.preventDefault(); ev.stopPropagation(); logB.disabled = true;
+        try { pre.textContent = fmtLog(rp ? await ctx.api.get(`${APP_API}?app=${encodeURIComponent(c.id)}`) : await ctx.api.post(APP_API, { app: c.id, action: 'logs' })) || '暂无日志。'; }
+        catch (e) { pre.textContent = `日志失败：${errMsg(e)}`; } finally { logB.disabled = false; }
+      });
+
       const doSave = (restart, btn) => {
-        const tp = Number(tpIn.value || c.defTproxy);
+        const tp = Number(tpIn.value || c.dt);
         if (modeS.value === 'tproxy' && !intRange(tp, 1, 65535)) return warn(ctx, 'TPROXY 端口须为 1–65535', tpIn);
-        const wp = c.hasWebui && wuIn.value.trim() ? Number(wuIn.value) : 0;
-        if (c.hasWebui && !intRange(wp, 0, 65535)) return warn(ctx, 'WebUI 端口须为 0–65535', wuIn);
-        if (utf8ByteLen(area.value) > 524288) return warn(ctx, '配置超过 512 KiB 上限');
-        if ((restart || enSw.chk.checked) && !area.value.trim()) return warn(ctx, '请先填入配置内容', area);
-        if (c.json && area.value.trim()) {
-          try { const v = JSON.parse(area.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; } catch { return warn(ctx, 'JSON 须为合法对象 { ... }', area); }
+        const wp = c.wu && wuIn.value.trim() ? Number(wuIn.value) : 0;
+        if (c.wu && !intRange(wp, 0, 65535)) return warn(ctx, 'WebUI 端口须为 0–65535', wuIn);
+        const sendCfg = dirty || utf8ByteLen(area.value) <= 524288;
+        if (sendCfg && utf8ByteLen(area.value) > 524288) return warn(ctx, '配置超过 512 KiB 上限');
+        if ((restart || enSw.chk.checked) && !area.value.trim()) return warn(ctx, '请先导入订阅或填入配置', area);
+        if (sendCfg && c.json && area.value.trim()) {
+          try { const v = JSON.parse(area.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; } catch { return warn(ctx, 'JSON 须为合法对象', area); }
         }
-        return applyCore({ action: 'save', enabled: enSw.chk.checked, mode: modeS.value, tproxy_port: tp, webui_port: wp, config_content: area.value, restart }, restart ? '保存并应用' : '保存', restart, btn);
+        const go = () => applyCore({ action: 'save', enabled: enSw.chk.checked, mode: modeS.value, tproxy_port: tp, webui_port: wp, restart, ...(sendCfg ? { config_content: area.value } : {}) }, restart ? '保存并应用' : '保存', restart, btn);
+        return restart ? guardIpsec(go) : go();
       };
 
       const cfgP = d?.config_path || c.cfg;
-      const webH = run && c.hasWebui && Number(d?.webui_port || 0) > 0 ? uiUrl(d.webui_port, d.webui_path || '/ui') : '';
+      const webH = run && c.wu && Number(d?.webui_port || 0) > 0 ? uiUrl(d.webui_port, d.webui_path || '/ui') : '';
       const ctls = !run
-        ? [sBtn('启动核心', 'btn-sm btn-primary', (e) => applyCore({ action: 'start' }, '启动', true, e?.currentTarget), rp)]
-        : [sBtn('重启', 'btn-sm', (e) => applyCore({ action: 'restart' }, '重启', true, e?.currentTarget), rp), sBtn('停止', 'btn-sm btn-danger', (e) => applyCore({ action: 'stop' }, '停止', false, e?.currentTarget), rp)];
+        ? [sBtn('启动核心', 'btn-sm btn-primary', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'start' }, '启动', true, b)); }, rp)]
+        : [sBtn('重启', 'btn-sm', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'restart' }, '重启', true, b)); }, rp), sBtn('停止', 'btn-sm btn-danger', (e) => applyCore({ action: 'stop' }, '停止', false, e?.currentTarget), rp)];
       if (webH) ctls.push(extA(webH, '打开面板'));
 
       const s1 = sBtn('保存配置', '', () => doSave(false, s1), rp);
@@ -403,22 +438,23 @@ async function openProxyDrawer(ctx, c, reload) {
       body.appendChild(stk(
         errHost,
         h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, renderBadge(run ? 'ok' : 'muted', rowBox(5, statusDot(run ? 'ok' : 'muted'), run ? (d?.pid ? `运行中 · PID ${d.pid}` : '运行中') : '已停止')), muted(cfgP, true)), rowBox(6, ...ctls)),
-        enSw.row,
-        fgrid(mkField('代理模式', modeS), c.hasWebui ? mkField('WebUI 端口', wuIn, null, '0 关闭') : null),
-        tpField,
-        mkField(`配置 (${cfgP})`, area, szB),
+        subBox, enSw.row,
+        fgrid(mkField('代理模式', modeS), c.wu ? mkField('WebUI 端口', wuIn, null, '0 关闭') : null),
+        tpField, mkField(`配置 (${cfgP})`, area, szB),
         h('div', { class: 'row', style: ROW_END }, s1, s2),
         detailsBox(h('span', { class: 'spread', style: { width: '100%' } }, '最近日志（60 行）', logB), pre, Boolean(errBanner))
       ));
+      if (wantFocus) setTimeout(() => subIn.focus?.(), 30);
     } catch (e) { clearEl(body); body.appendChild(renderAlert('danger', '读取配置失败', errMsg(e))); }
   };
-  await paint();
+  await paint(null, focusSub);
 }
 
-function buildEnginesCard(ctx, apps, reload) {
+function buildEnginesCard(ctx, apps, reload, ipsecOn = false) {
   const rp = isReplay(ctx);
   const map = new Map((apps || []).map((a) => [a.id, a]));
   const running = PROXY_CORES.find((c) => { const a = map.get(c.id); return a?.installed && a?.running; });
+  const guide = h('div', { class: 'row', style: { ...SOFT_BOX, gap: '8px', flexWrap: 'wrap' } }, renderBadge('info', '① 一键安装内核'), muted('→'), renderBadge('info', '② 粘贴机场订阅链接 / 配置文件'), muted('→'), renderBadge('ok', '③ 选择模式并开启透明代理'));
 
   const cards = PROXY_CORES.map((c) => {
     const a = map.get(c.id) || {};
@@ -426,34 +462,68 @@ function buildEnginesCard(ctx, apps, reload) {
     const run = inst && Boolean(a.running);
     const mode = String(a.mode || 'tproxy').toLowerCase();
     const wp = Number(a.webui_port || 0);
-    const href = run && c.hasWebui && wp > 0 ? uiUrl(wp, a.webui_path || '/ui') : '';
+    const href = run && c.wu && wp > 0 ? uiUrl(wp, a.webui_path || '/ui') : '';
     const acts = !inst
-      ? [c.official ? (() => { const ib = sBtn('安装', 'btn-sm btn-primary', () => installPkg(ctx, c.id, ib, c.title, reload), rp); return ib; })() : mkBtn('手动部署', 'btn-sm', () => openMihomoModal(ctx))]
-      : [mkBtn('配置与启停', run ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload)), href ? extA(href, '打开面板', 'btn btn-sm btn-ghost') : null].filter(Boolean);
-    const meta = [mode.toUpperCase(), mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.defTproxy)}` : '', mode === 'tproxy' ? `self_mark ${a.self_mark || '0xff'}` : '', c.hasWebui && wp > 0 ? `UI :${wp}` : ''].filter(Boolean).join(' · ');
-    return h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '10px', justifyContent: 'space-between', borderColor: run ? 'var(--mint-border)' : 'var(--line)' } },
-      h('div', { class: 'stack', style: { gap: '6px' } }, spread(h('strong', { style: { fontSize: '15px' } }, c.title), renderBadge(!inst ? 'muted' : run ? 'ok' : 'info', !inst ? '未安装' : run ? '运行中' : '已安装')), muted(c.sub), h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--sub)' } }, inst ? meta : c.cfg)),
+      ? (c.off ? [(() => { const b = sBtn('一键安装', 'btn-sm btn-primary', () => installPkg(ctx, c.id, b, c.t, reload), rp); return b; })()]
+        : [(() => { const b = sBtn('一键安装 Mihomo', 'btn-sm btn-primary', () => installMihomo(ctx, b, reload), rp); return b; })(), mkBtn('手动上传', 'btn-sm btn-ghost', () => openMihomoModal(ctx))])
+      : [c.rec ? mkBtn('导入订阅', 'btn-sm btn-primary', () => openProxyDrawer(ctx, c, reload, ipsecOn, true)) : null, mkBtn('配置与启停', run && !c.rec ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false)), href ? extA(href, '打开面板', 'btn btn-sm btn-ghost') : null].filter(Boolean);
+    const meta = [mode.toUpperCase(), mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : '', mode === 'tproxy' ? `self_mark ${a.self_mark || '0xff'}` : '', c.wu && wp > 0 ? `UI :${wp}` : ''].filter(Boolean).join(' · ');
+    const subInfo = inst && a.has_sub_url ? `订阅：${a.sub_url_preview || a.sub_url_host}${a.sub_updated_at ? ` · ${fmtTs(a.sub_updated_at)}` : ''}` : '';
+    return h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '10px', justifyContent: 'space-between', borderColor: run ? 'var(--mint-border)' : c.rec ? 'var(--blue-line)' : 'var(--line)' } },
+      h('div', { class: 'stack', style: { gap: '6px' } },
+        spread(rowBox(6, h('strong', { style: { fontSize: '15px' } }, c.t), c.rec ? renderBadge('info', '推荐') : null), renderBadge(!inst ? 'muted' : run ? 'ok' : 'info', !inst ? '未安装' : run ? '运行中' : '已安装')),
+        muted(c.sub),
+        h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--sub)' } }, inst ? meta : c.cfg),
+        subInfo ? h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--green)' } }, subInfo) : null
+      ),
       rowBox(8, ...acts)
     );
   });
 
   return renderCard(
-    mkHead(headB('透明代理内核', running ? 'ok' : 'muted', running ? `${running.title} 运行中` : '未启用')),
-    stk(renderAlert('info', '单活互斥', '仅启用一个透明代理内核；TPROXY 模式须配置端口与 self_mark: 0xff。'), h('div', { style: ENGINE_GRID }, ...cards))
+    mkHead(headB('机场订阅代理内核', running ? 'ok' : 'muted', running ? `${running.t} 运行中` : '未启用')),
+    stk(guide, ipsecOn ? renderAlert('warn', '硬件 IPsec 运行中', '与透明代理互斥，建议先切回方案一关闭 IPsec。') : null, h('div', { style: ENGINE_GRID }, ...cards))
   );
 }
 
 export async function renderGlobalProxyView(ctx) {
+  let tab = null;
   const { host, refresh } = createRevMount(async (reload) => {
-    const [gwRes, appRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}ipsec-gw`), ctx.api.get('/api/system/app-config?app=all')]);
+    const [gwRes, appRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}ipsec-gw`), ctx.api.get(`${APP_API}?app=all`)]);
     const apps = appRes.status === 'fulfilled' && Array.isArray(appRes.value?.apps) ? appRes.value.apps : [];
-    const activeTp = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && String(a.mode || 'tproxy').toLowerCase() === 'tproxy');
+    const gw = gwRes.status === 'fulfilled' ? (gwRes.value || {}) : {};
     const gwOk = gwRes.status === 'fulfilled';
-    const gwNode = gwOk ? renderIpsecGwSection(ctx, gwRes.value || {}, reload, activeTp ? activeTp.id : '') : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
-    const engNode = appRes.status === 'rejected' ? renderLoadError('透明代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload);
-    const aLbl = gwOk && gwRes.value?.enabled ? (gwRes.value.tunnel_up ? '硬件 IPsec 网关运行中' : '硬件 IPsec 待建连') : activeTp ? `${activeTp.id} 透明代理运行中` : '当前直连（未开启代理）';
-    const aTone = gwOk && gwRes.value?.enabled ? (gwRes.value.tunnel_up ? 'ok' : 'warn') : activeTp ? 'ok' : 'muted';
-    return stk(h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, statusDot(aTone), h('strong', { style: { fontSize: '13.5px' } }, aLbl)), muted('硬件 IPsec 与透明代理内核二选一')), gwNode, engNode);
+    const ipsecEn = gwOk && Boolean(gw.enabled);
+    const ipsecUp = Boolean(gw.installed) && ipsecEn && Boolean(gw.tunnel_up);
+    const hwOn = ipsecUp && Boolean(gw.hw_enabled) && Number(gw.hw_packets || 0) > 0;
+    const anyRun = PROXY_CORES.find((c) => { const a = apps.find((x) => x.id === c.id); return a?.installed && a?.running; });
+    const activeTp = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && String(a.mode || 'tproxy').toLowerCase() === 'tproxy');
+    if (tab === null) tab = ipsecEn ? 'ipsec' : anyRun ? 'proxy' : 'ipsec';
+
+    const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeTp ? activeTp.id : '') : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
+    const engNode = appRes.status === 'rejected' ? renderLoadError('机场订阅代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn);
+    const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬解'] : ipsecUp ? ['ok', '运行中'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
+    const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : ['muted', '未启用'];
+
+    const panel = h('div');
+    const btns = [];
+    const sync = () => {
+      for (const b of btns) Object.assign(b.el.style, { background: b.id === tab ? 'var(--hl)' : 'var(--paper)', borderColor: b.id === tab ? 'var(--blue)' : 'var(--border)', boxShadow: b.id === tab ? 'var(--ring)' : 'var(--shadow)' });
+      clearEl(panel); panel.appendChild(tab === 'proxy' ? engNode : gwNode);
+    };
+    const mkScen = (id, title, [t, l], desc) => {
+      const el = h('button', { type: 'button', style: { ...SOFT_BOX, borderWidth: '1.5px', textAlign: 'left', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '6px' }, onClick: () => { if (tab !== id) { tab = id; sync(); } } },
+        spread(h('strong', { style: { fontSize: '14px', color: 'var(--ink)' } }, title), renderBadge(t, rowBox(5, statusDot(t), l))),
+        muted(desc)
+      );
+      btns.push({ id, el }); return el;
+    };
+    const sw = h('div', { style: ENGINE_GRID },
+      mkScen('ipsec', '方案一 · 自建 VPS 专线（硬件加速 IPsec）', ipB, '对接自建海外 IPsec VPS · 中兴 BTTL 芯片硬解 AES-GCM，低延迟零 CPU 占用，不支持 Clash 订阅'),
+      mkScen('proxy', '方案二 · 机场订阅代理（Mihomo / Sing-box / Xray）', pxB, '对接第三方机场 Clash / VLESS / Reality 订阅 · 与硬件 IPsec 二选一互斥')
+    );
+    sync();
+    return stk(sw, panel);
   });
   await refresh();
   return host;

@@ -5,6 +5,12 @@
  * optical GPIO routing are provisional until checked in RAM on this board.
  */
 #define G100_NO_TCF
+/*
+ * Do not inherit the G100S-17N3 FTTR enablement: VID 11 uses a different
+ * (GN28L96) optical assembly and its downstream BOSA/reset routing has not
+ * been verified. Keep the previous board behavior until checked in RAM.
+ */
+#define G100_NO_FTTR
 #include "zx279133-zte-g100s-17n3.dts"
 
 / {

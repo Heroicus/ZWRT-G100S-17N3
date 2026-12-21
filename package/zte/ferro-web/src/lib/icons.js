@@ -243,10 +243,13 @@ export function renderGatewayHeroSvg({ ponUp, wifi7Active, ports, model } = {}) 
     c(x, y, 1.6, lit ? f : '#525961');
     label(x, y + 6.5, t, 3.8);
   }
-  r(67, 118, 14, 10, .5, '#009e68');
-  r(69, 120, 10, 6, 0, black);
-  c(74, 123, 1.5, steel);
+  for (const y of [116, 124]) {
+    r(67, y, 14, 7, .5, y === 116 ? '#009e68' : B);
+    r(69, y + 1, 10, 5, 0, black);
+    c(74, y + 3.5, 1.5, steel);
+  }
   label(74, 115, 'XG-PON', 3.8);
+  label(74, 135, 'FTTR');
   r(84, 116, 21, 14, 0, '#404950 #11151b #676d72');
   r(86, 118, 17, 9, 0, black);
   p('M86 118H103L101 120H88Z', '#525961');

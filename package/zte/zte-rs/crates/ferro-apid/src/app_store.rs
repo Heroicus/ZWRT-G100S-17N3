@@ -19,15 +19,15 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::net::IpAddr;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{kill as libc_kill, SIGTERM};
@@ -38,6 +38,14 @@ use crate::snapshot::BoardCapabilities;
 
 const MAX_LOG_LINES: usize = 60;
 const MAX_PROXY_CONFIG_BYTES: usize = 512 * 1024;
+const MAX_SUB_URL_LEN: usize = 1024;
+const MAX_SUB_CONFIG_BYTES: usize = 2 * 1024 * 1024;
+const MIN_TMP_FREE_BYTES_MIHOMO: u64 = 24 * 1024 * 1024;
+const MAX_MIHOMO_GZ_BYTES: usize = 25 * 1024 * 1024;
+const MAX_MIHOMO_BIN_BYTES: usize = 64 * 1024 * 1024;
+const MIHOMO_MIRROR_PREFIX: &str = "https://ota.heroicus.cn/";
+const MIHOMO_RELEASE_BASE: &str = "https://github.com/MetaCubeX/mihomo/releases";
+const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 const MAX_DEDICATED_LOG_BYTES: u64 = 256 * 1024;
 const MAX_FRPC_PROXIES: usize = 128;
 const MAX_ZEROTIER_NETS: usize = 32;
@@ -994,10 +1002,31 @@ pub fn sanitize_app_log_line(line: &str, secrets: &[&str]) -> String {
             "password=",
             "secret=",
             "uuid=",
+            "sub_url=",
         ] {
             if lower.starts_with(prefix) {
                 redacted = Some(format!("{}[REDACTED]", &tok[..prefix.len()]));
                 break;
+            }
+        }
+        if redacted.is_none()
+            && (lower.starts_with("http://") || lower.starts_with("https://"))
+            && tok.contains('?')
+            && [
+                "token=",
+                "secret=",
+                "key=",
+                "auth=",
+                "password=",
+                "uuid=",
+                "sub=",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+        {
+            let preview = redact_sub_url(tok);
+            if !preview.is_empty() {
+                redacted = Some(preview);
             }
         }
         out_tokens.push(redacted.unwrap_or_else(|| tok.to_string()));
@@ -1869,6 +1898,950 @@ struct ProxyEngineMeta {
     mode: String,
     webui_port: u16,
     tproxy_port: u16,
+    sub_url: String,
+    sub_updated_at: u64,
+}
+
+fn unix_now_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_forbidden_ipv4_inner(ip: Ipv4Addr, allow_fakeip: bool) -> bool {
+    let o = ip.octets();
+    o[0] == 0 // 0.0.0.0/8 unspecified
+        || o[0] == 10 // 10.0.0.0/8 RFC1918
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+        || o[0] == 127 // 127.0.0.0/8 loopback
+        || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16 link-local / cloud metadata
+        || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12 RFC1918
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16 RFC1918
+        || (!allow_fakeip && o[0] == 198 && (18..=19).contains(&o[1])) // 198.18.0.0/15 fake-ip / benchmarking
+        || o[0] >= 224 // multicast & reserved / broadcast
+}
+
+fn is_forbidden_ipv6_inner(ip: Ipv6Addr, allow_fakeip: bool) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4_inner(v4, allow_fakeip);
+    }
+    let s = ip.segments();
+    (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (s[0] & 0xff00) == 0xff00 // ff00::/8 multicast
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4_inner(v4, false),
+        IpAddr::V6(v6) => is_forbidden_ipv6_inner(v6, false),
+    }
+}
+
+fn is_forbidden_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4_inner(v4, true),
+        IpAddr::V6(v6) => is_forbidden_ipv6_inner(v6, true),
+    }
+}
+
+fn split_url_scheme_authority(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        ("https", &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        ("http", &url[7..])
+    } else {
+        return None;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, tail))
+}
+
+fn parse_authority_host_port(authority: &str) -> Result<(String, Option<u16>), String> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("订阅地址不支持包含认证信息 (@) 或空主机".to_string());
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err("订阅地址 IPv6 主机格式无效".to_string());
+        };
+        let host_raw = &after_open[..close_idx];
+        let port_part = &after_open[close_idx + 1..];
+        let port = if port_part.is_empty() {
+            None
+        } else if let Some(ps) = port_part.strip_prefix(':') {
+            let p = ps
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "订阅地址端口无效 (须为 1–65535)".to_string())?;
+            Some(p)
+        } else {
+            return Err("订阅地址 IPv6 端口格式无效".to_string());
+        };
+        let ip = host_raw
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "订阅地址 IPv6 格式无效".to_string())?;
+        if is_forbidden_ip(IpAddr::V6(ip)) {
+            return Err("订阅地址不允许指向回环、内网或链路本地地址".to_string());
+        }
+        return Ok((format!("[{host_raw}]"), port));
+    }
+
+    let (host_raw, port) = match authority.split_once(':') {
+        Some((h, ps)) => {
+            if ps.contains(':') {
+                return Err("订阅地址主机/端口格式无效".to_string());
+            }
+            let p = ps
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "订阅地址端口无效 (须为 1–65535)".to_string())?;
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    let host_norm = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_norm.is_empty() || host_norm.len() > 253 {
+        return Err("订阅地址主机名无效".to_string());
+    }
+    if let Ok(v4) = host_norm.parse::<Ipv4Addr>() {
+        if is_forbidden_ip(IpAddr::V4(v4)) {
+            return Err("订阅地址不允许指向回环、内网或链路本地地址".to_string());
+        }
+        return Ok((host_norm, port));
+    }
+    // Reject non-canonical numeric/octal/hex IPv4 forms (e.g. 127.1, 0177.0.0.1, 0x7f000001, 2130706433).
+    let labels: Vec<&str> = host_norm.split('.').collect();
+    let all_numeric_like = labels.iter().all(|lbl| {
+        !lbl.is_empty()
+            && (lbl.bytes().all(|b| b.is_ascii_digit())
+                || (lbl.len() > 2
+                    && lbl.starts_with("0x")
+                    && lbl[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+    });
+    if all_numeric_like {
+        return Err("订阅地址包含非法数字/八进制/十六进制 IP 写法".to_string());
+    }
+    if host_norm == "localhost"
+        || host_norm.ends_with(".localhost")
+        || host_norm.ends_with(".local")
+        || host_norm.ends_with(".internal")
+        || host_norm.ends_with(".lan")
+        || host_norm.ends_with(".home.arpa")
+        || !host_norm.contains('.')
+    {
+        return Err("订阅地址不允许指向本地或内网域名".to_string());
+    }
+    for lbl in &labels {
+        if lbl.is_empty()
+            || lbl.len() > 63
+            || lbl.starts_with('-')
+            || lbl.ends_with('-')
+            || !lbl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("订阅地址域名包含非法字符".to_string());
+        }
+    }
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("订阅地址顶级域名无效".to_string());
+    }
+    Ok((host_norm, port))
+}
+
+fn validate_sub_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_SUB_URL_LEN {
+        return Err("订阅链接不能为空且长度不可超过 1024 字符".to_string());
+    }
+    if raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err("订阅链接不可包含空格、换行、控制字符或非 ASCII 字符".to_string());
+    }
+    if raw.bytes().any(|b| {
+        matches!(
+            b,
+            b'\'' | b'"' | b'`' | b'$' | b';' | b'|' | b'\\' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'*' | b'^' | b'!'
+        )
+    }) {
+        return Err("订阅链接包含不允许的特殊字符".to_string());
+    }
+    let (_, authority, tail) = split_url_scheme_authority(raw)
+        .ok_or_else(|| "订阅链接仅支持 http:// 或 https:// 协议".to_string())?;
+    let _ = parse_authority_host_port(authority)?;
+    if tail.bytes().any(|b| matches!(b, b'[' | b']')) {
+        return Err("订阅链接路径包含非法括号字符".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+fn extract_sub_url_host(url: &str) -> String {
+    let Some((_, authority, _)) = split_url_scheme_authority(url) else {
+        return String::new();
+    };
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(after_open) = host_part.strip_prefix('[') {
+        if let Some(close_idx) = after_open.find(']') {
+            return format!("[{}]", &after_open[..close_idx]);
+        }
+        return String::new();
+    }
+    host_part
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn redact_sub_url(url: &str) -> String {
+    let Some((scheme, authority, _)) = split_url_scheme_authority(url) else {
+        return String::new();
+    };
+    let clean_auth = authority.rsplit('@').next().unwrap_or(authority);
+    if clean_auth.is_empty() {
+        return String::new();
+    }
+    format!("{scheme}://{clean_auth}/***")
+}
+
+fn proxy_log_secrets(meta: &ProxyEngineMeta) -> Vec<String> {
+    let mut out = Vec::new();
+    if meta.sub_url.is_empty() {
+        return out;
+    }
+    out.push(meta.sub_url.clone());
+    if let Some((_, _, tail)) = split_url_scheme_authority(&meta.sub_url) {
+        let without_frag = tail.split('#').next().unwrap_or(tail);
+        if let Some((path_part, query_part)) = without_frag.split_once('?') {
+            if query_part.len() >= 6 {
+                out.push(query_part.to_string());
+            }
+            for pair in query_part.split('&') {
+                if let Some((_, val)) = pair.split_once('=') {
+                    if val.len() >= 6 {
+                        out.push(val.to_string());
+                    }
+                }
+            }
+            for seg in path_part.split('/') {
+                if seg.len() >= 12 {
+                    out.push(seg.to_string());
+                }
+            }
+        } else {
+            for seg in without_frag.split('/') {
+                if seg.len() >= 12 {
+                    out.push(seg.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_sub_payload(app: &str, payload: &str) -> Result<(), String> {
+    if payload.len() > MAX_SUB_CONFIG_BYTES {
+        return Err("订阅配置超过 2 MiB 上限".to_string());
+    }
+    if payload.bytes().any(|b| b == 0) {
+        return Err("订阅返回包含非法二进制字节 (NUL)".to_string());
+    }
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err("订阅返回内容为空".to_string());
+    }
+    if matches!(app, "sing-box" | "xray-core") {
+        if !matches!(JsonParser::parse(trimmed), Some(JVal::Obj(_))) {
+            return Err("订阅返回内容不是合法 JSON 对象（请确认订阅格式匹配该核心）".to_string());
+        }
+        return Ok(());
+    }
+    let head = trimmed.chars().take(256).collect::<String>().to_ascii_lowercase();
+    if head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.contains("<head>")
+        || head.contains("<body")
+    {
+        return Err(
+            "订阅返回的是 HTML 页面而非 Clash YAML（请检查订阅链接是否有效或已过期）".to_string(),
+        );
+    }
+    let has_yaml_kv = trimmed.lines().any(|line| {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            return false;
+        }
+        let Some((k, _)) = l.split_once(':') else {
+            return false;
+        };
+        let key = k.trim().trim_start_matches('-').trim();
+        !key.is_empty()
+            && !key.eq_ignore_ascii_case("http")
+            && !key.eq_ignore_ascii_case("https")
+            && !key.eq_ignore_ascii_case("vmess")
+            && !key.eq_ignore_ascii_case("vless")
+            && !key.eq_ignore_ascii_case("ss")
+            && !key.eq_ignore_ascii_case("ssr")
+            && !key.eq_ignore_ascii_case("trojan")
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'"' | b'\''))
+    });
+    if !has_yaml_kv {
+        return Err(
+            "订阅返回内容不是 Clash YAML 配置（疑似 Base64 节点列表，请复制 Clash/Mihomo 专用订阅链接）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn verify_elf64_aarch64(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 20 {
+        return Err("二进制文件头过短，不是有效的 ELF 文件".to_string());
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err("校验失败：下载内容不是 ELF 可执行文件".to_string());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("校验失败：非 ELF64 小端格式二进制".to_string());
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_machine != 183 {
+        return Err(format!(
+            "校验失败：非 ARM64 (aarch64) 架构（e_machine={e_machine}，期望 183）"
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    tag.starts_with('v')
+        && tag.len() >= 2
+        && tag.len() <= 32
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn parse_mihomo_release_json(json_str: &str) -> Option<(String, Vec<String>)> {
+    let root = JsonParser::parse(json_str)?;
+    let tag = root.get("tag_name").and_then(|v| v.as_str())?.trim();
+    if !is_valid_release_tag(tag) {
+        return None;
+    }
+    let assets = root.get("assets").and_then(|v| v.as_arr())?;
+    let mut compat_url: Option<String> = None;
+    let mut std_url: Option<String> = None;
+    let mut fallback_url: Option<String> = None;
+    for a in assets {
+        let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !url.starts_with("https://github.com/MetaCubeX/mihomo/releases/download/")
+            || validate_sub_url(url).is_err()
+        {
+            continue;
+        }
+        if !name.ends_with(".gz")
+            || !name.starts_with("mihomo-linux-arm64")
+            || name.contains("cgo")
+            || name.contains("go120")
+            || name.contains("go122")
+        {
+            continue;
+        }
+        if name.starts_with("mihomo-linux-arm64-compatible-v") && compat_url.is_none() {
+            compat_url = Some(url.to_string());
+        } else if name.starts_with("mihomo-linux-arm64-v") && std_url.is_none() {
+            std_url = Some(url.to_string());
+        } else if fallback_url.is_none() {
+            fallback_url = Some(url.to_string());
+        }
+    }
+    let mut urls = Vec::new();
+    for u in [compat_url, std_url, fallback_url].into_iter().flatten() {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    if urls.is_empty() {
+        return None;
+    }
+    Some((tag.to_string(), urls))
+}
+
+struct TempPathGuard(PathBuf);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn curl_bin() -> &'static str {
+    if Path::new("/usr/bin/curl").exists() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    }
+}
+
+fn run_curl_bounded_bytes(
+    args: &[&str],
+    max_bytes: usize,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(curl_bin())
+        .args(args)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法启动 curl（{label}）: {e}"))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("无法读取 curl 输出（{label}）"))?;
+    let cap = max_bytes.saturating_add(1);
+    let reader = thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut buf = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > cap {
+                        return Err("超出允许的大小上限".to_string());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => return Err(format!("读取失败: {e}")),
+            }
+        }
+        Ok(buf)
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 curl 失败（{label}）: {e}"));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("回收 curl 进程失败（{label}）: {e}"))?;
+    let data = reader
+        .join()
+        .map_err(|_| format!("读取 curl 输出线程异常（{label}）"))??;
+    if timed_out {
+        return Err(format!("下载超时（{label}），请检查网络或代理连通性"));
+    }
+    if data.len() > max_bytes {
+        return Err(format!(
+            "响应体超过 {} KiB 上限（{label}）",
+            max_bytes / 1024
+        ));
+    }
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        return Err(format!(
+            "下载失败（curl 退出码 {code}，目标: {label}），请检查地址或外网连通性"
+        ));
+    }
+    Ok(data)
+}
+
+fn run_curl_to_file_bounded(
+    args: &[&str],
+    dest: &Path,
+    max_bytes: usize,
+    timeout_ms: u64,
+    label: &str,
+) -> Result<usize, String> {
+    let mut child = Command::new(curl_bin())
+        .args(args)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法启动 curl（{label}）: {e}"))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("无法读取 curl 输出（{label}）"))?;
+    let dest_owned = dest.to_path_buf();
+    let writer = thread::spawn(move || -> Result<usize, String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dest_owned)
+            .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+        let mut total: usize = 0;
+        let mut chunk = [0u8; 16384];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if total > max_bytes {
+                        return Err("下载文件超过大小上限".to_string());
+                    }
+                    f.write_all(&chunk[..n])
+                        .map_err(|e| format!("写入临时下载文件失败: {e}"))?;
+                }
+                Err(e) => return Err(format!("读取下载流失败: {e}")),
+            }
+        }
+        f.sync_all()
+            .map_err(|e| format!("刷新临时下载文件失败: {e}"))?;
+        Ok(total)
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待下载进程失败（{label}）: {e}"));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("回收 curl 失败（{label}）: {e}"))?;
+    let total = writer
+        .join()
+        .map_err(|_| format!("写入下载流线程异常（{label}）"))??;
+    if timed_out {
+        return Err(format!("下载超时（{label}）"));
+    }
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
+        return Err(format!("下载失败（curl 退出码 {code}，目标: {label}）"));
+    }
+    Ok(total)
+}
+
+fn gunzip_file_bounded(
+    src_gz: &Path,
+    dst_bin: &Path,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Result<usize, String> {
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(src_gz)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法启动 gzip 解压: {e}"))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 gzip 解压输出".to_string())?;
+    let dst_owned = dst_bin.to_path_buf();
+    let writer = thread::spawn(move || -> Result<usize, String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dst_owned)
+            .map_err(|e| format!("创建解压文件失败: {e}"))?;
+        let mut total: usize = 0;
+        let mut chunk = [0u8; 16384];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if total > max_bytes {
+                        return Err("解压后的二进制超过 64 MiB 安全上限".to_string());
+                    }
+                    f.write_all(&chunk[..n])
+                        .map_err(|e| format!("写入解压文件失败: {e}"))?;
+                }
+                Err(e) => return Err(format!("读取解压流失败: {e}")),
+            }
+        }
+        f.sync_all()
+            .map_err(|e| format!("同步解压文件失败: {e}"))?;
+        Ok(total)
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 gzip 解压失败: {e}"));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("回收 gzip 进程失败: {e}"))?;
+    let total = writer
+        .join()
+        .map_err(|_| "解压线程异常".to_string())??;
+    if timed_out {
+        return Err("gzip 解压超时".to_string());
+    }
+    if !status.success() {
+        return Err("gzip 解压失败，下载包可能不完整或已损坏".to_string());
+    }
+    Ok(total)
+}
+
+fn fetch_sub_live(app: &str, url: &str) -> Result<String, String> {
+    let (_, authority, _) = split_url_scheme_authority(url)
+        .ok_or_else(|| "订阅链接协议无效".to_string())?;
+    let (host, port_opt) = parse_authority_host_port(authority)?;
+    let default_port = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        443
+    } else {
+        80
+    };
+    let lookup_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(addrs) = (lookup_host, port_opt.unwrap_or(default_port)).to_socket_addrs() {
+        for sa in addrs {
+            if is_forbidden_dns_ip(sa.ip()) {
+                return Err("订阅域名解析到回环或内网地址，已阻止拉取".to_string());
+            }
+        }
+    }
+    let preview = redact_sub_url(url);
+    let bytes = run_curl_bounded_bytes(
+        &[
+            "--disable",
+            "-fsSL",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "5",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            "2097152",
+            "-A",
+            "clash-verge/v2.0.0",
+            "--",
+            url,
+        ],
+        MAX_SUB_CONFIG_BYTES,
+        35_000,
+        &preview,
+    )?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "订阅返回内容不是合法 UTF-8 文本".to_string())?;
+    validate_sub_payload(app, &text)?;
+    Ok(text)
+}
+
+fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
+    let _ctl_guard = lock_proxy_ctl();
+    if let Some(avail) = crate::live_hw::fs_avail_bytes(Path::new("/tmp")) {
+        if avail < MIN_TMP_FREE_BYTES_MIHOMO {
+            return Err(format!(
+                "临时目录 /tmp 可用空间不足 24 MiB（当前仅剩 {} MiB），无法下载解压 Mihomo",
+                avail / (1024 * 1024)
+            ));
+        }
+    }
+
+    let mut tag_resolved = String::new();
+    let mut direct_asset_urls: Vec<String> = Vec::new();
+
+    if let Some(req_tag) = requested_tag {
+        tag_resolved = req_tag.to_string();
+        direct_asset_urls.push(format!(
+            "{MIHOMO_RELEASE_BASE}/download/{req_tag}/mihomo-linux-arm64-compatible-{req_tag}.gz"
+        ));
+        direct_asset_urls.push(format!(
+            "{MIHOMO_RELEASE_BASE}/download/{req_tag}/mihomo-linux-arm64-{req_tag}.gz"
+        ));
+    } else {
+        // 1. Fast path: fetch tiny `version.txt` via OTA mirror then direct GitHub (no API rate limit).
+        let ver_direct = format!("{MIHOMO_RELEASE_BASE}/latest/download/version.txt");
+        let ver_mirror = format!("{MIHOMO_MIRROR_PREFIX}{ver_direct}");
+        for vurl in [ver_mirror.as_str(), ver_direct.as_str()] {
+            if let Ok(bytes) = run_curl_bounded_bytes(
+                &[
+                    "--disable",
+                    "-fsSL",
+                    "--globoff",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-redirs",
+                    "5",
+                    "--connect-timeout",
+                    "8",
+                    "--max-time",
+                    "15",
+                    "--max-filesize",
+                    "256",
+                    "-A",
+                    "FerroOS-AppStore/4.2",
+                    "--",
+                    vurl,
+                ],
+                256,
+                18_000,
+                "mihomo-version",
+            ) {
+                if let Ok(s) = std::str::from_utf8(&bytes) {
+                    let cand = s.trim();
+                    if is_valid_release_tag(cand) {
+                        tag_resolved = cand.to_string();
+                        direct_asset_urls.push(format!(
+                            "{MIHOMO_RELEASE_BASE}/download/{cand}/mihomo-linux-arm64-compatible-{cand}.gz"
+                        ));
+                        direct_asset_urls.push(format!(
+                            "{MIHOMO_RELEASE_BASE}/download/{cand}/mihomo-linux-arm64-{cand}.gz"
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: GitHub Releases latest API JSON lookup.
+        if direct_asset_urls.is_empty() {
+            let api_mirror = format!("{MIHOMO_MIRROR_PREFIX}{MIHOMO_API_LATEST}");
+            for aurl in [api_mirror.as_str(), MIHOMO_API_LATEST] {
+                if let Ok(bytes) = run_curl_bounded_bytes(
+                    &[
+                        "--disable",
+                        "-fsSL",
+                        "--globoff",
+                        "--proto",
+                        "=https",
+                        "--proto-redir",
+                        "=https",
+                        "--max-redirs",
+                        "5",
+                        "--connect-timeout",
+                        "8",
+                        "--max-time",
+                        "20",
+                        "--max-filesize",
+                        "524288",
+                        "-H",
+                        "Accept: application/vnd.github+json",
+                        "-A",
+                        "FerroOS-AppStore/4.2",
+                        "--",
+                        aurl,
+                    ],
+                    524_288,
+                    25_000,
+                    "mihomo-release-api",
+                ) {
+                    if let Ok(s) = std::str::from_utf8(&bytes) {
+                        if let Some((tag, urls)) = parse_mihomo_release_json(s) {
+                            tag_resolved = tag;
+                            direct_asset_urls = urls;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if direct_asset_urls.is_empty() {
+        return Err("无法获取 Mihomo 最新版本信息，请检查路由器外网连通性或稍后重试".to_string());
+    }
+
+    // Build mirror-first then direct candidate download URLs.
+    let mut download_urls: Vec<String> = Vec::with_capacity(direct_asset_urls.len() * 2);
+    for u in &direct_asset_urls {
+        download_urls.push(format!("{MIHOMO_MIRROR_PREFIX}{u}"));
+    }
+    for u in direct_asset_urls {
+        download_urls.push(u);
+    }
+
+    let tmp_gz = PathBuf::from("/tmp/mihomo.new.gz");
+    let tmp_bin = PathBuf::from("/tmp/mihomo.new");
+    let _gz_guard = TempPathGuard(tmp_gz.clone());
+    let _bin_guard = TempPathGuard(tmp_bin.clone());
+
+    let mut downloaded = false;
+    let mut last_err = String::from("下载 Mihomo 安装包失败");
+    for url in &download_urls {
+        let _ = fs::remove_file(&tmp_gz);
+        let label = redact_sub_url(url);
+        match run_curl_to_file_bounded(
+            &[
+                "--disable",
+                "-fsSL",
+                "--globoff",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "5",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "45",
+                "--max-filesize",
+                "26214400",
+                "-A",
+                "FerroOS-AppStore/4.2",
+                "--",
+                url,
+            ],
+            &tmp_gz,
+            MAX_MIHOMO_GZ_BYTES,
+            50_000,
+            &label,
+        ) {
+            Ok(sz) if sz >= 1024 => {
+                let mut magic = [0u8; 2];
+                if let Ok(mut f) = fs::File::open(&tmp_gz) {
+                    if f.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b] {
+                        downloaded = true;
+                        break;
+                    }
+                }
+                last_err = "下载内容不是有效的 gzip 压缩包".to_string();
+            }
+            Ok(_) => {
+                last_err = "下载的 Mihomo 压缩包体积异常偏小".to_string();
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    if !downloaded {
+        return Err(last_err);
+    }
+
+    let bin_sz = gunzip_file_bounded(&tmp_gz, &tmp_bin, MAX_MIHOMO_BIN_BYTES, 30_000)?;
+    let _ = fs::remove_file(&tmp_gz);
+    if bin_sz < 100 * 1024 {
+        return Err("解压后的 Mihomo 二进制体积异常偏小，已中止安装".to_string());
+    }
+
+    let mut hdr = [0u8; 64];
+    {
+        let mut f =
+            fs::File::open(&tmp_bin).map_err(|e| format!("无法打开解压后的 Mihomo 文件: {e}"))?;
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("无法读取 Mihomo ELF 文件头: {e}"))?;
+    }
+    verify_elf64_aarch64(&hdr)?;
+
+    // Stage inside /usr/bin on the same filesystem for atomic rename (avoids EXDEV across tmpfs->overlay).
+    let stage_path = PathBuf::from(format!(
+        "/usr/bin/.mihomo.new.{}.{}",
+        std::process::id(),
+        &random_hex_token()[..8]
+    ));
+    let _stage_guard = TempPathGuard(stage_path.clone());
+    fs::copy(&tmp_bin, &stage_path).map_err(|e| {
+        format!("写入 /usr/bin 失败（请检查 overlay 剩余闪存空间）: {e}")
+    })?;
+    fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置 Mihomo 可执行权限失败: {e}"))?;
+    if let Ok(f) = fs::File::open(&stage_path) {
+        let _ = f.sync_all();
+    }
+    fs::rename(&stage_path, Path::new("/usr/bin/mihomo"))
+        .map_err(|e| format!("原子替换 /usr/bin/mihomo 失败: {e}"))?;
+    let _ = fs::create_dir_all("/etc/mihomo");
+    let _ = fs::remove_file(&tmp_bin);
+
+    let probed_ver = run_capture_clean("/usr/bin/mihomo", &["-v"])
+        .and_then(|out| {
+            out.lines()
+                .next()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+        })
+        .unwrap_or_else(|| tag_resolved.clone());
+    Ok(probed_ver)
 }
 
 fn proxy_engine_defaults(app: &str) -> (&'static str, &'static [&'static str], &'static [&'static str], u16, u16) {
@@ -1904,6 +2877,8 @@ fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineMeta {
         mode: "tproxy".to_string(),
         webui_port: def_webui,
         tproxy_port: def_tproxy,
+        sub_url: String::new(),
+        sub_updated_at: 0,
     };
     let path = resolve_path(sysroot, &format!("/etc/ferro/proxy-{app}.json"));
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -1930,16 +2905,31 @@ fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineMeta {
             meta.tproxy_port = p as u16;
         }
     }
+    if let Some(u) = root.get("sub_url").and_then(|v| v.as_str()) {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && validate_sub_url(trimmed).is_ok() {
+            meta.sub_url = trimmed.to_string();
+        }
+    }
+    if let Some(ts) = root.get("sub_updated_at").and_then(|v| v.as_u64_flex()) {
+        meta.sub_updated_at = ts;
+    }
     meta
 }
 
 fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) -> Result<(), String> {
-    let mut w = JsonWriter::with_capacity(192);
+    let mut w = JsonWriter::with_capacity(256 + meta.sub_url.len());
     w.begin_obj();
     w.kv_bool("enabled", meta.enabled);
     w.kv_str("mode", &meta.mode);
     w.kv_u64("webui_port", meta.webui_port as u64);
     w.kv_u64("tproxy_port", meta.tproxy_port as u64);
+    if !meta.sub_url.is_empty() {
+        w.kv_str("sub_url", &meta.sub_url);
+    }
+    if meta.sub_updated_at > 0 {
+        w.kv_u64("sub_updated_at", meta.sub_updated_at);
+    }
     w.end_obj();
     write_atomic_0600(
         &resolve_path(sysroot, &format!("/etc/ferro/proxy-{app}.json")),
@@ -2283,7 +3273,9 @@ fn control_proxy_engine_live(
                 if should_teardown_tproxy(None, app) {
                     let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
                 }
-                let recent_logs = collect_app_logs(None, app, proc_names, &[]);
+                let secret_hold = proxy_log_secrets(meta);
+                let sec_refs: Vec<&str> = secret_hold.iter().map(|s| s.as_str()).collect();
+                let recent_logs = collect_app_logs(None, app, proc_names, &sec_refs);
                 let hint = recent_logs
                     .iter()
                     .rev()
@@ -2316,6 +3308,7 @@ fn control_proxy_engine_live(
 // App Catalog Overview (`?app=all`) & Per-App Detail Builders
 // ===========================================================================
 
+#[derive(Default)]
 struct AppSummaryEntry {
     id: &'static str,
     zh_name: &'static str,
@@ -2328,6 +3321,11 @@ struct AppSummaryEntry {
     route_hint: &'static str,
     mode: String,
     summary: String,
+    tproxy_port: u16,
+    has_sub_url: bool,
+    sub_url_host: String,
+    sub_url_preview: String,
+    sub_updated_at: u64,
 }
 
 fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
@@ -2354,6 +3352,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary: tailscale_summary(installed, running, &live),
+            ..Default::default()
         });
     }
 
@@ -2388,6 +3387,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            ..Default::default()
         });
     }
 
@@ -2422,6 +3422,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            ..Default::default()
         });
     }
 
@@ -2449,6 +3450,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            ..Default::default()
         });
     }
 
@@ -2483,6 +3485,11 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "#security/proxy",
             mode: meta.mode,
             summary,
+            tproxy_port: meta.tproxy_port,
+            has_sub_url: !meta.sub_url.is_empty(),
+            sub_url_host: extract_sub_url_host(&meta.sub_url),
+            sub_url_preview: redact_sub_url(&meta.sub_url),
+            sub_updated_at: meta.sub_updated_at,
         });
     }
 
@@ -2509,6 +3516,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            ..Default::default()
         });
     }
 
@@ -2534,6 +3542,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             } else {
                 "已安装未运行".to_string()
             },
+            ..Default::default()
         });
     }
 
@@ -2570,6 +3579,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             } else {
                 "已安装未运行".to_string()
             },
+            ..Default::default()
         });
     }
 
@@ -2602,6 +3612,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             } else {
                 "已内置 · 待开启".to_string()
             },
+            ..Default::default()
         });
     }
 
@@ -2624,9 +3635,39 @@ fn render_app_detail_json(
     applied_live: Option<bool>,
     message: Option<&str>,
 ) -> String {
-    render_app_detail_json_ex(app, sysroot, board, extra_action, applied_live, message, None)
+    render_app_detail_json_with_version(
+        app,
+        sysroot,
+        board,
+        extra_action,
+        applied_live,
+        message,
+        None,
+    )
 }
 
+fn render_app_detail_json_with_version(
+    app: &str,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    extra_action: Option<&str>,
+    applied_live: Option<bool>,
+    message: Option<&str>,
+    version: Option<&str>,
+) -> String {
+    render_app_detail_json_ex(
+        app,
+        sysroot,
+        board,
+        extra_action,
+        applied_live,
+        message,
+        None,
+        version,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_app_detail_json_ex(
     app: &str,
     sysroot: Option<&Path>,
@@ -2635,6 +3676,7 @@ fn render_app_detail_json_ex(
     applied_live: Option<bool>,
     message: Option<&str>,
     tailscale_login_url_fallback: Option<&str>,
+    version: Option<&str>,
 ) -> String {
     let proc_root = resolve_path(sysroot, "/proc");
     let mut w = JsonWriter::with_capacity(1024);
@@ -2832,7 +3874,9 @@ fn render_app_detail_json_ex(
             let meta = load_proxy_meta(sysroot, app);
             let cfg_content =
                 fs::read_to_string(resolve_path(sysroot, cfg_path)).unwrap_or_default();
-            let logs = collect_app_logs(sysroot, app, procs, &[]);
+            let secret_hold = proxy_log_secrets(&meta);
+            let sec_refs: Vec<&str> = secret_hold.iter().map(|s| s.as_str()).collect();
+            let logs = collect_app_logs(sysroot, app, procs, &sec_refs);
             let zh_name = match app {
                 "sing-box" => "Sing-box 透明代理核心",
                 "xray-core" => "Xray-core 代理引擎",
@@ -2858,6 +3902,10 @@ fn render_app_detail_json_ex(
             w.kv_str("mode", &meta.mode);
             w.kv_u64("tproxy_port", meta.tproxy_port as u64);
             w.kv_str("self_mark", TPROXY_SELF_MARK);
+            w.kv_bool("has_sub_url", !meta.sub_url.is_empty());
+            w.kv_str("sub_url_host", &extract_sub_url_host(&meta.sub_url));
+            w.kv_str("sub_url_preview", &redact_sub_url(&meta.sub_url));
+            w.kv_u64("sub_updated_at", meta.sub_updated_at);
             w.kv_str("config_path", cfg_path);
             w.kv_str("config_content", &cfg_content);
             w.kv_u64("config_bytes", cfg_content.len() as u64);
@@ -2967,6 +4015,9 @@ fn render_app_detail_json_ex(
     if let Some(live) = applied_live {
         w.kv_bool("applied_live", live);
     }
+    if let Some(ver) = version {
+        w.kv_str("version", ver);
+    }
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
@@ -3014,6 +4065,14 @@ pub fn handle_app_config_get(
             w.kv_str("route_hint", a.route_hint);
             w.kv_str("mode", &a.mode);
             w.kv_str("summary", &a.summary);
+            if PROXY_ENGINES.contains(&a.id) {
+                w.kv_u64("tproxy_port", a.tproxy_port as u64);
+                w.kv_str("self_mark", TPROXY_SELF_MARK);
+                w.kv_bool("has_sub_url", a.has_sub_url);
+                w.kv_str("sub_url_host", &a.sub_url_host);
+                w.kv_str("sub_url_preview", &a.sub_url_preview);
+                w.kv_u64("sub_updated_at", a.sub_updated_at);
+            }
             w.end_obj();
         }
         w.end_arr();
@@ -3063,12 +4122,28 @@ pub fn handle_app_config_post(
         .unwrap_or_else(|| "save".to_string());
     if !matches!(
         action.as_str(),
-        "save" | "start" | "stop" | "restart" | "logout" | "logs"
+        "save" | "start" | "stop" | "restart" | "logout" | "logs" | "fetch_sub" | "install_mihomo"
     ) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be save, start, stop, restart, logout, or logs",
+            "action must be save, start, stop, restart, logout, logs, fetch_sub, or install_mihomo",
+            req_id,
+        );
+    }
+    if action == "install_mihomo" && app != "mihomo" {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "install_mihomo is only supported for mihomo",
+            req_id,
+        );
+    }
+    if action == "fetch_sub" && !PROXY_ENGINES.contains(&app) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "fetch_sub is only supported for sing-box, xray-core, and mihomo",
             req_id,
         );
     }
@@ -3087,9 +4162,12 @@ pub fn handle_app_config_post(
                 let c = load_aria2_config(sysroot);
                 (&["aria2"], vec![c.rpc_secret])
             }
-            "sing-box" => (&["sing-box"], Vec::new()),
-            "xray-core" => (&["xray", "xray-core"], Vec::new()),
-            "mihomo" => (&["mihomo"], Vec::new()),
+            "sing-box" => (&["sing-box"], proxy_log_secrets(&load_proxy_meta(sysroot, "sing-box"))),
+            "xray-core" => (
+                &["xray", "xray-core"],
+                proxy_log_secrets(&load_proxy_meta(sysroot, "xray-core")),
+            ),
+            "mihomo" => (&["mihomo"], proxy_log_secrets(&load_proxy_meta(sysroot, "mihomo"))),
             "lucky" => (&["lucky"], Vec::new()),
             "ddnsto" => (&["ddnsto", "ddnstod"], Vec::new()),
             "prplmesh" => (&["prplmesh", "beerocks"], Vec::new()),
@@ -3370,6 +4448,7 @@ fn handle_tailscale_post(
             } else {
                 Some(fallback_login_url.as_str())
             },
+            None,
         ),
     )
 }
@@ -4072,7 +5151,183 @@ fn handle_proxy_engine_post(
             req_id,
         );
     }
-    let (cfg_path, _, _, _, _) = proxy_engine_defaults(app);
+    if action == "install_mihomo" {
+        if app != "mihomo" {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "install_mihomo is only supported for mihomo",
+                req_id,
+            );
+        }
+        let requested_tag = match root.get("version").or_else(|| root.get("tag")) {
+            Some(v) => {
+                let s = v.as_str().map(|x| x.trim()).unwrap_or("");
+                if s.is_empty() {
+                    None
+                } else if is_valid_release_tag(s) {
+                    Some(s.to_string())
+                } else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid mihomo version tag",
+                        req_id,
+                    );
+                }
+            }
+            None => None,
+        };
+        if sysroot.is_some() {
+            let ver = requested_tag.as_deref().unwrap_or("dry-run");
+            return HttpResponse::json(
+                200,
+                render_app_detail_json_with_version(
+                    "mihomo",
+                    sysroot,
+                    board,
+                    Some("install_mihomo"),
+                    Some(false),
+                    Some("测试模式已校验 Mihomo 安装参数（未发起网络下载）"),
+                    Some(ver),
+                ),
+            );
+        }
+        return match install_mihomo_live(requested_tag.as_deref()) {
+            Ok(ver) => {
+                let msg = format!("Mihomo ({ver}) 已安装至 /usr/bin/mihomo");
+                HttpResponse::json(
+                    200,
+                    render_app_detail_json_with_version(
+                        "mihomo",
+                        None,
+                        board,
+                        Some("install_mihomo"),
+                        Some(true),
+                        Some(&msg),
+                        Some(&ver),
+                    ),
+                )
+            }
+            Err(e) => HttpResponse::error_json(500, "INSTALL_ERROR", &e, req_id),
+        };
+    }
+
+    let (cfg_path, _, procs, _, _) = proxy_engine_defaults(app);
+
+    if action == "fetch_sub" {
+        let existing_meta = load_proxy_meta(sysroot, app);
+        let sub_url = match root.get("sub_url") {
+            Some(v) => {
+                let Some(raw_s) = v.as_str() else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "sub_url must be a string",
+                        req_id,
+                    );
+                };
+                if raw_s.is_empty() {
+                    if existing_meta.sub_url.is_empty() {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "请先填写机场订阅链接",
+                            req_id,
+                        );
+                    }
+                    existing_meta.sub_url.clone()
+                } else {
+                    match validate_sub_url(raw_s) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id);
+                        }
+                    }
+                }
+            }
+            None => {
+                if existing_meta.sub_url.is_empty() {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "请先填写机场订阅链接",
+                        req_id,
+                    );
+                }
+                match validate_sub_url(&existing_meta.sub_url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id);
+                    }
+                }
+            }
+        };
+
+        let preview = redact_sub_url(&sub_url);
+        let now_ts = unix_now_sec();
+
+        if sysroot.is_some() {
+            {
+                let _guard = lock_store();
+                let mut meta = load_proxy_meta(sysroot, app);
+                meta.sub_url = sub_url;
+                meta.sub_updated_at = now_ts;
+                if let Err(e) = save_proxy_meta(sysroot, app, &meta) {
+                    return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+                }
+            }
+            let msg = format!("测试模式已校验并保存订阅地址（{preview}，未发起网络请求）");
+            return HttpResponse::json(
+                200,
+                render_app_detail_json(
+                    app,
+                    sysroot,
+                    board,
+                    Some("fetch_sub"),
+                    Some(false),
+                    Some(&msg),
+                ),
+            );
+        }
+
+        let payload = match fetch_sub_live(app, &sub_url) {
+            Ok(p) => p,
+            Err(e) => return HttpResponse::error_json(502, "SUB_FETCH_ERROR", &e, req_id),
+        };
+        let kb = (payload.len() + 1023) / 1024;
+        let updated_meta = {
+            let _guard = lock_store();
+            let full_cfg_path = resolve_path(None, cfg_path);
+            if let Err(e) = write_atomic_0600(&full_cfg_path, &payload) {
+                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+            }
+            let mut meta = load_proxy_meta(None, app);
+            meta.sub_url = sub_url;
+            meta.sub_updated_at = now_ts;
+            if let Err(e) = save_proxy_meta(None, app, &meta) {
+                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+            }
+            meta
+        };
+
+        let was_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
+        if was_running {
+            if let Err(e) = control_proxy_engine_live(app, "restart", &updated_meta) {
+                return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
+            }
+        }
+        let msg = if was_running {
+            format!("订阅已拉取（{kb} KB · {preview}），并已自动重载运行中的 {app}")
+        } else {
+            format!("订阅已拉取（{kb} KB · {preview}）并写入 {cfg_path}，点击「启动核心」生效")
+        };
+        return HttpResponse::json(
+            200,
+            render_app_detail_json(app, None, board, Some("fetch_sub"), Some(true), Some(&msg)),
+        );
+    }
+
     let explicit_restart = if root.has_key("restart") {
         root.get("restart").and_then(|v| v.as_bool_flex())
     } else {
@@ -4137,6 +5392,31 @@ fn handle_proxy_engine_post(
                             "tproxy_port must be 1..65535",
                             req_id,
                         );
+                    }
+                }
+            }
+            let clear_sub = root
+                .get("clear_sub_url")
+                .and_then(|v| v.as_bool_flex())
+                .unwrap_or(false);
+            if clear_sub {
+                meta.sub_url.clear();
+                meta.sub_updated_at = 0;
+            } else if let Some(sub_v) = root.get("sub_url") {
+                let Some(sub_s) = sub_v.as_str() else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "sub_url must be a string",
+                        req_id,
+                    );
+                };
+                if !sub_s.is_empty() {
+                    match validate_sub_url(sub_s) {
+                        Ok(u) => meta.sub_url = u,
+                        Err(e) => {
+                            return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id);
+                        }
                     }
                 }
             }
@@ -4817,6 +6097,260 @@ mod tests {
         assert_eq!(zt_nets[0].net_type, "PRIVATE");
         assert_eq!(zt_nets[0].dev, "zt0");
         assert_eq!(zt_nets[0].assigned_ips, "10.147.20.8/24");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_sub_url_validation_ssrf_and_payload_checks() {
+        // Valid Clash / Sing-box subscription URLs
+        for ok in [
+            "https://sub.example.com/api/v1/client/subscribe?token=abc123XYZ&flag=clash",
+            "http://airport.example.org:8443/link/MyLongToken987654?clash=1&emoji=true",
+            "https://1.1.1.1/sub?token=publicip",
+            "https://[2606:4700:4700::1111]/sub",
+        ] {
+            assert!(validate_sub_url(ok).is_ok(), "should accept valid URL: {ok}");
+        }
+
+        // Invalid schemes, SSRF targets, control/whitespace, shell metacharacters, oversized
+        let too_long = format!("https://sub.example.com/{}", "a".repeat(MAX_SUB_URL_LEN));
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "ftp://example.com/sub.yaml",
+            "gopher://example.com/1",
+            "https://127.0.0.1/sub",
+            "http://127.0.0.2:8080/sub",
+            "https://127.1/sub",
+            "https://0177.0.0.1/sub",
+            "https://0x7f000001/sub",
+            "https://2130706433/sub",
+            "https://localhost/sub",
+            "https://api.localhost/sub",
+            "https://router.local/sub",
+            "https://nas.lan/sub",
+            "https://metadata.internal/sub",
+            "https://singlelabel/sub",
+            "http://10.0.0.1/sub",
+            "http://172.16.0.5/sub",
+            "http://192.168.10.1/sub",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/sub",
+            "http://0.0.0.0/sub",
+            "https://[::1]/sub",
+            "https://[::ffff:127.0.0.1]/sub",
+            "https://[fe80::1]/sub",
+            "https://[fc00::1]/sub",
+            "https://good.example.com@127.0.0.1/sub",
+            "https://sub.example.com/sub with space",
+            "https://sub.example.com/sub\nline2",
+            "https://sub.example.com/sub\r\nHost: evil",
+            "https://sub.example.com/sub;id",
+            "https://sub.example.com/sub|cat",
+            "https://sub.example.com/sub`id`",
+            "https://sub.example.com/sub$(whoami)",
+            "https://sub.example.com/sub'quote",
+            "https://sub.example.com/sub\"quote",
+            too_long.as_str(),
+        ] {
+            assert!(validate_sub_url(bad).is_err(), "MUST reject URL: {bad}");
+        }
+
+        // Redaction previews NEVER expose path, query, or token
+        let secret_url = "https://sub.airport.example:8443/api/v1/subscribe/PathSecret998877?token=TopSecretToken42&flag=clash";
+        assert_eq!(extract_sub_url_host(secret_url), "sub.airport.example");
+        let preview = redact_sub_url(secret_url);
+        assert_eq!(preview, "https://sub.airport.example:8443/***");
+        assert!(!preview.contains("PathSecret998877"));
+        assert!(!preview.contains("TopSecretToken42"));
+
+        // Payload validation for mihomo (YAML) vs sing-box / xray-core (JSON object)
+        assert!(validate_sub_payload("mihomo", "mixed-port: 7890\nmode: rule\nproxies:\n  - name: HK\n").is_ok());
+        assert!(validate_sub_payload("mihomo", "<!DOCTYPE html><html><body>403</body></html>").is_err());
+        assert!(validate_sub_payload("mihomo", "dm1lc3M6Ly9leGFtcGxlCg==").is_err());
+        assert!(validate_sub_payload("sing-box", r#"{"inbounds":[],"outbounds":[]}"#).is_ok());
+        assert!(validate_sub_payload("sing-box", "mixed-port: 7890\n").is_err());
+        assert!(validate_sub_payload("xray-core", "[1,2,3]").is_err());
+
+        // ELF64 aarch64 binary header verification
+        let mut good_elf = [0u8; 24];
+        good_elf[0..4].copy_from_slice(b"\x7fELF");
+        good_elf[4] = 2; // ELFCLASS64
+        good_elf[5] = 1; // ELFDATA2LSB
+        good_elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        assert!(verify_elf64_aarch64(&good_elf).is_ok());
+
+        let mut x86_elf = good_elf;
+        x86_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        assert!(verify_elf64_aarch64(&x86_elf).is_err());
+        assert!(verify_elf64_aarch64(b"#!/bin/sh\necho hi").is_err());
+        assert!(verify_elf64_aarch64(&good_elf[..10]).is_err());
+
+        // Mihomo release JSON parser prefers `-compatible` and falls back to standard arm64 `.gz`
+        let rel_json = r#"{"tag_name":"v1.19.15","assets":[
+            {"name":"mihomo-linux-amd64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-v1.19.15.gz"},
+            {"name":"mihomo-linux-arm64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-v1.19.15.gz"},
+            {"name":"mihomo-linux-arm64-compatible-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-compatible-v1.19.15.gz"}
+        ]}"#;
+        let (tag, urls) = parse_mihomo_release_json(rel_json).expect("parse release json");
+        assert_eq!(tag, "v1.19.15");
+        assert!(urls[0].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
+        assert!(urls[1].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
+    }
+
+    #[test]
+    fn proxy_install_mihomo_fetch_sub_and_zero_token_leak_in_sysroot() {
+        let dir = make_sysroot("mihomo_sub");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. install_mihomo in sysroot mode validates safely without network, rejects non-mihomo & bad tag
+        let bad_app = handle_app_config_post(
+            &make_post(r#"{"app":"sing-box","action":"install_mihomo"}"#),
+            Some(&dir),
+            &board,
+            "im0",
+        );
+        assert_eq!(bad_app.status, 400);
+
+        let bad_tag = handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"install_mihomo","version":"../evil"}"#),
+            Some(&dir),
+            &board,
+            "im1",
+        );
+        assert_eq!(bad_tag.status, 400);
+
+        let ok_inst = handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"install_mihomo"}"#),
+            Some(&dir),
+            &board,
+            "im2",
+        );
+        assert_eq!(ok_inst.status, 200);
+        let ok_inst_s = String::from_utf8_lossy(&ok_inst.body);
+        assert!(ok_inst_s.contains("\"ok\":true"), "{ok_inst_s}");
+        assert!(ok_inst_s.contains("\"action\":\"install_mihomo\""), "{ok_inst_s}");
+        assert!(ok_inst_s.contains("\"applied_live\":false"), "{ok_inst_s}");
+        assert!(ok_inst_s.contains("\"version\":\"dry-run\""), "{ok_inst_s}");
+
+        // 2. fetch_sub rejects non-proxy app, empty missing URL, and SSRF URL
+        assert_eq!(
+            handle_app_config_post(
+                &make_post(r#"{"app":"frpc","action":"fetch_sub","sub_url":"https://sub.example.com/a"}"#),
+                Some(&dir),
+                &board,
+                "fs0"
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_app_config_post(
+                &make_post(r#"{"app":"mihomo","action":"fetch_sub"}"#),
+                Some(&dir),
+                &board,
+                "fs1"
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_app_config_post(
+                &make_post(r#"{"app":"mihomo","action":"fetch_sub","sub_url":"http://127.0.0.1:8080/sub"}"#),
+                Some(&dir),
+                &board,
+                "fs2"
+            )
+            .status,
+            400
+        );
+
+        // 3. fetch_sub with valid URL saves 0600 meta and NEVER leaks token in POST, GET detail, app=all, or logs!
+        let sub_secret = "SubSecretTokenXYZ789";
+        let sub_url = format!(
+            "https://sub.airport.example/api/v1/subscribe?token={sub_secret}&flag=clash"
+        );
+        let fs_ok = handle_app_config_post(
+            &make_post(&format!(
+                r#"{{"app":"mihomo","action":"fetch_sub","sub_url":"{sub_url}"}}"#
+            )),
+            Some(&dir),
+            &board,
+            "fs3",
+        );
+        assert_eq!(fs_ok.status, 200);
+        let fs_s = String::from_utf8_lossy(&fs_ok.body);
+        assert!(fs_s.contains("\"has_sub_url\":true"), "{fs_s}");
+        assert!(fs_s.contains("\"sub_url_host\":\"sub.airport.example\""), "{fs_s}");
+        assert!(
+            fs_s.contains("\"sub_url_preview\":\"https://sub.airport.example/***\""),
+            "{fs_s}"
+        );
+        assert!(!fs_s.contains(sub_secret), "subscription token leaked in POST response: {fs_s}");
+
+        // Meta file on disk is 0600
+        let meta_mode = fs::metadata(dir.join("etc/ferro/proxy-mihomo.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(meta_mode, 0o600);
+
+        // Second fetch_sub omitting `sub_url` reuses saved URL cleanly
+        let fs_reuse = handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"fetch_sub"}"#),
+            Some(&dir),
+            &board,
+            "fs4",
+        );
+        assert_eq!(fs_reuse.status, 200);
+        let fs_reuse_s = String::from_utf8_lossy(&fs_reuse.body);
+        assert!(fs_reuse_s.contains("\"has_sub_url\":true"), "{fs_reuse_s}");
+        assert!(!fs_reuse_s.contains(sub_secret), "token leaked on reuse: {fs_reuse_s}");
+
+        // GET detail & GET app=all NEVER leak subscription token
+        let g_det = handle_app_config_get(&make_get("app=mihomo"), Some(&dir), &board);
+        assert_eq!(g_det.status, 200);
+        let g_det_s = String::from_utf8_lossy(&g_det.body);
+        assert!(g_det_s.contains("\"has_sub_url\":true"), "{g_det_s}");
+        assert!(g_det_s.contains("\"sub_url_preview\":\"https://sub.airport.example/***\""), "{g_det_s}");
+        assert!(!g_det_s.contains(sub_secret), "token leaked in GET detail: {g_det_s}");
+
+        let g_all = handle_app_config_get(&make_get("app=all"), Some(&dir), &board);
+        assert_eq!(g_all.status, 200);
+        let g_all_s = String::from_utf8_lossy(&g_all.body);
+        assert!(g_all_s.contains("\"has_sub_url\":true"), "{g_all_s}");
+        assert!(!g_all_s.contains(sub_secret), "token leaked in GET app=all: {g_all_s}");
+
+        // Logs redaction: even if mihomo logs the full URL or token, logs redact it!
+        fs::write(
+            dir.join("tmp/ferro-proxy-mihomo.log"),
+            format!("mihomo: fetching {sub_url}\nmihomo: failed token={sub_secret}\n"),
+        )
+        .unwrap();
+        let logs_resp = handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"logs"}"#),
+            Some(&dir),
+            &board,
+            "fs5",
+        );
+        assert_eq!(logs_resp.status, 200);
+        let logs_s = String::from_utf8_lossy(&logs_resp.body);
+        assert!(!logs_s.contains(sub_secret), "token leaked in logs: {logs_s}");
+        assert!(logs_s.contains("[REDACTED]"), "{logs_s}");
+
+        // Clearing saved sub_url via save + clear_sub_url works
+        let clr = handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"save","clear_sub_url":true}"#),
+            Some(&dir),
+            &board,
+            "fs6",
+        );
+        assert_eq!(clr.status, 200);
+        let clr_s = String::from_utf8_lossy(&clr.body);
+        assert!(clr_s.contains("\"has_sub_url\":false"), "{clr_s}");
+        assert!(clr_s.contains("\"sub_url_preview\":\"\""), "{clr_s}");
 
         let _ = fs::remove_dir_all(&dir);
     }

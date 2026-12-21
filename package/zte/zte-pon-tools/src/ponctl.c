@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "zte_pond.h"
 #include "zte_epon_fec.h"
+#include "ux3326s_fttr.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -993,7 +994,19 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_puts(&sb, have_dp ? dp_sb.buf : "null");
 	sb_puts(&sb, ",\"l2br\":");
 	append_l2br_json(&sb, &l2st, have_l2br);
-	sb_puts(&sb, ",\"fttr\":{\"present\":false}");
+	{
+		struct zte_fttr_status fttr_st;
+		char fttr_json[2048];
+		int fn;
+
+		zte_fttr_collect_status(-1, NULL, &fttr_st);
+		fn = zte_fttr_format_json(&fttr_st, fttr_json, sizeof(fttr_json));
+		sb_puts(&sb, ",\"fttr\":");
+		if (fn > 0 && (size_t)fn < sizeof(fttr_json))
+			sb_puts(&sb, fttr_json);
+		else
+			sb_puts(&sb, "{\"present\":false}");
+	}
 	sb_puts(&sb, "}\n");
 
 	if (!sb.oom && sb.buf)
@@ -3106,6 +3119,53 @@ static int run_calib_script(bool force)
 #endif
 }
 
+static int cmd_fttr_status(void)
+{
+	struct zte_fttr_status st;
+	char json[2048];
+	int n;
+
+	zte_fttr_collect_status(-1, NULL, &st);
+	n = zte_fttr_format_json(&st, json, sizeof(json));
+	if (n <= 0 || (size_t)n >= sizeof(json)) {
+		puts("{\"present\":false}");
+		return 1;
+	}
+	printf("%s\n", json);
+	return 0;
+}
+
+static int cmd_fttr_calibrate(const char *blob_path, int bus, bool force,
+			      bool auto_mtd3)
+{
+	struct zte_fttr_calib_result res;
+	int rc;
+
+	memset(&res, 0, sizeof(res));
+	if (auto_mtd3 || (blob_path && !strcmp(blob_path, "auto"))) {
+		rc = zte_fttr_calibrate_auto_mtd3(bus, force, true, &res);
+	} else {
+		if (!blob_path || !*blob_path) {
+			fprintf(stderr, "zte-ponctl: fttr-calibrate requires --auto-mtd3 or <bob_ux3326s.bin> [bus]\n");
+			return 1;
+		}
+		rc = zte_fttr_calibrate_from_file(blob_path, bus, force, true, &res);
+	}
+	if (rc < 0) {
+		fprintf(stderr, "zte-ponctl: fttr-calibrate failed (%d: %s)\n",
+			rc, strerror(-rc));
+		return 1;
+	}
+	printf("fttr_calib_status=%s\nfttr_chip=%s\nfttr_crc32=0x%08x\n"
+	       "fttr_bytes_written=%u\nfttr_pages_verified=%u\n",
+	       res.already_calibrated ? "already-calibrated" : "calibrated",
+	       res.chip_id[0] ? res.chip_id : "UX3326S",
+	       res.crc_computed,
+	       (unsigned int)res.bytes_written,
+	       (unsigned int)res.pages_verified);
+	return 0;
+}
+
 static void print_usage(void)
 {
 	fprintf(stderr,
@@ -3113,6 +3173,8 @@ static void print_usage(void)
 		"Commands:\n"
 		"  status [--json|-j]       Show full PON status (human or JSON)\n"
 		"  status-json              Emit <2ms structured telemetry JSON\n"
+		"  fttr-status              Emit FTTR downstream Mini-OLT / UX3326S JSON\n"
+		"  fttr-calibrate [--force] [--auto-mtd3 | <blob>] [bus]  Load 5744B UX3326S calib (laser stays OFF)\n"
 		"  apply [--reinit]         Apply UCI / factory PON config to kernel & daemon\n"
 		"  reregister               Trigger PLOAM / LOID re-registration\n"
 		"  init | reinit [mode]     Initialize or force-reinit PON MAC/SerDes\n"
@@ -3147,6 +3209,7 @@ int main(int argc, char **argv)
 	bool json_flag = false;
 	bool reinit_flag = false;
 	bool refresh_flag = false;
+	bool auto_mtd3_flag = false;
 	int i, pos = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -3156,6 +3219,8 @@ int main(int argc, char **argv)
 			reinit_flag = true;
 		} else if (!strcmp(argv[i], "--refresh")) {
 			refresh_flag = true;
+		} else if (!strcmp(argv[i], "--auto-mtd3")) {
+			auto_mtd3_flag = true;
 		} else if (!strcmp(argv[i], "--raw")) {
 			/* Binary raw output is default for diag-snap */
 		} else if ((!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dev")) && i + 1 < argc) {
@@ -3181,6 +3246,11 @@ int main(int argc, char **argv)
 
 	if (!strcmp(sub, "status-json"))
 		return cmd_status_json(dev_path, pon_cfg_path, sock_path);
+	if (!strcmp(sub, "fttr-status") || !strcmp(sub, "fttr-status-json"))
+		return cmd_fttr_status();
+	if (!strcmp(sub, "fttr-calibrate"))
+		return cmd_fttr_calibrate(arg1, arg2 ? atoi(arg2) : -1,
+					  reinit_flag, auto_mtd3_flag);
 	if (!strcmp(sub, "l2br-json"))
 		return cmd_l2br(dev_path, true);
 	if (!strcmp(sub, "l2br"))

@@ -12,6 +12,7 @@ import ath11k_hal from '/usr/share/zte-mesh/backends/ath11k.uc';
 import ath12k_hal from '/usr/share/zte-mesh/backends/ath12k.uc';
 import mtwifi_hal from '/usr/share/zte-mesh/backends/mtwifi.uc';
 import generic_hal from '/usr/share/zte-mesh/backends/mac80211-generic.uc';
+import fttr_hal from '/usr/share/zte-mesh/backends/fttr-omci.uc';
 import proto_reg from '/usr/share/zte-mesh/protocols/registry.uc';
 import l2_gen from '/usr/share/zte-mesh/protocols/l2_generic.uc';
 
@@ -5850,7 +5851,7 @@ function assemble_topology_snapshot() {
 		}
 	}
 
-	const fttr_res = { fttr_info: { present: false }, nodes: [] };
+	const fttr_res = fttr_hal.correlate_and_synthesize(ubus_proxy, state.node_id, nodes, state.cfg.overrides);
 	for (let fn in fttr_res.nodes) {
 		const nid = lc('' + fn.node_id);
 		if (!seen_ids[nid]) {

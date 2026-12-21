@@ -10,7 +10,7 @@ use crate::os_ffi::{i2c_reg_read, i2c_write_reg, sleep_us};
 #[cfg(target_os = "linux")]
 use crate::os_ffi::{close, open_path, O_CLOEXEC, O_RDWR};
 use zte_pon_core::uci_cfg::find_pon_i2c_bus;
-use zte_pon_core::crypto::crc32_ieee;
+use zte_pon_core::ux3326s_fttr::crc32_ieee;
 use std::fs;
 use std::os::raw::c_int;
 

@@ -34,6 +34,7 @@ CORE_OBJS += \
 	pon_omci_flow.o \
 	pon_epon_oam.o \
 	pon_main.o \
+	pon_ux3326s_fttr.o \
 	pon_shm.o \
 	pon_ponctl.o
 LIBS += -lm
@@ -67,6 +68,9 @@ pon_epon_oam.o: pon_ext/epon_oam.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
 pon_main.o: pon_ext/main.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
+
+pon_ux3326s_fttr.o: pon_ext/ux3326s_fttr.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
 pon_shm.o: pon_ext/pon_shm.c

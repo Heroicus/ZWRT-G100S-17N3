@@ -22,9 +22,16 @@
 | compat_version | 2.0 | 1.0 |
 | 迁移起点 | 已刷 OpenWrt 的 SSH 环境 | **原厂中兴固件 Telnet**（BusyBox 1.17） |
 
-## 发布产物说明
+## 编译（Linux 服务器）
 
-从 Release 下载 `G100SP-17N3-256M-sysupgrade.bin`、`G100SP-17N3-256M-transit.itb`、`G100SP-17N3-256M.manifest`、`mtd_write_strict`、`mtd_erase_strict`、`g100p-migrate-256m.sh`、`g100s_mk_env.py`、`tftp_recv.py`、`SHA256SUMS.txt` 到电脑同一目录。
+三板型共用内核的发布构建见[构建工作流](../.github/workflows/build-istoreos-g100s.yml)，包括原生 CPU 频率策略和签名校验。以下是单独移植时使用的构建入口。
+
+```bash
+./tools/g100s-17n3/build-g100p-256m.sh --deps   # 首次运行：安装依赖和 Go bootstrap
+./tools/g100s-17n3/build-g100p-256m.sh          # 之后
+```
+
+产物在 `out-g100p-256m/`：`G100SP-17N3-256M-sysupgrade.bin`、`G100SP-17N3-256M-transit.itb`、`G100SP-17N3-256M.manifest`、`mtd_write_strict`、`mtd_erase_strict`、`g100p-migrate-256m.sh`、`g100s_mk_env.py`、`tftp_recv.py`、`SHA256SUMS.txt`。
 
 ## 刷机流程（电脑与光猫在同一网段，电脑 IP 记为 PC）
 
@@ -44,7 +51,7 @@
 4. **阶段二（内存过渡系统，192.168.1.1，SSH root 无密码）**：
    - 运行 `./g100p-migrate-256m.sh --stage2 --dir .`
    - 它会 ubiformat mtd8、写入最终 env，然后执行 `sysupgrade -n`。
-5. 重启后重新获取有线 DHCP 地址，访问 `http://192.168.1.1/`（自动跳转 `/ferro/`，不再使用 `/cgi-bin/luci`）。G100P 全新安装默认将 LAN 地址设为 `192.168.1.1`。**FerroOS 4.0 全新刷机默认空密码（不是 `password`）**，留空直接登录后按弹窗设置管理员密码；更多排查见 [常见问题与排障速查手册](FAQ_TROUBLESHOOTING_ZH.md)。
+5. 重启后重新获取有线 DHCP 地址，访问 `http://192.168.1.1/`（自动跳转 `/ferro/`，不再使用 `/cgi-bin/luci`）。G100P 全新安装的[初始化脚本](../package/zte/zte-pon-tools/files/99-zte-onu-network)将 LAN 地址设为 `192.168.1.1`。**FerroOS 4.0 全新刷机默认空密码（不是 `password`）**，留空直接登录后按弹窗设置管理员密码；更多排查见 [常见问题与排障速查手册](FAQ_TROUBLESHOOTING_ZH.md)。
 
 ## 安全设计
 

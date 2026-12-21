@@ -194,7 +194,7 @@ function buildPorts(ctx, ov, fttr) {
 
   const hasSfp = npu.sfp_combo === true, sfpOn = hasSfp && Boolean(npu.sfp_active), sfpIn = hasSfp && Boolean(npu.sfp_present);
   const sfpMode = String(npu.sfp_mode || 'eth');
-  const hasFttr = false;
+  const hasFttr = String(ov?.board_id || ctx?.board?.board_id || '').toLowerCase() !== 'g100p-17n6' && (fttr?.capabilities?.supported === true || Boolean(fttr?.olt_live));
   const io = (r, on) => (on ? { rx_bps: r.rx_bps, tx_bps: r.tx_bps, rx_bytes: r.rx_bytes, tx_bytes: r.tx_bytes } : { rx_bps: 0, tx_bps: 0, rx_bytes: 0, tx_bytes: 0 });
   const out = [];
 

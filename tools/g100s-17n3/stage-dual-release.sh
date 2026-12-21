@@ -26,14 +26,14 @@ fi
 target=$top/bin/targets/zte/zx279133
 packages=$target/packages
 arch='target-aarch64_cortex-a53_musl'
-linux=7.3.8
+linux=7.3.10
 ldir=$top/build_dir/$arch/linux-zte_zx279133/linux-$linux
 apk=$top/staging_dir/host/bin/apk
 secret=${BUILD_KEY_APK_SEC:-$top/private-key.pem}
 [[ -s "$secret" && -s public-key.pem && ! -L public-key.pem ]] || die "Missing APK signing pair"
 fingerprint=$(openssl pkey -pubin -in public-key.pem -outform DER | sha256sum | cut -d' ' -f1)
 [[ $fingerprint == "$expected" ]] || die "Build public key fingerprint mismatch"
-[[ -x $apk && -s $ldir/.vermagic ]] || die "Complete the 7.3.8 build first"
+[[ -x $apk && -s $ldir/.vermagic ]] || die "Complete the 7.3.10 build first"
 vermagic=$(tr -d '[:space:]' < "$ldir/.vermagic")
 [[ $vermagic =~ ^[0-9a-f]{32}$ ]] || die "Invalid kernel ABI hash"
 for opt in CPU_THERMAL CPU_FREQ_THERMAL THERMAL_GOV_STEP_WISE; do
@@ -44,7 +44,7 @@ grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$ldir/.config"
 grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
-              PACKAGE_zte-core PACKAGE_ferro-web \
+              PACKAGE_zte-miniolt PACKAGE_zte-core PACKAGE_ferro-web \
               PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core PACKAGE_zte-pon-tools \
               PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
               PACKAGE_zte-iptv-runtime PACKAGE_zte-roam-runtime \
@@ -59,8 +59,8 @@ for opt_m in PACKAGE_ddnsto PACKAGE_prplmesh PACKAGE_prplmesh-helper PACKAGE_kmo
     grep -Fxq "CONFIG_$opt_m=m" .config || die "Expected feed-optional CONFIG_$opt_m=m"
 done
 if grep -Eq '^CONFIG_(BUILDBOT|ALL_KMODS|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config ||
-   grep -Eq '^CONFIG_PACKAGE_(zte-miniolt|zte-fttrd|luci|luci-[a-z0-9-]+|istoreos-files|istoreos-intl|quickstart|taskd|lua|uhttpd-mod-ubus|samba4-server|unishare)=y$' .config; then
-    die "Incompatible build configuration (downstream PON/FTTR, legacy LuCI/iStoreOS, or unsafe option enabled)"
+   grep -Eq '^CONFIG_PACKAGE_(luci|luci-[a-z0-9-]+|istoreos-files|istoreos-intl|quickstart|taskd|lua|uhttpd-mod-ubus|samba4-server|unishare)=y$' .config; then
+    die "Incompatible build configuration (legacy LuCI/iStoreOS or unsafe option enabled)"
 fi
 for pkg in libxtables libip4tc libip6tc libiptext libiptext6 libiptext-nft \
            xtables-nft iptables-nft ip6tables-nft \
@@ -133,12 +133,10 @@ for board in sys.argv[5:]:
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota"):
+    for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if " squashfs-root/usr/sbin/zwrt-olt" in listing:
-        sys.exit(f"Forbidden downstream PON helper zwrt-olt in {board}")
-    if read("etc/zwrt_version").strip() != "4.2.0":
+    if read("etc/zwrt_version").strip() != "4.2.1":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -163,8 +161,8 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.0/packages.adb" not in defaults:
-        sys.exit(f"Missing v4.2.0 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.1/packages.adb" not in defaults:
+        sys.exit(f"Missing v4.2.1 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")

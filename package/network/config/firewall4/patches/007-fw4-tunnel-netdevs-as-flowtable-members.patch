@@ -1,0 +1,113 @@
+From: vhu231 <bocchi@ukr.net>
+Subject: [PATCH] fw4: kernel tunnel netdevs as software flowtable members
+
+A flow takes the flowtable fast path, software or hardware, only when its
+final device is a flowtable member. WireGuard, xfrm, DCO OpenVPN (ovpn),
+VXLAN, GRE and IP tunnels previously stayed out of the member list in both
+hardware and software modes, so every packet of their flows walked full
+netfilter.
+
+- Software mode: PPP carriers (resolved to their lower device) and
+  user-space /dev/net/tun devices (tun_flags / tun* / tap* / zt*, which
+  rely on dynamic peer MTU/MSS, fwmark routing, zfp-tun and user-space NAT)
+  stay excluded; kernel tunnel netdevs become flowtable members.
+- Hardware mode: kernel tunnel netdevs stay in when the offload driver binds
+  them as software-only members; a driver that refuses them still filters
+  them out in the per-device probe. User-space /dev/net/tun devices stay
+  excluded unless explicitly opted in elsewhere.
+- New default option flow_offloading_tunnels (default 1); 0 restores the
+  old behaviour in both modes.
+
+---
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index 764b9fc..1ebbef8 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -470,6 +470,35 @@ function resolve_lower_devices(devstatus, devname) {
+ 	return devs;
+ }
+ 
++/* PPP carriers resolve to their lower device (PPPoE) or have no flowtable
++ * path at all, so they never become flowtable members.
++ */
++function is_ppp_device(devname) {
++	return !!match(devname, /^(pppoe-|ppp)/) ||
++		trim(fs.readfile(`/sys/class/net/${devname}/type`) ?? '') == '512';
++}
++
++/* User-space /dev/net/tun interfaces (ZeroTier zt*, EasyTier tun0/et*,
++ * Tailscale, TUN-mode proxies, OpenVPN tun) rely on dynamic peer MTU/MSS,
++ * fwmark policy routing, zfp-tun and user-space NAT; exclude them from
++ * flowtable membership in both hardware and software modes.
++ */
++function is_tun_tap_device(devname) {
++	return fs.access(`/sys/class/net/${devname}/tun_flags`) ||
++		!!match(devname, /^(tun|tap|zt)/);
++}
++
++/* Tunnel and VPN netdevs: point-to-point L3 devices (wireguard, ovpn,
++ * xfrm: ARPHRD_NONE) and IP tunnels (ipip, ip6tnl, sit, gre, ip6gre),
++ * plus Ethernet-type tunnels recognised by name.
++ */
++function is_tunnel_device(devname) {
++	let type = trim(fs.readfile(`/sys/class/net/${devname}/type`) ?? '');
++
++	return (type in [ '65534', '768', '769', '776', '778', '823' ]) ||
++		!!match(devname, /^(tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm|ipsec|vti|ovpn|vxlan|geneve|zt)/);
++}
++
+ function nft_json_command(...args) {
+ 	let cmd = [ "/usr/sbin/nft", "--terse", "--json", ...args ];
+ 	let nft = fs.popen(join(" ", cmd), "r");
+@@ -564,10 +593,17 @@ return {
+ 			return null;
+ 
+ 		/* Software-only bridge ports and PPP carriers must not disable
+-		 * hardware offload on the other resolved lower devices.
++		 * hardware offload on the other resolved lower devices. Kernel
++		 * tunnel netdevs pass this probe where the offload driver binds
++		 * them as software-only members; flow_offloading_tunnels 0
++		 * leaves them out. User-space /dev/net/tun devices stay out.
+ 		 */
++		let tunnels = this.default_option("flow_offloading_tunnels");
++
+ 		devices = filter(sort(uniq(devices)),
+-			device => nft_try_hw_offload([device]));
++			device => !is_tun_tap_device(device) &&
++				(tunnels || !is_tunnel_device(device)) &&
++				nft_try_hw_offload([device]));
+ 
+ 		if (!length(devices) || !nft_try_hw_offload(devices)) {
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+@@ -596,6 +632,12 @@ return {
+ 
+ 			devices = [];
+ 
++			/* Kernel tunnel netdevs must be members for their flows
++			 * to take the software fast path at all; PPP carriers
++			 * and user-space /dev/net/tun devices stay out.
++			 */
++			let tunnels = this.default_option("flow_offloading_tunnels");
++
+ 			for (let zone in this.zones()) {
+ 				for (let device in zone.related_physdevs) {
+ 					let lowers = resolve_lower_devices(devstatus, device);
+@@ -603,7 +645,9 @@ return {
+ 
+ 					for (let cand in cands) {
+ 						if (fs.access(`/sys/class/net/${cand}`) &&
+-						    !match(cand, /^(pppoe-|ppp|tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm)/))
++						    !is_ppp_device(cand) &&
++						    !is_tun_tap_device(cand) &&
++						    (tunnels || !is_tunnel_device(cand)))
+ 							push(devices, cand);
+ 					}
+ 				}
+@@ -2062,6 +2106,7 @@ return {
+ 			disable_ipv6: [ "bool", null, UNSUPPORTED ],
+ 			flow_offloading: [ "bool", "0" ],
+ 			flow_offloading_hw: [ "bool", "0" ],
++			flow_offloading_tunnels: [ "bool", "1" ],
+ 
+ 			auto_includes: [ "bool", "1" ]
+ 		});

@@ -21,7 +21,7 @@ const KNOWN_ZONES = [
   { id: 'vpn', title: 'VPN / 专网区域', tone: 'warn', border: 'var(--amber)', desc: '隧道与专网互联区域。' },
   { id: '', title: '未指定区域', tone: 'muted', border: 'var(--line)', desc: '不加入防火墙区域，用于桥接/隔离。' },
 ];
-const FALLBACK_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'pon'];
+const FALLBACK_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'fttr0', 'pon'];
 const PPPOE_V6 = [['1', '自动开启（推荐）'], ['auto', '自动 (wan6)'], ['0', '关闭']];
 const V6_LBL = { server: '服务端', relay: '中继', hybrid: '混合', disabled: '已禁用' };
 const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;

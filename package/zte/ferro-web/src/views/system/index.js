@@ -25,7 +25,7 @@ import { renderAppStoreTab } from './app-store.js';
 
 const PLUGS = [
   ['ddnsto', 'DDNSTO 远程'], ['swanctl', 'IPsec 网关'], ['ttyd', '网页终端'], ['ksmbd', 'SMB 共享'],
-  ['miniupnpd', 'UPnP 映射'], ['ddns', '动态域名'], ['usteer', 'Wi-Fi 漫游'],
+  ['miniupnpd', 'UPnP 映射'], ['ddns', '动态域名'], ['usteer', 'Wi-Fi 漫游'], ['zte-fttrd', 'FTTR 从光猫'],
   ['zmeshd', 'ZMesh 组网'], ['zmesh-agent', 'ZMesh 代理'], ['prplmesh', 'EasyMesh (prplMesh)'],
   ['sqm-npu', '智能流控 SQM'], ['g100s-lowlat', '低延迟加速'],
 ];

@@ -52,6 +52,7 @@ ZTE_ONU_COMMON_PACKAGES := \
 	kmod-zte-direct-ge kmod-zte-npu-pon \
 	ferro-base-defaults zte-core ferro-web \
 	rpcd zte-pon-core zte-pon-tools zte-pon-runtime \
+	zte-fttrd \
 	npu-qos sqm-npu-policy zte-sqm-runtime zte-wifi7-runtime \
 	zte-iptv-runtime zte-iptv-omcproxy zte-iptv-msd \
 	kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-loop \
@@ -156,7 +157,7 @@ define Device/zte_g100s-17n3
   DEVICE_COMPAT_VERSION := 2.0
   DEVICE_COMPAT_MESSAGE := 464 MiB single-system UBI layout (mtd7 16 MiB kernel + mtd8 464 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100s-17n3 zte,zxen-g100s-17n3
 endef
 TARGET_DEVICES += zte_g100s-17n3
@@ -183,7 +184,7 @@ define Device/zte_g100p-17n3-256m
   DEVICE_COMPAT_VERSION := 1.0
   DEVICE_COMPAT_MESSAGE := 256 MiB NAND single-system UBI layout (mtd7 16 MiB kernel @ 0x1700000 + mtd8 213 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100p-17n3-256m
 endef
 TARGET_DEVICES += zte_g100p-17n3-256m
@@ -210,7 +211,7 @@ define Device/zte_g100p-17n6
   DEVICE_COMPAT_VERSION := 2.0
   DEVICE_COMPAT_MESSAGE := 464 MiB single-system UBI layout (mtd7 16 MiB kernel + mtd8 464 MiB ubi)
   KERNEL_SIZE := 15360k
-  DEVICE_PACKAGES += kmod-zte-zx279201 kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
+  DEVICE_PACKAGES += kmod-zte-zx279201 zte-miniolt kmod-mt7996e kmod-mt7990-firmware wpad-openssl iw iwinfo uboot-envtools zte-roam-runtime $(G100_BUILTIN_PACKAGES)
   SUPPORTED_DEVICES += zte,g100p-17n6
 endef
 TARGET_DEVICES += zte_g100p-17n6

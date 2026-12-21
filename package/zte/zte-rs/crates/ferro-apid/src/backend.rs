@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use zte_npu_ctl::fttr::{
+    inspect_olt_ownership_with_root, probe_fttr_capabilities_with,
+    resolve_olt_conflict_with_root, FttrSupportTier, OltControllerStack,
+};
 use zte_npu_ctl::npu_ctl::{LinuxNpuCtl, NpuCtl};
 use zte_npu_ctl::wan_ports::{
     collect_wan_phys_ports_with, flush_wan_binding, probe_usb_wan_offload_with,
@@ -1829,44 +1833,443 @@ pub fn handle_policy_metadata(policy_gen: u64, board: &BoardCapabilities) -> Htt
 }
 
 // ---------------------------------------------------------------------------
-// Standalone No-Downstream-PON release: `/api/wireless/fttr` & `/api/wireless/fttr/laser`
+// FTTR Capability Truth & Laser Safety (`/api/wireless/fttr`, `/api/wireless/fttr/laser`)
+// backed by real `zte-npu-ctl::fttr` + `zte-fttrd` ubus live telemetry fusion
 // ---------------------------------------------------------------------------
 
-pub fn handle_fttr_status(_sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+fn extract_json_f64_field(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let mut pos = 0usize;
+    while let Some(idx) = json[pos..].find(&needle) {
+        let after = &json[pos + idx + needle.len()..];
+        let after_ws = after.trim_start();
+        if let Some(val_start) = after_ws.strip_prefix(':') {
+            let v = val_start.trim_start();
+            let bytes = v.as_bytes();
+            let mut end = 0usize;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit()
+                    || matches!(bytes[end], b'-' | b'+' | b'.' | b'e' | b'E'))
+            {
+                end += 1;
+            }
+            if end > 0 {
+                if let Ok(num) = v[..end].parse::<f64>() {
+                    if num.is_finite() {
+                        return Some(num);
+                    }
+                }
+            }
+        }
+        pos += idx + needle.len();
+    }
+    None
+}
+
+/// Fuse raw `ubus call zte.fttr status` JSON into canonical `olt_live` object carrying
+/// BOTH English telemetry fields (`hw_ready`, `laser_on`, `calibrated`, `olt_tx_dbm`,
+/// `olt_bias_ma`, `olt_temp_c`, `olt_vcc_v`, `rogue_alarm`, `bip_errors`, `online_count`, `onus`)
+/// AND the canonical Chinese UI keys consumed by `fttr.js` (`运行状态`, `下行激光已开启`, `光模块`, `从光猫列表`).
+fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
+    let trimmed = raw_ubus.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let hw_ready = extract_json_bool(trimmed, "hw_ready")?;
+    let laser_on = extract_json_bool(trimmed, "laser_on").unwrap_or(false);
+    let calibrated = extract_json_bool(trimmed, "calibrated").unwrap_or(false);
+    let rogue_alarm = extract_json_bool(trimmed, "rogue_alarm").unwrap_or(false);
+    let bip_errors = extract_json_u64(trimmed, "bip_errors").unwrap_or(0);
+    let us_data_grant_bytes = extract_json_u64(trimmed, "us_data_grant_bytes");
+    let us_data_grant_mbps = extract_json_f64_field(trimmed, "us_data_grant_mbps");
+    let qw_period_s = extract_json_u64(trimmed, "qw_period_s");
+    let olt_tx_dbm = extract_json_f64_field(trimmed, "olt_tx_dbm");
+    let olt_bias_ma = extract_json_f64_field(trimmed, "olt_bias_ma");
+    let olt_temp_c = extract_json_f64_field(trimmed, "olt_temp_c");
+    let olt_vcc_v = extract_json_f64_field(trimmed, "olt_vcc_v");
+
+    struct ParsedFttrOnu {
+        onu_id: u64,
+        sn: String,
+        alias: String,
+        model: String,
+        online: bool,
+        blocked: bool,
+        state: String,
+        distance_m: Option<f64>,
+        olt_rx_dbm: Option<f64>,
+        onu_rx_dbm: Option<f64>,
+        onu_tx_dbm: Option<f64>,
+        data_gem: u64,
+        uptime_s: u64,
+        uni_count: usize,
+        first_vlan: Option<u64>,
+        raw_unis: Option<String>,
+    }
+
+    let mut onus: Vec<ParsedFttrOnu> = Vec::new();
+    if let Some(arr_body) = crate::domains_net::find_json_array_body(trimmed, "onus") {
+        for obj in crate::domains_net::split_json_array_objects(arr_body) {
+            let onu_id = extract_json_u64(obj, "onu_id").unwrap_or(0);
+            let sn = extract_json_string(obj, "sn").unwrap_or_default();
+            let alias = extract_json_string(obj, "alias").unwrap_or_else(|| sn.clone());
+            let model = extract_json_string(obj, "model").unwrap_or_default();
+            let online = extract_json_bool(obj, "online").unwrap_or(false);
+            let blocked = extract_json_bool(obj, "blocked").unwrap_or(false);
+            let state = extract_json_string(obj, "state").unwrap_or_else(|| {
+                if blocked {
+                    "blocked".to_string()
+                } else if online {
+                    "online".to_string()
+                } else {
+                    "offline".to_string()
+                }
+            });
+            let distance_m = extract_json_f64_field(obj, "distance_m");
+            let olt_rx_dbm = extract_json_f64_field(obj, "olt_rx_dbm");
+            let onu_rx_dbm = extract_json_f64_field(obj, "onu_rx_dbm");
+            let onu_tx_dbm = extract_json_f64_field(obj, "onu_tx_dbm");
+            let data_gem = extract_json_u64(obj, "data_gem").unwrap_or(0);
+            let uptime_s = extract_json_u64(obj, "uptime_s").unwrap_or(0);
+            let (uni_count, first_vlan, raw_unis) =
+                if let Some(u_body) = crate::domains_net::find_json_array_body(obj, "unis") {
+                    let u_objs = crate::domains_net::split_json_array_objects(u_body);
+                    let fv = u_objs
+                        .iter()
+                        .find_map(|u| extract_json_u64(u, "vlan_id").filter(|&v| v > 0));
+                    (u_objs.len(), fv, Some(format!("[{u_body}]")))
+                } else {
+                    (0, None, None)
+                };
+            onus.push(ParsedFttrOnu {
+                onu_id,
+                sn,
+                alias,
+                model,
+                online,
+                blocked,
+                state,
+                distance_m,
+                olt_rx_dbm,
+                onu_rx_dbm,
+                onu_tx_dbm,
+                data_gem,
+                uptime_s,
+                uni_count,
+                first_vlan,
+                raw_unis,
+            });
+        }
+    }
+
+    let online_count = extract_json_u64(trimmed, "online_count")
+        .unwrap_or_else(|| onus.iter().filter(|o| o.online && !o.blocked).count() as u64);
+    let bridged_count = onus
+        .iter()
+        .filter(|o| o.online && !o.blocked && (o.data_gem > 0 || o.uni_count > 0 || o.state == "online"))
+        .count() as u64;
+    let first_olt_rx = onus
+        .iter()
+        .find(|o| o.online)
+        .and_then(|o| o.olt_rx_dbm)
+        .filter(|&v| v < -0.5);
+
+    let run_state = if hw_ready || laser_on {
+        "running"
+    } else {
+        "stopped"
+    };
+    let optical_health = if rogue_alarm {
+        "严重告警"
+    } else if !laser_on {
+        "激光关闭"
+    } else if calibrated && hw_ready {
+        "正常"
+    } else {
+        "待检测"
+    };
+
+    let write_onu_entry = |w: &mut JsonWriter, o: &ParsedFttrOnu| {
+        let vendor = if o.sn.len() >= 4 {
+            &o.sn[..4]
+        } else {
+            ""
+        };
+        let status_zh = if o.blocked {
+            "已拦截"
+        } else if o.online {
+            "在线已桥接"
+        } else {
+            "离线"
+        };
+        let link_health = if o.blocked {
+            "异常"
+        } else if !o.online {
+            "离线"
+        } else {
+            match o.onu_rx_dbm {
+                Some(rx) if (-27.0..=-8.0).contains(&rx) => "良好",
+                Some(rx) if rx < -27.0 => "偏低预警",
+                Some(rx) if rx > -8.0 && rx < -0.1 => "偏高预警",
+                _ => "正常",
+            }
+        };
+        w.begin_obj();
+        w.kv_u64("onu_id", o.onu_id);
+        w.kv_u64("编号", o.onu_id);
+        w.kv_str("sn", &o.sn);
+        w.kv_str("序列号", &o.sn);
+        w.kv_str("alias", &o.alias);
+        w.kv_str("model", &o.model);
+        w.kv_str("厂商识别码", vendor);
+        w.kv_bool("online", o.online);
+        w.kv_bool("blocked", o.blocked);
+        w.kv_str("state", &o.state);
+        w.kv_str("状态", status_zh);
+        match o.distance_m {
+            Some(v) => w.kv_f64("distance_m", v, 1),
+            None => w.kv_null("distance_m"),
+        }
+        match o.olt_rx_dbm {
+            Some(v) => w.kv_f64("olt_rx_dbm", v, 2),
+            None => w.kv_null("olt_rx_dbm"),
+        }
+        match o.onu_rx_dbm {
+            Some(v) => {
+                w.kv_f64("onu_rx_dbm", v, 2);
+                w.kv_f64("接收光功率dBm", v, 2);
+            }
+            None => {
+                w.kv_null("onu_rx_dbm");
+                w.kv_null("接收光功率dBm");
+            }
+        }
+        match o.onu_tx_dbm {
+            Some(v) => {
+                w.kv_f64("onu_tx_dbm", v, 2);
+                w.kv_f64("发射光功率dBm", v, 2);
+            }
+            None => {
+                w.kv_null("onu_tx_dbm");
+                w.kv_null("发射光功率dBm");
+            }
+        }
+        w.kv_str("光链路健康", link_health);
+        w.kv_u64("data_gem", o.data_gem);
+        w.kv_u64("业务GEM通道", o.data_gem);
+        w.kv_u64("已桥接网口数", o.uni_count as u64);
+        if let Some(vid) = o.first_vlan {
+            w.kv_u64("隔离VLAN", vid);
+        }
+        w.kv_u64("uptime_s", o.uptime_s);
+        if let Some(ref ru) = o.raw_unis {
+            w.kv_raw("unis", ru);
+        }
+        w.end_obj();
+    };
+
+    let mut w = JsonWriter::with_capacity(2048);
+    w.begin_obj();
+    w.kv_str("controller", "zte-fttrd");
+    w.kv_str("制式编码", "gpon");
+    w.kv_str("制式名称", "GPON 下行光口");
+    w.kv_u64("光口号", 0);
+    w.kv_bool("已初始化", hw_ready);
+    w.kv_str("运行状态", run_state);
+    w.kv_bool("故障状态", rogue_alarm);
+    w.kv_bool("下行激光已开启", laser_on);
+    w.kv_str("激光状态", if laser_on { "on" } else { "off" });
+    w.kv_bool("激光状态已知", true);
+    w.kv_str("业务模式", "FTTR 自动桥接");
+    w.kv_bool("客户端横向隔离", false);
+    w.kv_u64("已登记从光猫总数", onus.len() as u64);
+    w.kv_u64("在线从光猫数", online_count);
+    w.kv_u64("已完成桥接下发数", bridged_count);
+    w.kv_u64("当前活跃告警数", if rogue_alarm { 1 } else { 0 });
+    // Direct zte-fttrd English telemetry fields
+    w.kv_bool("hw_ready", hw_ready);
+    w.kv_bool("laser_on", laser_on);
+    w.kv_bool("calibrated", calibrated);
+    match olt_tx_dbm {
+        Some(v) => w.kv_f64("olt_tx_dbm", v, 2),
+        None => w.kv_null("olt_tx_dbm"),
+    }
+    match olt_bias_ma {
+        Some(v) => w.kv_f64("olt_bias_ma", v, 2),
+        None => w.kv_null("olt_bias_ma"),
+    }
+    match olt_temp_c {
+        Some(v) => w.kv_f64("olt_temp_c", v, 2),
+        None => w.kv_null("olt_temp_c"),
+    }
+    match olt_vcc_v {
+        Some(v) => w.kv_f64("olt_vcc_v", v, 3),
+        None => w.kv_null("olt_vcc_v"),
+    }
+    w.kv_bool("rogue_alarm", rogue_alarm);
+    w.kv_u64("bip_errors", bip_errors);
+    if let Some(v) = us_data_grant_bytes {
+        w.kv_u64("us_data_grant_bytes", v);
+    }
+    if let Some(v) = us_data_grant_mbps {
+        w.kv_f64("us_data_grant_mbps", v, 1);
+    }
+    if let Some(v) = qw_period_s {
+        w.kv_u64("qw_period_s", v);
+    }
+    w.kv_u64("online_count", online_count);
+
+    // Optical module sub-object expected by fttr.js
+    w.key_obj("光模块");
+    w.kv_str("光模块型号", "UX3326S");
+    w.kv_bool("硬件就绪", hw_ready);
+    w.kv_bool("激光已开启", laser_on);
+    w.kv_bool("标定已加载", calibrated);
+    w.kv_bool("初始化校验通过", hw_ready);
+    match olt_tx_dbm {
+        Some(v) => w.kv_f64("发射光功率dBm", v, 2),
+        None => w.kv_null("发射光功率dBm"),
+    }
+    match first_olt_rx {
+        Some(v) => w.kv_f64("接收光功率dBm", v, 2),
+        None => w.kv_null("接收光功率dBm"),
+    }
+    match olt_bias_ma {
+        Some(v) => w.kv_f64("偏置电流mA", v, 2),
+        None => w.kv_null("偏置电流mA"),
+    }
+    match olt_temp_c {
+        Some(v) => w.kv_f64("模块温度C", v, 1),
+        None => w.kv_null("模块温度C"),
+    }
+    match olt_vcc_v {
+        Some(v) => w.kv_f64("供电电压V", v, 3),
+        None => w.kv_null("供电电压V"),
+    }
+    w.kv_str("光衰告警级别", optical_health);
+    w.end_obj();
+
+    // ONU lists (both `从光猫列表` and `onus`)
+    w.key_arr("从光猫列表");
+    for o in &onus {
+        write_onu_entry(&mut w, o);
+    }
+    w.end_arr();
+    w.key_arr("onus");
+    for o in &onus {
+        write_onu_entry(&mut w, o);
+    }
+    w.end_arr();
+    w.end_obj();
+    Some(w.into_string())
+}
+
+fn fetch_zte_fttrd_live_json(
+    sysroot: Option<&Path>,
+    ownership: &zte_npu_ctl::fttr::OltOwnershipSnapshot,
+) -> Option<String> {
+    if ownership.active_owner == Some(OltControllerStack::ZwrtOlt) {
+        return None;
+    }
+    if let Some(root) = sysroot {
+        let raw = fs::read_to_string(root.join("tmp/zte_fttr_status.json")).ok()?;
+        return build_zte_fttrd_olt_live_json(&raw);
+    }
+    let fttrd_likely = ownership.active_owner == Some(OltControllerStack::ZteFttrd)
+        || ownership
+            .enabled_in_uci
+            .contains(&OltControllerStack::ZteFttrd)
+        || Path::new("/usr/sbin/zte-fttrd").exists();
+    if !fttrd_likely {
+        return None;
+    }
+    let (code, stdout, _) = crate::live_hw::run_cmd_capture_timeout(
+        "ubus",
+        &["call", "zte.fttr", "status"],
+        2000,
+    )
+    .ok()?;
+    if code != 0 || stdout.trim().is_empty() {
+        return None;
+    }
+    build_zte_fttrd_olt_live_json(&stdout)
+}
+
+pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    let fs_ops = match sysroot {
+        Some(r) => RealTopologyFs::with_root(r.to_path_buf()),
+        None => RealTopologyFs::new(),
+    };
+    let matrix = probe_fttr_capabilities_with(&fs_ops);
+    let ownership = inspect_olt_ownership_with_root(sysroot);
+    let olt_json = fetch_zte_fttrd_live_json(sysroot, &ownership)
+        .or_else(|| crate::live_hw::fetch_fttr_olt_json(sysroot));
+    let laser_on = olt_json.as_deref().and_then(|j| {
+        extract_json_bool(j, "laser_on")
+            .or_else(|| extract_json_bool(j, "下行激光已开启"))
+            .or_else(|| extract_json_bool(j, "tx_laser"))
+    });
+    let running_from_olt = olt_json
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "运行状态"))
+        .is_some_and(|s| s == "running");
+    let enabled = running_from_olt
+        || laser_on == Some(true)
+        || !ownership.enabled_in_uci.is_empty()
+        || ownership.holder_alive;
+
     let now_ms = monotonic_ms();
-    let note = "当前无下联 PON 独立版固件未启用下联 FTTR / Mini-OLT 功能。";
     let receipt = Receipt5D {
         config_saved: true,
-        runtime_applied: false,
-        hw_programmed: HwProgrammed::NotApplicable,
+        runtime_applied: matrix.is_supported(),
+        hw_programmed: if matrix.is_supported() && laser_on == Some(true) {
+            HwProgrammed::True
+        } else if matrix.is_supported() {
+            HwProgrammed::Unknown
+        } else {
+            HwProgrammed::NotApplicable
+        },
         evidence_verified: EvidenceLevel::Direct,
         rollback_ready: true,
-        stage: ExecutionStage::Observed,
-        health: HealthStatus::Healthy,
+        stage: if running_from_olt && laser_on == Some(true) {
+            ExecutionStage::Proven
+        } else {
+            ExecutionStage::Observed
+        },
+        health: if ownership.has_conflict {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
         evidence: EvidenceLevel::Direct,
         freshness: Freshness::Fresh,
-        support: crate::receipt::SupportLevel::Unsupported,
+        support: board.fttr_uni56,
         sampled_mono_ms: now_ms,
         ttl_ms: 5000,
-        summary: note.to_string(),
+        summary: matrix.user_facing_note.clone(),
     };
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(3072);
     w.begin_obj();
     w.kv_str("board_id", &board.board_id);
     w.kv_str("compatible", &board.compatible);
-    w.kv_bool("enabled", false);
-    w.kv_null("laser_on");
-    w.key_obj("capabilities");
-    w.kv_str("board_id", &board.board_id);
-    w.kv_str("support_tier", "unsupported");
-    w.kv_str("user_facing_note", note);
-    w.end_obj();
+    w.kv_bool("enabled", enabled);
+    match laser_on {
+        Some(v) => w.kv_bool("laser_on", v),
+        None => w.kv_null("laser_on"),
+    }
+    w.kv_raw("capabilities", &matrix.to_json());
+    w.kv_raw("ownership", &ownership.to_json());
+    if let Some(ref j) = olt_json {
+        w.kv_raw("olt_live", j);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
+/// Execute FTTR Mini-OLT / laser safety control action (`start` | `stop` | `laser_on` | `laser_off` | `{enabled: bool}`).
+/// Wired by `server.rs` via `handle_fttr_laser_req`; legacy `handle_fttr_laser` preserved for compatibility.
 pub fn handle_fttr_laser_req(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -1894,28 +2297,363 @@ pub fn handle_fttr_laser(
 
 fn execute_fttr_laser_action(
     action: &str,
-    _sysroot: Option<&Path>,
-    _board: &BoardCapabilities,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
     if !matches!(
         action,
-        "start" | "stop" | "laser_on" | "laser_off" | "status" | "resolve_conflict"
+        "start" | "stop" | "laser_on" | "laser_off" | "rescan" | "status" | "resolve_conflict"
     ) {
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be start, stop, laser_on, laser_off, status, or resolve_conflict",
+            "action must be start, stop, laser_on, laser_off, rescan, status, or resolve_conflict",
             request_id,
         );
     }
-    HttpResponse::error_json_reason(
-        409,
-        "BOARD_CAPABILITY_UNSUPPORTED",
-        "当前无下联 PON 独立版固件未启用下联 FTTR / Mini-OLT 控制功能。",
-        request_id,
-        "fttr_unsupported_on_board",
-    )
+    if board.fttr_matrix.support_tier == FttrSupportTier::Unsupported {
+        return HttpResponse::error_json_reason(
+            409,
+            "BOARD_CAPABILITY_UNSUPPORTED",
+            &board.fttr_matrix.user_facing_note,
+            request_id,
+            "fttr_unsupported_on_board",
+        );
+    }
+    let mut ownership = inspect_olt_ownership_with_root(sysroot);
+    // Emergency laser_off / stop and explicit resolve_conflict are always permitted even during conflict.
+    let bypass_conflict_gate = matches!(action, "laser_off" | "stop" | "resolve_conflict");
+    if ownership.has_conflict && !bypass_conflict_gate {
+        return HttpResponse::error_json_with_details(
+            409,
+            "OLT_OWNER_CONFLICT",
+            "competing OLT controller stack holds /dev/peripheral or UCI lock",
+            request_id,
+            &ownership.to_json(),
+        );
+    }
+
+    let live = sysroot.is_none() && is_live_openwrt_router();
+    let mut executed = false;
+    let mut exit_code: i32 = 0;
+    let mut detail = format!("FTTR OLT action '{action}' validated");
+
+    let mut resolution_json: Option<String> = None;
+
+    if action == "resolve_conflict" {
+        if live {
+            for svc in ["/etc/init.d/zwrt-olt", "/etc/init.d/zte-miniolt"] {
+                if Path::new(svc).exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(svc, &["stop"], 5000);
+                }
+            }
+        }
+        match resolve_olt_conflict_with_root(sysroot, OltControllerStack::ZteFttrd) {
+            Ok(res) => {
+                ownership = res.snapshot.clone();
+                resolution_json = Some(res.to_json());
+                executed = live;
+                detail = if !ownership.has_conflict {
+                    "FTTR OLT 控制器冲突已清理，保留 zte-fttrd 为唯一主控".to_string()
+                } else {
+                    "已清理可回收锁与竞争配置，但仍有存活竞争进程占用光口锁".to_string()
+                };
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "OLT_CONFLICT_RESOLVE_FAILED",
+                    &format!("resolve_olt_conflict failed: {e}"),
+                    request_id,
+                );
+            }
+        }
+    } else if live && action != "status" {
+        let uci = if Path::new("/sbin/uci").exists() {
+            "/sbin/uci"
+        } else {
+            "uci"
+        };
+        let has_fttrd = Path::new("/etc/init.d/zte-fttrd").exists();
+        let has_zwrt_olt = Path::new("/etc/init.d/zwrt-olt").exists();
+        let use_fttrd = has_fttrd
+            && (!has_zwrt_olt || ownership.active_owner != Some(OltControllerStack::ZwrtOlt));
+
+        let res: Result<(i32, String), String> = if use_fttrd {
+            // Helper for real `ubus call zte.fttr action '{"cmd":"..."}'` hot-control
+            let ubus_fttr_cmd = |cmd: &str| -> Result<(i32, String), String> {
+                let payload = format!(r#"{{"cmd":"{cmd}"}}"#);
+                let (c, out, err) = crate::live_hw::run_cmd_capture_timeout(
+                    "ubus",
+                    &["call", "zte.fttr", "action", &payload],
+                    5000,
+                )?;
+                if c != 0 {
+                    let msg = if err.trim().is_empty() { out } else { err };
+                    return Ok((c, msg));
+                }
+                if extract_json_bool(&out, "ok") == Some(false) {
+                    let err_code = extract_json_u64(&out, "code").unwrap_or(1) as i32;
+                    return Ok((
+                        if err_code == 0 { 1 } else { err_code },
+                        format!("zte.fttr action '{cmd}' rejected: {}", out.trim()),
+                    ));
+                }
+                Ok((0, out))
+            };
+            match action {
+                "laser_on" => {
+                    // Prefer hot-control via ubus (zero service restart); fall back to starting
+                    // zte-fttrd only if ubus object zte.fttr is not registered yet.
+                    match ubus_fttr_cmd("laser_on") {
+                        Ok((0, out)) => Ok((0, out)),
+                        Ok((c, msg))
+                            if c == 4 || msg.contains("Not found") || msg.contains("not found") =>
+                        {
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                uci,
+                                &["set", "zte_fttr.global.enabled=1"],
+                                3000,
+                            );
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                uci,
+                                &["commit", "zte_fttr"],
+                                3000,
+                            );
+                            crate::live_hw::run_cmd_capture_timeout(
+                                "/etc/init.d/zte-fttrd",
+                                &["restart"],
+                                8000,
+                            )
+                            .map(|(rc, out, err)| (rc, if err.trim().is_empty() { out } else { err }))
+                        }
+                        other => other,
+                    }
+                }
+                "laser_off" => {
+                    // P0 hot-control: disable laser via ubus WITHOUT writing enabled=0 or stopping
+                    // zte-fttrd, preserving daemon monitoring & optical telemetry!
+                    match ubus_fttr_cmd("laser_off") {
+                        Ok((0, out)) => Ok((0, out)),
+                        Ok((c, msg))
+                            if c == 4 || msg.contains("Not found") || msg.contains("not found") =>
+                        {
+                            if Path::new("/usr/sbin/zwrt-olt").exists() {
+                                crate::live_hw::run_cmd_capture_timeout(
+                                    "/usr/sbin/zwrt-olt",
+                                    &["laser-off"],
+                                    3000,
+                                )
+                                .map(|(rc, out, err)| {
+                                    (rc, if err.trim().is_empty() { out } else { err })
+                                })
+                            } else {
+                                Err(format!(
+                                    "zte.fttr ubus service unavailable for laser_off: {}",
+                                    msg.trim()
+                                ))
+                            }
+                        }
+                        other => other,
+                    }
+                }
+                "rescan" => ubus_fttr_cmd("rescan"),
+                "start" => {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        uci,
+                        &["set", "zte_fttr.global.enabled=1"],
+                        3000,
+                    );
+                    let _ =
+                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zte-fttrd",
+                        &["restart"],
+                        8000,
+                    )
+                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                }
+                "stop" => {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        uci,
+                        &["set", "zte_fttr.global.enabled=0"],
+                        3000,
+                    );
+                    let _ =
+                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
+                    crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zte-fttrd",
+                        &["stop"],
+                        8000,
+                    )
+                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                }
+                _ => Ok((0, String::new())),
+            }
+        } else {
+            match action {
+                "start" | "laser_on" => {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        uci,
+                        &["set", "zwrt-olt.main.enabled=1"],
+                        3000,
+                    );
+                    let _ =
+                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
+                    if has_zwrt_olt {
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zwrt-olt",
+                            &["restart"],
+                            5000,
+                        )
+                        .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                    } else {
+                        Err("neither /etc/init.d/zte-fttrd nor /etc/init.d/zwrt-olt installed"
+                            .to_string())
+                    }
+                }
+                "stop" => {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        uci,
+                        &["set", "zwrt-olt.main.enabled=0"],
+                        3000,
+                    );
+                    let _ =
+                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
+                    let mut code = 0;
+                    let mut msg = String::new();
+                    if has_zwrt_olt {
+                        if let Ok((c, out, err)) = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zwrt-olt",
+                            &["stop"],
+                            5000,
+                        ) {
+                            code = c;
+                            msg = if err.trim().is_empty() { out } else { err };
+                        }
+                    }
+                    if Path::new("/usr/sbin/zwrt-olt").exists() {
+                        if let Ok((c, _, err)) = crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zwrt-olt",
+                            &["laser-off"],
+                            3000,
+                        ) {
+                            if c != 0 && code == 0 {
+                                code = c;
+                                msg = err;
+                            }
+                        }
+                    }
+                    Ok((code, msg))
+                }
+                "laser_off" => {
+                    let mut code = 0;
+                    let mut msg = String::new();
+                    if Path::new("/usr/sbin/zwrt-olt").exists() {
+                        match crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zwrt-olt",
+                            &["laser-off"],
+                            3000,
+                        ) {
+                            Ok((c, out, err)) => {
+                                code = c;
+                                msg = if err.trim().is_empty() { out } else { err };
+                            }
+                            Err(e) => {
+                                return HttpResponse::error_json(
+                                    500,
+                                    "INTERNAL_ERROR",
+                                    &e,
+                                    request_id,
+                                )
+                            }
+                        }
+                    }
+                    if has_zwrt_olt {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zwrt-olt",
+                            &["stop"],
+                            5000,
+                        );
+                    }
+                    Ok((code, msg))
+                }
+                _ => Ok((0, String::new())),
+            }
+        };
+        match res {
+            Ok((c, msg)) => {
+                executed = true;
+                exit_code = c;
+                detail = if msg.trim().is_empty() {
+                    format!("FTTR OLT action '{action}' completed (exit={c})")
+                } else {
+                    format!("FTTR OLT action '{action}' exit={c}: {}", msg.trim())
+                };
+                if c != 0 {
+                    return HttpResponse::error_json(502, "FTTR_ACTION_FAILED", &detail, request_id);
+                }
+            }
+            Err(e) => {
+                return HttpResponse::error_json(502, "FTTR_ACTION_FAILED", &e, request_id);
+            }
+        }
+    }
+
+    let now_ms = monotonic_ms();
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: !live || (executed && exit_code == 0) || action == "status",
+        hw_programmed: if executed && exit_code == 0 {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::Unknown
+        },
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: if executed {
+            ExecutionStage::Observed
+        } else {
+            ExecutionStage::Accepted
+        },
+        health: if exit_code == 0 {
+            HealthStatus::Healthy
+        } else {
+            HealthStatus::Degraded
+        },
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: board.fttr_uni56,
+        sampled_mono_ms: now_ms,
+        ttl_ms: 2000,
+        summary: detail.clone(),
+    };
+
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_bool("ok", exit_code == 0);
+    w.kv_str("action", action);
+    if action == "resolve_conflict" {
+        w.kv_bool("resolved", !ownership.has_conflict);
+        if let Some(ref rj) = resolution_json {
+            w.kv_raw("resolution", rj);
+        }
+    }
+    if matches!(action, "start" | "laser_on" | "stop" | "laser_off") {
+        w.kv_bool("enabled", matches!(action, "start" | "laser_on"));
+    }
+    w.kv_bool("executed", executed);
+    w.kv_i64("exit_code", exit_code as i64);
+    w.kv_str("message", &detail);
+    w.kv_bool("optical_safety_decoupled_from_web", true);
+    w.kv_raw("ownership", &ownership.to_json());
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2442,6 +3180,174 @@ mod tests {
     }
 
     #[test]
+    fn fttr_laser_req_validates_actions_and_enforces_board_capability() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let n6 = BoardCapabilities::g100p_17n6();
+        let req_on = make_req(
+            "POST",
+            "/api/wireless/fttr/laser",
+            "",
+            r#"{"action":"start","confirm":true}"#,
+        );
+        let r_n6 = handle_fttr_laser_req(&req_on, Some(&dir), &n6, "req-fttr-1");
+        assert_eq!(r_n6.status, 409);
+        assert!(String::from_utf8_lossy(&r_n6.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
+
+        let s17 = BoardCapabilities::g100s_17n3();
+        for act in ["start", "stop", "laser_on", "laser_off"] {
+            let req = make_req(
+                "POST",
+                "/api/wireless/fttr/laser",
+                "",
+                &format!(r#"{{"action":"{act}","confirm":true}}"#),
+            );
+            let resp = handle_fttr_laser_req(&req, Some(&dir), &s17, "req-fttr-2");
+            assert_eq!(resp.status, 200, "action {act} failed");
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(body.contains(&format!(r#""action":"{act}""#)));
+            assert!(body.contains(r#""executed":false"#)); // sysroot test mode never runs live cmds
+        }
+
+        let bad_req = make_req(
+            "POST",
+            "/api/wireless/fttr/laser",
+            "",
+            r#"{"action":"invalid_op"}"#,
+        );
+        let r_bad = handle_fttr_laser_req(&bad_req, Some(&dir), &s17, "req-fttr-3");
+        assert_eq!(r_bad.status, 400);
+
+        // Also accepts `{ "enabled": true|false }` for the PON/FTTR dual optical toggle
+        let r_en = handle_fttr_laser_req(
+            &make_req("POST", "/api/wireless/fttr/laser", "", r#"{"enabled":true}"#),
+            Some(&dir),
+            &s17,
+            "req-fttr-4",
+        );
+        assert_eq!(r_en.status, 200);
+        let b_en = String::from_utf8_lossy(&r_en.body);
+        assert!(b_en.contains(r#""action":"start""#), "{b_en}");
+        assert!(b_en.contains(r#""enabled":true"#), "{b_en}");
+
+        let r_dis = handle_fttr_laser_req(
+            &make_req("POST", "/api/wireless/fttr/laser", "", r#"{"enabled":false}"#),
+            Some(&dir),
+            &s17,
+            "req-fttr-5",
+        );
+        assert_eq!(r_dis.status, 200);
+        let b_dis = String::from_utf8_lossy(&r_dis.body);
+        assert!(b_dis.contains(r#""action":"stop""#), "{b_dis}");
+        assert!(b_dis.contains(r#""enabled":false"#), "{b_dis}");
+
+        // zte-fttrd ubus JSON fusion into olt_live (both English telemetry & Chinese fttr.js keys)
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("var/lock/zte-fttr.lock")).unwrap();
+        fs::write(
+            dir.join("etc/config/zte_fttr"),
+            "config fttr 'global'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/zwrt-olt"),
+            "config olt 'main'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"bip_errors":0,"laser_on":true,"calibrated":true,"olt_tx_dbm":3.52,"olt_bias_ma":18.4,"olt_temp_c":44.5,"olt_vcc_v":3.31,"rogue_alarm":false,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG11223344","alias":"客厅从光猫","model":"G7615","online":true,"blocked":false,"state":"online","distance_m":18.5,"olt_rx_dbm":-17.4,"onu_rx_dbm":-16.2,"onu_tx_dbm":2.1,"data_gem":257,"uptime_s":3600,"unis":[{"port":1,"link":true,"speed_mbps":2500,"max_speed_mbps":2500,"vlan_id":0}]}]}"#,
+        )
+        .unwrap();
+
+        let st_resp = handle_fttr_status(Some(&dir), &s17);
+        assert_eq!(st_resp.status, 200);
+        let st_body = String::from_utf8_lossy(&st_resp.body);
+        assert!(st_body.contains(r#""enabled":true"#), "{st_body}");
+        assert!(st_body.contains(r#""laser_on":true"#), "{st_body}");
+        assert!(st_body.contains(r#""运行状态":"running""#), "{st_body}");
+        assert!(st_body.contains(r#""下行激光已开启":true"#), "{st_body}");
+        assert!(st_body.contains(r#""olt_tx_dbm":3.52"#), "{st_body}");
+        assert!(st_body.contains(r#""发射光功率dBm":3.52"#), "{st_body}");
+        assert!(st_body.contains(r#""标定已加载":true"#), "{st_body}");
+        assert!(st_body.contains(r#""online_count":1"#), "{st_body}");
+        assert!(st_body.contains(r#""在线从光猫数":1"#), "{st_body}");
+        assert!(st_body.contains(r#""ZTEG11223344""#), "{st_body}");
+
+        // resolve_conflict cleans stale lock & competing zwrt-olt UCI so ownership conflict clears
+        let rc_resp = handle_fttr_laser_req(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/laser",
+                "",
+                r#"{"action":"resolve_conflict","confirm":true}"#,
+            ),
+            Some(&dir),
+            &s17,
+            "req-fttr-rc",
+        );
+        assert_eq!(rc_resp.status, 200);
+        let rc_body = String::from_utf8_lossy(&rc_resp.body);
+        assert!(rc_body.contains(r#""action":"resolve_conflict""#), "{rc_body}");
+        assert!(rc_body.contains(r#""resolved":true"#), "{rc_body}");
+        assert!(rc_body.contains(r#""has_conflict":false"#), "{rc_body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fttr_status_skips_zte_fttrd_and_reads_zwrt_olt_state_json_when_zwrt_olt_owns_lock() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_zwrt_olt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(dir.join("var/lock")).unwrap();
+        fs::create_dir_all(dir.join("var/run/zwrt-olt")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::write(dir.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(
+            dir.join("var/lock/ferro-olt-owner.lock"),
+            format!(
+                "owner=zwrt-olt\npid={}\nperipheral=/dev/peripheral\nacquired_at=1735000000\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        // Both zte-fttrd stub and zwrt-olt live state exist; active_owner=zwrt-olt MUST win.
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":false,"online_count":9,"onus":[{"onu_id":9,"sn":"STALEFTTR99"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("var/run/zwrt-olt/state.json"),
+            format!(
+                r#"{{"running":true,"pid":{},"status":{{"运行状态":"running","下行激光已开启":true,"在线从光猫数":1}},"onus":{{"总数":1,"从光猫列表":[{{"编号":1,"序列号":"ZWRT0001"}}]}},"alarms":{{"总数":0}},"diag":{{"发射光功率dBm":3.4}},"policy":{{"mode":"bridge"}}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::detect(Some(&dir));
+        let ownership = inspect_olt_ownership_with_root(Some(&dir));
+        assert_eq!(ownership.active_owner, Some(OltControllerStack::ZwrtOlt));
+        assert!(fetch_zte_fttrd_live_json(Some(&dir), &ownership).is_none());
+
+        let resp = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains(r#""enabled":true"#), "{body}");
+        assert!(body.contains(r#""laser_on":true"#), "{body}");
+        assert!(body.contains(r#""ZWRT0001""#), "{body}");
+        assert!(body.contains(r#""diag":{"发射光功率dBm":3.4}"#), "{body}");
+        assert!(!body.contains("STALEFTTR99"), "zte-fttrd must not preempt zwrt-olt: {body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wan_multiwan_exposes_pppoe_account_carrier_and_real_redial_validates_safely() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_mwan_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2565,6 +3471,21 @@ mod tests {
     }
 
     #[test]
+    fn fttr_status_preserves_real_model_vendor_oui_and_uni_max_speed_mbps() {
+        let raw = r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"us_data_grant_bytes":18000,"us_data_grant_mbps":1152.0,"qw_period_s":30,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG12345678","alias":"客厅从光猫","model":"G1612-C","online":true,"blocked":false,"state":"online","distance_m":12.5,"olt_rx_dbm":-17.2,"onu_rx_dbm":-14.8,"onu_tx_dbm":2.1,"data_gem":256,"uptime_s":3600,"unis":[{"port":1,"link":true,"speed_mbps":1000,"max_speed_mbps":2500,"vlan_id":100},{"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000}]}]}"#;
+        let out = build_zte_fttrd_olt_live_json(raw).expect("fused olt_live json");
+        assert!(out.contains(r#""model":"G1612-C""#), "{out}");
+        assert!(out.contains(r#""厂商识别码":"ZTEG""#), "vendor OUI must not duplicate model: {out}");
+        assert!(out.contains(r#""已桥接网口数":2"#), "{out}");
+        assert!(out.contains(r#""隔离VLAN":100"#), "{out}");
+        assert!(out.contains(r#""max_speed_mbps":2500"#), "{out}");
+        assert!(out.contains(r#""max_speed_mbps":1000"#), "{out}");
+        assert!(out.contains(r#""us_data_grant_bytes":18000"#), "{out}");
+        assert!(out.contains(r#""us_data_grant_mbps":1152.0"#), "{out}");
+        assert!(out.contains(r#""qw_period_s":30"#), "{out}");
+    }
+
+    #[test]
     fn v420_hw_rate_limits_uci_persistence_readback_entries_and_sub_mbps() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_v420_lim_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2662,16 +3583,16 @@ mod tests {
         assert!(!body.contains(r#""logical_wan_id":"wan_bridge""#), "wan_bridge must be filtered: {body}");
         assert!(!body.contains(r#""logical_wan_id":"wan2_6""#), "wan2_6 must be filtered: {body}");
 
-        // Standalone No-Downstream-PON release: FTTR status reports unsupported & laser action returns 409
+        // FTTR honest laser_on: must NOT fabricate true when telemetry lacks laser_on, and rescan accepted on FTTR-capable board
         let fttr_board = BoardCapabilities::g100s_17n3();
         let fttr_st = handle_fttr_status(Some(&dir), &fttr_board);
         assert_eq!(fttr_st.status, 200);
         let fttr_b = String::from_utf8_lossy(&fttr_st.body);
         assert!(fttr_b.contains(r#""laser_on":null"#), "{fttr_b}");
-        assert!(fttr_b.contains(r#""support_tier":"unsupported""#), "{fttr_b}");
-        let rescan_req = make_req("POST", "/api/fttr/laser", "", r#"{"action":"start"}"#);
+        assert!(!fttr_b.contains(r#""laser_on":true"#), "{fttr_b}");
+        let rescan_req = make_req("POST", "/api/fttr/laser", "", r#"{"action":"rescan"}"#);
         let rescan_resp = handle_fttr_laser_req(&rescan_req, Some(&dir), &fttr_board, "fttr-r");
-        assert_eq!(rescan_resp.status, 409);
+        assert_eq!(rescan_resp.status, 200, "{}", String::from_utf8_lossy(&rescan_resp.body));
 
         let _ = fs::remove_dir_all(&dir);
     }

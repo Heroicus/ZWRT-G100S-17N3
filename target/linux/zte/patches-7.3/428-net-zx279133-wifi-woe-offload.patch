@@ -78,7 +78,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  					     const unsigned char *addr,
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
-@@ -6210,14 +6210,17 @@
+@@ -6215,14 +6215,17 @@
  #endif
  	skb_reset_mac_len(skb);
  

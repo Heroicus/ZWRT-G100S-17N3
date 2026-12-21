@@ -17,6 +17,7 @@ use zte_pon_core::types::{
     pon_label, pon_label_text, pon_override,
 };
 use zte_pon_core::uci_cfg::load_factory_info;
+use zte_pon_core::ux3326s_fttr as fttr;
 use crate::os_ffi::{
     close, copy_str_to_buf, cstr_from_buf, ioctl_ptr, sleep_ms, socket, AF_INET, SOCK_DGRAM,
 };
@@ -148,6 +149,9 @@ fn cmd_status_json(dev_path: &str, pon_cfg_path: &str, sock_path: &str) -> i32 {
     let dp_json = query_pond_ipc(sock_path, "DATAPATH\n")
         .or_else(|| query_kernel_datapath_json(dev_path));
 
+    let fttr_st = fttr::collect_status(None, None);
+    let fttr_json = fttr::format_json(&fttr_st);
+
     let out = format_status_json(&StatusInputs {
         have_drv,
         info: &info,
@@ -162,7 +166,7 @@ fn cmd_status_json(dev_path: &str, pon_cfg_path: &str, sock_path: &str) -> i32 {
         datapath_json: dp_json.as_deref(),
         l2br: &l2st,
         have_l2br,
-        fttr_json: "{\"present\":false}",
+        fttr_json: &fttr_json,
     });
     println!("{out}");
 
@@ -818,12 +822,63 @@ fn cmd_watch(dev_path: &str, secs: i32) -> i32 {
     0
 }
 
+fn cmd_fttr_status() -> i32 {
+    let st = fttr::collect_status(None, None);
+    let json = fttr::format_json(&st);
+    println!("{json}");
+    0
+}
+
+fn cmd_fttr_calibrate(blob_path: Option<&str>, bus: i32, force: bool, auto_mtd3: bool) -> i32 {
+    let res = if auto_mtd3 || blob_path == Some("auto") {
+        fttr::calibrate_auto_mtd3(bus, force, true)
+    } else {
+        let Some(p) = blob_path.filter(|s| !s.is_empty()) else {
+            eprintln!(
+                "zte-ponctl: fttr-calibrate requires --auto-mtd3 or <bob_ux3326s.bin> [bus]"
+            );
+            return 1;
+        };
+        fttr::calibrate_from_file(p, bus, force, true)
+    };
+    match res {
+        Ok(r) => {
+            println!(
+                "fttr_calib_status={}\nfttr_chip={}\nfttr_crc32=0x{:08x}\nfttr_bytes_written={}\nfttr_pages_verified={}",
+                if r.already_calibrated {
+                    "already-calibrated"
+                } else {
+                    "calibrated"
+                },
+                if r.chip_id.is_empty() {
+                    "UX3326S"
+                } else {
+                    &r.chip_id
+                },
+                r.crc_computed,
+                r.bytes_written,
+                r.pages_verified
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!(
+                "zte-ponctl: fttr-calibrate failed ({e}: {})",
+                std::io::Error::from_raw_os_error(-e)
+            );
+            1
+        }
+    }
+}
+
 fn print_usage() {
     eprint!(
         "Usage: zte-ponctl <command> [options]\n\
 Commands:\n\
   status [--json|-j] | info Show full PON status (human or JSON)\n\
   status-json               Emit <2ms structured telemetry JSON\n\
+  fttr | fttr-status        Emit FTTR downstream Mini-OLT / UX3326S JSON\n\
+  fttr-calibrate [--force] [--auto-mtd3 | <blob>] [bus]  Load 5744B UX3326S calib (laser stays OFF)\n\
   apply | configure [--reinit]  Apply UCI / factory PON config to kernel & daemon\n\
   config [--json|-j]        Show redacted UCI PON configuration\n\
   reregister | register     Trigger PLOAM / LOID re-registration\n\
@@ -857,6 +912,7 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
     let mut json_flag = false;
     let mut reinit_flag = false;
     let mut refresh_flag = false;
+    let mut auto_mtd3_flag = false;
     let mut raw_flag = false;
     let mut pos = 0usize;
 
@@ -867,6 +923,7 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
             "-j" | "--json" => json_flag = true,
             "--reinit" | "--force" => reinit_flag = true,
             "--refresh" => refresh_flag = true,
+            "--auto-mtd3" => auto_mtd3_flag = true,
             "--raw" => raw_flag = true,
             "--boot" => {}
             "-d" | "--dev" if i + 1 < args.len() => {
@@ -903,6 +960,11 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
 
     match sub {
         "status-json" => cmd_status_json(dev_path, pon_cfg_path, sock_path),
+        "fttr" | "fttr-status" | "fttr-status-json" => cmd_fttr_status(),
+        "fttr-calibrate" => {
+            let bus = arg2.and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            cmd_fttr_calibrate(arg1, bus, reinit_flag, auto_mtd3_flag)
+        }
         "l2br-json" => cmd_l2br(dev_path, true),
         "l2br" => cmd_l2br(dev_path, json_flag),
         "peers" => cmd_peers(dev_path, arg1, json_flag),

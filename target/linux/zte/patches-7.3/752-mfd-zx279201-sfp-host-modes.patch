@@ -20,11 +20,9 @@ modules can use sfp1g/1000x_an/sgmii1g, while 2.5G modules keep the OEM
 
 ---
 
-diff --git a/drivers/mfd/zx279201.c b/drivers/mfd/zx279201.c
-index f026e71c3..e4a89316e 100644
 --- a/drivers/mfd/zx279201.c
 +++ b/drivers/mfd/zx279201.c
-@@ -102,6 +102,17 @@
+@@ -129,6 +129,17 @@
  #define ZX201_RJ45_PLL_STATUS	0x0800cc
  #define ZX201_RJ45_PLL_LOCK	GENMASK(2, 0)
  #define ZX201_RJ45_PLL_LOCK_SGMII BIT(1)
@@ -42,7 +40,7 @@ index f026e71c3..e4a89316e 100644
  
  #define RTL8221B_LINK_STATUS	0xa402
  #define RTL8221B_LINK_UP		BIT(2)
-@@ -575,6 +586,23 @@ static const u32 zx201_uni_2500x_profile[] = {
+@@ -609,6 +620,23 @@
  	0x00000000,
  };
  
@@ -66,7 +64,7 @@ index f026e71c3..e4a89316e 100644
  /*
   * XMAC3 0x080000 1G SGMII / 1000BASE-X 051-SerDes profile (mode 7), recovered
   * from OEM plat_132.ko:uni_serdes_mode_set_051 @ 0x13c7c for non-rate-matching
-@@ -588,7 +616,7 @@ static const u32 zx201_uni_sgmii_profile[] = {
+@@ -622,7 +650,7 @@
  	0x04a85100, 0x00000000, 0x01040b2a, 0x62002200,
  	0x00000001, 0x00000100, 0x00000080, 0x00000000,
  	0x200554a8, 0x3de49092, 0x01000000, 0xc0003700,
@@ -75,7 +73,7 @@ index f026e71c3..e4a89316e 100644
  	0x10371037, 0x01000200, 0x00020001, 0x10000000,
  	0x00002000, 0x00000000, 0x000000ff, 0x33333300,
  	0x33333333, 0x00333333, 0x20000818, 0x0000201c,
-@@ -632,30 +660,27 @@ static int zx201_pcs_restart(struct regmap *map, unsigned int ctrl)
+@@ -666,30 +694,27 @@
  	return regmap_write(map, ctrl, control & ~MDIO_CTRL1_LPOWER);
  }
  
@@ -111,7 +109,7 @@ index f026e71c3..e4a89316e 100644
  	return 0;
  }
  
-@@ -915,10 +940,12 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+@@ -949,10 +974,12 @@
  				     bool verify_link)
  {
  	const bool is_2500x = (iface == PHY_INTERFACE_MODE_2500BASEX);
@@ -128,7 +126,7 @@ index f026e71c3..e4a89316e 100644
  	unsigned int i, val = 0, mac_speed;
  	int ret;
  
-@@ -977,30 +1004,160 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+@@ -1011,30 +1038,160 @@
  	/* OEM xmac_sgmii_conf() @ 0x13838 delays 2 ms after uni_serdes_init(3). */
  	usleep_range(2000, 2500);
  
@@ -296,7 +294,7 @@ index f026e71c3..e4a89316e 100644
  		if (ret)
  			return ret;
  	} else {
-@@ -1030,10 +1187,28 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+@@ -1064,10 +1221,28 @@
  		ret = regmap_write(map, ZX201_RJ45_MII_CTRL, pre_bmcr);
  		if (ret)
  			return ret;
@@ -326,10 +324,10 @@ index f026e71c3..e4a89316e 100644
  		if (iface == PHY_INTERFACE_MODE_SGMII) {
  			ret = zx201_apply_rj45_sgmii_vend2(map, speed, duplex,
  							   sgmii_an);
-@@ -1105,6 +1280,134 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
- 	}
+@@ -1140,6 +1315,135 @@
  	return 0;
  }
+ 
 +/*
 + * OEM xmac_init_by_work_mode(3, 7) / xmac_2pt5g_usxgmii_auto_conf(3):
 + * 2.5GBASE-R / USXGMII host profile (uni_serdes mode 4). This is a
@@ -458,10 +456,11 @@ index f026e71c3..e4a89316e 100644
 +	return regmap_write(map, ZX201_RJ45_MAC + ZX201_MAC_FRAME_CFG,
 +			    0x80000001);
 +}
- 
- static void zx201_disable_pon(void *context)
++
+ static int zx201_assert_laser_off_locked(struct regmap *map)
  {
-@@ -1534,6 +1837,9 @@ struct zx201_bus {
+ 	int ret_gpon;
+@@ -1841,6 +2145,9 @@
  	bool sfp_active;
  	bool sfp_link_up;
  	bool sfp_speed_1g;
@@ -471,7 +470,7 @@ index f026e71c3..e4a89316e 100644
  	bool sfp_notified;
  	u8 sfp_mode;		/* 0 = auto, 1 = eth, 2 = sfp */
  	u8 sfp_retry_cnt;
-@@ -1553,6 +1859,25 @@ static int zx201_sfp_parse_mode(const char *mode, u8 *out_mode, bool *out_1g)
+@@ -1860,6 +2167,25 @@
  	} else if (!strcmp(mode, "sfp1g")) {
  		*out_mode = 2;
  		*out_1g = true;
@@ -497,7 +496,7 @@ index f026e71c3..e4a89316e 100644
  	} else {
  		return -EINVAL;
  	}
-@@ -1565,6 +1890,22 @@ static const char *zx201_sfp_mode_str(u8 mode, bool speed_1g)
+@@ -1872,6 +2198,22 @@
  		return "eth";
  	if (mode == 2)
  		return speed_1g ? "sfp1g" : "sfp";
@@ -520,7 +519,7 @@ index f026e71c3..e4a89316e 100644
  	return "auto";
  }
  
-@@ -1639,6 +1980,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -1946,6 +2288,7 @@
  	phy_interface_t target_iface;
  	bool raw_present, present_changed = false, present_now = false;
  	bool was_active, want_sfp, need_rearm = false;
@@ -528,7 +527,7 @@ index f026e71c3..e4a89316e 100644
  	bool link = false, notify = false, notify_active = false;
  	bool wake_rj45 = false, switched_rj45 = false;
  	int target_speed, notify_speed = 0, ret;
-@@ -1667,14 +2009,43 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -1974,14 +2317,43 @@
  	was_active = bus->sfp_active;
  	if (bus->sfp_mode == 1)
  		want_sfp = false;
@@ -578,7 +577,7 @@ index f026e71c3..e4a89316e 100644
  
  	if (want_sfp) {
  		if (!was_active) {
-@@ -1694,7 +2065,8 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -2001,7 +2373,8 @@
  			dev_info(dev, "Combo port switched to SFP (%dMbps/%s)\n",
  				 target_speed, phy_modes(target_iface));
  		} else if (target_iface != bus->rj45_cur_iface ||
@@ -588,7 +587,7 @@ index f026e71c3..e4a89316e 100644
  			bus->sfp_retry_cnt = 0;
  			bus->sfp_notified = false;
  			need_rearm = true;
-@@ -1705,7 +2077,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -2012,7 +2385,7 @@
  		if (link) {
  			bus->sfp_retry_cnt = 0;
  		} else if (!need_rearm) {
@@ -597,7 +596,7 @@ index f026e71c3..e4a89316e 100644
  				bus->sfp_retry_cnt = 0;
  				need_rearm = true;
  			}
-@@ -1717,10 +2089,15 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -2024,10 +2397,15 @@
  			bus->rj45_cur_speed = 0;
  			bus->rj45_cur_duplex = DUPLEX_UNKNOWN;
  			bus->rj45_cur_sgmii_an = false;
@@ -617,7 +616,7 @@ index f026e71c3..e4a89316e 100644
  			if (ret) {
  				dev_warn_ratelimited(dev,
  					"failed to configure XMAC3 for SFP %s: %d\n",
-@@ -1729,7 +2106,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -2036,7 +2414,7 @@
  				bus->rj45_cur_iface = target_iface;
  				bus->rj45_cur_speed = target_speed;
  				bus->rj45_cur_duplex = DUPLEX_FULL;
@@ -626,7 +625,7 @@ index f026e71c3..e4a89316e 100644
  				dev_info(dev,
  					 "XMAC3 configured for SFP %s (%dMbps/Full)\n",
  					 phy_modes(target_iface),
-@@ -1737,6 +2114,29 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+@@ -2044,6 +2422,29 @@
  			}
  			ret = regmap_read(map, ZX201_INNERPORT_STATUS, &status);
  			link = !ret && (status & ZX201_INNERPORT_XMAC3_LINK);
