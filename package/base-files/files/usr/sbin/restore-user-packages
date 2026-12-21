@@ -1,0 +1,67 @@
+#!/bin/sh
+# Re-install package files that lived in the overlay before a firmware upgrade.
+#
+# /sbin/sysupgrade always saves the installed package list (name<TAB>origin)
+# as etc/backup/installed_packages.txt in the configuration backup. Only
+# packages whose files existed exclusively in /overlay/upper are marked
+# "overlay" (i.e. packages the user installed after flashing the image).
+#
+# This helper is started once on the first boot after an upgrade by
+# /etc/init.d/restore-user-packages. It waits for WAN/DNS, reinstalls every
+# overlay package from the configured feeds and records the result.
+
+LIST=/etc/backup/installed_packages.txt
+DONE=/etc/backup/restore-user-packages.done
+FAILED=/etc/backup/restore-user-packages.failed
+LOG=/tmp/restore-user-packages.log
+
+[ -f "$LIST" ] || exit 0
+[ -f "$DONE" ] && exit 0
+
+pkgs="$(awk -F '\t' '$2 == "overlay" && $1 != "" { print $1 }' "$LIST")"
+if [ -z "$pkgs" ]; then
+	: > "$DONE"
+	exit 0
+fi
+
+log() {
+	echo "$(date '+%F %T') $*" >> "$LOG"
+	logger -t restore-user-packages "$*" 2>/dev/null || true
+}
+
+log "pending overlay packages: $(echo $pkgs | wc -w)"
+
+# First boot after an upgrade may run before PPPoE/DHCP finishes; wait up to
+# ~2 minutes for a default route and working DNS before touching apk.
+i=0
+while [ "$i" -lt 60 ]; do
+	if ip route show default 2>/dev/null | grep -q . &&
+	   nslookup downloads.openwrt.org >/dev/null 2>&1; then
+		break
+	fi
+	sleep 2
+	i=$((i + 1))
+done
+
+# apk update exits non-zero if any configured repository is unreachable
+# (for example an old/unpublished kmods feed). That must not stop us from
+# restoring the packages available in the other repositories.
+if ! apk update >/dev/null 2>&1; then
+	log "apk update reported an unavailable repository; continuing with available indexes"
+fi
+
+failed=""
+for p in $pkgs; do
+	apk add "$p" >/dev/null 2>&1 || failed="$failed $p"
+done
+
+if [ -n "$failed" ]; then
+	echo "$failed" > "$FAILED"
+	rm -f "$DONE"
+	log "some packages could not be restored:$failed (will retry, .done not written)"
+	exit 2
+fi
+rm -f "$FAILED"
+: > "$DONE"
+log "overlay package restore finished ($(echo $pkgs | wc -w) requested, 0 failed)"
+exit 0

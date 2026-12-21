@@ -1,0 +1,35 @@
+From 2c2df65800000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: take the remaining wcids off the phy tx_list at reset
+
+Backport of openwrt/mt76 commit 2c2df658 (ZWRT 0011), adapted to
+mt76 2026-03-19 where tx_lock lives on struct mt76_phy (phy->tx_lock).
+
+mt76_reset_device() runs INIT_LIST_HEAD() on each phy->tx_list while
+wcids that are not in dev->wcid[] can still be on it, such as a station
+between .sta_pre_rcu_remove and its removal. The later
+mt76_wcid_cleanup() of such a wcid then corrupts the list.
+
+Take the remaining wcids off the list under phy->tx_lock.
+
+Fixes: 065c79df595a ("wifi: mt76: mt7915: fix list corruption after hardware restart")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mac80211.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -829,7 +829,11 @@ static void mt76_reset_phy(struct mt76_phy *phy)
+ 	if (!phy)
+ 		return;
+ 
+-	INIT_LIST_HEAD(&phy->tx_list);
++	spin_lock_bh(&phy->tx_lock);
++	while (!list_empty(&phy->tx_list))
++		list_del_init(phy->tx_list.next);
++	spin_unlock_bh(&phy->tx_lock);
++
+ 	phy->num_sta = 0;
+ 	phy->chanctx = NULL;
+ 	mt76_roc_complete(phy);

@@ -1,0 +1,228 @@
+#
+# Chinese (Simplified) translation of luci-app-zte-fwslot
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:40
+msgid "Cancel"
+msgstr "取消"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:52
+msgid "Checking the firmware…"
+msgstr "正在检查固件…"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:76
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:113
+#: root/usr/share/luci/menu.d/luci-app-zte-fwslot.json:3
+msgid "Firmware Slots"
+msgstr "固件槽位"
+
+#: root/usr/share/rpcd/acl.d/luci-app-zte-fwslot.json:3
+msgid "Grant access to the firmware slots of the ZTE SR1010"
+msgstr "允许访问中兴 SR1010 的固件槽位"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:84
+msgid "No firmware"
+msgstr "无固件"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:62
+msgid "Rebooting…"
+msgstr "正在重启…"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:85
+msgid "Running"
+msgstr "运行中"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:93
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:122
+msgid "Serial"
+msgstr "序列号"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:90
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:119
+msgid "Slot"
+msgstr "槽位"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:86
+msgid "Starts next"
+msgstr "下次启动"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:94
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:123
+msgid "State"
+msgstr "状态"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:45
+msgid "Switch and reboot"
+msgstr "切换并重启"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:32
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:51
+msgid "Switch firmware slot"
+msgstr "切换固件槽位"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:109
+msgid "Switch to slot %d (%s) and reboot"
+msgstr "切换到槽位 %d（%s）并重启"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:91
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:120
+msgid "System"
+msgstr "系统"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:78
+msgid "The firmware slots cannot be read: %s"
+msgstr "无法读取固件槽位：%s"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:103
+msgid "The other slot holds no firmware."
+msgstr "另一个槽位里没有固件。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:33
+msgid ""
+"The router checks the firmware in slot %d (%s). If it is intact, the router "
+"restarts into it. Nothing is erased."
+msgstr "路由器会先检查槽位 %d（%s）中的固件，确认完好后重启进入该系统。不会擦除任何内容。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:58
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:67
+msgid "The router did not switch: %s"
+msgstr "路由器没有切换：%s"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:115
+msgid ""
+"The router has two firmware slots. Each holds a complete system, for example "
+"this one and the vendor firmware. The router starts the slot that was "
+"installed or selected last. Switching erases nothing."
+msgstr "路由器有两个固件槽位，每个槽位存放一个完整的系统，例如当前系统和原厂固件。路由器启动最近安装或最近选择的那个槽位。切换不会擦除任何内容。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:63
+msgid ""
+"The router is restarting into slot %d. This page does not reload by itself, "
+"because the other system may use a different address."
+msgstr "路由器正在重启进入槽位 %d。由于另一个系统可能使用不同的地址，本页面不会自动刷新。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:101
+msgid "The running slot is unknown, so switching is not available."
+msgstr "无法确定当前运行的槽位，因此不能切换。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:35
+msgid "The web interface of that system may be at a different address."
+msgstr "该系统的网页界面可能使用不同的地址。"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:23
+msgid "Vendor firmware"
+msgstr "原厂固件"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:92
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:121
+msgid "Version"
+msgstr "版本"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:78
+msgid "no slot information"
+msgstr "没有槽位信息"
+
+#: htdocs/luci-static/resources/view/system/zte-fwslot.js:58
+msgid "unknown error"
+msgstr "未知错误"
+
+msgid "%s of %s slots contain a valid system"
+msgstr "%s / %s 个槽位包含可用系统"
+
+msgid "1. The router checks the target slot firmware before rebooting; if it is damaged, switching is refused."
+msgstr "1. 路由器重启前会先检查目标槽位固件，若损坏则拒绝切换。"
+
+msgid "2. The router restarts into the target slot. Wired, Wi-Fi and this web page will be disconnected for about 1-2 minutes."
+msgstr "2. 路由器重启进入目标槽位，有线、Wi-Fi 和本页面会断开约 1–2 分钟。"
+
+msgid "3. The other system may use a different LAN address. If you cannot open this page after reboot, set your computer to obtain an IP automatically or try the other system gateway address."
+msgstr "3. 另一套系统可能使用不同的局域网地址。重启后如打不开本页，请让电脑自动获取 IP，或尝试另一套系统的网关地址。"
+
+msgid "4. Nothing is erased. You can switch back to the previous slot from the same page; if the web page is unreachable, use device recovery or serial console."
+msgstr "4. 不会擦除任何内容。可在同一页面切回原槽位；若网页无法访问，请使用设备恢复模式或串口控制台。"
+
+msgid "Backup slot has no usable firmware"
+msgstr "备用槽位没有可用固件"
+
+msgid "Both systems are healthy"
+msgstr "两套系统均正常"
+
+msgid "Confirm switch and reboot"
+msgstr "确认切换并重启"
+
+msgid "Continue to final confirmation"
+msgstr "继续到最终确认"
+
+msgid "Current firmware is incomplete"
+msgstr "当前固件不完整"
+
+msgid "Current running system"
+msgstr "当前运行系统"
+
+msgid "Current running system: slot %s (%s)."
+msgstr "当前运行系统：槽位 %s（%s）。"
+
+msgid "Final confirmation: switch and reboot"
+msgstr "最终确认：切换并重启"
+
+msgid "Healthy"
+msgstr "正常"
+
+msgid "How to recover: after the other system starts, open its web address and use this page to switch back to slot %s. If the address is unknown, check your router gateway address or use the device recovery page."
+msgstr "如何恢复：另一套系统启动后，打开它的网页地址并在本页切回槽位 %s。若不知道地址，请检查路由器网关地址或使用设备恢复页面。"
+
+msgid "Incomplete or unknown"
+msgstr "不完整或未知"
+
+msgid "Nothing is erased. If the new system cannot be reached, you can restart and choose the previous slot %s or use recovery."
+msgstr "不会擦除任何内容。若无法访问新系统，可重启并选择原槽位 %s，或使用恢复模式。"
+
+msgid "Simple view: check current system, next boot system and health first. Technical slot/serial details are folded at the bottom."
+msgstr "简明视图：先看当前系统、下次启动系统和健康状态；槽位编号、序列号等技术信息已折叠在下方。"
+
+msgid "Slot %s · %s"
+msgstr "槽位 %s · %s"
+
+msgid "Slot %s"
+msgstr "槽位 %s"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "Starts next boot"
+msgstr "下次启动系统"
+
+msgid "System health"
+msgstr "系统健康"
+
+msgid "Technical details (slot number, serial, version)"
+msgstr "技术详情（槽位编号、序列号、版本）"
+
+msgid "Technical fields are only needed for troubleshooting or support. Normal users only need the current system, next boot system and health above."
+msgstr "这些技术字段仅在排障或联系支持时需要；普通用户只需看上方当前系统、下次启动系统和健康状态。"
+
+msgid "The device will reboot immediately into slot %s (%s). Network access and this page will disconnect during restart."
+msgstr "设备将立即重启进入槽位 %s（%s）。重启期间网络访问和本页面都会断开。"
+
+msgid "The router has two independent systems (slots). You can boot the current system or the backup/vendor system. Switching only selects the next boot slot and reboots; it does not erase data. For normal use keep the current healthy system."
+msgstr "路由器有两套独立系统（槽位），可以启动当前系统或备用/原厂系统。切换只选择下次启动槽位并重启，不会擦除数据；日常使用请保持当前健康系统。"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "What happens when switching systems?"
+msgstr "切换系统时会发生什么？"
+
+msgid "What will happen: the router checks slot %s (%s). If intact, it reboots into it immediately. The network and this page will be unavailable for about 1 to 2 minutes; nothing is erased. The other system may use a different web address."
+msgstr "将发生什么：路由器会检查槽位 %s（%s）中的固件，确认完好后立即重启进入该系统。网络和本页面约 1–2 分钟不可用，不会擦除任何内容；另一套系统可能使用不同的网页地址。"
+
+msgid "unsupported device"
+msgstr "不支持的设备"

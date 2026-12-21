@@ -1,0 +1,13 @@
+Subject: [PATCH] bridge: respect board MAC defaults before inheriting the first port
+
+--- a/bridge.c
++++ b/bridge.c
+@@ -145,7 +145,7 @@
+ 	struct bridge_member *bm;
+ 
+ 	if (!bst->primary_port &&
+-	    (bst->dev.settings.flags & DEV_OPT_MACADDR))
++	    (bst->dev.settings.flags & (DEV_OPT_MACADDR | DEV_OPT_DEFAULT_MACADDR)))
+ 		return;
+ 
+ 	bst->primary_port = NULL;

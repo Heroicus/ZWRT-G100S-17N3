@@ -1,0 +1,333 @@
+From: FerroOS <maintainers@ferroos.org>
+Subject: [PATCH] net: zx279133: align HW BA reorder window code and add read-only reorder debugfs
+
+Port upstream fxfall/ZWRT next commits 37e81ef7ff (#371) and ed28ecbba3 (#373)
+cleanly onto the FerroOS G100S/P MT7993 MLO + TCF/PS + FTTR UNI56 kernel stack:
+- Add zx279133_reorder_norm_win() to normalize non-power-of-2 (48/96/192) and
+  >256 (512/1024 Wi-Fi 7 EHT) ADDBA windows consistently across dual-slot
+  allocation and hardware window encoding.
+- Add lock-safe read-only /sys/kernel/debug/zx279133_reorder telemetry without
+  disturbing read-to-clear aging registers.
+
+Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
+---
+--- a/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.891079778 +0800
++++ b/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.916079849 +0800
+@@ -1625,7 +1625,12 @@
+ 	struct delayed_work wifi_sta_work;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *wifi_debugfs;
++	struct dentry *wifi_reorder_debugfs;
+ 	struct dentry *tcf_debugfs;
++	atomic64_t wifi_reo_flag_cnt[16];
++	atomic64_t wifi_reo_dw0_mode[4];
++	atomic64_t wifi_reo_bar_traps;
++	u32 wifi_reo_last_dw[4];
+ #endif
+ 	int irqs[ZX279133_NUM_IRQS];
+ };
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h	2026-12-20 23:57:15.894079786 +0800
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h	2026-12-20 23:57:15.916079849 +0800
+@@ -244,6 +244,23 @@
+ int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *eth, u8 baid,
+ 					 u16 wcid, u8 vport, u8 tid,
+ 					 bool valid);
++static inline u16 zx279133_reorder_norm_win(u16 win_size)
++{
++	if (!win_size)
++		return 64U;
++	if (win_size <= 8U)
++		return 8U;
++	if (win_size <= 16U)
++		return 16U;
++	if (win_size <= 32U)
++		return 32U;
++	if (win_size <= 64U)
++		return 64U;
++	if (win_size <= 128U)
++		return 128U;
++	return 256U;
++}
++
+ int zx279133_np_reorder_init_locked(struct zx279133_eth *eth, bool enable,
+ 				    u32 max_active_baids);
+ int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *eth, u8 baid,
+@@ -251,6 +268,27 @@
+ 				      u8 max_amsdu);
+ int zx279133_np_reorder_bar_ssn_sync(struct zx279133_eth *eth, u8 baid,
+ 				     u16 ssn);
++#ifdef CONFIG_DEBUG_FS
++struct zx279133_reo_ba_hw_snap {
++	u32 t0_d0;
++	u32 t0_d1;
++	u32 t4_d0;
++	u32 t4_d1;
++	s8 t0_err;
++	s8 t4_err;
++};
++
++struct zx279133_reo_diag_snap {
++	u32 sta0, sta1;
++	u32 en, tu, lpkt, fone, fall, fpkt, ba_cmd, ind_sta;
++	u32 cap;
++	u64 read_mask;
++	struct zx279133_reo_ba_hw_snap hw[ZTE_WOE_REORDER_MAX_BAIDS];
++};
++
++void zx279133_np_reorder_diag_snap(struct zx279133_eth *eth,
++				   struct zx279133_reo_diag_snap *snap);
++#endif
+ int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable);
+ void zx279133_tm_woe_red_stats(struct zx279133_eth *eth, u32 woe_id,
+ 			       u32 *enq, u32 *prob, u32 *pass, u32 *tail);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c	2026-12-20 23:57:15.896079792 +0800
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c	2026-12-20 23:57:15.917079852 +0800
+@@ -4176,7 +4176,7 @@
+ 	struct zx279133_eth *eth;
+ 	unsigned long flags;
+ 	unsigned int b, cap;
+-	u16 eff_win = win_size ? win_size : 64U;
++	u16 eff_win = zx279133_reorder_norm_win(win_size);
+ 	bool need_dual = eff_win >= 256U;
+ 	bool need_work = false;
+ 	int found = -1;
+@@ -4789,6 +4789,86 @@
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_debugfs);
++
++static int zx279133_reorder_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_reo_diag_snap *dsnap;
++	struct zx279133_wifi_ba_entry *sw_bas;
++	unsigned long flags;
++	u32 b;
++
++	if (!eth || !READ_ONCE(eth->wifi_reorder_enabled)) {
++		seq_puts(s, "reorder=0\n");
++		return 0;
++	}
++
++	dsnap = kzalloc(sizeof(*dsnap), GFP_KERNEL);
++	sw_bas = kcalloc(ZTE_WOE_REORDER_MAX_BAIDS, sizeof(*sw_bas), GFP_KERNEL);
++	if (!dsnap || !sw_bas) {
++		kfree(sw_bas);
++		kfree(dsnap);
++		return -ENOMEM;
++	}
++
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	memcpy(sw_bas, eth->wifi_bas,
++	       ZTE_WOE_REORDER_MAX_BAIDS * sizeof(*sw_bas));
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++		if (sw_bas[b].valid || sw_bas[b].hw_programmed ||
++		    sw_bas[b].setup_pending || sw_bas[b].dirty)
++			dsnap->read_mask |= BIT_ULL(b);
++	}
++
++	zx279133_np_reorder_diag_snap(eth, dsnap);
++	seq_printf(s,
++		   "reo_regs: sta=%#010x/%#010x en=%#x tu=%#x lpkt=%u fone=%u fall=%u fpkt=%u cmd=%#010x ista=%#x\n",
++		   dsnap->sta0, dsnap->sta1, dsnap->en, dsnap->tu,
++		   dsnap->lpkt, dsnap->fone, dsnap->fall, dsnap->fpkt,
++		   dsnap->ba_cmd, dsnap->ind_sta);
++	seq_printf(s,
++		   "reo_traps: bar=%lld dw0_m=%lld/%lld/%lld/%lld last_dw=%#010x/%#010x/%#010x/%#010x flags=",
++		   (long long)atomic64_read(&eth->wifi_reo_bar_traps),
++		   (long long)atomic64_read(&eth->wifi_reo_dw0_mode[0]),
++		   (long long)atomic64_read(&eth->wifi_reo_dw0_mode[1]),
++		   (long long)atomic64_read(&eth->wifi_reo_dw0_mode[2]),
++		   (long long)atomic64_read(&eth->wifi_reo_dw0_mode[3]),
++		   READ_ONCE(eth->wifi_reo_last_dw[0]),
++		   READ_ONCE(eth->wifi_reo_last_dw[1]),
++		   READ_ONCE(eth->wifi_reo_last_dw[2]),
++		   READ_ONCE(eth->wifi_reo_last_dw[3]));
++	for (b = 0; b < 16U; b++)
++		seq_printf(s, "%s%u:%lld", b ? "," : "", b,
++			   (long long)atomic64_read(&eth->wifi_reo_flag_cnt[b]));
++	seq_putc(s, '\n');
++	for (b = 0; b < dsnap->cap; b++) {
++		u32 hw_sta, hw_vld, cur_ssn;
++		const struct zx279133_reo_ba_hw_snap *h = &dsnap->hw[b];
++		const struct zx279133_wifi_ba_entry *e = &sw_bas[b];
++
++		if (!(dsnap->read_mask & BIT_ULL(b)))
++			continue;
++		hw_sta = (b < 32U) ? !!(dsnap->sta0 & BIT(b)) :
++				     !!(dsnap->sta1 & BIT(b - 32U));
++		hw_vld = !!(h->t0_d1 & BIT(2));
++		cur_ssn = (u32)((((u64)h->t0_d1 << 32) | h->t0_d0) >> 21) & 0xfffU;
++		seq_printf(s,
++			   "reo_ba[%2u]: sw(v=%u hp=%u sp=%u d=%u dual=%u cr=%u wcid=%u vp=%u tid=%u win=%u ssn=%u bar=%u gen=%u) hw(sta=%u t0=%#010x:%#010x[v=%u,ssn=%u,e=%d] t4=%#010x:%#010x[e=%d])\n",
++			   b, e->valid, e->hw_programmed, e->setup_pending,
++			   e->dirty, e->dual_slot, e->companion_reserved,
++			   e->wcid, e->vport, e->tid, e->win_size, e->ssn,
++			   e->bar_ssn, e->gen, hw_sta,
++			   h->t0_d0, h->t0_d1, hw_vld, cur_ssn, (int)h->t0_err,
++			   h->t4_d0, h->t4_d1, (int)h->t4_err);
++	}
++
++	kfree(sw_bas);
++	kfree(dsnap);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_reorder_debugfs);
+ #endif
+ 
+ static bool zx279133_mtk_woe_available(struct zx279133_eth *eth)
+@@ -4907,6 +4987,7 @@
+ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 	}
+ #ifdef CONFIG_DEBUG_FS
++	debugfs_remove(eth->wifi_reorder_debugfs);
+ 	debugfs_remove(eth->wifi_debugfs);
+ 	debugfs_remove(eth->tcf_debugfs);
+ #endif
+@@ -5034,6 +5115,9 @@
+ #ifdef CONFIG_DEBUG_FS
+ 	eth->wifi_debugfs = debugfs_create_file(
+ 		"zx279133_wifi", 0400, NULL, eth, &zx279133_wifi_debugfs_fops);
++	eth->wifi_reorder_debugfs = debugfs_create_file(
++		"zx279133_reorder", 0400, NULL, eth,
++		&zx279133_reorder_debugfs_fops);
+ 	if (of_machine_is_compatible("zte,g100s-17n3"))
+ 		eth->tcf_debugfs = debugfs_create_file(
+ 			"zx279133_tcf", 0400, NULL, eth, &zx279133_tcf_debugfs_fops);
+--- a/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.897079795 +0800
++++ b/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.918079855 +0800
+@@ -7568,18 +7568,18 @@
+ 
+ static inline u32 zx279133_reorder_win_code(u16 win_size)
+ {
+-	switch (win_size) {
+-	case 8:
++	switch (zx279133_reorder_norm_win(win_size)) {
++	case 8U:
+ 		return 0U;
+-	case 16:
++	case 16U:
+ 		return 1U;
+-	case 32:
++	case 32U:
+ 		return 2U;
+-	case 64:
++	case 64U:
+ 		return 3U;
+-	case 128:
++	case 128U:
+ 		return 4U;
+-	case 256:
++	case 256U:
+ 		return 5U;
+ 	default:
+ 		return 3U;
+@@ -7807,6 +7807,80 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_DEBUG_FS
++static int __zx279133_np_reorder_ind_read_atomic(struct zx279133_eth *eth,
++						 u8 table_sel, u16 idx,
++						 u32 *d0, u32 *d1)
++{
++	u32 sta;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(eth->base + ZTE_REORDER_IND_STA,
++					sta, sta & BIT(0), 1, 1000);
++	if (ret)
++		return ret;
++	writel(BIT(17) | (((u32)(table_sel & 7U)) << 14) | (idx & 0x3fffU),
++	       eth->base + ZTE_REORDER_IND_CMD);
++	ret = readl_poll_timeout_atomic(eth->base + ZTE_REORDER_IND_STA,
++					sta, sta & BIT(0), 1, 1000);
++	if (ret)
++		return ret;
++	*d0 = readl(eth->base + ZTE_REORDER_IND_DATA0);
++	*d1 = readl(eth->base + ZTE_REORDER_IND_DATA1);
++	return 0;
++}
++
++/*
++ * Lock-safe read-only snapshot of HW BA Reorder registers and per-BAID
++ * indirect table0 (hw_vld/cur_ssn) & table4 (ba_ddr). Intentionally skips
++ * read-to-clear ZTE_REORDER_AGING_* so zx279133_wifi age= telemetry is
++ * undisturbed.
++ */
++void zx279133_np_reorder_diag_snap(struct zx279133_eth *eth,
++				   struct zx279133_reo_diag_snap *snap)
++{
++	u32 saved_gate, cap, b;
++	u64 mask;
++
++	if (!eth || !snap)
++		return;
++	spin_lock_bh(&eth->wifi_reorder_lock);
++	if (!READ_ONCE(eth->hardware_prepared) || !eth->wifi_reorder_enabled) {
++		spin_unlock_bh(&eth->wifi_reorder_lock);
++		return;
++	}
++	saved_gate = zx279133_reorder_gate_enter(eth);
++	cap = min_t(u32, eth->wifi_reorder_max_baids, ZTE_WOE_REORDER_MAX_BAIDS);
++	snap->cap = cap;
++	snap->en = readl(eth->base + ZTE_REORDER_EN);
++	snap->tu = readl(eth->base + ZTE_REORDER_TU_TIME) & 0xffffU;
++	snap->sta0 = readl(eth->base + ZTE_REORDER_STA_31_0);
++	snap->sta1 = readl(eth->base + ZTE_REORDER_STA_63_32);
++	snap->lpkt = readl(eth->base + ZTE_REORDER_LPKT_MISS);
++	snap->fone = readl(eth->base + ZTE_REORDER_FLUSH_ONE);
++	snap->fall = readl(eth->base + ZTE_REORDER_FLUSH_ALL);
++	snap->fpkt = readl(eth->base + ZTE_REORDER_FPKT_MISS);
++	snap->ba_cmd = readl(eth->base + ZTE_REORDER_BA_CMD);
++	snap->ind_sta = readl(eth->base + ZTE_REORDER_IND_STA);
++	mask = snap->read_mask | ((u64)snap->sta1 << 32) | snap->sta0;
++	for (b = 0; b < cap; b++) {
++		if (b < 3U || b + 2U >= cap)
++			mask |= BIT_ULL(b);
++	}
++	snap->read_mask = mask;
++	for (b = 0; b < cap; b++) {
++		if (!(mask & BIT_ULL(b)))
++			continue;
++		snap->hw[b].t0_err = (s8)__zx279133_np_reorder_ind_read_atomic(
++			eth, 0U, (u16)b, &snap->hw[b].t0_d0, &snap->hw[b].t0_d1);
++		snap->hw[b].t4_err = (s8)__zx279133_np_reorder_ind_read_atomic(
++			eth, 4U, (u16)b, &snap->hw[b].t4_d0, &snap->hw[b].t4_d1);
++	}
++	zx279133_reorder_gate_exit(eth, saved_gate);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
++}
++#endif
++
+ int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *eth, u8 baid,
+ 				      u8 cmd, u16 win_size, u16 ssn,
+ 				      u8 max_amsdu)
+--- a/drivers/net/ethernet/zte/zx279133-idm.c	2026-12-20 23:57:15.899079801 +0800
++++ b/drivers/net/ethernet/zte/zx279133-idm.c	2026-12-20 23:57:15.918079855 +0800
+@@ -1811,6 +1811,23 @@
+ 							   trap_type);
+ 					} else {
+ 						atomic64_inc(&eth->wifi_trap63_rx_packets);
++#ifdef CONFIG_DEBUG_FS
++						if (reorder_flag && skb_headlen(skb) >= 20U) {
++							u32 rdw0 = get_unaligned_le32(skb->data);
++							u32 rdw1 = get_unaligned_le32(skb->data + 4U);
++							u32 rdw3 = get_unaligned_le32(skb->data + 12U);
++							u32 rdw4 = get_unaligned_le32(skb->data + 16U);
++
++							atomic64_inc(&eth->wifi_reo_dw0_mode[rdw0 & 3U]);
++							atomic64_inc(&eth->wifi_reo_flag_cnt[(rdw4 >> 28) & 0xfU]);
++							if (rdw4 & BIT(18))
++								atomic64_inc(&eth->wifi_reo_bar_traps);
++							WRITE_ONCE(eth->wifi_reo_last_dw[0], rdw0);
++							WRITE_ONCE(eth->wifi_reo_last_dw[1], rdw1);
++							WRITE_ONCE(eth->wifi_reo_last_dw[2], rdw3);
++							WRITE_ONCE(eth->wifi_reo_last_dw[3], rdw4);
++						}
++#endif
+ 					}
+ 
+ 					void *trap_priv;

@@ -1,0 +1,35 @@
+From 31f1fdb700000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7996: clear stale link state on full reset
+
+Backport of openwrt/mt76 commit 31f1fdb7.
+
+After a full chip reset, clear mvif->valid_links in the reset vif
+iterator and reset dev->mld_idx_mask / dev->mld_remap_idx_mask alongside
+phy->omac_mask so repeated full resets do not leak allocated MLD indices
+or leave stale valid_links state.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7996/mac.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3021,6 +3021,7 @@
+ 		rcu_assign_pointer(mvif->link[i], NULL);
+ 		kfree_rcu(mlink, rcu_head);
+ 	}
++	mvif->valid_links = 0;
+ 	rcu_read_unlock();
+ }
+ 
+@@ -3059,6 +3060,8 @@
+ 
+ 	mt7996_for_each_phy(dev, phy)
+ 		phy->omac_mask = 0;
++	dev->mld_idx_mask = 0;
++	dev->mld_remap_idx_mask = 0;
+ 
+ 	ieee80211_iterate_stations_atomic(hw, mt7996_mac_reset_sta_iter, dev);
+ 	mt76_reset_device(&dev->mt76);

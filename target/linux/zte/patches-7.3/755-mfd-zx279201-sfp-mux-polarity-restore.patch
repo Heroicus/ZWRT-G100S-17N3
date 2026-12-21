@@ -1,0 +1,23 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: restore G100S SFP mux polarity (SEL=1 selects SFP)
+
+Re-test with LAN1/electrical and the module confirmed that the earlier
+753 inversion was wrong: SEL=1 is the SFP cage, SEL=0 is the RTL8221B
+copper PHY. Keep the probe-time mux initialization from 754 but restore
+the original polarity.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -2255,8 +2255,8 @@
+ 	 * the SFP cage and SEL high selects the RTL8221B copper PHY.
+ 	 * Earlier G100P handover notes had this polarity inverted.
+ 	 */
+-	new_val = enable_sfp ? (val & ~BIT(bus->sfp_mux_bit)) :
+-			       (val | BIT(bus->sfp_mux_bit));
++	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
++			       (val & ~BIT(bus->sfp_mux_bit));
+ 	if (new_val == val)
+ 		return 0;
+ 

@@ -1,0 +1,139 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Refresh China split-DNS (compact by default, or full via UCI ipsec_gw.main.dns_mode='full')
+# and GeoIP v4/v6 sets for FerroOS ferro-ipsec-gw.
+# Strictly preserves /etc/ipsec-gw/dnsmasq.d/00-ai-overseas.conf and custom drop-ins.
+set -u
+
+STATE="${IPSEC_GW_STATE_DIR:-/etc/ipsec-gw}"
+COMPACT_LIST="${IPSEC_GW_COMPACT_LIST:-/usr/share/ferro-ipsec-gw/cn-domains-compact.list}"
+UCI_BIN="${UCI_BIN:-uci}"
+
+IF_ENABLED=0
+DNS_ONLY=0
+NO_RESTART=0
+for arg in "$@"; do
+	case "$arg" in
+		--if-enabled) IF_ENABLED=1 ;;
+		--dns-only) DNS_ONLY=1 ;;
+		--no-restart) NO_RESTART=1 ;;
+	esac
+done
+
+if [ "$IF_ENABLED" = "1" ] && [ ! -f "$STATE/enabled" ]; then
+	exit 0
+fi
+
+mkdir -p "$STATE/dnsmasq.d"
+TMP="$(mktemp -d /tmp/ipsec-gw-update.XXXXXX)" || exit 1
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+fetch() {
+	uclient-fetch -q -T 90 -O "$2" "$1" 2>/dev/null || \
+		curl -fsSL --max-time 90 -o "$2" "$1" 2>/dev/null || \
+		wget -q -T 90 -O "$2" "$1" 2>/dev/null
+}
+
+DNS_MODE="${IPSEC_GW_DNS_MODE:-$("$UCI_BIN" -q get ipsec_gw.main.dns_mode 2>/dev/null || true)}"
+case "$DNS_MODE" in
+	full) ;;
+	*) DNS_MODE="compact" ;;
+esac
+
+DNS="${IPSEC_GW_CN_DNS:-$("$UCI_BIN" -q get ipsec_gw.main.cn_dns 2>/dev/null || true)}"
+[ -n "$DNS" ] || DNS="$(cat "$STATE/cn_dns" 2>/dev/null || true)"
+[ -n "$DNS" ] || DNS="223.5.5.5"
+
+build_compact_dns() {
+	local out="$1"
+	if [ ! -r "$COMPACT_LIST" ]; then
+		echo "ipsec-gw-update: compact domain list not found: $COMPACT_LIST" >&2
+		return 1
+	fi
+	{
+		echo "# China domains (compact mode) -> domestic DNS $DNS"
+		echo "# Managed by FerroOS ferro-ipsec-gw (dns_mode=compact; set ipsec_gw.main.dns_mode='full' for upstream full list)"
+		echo "server=/cn/$DNS"
+		awk -v dns="$DNS" '
+			/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+			{
+				sub(/\r$/, "")
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+				d = tolower($0)
+				if (d == "" || d == "cn" || d ~ /\.cn$/) next
+				if (d !~ /^[a-z0-9.-]+$/ || d !~ /\./) next
+				if (!seen[d]++) print "server=/" d "/" dns
+			}
+		' "$COMPACT_LIST"
+	} > "$out"
+	[ -s "$out" ]
+}
+
+if [ "$DNS_MODE" = "full" ]; then
+	fetch "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf" "$TMP/domains.raw" || exit 1
+	{
+		echo "# China domains (full mode) -> domestic DNS $DNS"
+		echo "# Source: felixonmars/dnsmasq-china-list accelerated-domains.china.conf"
+		awk -F/ -v dns="$DNS" '/^server=\// { sub(/\r$/,""); print "server=/" $2 "/" dns }' "$TMP/domains.raw"
+	} > "$TMP/10-cn-domains.conf"
+	[ -s "$TMP/10-cn-domains.conf" ] || exit 1
+else
+	build_compact_dns "$TMP/10-cn-domains.conf" || exit 1
+fi
+
+if [ "$DNS_ONLY" = "1" ]; then
+	mv -f "$TMP/10-cn-domains.conf" "$STATE/dnsmasq.d/10-cn-domains.conf"
+	if [ "$NO_RESTART" != "1" ] && [ -f "$STATE/enabled" ]; then
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	fi
+	command -v logger >/dev/null 2>&1 && logger -t ipsec-gw "split DNS refreshed (mode=$DNS_MODE, dns=$DNS)"
+	exit 0
+fi
+
+fetch "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt" "$TMP/v4.raw" || exit 1
+awk 'BEGIN {
+	print "#!/usr/sbin/nft -f"
+	print "table inet ipsec_gw {"
+	print "    set china_ip {"
+	print "        type ipv4_addr"
+	print "        flags interval"
+	print "        auto-merge"
+	print "        elements = {"
+} /^[0-9]/ {
+	sub(/\r$/,"")
+	print "            " $0 ","
+} END {
+	print "        }"
+	print "    }"
+	print "}"
+}' "$TMP/v4.raw" > "$TMP/geoip_cn.nft"
+
+fetch "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest" "$TMP/apnic.raw" || exit 1
+awk -F'|' 'BEGIN {
+	print "#!/usr/sbin/nft -f"
+	print "table inet ipsec_gw {"
+	print "    set china_ip6 {"
+	print "        type ipv6_addr"
+	print "        flags interval"
+	print "        auto-merge"
+	print "        elements = {"
+} $1 == "apnic" && $2 == "CN" && $3 == "ipv6" {
+	print "            " $4 "/" $5 ","
+} END {
+	print "        }"
+	print "    }"
+	print "}"
+}' "$TMP/apnic.raw" > "$TMP/geoip6_cn.nft"
+
+[ -s "$TMP/geoip_cn.nft" ] && [ -s "$TMP/geoip6_cn.nft" ] || exit 1
+mv -f "$TMP/10-cn-domains.conf" "$STATE/dnsmasq.d/10-cn-domains.conf"
+mv -f "$TMP/geoip_cn.nft" "$STATE/geoip_cn.nft"
+mv -f "$TMP/geoip6_cn.nft" "$STATE/geoip6_cn.nft"
+
+if [ "$NO_RESTART" != "1" ] && [ -f "$STATE/enabled" ]; then
+	nft -f "$STATE/ipsec_gw.nft" 2>/dev/null || true
+	[ -x "$STATE/fw-hook.sh" ] && "$STATE/fw-hook.sh"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+fi
+command -v logger >/dev/null 2>&1 && logger -t ipsec-gw "split lists refreshed (mode=$DNS_MODE)"

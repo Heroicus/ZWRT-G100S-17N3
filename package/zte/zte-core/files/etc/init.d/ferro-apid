@@ -1,0 +1,84 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS 4.0 deterministic control-plane API daemon (ferro-apid)
+
+START=45
+STOP=10
+
+USE_PROCD=1
+
+PROG="/usr/sbin/ferro-apid"
+SOCK_DIR="/run/ferro"
+SOCK_PATH="/run/ferro/apid.sock"
+READY_FLAG="/run/ferro/control-plane.ready"
+
+start_service() {
+	[ -x "$PROG" ] || return 0
+
+	mkdir -p "$SOCK_DIR"
+	chmod 0750 "$SOCK_DIR"
+	rm -f "$READY_FLAG"
+
+	# Restore persisted 2.5G SFP/LAN1 combo mode (if explicitly configured away from default eth).
+	local sfp_mode sfp_sys
+	sfp_mode="$(uci -q get network.globals.sfp_combo 2>/dev/null || true)"
+	case "$sfp_mode" in
+		auto|sfp|sfp1g|hsgmii|hsgmii_an|sgmii1g|sgmii1g_an|1000x_an|2500x_an|usxgmii|usxgmii_noan)
+			for sfp_sys in \
+				/sys/devices/platform/soc/14f05000.spi/spi_master/spi1/spi1.0/sfp_combo \
+				/sys/bus/spi/devices/spi1.0/sfp_combo \
+				/sys/bus/spi/devices/spi0.0/sfp_combo; do
+				if [ -w "$sfp_sys" ] && ! grep -q 'mode=none' "$sfp_sys" 2>/dev/null; then
+					printf '%s\n' "$sfp_mode" > "$sfp_sys" 2>/dev/null || true
+					break
+				fi
+			done
+			;;
+	esac
+
+	local redirect_https
+	redirect_https="$(uci -q get uhttpd.main.redirect_https 2>/dev/null || echo 0)"
+
+	if [ "$redirect_https" != "1" ] && [ -x /etc/init.d/uhttpd ]; then
+		# Native HTTP mode (FerroOS 4.0.2 memory slim): reclaim uhttpd (~7.2 MiB RSS)
+		# before ferro-apid binds [::]:80; zero delay on boot when uhttpd is already stopped.
+		if /etc/init.d/uhttpd running 2>/dev/null; then
+			/etc/init.d/uhttpd stop 2>/dev/null || true
+			sleep 1
+		fi
+		/etc/init.d/uhttpd disable 2>/dev/null || true
+	fi
+
+	procd_open_instance ferro-apid
+	procd_set_param command "$PROG" --socket "$SOCK_PATH"
+	if [ "$redirect_https" != "1" ]; then
+		procd_append_param command --listen-http "[::]:80" --www-root /www --allow-http
+	fi
+	procd_set_param respawn 3600 3 5
+	procd_set_param nice 5
+	# procd.sh uses dup2(3, 1000) internally; soft/hard RLIMIT_NOFILE must exceed 1000
+	# so child init scripts (e.g. /etc/init.d/* reload) never fail with EBADF (Issue #27).
+	procd_set_param limits nofile="2048 4096"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$redirect_https" = "1" ] && [ -x /etc/init.d/uhttpd ]; then
+		# HTTPS mode: uhttpd serves TLS on :443 and reverse-proxies /api -> UDS.
+		/etc/init.d/uhttpd enabled 2>/dev/null || /etc/init.d/uhttpd enable 2>/dev/null || true
+		/etc/init.d/uhttpd running 2>/dev/null || /etc/init.d/uhttpd start 2>/dev/null || true
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger uhttpd
+}
+
+stop_service() {
+	rm -f "$READY_FLAG"
+}
+
+reload_service() {
+	stop
+	start
+}

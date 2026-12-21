@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 4.0 Wireless & Optical Mesh Hub
+
+import { renderRadiosTab } from './radios.js';
+import { renderRoamingTab } from './roaming.js';
+import { renderMeshTab } from './mesh.js';
+
+const VALID_SUBS = new Set(['radios', 'roaming', 'mesh']);
+
+export async function renderView(ctx, subRoute) {
+  const openSpectrum = subRoute === 'spectrum';
+  const norm =
+    subRoute === 'wifi7' || subRoute === 'ssids' || subRoute === 'spectrum' || subRoute === 'fttr'
+      ? 'radios'
+      : subRoute === 'roam'
+        ? 'roaming'
+        : subRoute;
+  const active = VALID_SUBS.has(norm) ? norm : 'radios';
+
+  if (active === 'radios') return renderRadiosTab(ctx, { openSpectrum });
+  if (active === 'roaming') return renderRoamingTab(ctx);
+  return renderMeshTab(ctx);
+}

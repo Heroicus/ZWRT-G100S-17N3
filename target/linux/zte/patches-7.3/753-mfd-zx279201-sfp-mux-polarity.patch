@@ -1,0 +1,31 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: fix G100S SFP/RJ45 mux polarity (SEL low selects SFP)
+
+Verified on G100S-17N3 with a real 2.5G peer: SEL=0 selects the SFP cage
+and SEL=1 selects the RTL8221B copper PHY. The earlier G100P handover
+reported the opposite polarity, which made the driver switch to LAN1
+whenever the SFP was requested and left the SFP host path unconnected.
+
+This is the G100S gap behind RX_LOS=1/CDR=0 in all previous host-mode
+tests: with the corrected mux, 2500BASE-X links at 2500Mbps/Full.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -2250,8 +2250,13 @@
+ 	if (ret != 2)
+ 		return ret < 0 ? ret : -EIO;
+ 
+-	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
+-			       (val & ~BIT(bus->sfp_mux_bit));
++	/*
++	 * G100S-17N3 RF verification with a 2.5G peer: SEL low selects
++	 * the SFP cage and SEL high selects the RTL8221B copper PHY.
++	 * Earlier G100P handover notes had this polarity inverted.
++	 */
++	new_val = enable_sfp ? (val & ~BIT(bus->sfp_mux_bit)) :
++			       (val | BIT(bus->sfp_mux_bit));
+ 	if (new_val == val)
+ 		return 0;
+ 

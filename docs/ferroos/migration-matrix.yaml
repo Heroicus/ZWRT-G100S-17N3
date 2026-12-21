@@ -1,0 +1,1389 @@
+schema_version: "4.0.0"
+contract: migration-matrix
+requirement_id: "P0-01"
+manifest_source: "G100SP-17N3-256M.manifest"
+manifest_sha256: "c91722fdbd870a7be44f9fe55f5260c77562ec424a9b532ea89456f0b1740d1b"
+manifest_total_packages: 485
+manifest_luci_packages_count: 64
+lifecycle_states:
+  - Discovered
+  - Mapped
+  - Specified
+  - Implemented
+  - OfflineVerified
+  - HardwareVerified
+  - UpgradeVerified
+  - CutoverReady
+  - Retired
+
+non_installed_exclusions:
+  - package: "luci-app-zte-fwslot"
+    reason: "Restricted to SR1010 dual-slot devices in Makefile; absent from all 3 G100 ROM manifests"
+  - package: "quickstart"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden by verify-dual-images.py"
+  - package: "luci-app-quickstart"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden by verify-dual-images.py"
+  - package: "samba4-server"
+    reason: "Replaced by on-demand ksmbd-server; forbidden in v3.3.0 and 4.0"
+  - package: "unishare"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden"
+  - package: "luci-theme-argon"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden"
+  - package: "luci-theme-bootstrap"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden"
+  - package: "luci-theme-design"
+    reason: "Absent from v3.3.0 ROM and explicitly forbidden"
+  - package: "firewall/custom.js (fw3)"
+    reason: "Conditional fw3 legacy view; current production firewall stack is fw4"
+
+conditional_extension_protocols:
+  - protocol: "464xlat"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Show only when optional runtime package is installed; never advertise as factory-verified"
+  - protocol: "6to4"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Conditional extension protocol"
+  - protocol: "map"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Conditional extension protocol"
+  - protocol: "l2tp"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Conditional extension protocol"
+  - protocol: "pptp"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Conditional extension protocol"
+  - protocol: "pppoa"
+    rom_adapter_only: true
+    runtime_installed_in_v330: false
+    policy: "Conditional extension protocol"
+
+# ---------------------------------------------------------------------------
+# Section A: All 64 installed LuCI packages from manifest lines 287..350
+# ---------------------------------------------------------------------------
+luci_packages:
+  # --- Platform / Base / Runtime (7) ---
+  - id: pkg.luci.meta
+    legacy: {package: "luci", category: "base", manifest_line: 287}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "CompatEscapeHatch"}
+    ownership: {mode: "external", adapter: "ferro-luci-compat", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Retire default LuCI meta-package at GA after G01-G16; optional ferro-luci-compat escape hatch"
+
+  - id: pkg.luci.base
+    legacy: {package: "luci-base", category: "base", manifest_line: 309}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitShell"}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+    notes: "Session/auth/CSRF/rollback/file ops decoupled to ferro-apid + uhttpd"
+
+  - id: pkg.luci.compat
+    legacy: {package: "luci-compat", category: "base", manifest_line: 310}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "CompatEscapeHatch"}
+    ownership: {mode: "external", adapter: "ferro-luci-compat", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "delegate"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Moved to optional apk add ferro-luci-compat for legacy third-party LuCI plugins"
+
+  - id: pkg.luci.light
+    legacy: {package: "luci-light", category: "base", manifest_line: 338}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitShell"}
+    ownership: {mode: "external", adapter: "ferro-luci-compat", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "uhttpd retained independently; luci-light wrapper retired at GA"
+
+  - id: pkg.luci.lua_runtime
+    legacy: {package: "luci-lua-runtime", category: "base", manifest_line: 339}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "CompatEscapeHatch"}
+    ownership: {mode: "external", adapter: "ferro-luci-compat", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "delegate"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Retired from default ROM at GA; available via ferro-luci-compat"
+
+  - id: pkg.luci.mod_admin_full
+    legacy: {package: "luci-mod-admin-full", category: "base", manifest_line: 340}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitShell"}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Full admin surface migrated across F1-F9 routes"
+
+  - id: pkg.luci.ssl_openssl
+    legacy: {package: "luci-ssl-openssl", category: "base", manifest_line: 349}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "HttpsTlsConfig"}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+    notes: "Retain libustream-openssl + uhttpd HTTPS termination directly in ferro-base"
+
+  # --- Standard Admin Modules (3) ---
+  - id: pkg.luci.mod_network
+    legacy: {package: "luci-mod-network", category: "module", manifest_line: 341}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "NetworkCoreWorkbench"}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+    notes: "Full parity mapped across wan/interfaces, services/{lan,devices,dhcp,dns,tools}, wireless/wifi7"
+
+  - id: pkg.luci.mod_status
+    legacy: {package: "luci-mod-status", category: "module", manifest_line: 342}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "StatusObservabilitySuite"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+    notes: "Full parity mapped across overview/{resources,connections}, services/lan, wireless/spectrum, security/firewall, system/{logs,processes}"
+
+  - id: pkg.luci.mod_system
+    legacy: {package: "luci-mod-system", category: "module", manifest_line: 343}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "SystemAdminSuite"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Full parity mapped across system/{general,services,cron,logs,ota,maintenance}, security/access, services/storage"
+
+  # --- All 21 luci-app-* Applications ---
+  - id: pkg.luci.app_cifs_mount
+    legacy: {package: "luci-app-cifs-mount", category: "app", manifest_line: 288}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "CifsClientMounts"}
+    ownership: {mode: "structured", adapter: "adapter-storage", rollback_class: "device_validated_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Resolves X21; kmod-fs-cifs retained, managed under services/storage CIFS tab"
+
+  - id: pkg.luci.app_cpufreq
+    legacy: {package: "luci-app-cpufreq", category: "app", manifest_line: 289}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "CpuFreqControl"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "P0-02 decouples /etc/init.d/cpufreq and /etc/config/cpufreq to ferro-system-policy first"
+
+  - id: pkg.luci.app_ddns
+    legacy: {package: "luci-app-ddns", category: "app", manifest_line: 290}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "DdnsManager"}
+    ownership: {mode: "structured", adapter: "adapter-ddns", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "Full ddns-scripts lifecycle, IPv6/interface binding, force update, logs, SecretRef vault"
+
+  - id: pkg.luci.app_diskman
+    legacy: {package: "luci-app-diskman", category: "app", manifest_line: 291}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "DiskPartitionManager"}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Resolves X16-X18, X22-X23; disk/partition/Btrfs/SMART/RAID managed as explicit Storage Tasks"
+
+  - id: pkg.luci.app_filetransfer
+    legacy: {package: "luci-app-filetransfer", category: "app", manifest_line: 292}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "ScopedFileTransfer"}
+    ownership: {mode: "external", adapter: "task-diag", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Resolves X15; bounded upload/download under /tmp or mounted storage with path traversal guards"
+
+  - id: pkg.luci.app_firewall
+    legacy: {package: "luci-app-firewall", category: "app", manifest_line: 293}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "FirewallWorkbench"}
+    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+    notes: "Full parity: zones, traffic rules, DNAT, custom SNAT (X27), IPSets (X28), DMZ, fw4 live ruleset"
+
+  - id: pkg.luci.app_ksmbd
+    legacy: {package: "luci-app-ksmbd", category: "app", manifest_line: 294}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "KsmbdShareManager"}
+    ownership: {mode: "structured", adapter: "adapter-ksmbd", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "On-demand ksmbd-server with full share path, interface, workgroup, user/guest/RO permissions, disk-unplug revoke"
+
+  - id: pkg.luci.app_package_manager
+    legacy: {package: "luci-app-package-manager", category: "app", manifest_line: 295}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "ApkPackageManager"}
+    ownership: {mode: "external", adapter: "task-apk", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Full APK lifecycle: search, installed, upgradable, dependency preview, install/remove, space check, offline apk, repo keys"
+
+  - id: pkg.luci.app_store
+    legacy: {package: "luci-app-store", category: "app", manifest_line: 296}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "ApkPackageManager"}
+    ownership: {mode: "external", adapter: "task-apk", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Retired"
+    cutover_gate: "G11"
+    notes: "Retire iStore shell and wall of icons; replaced by signed APK manager and restore-user-packages"
+
+  - id: pkg.luci.app_tn_netports
+    legacy: {package: "luci-app-tn-netports", category: "app", manifest_line: 297}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "PhysicalPortsConfig"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+    notes: "Migrates both overview port status panel and port ordering/speed/duplex/SFP config"
+
+  - id: pkg.luci.app_ttyd
+    legacy: {package: "luci-app-ttyd", category: "app", manifest_line: 298}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "TtydTerminalManager"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Resolves X13-X14; on-demand ttyd instance/port/interface/readonly/user/socket config plus embedded Web terminal"
+
+  - id: pkg.luci.app_upnp
+    legacy: {package: "luci-app-upnp", category: "app", manifest_line: 299}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/nat", component: "UpnpNatPmpManager"}
+    ownership: {mode: "structured", adapter: "adapter-upnp", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+    notes: "Full miniupnpd-nftables config: NAT-PMP, secure mode, IP/port ACLs, STUN, announce interval, active leases"
+
+  - id: pkg.luci.app_usteer
+    legacy: {package: "luci-app-usteer", category: "app", manifest_line: 300}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "UsteerRoamManager"}
+    ownership: {mode: "structured", adapter: "adapter-roam-mesh", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+    notes: "Full usteer advanced controls unified under single adapter-roam-mesh owner with zte_roam"
+
+  - id: pkg.luci.app_wol
+    legacy: {package: "luci-app-wol", category: "app", manifest_line: 301}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "WolTriggerPanel"}
+    ownership: {mode: "external", adapter: "task-wol", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "Preserves /etc/config/luci-wol in ferro-system-policy; interface, broadcast, saved targets, task receipt"
+
+  - id: pkg.luci.app_zte_fttr
+    legacy: {package: "luci-app-zte-fttr", category: "app", manifest_line: 302}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/fttr", component: "FttrMiniOltConsole"}
+    ownership: {mode: "structured", adapter: "adapter-fttr-exclusive-owner", rollback_class: "optical_safety_state_machine"}
+    boards: {g100s-17n3: "experimental", g100p-17n3-256m: "experimental", g100p-17n6: "unsupported"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G05"
+    notes: "Enforces single OLT owner lock, PC 11316 VID 0 matrix, 9-stage lifecycle, 17N6 Unsupported"
+
+  - id: pkg.luci.app_zte_home
+    legacy: {package: "luci-app-zte-home", category: "app", manifest_line: 303}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "LivingSiliconOverview"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+    notes: "Migrates overview, backend single internet.up verdict, SFP combo panel, OTA notify, and quick actions"
+
+  - id: pkg.luci.app_zte_iptv
+    legacy: {package: "luci-app-zte-iptv", category: "app", manifest_line: 304}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/iptv", component: "IptvDedicatedConsole"}
+    ownership: {mode: "structured", adapter: "adapter-iptv", rollback_class: "multi_file_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G08"
+    notes: "P0-02 moves zte-iptv-ctl/init/hotplugs/udhcpc/prerm to zte-iptv-control + zte-core first"
+
+  - id: pkg.luci.app_zte_mesh
+    legacy: {package: "luci-app-zte-mesh", category: "app", manifest_line: 305}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "MeshFourTabConsole"}
+    ownership: {mode: "structured", adapter: "adapter-roam-mesh", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+    notes: "Preserves all 4 sub-views (overview, quick, nodes, advanced) backed by production zte-meshd"
+
+  - id: pkg.luci.app_zte_pon
+    legacy: {package: "luci-app-zte-pon", category: "app", manifest_line: 306}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/pon", component: "PonAndMultidialConsole"}
+    ownership: {mode: "managed", adapter: "txcfg-pon", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G05"
+    notes: "P0-02 moves zte-pon-mgr/multidial/zwrt-olt.init/99-zte-pon-wan-proto out before UI retirement"
+
+  - id: pkg.luci.app_zte_roam
+    legacy: {package: "luci-app-zte-roam", category: "app", manifest_line: 307}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "RoamPolicyPanel"}
+    ownership: {mode: "structured", adapter: "adapter-roam-mesh", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+    notes: "P0-02 moves /etc/config/zte_roam to sqm-npu-policy; unified generation with usteer"
+
+  - id: pkg.luci.app_zte_sqm
+    legacy: {package: "luci-app-zte-sqm", category: "app", manifest_line: 308}
+    replacement: {domain: "F4", menu_id: "M4", route: "traffic/qos", component: "SqmNpuQosConsole"}
+    ownership: {mode: "structured", adapter: "adapter-sqm", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+    notes: "P0-02 moves zte-npu-status/zte-mru/zte-wifi7/keep.d out first; full parity across traffic/{qos,lowlat,apps}, clients/{list,policy}, wireless/wifi7"
+
+  # --- Protocol Adapters (5) ---
+  - id: pkg.luci.proto_gre
+    legacy: {package: "luci-proto-gre", category: "protocol", manifest_line: 344}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "TunnelProtocolEditor"}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+    notes: "Resolves X24 (GRE, GRETAP, GREv6, GREv6 TAP)"
+
+  - id: pkg.luci.proto_ipv6
+    legacy: {package: "luci-proto-ipv6", category: "protocol", manifest_line: 345}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/ipv6", component: "Ipv6ProtocolEditor"}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+    notes: "Covers DHCPv6, DS-Lite (X25), 6in4/6rd (X26), multi-prefix source-specific routing"
+
+  - id: pkg.luci.proto_ppp
+    legacy: {package: "luci-proto-ppp", category: "protocol", manifest_line: 346}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/multiwan", component: "PppoeProtocolEditor"}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+    notes: "Full PPPoE options: AC/Service-Name/Host-Uniq, LCP keepalive, demand, MTU, IPv6, auto-redial"
+
+  - id: pkg.luci.proto_wireguard
+    legacy: {package: "luci-proto-wireguard", category: "protocol", manifest_line: 347}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/vpn", component: "WireGuardManager"}
+    ownership: {mode: "structured", adapter: "adapter-vpn", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "Full WireGuard UI: keygen, QR, import/export, Peer disable, route_allowed_ips, keepalive, endpoint, MTU, fwmark"
+
+  - id: pkg.luci.proto_xfrm
+    legacy: {package: "luci-proto-xfrm", category: "protocol", manifest_line: 348}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/vpn", component: "IpsecXfrmManager"}
+    ownership: {mode: "structured", adapter: "adapter-vpn", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "Generic xfrm interface params (if_id, tunlink, MTU) + strongSwan IKEv2 + BTTL SEC stats"
+
+  # --- LuCI Libraries (10) ---
+  - id: pkg.luci.lib_base
+    legacy: {package: "luci-lib-base", category: "library", manifest_line: 328}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitRuntime"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Replaced by Preact + TS runtime in ferro-cockpit"
+
+  - id: pkg.luci.lib_fs
+    legacy: {package: "luci-lib-fs", category: "library", manifest_line: 329}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "ScopedFileTransfer"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "File operations moved to scoped ferro-apid Rust API"
+
+  - id: pkg.luci.lib_ip
+    legacy: {package: "luci-lib-ip", category: "library", manifest_line: 330}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "SharedNetValidators"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G02"
+    notes: "CIDR/IP/MAC validation handled natively in Rust + shared TS validators"
+
+  - id: pkg.luci.lib_ipkg
+    legacy: {package: "luci-lib-ipkg", category: "library", manifest_line: 331}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "ApkPackageManager"}
+    ownership: {mode: "external", adapter: "task-apk", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Replaced by native APK task runner in ferro-apid"
+
+  - id: pkg.luci.lib_jsonc
+    legacy: {package: "luci-lib-jsonc", category: "library", manifest_line: 332}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroApidJson"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Replaced by zero-dep Rust JSON codec in zte-sys/ferro-apid"
+
+  - id: pkg.luci.lib_mac_vendor
+    legacy: {package: "luci-lib-mac-vendor", category: "library", manifest_line: 333}
+    replacement: {domain: "F3", menu_id: "M3", route: "clients/list", component: "OuiVendorLookup"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G14"
+    notes: "Compact OUI database served by ferro-apid for client panorama"
+
+  - id: pkg.luci.lib_nixio
+    legacy: {package: "luci-lib-nixio", category: "library", manifest_line: 334}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "ZteSysFfi"}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Replaced by Rust std + zte-sys syscalls"
+
+  - id: pkg.luci.lib_taskd
+    legacy: {package: "luci-lib-taskd", category: "library", manifest_line: 335}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "FerroTaskRunner"}
+    ownership: {mode: "external", adapter: "task-apk", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Replaced by ferro-apid structured Task Lifecycle API (/api/v2/tasks/*)"
+
+  - id: pkg.luci.lib_uqr
+    legacy: {package: "luci-lib-uqr", category: "library", manifest_line: 336}
+    replacement: {domain: "F8", menu_id: "M8", route: "lab/probe", component: "MinimalSvgQrEncoder"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+    notes: "Tiny pure-TS SVG QR generator shared by WireGuard peer export and Ferro Probe"
+
+  - id: pkg.luci.lib_xterm
+    legacy: {package: "luci-lib-xterm", category: "library", manifest_line: 337}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "TtydIframeLauncher"}
+    ownership: {mode: "external", adapter: "adapter-system", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Use ttyd native bundled terminal frontend on demand without bloating ferro-cockpit core"
+
+  # --- Sole Theme (1) ---
+  - id: pkg.luci.theme_zwrt
+    legacy: {package: "luci-theme-zwrt", category: "theme", manifest_line: 350}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroPrecisionCssTokens"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G16"
+    notes: "Retained during Alpha for fallback LuCI; replaced by native CSS tokens in ferro-cockpit at GA"
+
+  # --- All 17 Chinese i18n Packs (manifest lines 311..327) ---
+  - id: pkg.luci.i18n_base
+    legacy: {package: "luci-i18n-base-zh-cn", category: "i18n", manifest_line: 311}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_cifs_mount
+    legacy: {package: "luci-i18n-cifs-mount-zh-cn", category: "i18n", manifest_line: 312}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_cpufreq
+    legacy: {package: "luci-i18n-cpufreq-zh-cn", category: "i18n", manifest_line: 313}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_ddns
+    legacy: {package: "luci-i18n-ddns-zh-cn", category: "i18n", manifest_line: 314}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_diskman
+    legacy: {package: "luci-i18n-diskman-zh-cn", category: "i18n", manifest_line: 315}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_filetransfer
+    legacy: {package: "luci-i18n-filetransfer-zh-cn", category: "i18n", manifest_line: 316}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_firewall
+    legacy: {package: "luci-i18n-firewall-zh-cn", category: "i18n", manifest_line: 317}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_ksmbd
+    legacy: {package: "luci-i18n-ksmbd-zh-cn", category: "i18n", manifest_line: 318}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_package_manager
+    legacy: {package: "luci-i18n-package-manager-zh-cn", category: "i18n", manifest_line: 319}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_tn_netports
+    legacy: {package: "luci-i18n-tn-netports-zh-cn", category: "i18n", manifest_line: 320}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_ttyd
+    legacy: {package: "luci-i18n-ttyd-zh-cn", category: "i18n", manifest_line: 321}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_upnp
+    legacy: {package: "luci-i18n-upnp-zh-cn", category: "i18n", manifest_line: 322}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/nat", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_usteer
+    legacy: {package: "luci-i18n-usteer-zh-cn", category: "i18n", manifest_line: 323}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_wol
+    legacy: {package: "luci-i18n-wol-zh-cn", category: "i18n", manifest_line: 324}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_zte_iptv
+    legacy: {package: "luci-i18n-zte-iptv-zh-cn", category: "i18n", manifest_line: 325}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/iptv", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_zte_pon
+    legacy: {package: "luci-i18n-zte-pon-zh-cn", category: "i18n", manifest_line: 326}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/pon", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+  - id: pkg.luci.i18n_zte_sqm
+    legacy: {package: "luci-i18n-zte-sqm-zh-cn", category: "i18n", manifest_line: 327}
+    replacement: {domain: "F4", menu_id: "M4", route: "traffic/qos", component: "NativeZhStrings"}
+    ownership: {mode: "external", adapter: "ferro-cockpit", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Specified"
+    cutover_gate: "G16"
+
+# ---------------------------------------------------------------------------
+# Section B: istoreos-files non-UI assets (manifest line 38)
+# ---------------------------------------------------------------------------
+istoreos_files_assets:
+  - id: istoreos.package_root
+    legacy: {package: "istoreos-files", manifest_line: 38, file: "package/istoreos-files/Makefile"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "FerroBasePackage"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G01"
+    notes: "Hidden DEFAULT:=y package decomposed file-by-file in exec-decoupling.yaml"
+
+  - id: istoreos.system_defaults
+    legacy: {package: "istoreos-files", file: "/etc/board.d/10_system + /etc/uci-defaults/09_istoreos"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "FerroBaseInit"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G01"
+
+  - id: istoreos.fullcone_and_upnp
+    legacy: {package: "istoreos-files", file: "/etc/uci-defaults/99_fullcone_nat_fw4 + 41_upnp_force"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "FullConeAndUpnpDefaults"}
+    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "keep"
+    status: "Specified"
+    cutover_gate: "G06"
+
+  - id: istoreos.blockmount_storage
+    legacy: {package: "istoreos-files", file: "/etc/init.d/blockmount + 09-blockmount + blockmount.sh + blockphy.sh"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "UsbAutoMount"}
+    ownership: {mode: "structured", adapter: "adapter-storage", rollback_class: "device_validated_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "keep"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: istoreos.odhcpd_state_and_sysctl
+    legacy: {package: "istoreos-files", file: "/etc/init.d/odhcpd-state + io_uring + 12-nf-conntrack-max.conf + 30-quic-go-buffer-size.conf"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/ipv6", component: "BaseKernelLifecycle"}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "keep"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: istoreos.failsafe_and_wan_input
+    legacy: {package: "istoreos-files", file: "/lib/preinit/99_11_failsafe_dropbear_quick + 19-fw-wan-input + /usr/sbin/curl"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "FailsafeAndWanIsolation"}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: istoreos.branding_linkease_docker_hacks
+    legacy: {package: "istoreos-files", file: "99_theme + fix_luci_lang + 41_uhttpd_proxy_linkease + 99_docker_nat_fw4 + easepi"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "RetiredBranding"}
+    ownership: {mode: "external", adapter: "ferro-base", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "retire"
+    status: "Retired"
+    cutover_gate: "G16"
+
+# ---------------------------------------------------------------------------
+# Section C: All Omitted Capabilities (X01..X35) & Closure Items (C01..C35)
+# ---------------------------------------------------------------------------
+feature_migrations:
+  # --- X01..X15 System, Admin, Services, Terminal, Files ---
+  - id: X01
+    legacy: {package: "luci-mod-system", route: "admin/system/system", view: "system/system", backend: "system"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "HostnameAndDescription", capabilities: ["read", "update"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X02
+    legacy: {package: "luci-mod-system", route: "admin/system/system", view: "system/system", backend: "system"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "TimezoneAndLocale", capabilities: ["read", "update", "sync_browser"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X03
+    legacy: {package: "luci-mod-system", route: "admin/system/system", view: "system/system", backend: "logd"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/logs", component: "SyslogForwardConfig", capabilities: ["buffer_size", "remote_host", "protocol", "log_level", "log_file"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X04
+    legacy: {package: "luci-mod-system", route: "admin/system/system", view: "system/system", backend: "zram-swap"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "ZramConfig", capabilities: ["enable", "size_mb", "comp_algo", "reboot_notice"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X05
+    legacy: {package: "luci-mod-system", route: "admin/system/admin/dropbear", view: "system/dropbear", backend: "dropbear"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "DropbearInstances", capabilities: ["list", "create", "update", "interface", "port", "password_auth"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: X06
+    legacy: {package: "luci-mod-system", route: "admin/system/admin/sshkeys", view: "system/sshkeys", backend: "dropbear"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "AuthorizedKeys", capabilities: ["list", "import", "remove", "fingerprint"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: X07
+    legacy: {package: "luci-mod-system", route: "admin/system/admin/uhttpd", view: "system/uhttpd", backend: "uhttpd"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "UhttpdHttpsConfig", capabilities: ["listen_ports", "redirect_https", "cert_lifecycle"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: X08
+    legacy: {package: "luci-mod-system", route: "admin/system/admin/repokeys", view: "system/repokeys", backend: "apk-mbedtls"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "RepoKeyManager", capabilities: ["list", "inspect", "add_signed", "remove_custom"]}
+    ownership: {mode: "external", adapter: "task-repo", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X09
+    legacy: {package: "luci-mod-system", route: "admin/system/startup", view: "system/startup", backend: "procd"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/services", component: "InitdServiceManager", capabilities: ["list", "priority", "enable", "disable", "start", "stop", "reload", "restart"]}
+    ownership: {mode: "external", adapter: "task-power", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Required so users can toggle wsdd2/avahi-daemon/dbus/smartd/mdadm; guards managed core services"
+
+  - id: X10
+    legacy: {package: "luci-mod-system", route: "admin/system/startup", view: "system/startup (rc.local)", backend: "rc.local"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/services", component: "ExternalStartupHandoff", capabilities: ["read_only_audit", "expert_external_handoff"]}
+    ownership: {mode: "external", adapter: "ferro-luci-compat", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "delegate"
+    status: "Specified"
+    cutover_gate: "G11"
+    notes: "Unconstrained arbitrary shell rc.local editing excluded from standard workbench; read-only view plus explicit SSH/expert ownership"
+
+  - id: X11
+    legacy: {package: "luci-mod-system", route: "admin/system/crontab", view: "system/crontab", backend: "crond"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/cron", component: "CrontabEditor", capabilities: ["list", "validate", "update"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X12
+    legacy: {package: "luci-mod-status", route: "admin/status/processes", view: "status/processes", backend: "procfs"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/processes", component: "ProcessMonitor", capabilities: ["list", "pid_owner_cpu_mem", "signal_hup_term_kill"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X13
+    legacy: {package: "luci-app-ttyd", route: "admin/services/ttyd", view: "ttyd/term", backend: "ttyd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "OnDemandWebTerminal", capabilities: ["start_on_demand", "launch_terminal", "stop"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X14
+    legacy: {package: "luci-app-ttyd", route: "admin/services/ttyd/config", view: "ttyd/zwrt-config", backend: "ttyd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "TtydInstanceSettings", capabilities: ["port", "interface", "readonly", "run_user", "unix_socket"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X15
+    legacy: {package: "luci-app-filetransfer", route: "admin/system/filetransfer", view: "filetransfer.lua", backend: "fs"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/terminal", component: "ScopedFileTransfer", capabilities: ["upload_bounded", "download_scoped", "delete_tmp"]}
+    ownership: {mode: "external", adapter: "task-diag", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  # --- X16..X23 Storage & USB ---
+  - id: X16
+    legacy: {package: "luci-app-diskman", route: "admin/system/diskman", view: "diskman.lua", backend: "lsblk/blkid/parted"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "DiskInventory", capabilities: ["list_disks", "list_partitions", "device_info"]}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X17
+    legacy: {package: "luci-app-diskman", route: "admin/system/diskman/partition", view: "diskman.lua", backend: "parted/e2fsprogs"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "PartitionFormatTasks", capabilities: ["create_partition", "delete_partition", "format_fs", "task_status"]}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X18
+    legacy: {package: "luci-app-diskman", route: "admin/system/diskman/btrfs", view: "diskman.lua", backend: "btrfs-progs"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "BtrfsVolumeTasks", capabilities: ["list_volumes", "subvolumes", "scrub_status"]}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X19
+    legacy: {package: "luci-mod-system", route: "admin/system/mounts", view: "system/mounts", backend: "block-mount"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "FstabMountManager", capabilities: ["uuid", "label", "fstype", "mount_opts", "mount_unmount"]}
+    ownership: {mode: "structured", adapter: "adapter-storage", rollback_class: "device_validated_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X20
+    legacy: {package: "luci-mod-system", route: "admin/system/mounts", view: "system/mounts", backend: "blockmount"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "AutoMountSwapPolicy", capabilities: ["anon_mount", "auto_swap", "hotplug_lifecycle", "check_fs"]}
+    ownership: {mode: "structured", adapter: "adapter-storage", rollback_class: "device_validated_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X21
+    legacy: {package: "luci-app-cifs-mount", route: "admin/nas/cifs", view: "cifs.lua", backend: "kmod-fs-cifs"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "CifsClientMounts", capabilities: ["list", "add_mount", "vault_credentials", "unmount"]}
+    ownership: {mode: "structured", adapter: "adapter-storage", rollback_class: "device_validated_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X22
+    legacy: {package: "luci-app-diskman", route: "admin/system/diskman/smart", view: "diskman.lua", backend: "smartmontools/smartd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "DiskSmartHealth", capabilities: ["smart_attributes", "health_summary", "smartd_toggle"]}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: X23
+    legacy: {package: "luci-app-diskman", route: "admin/system/diskman/raid", view: "diskman.lua", backend: "mdadm"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/storage", component: "RaidMonitorPanel", capabilities: ["mdstat_status", "assemble_monitor", "expert_maintenance"]}
+    ownership: {mode: "external", adapter: "task-disk", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  # --- X24..X35 Network, Protocols, Tools ---
+  - id: X24
+    legacy: {package: "luci-proto-gre", route: "admin/network/network", view: "protocol/gre*.js", backend: "gre"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "GreTunnelEditor", capabilities: ["gre", "gretap", "grev6", "grev6tap"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+
+  - id: X25
+    legacy: {package: "luci-proto-ipv6", route: "admin/network/network", view: "protocol/dslite.js", backend: "ds-lite"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "DsLiteTunnelEditor", capabilities: ["aftr_peer", "tunlink", "mtu"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+
+  - id: X26
+    legacy: {package: "luci-proto-ipv6", route: "admin/network/network", view: "protocol/6in4+6rd.js", backend: "6in4/6rd"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "Ipv6TunnelEditor", capabilities: ["6in4", "6rd"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G03"
+
+  - id: X27
+    legacy: {package: "luci-app-firewall", route: "admin/network/firewall/snats", view: "firewall/snats", backend: "firewall4"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "CustomSnatEditor", capabilities: ["list", "create", "src_rewrite", "port_rewrite"]}
+    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+
+  - id: X28
+    legacy: {package: "luci-app-firewall", route: "admin/network/firewall/ipsets", view: "firewall/ipsets", backend: "firewall4"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "IndependentIpSetManager", capabilities: ["create", "family", "match_type", "entries", "timeout", "counters", "loadfile"]}
+    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+
+  - id: X29
+    legacy: {package: "luci-mod-network", route: "admin/network/diagnostics", view: "network/diagnostics", backend: "nslookup"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/tools", component: "NslookupTool", capabilities: ["domain_query", "custom_server", "record_type"]}
+    ownership: {mode: "external", adapter: "task-diag", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: X30
+    legacy: {package: "luci-mod-status", route: "admin/status/channel_analysis", view: "status/channel_analysis", backend: "iwinfo/nl80211"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/spectrum", component: "WirelessChannelAnalyzer", capabilities: ["scan_neighbors", "channel_utilization", "interference_view"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+
+  - id: X31
+    legacy: {package: "luci-mod-status", route: "admin/status/realtime/connections", view: "status/connections", backend: "conntrack"}
+    replacement: {domain: "F1", menu_id: "M1", route: "overview/connections", component: "BoundedConnectionInspector", capabilities: ["src_dst_proto", "bytes", "offload_tag", "rdns_opt", "truncation_flag"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G14"
+
+  - id: X32
+    legacy: {package: "luci-app-zte-sqm", route: "admin/ont/npu", view: "network/zte-sqm", backend: "kmod-tcp-bbr"}
+    replacement: {domain: "F4", menu_id: "M4", route: "traffic/lowlat", component: "TcpCongestionControl", capabilities: ["list_available", "select_cubic_bbr", "sysctl_readback"]}
+    ownership: {mode: "structured", adapter: "adapter-sqm", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+
+  - id: X33
+    legacy: {package: "luci-app-zte-sqm", route: "admin/ont/npu", view: "network/zte-sqm", backend: "zte-lowlat"}
+    replacement: {domain: "F4", menu_id: "M4", route: "traffic/lowlat", component: "AqlThreeModeSelector", capabilities: ["auto", "gaming", "throughput", "all_phy_scope_notice"]}
+    ownership: {mode: "structured", adapter: "adapter-sqm", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+
+  - id: X34
+    legacy: {package: "luci-mod-network", route: "admin/network/routes", view: "network/routes", backend: "netifd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "PolicyRoutingRulesEditor", capabilities: ["static_routes", "ip_rules", "priority", "table", "src_dst_mark_selectors"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: X35
+    legacy: {package: "luci-mod-network", route: "admin/network/wireless", view: "network/wireless", backend: "hostapd/wpad-openssl"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/wifi7", component: "MultiRoleWirelessEditor", capabilities: ["ap", "sta_join_scan", "repeater", "80211s_mesh_if", "multi_ssid"]}
+    ownership: {mode: "managed", adapter: "txcfg-wireless", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+
+  # --- §1.4 & §1.5 Incomplete Closure Items (C01..C35) ---
+  - id: C01
+    legacy: {package: "luci-base", route: "first-boot", backend: "ferro-base"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/setup", component: "OfflineSetupWizard", capabilities: ["first_boot_detect", "set_password", "board_lan_ip", "failure_recovery"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G01"
+
+  - id: C02
+    legacy: {package: "luci-mod-system", route: "admin/system/admin/password", view: "system/password", backend: "shadow"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "AdminPasswordRotation", capabilities: ["rotate_password", "session_invalidation", "root_account_policy"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: C03
+    legacy: {package: "luci-base", route: "session-mgmt", backend: "ferro-apid"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "ActiveSessionsManager", capabilities: ["list_sessions", "revoke_single", "revoke_all_others", "sse_disconnect"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G12"
+
+  - id: C04
+    legacy: {package: "luci-mod-system", route: "admin/system/system", view: "system/system", backend: "sysntpd"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "NtpFullManager", capabilities: ["ntp_server_mode", "listen_if", "dhcp_time_source", "sync_now", "manual_set"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C05
+    legacy: {package: "luci-mod-system", route: "admin/system/leds", view: "system/leds", backend: "gpio-leds"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "LedTriggerConfig", capabilities: ["list_safe_leds", "configure_trigger", "protect_pca9535_0x22_and_pin15"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C06
+    legacy: {package: "luci-app-cpufreq", route: "admin/system/cpufreq", backend: "cpufreq-dt"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/general", component: "CpuFreqFullControl", capabilities: ["governor", "min_max_cap_1200", "thermal_ceiling_readback", "reset_default"]}
+    ownership: {mode: "structured", adapter: "adapter-system", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C07
+    legacy: {package: "luci-mod-status", route: "admin/status/dmesg", view: "status/dmesg", backend: "kernel-kmsg"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/logs", component: "KernelDmesgViewer", capabilities: ["separate_dmesg_api", "level_filter", "tail_export"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C08
+    legacy: {package: "luci-app-package-manager", route: "admin/system/package-manager", view: "package-manager.js", backend: "apk"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/extensions", component: "ApkLifecycleAndRepos", capabilities: ["search", "deps_preview", "install_remove_upgrade", "space_precheck", "offline_upload", "repositories_d"]}
+    ownership: {mode: "external", adapter: "task-apk", rollback_class: "package_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C09
+    legacy: {package: "luci-mod-system", route: "admin/system/flash", view: "system/flash", backend: "sysupgrade"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/artifacts", component: "SysupgradeBackupAndImport", capabilities: ["sysupgrade_conf_edit", "legacy_tar_import_report", "three_artifacts"]}
+    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G09"
+
+  - id: C10
+    legacy: {package: "luci-mod-system", route: "admin/system/flash", view: "system/flash", backend: "factoryreset"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/maintenance", component: "FactoryResetFlow", capabilities: ["wipe_scope_preview", "board_identity_keep", "post_reset_lan_ip", "heyang_guard"]}
+    ownership: {mode: "external", adapter: "task-power", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C11
+    legacy: {package: "luci-mod-system", route: "admin/system/flash", view: "system/flash", backend: "zte-ota"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/ota", component: "LocalSysupgradeSeparated", capabilities: ["sysupgrade_bin_only", "separate_transit_itb_recovery", "single_ubi_disclosure"]}
+    ownership: {mode: "external", adapter: "task-ota", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G10"
+
+  - id: C12
+    legacy: {package: "luci-mod-system", route: "admin/system/reboot", view: "system/reboot", backend: "procd"}
+    replacement: {domain: "F9", menu_id: "M9", route: "system/maintenance", component: "RebootLifecycle", capabilities: ["immediate_reboot", "scheduled_cancel", "boot_id_reconnect_poll"]}
+    ownership: {mode: "external", adapter: "task-power", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G11"
+
+  - id: C13
+    legacy: {package: "luci-mod-network", route: "admin/network/network", view: "network/interfaces", backend: "netifd"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "GenericInterfaceLifecycle", capabilities: ["create_delete", "up_down_auto", "proto_switch", "mtu_mac_forcelink_metric", "zone_binding"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C14
+    legacy: {package: "luci-mod-network", route: "admin/network/network#devices", view: "tools/network.js", backend: "netifd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "BridgeDeviceEditor", capabilities: ["bridge_members", "stp", "igmp_snooping", "vlan_filtering"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C15
+    legacy: {package: "luci-mod-network", route: "admin/network/network#devices", view: "tools/network.js", backend: "8021q"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "Vlan8021qFullEditor", capabilities: ["tagged_untagged_pvid", "cpu_local_member", "ssid_sync", "mgmt_lockout_guard"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C16
+    legacy: {package: "luci-mod-network", route: "admin/network/dhcp", view: "network/dhcp", backend: "dnsmasq-full"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/dhcp", component: "DhcpAdvancedEditor", capabilities: ["ignore_if_force_relay", "duid_hostid_tag_lease", "vendorclass_userclass_tftp_pxe"]}
+    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C17
+    legacy: {package: "luci-mod-network", route: "admin/network/network", view: "network/interfaces", backend: "odhcpd"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/ipv6", component: "Ipv6RaAndMultiPrefix", capabilities: ["ra_mode_flags_interval_prio_mtu", "ndp_proxy", "multi_isp_pd_source_routing", "prefix_lifetime"]}
+    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C18
+    legacy: {package: "luci-mod-network", route: "admin/network/dhcp", view: "network/dns", backend: "dnsmasq-full"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/dns", component: "DnsFullPolicyEditor", capabilities: ["listen_port_resolvfile_strictorder_cache_ttl", "hosts_srv_mx_cname_rr", "dnssec_rebind_filter_aaaa_boguspriv", "nftset_ownership"]}
+    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C19
+    legacy: {package: "luci-mod-status", route: "admin/status/nftables", view: "status/nftables", backend: "firewall4"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "Fw4LiveRulesetInspector", capabilities: ["live_ruleset", "rule_counters", "flowtable_admission_verify", "drift_detect"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+
+  - id: C20
+    legacy: {package: "luci-app-ddns", route: "admin/services/ddns", view: "ddns/overview", backend: "ddns-scripts"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "DdnsFullLifecycle", capabilities: ["provider", "lookup_host", "ipv6_ip_source", "https_custom_url", "retry_force_update_logs"]}
+    ownership: {mode: "structured", adapter: "adapter-ddns", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: C21
+    legacy: {package: "luci-app-upnp", route: "admin/services/upnp", view: "upnp/upnp", backend: "miniupnpd-nftables"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/nat", component: "UpnpNatPmpFull", capabilities: ["nat_pmp", "secure_mode", "int_ext_acl_ranges", "stun_interval", "leases_revoke"]}
+    ownership: {mode: "structured", adapter: "adapter-upnp", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G07"
+
+  - id: C22
+    legacy: {package: "luci-app-ksmbd", route: "admin/services/ksmbd", view: "ksmbd", backend: "ksmbd-server"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "KsmbdSharesAndDiscovery", capabilities: ["shares_paths", "users_ro_browse_guest_mask", "unplug_revoke", "wsdd2_avahi_toggle"]}
+    ownership: {mode: "structured", adapter: "adapter-ksmbd", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: C23
+    legacy: {package: "luci-app-wol", route: "admin/network/wol", view: "wol", backend: "etherwake"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/apps", component: "WolFullAction", capabilities: ["interface_select", "broadcast_mode", "saved_hosts", "task_receipt"]}
+    ownership: {mode: "external", adapter: "task-wol", rollback_class: "non_reversible_task"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: C24
+    legacy: {package: "luci-app-usteer + luci-app-zte-roam", route: "admin/ont/roam", backend: "usteer"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "UnifiedRoamController", capabilities: ["single_owner_zte_roam_to_usteer", "load_snr_kick_thresholds", "fdb_evict", "mld_legacy_roam", "event_log"]}
+    ownership: {mode: "structured", adapter: "adapter-roam-mesh", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+
+  - id: C25
+    legacy: {package: "luci-app-zte-mesh", route: "admin/ont/mesh/*", backend: "zte-meshd"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/roam", component: "MeshFourTabConsole", capabilities: ["overview_topology", "quick_pair_sync", "nodes_wired_backhaul", "advanced_1905_lldp"]}
+    ownership: {mode: "structured", adapter: "adapter-roam-mesh", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+
+  - id: C26
+    legacy: {package: "luci-mod-network", route: "admin/network/wireless", view: "network/wireless", backend: "hostapd"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/wifi7", component: "WirelessAdvancedOptions", capabilities: ["mac_filter", "bssid", "wmm", "mcast_to_ucast", "dtim_beacon", "enterprise_vlan_11r"]}
+    ownership: {mode: "managed", adapter: "txcfg-wireless", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G04"
+
+  - id: C27
+    legacy: {package: "luci-app-zte-pon", route: "admin/ont/{config,multidial,diagnostics}", backend: "zte-pon-omci/mgr"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/pon", component: "PonFourObjectGroups", capabilities: ["pon_auth_config", "service_binding", "omci_oam_diag", "field_maint_backup"]}
+    ownership: {mode: "managed", adapter: "txcfg-pon", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G05"
+
+  - id: C28
+    legacy: {package: "luci-app-zte-iptv", route: "admin/network/zte-iptv", backend: "zte-iptv"}
+    replacement: {domain: "F2", menu_id: "M2", route: "wan/iptv", component: "IptvRealModeMapping", capabilities: ["ipoe_bridge", "ipoe_route", "ipoe_wan_only", "vlan_prio_opt60_opt121_route108"]}
+    ownership: {mode: "structured", adapter: "adapter-iptv", rollback_class: "multi_file_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G08"
+
+  - id: C29
+    legacy: {package: "luci-app-zte-fttr", route: "admin/ont/olt/*", backend: "zwrt-olt / zte-fttrd"}
+    replacement: {domain: "F5", menu_id: "M5", route: "wireless/fttr", component: "FttrExclusiveOwnerConsole", capabilities: ["single_olt_owner_lock", "optical_safety_immediate_off", "pc11316_vid0_matrix", "9_stage_honest_state"]}
+    ownership: {mode: "structured", adapter: "adapter-fttr-exclusive-owner", rollback_class: "optical_safety_state_machine"}
+    boards: {g100s-17n3: "experimental", g100p-17n3-256m: "experimental", g100p-17n6: "unsupported"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G05"
+
+  - id: C30
+    legacy: {package: "luci-app-zte-sqm", route: "admin/ont/npu + admin/status/apps", backend: "zte-sqm-ctl/engine"}
+    replacement: {domain: "F4", menu_id: "M4", route: "traffic/qos", component: "SqmFullTakeover", capabilities: ["canonical_bit_s_units", "32_slot_default_reject", "q0_q7_strict_mode_separation", "opt_in_daily_hist_nand_policy"]}
+    ownership: {mode: "structured", adapter: "adapter-sqm", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G06"
+
+  - id: C31
+    legacy: {package: "strongswan + luci-proto-xfrm", route: "vpn/ipsec", backend: "strongswan-swanctl/vici"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/vpn", component: "StrongSwanXfrmClosure", capabilities: ["installed_15_mod_allowlist", "rekey_status_faults", "sec_debugfs_honest_scope", "ipv6_nat66_xfrm_flowtable_guard"]}
+    ownership: {mode: "structured", adapter: "adapter-vpn", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: C32
+    legacy: {package: "wireguard-tools + luci-proto-wireguard", route: "vpn/wireguard", backend: "kmod-wireguard"}
+    replacement: {domain: "F6", menu_id: "M6", route: "security/vpn", component: "WireGuardFullClosure", capabilities: ["import_export_qr", "peer_toggle", "route_allowed_ips", "cpu_neon_honest_path"]}
+    ownership: {mode: "structured", adapter: "adapter-vpn", rollback_class: "snapshot_compensate"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G15"
+
+  - id: C33
+    legacy: {package: "luci-mod-status", route: "admin/status/routes", view: "status/routesj", backend: "netlink"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "RuntimeRoutesAndPolicyTables", capabilities: ["configured_vs_live_routes", "ip_rules_live", "route_lookup_sim"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C34
+    legacy: {package: "luci-mod-status", route: "admin/status/routes", view: "status/routesj", backend: "netlink"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "ArpNdpFdbInspector", capabilities: ["arp_ndp_nud_state", "bridge_fdb_vlan_port", "aging_and_search"]}
+    ownership: {mode: "external", adapter: "ferro-apid", rollback_class: "read_only"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"
+
+  - id: C35
+    legacy: {package: "luci-mod-network", route: "admin/network/network#globals", view: "network/interfaces", backend: "netifd"}
+    replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "NetworkGlobalParams", capabilities: ["ula_prefix", "packet_steering", "steering_flows", "ipv4_ipv6_global"]}
+    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
+    disposition: "replace"
+    status: "Specified"
+    cutover_gate: "G02"

@@ -1,0 +1,119 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: G100S SEL on P1_2, clear P1_1 SERDES_EN, G100P via vid
+
+G100S-17N3 board table: pin_mux=0xba (PCA9535 0x22 P1_2 = SEL),
+P1_1 = SERDES_EN (must be low).  G100P-17N3 uses P1_1 as SEL instead.
+The 512M image is shared, so select the mux bit from the live
+/chosen/bootargs vid=10 (or the G100P model fallback).  Always clear
+P1_1 before applying the selected SEL bit.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -2218,10 +2218,68 @@
+ }
+ 
+ /*
+- * Single-bit read-modify-write of PCA9535 @ 0x22 output port 1 (register
+- * 0x03). Only the SGM7300AN SEL bit is touched; port 0 (register 0x02)
+- * carries the Wi-Fi power rails and must never be written from here.
++ * Dual-role read-modify-write of PCA9535 @ 0x22 output port 1 (register 0x03).
++ * G100S-17N3: P1_1 is SERDES_EN (active low), P1_2 is the SFP SEL (active high).
++ * G100P-17N3: P1_1 is the SFP SEL (active high); P1_2 belongs to another board
++ * function and must not be touched. Port 0 (register 0x02) carries Wi-Fi power
++ * rails and is never written from here.
+  */
++static bool zx201_bootargs_has_token(const char *bootargs, const char *tok)
++{
++	const char *p = bootargs;
++	size_t len;
++
++	if (!p || !tok)
++		return false;
++	len = strlen(tok);
++	while ((p = strstr(p, tok))) {
++		char next = p[len];
++
++		if ((p == bootargs || p[-1] == ' ' || p[-1] == '\t' ||
++		     p[-1] == ';') &&
++		    (next == '\0' || next == ' ' || next == '\t' || next == ';'))
++			return true;
++		p += len;
++	}
++	return false;
++}
++
++static bool zx201_sfp_is_g100p(void)
++{
++	struct device_node *chosen, *root;
++	const char *bootargs, *model;
++	int len;
++	bool g100p = false;
++
++	chosen = of_find_node_by_path("/chosen");
++	if (chosen) {
++		bootargs = of_get_property(chosen, "bootargs", &len);
++		/* Explicit live VID wins over shared DT model string:
++		 *  - vid=14 (G100S-17N3) & vid=13 (G100S-17N6): G100S (P1_2 + P1_1 SERDES_EN)
++		 *  - vid=10 (G100P-17N3) & vid=11 (G100P-17N6): G100P (P1_1)
++		 */
++		if (zx201_bootargs_has_token(bootargs, "vid=14") ||
++		    zx201_bootargs_has_token(bootargs, "vid=13")) {
++			of_node_put(chosen);
++			return false;
++		}
++		if (zx201_bootargs_has_token(bootargs, "vid=10") ||
++		    zx201_bootargs_has_token(bootargs, "vid=11")) {
++			of_node_put(chosen);
++			return true;
++		}
++		of_node_put(chosen);
++	}
++	root = of_find_node_by_path("/");
++	if (!root)
++		return false;
++	model = of_get_property(root, "model", &len);
++	if (model && strstr(model, "G100P"))
++		g100p = true;
++	of_node_put(root);
++	return g100p;
++}
++
+ static int zx201_sfp_set_mux(struct zx201_bus *bus, bool enable_sfp)
+ {
+ 	struct i2c_adapter *adap = bus->sfp_mux_adap;
+@@ -2251,10 +2309,11 @@
+ 		return ret < 0 ? ret : -EIO;
+ 
+ 	/*
+-	 * G100S-17N3 RF verification with a 2.5G peer: SEL low selects
+-	 * the SFP cage and SEL high selects the RTL8221B copper PHY.
+-	 * Earlier G100P handover notes had this polarity inverted.
++	 * Drive P1_1 low first: on G100S this enables the SerDes (active-low
++	 * SERDES_EN), on G100P this is the SEL itself and the following line
++	 * sets or clears it again. G100S SEL lives on P1_2 (bit 2, active high).
+ 	 */
++	val &= ~BIT(1);
+ 	new_val = enable_sfp ? (val | BIT(bus->sfp_mux_bit)) :
+ 			       (val & ~BIT(bus->sfp_mux_bit));
+ 	if (new_val == val)
+@@ -3223,6 +3282,18 @@
+ 				     &bus->sfp_mux_reg);
+ 		of_property_read_u32(spi->dev.of_node, "zte,sfp-mux-bit",
+ 				     &bus->sfp_mux_bit);
++		/*
++		 * The 512M image is shared by G100S-17N3 (vid=14) and
++		 * G100P-17N3 (vid=10). U-Boot leaves the live vid in
++		 * /chosen/bootargs; the 256M G100P model name also identifies it.
++		 */
++		if (zx201_sfp_is_g100p()) {
++			u32 g100p_bit = 1;
++
++			of_property_read_u32(spi->dev.of_node,
++					     "zte,sfp-mux-bit-g100p", &g100p_bit);
++			bus->sfp_mux_bit = g100p_bit;
++		}
+ 		if (bus->sfp_mux_addr > 0x3ff || bus->sfp_mux_reg > 0xff ||
+ 		    bus->sfp_mux_bit > 7)
+ 			return dev_err_probe(&spi->dev, -EINVAL,

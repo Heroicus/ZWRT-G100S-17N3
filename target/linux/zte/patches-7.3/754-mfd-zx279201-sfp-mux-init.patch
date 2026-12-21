@@ -1,0 +1,26 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: initialize combo mux to RJ45 at probe
+
+The eth default left the PCA9535 SEL bit at whatever state survived
+from a previous SFP mode/reboot, so eth could actually select the SFP
+cage and LAN1 electrical stayed dead. Explicitly set SEL to RJ45 when
+the probe starts in eth mode.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -3237,6 +3237,13 @@
+ 					       zx201_cleanup_sfp_poll, bus);
+ 		if (ret)
+ 			return ret;
++		if (bus->sfp_mode == 1) {
++			ret = zx201_sfp_set_mux(bus, false);
++			if (ret)
++				dev_warn(&spi->dev,
++					 "failed to initialize combo mux to RJ45: %d\n",
++					 ret);
++		}
+ 	}
+ 
+ 	ret = devm_device_add_group(&spi->dev, &zx201_status_group);

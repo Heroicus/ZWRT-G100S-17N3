@@ -1,0 +1,658 @@
+From: ZWRT <dev@zwrt.local>
+Subject: [PATCH] mfd: zx279201: add SFP HSGMII, 2500BASE-X, USXGMII and 1G host paths
+
+Extend the G100S-17N3 SFP combo driver with the host modes recovered from
+the G100S OEM plat_132.ko and to make 1G-capable SFP modules usable:
+
+- add true HSGMII 2.5G force/auto (OEM work_mode 9/8) PCS/MAC setup;
+- add USXGMII/2.5GBASE-R with the OEM mode-4 SerDes profile;
+- fix the 1G SerDes profile (0x08007c), 1000BASE-X PCS_MODE=0, 1G
+  PCS restart and MII_CTRL bit5 handling;
+- add 2500BASE-X/HSGMII/USXGMII/1G diagnostic modes and sfp_combo
+  names: hsgmii, hsgmii_an, sgmii1g, sgmii1g_an, 1000x_an, 2500x_an,
+  usxgmii, usxgmii_noan;
+- log XMAC3 RX_LOS/CDR and PCS state when the SFP link is down, and fix
+  2500BASE-X/HSGMII MAC_FRAME_CFG to 0x80000001.
+
+The SFP path still requires a matching line-side peer; 1G copper SFP
+modules can use sfp1g/1000x_an/sgmii1g, while 2.5G modules keep the OEM
+2.5G host path.
+
+---
+
+diff --git a/drivers/mfd/zx279201.c b/drivers/mfd/zx279201.c
+index f026e71c3..e4a89316e 100644
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -102,6 +102,17 @@
+ #define ZX201_RJ45_PLL_STATUS	0x0800cc
+ #define ZX201_RJ45_PLL_LOCK	GENMASK(2, 0)
+ #define ZX201_RJ45_PLL_LOCK_SGMII BIT(1)
++#define ZX201_RJ45_RX_STATUS	0x0800e4
++#define ZX201_RJ45_RX_LOS	BIT(0)
++#define ZX201_RJ45_CDR_LOCK	BIT(1)
++#define ZX201_PCS_VR_DIG_CTRL2	0x2001c
++#define ZX201_PCS_USXG_EN	BIT(9)
++#define ZX201_PCS_USRA_RST	BIT(10)
++#define ZX201_PCS_VSMMD1_EN	BIT(13)
++#define ZX201_PCS_VR_RST	BIT(15)
++#define ZX201_PCS_USXG_MODE_MASK	GENMASK(12, 10)
++#define ZX201_PCS_USXG_MODE_2P5	(2U << 10)
++#define ZX201_MII_CL37_TMR_OVR	BIT(3)
+ 
+ #define RTL8221B_LINK_STATUS	0xa402
+ #define RTL8221B_LINK_UP		BIT(2)
+@@ -575,6 +586,23 @@ static const u32 zx201_uni_2500x_profile[] = {
+ 	0x00000000,
+ };
+ 
++/* OEM uni_serdes_mode_set_051(4): mode_eth_2p5gbase_r_cfg (USXGMII 2.5G). */
++static const u32 zx201_uni_2p5gbase_r_profile[] = {
++	0x00000004, 0x000040a0, 0x0000f003, 0xce500000,
++	0x00000000, 0x00890000, 0x00000000, 0x00000220,
++	0x80000000, 0x00020000, 0x00000010, 0x00000421,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x04a85100, 0x00000000, 0x01042b6a, 0x60002200,
++	0x00000603, 0x00000001, 0x00000080, 0x00000000,
++	0x200554a8, 0x3de49092, 0x01000000, 0xc0003700,
++	0xa9004000, 0x10108000, 0x000000da, 0xf20000c8,
++	0x10371037, 0x01000200, 0x00020001, 0x10000000,
++	0x00002000, 0x80000000, 0x000000ff, 0x33333300,
++	0x33333333, 0x00333333, 0x20000818, 0x0000201c,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
+ /*
+  * XMAC3 0x080000 1G SGMII / 1000BASE-X 051-SerDes profile (mode 7), recovered
+  * from OEM plat_132.ko:uni_serdes_mode_set_051 @ 0x13c7c for non-rate-matching
+@@ -588,7 +616,7 @@ static const u32 zx201_uni_sgmii_profile[] = {
+ 	0x04a85100, 0x00000000, 0x01040b2a, 0x62002200,
+ 	0x00000001, 0x00000100, 0x00000080, 0x00000000,
+ 	0x200554a8, 0x3de49092, 0x01000000, 0xc0003700,
+-	0xa9004000, 0x10108000, 0x000000da, 0x800000c8,
++	0xa9004000, 0x10108000, 0x000000da, 0xf20000c8,
+ 	0x10371037, 0x01000200, 0x00020001, 0x10000000,
+ 	0x00002000, 0x00000000, 0x000000ff, 0x33333300,
+ 	0x33333333, 0x00333333, 0x20000818, 0x0000201c,
+@@ -632,30 +660,27 @@ static int zx201_pcs_restart(struct regmap *map, unsigned int ctrl)
+ 	return regmap_write(map, ctrl, control & ~MDIO_CTRL1_LPOWER);
+ }
+ 
+-static int zx201_pcs_restart_pseq(struct regmap *map, unsigned int pcs_ctrl)
++static int __maybe_unused zx201_pcs_restart_pseq(struct regmap *map,
++						 unsigned int pcs_ctrl)
+ {
+ 	unsigned int val;
+ 	int ret;
+ 
+-	regmap_read_poll_timeout(map, pcs_ctrl + ZX201_PCS_VR_DIG_STS, val,
+-				 FIELD_GET(ZX201_PCS_PSEQ_MASK, val) ==
+-				 ZX201_PCS_PSEQ_GOOD,
+-				 500, 20000);
+ 	ret = regmap_set_bits(map, pcs_ctrl, MDIO_CTRL1_LPOWER);
+ 	if (ret)
+ 		return ret;
+-	usleep_range(850, 1000);
+ 	regmap_read_poll_timeout(map, pcs_ctrl + ZX201_PCS_VR_DIG_STS, val,
+ 				 FIELD_GET(ZX201_PCS_PSEQ_MASK, val) !=
+ 				 ZX201_PCS_PSEQ_GOOD,
+-				 500, 20000);
++				 500, 200000);
+ 	ret = regmap_clear_bits(map, pcs_ctrl, MDIO_CTRL1_LPOWER);
+ 	if (ret)
+ 		return ret;
++	usleep_range(1000, 1200);
+ 	regmap_read_poll_timeout(map, pcs_ctrl + ZX201_PCS_VR_DIG_STS, val,
+ 				 FIELD_GET(ZX201_PCS_PSEQ_MASK, val) ==
+ 				 ZX201_PCS_PSEQ_GOOD,
+-				 500, 50000);
++				 500, 200000);
+ 	return 0;
+ }
+ 
+@@ -915,10 +940,12 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+ 				     bool verify_link)
+ {
+ 	const bool is_2500x = (iface == PHY_INTERFACE_MODE_2500BASEX);
+-	const u32 *profile = is_2500x ? zx201_uni_2500x_profile :
+-					zx201_uni_sgmii_profile;
+-	u32 lock_mask = is_2500x ? ZX201_RJ45_PLL_LOCK :
+-				   ZX201_RJ45_PLL_LOCK_SGMII;
++	const bool is_hsgmii = (iface == PHY_INTERFACE_MODE_SGMII &&
++				speed == SPEED_2500);
++	const u32 *profile = (is_2500x || is_hsgmii) ?
++				zx201_uni_2500x_profile : zx201_uni_sgmii_profile;
++	u32 lock_mask = (is_2500x || is_hsgmii) ? ZX201_RJ45_PLL_LOCK :
++						  ZX201_RJ45_PLL_LOCK_SGMII;
+ 	unsigned int i, val = 0, mac_speed;
+ 	int ret;
+ 
+@@ -977,30 +1004,160 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+ 	/* OEM xmac_sgmii_conf() @ 0x13838 delays 2 ms after uni_serdes_init(3). */
+ 	usleep_range(2000, 2500);
+ 
+-	if (is_2500x) {
++	if (is_2500x || is_hsgmii) {
+ 		ret = regmap_write(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_CTRL2,
+-				   ZX201_PCS_TYPE_2500X);
++				   is_hsgmii ? ZX201_PCS_TYPE_1000X :
++					       ZX201_PCS_TYPE_2500X);
+ 		if (ret)
+ 			return ret;
+ 		ret = regmap_clear_bits(map, ZX201_RJ45_PMA_CTRL,
+ 					BMCR_SPEED100);
+ 		if (ret)
+ 			return ret;
++		if (is_hsgmii) {
++			ret = regmap_clear_bits(map,
++						ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_XAUI_CTRL,
++						BIT(0));
++			if (ret)
++				return ret;
++			ret = regmap_clear_bits(map, ZX201_RJ45_PCS_CTRL,
++						BMCR_SPEED100);
++			if (ret)
++				return ret;
++			/*
++			 * OEM xpcs_hsgmii_mode_conf(3, 0): SGMII PCS in
++			 * forced 2.5G ("HSGMII") mode.  MII_DIG_CTRL1
++			 * 0x200c = VSMMD1_EN | 2G5_EN | CL37 timer
++			 * override, with MAC auto speed switching off.
++			 */
++			ret = regmap_update_bits(map,
++						ZX201_RJ45_MII_CTRL + ZX201_MII_DIG_CTRL1,
++						ZX201_MII_MAC_AUTO_SW |
++						ZX201_MII_2G5_EN | 0x2008,
++						sgmii_an ?
++						(0x200c | ZX201_MII_MAC_AUTO_SW) :
++						0x200c);
++			if (ret)
++				return ret;
++			ret = regmap_update_bits(map,
++						ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL1,
++						0x2000 | ZX201_MII_2G5_EN,
++						0x2000 | ZX201_MII_2G5_EN);
++			if (ret)
++				return ret;
++		}
+ 		/*
+ 		 * A 10M or 100M SGMII link leaves its speed in SR_MII_CTRL,
+ 		 * and the PCS does not receive 2500BASE-X with that. OEM
+ 		 * xpcs_hsgmii_mode_conf() sets 1000M/Full here as well.
+ 		 */
+ 		ret = regmap_update_bits(map, ZX201_RJ45_MII_CTRL,
+-					 BMCR_SPEED100 | BMCR_SPEED1000 |
++					 BMCR_SPEED100 | BMCR_SPEED1000 | BIT(5) |
+ 					 BMCR_FULLDPLX,
+ 					 BMCR_SPEED1000 | BMCR_FULLDPLX);
+ 		if (ret)
+ 			return ret;
+-		ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
+-		if (ret)
+-			return ret;
+-		ret = zx201_mac_configure(map, ZX201_RJ45_MAC, 6);
++		if (is_2500x && sgmii_an) {
++			ret = regmap_set_bits(map, ZX201_RJ45_MII_CTRL,
++					      BMCR_ANENABLE);
++			if (ret)
++				return ret;
++		}
++		if (is_hsgmii) {
++			ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
++			if (ret)
++				return ret;
++			ret = regmap_write(map,
++					   ZX201_RJ45_MII_CTRL + ZX201_MII_AN_CTRL,
++					   sgmii_an ?
++					   (FIELD_PREP(ZX201_MII_PCS_MODE_MASK, 2) |
++					    ZX201_MII_AN_INTR_EN) :
++					   (ZX201_MII_SGMII_LINK_STS |
++					    FIELD_PREP(ZX201_MII_PCS_MODE_MASK, 2)));
++			if (ret)
++				return ret;
++			if (sgmii_an)
++				ret = regmap_set_bits(map, ZX201_RJ45_MII_CTRL,
++						      BMCR_ANENABLE);
++			else
++				ret = regmap_clear_bits(map, ZX201_RJ45_MII_CTRL,
++							BMCR_ANENABLE);
++			if (ret)
++				return ret;
++			ret = regmap_write(map,
++					   ZX201_RJ45_MII_CTRL + 0x20028, 0x7a1);
++			if (ret)
++				return ret;
++			ret = regmap_set_bits(map,
++					      ZX201_RJ45_MII_CTRL + ZX201_MII_DIG_CTRL1,
++					      BIT(3));
++			if (ret)
++				return ret;
++			/*
++			 * Match OEM xamc_init_conf_by_speed(3, 2) and
++			 * xmac_tx_rx_enable(3) ordering: configure the MAC
++			 * with TX/RX disabled, then enable only after the
++			 * HSGMII frame/mode/duplex configuration is final.
++			 */
++			ret = regmap_write(map,
++					   ZX201_RJ45_MAC + ZX201_MAC_TX_CTRL,
++					   ZX201_MAC_TX_JABBER |
++					   FIELD_PREP(ZX201_MAC_SPEED_MASK, 2));
++			if (ret)
++				return ret;
++			ret = regmap_write(map,
++					   ZX201_RJ45_MAC + ZX201_MAC_RX_CTRL,
++					   0x3e8000c6);
++			if (ret)
++				return ret;
++			ret = regmap_write(map,
++					   ZX201_RJ45_MAC + ZX201_MAC_FRAME_CFG,
++					   0x80000001);
++			if (ret)
++				return ret;
++			ret = regmap_write(map,
++					   ZX201_RJ45_MAC + ZX201_MAC_MODE_CFG,
++					   2);
++			if (ret)
++				return ret;
++			ret = regmap_clear_bits(map,
++						ZX201_RJ45_MAC + ZX201_MAC_DUPLEX,
++						ZX201_MAC_HALF_DUPLEX);
++			if (ret)
++				return ret;
++			ret = regmap_set_bits(map,
++					      ZX201_RJ45_MAC + ZX201_MAC_MISC_CFG,
++					      BIT(9));
++			if (ret)
++				return ret;
++			ret = regmap_set_bits(map,
++					      ZX201_RJ45_MAC + ZX201_MAC_FLOW_CTRL,
++					      ZX201_MAC_TFE);
++			if (ret)
++				return ret;
++			usleep_range(2000, 2500);
++			ret = regmap_set_bits(map,
++					      ZX201_RJ45_MAC + ZX201_MAC_RX_CTRL,
++					      ZX201_MAC_ENABLE);
++			if (ret)
++				return ret;
++			ret = regmap_set_bits(map,
++					      ZX201_RJ45_MAC + ZX201_MAC_TX_CTRL,
++					      ZX201_MAC_ENABLE);
++			if (ret)
++				return ret;
++		} else {
++			ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
++			if (ret)
++				return ret;
++			ret = zx201_mac_configure(map, ZX201_RJ45_MAC, 6);
++			if (ret)
++				return ret;
++			/* OEM xamc_init_conf_by_speed(3, 6) always uses this. */
++			ret = regmap_write(map,
++					   ZX201_RJ45_MAC + ZX201_MAC_FRAME_CFG,
++					   0x80000001);
++		}
+ 		if (ret)
+ 			return ret;
+ 	} else {
+@@ -1030,10 +1187,28 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+ 		ret = regmap_write(map, ZX201_RJ45_MII_CTRL, pre_bmcr);
+ 		if (ret)
+ 			return ret;
+-		ret = zx201_pcs_restart_pseq(map, ZX201_RJ45_PCS_CTRL);
++		ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
+ 		if (ret)
+ 			return ret;
+ 
++		if (iface == PHY_INTERFACE_MODE_1000BASEX) {
++			/*
++			 * OEM xpcs_1g_mode_conf(3, 3, 1, 0) sets the VR MII
++			 * AN control PCS mode to 0 for 1000BASE-X (not the
++			 * SGMII mode 2 left from the previous mode).
++			 */
++			ret = regmap_write(map,
++					   ZX201_RJ45_MII_CTRL + ZX201_MII_AN_CTRL,
++					   0);
++			if (ret)
++				return ret;
++			if (sgmii_an) {
++				ret = regmap_set_bits(map, ZX201_RJ45_MII_CTRL,
++						      BMCR_ANENABLE);
++				if (ret)
++					return ret;
++			}
++		}
+ 		if (iface == PHY_INTERFACE_MODE_SGMII) {
+ 			ret = zx201_apply_rj45_sgmii_vend2(map, speed, duplex,
+ 							   sgmii_an);
+@@ -1105,6 +1280,134 @@ static int zx201_configure_rj45_port(struct device *dev, struct regmap *map,
+ 	}
+ 	return 0;
+ }
++/*
++ * OEM xmac_init_by_work_mode(3, 7) / xmac_2pt5g_usxgmii_auto_conf(3):
++ * 2.5GBASE-R / USXGMII host profile (uni_serdes mode 4). This is a
++ * different SerDes profile from the 2500BASE-X / HSGMII mode 5 table.
++ */
++static int zx201_configure_usxgmii_2p5(struct device *dev,
++				       struct regmap *map, bool enable_an)
++{
++	unsigned int i, val = 0;
++	int ret, lock_ret;
++
++	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_TX_CTRL,
++			  ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_RX_CTRL,
++			  ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_RJ45_UNI_CTRL, BIT(0));
++
++	ret = zx201_prepare_pcs(map, ZX201_RJ45_PCS_CTRL, ZX201_RJ45_MII_CTRL);
++	if (ret)
++		return ret;
++
++	ret = regmap_clear_bits(map, ZX201_RJ45_MII_CTRL, BMCR_ANENABLE);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, ZX201_RJ45_MII_CTRL + ZX201_MII_AN_CTRL,
++				ZX201_MII_AN_INTR_EN | ZX201_MII_SGMII_LINK_STS |
++				ZX201_MII_PCS_MODE_MASK);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map,
++				ZX201_RJ45_MII_CTRL + ZX201_MII_DIG_CTRL1,
++				ZX201_MII_MAC_AUTO_SW | ZX201_MII_2G5_EN |
++				ZX201_PCS_VSMMD1_EN | ZX201_MII_CL37_TMR_OVR);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map,
++				ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL1,
++				ZX201_MII_2G5_EN | ZX201_PCS_USXG_EN |
++				ZX201_PCS_VSMMD1_EN | ZX201_PCS_USRA_RST);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map,
++				ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_XAUI_CTRL,
++				BIT(0));
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, ZX201_RJ45_PCS_CTRL, BMCR_SPEED100);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, ZX201_RJ45_PMA_CTRL, BMCR_SPEED100);
++	if (ret)
++		return ret;
++
++	/* OEM uni_serdes_init(3, 4): mode_eth_2p5gbase_r_cfg. */
++	for (i = 0; i < ARRAY_SIZE(zx201_uni_2p5gbase_r_profile); i++) {
++		ret = regmap_write(map, ZX201_RJ45_UNI_BASE + 4 * i,
++				   zx201_uni_2p5gbase_r_profile[i]);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_set_bits(map, ZX201_RJ45_UNI_CTRL, BIT(0));
++	if (ret)
++		return ret;
++
++	lock_ret = regmap_read_poll_timeout(map, ZX201_RJ45_PLL_STATUS, val,
++					    val & BIT(1), 200, 250000);
++	if (lock_ret)
++		dev_dbg(dev, "USXGMII 2.5G PLL lock pending (0x0800cc=%#x)\n",
++			val);
++	lock_ret = regmap_read_poll_timeout(map, ZX201_RJ45_RX_STATUS, val,
++					    val & ZX201_RJ45_CDR_LOCK,
++					    200, 250000);
++	if (lock_ret)
++		dev_info(dev, "USXGMII 2.5G RX not ready: 0x0800e4=%#x (LOS=%d CDR=%d)\n",
++			 val, !!(val & ZX201_RJ45_RX_LOS),
++			 !!(val & ZX201_RJ45_CDR_LOCK));
++
++	usleep_range(2000, 2500);
++
++	ret = regmap_write(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_CTRL2, 0);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(map,
++				 ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL1,
++				 ZX201_PCS_USXG_EN | ZX201_PCS_VSMMD1_EN,
++				 ZX201_PCS_USXG_EN | ZX201_PCS_VSMMD1_EN);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(map,
++				 ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL2,
++				 ZX201_PCS_USXG_MODE_MASK,
++				 ZX201_PCS_USXG_MODE_2P5);
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(map,
++			      ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL1,
++			      ZX201_PCS_VR_RST);
++	if (ret)
++		return ret;
++	ret = regmap_read_poll_timeout(map,
++				       ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_CTRL1,
++				       val, !(val & ZX201_PCS_VR_RST),
++				       1000, 400000);
++	if (ret)
++		return ret;
++
++	if (enable_an) {
++		ret = regmap_set_bits(map,
++				      ZX201_RJ45_MII_CTRL + ZX201_MII_AN_CTRL,
++				      ZX201_MII_AN_INTR_EN);
++		if (ret)
++			return ret;
++		ret = regmap_set_bits(map, ZX201_RJ45_MII_CTRL,
++				      BMCR_ANENABLE);
++	} else {
++		ret = regmap_clear_bits(map, ZX201_RJ45_MII_CTRL,
++					BMCR_ANENABLE);
++	}
++	if (ret)
++		return ret;
++
++	/* OEM xamc_init_conf_by_speed(3, 6), MAC speed selector 6. */
++	ret = zx201_mac_configure(map, ZX201_RJ45_MAC, 6);
++	if (ret)
++		return ret;
++	return regmap_write(map, ZX201_RJ45_MAC + ZX201_MAC_FRAME_CFG,
++			    0x80000001);
++}
+ 
+ static void zx201_disable_pon(void *context)
+ {
+@@ -1534,6 +1837,9 @@ struct zx201_bus {
+ 	bool sfp_active;
+ 	bool sfp_link_up;
+ 	bool sfp_speed_1g;
++	bool sfp_hsgmii;
++	bool sfp_sgmii1g;
++	bool sfp_an;
+ 	bool sfp_notified;
+ 	u8 sfp_mode;		/* 0 = auto, 1 = eth, 2 = sfp */
+ 	u8 sfp_retry_cnt;
+@@ -1553,6 +1859,25 @@ static int zx201_sfp_parse_mode(const char *mode, u8 *out_mode, bool *out_1g)
+ 	} else if (!strcmp(mode, "sfp1g")) {
+ 		*out_mode = 2;
+ 		*out_1g = true;
++	} else if (!strcmp(mode, "hsgmii")) {
++		*out_mode = 3;
++	} else if (!strcmp(mode, "hsgmii_an")) {
++		*out_mode = 4;
++	} else if (!strcmp(mode, "sgmii1g_an")) {
++		*out_mode = 5;
++		*out_1g = true;
++	} else if (!strcmp(mode, "sgmii1g")) {
++		*out_mode = 6;
++		*out_1g = true;
++	} else if (!strcmp(mode, "1000x_an")) {
++		*out_mode = 7;
++		*out_1g = true;
++	} else if (!strcmp(mode, "2500x_an")) {
++		*out_mode = 8;
++	} else if (!strcmp(mode, "usxgmii")) {
++		*out_mode = 9;
++	} else if (!strcmp(mode, "usxgmii_noan")) {
++		*out_mode = 10;
+ 	} else {
+ 		return -EINVAL;
+ 	}
+@@ -1565,6 +1890,22 @@ static const char *zx201_sfp_mode_str(u8 mode, bool speed_1g)
+ 		return "eth";
+ 	if (mode == 2)
+ 		return speed_1g ? "sfp1g" : "sfp";
++	if (mode == 3)
++		return "hsgmii";
++	if (mode == 4)
++		return "hsgmii_an";
++	if (mode == 5)
++		return "sgmii1g_an";
++	if (mode == 6)
++		return "sgmii1g";
++	if (mode == 7)
++		return "1000x_an";
++	if (mode == 8)
++		return "2500x_an";
++	if (mode == 9)
++		return "usxgmii";
++	if (mode == 10)
++		return "usxgmii_noan";
+ 	return "auto";
+ }
+ 
+@@ -1639,6 +1980,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 	phy_interface_t target_iface;
+ 	bool raw_present, present_changed = false, present_now = false;
+ 	bool was_active, want_sfp, need_rearm = false;
++	bool target_an = false;
+ 	bool link = false, notify = false, notify_active = false;
+ 	bool wake_rj45 = false, switched_rj45 = false;
+ 	int target_speed, notify_speed = 0, ret;
+@@ -1667,14 +2009,43 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 	was_active = bus->sfp_active;
+ 	if (bus->sfp_mode == 1)
+ 		want_sfp = false;
+-	else if (bus->sfp_mode == 2)
+-		want_sfp = true;
+-	else
++	else if (bus->sfp_mode == 0)
+ 		want_sfp = bus->sfp_present;
++	else
++		want_sfp = true;
+ 
+-	target_iface = bus->sfp_speed_1g ? PHY_INTERFACE_MODE_1000BASEX :
+-					   PHY_INTERFACE_MODE_2500BASEX;
+-	target_speed = bus->sfp_speed_1g ? SPEED_1000 : SPEED_2500;
++	/* The cage is served by the ZX279201 SGMII PCS; stock runs it in
++	 * forced 2.5G HSGMII mode for 2.5G SFP modules.
++	 */
++	if (bus->sfp_mode == 3 || bus->sfp_mode == 4) {
++		target_iface = PHY_INTERFACE_MODE_SGMII;
++		target_speed = SPEED_2500;
++		target_an = (bus->sfp_mode == 4);
++	} else if (bus->sfp_mode == 5) {
++		target_iface = PHY_INTERFACE_MODE_SGMII;
++		target_speed = SPEED_1000;
++		target_an = true;
++	} else if (bus->sfp_mode == 6) {
++		target_iface = PHY_INTERFACE_MODE_SGMII;
++		target_speed = SPEED_1000;
++	} else if (bus->sfp_mode == 7) {
++		target_iface = PHY_INTERFACE_MODE_1000BASEX;
++		target_speed = SPEED_1000;
++		target_an = true;
++	} else if (bus->sfp_mode == 8) {
++		target_iface = PHY_INTERFACE_MODE_2500BASEX;
++		target_speed = SPEED_2500;
++		target_an = true;
++	} else if (bus->sfp_mode == 9 || bus->sfp_mode == 10) {
++		target_iface = PHY_INTERFACE_MODE_USXGMII;
++		target_speed = SPEED_2500;
++		target_an = (bus->sfp_mode == 9);
++	} else {
++		target_iface = bus->sfp_speed_1g ?
++			       PHY_INTERFACE_MODE_1000BASEX :
++			       PHY_INTERFACE_MODE_2500BASEX;
++		target_speed = bus->sfp_speed_1g ? SPEED_1000 : SPEED_2500;
++	}
+ 
+ 	if (want_sfp) {
+ 		if (!was_active) {
+@@ -1694,7 +2065,8 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 			dev_info(dev, "Combo port switched to SFP (%dMbps/%s)\n",
+ 				 target_speed, phy_modes(target_iface));
+ 		} else if (target_iface != bus->rj45_cur_iface ||
+-			   target_speed != bus->rj45_cur_speed) {
++			   target_speed != bus->rj45_cur_speed ||
++			   target_an != bus->rj45_cur_sgmii_an) {
+ 			bus->sfp_retry_cnt = 0;
+ 			bus->sfp_notified = false;
+ 			need_rearm = true;
+@@ -1705,7 +2077,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 		if (link) {
+ 			bus->sfp_retry_cnt = 0;
+ 		} else if (!need_rearm) {
+-			if (++bus->sfp_retry_cnt >= 16) {
++			if (++bus->sfp_retry_cnt >= 80) {
+ 				bus->sfp_retry_cnt = 0;
+ 				need_rearm = true;
+ 			}
+@@ -1717,10 +2089,15 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 			bus->rj45_cur_speed = 0;
+ 			bus->rj45_cur_duplex = DUPLEX_UNKNOWN;
+ 			bus->rj45_cur_sgmii_an = false;
+-			ret = zx201_configure_rj45_port(dev, map, target_iface,
+-							target_speed,
+-							DUPLEX_FULL, false,
+-							false);
++			if (bus->sfp_mode == 9 || bus->sfp_mode == 10)
++				ret = zx201_configure_usxgmii_2p5(dev, map,
++								  bus->sfp_mode == 9);
++			else
++				ret = zx201_configure_rj45_port(dev, map, target_iface,
++								target_speed,
++								DUPLEX_FULL,
++								target_an,
++								false);
+ 			if (ret) {
+ 				dev_warn_ratelimited(dev,
+ 					"failed to configure XMAC3 for SFP %s: %d\n",
+@@ -1729,7 +2106,7 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 				bus->rj45_cur_iface = target_iface;
+ 				bus->rj45_cur_speed = target_speed;
+ 				bus->rj45_cur_duplex = DUPLEX_FULL;
+-				bus->rj45_cur_sgmii_an = false;
++				bus->rj45_cur_sgmii_an = target_an;
+ 				dev_info(dev,
+ 					 "XMAC3 configured for SFP %s (%dMbps/Full)\n",
+ 					 phy_modes(target_iface),
+@@ -1737,6 +2114,29 @@ static void zx201_sfp_poll_work_fn(struct work_struct *work)
+ 			}
+ 			ret = regmap_read(map, ZX201_INNERPORT_STATUS, &status);
+ 			link = !ret && (status & ZX201_INNERPORT_XMAC3_LINK);
++			if (!link) {
++				unsigned int bmsr = 0, anctrl = 0, dig = 0;
++				unsigned int ansts = 0, pcs2 = 0, pma = 0, pll = 0;
++				unsigned int pcsctrl = 0, pseq = 0;
++				unsigned int cdr = 0;
++
++				regmap_read(map, ZX201_RJ45_MII_CTRL + ZX201_MII_STS, &bmsr);
++				regmap_read(map, ZX201_RJ45_MII_CTRL + ZX201_MII_AN_CTRL, &anctrl);
++				regmap_read(map, ZX201_RJ45_MII_CTRL + ZX201_MII_DIG_CTRL1, &dig);
++				regmap_read(map, ZX201_RJ45_MII_CTRL + ZX201_MII_AN_INTR_STS, &ansts);
++				regmap_read(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_CTRL2, &pcs2);
++				regmap_read(map, ZX201_RJ45_PMA_CTRL, &pma);
++				regmap_read(map, ZX201_RJ45_PLL_STATUS, &pll);
++				regmap_read(map, ZX201_RJ45_PCS_CTRL, &pcsctrl);
++				regmap_read(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_VR_DIG_STS, &pseq);
++				regmap_read(map, ZX201_RJ45_UNI_BASE + 0xe4, &cdr);
++				dev_info(dev,
++					 "SFP dbg(%s): bmsr=%#x anctrl=%#x dig=%#x ansts=%#x pcs2=%#x pma=%#x pll=%#x pcsctrl=%#x pseq=%#x cdr=%#x\n",
++					 zx201_sfp_mode_str(bus->sfp_mode,
++							    bus->sfp_speed_1g),
++					 bmsr, anctrl, dig, ansts, pcs2, pma, pll,
++					 pcsctrl, pseq, cdr);
++			}
+ 		}
+ 
+ 		if (link != bus->sfp_link_up) {

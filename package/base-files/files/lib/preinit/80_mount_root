@@ -1,0 +1,111 @@
+# Copyright (C) 2006 OpenWrt.org
+# Copyright (C) 2010 Vertical Communications
+
+missing_lines() {
+	local file1 file2 line
+	file1="$1"
+	file2="$2"
+	oIFS="$IFS"
+	IFS=":"
+	while read line; do
+		set -- $line
+		grep -q "^$1:" "$file2" || echo "$line"
+	done < "$file1"
+	IFS="$oIFS"
+}
+
+# Rootfs mount options can be passed by declaring in the kernel
+# cmdline as much options as needed prefixed with "rootfs_mount_options."
+#
+# Example:
+# rootfs_mount_options.compress_algorithm=zstd rootfs_mount_options.noinline_data
+#
+compose_rootfs_mount_options() {
+	local mount_options
+	local cmdlinevar
+
+	for cmdlinevar in $(cat /proc/cmdline); do
+		if [ "$cmdlinevar" != "${cmdlinevar#rootfs_mount_options\.}" ]; then
+			append mount_options "${cmdlinevar#rootfs_mount_options\.}"
+		fi
+	done
+
+	echo $mount_options
+}
+
+# procd starts preinit with nonblocking console stderr. Before time sync,
+# GNU tar can fill the UART with future-mtime warnings and exit 2 on EAGAIN
+# even after extracting all members. Do not infer success from file presence.
+restore_config_archive() {
+	local archive="$2" log size rc=0
+
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) ;;
+		*) tar "$@"; return $? ;;
+	esac
+
+	# GNU tar may accept a short final record. Reject incomplete input
+	# independently of the console and before extracting any of its files.
+	case "$1" in
+		xzf)
+			gunzip -t "$archive" 2>/dev/null || {
+				echo "升级配置压缩包校验失败：$archive" >/dev/kmsg
+				return 1
+			}
+			;;
+		xf)
+			size="$(wc -c <"$archive")" || return 1
+			if [ "$size" -lt 1024 ] || [ "$((size % 512))" -ne 0 ] ||
+			   [ "$(tail -c 1024 "$archive" | tr -d '\000' | wc -c)" -ne 0 ]; then
+				echo "升级配置归档不完整：$archive" >/dev/kmsg
+				return 1
+			fi
+			;;
+	esac
+
+	# Keep original mtimes. BusyBox tar must not receive GNU-only options.
+	case "$(tar --version 2>/dev/null)" in
+		*"GNU tar"*) set -- --warning=no-timestamp "-$1" "$archive" ;;
+	esac
+
+	# Keep real diagnostics private and independent of console backpressure.
+	# A missing scratch file must not prevent a restore attempt.
+	if log="$(mktemp /tmp/zwrt-restore-tar.XXXXXX 2>/dev/null)"; then
+		tar "$@" 2>"$log" || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			rm -f "$log"
+		else
+			printf '配置解包失败：%s，退出码 %s，详情见 %s\n' "$archive" "$rc" "$log" >/dev/kmsg
+		fi
+	else
+		tar "$@" || rc=$?
+	fi
+	return "$rc"
+}
+
+do_mount_root() {
+	local restore_status=ok
+	mount_root start "$(compose_rootfs_mount_options)"
+	boot_run_hook preinit_mount_root
+	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
+		echo "- config restore -"
+		cp /etc/passwd /etc/group /etc/shadow /tmp || restore_status=failed
+		cd /
+		[ ! -f /sysupgrade.tgz ] || restore_config_archive xzf /sysupgrade.tgz || restore_status=failed
+		[ ! -f /tmp/sysupgrade.tar ] || restore_config_archive xf /tmp/sysupgrade.tar || restore_status=failed
+		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd || restore_status=failed
+		missing_lines /tmp/group /etc/group >> /etc/group || restore_status=failed
+		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow || restore_status=failed
+		rm /tmp/passwd /tmp/group /tmp/shadow
+		# Prevent configuration corruption on a power loss
+		sync || restore_status=failed
+		case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+			zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6)
+				printf '%s\n' "$restore_status" >/tmp/zwrt-config-restored
+				[ "$restore_status" = ok ] || echo "升级配置恢复失败，请检查备份并手动恢复。" >/dev/kmsg
+				;;
+		esac
+	}
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main do_mount_root

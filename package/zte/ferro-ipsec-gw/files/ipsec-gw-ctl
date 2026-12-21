@@ -1,0 +1,368 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS 4.0 generic hardware-accelerated IPsec split-tunnel gateway controller.
+# Preserves custom /etc/swanctl/conf.d/*.conf and /etc/ipsec-gw/ipsec_gw.nft when present,
+# and reads generic endpoint/tunnel settings from UCI /etc/config/ipsec_gw.
+set -u
+
+STATE_DIR=/etc/ipsec-gw
+FLAG="$STATE_DIR/enabled"
+SWAN_DIR=/etc/swanctl/conf.d
+MANAGED_CONF="$SWAN_DIR/ferro-ipsec-gw.conf"
+
+uci_get() {
+	uci -q get "ipsec_gw.main.$1" 2>/dev/null || uci -q get "ipsec_gw.@ipsec_gw[0].$1" 2>/dev/null || true
+}
+
+load_cfg() {
+	CFG_REMOTE_V4="$(uci_get server_v4)"
+	[ -n "$CFG_REMOTE_V4" ] || CFG_REMOTE_V4="$(uci_get remote_v4)"
+	CFG_REMOTE_V6="$(uci_get server_v6)"
+	[ -n "$CFG_REMOTE_V6" ] || CFG_REMOTE_V6="$(uci_get remote_v6)"
+	CFG_AUTH_MODE="$(uci_get auth_mode)"
+	[ -n "$CFG_AUTH_MODE" ] || CFG_AUTH_MODE="psk"
+	CFG_LOCAL_ID="$(uci_get local_id)"
+	CFG_REMOTE_ID="$(uci_get remote_id)"
+	CFG_PSK="$(uci_get psk)"
+	CFG_XFRM_V4="$(uci_get tunnel_v4)"
+	[ -n "$CFG_XFRM_V4" ] || CFG_XFRM_V4="$(uci_get xfrm_v4)"
+	[ -n "$CFG_XFRM_V4" ] || CFG_XFRM_V4="$(uci_get local_v4)"
+	[ -n "$CFG_XFRM_V4" ] || CFG_XFRM_V4="10.250.0.2/30"
+	CFG_XFRM_V6="$(uci_get tunnel_v6)"
+	[ -n "$CFG_XFRM_V6" ] || CFG_XFRM_V6="$(uci_get xfrm_v6)"
+	[ -n "$CFG_XFRM_V6" ] || CFG_XFRM_V6="$(uci_get local_v6)"
+	[ -n "$CFG_XFRM_V6" ] || CFG_XFRM_V6="fd25::2/126"
+	CFG_IF_ID="$(uci_get if_id)"
+	[ -n "$CFG_IF_ID" ] || CFG_IF_ID="42"
+	CFG_FWMARK="$(uci_get fwmark)"
+	[ -n "$CFG_FWMARK" ] || CFG_FWMARK="0x42"
+	CFG_TABLE="$(uci_get route_table)"
+	[ -n "$CFG_TABLE" ] || CFG_TABLE="42"
+	CFG_MTU="$(uci_get mtu)"
+	[ -n "$CFG_MTU" ] || CFG_MTU="1360"
+	CFG_OVERSEAS_DNS="$(uci_get overseas_dns)"
+	[ -n "$CFG_OVERSEAS_DNS" ] || CFG_OVERSEAS_DNS="1.1.1.1 8.8.8.8 2606:4700:4700::1111"
+	CFG_DNS_MODE="$(uci_get dns_mode)"
+	[ -n "$CFG_DNS_MODE" ] || CFG_DNS_MODE="compact"
+	CFG_WAN_DEV="$(uci_get wan_dev)"
+	if [ -z "$CFG_WAN_DEV" ]; then
+		if ip link show pppoe-wan >/dev/null 2>&1; then
+			CFG_WAN_DEV="pppoe-wan"
+		else
+			CFG_WAN_DEV="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+			[ -n "$CFG_WAN_DEV" ] || CFG_WAN_DEV="lo"
+		fi
+	fi
+}
+
+find_custom_swanctl_conf() {
+	local f
+	for f in "$SWAN_DIR"/*.conf; do
+		[ -f "$f" ] || continue
+		[ "$f" = "$MANAGED_CONF" ] && continue
+		echo "$f"
+		return 0
+	done
+	return 1
+}
+
+active_swanctl_conf() {
+	local custom
+	custom="$(find_custom_swanctl_conf || true)"
+	if [ -n "$custom" ]; then
+		echo "$custom"
+	elif [ -f "$MANAGED_CONF" ]; then
+		echo "$MANAGED_CONF"
+	fi
+}
+
+discover_remotes_from_conf() {
+	local conf="$1" line tok
+	[ -f "$conf" ] || return 0
+	line="$(awk -F= '/^[[:space:]]*remote_addrs[[:space:]]*=/{print $2; exit}' "$conf" 2>/dev/null | tr ',' ' ')"
+	for tok in $line; do
+		tok="$(echo "$tok" | tr -d ' \t\r\n"')"
+		case "$tok" in
+			*:*)
+				[ -n "$CFG_REMOTE_V6" ] || CFG_REMOTE_V6="$tok"
+				;;
+			*.*.*.*)
+				[ -n "$CFG_REMOTE_V4" ] || CFG_REMOTE_V4="$tok"
+				;;
+		esac
+	done
+}
+
+discover_ike_name() {
+	local conf="$1"
+	[ -f "$conf" ] || { echo "ferro_gw"; return 0; }
+	awk '
+		/^[[:space:]]*connections[[:space:]]*\{/ { in_c=1; next }
+		in_c && /^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*\{/ {
+			sub(/^[[:space:]]*/, ""); sub(/[[:space:]]*\{.*/, ""); print; exit
+		}
+	' "$conf" 2>/dev/null
+}
+
+sync_managed_swanctl() {
+	# Never overwrite a user's hand-crafted swanctl config (e.g. vps.conf).
+	if find_custom_swanctl_conf >/dev/null 2>&1; then
+		return 0
+	fi
+	local remotes=""
+	[ -n "$CFG_REMOTE_V6" ] && remotes="$CFG_REMOTE_V6"
+	if [ -n "$CFG_REMOTE_V4" ]; then
+		if [ -n "$remotes" ]; then
+			remotes="$remotes,$CFG_REMOTE_V4"
+		else
+			remotes="$CFG_REMOTE_V4"
+		fi
+	fi
+	[ -n "$remotes" ] || return 1
+	[ -n "$CFG_PSK" ] || return 1
+
+	mkdir -p "$SWAN_DIR"
+	local lid="${CFG_LOCAL_ID:-ferro-router}"
+	local rid="${CFG_REMOTE_ID:-$remotes}"
+	umask 077
+	cat > "$MANAGED_CONF" <<EOF
+# Managed by FerroOS ferro-ipsec-gw (do not edit if configuring via Web UI).
+connections {
+    ferro_gw {
+        version = 2
+        remote_addrs = $remotes
+        encap = yes
+        dpd_delay = 30s
+        proposals = aes128gcm16-prfsha256-x25519,aes256gcm16-prfsha384-x25519
+        local {
+            auth = psk
+            id = $lid
+        }
+        remote {
+            auth = psk
+            id = $rid
+        }
+        children {
+            xfrm0 {
+                local_ts = 0.0.0.0/0,::/0
+                remote_ts = 0.0.0.0/0,::/0
+                if_id_in = $CFG_IF_ID
+                if_id_out = $CFG_IF_ID
+                esp_proposals = aes128gcm16-x25519,aes256gcm16-x25519,aes128gcm16
+                dpd_action = restart
+                start_action = start
+            }
+        }
+    }
+}
+secrets {
+    ike-ferro-gw {
+        id-local = $lid
+        id-remote = $rid
+        secret = "$CFG_PSK"
+    }
+}
+EOF
+	chmod 0600 "$MANAGED_CONF"
+	return 0
+}
+
+setup_xfrm_dev() {
+	if ! ip link show xfrm0 >/dev/null 2>&1; then
+		ip link add xfrm0 type xfrm dev "$CFG_WAN_DEV" if_id "$CFG_IF_ID" 2>/dev/null || \
+			ip link add xfrm0 type xfrm dev lo if_id "$CFG_IF_ID"
+	fi
+	ip link set xfrm0 mtu "$CFG_MTU" up
+	[ -n "$CFG_XFRM_V4" ] && ip addr replace "$CFG_XFRM_V4" dev xfrm0 2>/dev/null || true
+	[ -n "$CFG_XFRM_V6" ] && ip -6 addr replace "$CFG_XFRM_V6" dev xfrm0 2>/dev/null || true
+}
+
+setup_routes() {
+	ip route replace default dev xfrm0 table "$CFG_TABLE"
+	ip -6 route replace default dev xfrm0 table "$CFG_TABLE" 2>/dev/null || true
+	ip rule del pref 500 2>/dev/null || true
+	[ -n "$CFG_REMOTE_V4" ] && ip rule add pref 500 to "${CFG_REMOTE_V4}/32" lookup main 2>/dev/null || true
+	ip -6 rule del pref 500 2>/dev/null || true
+	[ -n "$CFG_REMOTE_V6" ] && ip -6 rule add pref 500 to "${CFG_REMOTE_V6}/128" lookup main 2>/dev/null || true
+	ip rule del pref 1000 2>/dev/null || true
+	ip rule add pref 1000 fwmark "${CFG_FWMARK}/0xff" lookup "$CFG_TABLE"
+	ip -6 rule del pref 1000 2>/dev/null || true
+	ip -6 rule add pref 1000 fwmark "${CFG_FWMARK}/0xff" lookup "$CFG_TABLE" 2>/dev/null || true
+}
+
+clear_routes() {
+	ip rule del pref 1000 2>/dev/null || true
+	ip -6 rule del pref 1000 2>/dev/null || true
+	ip rule del pref 500 2>/dev/null || true
+	ip -6 rule del pref 500 2>/dev/null || true
+	ip route flush table "$CFG_TABLE" 2>/dev/null || true
+	ip -6 route flush table "$CFG_TABLE" 2>/dev/null || true
+}
+
+# Bind IKE/ESP local_addrs to the WAN global IPv6 address when remote_addrs uses IPv6,
+# avoiding strongSwan selecting a br-lan delegated prefix address.
+set_local_addrs() {
+	local conf="$1" v6 tmp new
+	[ -f "$conf" ] || return 1
+	grep -qE '^[[:space:]]*remote_addrs[[:space:]]*=.*:' "$conf" || return 0
+	v6="$(ip -6 -o addr show dev "$CFG_WAN_DEV" 2>/dev/null | awk '$3=="inet6" && $4 !~ /^fe80/ {split($4,a,"/"); print a[1]; exit}')"
+	[ -n "$v6" ] || return 1
+	tmp="/tmp/ipsec-gw-conf.$$"
+	new="${tmp}.new"
+	sed '/^[[:space:]]*local_addrs[[:space:]]*=/d' "$conf" > "$tmp" || { rm -f "$tmp" "$new"; return 1; }
+	awk -v a="$v6" '{ print } /^[[:space:]]*remote_addrs[[:space:]]*=/ && !done { print "        local_addrs = " a; done=1 }' "$tmp" > "$new" || { rm -f "$tmp" "$new"; return 1; }
+	grep -q '^[[:space:]]*local_addrs[[:space:]]*=' "$new" || { rm -f "$tmp" "$new"; return 1; }
+	cat "$new" > "$conf"
+	rm -f "$tmp" "$new"
+	return 0
+}
+
+run_fw_hook() {
+	[ -x "$STATE_DIR/fw-hook.sh" ] && "$STATE_DIR/fw-hook.sh"
+}
+
+apply_fw_zone() {
+	if ! uci -q get firewall.@zone[1].device 2>/dev/null | grep -qw xfrm0; then
+		uci add_list firewall.@zone[1].device='xfrm0' 2>/dev/null || true
+		uci commit firewall 2>/dev/null || true
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
+}
+
+remove_fw_zone() {
+	uci -q delete firewall.ipsec_gw_hook 2>/dev/null || true
+	if uci -q get firewall.@zone[1].device 2>/dev/null | grep -qw xfrm0; then
+		uci del_list firewall.@zone[1].device='xfrm0' 2>/dev/null || true
+		uci commit firewall 2>/dev/null || true
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	else
+		uci commit firewall 2>/dev/null || true
+	fi
+}
+
+cmd_up() {
+	load_cfg
+	sync_managed_swanctl || true
+	local conf
+	conf="$(active_swanctl_conf || true)"
+	if [ -z "$conf" ] || [ ! -f "$conf" ]; then
+		echo "ipsec-gw: no swanctl profile configured (set remote endpoint and PSK or install /etc/swanctl/conf.d/*.conf)" >&2
+		exit 1
+	fi
+	discover_remotes_from_conf "$conf"
+
+	mkdir -p "$STATE_DIR/dnsmasq.d"
+	if [ ! -s "$STATE_DIR/dnsmasq.d/10-cn-domains.conf" ] && [ -x /usr/sbin/ipsec-gw-update ]; then
+		/usr/sbin/ipsec-gw-update --dns-only --no-restart >/dev/null 2>&1 || true
+	fi
+	touch "$FLAG"
+	uci -q set ipsec_gw.main.enabled='1' 2>/dev/null && uci -q commit ipsec_gw 2>/dev/null || true
+
+	[ -x /usr/sbin/npu-qos ] && /usr/sbin/npu-qos tun enable=0 >/dev/null 2>&1 || true
+
+	if [ ! -f "$STATE_DIR/dhcp.pre.bak" ] && [ -f /etc/config/dhcp ]; then
+		cp -p /etc/config/dhcp "$STATE_DIR/dhcp.pre.bak"
+	fi
+	uci set dhcp.@dnsmasq[0].noresolv='1'
+	uci -q delete dhcp.@dnsmasq[0].server || true
+	for ns in $CFG_OVERSEAS_DNS; do
+		uci add_list "dhcp.@dnsmasq[0].server=$ns"
+	done
+	uci set dhcp.@dnsmasq[0].confdir="$STATE_DIR/dnsmasq.d"
+	uci set dhcp.@dnsmasq[0].dns_redirect='1'
+	uci set dhcp.@dnsmasq[0].cachesize='2000'
+	uci set dhcp.@dnsmasq[0].min_cache_ttl='60'
+	uci set dhcp.@dnsmasq[0].use_stale_cache='300'
+	uci commit dhcp
+
+	setup_xfrm_dev
+	setup_routes
+	apply_fw_zone
+	[ -f "$STATE_DIR/ipsec_gw.nft" ] && nft -f "$STATE_DIR/ipsec_gw.nft"
+	run_fw_hook
+
+	local i=0
+	while [ "$i" -lt 15 ]; do
+		set_local_addrs "$conf" && break
+		i=$((i + 1))
+		sleep 1
+	done
+	set_local_addrs "$conf" || true
+
+	/etc/init.d/swanctl enable >/dev/null 2>&1 || true
+	/etc/init.d/swanctl start >/dev/null 2>&1 || true
+	sleep 1
+	swanctl --load-all >/dev/null 2>&1 || true
+	swanctl --initiate --child xfrm0 --timeout 10 >/dev/null 2>&1 || true
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+cmd_boot() {
+	[ -f "$FLAG" ] || exit 0
+	load_cfg
+	local conf
+	conf="$(active_swanctl_conf || true)"
+	[ -n "$conf" ] && discover_remotes_from_conf "$conf"
+
+	setup_xfrm_dev
+	setup_routes
+	[ -f "$STATE_DIR/ipsec_gw.nft" ] && nft -f "$STATE_DIR/ipsec_gw.nft" 2>/dev/null || true
+	run_fw_hook
+
+	if [ -n "$conf" ]; then
+		local i=0
+		while [ "$i" -lt 60 ]; do
+			set_local_addrs "$conf" && break
+			i=$((i + 1))
+			sleep 1
+		done
+		set_local_addrs "$conf" || exit 0
+	fi
+	swanctl --load-all >/dev/null 2>&1 || true
+	swanctl --initiate --child xfrm0 --timeout 8 >/dev/null 2>&1 &
+}
+
+cmd_down() {
+	load_cfg
+	local conf ike
+	conf="$(active_swanctl_conf || true)"
+	ike="$(discover_ike_name "${conf:-}")"
+	[ -f "$STATE_DIR/rc.local.pre.bak" ] && cp -p "$STATE_DIR/rc.local.pre.bak" /etc/rc.local
+	rm -f "$FLAG"
+	uci -q set ipsec_gw.main.enabled='0' 2>/dev/null && uci -q commit ipsec_gw 2>/dev/null || true
+	nft delete table inet ipsec_gw 2>/dev/null || true
+	clear_routes
+	remove_fw_zone
+	[ -n "$ike" ] && swanctl --terminate --ike "$ike" >/dev/null 2>&1 || true
+	swanctl --terminate --ike vps >/dev/null 2>&1 || true
+	/etc/init.d/swanctl stop >/dev/null 2>&1 || true
+	/etc/init.d/swanctl disable >/dev/null 2>&1 || true
+
+	if [ -f "$STATE_DIR/dhcp.pre.bak" ]; then
+		cp -p "$STATE_DIR/dhcp.pre.bak" /etc/config/dhcp
+	else
+		uci -q delete dhcp.@dnsmasq[0].confdir || true
+		uci -q delete dhcp.@dnsmasq[0].noresolv || true
+		uci -q delete dhcp.@dnsmasq[0].server || true
+		uci commit dhcp 2>/dev/null || true
+	fi
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+	echo "ENABLED=$([ -f "$FLAG" ] && echo 1 || echo 0)"
+	ip -o -4 addr show xfrm0 2>/dev/null | awk '{print "XFRM0_V4="$4}'
+	ip -o -6 addr show xfrm0 2>/dev/null | awk '{print "XFRM0_V6="$4}'
+	swanctl --list-sas 2>/dev/null | head -n 12 || true
+	grep rfc4106 /sys/kernel/debug/zx279133-ipsec/stats 2>/dev/null || true
+	nft list table inet ipsec_gw 2>/dev/null | grep 'counter packets' || true
+}
+
+case "${1:-status}" in
+	up|enable) cmd_up ;;
+	down|disable) cmd_down ;;
+	restart) cmd_down; sleep 1; cmd_up ;;
+	boot) cmd_boot ;;
+	status) cmd_status ;;
+	*) echo "Usage: $0 {up|down|enable|disable|restart|boot|status}" >&2; exit 1 ;;
+esac

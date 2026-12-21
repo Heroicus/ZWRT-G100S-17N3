@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Configure canonical /api HTTP-over-UDS proxy for HTTPS fallback mode (`uhttpd`),
+# pure FerroOS 4.0 static routing, and native HTTP :80 memory-slim takeover when
+# `uhttpd.main.redirect_https != 1` (reclaiming uhttpd ~7.2 MiB RSS).
+
+PROXY_ENTRY="/api=unix:/run/ferro/apid.sock"
+LEGACY_V2_PROXY="/api/v2=unix:/run/ferro/apid.sock"
+LEGACY_APPS_PROXY="/apps=http://127.0.0.1:19290"
+
+mkdir -p /www/ferro /run/ferro
+chmod 0750 /run/ferro
+
+if uci -q get uhttpd.main >/dev/null 2>&1; then
+	uci -q del_list "uhttpd.main.proxy_prefix=$LEGACY_V2_PROXY"
+	uci -q del_list "uhttpd.main.proxy_prefix=$LEGACY_APPS_PROXY"
+	existing="$(uci -q get uhttpd.main.proxy_prefix 2>/dev/null || true)"
+	case " $existing " in
+		*" $PROXY_ENTRY "*)
+			;;
+		*)
+			uci add_list "uhttpd.main.proxy_prefix=$PROXY_ENTRY"
+			;;
+	esac
+
+	# Pure FerroOS 4.0 (zero LuCI): converge home='/www' so / redirects via
+	# /www/index.html to /ferro/ and /ferro/ serves relative assets without 404,
+	# while pruning legacy CGI/Lua/ubus/LinkEase handlers.
+	if [ ! -f /www/cgi-bin/luci ] && [ -f /www/ferro/index.html ]; then
+		uci set uhttpd.main.home='/www'
+		uci set uhttpd.main.index_page='index.html'
+		uci set uhttpd.main.no_dirlists='1'
+		uci -q delete uhttpd.main.error_page
+		uci -q delete uhttpd.main.cgi_prefix
+		uci -q delete uhttpd.main.lua_prefix
+		uci -q delete uhttpd.main.ubus_prefix
+	fi
+
+	if [ "$(uci -q get uhttpd.defaults.commonname 2>/dev/null || true)" = "iStoreOS" ]; then
+		uci set uhttpd.defaults.commonname='FerroOS'
+	fi
+
+	uci commit uhttpd
+
+	redirect_https="$(uci -q get uhttpd.main.redirect_https 2>/dev/null || echo 0)"
+	if [ "$redirect_https" != "1" ] && [ -x /etc/init.d/uhttpd ]; then
+		/etc/init.d/uhttpd stop 2>/dev/null || true
+		/etc/init.d/uhttpd disable 2>/dev/null || true
+	fi
+fi
+
+exit 0

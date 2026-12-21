@@ -1,0 +1,33 @@
+From fad2c8b4136c935a4abf15895c18bebaa6fc443f Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 28 Oct 2026 14:20:50 +0100
+Subject: [PATCH] config: keep a link-down interface over a reload
+
+odhcpd_reload() frees an interface whose link is not IFF_RUNNING. When
+the link comes up, handle_rtm_link() does not find the interface, and
+RA, DHCPv6 and DHCPv4 stay off until the next reload.
+
+Commit 4b38e6b moved the IFF_RUNNING test into reload_services() and
+meant to call close_interface() only for an interface that is not in
+use, but the test in odhcpd_reload() stayed. Remove it.
+
+Fixes: 4b38e6b5bb96 ("config: fix feature for enabling service only when interface RUNNING")
+Link: https://github.com/openwrt/odhcpd/pull/430
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ src/config.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/config.c b/src/config.c
+index 48aa2d63..2e2d401e 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -2166,7 +2166,7 @@ void odhcpd_reload(void)
+ 
+ 
+ 	avl_for_each_element_safe(&interfaces, i, avl, tmp) {
+-		if (i->inuse && i->ifflags & IFF_RUNNING) {
++		if (i->inuse) {
+ 			/* Resolve hybrid mode */
+ 			if (i->dhcpv6 == MODE_HYBRID)
+ 				i->dhcpv6 = (master && master->dhcpv6 == MODE_RELAY) ?

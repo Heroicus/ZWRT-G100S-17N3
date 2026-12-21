@@ -1,0 +1,49 @@
+{
+	"admin/ont/mesh": {
+		"title": "Mesh 组网",
+		"order": 35,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-zte-mesh"
+			],
+			"uci": {
+				"zte_mesh": true
+			}
+		}
+	},
+	"admin/ont/mesh/overview": {
+		"title": "网络拓扑",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zte-mesh/overview"
+		}
+	},
+	"admin/ont/mesh/quick": {
+		"title": "无线与组网",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "zte-mesh/quick"
+		}
+	},
+	"admin/ont/mesh/nodes": {
+		"title": "节点管理",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "zte-mesh/nodes"
+		}
+	},
+	"admin/ont/mesh/advanced": {
+		"title": "高级设置",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "zte-mesh/advanced"
+		}
+	}
+}

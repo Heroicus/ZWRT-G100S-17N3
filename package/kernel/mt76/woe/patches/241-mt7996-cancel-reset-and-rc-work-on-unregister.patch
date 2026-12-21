@@ -1,0 +1,27 @@
+From 3def033500000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7996: cancel reset and rc work on device unregister
+
+Backport of openwrt/mt76 commit 3def0335 (mt7996 part), layered after
+ZTE WOE patches 211/235.
+
+Cancel reset_work unconditionally and cancel rc_work up front during
+mt7996_unregister_device() so neither work item can fire after the hw is
+unregistered and station state is torn down.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7996/init.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1818,6 +1818,8 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+ 	}
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->wed_rro.work);
++	cancel_work_sync(&dev->reset_work);
++	cancel_work_sync(&dev->rc_work);
+ 	mt7996_unregister_phy(mt7996_phy3(dev));
+ 	mt7996_unregister_phy(mt7996_phy2(dev));
+ 	mt7996_unregister_thermal(&dev->phy);

@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Unified truth snapshot layer, shared TTL sampling cache, honest three-board
+//! capability matrix grounded in live `zte-npu-ctl` / `zte-ota` / `zte-hal` probes,
+//! and strict `hw=0` anti-fake-green-light verification.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use zte_npu_ctl::wan_ports::{
+    probe_usb_wan_offload_with, RealTopologyFs, UsbWanCapabilityReport, UsbWanOffload,
+};
+use zte_ota::board::{detect_device, FlashTopology, FIT_HARD_LIMIT_BYTES, KERNEL_PARTITION_BYTES};
+use zte_sqm_ctl::hw_slots::MAX_HW_RATE_SLOTS as SQM_MAX_HW_RATE_SLOTS;
+use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
+
+use crate::receipt::{
+    EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
+};
+
+pub const DEFAULT_SNAPSHOT_TTL_MS: u64 = 5000;
+pub const DEFAULT_CONNTRACK_SCAN_CAP: usize = 65_536;
+pub const MAX_HW_RATE_SLOTS: u32 = SQM_MAX_HW_RATE_SLOTS as u32;
+
+/// Honest hardware capability truth for one ZX279133 board.
+///
+/// Always carries BOTH canonical `board_id` slug (`g100s-17n3`, `g100p-17n3-256m`, `g100p-17n6`)
+/// AND DTS `compatible` (`zte,g100s-17n3`, `zte,g100p-17n3-256m`, `zte,g100p-17n6`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardCapabilities {
+    pub board_id: String,
+    pub compatible: String,
+    pub model: String,
+    pub board_vid: Option<u16>,
+    pub compat_version: String,
+    pub flash_topology: FlashTopology,
+    pub supports_automatic_slot_rollback: bool,
+    pub board_maturity: SupportLevel,
+    pub non_cma_ram_mib: f64,
+    pub tcf_pool_mib: u32,
+    pub cpu_opp_max_mhz: u32,
+    pub hw_rate_slots_max: u32,
+    pub slot_33_policy: &'static str,
+    pub usb_wan_d22: SupportLevel,
+    pub usb_wan_d22_status: String,
+    pub usb_wan_d22_reason: String,
+    pub fttr_uni56: SupportLevel,
+    pub fttr_vlan_aware_tx: bool,
+    pub fttr_live_onu_verified: bool,
+    pub nand_read_only_guard: bool,
+}
+
+impl BoardCapabilities {
+    /// Detect board capabilities from `/proc/device-tree/compatible` (or `sysroot`),
+    /// cross-checking live `zte-npu-ctl` USB-WAN / FTTR probes, `zte-ota` flash topology,
+    /// and `zte-hal` board registry.
+    pub fn detect(sysroot: Option<&Path>) -> Self {
+        let fs_ops = match sysroot {
+            Some(r) => RealTopologyFs::with_root(r.to_path_buf()),
+            None => RealTopologyFs::new(),
+        };
+
+        let dt_path = resolve_in_sysroot(sysroot, "/proc/device-tree/compatible");
+        let compat_entries = fs::read(&dt_path)
+            .ok()
+            .map(|b| {
+                b.split(|&c| c == 0 || c == b'\n')
+                    .filter_map(|s| std::str::from_utf8(s).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut base = Self::unknown_board();
+        for entry in &compat_entries {
+            match entry.as_str() {
+                "zte,g100s-17n3" | "zte,zxen-g100s-17n3" => {
+                    base = Self::g100s_17n3();
+                    break;
+                }
+                "zte,g100p-17n3-256m" | "zte,zxen-g100p-17n3-256m" => {
+                    base = Self::g100p_17n3_256m();
+                    break;
+                }
+                "zte,g100p-17n6" | "zte,zxen-g100p-17n6" => {
+                    base = Self::g100p_17n6();
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Cross-check `zte-hal` board profile when available
+        if let Some(hal) = zte_hal::find_board(&base.compatible) {
+            base.board_vid = Some(hal.board_vid);
+            base.cpu_opp_max_mhz = hal.thermal_cpu.max_cpu_mhz;
+        }
+
+        // Cross-check live `zte-ota` flash topology / compat_version when `/proc/mtd` exists
+        let ota_dev = detect_device(sysroot);
+        if let Some(cv) = ota_dev.compat_version {
+            base.compat_version = cv;
+            base.flash_topology = ota_dev.flash_topology;
+            base.supports_automatic_slot_rollback =
+                ota_dev.flash_topology.supports_automatic_slot_rollback();
+        }
+
+        // Cross-check live `zte-npu-ctl` USB-WAN D-22 SMAC0 probe (never claims D-22 on G100)
+        let usb_probe: UsbWanCapabilityReport = probe_usb_wan_offload_with(&fs_ops);
+        match usb_probe.status {
+            UsbWanOffload::UnsupportedSmac0InUse => {
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+                base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+            }
+            UsbWanOffload::UnsupportedPlatformTopology => {
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+                base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                if base.board_id != "unknown" {
+                    // On known G100 boards without full ethernet@19000000 DTB fixture, preserve SMAC0 truth
+                    base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+                } else {
+                    base.usb_wan_d22_reason = usb_probe.reason;
+                }
+            }
+            UsbWanOffload::SupportedD22Active | UsbWanOffload::SupportedD22Available => {
+                // Only possible on non-G100 hardware with genuinely free SMAC0
+                if base.board_id == "unknown" {
+                    base.usb_wan_d22 = SupportLevel::Experimental;
+                    base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
+                    base.usb_wan_d22_reason = usb_probe.reason;
+                }
+            }
+            UsbWanOffload::Unknown => {
+                // Keep conservative board truth (Unsupported on all G100 boards)
+                base.usb_wan_d22 = SupportLevel::Unsupported;
+            }
+        }
+
+        // Standalone No-Downstream-PON release: FTTR is disabled across all boards.
+        base.fttr_uni56 = SupportLevel::Unsupported;
+        base.fttr_vlan_aware_tx = false;
+
+        base
+    }
+
+    pub fn g100s_17n3() -> Self {
+        Self {
+            board_id: "g100s-17n3".to_string(),
+            compatible: "zte,g100s-17n3".to_string(),
+            model: "ZTE ZXEN G100S-17N3".to_string(),
+            board_vid: Some(14),
+            compat_version: "2.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
+            board_maturity: SupportLevel::Supported,
+            non_cma_ram_mib: 389.44,
+            tcf_pool_mib: 18,
+            cpu_opp_max_mhz: 1200,
+            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
+            slot_33_policy: "reject_default",
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            nand_read_only_guard: false,
+        }
+    }
+
+    pub fn g100p_17n3_256m() -> Self {
+        Self {
+            board_id: "g100p-17n3-256m".to_string(),
+            compatible: "zte,g100p-17n3-256m".to_string(),
+            model: "ZTE ZXEN G100P-17N3 (256 MiB NAND)".to_string(),
+            board_vid: Some(10),
+            compat_version: "1.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
+            board_maturity: SupportLevel::Supported,
+            non_cma_ram_mib: 407.44,
+            tcf_pool_mib: 0,
+            cpu_opp_max_mhz: 1200,
+            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
+            slot_33_policy: "reject_default",
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            nand_read_only_guard: true,
+        }
+    }
+
+    pub fn g100p_17n6() -> Self {
+        Self {
+            board_id: "g100p-17n6".to_string(),
+            compatible: "zte,g100p-17n6".to_string(),
+            model: "ZTE ZXEN G100P-17N6".to_string(),
+            board_vid: Some(11),
+            compat_version: "2.0".to_string(),
+            flash_topology: FlashTopology::SingleUbiNoRescue,
+            supports_automatic_slot_rollback: false,
+            board_maturity: SupportLevel::Experimental,
+            non_cma_ram_mib: 407.44,
+            tcf_pool_mib: 0,
+            cpu_opp_max_mhz: 1200,
+            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
+            slot_33_policy: "reject_default",
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            nand_read_only_guard: false,
+        }
+    }
+
+    pub fn unknown_board() -> Self {
+        Self {
+            board_id: "unknown".to_string(),
+            compatible: "unknown".to_string(),
+            model: "Unknown ZX279133 Board".to_string(),
+            board_vid: None,
+            compat_version: "unknown".to_string(),
+            flash_topology: FlashTopology::Unsupported,
+            supports_automatic_slot_rollback: false,
+            board_maturity: SupportLevel::Experimental,
+            non_cma_ram_mib: 389.44,
+            tcf_pool_mib: 0,
+            cpu_opp_max_mhz: 1200,
+            hw_rate_slots_max: MAX_HW_RATE_SLOTS,
+            slot_33_policy: "reject_default",
+            usb_wan_d22: SupportLevel::Unsupported,
+            usb_wan_d22_status: UsbWanOffload::Unknown.as_str().to_string(),
+            usb_wan_d22_reason: "unverified_board_dtb".to_string(),
+            fttr_uni56: SupportLevel::Unsupported,
+            fttr_vlan_aware_tx: false,
+            fttr_live_onu_verified: false,
+            nand_read_only_guard: false,
+        }
+    }
+
+    /// Compact deterministic capability revision fingerprint for SSE envelopes & blackbox frames.
+    pub fn capability_rev_str(&self) -> String {
+        format!("{}:{}", self.board_id, self.compat_version)
+    }
+
+    pub fn capability_rev_u16(&self) -> u16 {
+        match self.board_id.as_str() {
+            "g100s-17n3" => 14,
+            "g100p-17n3-256m" => 10,
+            "g100p-17n6" => 11,
+            _ => 1,
+        }
+    }
+
+    pub fn write_json(&self, w: &mut JsonWriter) {
+        let now_ms = monotonic_ms();
+        let receipt = Receipt5D {
+            config_saved: true,
+            runtime_applied: true,
+            hw_programmed: HwProgrammed::NotApplicable,
+            evidence_verified: if self.board_id == "unknown" {
+                EvidenceLevel::Unknown
+            } else {
+                EvidenceLevel::Direct
+            },
+            rollback_ready: true,
+            stage: ExecutionStage::Observed,
+            health: HealthStatus::Healthy,
+            evidence: if self.board_id == "unknown" {
+                EvidenceLevel::Unknown
+            } else {
+                EvidenceLevel::Direct
+            },
+            freshness: Freshness::Fresh,
+            support: self.board_maturity,
+            sampled_mono_ms: now_ms,
+            ttl_ms: 5000,
+            summary: format!("probed board '{}' ({}) capabilities", self.board_id, self.compatible),
+        };
+        w.begin_obj();
+        w.kv_str("board_id", &self.board_id);
+        w.kv_str("compatible", &self.compatible);
+        w.kv_str("model", &self.model);
+        match self.board_vid {
+            Some(v) => w.kv_u64("board_vid", v as u64),
+            None => w.kv_null("board_vid"),
+        }
+        w.kv_str("compat_version", &self.compat_version);
+        w.kv_str("flash_topology", self.flash_topology.as_str());
+        w.kv_bool(
+            "supports_automatic_slot_rollback",
+            self.supports_automatic_slot_rollback,
+        );
+        w.kv_u64("kernel_partition_bytes", KERNEL_PARTITION_BYTES);
+        w.kv_u64("fit_hard_limit_bytes", FIT_HARD_LIMIT_BYTES);
+        w.kv_str("board_maturity", self.board_maturity.as_str());
+        w.kv_f64("non_cma_ram_mib", self.non_cma_ram_mib, 2);
+        w.kv_u64("tcf_pool_mib", self.tcf_pool_mib as u64);
+        w.kv_u64("cpu_opp_max_mhz", self.cpu_opp_max_mhz as u64);
+        w.kv_u64("hw_rate_slots_max", self.hw_rate_slots_max as u64);
+        w.kv_str("slot_33_policy", self.slot_33_policy);
+        // Canonical OpenAPI CapabilitiesResponse enum string fields
+        w.kv_str("usb_wan_d22", self.usb_wan_d22.as_str());
+        w.kv_str("fttr_uni56", self.fttr_uni56.as_str());
+        w.kv_bool("nand_read_only_guard", self.nand_read_only_guard);
+        w.key("receipt");
+        receipt.write_json(w);
+        // Rich structured hardware probe details alongside canonical enum fields
+        w.key_obj("usb_wan_d22_detail");
+        w.kv_str("support", self.usb_wan_d22.as_str());
+        w.kv_str("status", &self.usb_wan_d22_status);
+        w.kv_str("reason", &self.usb_wan_d22_reason);
+        w.end_obj();
+        w.key_obj("fttr_detail");
+        w.kv_str("support", self.fttr_uni56.as_str());
+        w.kv_str("support_tier", "unsupported");
+        w.kv_bool("vlan_aware_tx", self.fttr_vlan_aware_tx);
+        w.kv_bool("live_onu_verified", self.fttr_live_onu_verified);
+        w.end_obj();
+        w.end_obj();
+    }
+}
+
+/// Bounded `/proc/net/nf_conntrack` scan strictly separating `[HW_OFFLOAD]` and `[OFFLOAD]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConntrackScan {
+    pub complete: bool,
+    pub total: u32,
+    pub hw_offload: u32,
+    pub sw_offload: u32,
+}
+
+/// Scan `nf_conntrack` up to `max_entries` lines. Truncated or unreadable tables
+/// return `complete = false` so callers report `Unknown` instead of bogus ratios.
+pub fn scan_conntrack_bounded<R: BufRead>(mut reader: R, max_entries: usize) -> ConntrackScan {
+    let mut line = String::new();
+    let mut total: u32 = 0;
+    let mut hw: u32 = 0;
+    let mut sw: u32 = 0;
+    let mut count: usize = 0;
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return ConntrackScan::default(),
+        };
+        if n > 4096 {
+            return ConntrackScan::default();
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > max_entries {
+            return ConntrackScan::default();
+        }
+        total = total.saturating_add(1);
+        let has_hw = trimmed.contains("[HW_OFFLOAD]");
+        let has_offload = trimmed.contains("[OFFLOAD]");
+        if has_hw {
+            hw = hw.saturating_add(1);
+        } else if has_offload {
+            sw = sw.saturating_add(1);
+        }
+    }
+
+    ConntrackScan {
+        complete: true,
+        total,
+        hw_offload: hw,
+        sw_offload: sw,
+    }
+}
+
+/// Unified single-source-of-truth overview snapshot.
+#[derive(Clone, Debug)]
+pub struct TruthSnapshot {
+    pub sample_seq: u64,
+    pub sampled_at_ms: u64,
+    pub ts_sec: u64,
+    pub ttl_ms: u64,
+    pub board: BoardCapabilities,
+    pub mem_total_kb: Option<u64>,
+    pub mem_avail_kb: Option<u64>,
+    pub zram_used_kb: Option<u64>,
+    pub zcam_ready: Option<bool>,
+    pub zcam_used: Option<u32>,
+    pub zcam_capacity: u32,
+    pub conntrack: ConntrackScan,
+    pub hw_offload_pct: Option<f64>,
+    pub sw_offload_pct: Option<f64>,
+    /// Always `None` (`Unknown`) until hardware byte conservation contract is verified.
+    pub byte_offload_pct: Option<f64>,
+    pub evidence_state: EvidenceLevel,
+    pub offload_receipt: Receipt5D,
+}
+
+impl TruthSnapshot {
+    /// Collect ONE fresh truth snapshot from `sysroot` (or live `/`).
+    pub fn collect(
+        sysroot: Option<&Path>,
+        sample_seq: u64,
+        ttl_ms: u64,
+        conntrack_cap: usize,
+    ) -> Self {
+        let sampled_at_ms = monotonic_ms();
+        let ts_sec = realtime_sec();
+        let board = BoardCapabilities::detect(sysroot);
+
+        let (mem_total_kb, mem_avail_kb) = read_meminfo(sysroot);
+        let zram_used_kb = read_zram_used_kb(sysroot);
+        let (zcam_ready, zcam_used, zcam_capacity) = read_offload_summary(sysroot);
+
+        let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
+        let conntrack = match fs::File::open(&ct_path) {
+            Ok(f) => scan_conntrack_bounded(BufReader::new(f), conntrack_cap),
+            Err(_) => ConntrackScan::default(),
+        };
+
+        let (hw_offload_pct, sw_offload_pct) = if conntrack.complete && conntrack.total > 0 {
+            let total = conntrack.total as f64;
+            let hw = (conntrack.hw_offload.min(conntrack.total) as f64) * 100.0 / total;
+            let sw = (conntrack.sw_offload.min(conntrack.total) as f64) * 100.0 / total;
+            (Some(hw), Some(sw))
+        } else {
+            (None, None)
+        };
+
+        // Strict `hw=0` anti-fake-green-light receipt evaluation (receipts.yaml INV-01 & INV-02)
+        let (evidence_state, offload_receipt) = if !conntrack.complete {
+            (
+                EvidenceLevel::Unknown,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: if zcam_ready == Some(true) {
+                        HwProgrammed::True
+                    } else {
+                        HwProgrammed::Unknown
+                    },
+                    evidence_verified: EvidenceLevel::Unknown,
+                    rollback_ready: true,
+                    stage: ExecutionStage::Programmed,
+                    health: HealthStatus::Healthy,
+                    evidence: EvidenceLevel::Unknown,
+                    freshness: Freshness::Missing,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: "conntrack scan unavailable or truncated; offload ratio is Unknown"
+                        .to_string(),
+                },
+            )
+        } else if conntrack.total == 0 {
+            (
+                EvidenceLevel::Unknown,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: if zcam_ready == Some(true) {
+                        HwProgrammed::True
+                    } else {
+                        HwProgrammed::Unknown
+                    },
+                    evidence_verified: EvidenceLevel::Unknown,
+                    rollback_ready: true,
+                    stage: ExecutionStage::Programmed,
+                    health: HealthStatus::Healthy,
+                    evidence: EvidenceLevel::Unknown,
+                    freshness: Freshness::Fresh,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: "no active tracked connections; hardware offload ratio is Unknown"
+                        .to_string(),
+                },
+            )
+        } else if conntrack.hw_offload == 0 {
+            // Active connections exist (possibly software [OFFLOAD]),
+            // but hardware [HW_OFFLOAD] is strictly 0. NEVER fabricate 100% or green.
+            (
+                EvidenceLevel::Direct,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: HwProgrammed::False,
+                    evidence_verified: EvidenceLevel::Direct,
+                    rollback_ready: true,
+                    stage: ExecutionStage::Observed,
+                    health: HealthStatus::Degraded,
+                    evidence: EvidenceLevel::Direct,
+                    freshness: Freshness::Fresh,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: format!(
+                        "hw_offload=0 across {} active flows (sw_offload={}); hardware path not active",
+                        conntrack.total, conntrack.sw_offload
+                    ),
+                },
+            )
+        } else {
+            let zcam_ok = zcam_ready == Some(true);
+            (
+                EvidenceLevel::Direct,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: if zcam_ok {
+                        HwProgrammed::True
+                    } else {
+                        HwProgrammed::Unknown
+                    },
+                    evidence_verified: if zcam_ok {
+                        EvidenceLevel::Direct
+                    } else {
+                        EvidenceLevel::Correlated
+                    },
+                    rollback_ready: true,
+                    stage: ExecutionStage::Observed,
+                    health: HealthStatus::Healthy,
+                    evidence: EvidenceLevel::Direct,
+                    freshness: Freshness::Fresh,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: format!(
+                        "direct conntrack [HW_OFFLOAD] {}/{} flows (sw_offload={})",
+                        conntrack.hw_offload, conntrack.total, conntrack.sw_offload
+                    ),
+                },
+            )
+        };
+
+        Self {
+            sample_seq,
+            sampled_at_ms,
+            ts_sec,
+            ttl_ms,
+            board,
+            mem_total_kb,
+            mem_avail_kb,
+            zram_used_kb,
+            zcam_ready,
+            zcam_used,
+            zcam_capacity,
+            conntrack,
+            hw_offload_pct,
+            sw_offload_pct,
+            byte_offload_pct: None,
+            evidence_state,
+            offload_receipt,
+        }
+    }
+
+    pub fn to_json(&self, cache_hits: u64, now_ms: u64) -> String {
+        self.to_json_with_gen(cache_hits, now_ms, 0)
+    }
+
+    pub fn to_json_with_gen(&self, cache_hits: u64, now_ms: u64, config_gen: u64) -> String {
+        let age_ms = now_ms.saturating_sub(self.sampled_at_ms);
+        let freshness = if !self.conntrack.complete && self.mem_avail_kb.is_none() {
+            Freshness::Missing
+        } else if age_ms > self.ttl_ms {
+            Freshness::Stale
+        } else {
+            Freshness::Fresh
+        };
+
+        let mut w = JsonWriter::with_capacity(2560);
+        w.begin_obj();
+        // Canonical OpenAPI OverviewResponse top-level required fields
+        w.kv_str("board_id", &self.board.board_id);
+        w.kv_str("compatible", &self.board.compatible);
+        w.kv_u64("config_gen", config_gen);
+        w.key("receipt");
+        self.offload_receipt.write_json(&mut w);
+        w.kv_u64("sample_seq", self.sample_seq);
+        w.kv_u64("sampled_at_ms", self.sampled_at_ms);
+        w.kv_u64("mono_ms", now_ms);
+        w.kv_u64("ts_sec", self.ts_sec);
+        w.kv_u64("ttl_ms", self.ttl_ms);
+        w.kv_u64("age_ms", age_ms);
+        w.kv_u64("shared_cache_hits", cache_hits);
+        w.kv_str("freshness", freshness.as_str());
+        w.kv_str("evidence_state", self.evidence_state.as_str());
+        w.key("board");
+        self.board.write_json(&mut w);
+
+        w.key_obj("memory");
+        match self.mem_total_kb {
+            Some(v) => w.kv_u64("total_kb", v),
+            None => w.kv_null("total_kb"),
+        }
+        match self.mem_avail_kb {
+            Some(v) => w.kv_u64("available_kb", v),
+            None => w.kv_null("available_kb"),
+        }
+        match self.zram_used_kb {
+            Some(v) => w.kv_u64("zram_used_kb", v),
+            None => w.kv_null("zram_used_kb"),
+        }
+        w.end_obj();
+
+        w.key_obj("npu");
+        match self.zcam_ready {
+            Some(v) => w.kv_bool("zcam_ready", v),
+            None => w.kv_null("zcam_ready"),
+        }
+        match self.zcam_used {
+            Some(v) => w.kv_u64("zcam_used", v as u64),
+            None => w.kv_null("zcam_used"),
+        }
+        w.kv_u64("zcam_capacity", self.zcam_capacity as u64);
+        w.kv_bool("conntrack_complete", self.conntrack.complete);
+        if self.conntrack.complete {
+            w.kv_u64("ct_total", self.conntrack.total as u64);
+            w.kv_u64("ct_hw_offload", self.conntrack.hw_offload as u64);
+            w.kv_u64("ct_sw_offload", self.conntrack.sw_offload as u64);
+        } else {
+            w.kv_null("ct_total");
+            w.kv_null("ct_hw_offload");
+            w.kv_null("ct_sw_offload");
+        }
+        match self.hw_offload_pct {
+            Some(v) => w.kv_f64("hw_offload_pct", v, 2),
+            None => w.kv_null("hw_offload_pct"),
+        }
+        match self.sw_offload_pct {
+            Some(v) => w.kv_f64("sw_offload_pct", v, 2),
+            None => w.kv_null("sw_offload_pct"),
+        }
+        // Hardware byte offload percentage is strictly Unknown in 4.0 initial release.
+        match self.byte_offload_pct {
+            Some(v) => w.kv_f64("byte_offload_pct", v, 2),
+            None => w.kv_null("byte_offload_pct"),
+        }
+        w.kv_str("byte_offload_evidence", EvidenceLevel::Unknown.as_str());
+        w.end_obj();
+
+        w.key("offload_receipt");
+        self.offload_receipt.write_json(&mut w);
+        w.end_obj();
+        w.into_string()
+    }
+}
+
+struct CachedInner {
+    snapshot: Option<TruthSnapshot>,
+    sample_count: u64,
+    cache_hits: u64,
+}
+
+/// Single shared truth sampler with TTL caching so concurrent REST/SSE readers
+/// never multiply expensive `/proc/net/nf_conntrack` scans.
+pub struct SharedSnapshotCache {
+    sysroot: Option<PathBuf>,
+    ttl_ms: u64,
+    conntrack_cap: usize,
+    inner: Mutex<CachedInner>,
+}
+
+impl SharedSnapshotCache {
+    pub fn new(sysroot: Option<PathBuf>, ttl_ms: u64, conntrack_cap: usize) -> Self {
+        Self {
+            sysroot,
+            ttl_ms: ttl_ms.max(100),
+            conntrack_cap: conntrack_cap.max(64),
+            inner: Mutex::new(CachedInner {
+                snapshot: None,
+                sample_count: 0,
+                cache_hits: 0,
+            }),
+        }
+    }
+
+    pub fn get_or_refresh(&self) -> (TruthSnapshot, u64) {
+        let now_ms = monotonic_ms();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(snap) = guard.snapshot.clone() {
+            if now_ms.saturating_sub(snap.sampled_at_ms) < self.ttl_ms {
+                guard.cache_hits += 1;
+                return (snap, guard.cache_hits);
+            }
+        }
+        guard.sample_count += 1;
+        let seq = guard.sample_count;
+        let snap = TruthSnapshot::collect(
+            self.sysroot.as_deref(),
+            seq,
+            self.ttl_ms,
+            self.conntrack_cap,
+        );
+        guard.snapshot = Some(snap.clone());
+        (snap, guard.cache_hits)
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        self.inner.lock().unwrap().sample_count
+    }
+
+    pub fn cache_hits(&self) -> u64 {
+        self.inner.lock().unwrap().cache_hits
+    }
+
+    pub fn invalidate(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot = None;
+    }
+
+    pub fn sysroot(&self) -> Option<&Path> {
+        self.sysroot.as_deref()
+    }
+}
+
+pub(crate) fn resolve_in_sysroot(sysroot: Option<&Path>, abs: &str) -> PathBuf {
+    match sysroot {
+        Some(root) => root.join(abs.trim_start_matches('/')),
+        None => PathBuf::from(abs),
+    }
+}
+
+fn read_meminfo(sysroot: Option<&Path>) -> (Option<u64>, Option<u64>) {
+    let path = resolve_in_sysroot(sysroot, "/proc/meminfo");
+    let Ok(text) = fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut total = None;
+    let mut avail = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    (total, avail)
+}
+
+fn read_zram_used_kb(sysroot: Option<&Path>) -> Option<u64> {
+    let path = resolve_in_sysroot(sysroot, "/sys/block/zram0/mm_stat");
+    let text = fs::read_to_string(path).ok()?;
+    let mut cols = text.split_ascii_whitespace();
+    let _orig = cols.next()?;
+    let _compr = cols.next()?;
+    let mem_used_bytes = cols.next()?.parse::<u64>().ok()?;
+    Some(mem_used_bytes / 1024)
+}
+
+fn read_offload_summary(sysroot: Option<&Path>) -> (Option<bool>, Option<u32>, u32) {
+    let path = resolve_in_sysroot(
+        sysroot,
+        "/sys/devices/platform/19000000.ethernet/offload_summary",
+    );
+    if let Ok(text) = fs::read_to_string(path) {
+        let mut ready = None;
+        let mut used = None;
+        let mut cap = 5120u32;
+        for tok in text.split_ascii_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                match k {
+                    "ready" => ready = Some(v == "1"),
+                    "zcam_used" => used = v.parse::<u32>().ok(),
+                    "zcam_capacity" => {
+                        if let Ok(c) = v.parse::<u32>() {
+                            if c > 0 {
+                                cap = c;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return (ready, used, cap);
+    }
+    if let Some(live) = crate::live_hw::fetch_npu_offload_summary(sysroot) {
+        return live;
+    }
+    (None, None, 5120)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_cache_uses_5s_default_ttl_and_supports_invalidation() {
+        assert_eq!(DEFAULT_SNAPSHOT_TTL_MS, 5000);
+        let dir = std::env::temp_dir().join(format!("fa4_snap_ttl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.100.2 dst=1.1.1.1 sport=12345 dport=443 packets=10 bytes=1024\n",
+        )
+        .unwrap();
+
+        let cache = SharedSnapshotCache::new(
+            Some(dir.clone()),
+            DEFAULT_SNAPSHOT_TTL_MS,
+            DEFAULT_CONNTRACK_SCAN_CAP,
+        );
+        let (s1, h1) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 1);
+        assert_eq!(h1, 0);
+        assert_eq!(s1.ttl_ms, 5000);
+        // hw=0 anti-fake-green invariant preserved
+        assert_eq!(s1.conntrack.hw_offload, 0);
+        assert_eq!(s1.hw_offload_pct, Some(0.0));
+        assert_eq!(s1.offload_receipt.hw_programmed, HwProgrammed::False);
+
+        let (_s2, h2) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 1);
+        assert_eq!(h2, 1);
+
+        cache.invalidate();
+        let (_s3, _h3) = cache.get_or_refresh();
+        assert_eq!(cache.sample_count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_fttr_dtb_without_companion_fttr_marks_g100s_fttr_unsupported() {
+        let dir = std::env::temp_dir().join(format!("fa4_no_fttr_dtb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/device-tree/soc/ethernet@19000000")).unwrap();
+        fs::write(
+            dir.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(board.board_id, "g100s-17n3");
+        assert_eq!(board.fttr_uni56, SupportLevel::Unsupported);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

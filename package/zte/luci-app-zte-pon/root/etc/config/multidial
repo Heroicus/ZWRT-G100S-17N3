@@ -1,0 +1,7 @@
+config globals 'globals'
+	option enabled '0'
+	option mode 'failover'
+	option count '0'
+	option base_ifname 'pon'
+	option ipv6 '1'
+	option wan_disabled '0'

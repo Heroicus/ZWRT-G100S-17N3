@@ -1,0 +1,34 @@
+From d6c15fb09094801c7eb55777d7485127b8dc479a Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 28 Oct 2026 14:37:03 +0100
+Subject: [PATCH] netlink: drop the cached link-local address when it changes
+
+odhcpd caches the link-local address that it uses as the source of RAs
+and NAs, and clears the cache only on a reload. If the address changes
+between two reloads, for example on a new PPP session or a MAC change,
+sendmsg() fails with EINVAL for every RA and NA until the next reload.
+
+Clear the cache when a link-local address of the device is added or
+removed, so that the next send looks up the current address.
+
+Fixes: d402cdae4316 ("ndp: fix macOS IPv6 compatibility by using link-local source addresses")
+Link: https://github.com/openwrt/odhcpd/pull/430
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ src/netlink.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/netlink.c b/src/netlink.c
+index a700e1ae..27deaa02 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -369,6 +369,9 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 			if (iface->ifindex != (int)ifa->ifa_index)
+ 				continue;
+ 
++			if (IN6_IS_ADDR_LINKLOCAL(&event_info.addr))
++				iface->cached_linklocal_valid = false;
++
+ 			if (add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr)) {
+ 				iface->have_link_local = true;
+ 				continue;

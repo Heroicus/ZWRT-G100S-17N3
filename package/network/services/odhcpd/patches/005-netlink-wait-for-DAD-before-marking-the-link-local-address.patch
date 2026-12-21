@@ -1,0 +1,33 @@
+From 47324087756b7532923b6e992e2614662ae820a9 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 28 Oct 2026 16:14:40 +0100
+Subject: [PATCH] netlink: wait for DAD before marking the link-local address
+
+The kernel reports a new link-local address while it is still
+tentative, and again when DAD completes. handle_rtm_addr() sets
+have_link_local on the first message, so odhcpd sends RAs while the
+kernel does not yet accept the address as a source. odhcpd_reload()
+already skips tentative addresses. Ignore them here as well; the
+message at the end of DAD sets the flag.
+
+Fixes: 7c0f603abc14 ("router: skip RA and wait for LINK-LOCAL to be assigned")
+Link: https://github.com/openwrt/odhcpd/pull/430
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ src/netlink.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/netlink.c b/src/netlink.c
+index 27deaa02..d959b626 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -373,7 +373,8 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 				iface->cached_linklocal_valid = false;
+ 
+ 			if (add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr)) {
+-				iface->have_link_local = true;
++				if (!(ifa->ifa_flags & IFA_F_TENTATIVE))
++					iface->have_link_local = true;
+ 				continue;
+ 			}
+ 

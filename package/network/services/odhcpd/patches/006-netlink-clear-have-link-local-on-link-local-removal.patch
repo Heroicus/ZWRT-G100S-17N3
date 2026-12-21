@@ -1,0 +1,120 @@
+From 26aa64a0bd819ba34bfcaebf02d0a3d8da530723 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 28 Oct 2026 16:14:40 +0100
+Subject: [PATCH] netlink: clear have_link_local on link-local removal
+
+have_link_local is set when a link-local address appears, but never
+cleared when it is deleted. odhcpd then keeps sending RAs without a
+usable link-local source address, and the source lookup can fall back
+to a global address, which hosts must discard (RFC 4861 section
+6.1.2).
+
+On deletion of a link-local address, ask the kernel whether the device
+still has a usable one. Move that check from config_parse_interface()
+into netlink_has_linklocal() so that both places use it.
+
+Fixes: 7c0f603abc14 ("router: skip RA and wait for LINK-LOCAL to be assigned")
+Link: https://github.com/openwrt/odhcpd/pull/430
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ src/config.c  | 12 +-----------
+ src/netlink.c | 22 ++++++++++++++++++++++
+ src/odhcpd.h  |  1 +
+ 3 files changed, 24 insertions(+), 11 deletions(-)
+
+diff --git a/src/config.c b/src/config.c
+index 2e2d401e..ddbea1f2 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -1099,7 +1099,6 @@ int config_parse_interface(void *data, size_t len, const char *name, bool overwr
+ {
+ 	struct interface *iface;
+ 	struct blob_attr *tb[IFACE_ATTR_MAX], *c;
+-	struct odhcpd_ipaddr *oaddrs = NULL;
+ 	ssize_t oaddrs_cnt;
+ 	bool get_addrs = false;
+ 	int mode;
+@@ -1180,16 +1179,7 @@ int config_parse_interface(void *data, size_t len, const char *name, bool overwr
+ 			iface->oaddrs4_cnt = oaddrs_cnt;
+ 	}
+ 
+-	oaddrs_cnt = netlink_get_interface_linklocal(iface->ifindex, &oaddrs);
+-	if (oaddrs_cnt > 0) {
+-		for (ssize_t i = 0; i < oaddrs_cnt; i++) {
+-			if (!oaddrs[i].tentative) {
+-				iface->have_link_local = true;
+-				break;
+-			}
+-		}
+-		free(oaddrs);
+-	}
++	iface->have_link_local = netlink_has_linklocal(iface->ifindex);
+ 
+ 	iface->inuse = true;
+ 
+diff --git a/src/netlink.c b/src/netlink.c
+index d959b626..e8918ac9 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -344,6 +344,7 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 	struct interface *iface;
+ 	struct netevent_handler_info event_info;
+ 	char buf[INET6_ADDRSTRLEN];
++	bool linklocal_left = false;
+ 
+ 	if (!nlmsg_valid_hdr(hdr, sizeof(*ifa)) ||
+ 			(ifa->ifa_family != AF_INET6 &&
+@@ -365,6 +366,10 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 
+ 		inet_ntop(AF_INET6, &event_info.addr, buf, sizeof(buf));
+ 
++		/* Another link-local address of the device can still be in place */
++		if (!add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr))
++			linklocal_left = netlink_has_linklocal(ifa->ifa_index);
++
+ 		avl_for_each_element(&interfaces, iface, avl) {
+ 			if (iface->ifindex != (int)ifa->ifa_index)
+ 				continue;
+@@ -372,6 +377,9 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 			if (IN6_IS_ADDR_LINKLOCAL(&event_info.addr))
+ 				iface->cached_linklocal_valid = false;
+ 
++			if (!add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr))
++				iface->have_link_local = linklocal_left;
++
+ 			if (add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr)) {
+ 				if (!(ifa->ifa_flags & IFA_F_TENTATIVE))
+ 					iface->have_link_local = true;
+@@ -880,6 +888,20 @@ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oadd
+ 	return ctxt.ret;
+ }
+ 
++bool netlink_has_linklocal(int ifindex)
++{
++	struct odhcpd_ipaddr *oaddrs = NULL;
++	ssize_t oaddrs_cnt = netlink_get_interface_linklocal(ifindex, &oaddrs);
++	bool found = false;
++
++	for (ssize_t i = 0; i < oaddrs_cnt && !found; i++)
++		found = !oaddrs[i].tentative;
++
++	free(oaddrs);
++
++	return found;
++}
++
+ 
+ struct neigh_info {
+ 	int ifindex;
+diff --git a/src/odhcpd.h b/src/odhcpd.h
+index bde4f301..b4e3666a 100644
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -625,6 +625,7 @@ int netlink_add_netevent_handler(struct netevent_handler *hdlr);
+ ssize_t netlink_get_interface_addrs(const int ifindex, bool v6,
+ 				    struct odhcpd_ipaddr **oaddrs);
+ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
++bool netlink_has_linklocal(int ifindex);
+ int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 			const int ifindex, const struct in6_addr *gw,

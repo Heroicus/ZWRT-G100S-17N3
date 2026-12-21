@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * VID 11 shares the 512 MiB partition map, fixed-rail clock policy and
+ * MT7993 firmware request, not the G100S TCF DMA arena. Ethernet, LED and
+ * optical GPIO routing are provisional until checked in RAM on this board.
+ */
+#define G100_NO_TCF
+#include "zx279133-zte-g100s-17n3.dts"
+
+/ {
+	model = "ZTE ZXEN G100P-17N6";
+	compatible = "zte,g100p-17n6", "zte,zx279133";
+};
+
+/*
+ * Inherit the 2.5G SFP/RJ45 combo mux properties from zx279133-zte-g100s-17n3.dts.
+ * Boot default remains sfp_combo=eth (zero I2C writes to PCA9535 @ 0x22 at boot).
+ * When explicitly enabled by the user, zx279201 selects the mux bit from live
+ * bootargs VID: vid=11 (G100P-17N6) -> P1_1 (bit 1), vid=13 (G100S-17N6) ->
+ * P1_2 (bit 2, clearing active-low P1_1 SERDES_EN), never touching port 0 (0x02).
+ */
+
+&pon_port {
+	/* GN28L96: advertise only modes with distinct factory calibration. */
+	zte,symmetric-10g-bosa;
+	zte,supported-pon-modes = "xgpon", "xgspon", "10gepon_sym";
+};

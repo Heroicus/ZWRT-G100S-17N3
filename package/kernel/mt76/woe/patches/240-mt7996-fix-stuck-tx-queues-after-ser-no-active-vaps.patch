@@ -1,0 +1,28 @@
+From 130273a900000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chad Monroe <chad@monroe.io>
+Subject: [PATCH] wifi: mt76: mt7996: fix stuck TX queues after SER with no active interfaces
+
+Backport of openwrt/mt76 commit 130273a9 (mt7996 part).
+
+When a firmware watchdog triggers full SER recovery before any VAPs
+are up, mac80211 skips drv_reconfig_complete() because open_count is
+zero. This leaves the DRIVER queue stop reason set permanently,
+blocking all TX when interfaces eventually start.
+
+Signed-off-by: Chad Monroe <chad@monroe.io>
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7996/mac.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3091,6 +3091,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	ieee80211_wake_queues(mt76_hw(dev));
++
+ 	ieee80211_restart_hw(mt76_hw(dev));
+ }
+ 

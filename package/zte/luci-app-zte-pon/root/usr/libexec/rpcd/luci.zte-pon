@@ -1,0 +1,2095 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Scoped rpcd plugin for luci-app-zte-pon: replaces direct ubus file.exec/write
+# and the shared /tmp/.zte-pon-bind.req file with per-request stdin piping and
+# explicit read/write ACL boundaries, plus on-demand Mini-OLT control.
+
+MGR="${ZTE_PON_MGR:-/usr/sbin/zte-pon-mgr}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
+ZWRT_OLT_INIT="${ZWRT_OLT_INIT:-/etc/init.d/zwrt-olt}"
+ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
+ZWRT_OLT_STATE_FILE="${ZWRT_OLT_STATE_FILE:-/var/run/zwrt-olt/state.json}"
+ZWRT_OLT_FAULT_FILE="${ZWRT_OLT_FAULT_FILE:-$(dirname "$ZWRT_OLT_STATE_FILE")/fault.json}"
+if [ -z "${ZWRT_OLT_SYSFS_DIR:-}" ]; then
+	if [ -e "/sys/class/net/fttr0/device/fttr_client_isolate" ] || \
+	   [ -e "/sys/class/net/fttr0/device/fttr_isolate_stats" ] || \
+	   [ -e "/sys/class/net/fttr0/device/fttr_gem_list" ]; then
+		ZWRT_OLT_SYSFS_DIR="/sys/class/net/fttr0/device"
+	elif [ -e "/sys/class/net/fttr0/fttr_client_isolate" ] || \
+	     [ -e "/sys/class/net/fttr0/fttr_isolate_stats" ] || \
+	     [ -e "/sys/class/net/fttr0/fttr_gem_list" ]; then
+		ZWRT_OLT_SYSFS_DIR="/sys/class/net/fttr0"
+	else
+		ZWRT_OLT_SYSFS_DIR="/sys/class/net/fttr0/device"
+	fi
+fi
+ZWRT_OLT_CONFIG_FILE="${ZWRT_OLT_CONFIG_FILE:-/etc/config/zwrt-olt}"
+MULTIDIAL_CONFIG_FILE="${ZWRT_MULTIDIAL_CONFIG_FILE:-/etc/config/multidial}"
+MULTIDIAL_SYS_NET_ROOT="${ZWRT_MULTIDIAL_SYS_NET_ROOT:-/sys/class/net}"
+MULTIDIAL_RELOAD_BIN="${ZWRT_MULTIDIAL_RELOAD_BIN:-/sbin/reload_config}"
+MULTIDIAL_PPPD_BIN="${ZWRT_MULTIDIAL_PPPD_BIN:-/usr/sbin/pppd}"
+UCI_BIN="${UCI_BIN:-uci}"
+
+emit_json_escaped_stream() {
+	tr -d '\000-\010\013\014\016-\037' | LC_ALL=C awk '
+		function esc_ch(s, ch, rep,    out, pos) {
+			out = ""
+			while ((pos = index(s, ch)) > 0) {
+				out = out substr(s, 1, pos - 1) rep
+				s = substr(s, pos + 1)
+			}
+			return out s
+		}
+		BEGIN {
+			ORS = ""
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			cr = sprintf("%c", 13)
+			tb = sprintf("%c", 9)
+		}
+		{
+			s = esc_ch($0, bs, bs bs)
+			s = esc_ch(s, dq, bs dq)
+			s = esc_ch(s, cr, bs "r")
+			s = esc_ch(s, tb, bs "t")
+			if (NR > 1)
+				printf "%sn", bs
+			printf "%s", s
+		}
+	'
+}
+
+emit_json_escaped_file() {
+	emit_json_escaped_stream < "$1"
+}
+
+emit_json_escaped_str() {
+	printf '%s' "$1" | emit_json_escaped_stream
+}
+
+is_valid_json_object() {
+	printf '%s' "$1" | LC_ALL=C awk -v public_json="${2:-0}" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function parse_string(    c, i) {
+			if (pos > len || substr(s, pos, 1) != dq) return 0
+			pos++
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return 1
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) return 0
+					c = substr(s, pos, 1)
+					if (index(esc_simple, c) > 0) {
+						pos++
+					} else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) return 0
+							pos++
+						}
+					} else {
+						return 0
+					}
+				} else if (index(ctrl, c) > 0) {
+					return 0
+				} else {
+					pos++
+				}
+			}
+			return 0
+		}
+		function parse_number(    c, start) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else {
+				return 0
+			}
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				start = pos
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+				if (pos == start) return 0
+			}
+			return 1
+		}
+		function parse_array(depth,    c) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "[") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "]") {
+				pos++
+				return 1
+			}
+			while (1) {
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "]") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_object(depth,    c, start, key) {
+			if (depth > 64 || pos > len || substr(s, pos, 1) != "{") return 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") {
+				pos++
+				return 1
+			}
+			while (1) {
+				start = pos
+				if (!parse_string()) return 0
+				# The daemon emits fixed unescaped names. Never forward a credential
+				# from an unexpected status/snapshot, including nested ONU objects.
+				if (public_json) {
+					key = substr(s, start + 1, pos - start - 2)
+					if (key == "loid_password" || index(key, bs)) return 0
+				}
+				skip_ws()
+				if (pos > len || substr(s, pos, 1) != ":") return 0
+				pos++
+				skip_ws()
+				if (!parse_value(depth + 1)) return 0
+				skip_ws()
+				if (pos > len) return 0
+				c = substr(s, pos, 1)
+				if (c == "}") {
+					pos++
+					return 1
+				}
+				if (c != ",") return 0
+				pos++
+				skip_ws()
+			}
+		}
+		function parse_value(depth,    c) {
+			if (depth > 64 || pos > len) return 0
+			c = substr(s, pos, 1)
+			if (c == "{") return parse_object(depth)
+			if (c == "[") return parse_array(depth)
+			if (c == dq) return parse_string()
+			if (c == "-" || index(digits, c) > 0) return parse_number()
+			if (substr(s, pos, 4) == "true") { pos += 4; return 1 }
+			if (substr(s, pos, 5) == "false") { pos += 5; return 1 }
+			if (substr(s, pos, 4) == "null") { pos += 4; return 1 }
+			return 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			esc_simple = dq bs "/bfnrt"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (!parse_object(0)) exit 1
+			skip_ws()
+			if (pos <= len) exit 1
+			exit 0
+		}
+	'
+}
+
+json_extract_scalar() {
+	local input="$1"
+	local key="$2"
+	local raw nl kind="${3:-}"
+
+	[ -n "$input" ] || return 0
+	nl='
+'
+	case "$key" in
+	*[!A-Za-z0-9_]*) ;;
+	*)
+		if [ -z "$kind" ] && command -v jsonfilter >/dev/null 2>&1; then
+			raw="$(printf '%s' "$input" | jsonfilter -e "@.${key}" 2>/dev/null; printf 'x')"
+			raw="${raw%x}"
+			raw="${raw%"$nl"}"
+			printf '%s' "$raw"
+			return 0
+		fi
+		;;
+	esac
+
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" -v kind="$kind" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i, code) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						code = 0
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							code = code * 16 + index(hex, tolower(substr(s, pos, 1))) - 1
+							pos++
+						}
+						if (kind && (code < 32 || code > 126)) { ok = 0; return "" }
+						out = out (code >= 32 && code <= 126 ? sprintf("%c", code) : "?")
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    start, c) {
+			start = pos
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return "" }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return "" }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			return substr(s, start, pos - start)
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target) {
+					c = substr(s, pos, 1)
+					if (kind && (found || (kind == "string" && c != dq) ||
+					    (kind == "flag" && c != "0" && c != "1"))) exit 1
+					if (c == dq) {
+						result = read_string()
+						found = 1
+					} else if (c == "-" || index(digits, c) > 0) {
+						result = read_number()
+						found = 1
+					} else if (substr(s, pos, 4) == "true") {
+						pos += 4; result = "true"; found = 1
+					} else if (substr(s, pos, 5) == "false") {
+						pos += 5; result = "false"; found = 1
+					} else if (substr(s, pos, 4) == "null") {
+						pos += 4; result = ""; found = 1
+					} else {
+						skip_value(1)
+						result = "__NON_SCALAR__"
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (kind && (!ok || result ~ /[^ -~]/)) exit 1
+			# Prefix present fields to distinguish an explicit empty string from omission.
+			if (ok && found) printf "%s%s", (kind ? "+" : ""), result
+		}
+	'
+}
+
+json_extract_object() {
+	local input="$1"
+	local key="$2"
+
+	[ -n "$input" ] || return 0
+	printf '%s' "$input" | LC_ALL=C awk -v target="$key" '
+		function skip_ws(    c) {
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (index(ws, c) == 0) break
+				pos++
+			}
+		}
+		function read_string(    c, out, i) {
+			if (pos > len || substr(s, pos, 1) != dq) { ok = 0; return "" }
+			pos++
+			out = ""
+			while (pos <= len) {
+				c = substr(s, pos, 1)
+				if (c == dq) {
+					pos++
+					return out
+				}
+				if (c == bs) {
+					pos++
+					if (pos > len) { ok = 0; return "" }
+					c = substr(s, pos, 1)
+					if (c == dq || c == bs || c == "/") { out = out c; pos++ }
+					else if (c == "n") { out = out "\n"; pos++ }
+					else if (c == "r") { out = out "\r"; pos++ }
+					else if (c == "t") { out = out "\t"; pos++ }
+					else if (c == "b") { out = out "\b"; pos++ }
+					else if (c == "f") { out = out "\f"; pos++ }
+					else if (c == "u") {
+						pos++
+						for (i = 0; i < 4; i++) {
+							if (pos > len || index(hex, substr(s, pos, 1)) == 0) { ok = 0; return "" }
+							pos++
+						}
+						out = out "?"
+					} else { ok = 0; return "" }
+				} else if (index(ctrl, c) > 0) {
+					ok = 0; return ""
+				} else {
+					out = out c
+					pos++
+				}
+			}
+			ok = 0
+			return ""
+		}
+		function read_number(    c) {
+			if (pos <= len && substr(s, pos, 1) == "-") pos++
+			if (pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == "0") {
+				pos++
+			} else if (index(digits19, c) > 0) {
+				pos++
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			} else { ok = 0; return }
+			if (pos <= len && substr(s, pos, 1) == ".") {
+				pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+			if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+				pos++
+				if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++
+				if (pos > len || index(digits, substr(s, pos, 1)) == 0) { ok = 0; return }
+				while (pos <= len && index(digits, substr(s, pos, 1)) > 0) pos++
+			}
+		}
+		function skip_value(depth,    c) {
+			if (!ok || depth > 32 || pos > len) { ok = 0; return }
+			c = substr(s, pos, 1)
+			if (c == dq) { read_string(); return }
+			if (c == "-" || index(digits, c) > 0) { read_number(); return }
+			if (substr(s, pos, 4) == "true") { pos += 4; return }
+			if (substr(s, pos, 5) == "false") { pos += 5; return }
+			if (substr(s, pos, 4) == "null") { pos += 4; return }
+			if (c == "[") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "]") { pos++; return }
+				while (ok) {
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "]") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			if (c == "{") {
+				pos++; skip_ws()
+				if (pos <= len && substr(s, pos, 1) == "}") { pos++; return }
+				while (ok) {
+					read_string(); skip_ws()
+					if (!ok || pos > len || substr(s, pos, 1) != ":") { ok = 0; return }
+					pos++; skip_ws()
+					skip_value(depth + 1); skip_ws()
+					if (pos > len) { ok = 0; return }
+					c = substr(s, pos, 1)
+					if (c == "}") { pos++; return }
+					if (c != ",") { ok = 0; return }
+					pos++; skip_ws()
+				}
+				return
+			}
+			ok = 0
+		}
+		BEGIN {
+			bs = sprintf("%c", 92)
+			dq = sprintf("%c", 34)
+			ws = " \t\r\n"
+			digits = "0123456789"
+			digits19 = "123456789"
+			hex = "0123456789abcdefABCDEF"
+			ctrl = ""
+			for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i)
+			ok = 1
+			found = 0
+			result = ""
+		}
+		{
+			if (NR > 1) s = s "\n" $0
+			else s = $0
+		}
+		END {
+			len = length(s)
+			pos = 1
+			skip_ws()
+			if (pos > len || substr(s, pos, 1) != "{") exit 0
+			pos++
+			skip_ws()
+			if (pos <= len && substr(s, pos, 1) == "}") exit 0
+			while (ok) {
+				k = read_string()
+				skip_ws()
+				if (!ok || pos > len || substr(s, pos, 1) != ":") break
+				pos++
+				skip_ws()
+				if (k == target && substr(s, pos, 1) == "{") {
+					vstart = pos
+					skip_value(1)
+					if (ok) {
+						result = substr(s, vstart, pos - vstart)
+						found = 1
+					}
+				} else {
+					skip_value(1)
+				}
+				skip_ws()
+				if (!ok || pos > len) break
+				c = substr(s, pos, 1)
+				if (c == "}") break
+				if (c != ",") { ok = 0; break }
+				pos++
+				skip_ws()
+			}
+			if (ok && found) printf "%s", result
+		}
+	'
+}
+
+olt_mode_valid() {
+	case "$1" in
+	gpon|gpon-sym|xgpon|xgspon|epon-1g|epon-10g) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_policy_valid() {
+	case "$1" in
+	transparent|surveillance) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+olt_enabled_valid() {
+	case "$1" in
+	0|1) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Read an optional auth field without collapsing trailing newlines or whitespace.
+# The strict JSON reader prefixes a supplied field with "+" and rejects bad types.
+olt_auth_field() {
+	local field="$1" default="$2" value nl='
+'
+	case "$3" in +*) printf '%s' "${3#+}"; return 0 ;; esac
+	value="$("$UCI_BIN" -q get "zwrt-olt.main.$field" 2>/dev/null && printf x)" || [ "$?" = 1 ] || return 1
+	value="${value%x}"
+	value="${value%"$nl"}"
+	case "$value" in *[![:print:]]*) return 1 ;; esac
+	printf '%s' "${value:-$default}"
+}
+
+# The read path only needs presence, never the stored password. Keep the value
+# inside the pipe, including when a caller asks the shell to trace execution.
+olt_auth_config() {
+	local LC_ALL=C
+	auth_mode="$(olt_auth_field auth_mode legacy "$auth_mode")" || return 1
+	auth_me="$(olt_auth_field auth_me auto "$auth_me")" || return 1
+	auth_profile="$(olt_auth_field auth_profile ct_fttr "$auth_profile")" || return 1
+	loid="$(olt_auth_field loid '' "$loid")" || return 1
+	case "$auth_mode" in legacy|loid|loid_pw|accept_any) ;; *) return 1 ;; esac
+	case "$auth_me" in auto|ctc_65530|itu_256) ;; *) return 1 ;; esac
+	case "$auth_profile" in ct_fttr|custom) ;; *) return 1 ;; esac
+	case "$loid" in *[![:print:]]*) return 1 ;; esac
+	[ "${#loid}" -le 24 ] || return 1
+	loid_password_set=false
+	if "$UCI_BIN" -q get zwrt-olt.main.loid_password 2>/dev/null |
+		LC_ALL=C awk 'END { exit !(NR == 1 && length($0) > 0 && length($0) <= 12 && $0 !~ /[^ -~]/) }'; then
+		loid_password_set=true
+	fi
+}
+
+olt_validate_auth_request() {
+	auth_mode="$(json_extract_scalar "$input" auth_mode string)" || return 1
+	auth_me="$(json_extract_scalar "$input" auth_me string)" || return 1
+	auth_profile="$(json_extract_scalar "$input" auth_profile string)" || return 1
+	loid="$(json_extract_scalar "$input" loid string)" || return 1
+	loid_password="$(json_extract_scalar "$input" loid_password string)" || return 1
+	clear_password="$(json_extract_scalar "$input" clear_loid_password flag)" || return 1
+	# A plain stop must work even if the stored auth policy is damaged.
+	# Older callers also never overwrite a policy they did not submit.
+	if [ -z "$auth_mode$auth_me$auth_profile$loid$loid_password$clear_password" ]; then
+		save_auth=0
+		[ "$enabled" = 0 ] && return 0
+	fi
+	olt_auth_config || return 1
+	loid_password="${loid_password#+}"
+	[ "${#loid_password}" -le 12 ] || return 1
+	case "$clear_password" in
+	''|+0) clear_password=0 ;;
+	+1) [ -z "$loid_password" ] || return 1; clear_password=1 ;;
+	*) return 1 ;;
+	esac
+	case "$mode:$auth_mode" in epon-*:legacy) ;; epon-*:*) return 1 ;; esac
+	case "$auth_profile:$auth_mode" in
+	custom:loid|custom:loid_pw) [ -n "$loid" ] || return 1 ;;
+	esac
+	if [ "$auth_profile:$auth_mode" = custom:loid_pw ]; then
+		[ "$clear_password" = 0 ] && { [ -n "$loid_password" ] || [ "$loid_password_set" = true ]; } || return 1
+	fi
+}
+
+olt_save_config() (
+	local escaped
+	umask 077
+	if [ "$UCI_BIN" = uci ] && [ ! -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		: > "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	if [ -f "$ZWRT_OLT_CONFIG_FILE" ]; then
+		chmod 0600 "$ZWRT_OLT_CONFIG_FILE" || return 1
+	fi
+	"$UCI_BIN" set zwrt-olt.main='olt' &&
+	"$UCI_BIN" set zwrt-olt.main.enabled="$enabled" &&
+	"$UCI_BIN" set zwrt-olt.main.mode="$mode" &&
+	"$UCI_BIN" set zwrt-olt.main.policy_mode="$policy_mode" || return 1
+	if [ "$save_auth" = 0 ]; then
+		"$UCI_BIN" commit zwrt-olt
+		return $?
+	fi
+	"$UCI_BIN" set zwrt-olt.main.auth_mode="$auth_mode" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_me="$auth_me" &&
+	"$UCI_BIN" set zwrt-olt.main.auth_profile="$auth_profile" || return 1
+	if [ -n "$loid" ]; then
+		"$UCI_BIN" set zwrt-olt.main.loid="$loid" || return 1
+	elif [ -n "$("$UCI_BIN" -q get zwrt-olt.main.loid)" ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid || return 1
+	fi
+	if [ -n "$loid_password" ]; then
+		# Quote like UCI export. The shell builtin feeds stdin; no secret in
+		# process arguments, environment, temporary scripts or diagnostics.
+		escaped="$(printf '%s\n' "$loid_password" | sed "s/'/'\\\\''/g")" || return 1
+		printf "set zwrt-olt.main.loid_password='%s'\n" "$escaped" |
+			"$UCI_BIN" -q batch || return 1
+		[ "$("$UCI_BIN" -q get zwrt-olt.main.loid_password)" = "$loid_password" ] || return 1
+	elif [ "$clear_password" = 1 ] && [ "$loid_password_set" = true ]; then
+		"$UCI_BIN" delete zwrt-olt.main.loid_password || return 1
+	fi
+	"$UCI_BIN" commit zwrt-olt
+)
+
+olt_is_running() {
+	if [ -x "$ZWRT_OLT_INIT" ] && "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+oem_olt_running() {
+	[ -x "$ZTE_MINIOLT_INIT" ] && "$ZTE_MINIOLT_INIT" running >/dev/null 2>&1
+}
+
+olt_parse_isolate_stats() {
+	printf '%s' "$1" | LC_ALL=C awk '
+		BEGIN { tx = 0; rx = 0; total = -1 }
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i ~ /^tx_drops=[0-9]+$/) {
+					sub(/^tx_drops=/, "", $i)
+					tx = $i + 0
+				} else if ($i ~ /^rx_drops=[0-9]+$/) {
+					sub(/^rx_drops=/, "", $i)
+					rx = $i + 0
+				} else if ($i ~ /^total_drops=[0-9]+$/) {
+					sub(/^total_drops=/, "", $i)
+					total = $i + 0
+				}
+			}
+		}
+		END {
+			if (total < 0) total = tx + rx
+			printf "%d %d %d", tx, rx, total
+		}
+	'
+}
+
+olt_read_fault_error() {
+	local raw failed_flag msg
+	[ -r "$ZWRT_OLT_FAULT_FILE" ] || return 1
+	raw="$(cat "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true)"
+	[ -n "$raw" ] && is_valid_json_object "$raw" 1 || return 1
+	failed_flag="$(json_extract_scalar "$raw" failed)"
+	[ "$failed_flag" = "true" ] || return 1
+	msg="$(json_extract_scalar "$raw" error)"
+	printf '%s' "$msg"
+	return 0
+}
+
+olt_snapshot_is_live() {
+	local pid updated now
+	pid="$(json_extract_scalar "$1" pid)"
+	updated="$(json_extract_scalar "$1" updated_at)"
+	case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+	case "$updated" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#pid}" -le 7 ] && [ "${#updated}" -le 10 ] || return 1
+	# The slowest idle poll is 10s. Allow three polls, never a future timestamp.
+	now="$(date +%s 2>/dev/null)" || return 1
+	[ "$updated" -le "$now" ] && [ "$updated" -ge "$((now - 30))" ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	# kill -0 alone also accepts a zombie while its parent is reaping it.
+	if [ -d /proc/self ]; then
+		awk '/^State:/ { live = ($2 !~ /^[ZX]$/) } END { exit !live }' "/proc/$pid/status" 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+olt_snapshot_runtime_state() {
+	local snap="$1"
+	local snap_running st_obj fault_flag run_state_val initialized
+	snap_running="$(json_extract_scalar "$snap" running)"
+	st_obj="$(json_extract_object "$snap" status)"
+	if [ -n "$st_obj" ]; then
+		fault_flag="$(json_extract_scalar "$st_obj" '故障状态')"
+		run_state_val="$(json_extract_scalar "$st_obj" '运行状态')"
+		if [ "$fault_flag" = "true" ] || [ "$run_state_val" = "failed" ]; then
+			printf 'failed'
+			return 0
+		fi
+		initialized="$(json_extract_scalar "$st_obj" '已初始化')"
+	fi
+	if [ "$snap_running" = true ] && [ "$initialized" = true ] &&
+	   [ "$run_state_val" = running ] && [ "$fault_flag" = false ] && olt_snapshot_is_live "$snap"; then
+		printf 'running'
+		return 0
+	fi
+	printf 'starting'
+	return 0
+}
+
+olt_handle_overview() {
+	set +x
+	local auth_mode="" auth_me="" auth_profile="" loid="" loid_password_set
+	local enabled raw_mode raw_policy mode policy
+	local sysfs_present iso_raw iso_val stats_raw tx_drops rx_drops total_drops
+	local running init_avail bin_avail source service_state snap_raw diag_raw status_raw
+	local hw_err fault_err st_obj extracted_diag owner_present=false
+	local tmpdir
+
+	enabled="$("$UCI_BIN" -q get zwrt-olt.main.enabled 2>/dev/null || echo 0)"
+	olt_enabled_valid "$enabled" || enabled="0"
+	raw_mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+	if olt_mode_valid "$raw_mode"; then mode="$raw_mode"; else mode="gpon"; fi
+	raw_policy="$("$UCI_BIN" -q get zwrt-olt.main.policy_mode 2>/dev/null || echo transparent)"
+	if olt_policy_valid "$raw_policy"; then policy="$raw_policy"; else policy="transparent"; fi
+
+	if ! olt_auth_config; then
+		printf '{"ok":false,"service_state":"unknown","config":{"enabled":%s,"mode":"%s","policy_mode":"%s","auth_mode":"invalid"},"error":"请检查下联光口认证配置"}\n' \
+			"$enabled" "$mode" "$policy"
+		return 0
+	fi
+
+	sysfs_present="false"
+	iso_val="null"
+	stats_raw=""
+	tx_drops="0"
+	rx_drops="0"
+	total_drops="0"
+	if [ -d "$ZWRT_OLT_SYSFS_DIR" ]; then
+		sysfs_present="true"
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			case "$iso_raw" in
+			0|1) iso_val="$iso_raw" ;;
+			esac
+		fi
+		if [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" ]; then
+			stats_raw="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_isolate_stats" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+			set -- $(olt_parse_isolate_stats "$stats_raw")
+			tx_drops="${1:-0}"
+			rx_drops="${2:-0}"
+			total_drops="${3:-0}"
+		fi
+	fi
+
+	init_avail="false"
+	[ -x "$ZWRT_OLT_INIT" ] && init_avail="true"
+
+	bin_avail="false"
+	[ -x "$ZWRT_OLT_BIN" ] && bin_avail="true"
+
+	running="false"
+	source="unavailable"
+	service_state="unknown"
+	snap_raw="null"
+	diag_raw="null"
+	status_raw="null"
+	hw_err=""
+	fault_err=""
+
+	if [ "$init_avail" != "true" ]; then
+		service_state="unknown"
+		hw_err="未检测到下联光口服务控制脚本"
+	elif olt_is_running; then
+		owner_present=true
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
+				service_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$service_state" = "running" ]; then
+					source="snapshot"
+					running=true
+				elif [ "$service_state" = "failed" ]; then
+					st_obj="$(json_extract_object "$snap_raw" status)"
+					fault_err="$(json_extract_scalar "$st_obj" '故障原因')"
+				fi
+				[ "$running" = true ] || snap_raw="null"
+			else
+				snap_raw="null"
+				service_state="starting"
+			fi
+		else
+			# Process is alive but runtime snapshot is not yet published; do NOT spawn
+			# a second hardware-probing zwrt-olt process during startup.
+			service_state="starting"
+		fi
+	else
+		if fault_err="$(olt_read_fault_error)"; then
+			service_state="failed"
+		elif [ "$enabled" = "1" ]; then
+			service_state="configured"
+		else
+			service_state="stopped"
+		fi
+	fi
+
+	# Passive read-only query ONLY when service is NOT running; single lightweight `status` call
+	# (which embeds `光模块` diagnostics without full MTD scan or duplicate `diag` spawn).
+	if [ "$owner_present" = false ] && [ "$bin_avail" = true ] && ! oem_olt_running; then
+		umask 077
+		tmpdir="$(mktemp -d /tmp/zte-olt-rpc.XXXXXX 2>/dev/null || true)"
+		if [ -n "$tmpdir" ]; then
+			trap 'rm -rf "$tmpdir"' EXIT INT TERM
+			if "$ZWRT_OLT_BIN" --mode "$mode" status </dev/null >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
+				status_raw="$(cat "$tmpdir/status.out" 2>/dev/null || true)"
+				if [ -n "$status_raw" ] && is_valid_json_object "$status_raw" 1; then
+					source="on-demand"
+					extracted_diag="$(json_extract_object "$status_raw" '光模块')"
+					if [ -n "$extracted_diag" ] && is_valid_json_object "$extracted_diag"; then
+						diag_raw="$extracted_diag"
+					fi
+				else
+					status_raw="null"
+				fi
+			else
+				hw_err="$(head -n 1 "$tmpdir/status.err" 2>/dev/null || true)"
+			fi
+			rm -rf "$tmpdir"
+			trap - EXIT INT TERM
+		fi
+	elif [ "$bin_avail" = "false" ] && [ "$source" != "snapshot" ] && [ -z "$hw_err" ]; then
+		hw_err="未检测到下联光口控制程序"
+	fi
+
+	printf '{"ok":true,"running":%s,"service_state":"%s","init_available":%s,"source":"%s","binary_available":%s,' \
+		"$running" "$service_state" "$init_avail" "$source" "$bin_avail"
+	printf '"config":{"enabled":%s,"mode":"%s","policy_mode":"%s",' "$enabled" "$mode" "$policy"
+	printf '"auth_mode":"%s","auth_me":"%s","auth_profile":"%s","loid":"%s","loid_password_set":%s},' \
+		"$auth_mode" "$auth_me" "$auth_profile" "$(emit_json_escaped_str "$loid")" "$loid_password_set"
+	printf '"sysfs":{"present":%s,"client_isolate":%s,"isolate_drops":%s,"tx_drops":%s,"rx_drops":%s,"isolate_stats_raw":"%s"},' \
+		"$sysfs_present" "$iso_val" "$total_drops" "$tx_drops" "$rx_drops" "$(emit_json_escaped_str "$stats_raw")"
+	printf '"snapshot":%s,"diag":%s,"status":%s,"fault_error":"%s","error":"%s"}\n' \
+		"$snap_raw" "$diag_raw" "$status_raw" "$(emit_json_escaped_str "$fault_err")" "$(emit_json_escaped_str "$hw_err")"
+}
+
+olt_handle_apply() {
+	set +x
+	local auth_mode auth_me auth_profile loid loid_password_set loid_password clear_password save_auth=1
+	local input enabled mode policy_mode iso_val sysfs_applied laser_off_called
+	local init_rc stop_rc laser_off_rc still_running service_state runtime_verified
+	local snap_raw snap_state err_msg iso_now state_dir oem_active=false
+
+	input="$(cat)"
+	if [ -z "$input" ] || ! is_valid_json_object "$input"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请求数据格式无效"}\n'
+		return 0
+	fi
+
+	enabled="$(json_extract_scalar "$input" enabled; printf 'x')"
+	enabled="${enabled%x}"
+	mode="$(json_extract_scalar "$input" mode; printf 'x')"
+	mode="${mode%x}"
+	policy_mode="$(json_extract_scalar "$input" policy_mode; printf 'x')"
+	policy_mode="${policy_mode%x}"
+
+	if ! olt_enabled_valid "$enabled"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"开关参数无效，仅允许 0 或 1"}\n'
+		return 0
+	fi
+	if ! olt_mode_valid "$mode"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"下联制式不在允许列表中"}\n'
+		return 0
+	fi
+	if ! olt_policy_valid "$policy_mode"; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"组网隔离模式不在允许列表中"}\n'
+		return 0
+	fi
+
+	if ! olt_validate_auth_request; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"请检查下联认证方式、逻辑标识和密码。EPON 仅支持原有接入方式。"}\n'
+		return 0
+	fi
+
+	if oem_olt_running; then
+		if [ "$enabled" = 1 ]; then
+			printf '{"ok":false,"config_saved":false,"service_state":"failed","runtime_verified":false,"error":"下联光口正由原厂服务使用，无法启动"}\n'
+			return 0
+		fi
+		# Saving a disabled preference must not stop the OEM hardware owner.
+		oem_active=true
+	fi
+
+	if ! olt_save_config >/dev/null 2>&1; then
+		printf '{"ok":false,"config_saved":false,"service_state":"unknown","error":"写入下联光口配置失败"}\n'
+		return 0
+	fi
+
+	unset input loid_password
+	iso_val="0"
+	[ "$policy_mode" = "surveillance" ] && iso_val="1"
+	sysfs_applied="false"
+	if [ "$oem_active" = true ]; then
+		if olt_is_running; then
+			printf '{"ok":false,"config_saved":true,"enabled":0,"service_state":"failed","runtime_verified":false,"error":"配置已禁用，但下联光口仍有服务在运行"}\n'
+		else
+			printf '{"ok":true,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","sysfs_applied":false,"laser_off_called":false,"service_state":"stopped","runtime_verified":true}\n' "$mode" "$policy_mode"
+		fi
+		return 0
+	fi
+	# On start only the init script may write isolation, after taking ownership.
+	if [ "$enabled" = 0 ] && [ -w "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+		if echo "$iso_val" > "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null; then
+			sysfs_applied="true"
+		fi
+	fi
+
+	if [ ! -x "$ZWRT_OLT_INIT" ]; then
+		printf '{"ok":false,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"unknown","runtime_verified":false,"error":"配置已保存，但未检测到可执行的服务控制脚本"}\n' \
+			"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+		return 0
+	fi
+
+	laser_off_called="false"
+	runtime_verified="false"
+	service_state="unknown"
+	state_dir="$(dirname "$ZWRT_OLT_STATE_FILE")"
+
+	if [ "$enabled" = "1" ]; then
+		if [ ! -x "$ZWRT_OLT_BIN" ]; then
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"配置已保存，但未检测到下联光口控制程序"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied"
+			return 0
+		fi
+		rm -f "$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		init_rc=0
+		if "$ZWRT_OLT_INIT" running >/dev/null 2>&1; then
+			"$ZWRT_OLT_INIT" restart >/dev/null 2>&1 || init_rc=$?
+		else
+			"$ZWRT_OLT_INIT" start >/dev/null 2>&1 || init_rc=$?
+		fi
+
+		if [ "$sysfs_applied" != "true" ] && [ -r "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" ]; then
+			iso_now="$(cat "$ZWRT_OLT_SYSFS_DIR/fttr_client_isolate" 2>/dev/null | tr -d ' \t\r\n')"
+			[ "$iso_now" = "$iso_val" ] && sysfs_applied="true"
+		fi
+
+		if [ "$init_rc" -ne 0 ]; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但启动下联光口服务失败，请检查硬件连接与系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		if ! olt_is_running; then
+			err_msg="$(olt_read_fault_error || true)"
+			[ -n "$err_msg" ] || err_msg="配置已保存，但下联光口服务未进入运行态，请检查系统日志"
+			printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		service_state="starting"
+		runtime_verified="false"
+		if [ -r "$ZWRT_OLT_STATE_FILE" ]; then
+			snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+			if [ -n "$snap_raw" ] && is_valid_json_object "$snap_raw" 1; then
+				snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+				if [ "$snap_state" = "failed" ]; then
+					err_msg="$(json_extract_scalar "$(json_extract_object "$snap_raw" status)" '故障原因')"
+					[ -n "$err_msg" ] || err_msg="下联光口服务已进入安全故障停机态"
+					printf '{"ok":false,"config_saved":true,"enabled":1,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":false,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+						"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$(emit_json_escaped_str "$err_msg")"
+					return 0
+				elif [ "$snap_state" = "running" ]; then
+					service_state="running"
+					runtime_verified="true"
+				fi
+			fi
+		fi
+	else
+		stop_rc=0
+		"$ZWRT_OLT_INIT" stop >/dev/null 2>&1 || stop_rc=$?
+
+		laser_off_rc=0
+		if [ -x "$ZWRT_OLT_BIN" ]; then
+			laser_off_called="true"
+			"$ZWRT_OLT_BIN" laser-off >/dev/null 2>&1 || laser_off_rc=$?
+		else
+			laser_off_rc=127
+		fi
+
+		still_running="false"
+		if olt_is_running; then
+			still_running="true"
+		fi
+
+		if [ "$stop_rc" -ne 0 ] || [ "$laser_off_rc" -ne 0 ] || [ "$still_running" = "true" ]; then
+			if [ "$still_running" = "true" ]; then
+				err_msg="配置已保存，但下联光口服务仍在运行，停止校验未通过"
+			elif [ "$laser_off_rc" -ne 0 ]; then
+				err_msg="配置已保存，但执行安全关光校验失败，请检查硬件与系统日志"
+			else
+				err_msg="配置已保存，但停止下联光口服务返回异常"
+			fi
+			printf '{"ok":false,"config_saved":true,"enabled":0,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"failed","runtime_verified":false,"error":"%s"}\n' \
+				"$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$(emit_json_escaped_str "$err_msg")"
+			return 0
+		fi
+
+		rm -f "$ZWRT_OLT_STATE_FILE" "$ZWRT_OLT_STATE_FILE.tmp" \
+			"$state_dir/discover.req" "$state_dir/discover.active" "$state_dir/discover.resp" \
+			"$ZWRT_OLT_FAULT_FILE" 2>/dev/null || true
+		service_state="stopped"
+		runtime_verified="true"
+	fi
+
+	printf '{"ok":true,"config_saved":true,"enabled":%s,"mode":"%s","policy_mode":"%s","client_isolate":%s,"sysfs_applied":%s,"laser_off_called":%s,"service_state":"%s","runtime_verified":%s}\n' \
+		"$enabled" "$mode" "$policy_mode" "$iso_val" "$sysfs_applied" "$laser_off_called" "$service_state" "$runtime_verified"
+}
+
+olt_handle_discover() {
+	local input req_mode mode tmpdir rc out err snap_raw snap_state
+
+	input="$(cat)"
+	req_mode=""
+	if [ -n "$input" ]; then
+		if ! is_valid_json_object "$input"; then
+			printf '{"ok":false,"error":"请求数据格式无效"}\n'
+			return 0
+		fi
+		req_mode="$(json_extract_scalar "$input" mode; printf 'x')"
+		req_mode="${req_mode%x}"
+	fi
+
+	if [ -n "$req_mode" ]; then
+		if ! olt_mode_valid "$req_mode"; then
+			printf '{"ok":false,"error":"下联制式不在允许列表中"}\n'
+			return 0
+		fi
+		mode="$req_mode"
+	else
+		mode="$("$UCI_BIN" -q get zwrt-olt.main.mode 2>/dev/null || echo gpon)"
+		olt_mode_valid "$mode" || mode="gpon"
+	fi
+
+	# Single-owner lifecycle guard: strictly reject offline/unready scans without spawning
+	# a second hardware-owning zwrt-olt process.
+	if [ ! -x "$ZWRT_OLT_INIT" ] || ! olt_is_running; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务未运行，拒绝离线扫描，请先开启服务"}\n' "$mode"
+		return 0
+	fi
+	if [ ! -r "$ZWRT_OLT_STATE_FILE" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口服务正在启动中，请稍候就绪后再扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_raw="$(cat "$ZWRT_OLT_STATE_FILE" 2>/dev/null || true)"
+	if [ -z "$snap_raw" ] || ! is_valid_json_object "$snap_raw" 1; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口运行快照未就绪，拒绝离线扫描"}\n' "$mode"
+		return 0
+	fi
+	snap_state="$(olt_snapshot_runtime_state "$snap_raw")"
+	if [ "$snap_state" != "running" ]; then
+		printf '{"ok":false,"mode":"%s","error":"下联光口未处于正常运行态（当前：%s），拒绝扫描"}\n' "$mode" "$snap_state"
+		return 0
+	fi
+
+	if [ ! -x "$ZWRT_OLT_BIN" ]; then
+		printf '{"ok":false,"error":"未检测到下联光口控制程序"}\n'
+		return 0
+	fi
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-olt-disc.XXXXXX 2>/dev/null)" || {
+		printf '{"ok":false,"error":"无法创建临时目录"}\n'
+		return 0
+	}
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	"$ZWRT_OLT_BIN" --mode "$mode" discover --state-file "$ZWRT_OLT_STATE_FILE" </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+	rc=$?
+	out="$(cat "$tmpdir/out" 2>/dev/null || true)"
+	err="$(head -n 1 "$tmpdir/err" 2>/dev/null || true)"
+
+	rm -rf "$tmpdir"
+	trap - EXIT INT TERM
+
+	if [ "$rc" -eq 0 ] && [ -n "$out" ] && is_valid_json_object "$out"; then
+		printf '{"ok":true,"mode":"%s","result":%s}\n' "$mode" "$out"
+	else
+		[ -n "$err" ] || err="${out:-扫描下挂光猫失败}"
+		printf '{"ok":false,"mode":"%s","code":%d,"error":"%s"}\n' \
+			"$mode" "$rc" "$(emit_json_escaped_str "$err")"
+	fi
+}
+
+# ── Native multi-dial (multiple netifd PPPoE interfaces + VLAN subinterfaces) ──
+# The production image ships netifd/pppd/VLAN_8021Q but no mwan3/dmvpn/macvlan.
+# This backend owns only network.mdial1..4, network.md_vlan_* and
+# multidial.line1..4 sections; existing network.wan is preserved and only its
+# auto flag is suspended while multi-dial is enabled.
+
+md_uci_get() {
+	"$UCI_BIN" -q get "$1" 2>/dev/null || true
+}
+
+md_valid_enabled() {
+	case "$1" in 0|1) return 0 ;; *) return 1 ;; esac
+}
+
+md_valid_flag() {
+	case "$1" in 0|1) return 0 ;; *) return 1 ;; esac
+}
+
+md_valid_mode() {
+	case "$1" in failover|balanced) return 0 ;; *) return 1 ;; esac
+}
+
+md_valid_count() {
+	case "$1" in 1|2|3|4) return 0 ;; *) return 1 ;; esac
+}
+
+md_valid_vlan() {
+	case "$1" in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
+	[ "$1" -le 4094 ]
+}
+
+md_valid_priority() {
+	case "$1" in [1-9]|10) return 0 ;; *) return 1 ;; esac
+}
+
+md_valid_mac() {
+	printf '%s\n' "$1" | LC_ALL=C grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'
+}
+
+md_valid_host_uniq() {
+	printf '%s\n' "$1" | LC_ALL=C grep -Eq '^([0-9A-Fa-f]{2}){1,64}$'
+}
+
+md_sn_to_host_uniq() {
+	local sn="$1" body
+	case "$sn" in
+	0x*|0X*)
+		body="${sn#0x}"; body="${body#0X}"
+		printf '%s' "$body"
+		;;
+	*)
+		printf '%s' "$sn" | od -An -tx1 | tr -d ' \n'
+		;;
+	esac
+}
+
+md_valid_ascii() {
+	local value="$1" max="$2"
+	printf '%s\n' "$value" | LC_ALL=C awk -v max="$max" '
+		BEGIN { ok = 0 }
+		NR == 1 && length($0) > 0 && length($0) <= max && $0 ~ /^[ -~]+$/ { ok = 1 }
+		NR > 1 { ok = 0 }
+		END { exit !ok }
+	'
+}
+
+md_valid_text() {
+	local value="$1" clean len
+	[ -n "$value" ] || return 1
+	clean="$(printf '%s' "$value" | LC_ALL=C tr -d '\000-\037\177')" || return 1
+	[ "$clean" = "$value" ] || return 1
+	len="$(printf '%s' "$value" | LC_ALL=C wc -c | tr -d ' ')"
+	[ "$len" -ge 1 ] && [ "$len" -le 96 ]
+}
+
+md_valid_ifname() {
+	case "$1" in ''|.|..) return 1 ;; esac
+	case "$1" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
+	[ "${#1}" -ge 1 ] && [ "${#1}" -le 15 ] || return 1
+	case "$1" in lo|br-*|lan*|fttr*|mini-olt|phy*|wlan*|mdial*|pppoe-*|ppp*) return 1 ;; esac
+	return 0
+}
+
+md_cap_pppoe() {
+	case "${ZWRT_MULTIDIAL_CAP_PPPOE:-auto}" in 1) return 0 ;; 0) return 1 ;; esac
+	[ -x "$MULTIDIAL_PPPD_BIN" ]
+}
+
+md_cap_vlan() {
+	case "${ZWRT_MULTIDIAL_CAP_VLAN:-auto}" in 1) return 0 ;; 0) return 1 ;; esac
+	[ -d /sys/module/8021q ] || [ -e /proc/net/vlan ]
+}
+
+md_cap_mwan3() {
+	case "${ZWRT_MULTIDIAL_CAP_MWAN3:-auto}" in 1) return 0 ;; 0) return 1 ;; esac
+	[ -x /etc/init.d/mwan3 ] || command -v mwan3 >/dev/null 2>&1
+}
+
+md_cap_macvlan() {
+	case "${ZWRT_MULTIDIAL_CAP_MACVLAN:-auto}" in 1) return 0 ;; 0) return 1 ;; esac
+	if [ ! -d /sys/module/macvlan ] && [ ! -e /proc/net/macvlan ]; then
+		command -v modprobe >/dev/null 2>&1 && modprobe -q macvlan 2>/dev/null || true
+	fi
+	[ -d /sys/module/macvlan ] || [ -e /proc/net/macvlan ]
+}
+
+md_cap_reload() {
+	[ -x "$MULTIDIAL_RELOAD_BIN" ] || [ -x /etc/init.d/network ]
+}
+
+md_ensure_config_file() {
+	umask 077
+	if [ "$UCI_BIN" = uci ] && [ ! -f "$MULTIDIAL_CONFIG_FILE" ]; then
+		: > "$MULTIDIAL_CONFIG_FILE" || return 1
+	fi
+	[ ! -f "$MULTIDIAL_CONFIG_FILE" ] || chmod 0600 "$MULTIDIAL_CONFIG_FILE" 2>/dev/null || true
+	return 0
+}
+
+md_set_opt() {
+	"$UCI_BIN" -q set "$1" || return 1
+}
+
+md_set_secret() {
+	local key="$1" value="$2" escaped
+	escaped="$(printf '%s\n' "$value" | sed "s/'/'\\\\''/g")" || return 1
+	printf "set %s='%s'\n" "$key" "$escaped" | "$UCI_BIN" -q batch || return 1
+}
+
+md_fw_wan_zone() {
+	"$UCI_BIN" -q show firewall 2>/dev/null | awk '
+		BEGIN { sq = sprintf("%c", 39) }
+		/^firewall\.[^.=]+\.name=/ {
+			sec = $1
+			sub(/^firewall\./, "", sec)
+			sub(/\.name=.*/, "", sec)
+			val = $0
+			sub(/^[^=]*=/, "", val)
+			gsub("^[ \t]*" sq "|" sq "[ \t]*$", "", val)
+			if (val == "wan")
+				found = sec
+		}
+		END {
+			if (found != "") {
+				print found
+				exit 0
+			}
+			exit 1
+		}
+	'
+}
+
+md_network_device_exists() {
+	local target="$1"
+	"$UCI_BIN" -q show network 2>/dev/null | awk -v target="$target" '
+		BEGIN { sq = sprintf("%c", 39) }
+		/^network\.[^.=]+\.name=/ {
+			val = $0
+			sub(/^[^=]*=/, "", val)
+			gsub("^[ \t]*" sq "|" sq "[ \t]*$", "", val)
+			if (val == target) {
+				found = 1
+				exit 0
+			}
+		}
+		END { exit !found }
+	'
+}
+
+md_network_cleanup() {
+	local i sec
+	for i in 1 2 3 4; do
+		"$UCI_BIN" -q delete "network.mdial$i" 2>/dev/null || true
+	done
+	for sec in $("$UCI_BIN" -q show network 2>/dev/null | awk -F= '
+		/^network\.md_(vlan|mac)_[0-9]+=device$/ {
+			sub(/^network\./, "", $1)
+			print $1
+		}
+	'); do
+		"$UCI_BIN" -q delete "network.$sec" 2>/dev/null || true
+	done
+}
+
+md_fw_cleanup() {
+	local zone="$1" i cur
+	[ -n "$zone" ] || return 0
+	cur=" $("$UCI_BIN" -q get "firewall.$zone.network" 2>/dev/null | tr '\n' ' ') "
+	for i in 1 2 3 4; do
+		case "$cur" in
+		*" mdial$i "*) "$UCI_BIN" -q del_list "firewall.$zone.network=mdial$i" || return 1 ;;
+		esac
+	done
+	return 0
+}
+
+md_fw_add_lines() {
+	local zone="$1" count="$2" i cur
+	cur=" $("$UCI_BIN" -q get "firewall.$zone.network" 2>/dev/null | tr '\n' ' ') "
+	i=1
+	while [ "$i" -le "$count" ]; do
+		case "$cur" in
+		*" mdial$i "*) ;;
+		*) "$UCI_BIN" -q add_list "firewall.$zone.network=mdial$i" || return 1 ;;
+		esac
+		i=$((i + 1))
+	done
+	return 0
+}
+
+md_wan_suspend() {
+	local already="$1" auto_present auto_val
+	[ "$already" = "1" ] && return 0
+	if "$UCI_BIN" -q get network.wan >/dev/null 2>&1; then
+		auto_val="$(md_uci_get network.wan.auto)"
+		if [ -n "$auto_val" ]; then
+			auto_present=1
+		else
+			auto_present=0
+		fi
+		md_set_opt network.wan.auto='0' || return 1
+		md_set_opt multidial.globals.wan_disabled='1' || return 1
+		md_set_opt multidial.globals.wan_auto_present="$auto_present" || return 1
+		if [ "$auto_present" = "1" ]; then
+			md_set_opt multidial.globals.wan_auto_prev="$auto_val" || return 1
+		else
+			"$UCI_BIN" -q delete multidial.globals.wan_auto_prev 2>/dev/null || true
+		fi
+	else
+		md_set_opt multidial.globals.wan_disabled='0' || return 1
+	fi
+	return 0
+}
+
+md_wan_restore() {
+	local already auto_present auto_val
+	already="$(md_uci_get multidial.globals.wan_disabled)"
+	[ "$already" = "1" ] || return 0
+	if "$UCI_BIN" -q get network.wan >/dev/null 2>&1; then
+		auto_present="$(md_uci_get multidial.globals.wan_auto_present)"
+		if [ "$auto_present" = "1" ]; then
+			auto_val="$(md_uci_get multidial.globals.wan_auto_prev)"
+			md_set_opt network.wan.auto="$auto_val" || return 1
+		else
+			"$UCI_BIN" -q delete network.wan.auto 2>/dev/null || true
+		fi
+	fi
+	md_set_opt multidial.globals.wan_disabled='0' || return 1
+	"$UCI_BIN" -q delete multidial.globals.wan_auto_present 2>/dev/null || true
+	"$UCI_BIN" -q delete multidial.globals.wan_auto_prev 2>/dev/null || true
+	return 0
+}
+
+md_reload_services() {
+	if [ -x "$MULTIDIAL_RELOAD_BIN" ]; then
+		"$MULTIDIAL_RELOAD_BIN" >/dev/null 2>&1
+		return $?
+	fi
+	if [ -x /etc/init.d/network ]; then
+		/etc/init.d/network reload >/dev/null 2>&1 || return 1
+	fi
+	if [ -x /etc/init.d/firewall ]; then
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+md_revert_staged() {
+	# Discard only uncommitted UCI deltas created by this request. When a
+	# partial commit already happened, the caller reports that honestly.
+	"$UCI_BIN" -q revert multidial 2>/dev/null || true
+	"$UCI_BIN" -q revert network 2>/dev/null || true
+	"$UCI_BIN" -q revert firewall 2>/dev/null || true
+}
+
+md_read_counter() {
+	local path="$1" val
+	if [ ! -r "$path" ]; then
+		printf 'null'
+		return 0
+	fi
+	val="$(tr -d ' \t\r\n' < "$path" 2>/dev/null || true)"
+	case "$val" in
+	''|*[!0-9]*) printf 'null' ;;
+	*) printf '%s' "$val" ;;
+	esac
+}
+
+md_ip_cmd() {
+	local bin="${ZWRT_MULTIDIAL_IP_BIN:-}"
+	if [ -z "$bin" ]; then
+		if [ -x /sbin/ip ]; then
+			bin=/sbin/ip
+		elif command -v ip >/dev/null 2>&1; then
+			bin="$(command -v ip)"
+		else
+			return 127
+		fi
+	fi
+	"$bin" "$@" 2>/dev/null
+}
+
+md_handle_status() {
+	set +x
+	local enabled mode count base ipv6 cap_pppoe cap_vlan cap_mwan3 cap_macvlan cap_reload
+	local wan_present=false proto device username auto_val vlan_str wan_disabled=false
+	local i first=true name username_i vlan priority iface l3 dev password_set mac loid sn
+	local link_up up state state_text ipv4 default_route rx tx metric
+	local total_rx=0 total_tx=0 up_count=0
+
+	enabled="$(md_uci_get multidial.globals.enabled)"
+	case "$enabled" in 0|1) ;; *) enabled=0 ;; esac
+	mode="$(md_uci_get multidial.globals.mode)"
+	md_valid_mode "$mode" || mode="failover"
+	count="$(md_uci_get multidial.globals.count)"
+	case "$count" in 0|1|2|3|4) ;; *) count=0 ;; esac
+	base="$(md_uci_get multidial.globals.base_ifname)"
+	[ -n "$base" ] || base="pon"
+	ipv6="$(md_uci_get multidial.globals.ipv6)"
+	md_valid_flag "$ipv6" || ipv6=1
+	[ "$(md_uci_get multidial.globals.wan_disabled)" = "1" ] && wan_disabled=true
+	cap_pppoe=false; cap_vlan=false; cap_mwan3=false; cap_macvlan=false; cap_reload=false
+	md_cap_pppoe && cap_pppoe=true
+	md_cap_vlan && cap_vlan=true
+	md_cap_mwan3 && cap_mwan3=true
+	md_cap_macvlan && cap_macvlan=true
+	md_cap_reload && cap_reload=true
+
+	printf '{"ok":true,"available":{"pppoe":%s,"vlan":%s,"mwan3":%s,"macvlan":%s,"reload":%s},' \
+		"$cap_pppoe" "$cap_vlan" "$cap_mwan3" "$cap_macvlan" "$cap_reload"
+	printf '"config":{"enabled":%s,"mode":"%s","count":%s,"base_ifname":"%s","ipv6":%s,"wan_disabled":%s},' \
+		"$enabled" "$mode" "$count" "$(emit_json_escaped_str "$base")" "$ipv6" "$wan_disabled"
+
+	proto=""; device=""; username=""; auto_val=""; wan_present=false
+	if "$UCI_BIN" -q get network.wan >/dev/null 2>&1; then
+		wan_present=true
+		proto="$(md_uci_get network.wan.proto)"
+		device="$(md_uci_get network.wan.device)"
+		[ -n "$device" ] || device="$(md_uci_get network.wan.ifname)"
+		username="$(md_uci_get network.wan.username)"
+		auto_val="$(md_uci_get network.wan.auto)"
+	fi
+	vlan_str="$(printf '%s' "$device" | sed -n 's/.*\.\([0-9][0-9]*\)$/\1/p')"
+	printf '"existing_wan":{"present":%s,"proto":"%s","device":"%s","vlan":"%s","username":"%s","auto":"%s"}' \
+		"$wan_present" "$(emit_json_escaped_str "$proto")" "$(emit_json_escaped_str "$device")" \
+		"$(emit_json_escaped_str "$vlan_str")" "$(emit_json_escaped_str "$username")" "$(emit_json_escaped_str "$auto_val")"
+
+	printf ',"lines":['
+	i=1
+	while [ "$i" -le "$count" ]; do
+		name="$(md_uci_get "multidial.line$i.name")"
+		[ -n "$name" ] || name="宽带 $i"
+		username_i="$(md_uci_get "multidial.line$i.username")"
+		vlan="$(md_uci_get "multidial.line$i.vlan")"
+		md_valid_vlan "${vlan:-0}" || vlan=0
+		[ -n "$vlan" ] || vlan=0
+		priority="$(md_uci_get "multidial.line$i.priority")"
+		md_valid_priority "$priority" || priority="$i"
+		mac="$(md_uci_get "multidial.line$i.mac")"
+		loid="$(md_uci_get "multidial.line$i.loid")"
+		sn="$(md_uci_get "multidial.line$i.sn")"
+		password_set=false
+		case "$(md_uci_get "multidial.line$i.password")" in '') ;; *) password_set=true ;; esac
+		iface="mdial$i"
+		l3="pppoe-$iface"
+		if [ "$vlan" = "0" ]; then dev="$base"; else dev="$base.$vlan"; fi
+		if [ "$mode" = "balanced" ]; then
+			metric=10
+		else
+			metric=$((10 + (priority - 1) * 10))
+		fi
+		link_up=false; up=false; state=disabled; state_text="已停用"; ipv4=""; default_route=false
+		rx=null; tx=null
+		if [ "$enabled" = "1" ] && [ -d "$MULTIDIAL_SYS_NET_ROOT/$l3" ]; then
+			link_up=true
+			rx="$(md_read_counter "$MULTIDIAL_SYS_NET_ROOT/$l3/statistics/rx_bytes")"
+			tx="$(md_read_counter "$MULTIDIAL_SYS_NET_ROOT/$l3/statistics/tx_bytes")"
+			ipv4="$(md_ip_cmd -4 -o addr show dev "$l3" | awk '{ for (n = 1; n <= NF; n++) if ($n == "inet") { print $(n + 1); exit } }')"
+			if [ -n "$ipv4" ] && md_ip_cmd -4 route show default | grep -q "dev $l3"; then
+				default_route=true
+			fi
+		fi
+		if [ "$enabled" = "1" ]; then
+			if [ "$link_up" = true ] && [ -n "$ipv4" ]; then
+				up=true; state=up; state_text="已连接"; up_count=$((up_count + 1))
+			elif [ "$link_up" = true ]; then
+				state=connecting; state_text="拨号中"
+			else
+				state=connecting; state_text="拨号中"
+			fi
+		fi
+		case "$rx" in ''|null) ;; *) total_rx=$((total_rx + rx)) ;; esac
+		case "$tx" in ''|null) ;; *) total_tx=$((total_tx + tx)) ;; esac
+		[ "$first" = true ] || printf ','
+		first=false
+		printf '{"id":%s,"name":"%s","interface":"%s","device":"%s","l3_device":"%s","username":"%s","password_set":%s,"vlan":%s,"priority":%s,"mac":"%s","loid":"%s","sn":"%s","metric":%s,"enabled":%s,"link_up":%s,"up":%s,"state":"%s","state_text":"%s","ipv4":"%s","default_route":%s,"rx_bytes":%s,"tx_bytes":%s}' \
+			"$i" "$(emit_json_escaped_str "$name")" "$iface" "$(emit_json_escaped_str "$dev")" "$l3" \
+			"$(emit_json_escaped_str "$username_i")" "$password_set" "$vlan" "$priority" \
+			"$(emit_json_escaped_str "$mac")" "$(emit_json_escaped_str "$loid")" "$(emit_json_escaped_str "$sn")" \
+			"$metric" \
+			"$([ "$enabled" = "1" ] && printf true || printf false)" "$link_up" "$up" "$state" "$state_text" \
+			"$(emit_json_escaped_str "$ipv4")" "$default_route" "$rx" "$tx"
+		i=$((i + 1))
+	done
+	printf '],"summary":{"configured":%s,"up":%s,"total_rx_bytes":%s,"total_tx_bytes":%s}}\n' \
+		"$count" "$up_count" "$total_rx" "$total_tx"
+}
+
+md_fail_json() {
+	printf '{"ok":false,"config_saved":false,"error":"%s"}\n' "$(emit_json_escaped_str "$1")"
+}
+
+md_handle_apply() {
+	set +x
+	local input enabled mode count base ipv6 zone tmpdir raw_name raw_username raw_password raw_vlan raw_priority
+	local raw_mac raw_loid raw_sn
+	local name username password vlan priority device escaped mac loid sn host_uniq ppp_device
+	local already i failed=0 err_msg="" service_reloaded=false
+	local existing_devices="" line_ipv6=0 metric=0 resp_count=0 wan_disabled_out=false need_macvlan=0
+
+	input="$(cat)"
+	if [ -z "$input" ] || ! is_valid_json_object "$input"; then
+		md_fail_json '请求数据格式无效'
+		return 0
+	fi
+
+	enabled="$(json_extract_scalar "$input" enabled 2>/dev/null || true)"
+	if ! mode="$(json_extract_scalar "$input" mode string 2>/dev/null)"; then
+		md_fail_json '多拨模式字段格式无效'
+		return 0
+	fi
+	mode="${mode#+}"
+	count="$(json_extract_scalar "$input" count 2>/dev/null || true)"
+	if ! base="$(json_extract_scalar "$input" base_ifname string 2>/dev/null)"; then
+		md_fail_json '承载接口字段格式无效'
+		return 0
+	fi
+	base="${base#+}"
+	ipv6="$(json_extract_scalar "$input" ipv6 2>/dev/null || true)"
+	[ -n "$mode" ] || mode="failover"
+	[ -n "$base" ] || base="pon"
+	[ -n "$ipv6" ] || ipv6="1"
+
+	if ! md_valid_enabled "$enabled"; then
+		md_fail_json '启用开关无效，仅允许 0 或 1'
+		return 0
+	fi
+	if ! md_valid_mode "$mode"; then
+		md_fail_json '多拨模式无效，仅支持主备容灾或并发多拨'
+		return 0
+	fi
+	if ! md_valid_flag "$ipv6"; then
+		md_fail_json 'IPv6 开关无效'
+		return 0
+	fi
+	if ! md_valid_ifname "$base"; then
+		md_fail_json '承载接口名无效（默认 pon，仅允许字母、数字、_、.、-，且不能使用 LAN/网桥/隧道接口）'
+		return 0
+	fi
+
+	zone="$(md_fw_wan_zone 2>/dev/null || true)"
+	if [ "$enabled" = "1" ] && [ -z "$zone" ]; then
+		md_fail_json '未找到防火墙 wan 区域，无法为多拨线路配置 NAT 与转发'
+		return 0
+	fi
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-multidial.XXXXXX 2>/dev/null || true)"
+	if [ -z "$tmpdir" ] || [ ! -d "$tmpdir" ]; then
+		md_fail_json '无法创建临时目录'
+		return 0
+	fi
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	if [ "$enabled" = "1" ]; then
+		if ! md_valid_count "$count"; then
+			rm -rf "$tmpdir"; trap - EXIT INT TERM
+			md_fail_json '拨号路数仅支持 1 至 4 路'
+			return 0
+		fi
+		if ! md_cap_pppoe; then
+			rm -rf "$tmpdir"; trap - EXIT INT TERM
+			md_fail_json '系统缺少 PPPoE 拨号组件（pppd），无法启用多拨'
+			return 0
+		fi
+		i=1
+		while [ "$i" -le "$count" ]; do
+			raw_name="$(json_extract_scalar "$input" "line${i}_name" 2>/dev/null || true)"
+			if ! raw_username="$(json_extract_scalar "$input" "line${i}_username" string 2>/dev/null)"; then failed=1; fi
+			if ! raw_password="$(json_extract_scalar "$input" "line${i}_password" string 2>/dev/null)"; then failed=1; fi
+			raw_username="${raw_username#+}"
+			raw_password="${raw_password#+}"
+			raw_vlan="$(json_extract_scalar "$input" "line${i}_vlan" 2>/dev/null || true)"
+			raw_priority="$(json_extract_scalar "$input" "line${i}_priority" 2>/dev/null || true)"
+			raw_mac="$(json_extract_scalar "$input" "line${i}_mac" string 2>/dev/null || true)"
+			raw_loid="$(json_extract_scalar "$input" "line${i}_loid" string 2>/dev/null || true)"
+			raw_sn="$(json_extract_scalar "$input" "line${i}_sn" string 2>/dev/null || true)"
+			name="$(printf '%s' "$raw_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+			[ -n "$name" ] || name="宽带 $i"
+			[ -n "$raw_vlan" ] || raw_vlan=0
+			[ -n "$raw_priority" ] || raw_priority="$i"
+			raw_mac="${raw_mac#+}"; raw_loid="${raw_loid#+}"; raw_sn="${raw_sn#+}"
+			raw_mac="$(printf '%s' "$raw_mac" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+			raw_loid="$(printf '%s' "$raw_loid" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+			raw_sn="$(printf '%s' "$raw_sn" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+			if [ "$failed" = 1 ]; then
+				err_msg="第 $i 路字段格式无效（账号、密码、VLAN 必须为文本）"
+				break
+			fi
+			if ! md_valid_text "$name"; then
+				err_msg="第 $i 路线路名称过长或包含控制字符"
+				break
+			fi
+			if ! md_valid_ascii "$raw_username" 64; then
+				err_msg="第 $i 路 PPPoE 账号必须为 1 至 64 个可打印 ASCII 字符"
+				break
+			fi
+			if [ -n "$raw_password" ]; then
+				if ! md_valid_ascii "$raw_password" 64; then
+					err_msg="第 $i 路 PPPoE 密码必须为 1 至 64 个可打印 ASCII 字符"
+					break
+				fi
+				printf '%s' "$raw_password" > "$tmpdir/password"
+			else
+				# An empty password field preserves the stored secret for an existing line.
+				"$UCI_BIN" -q get "multidial.line$i.password" 2>/dev/null > "$tmpdir/password" || true
+				if [ ! -s "$tmpdir/password" ]; then
+					err_msg="第 $i 路缺少 PPPoE 密码"
+					break
+				fi
+				# Strip the trailing newline emitted by uci get.
+				if ! tr -d '\r\n' < "$tmpdir/password" > "$tmpdir/password.clean" ||
+				   ! mv "$tmpdir/password.clean" "$tmpdir/password"; then
+					failed=1
+					err_msg="第 $i 路读取已保存密码失败，请重新填写"
+					break
+				fi
+				raw_password="$(cat "$tmpdir/password")"
+				if ! md_valid_ascii "$raw_password" 64; then
+					err_msg="第 $i 路已保存密码格式异常，请重新填写"
+					break
+				fi
+			fi
+			if ! md_valid_vlan "$raw_vlan"; then
+				err_msg="第 $i 路 VLAN 无效，仅支持 0（直连）或 1 至 4094"
+				break
+			fi
+			if [ "$raw_vlan" != "0" ] && ! md_cap_vlan; then
+				err_msg="当前内核未启用 802.1Q VLAN，无法为第 $i 路创建 VLAN 子接口；可将 VLAN 设为 0 后重试"
+				break
+			fi
+			if ! md_valid_priority "$raw_priority"; then
+				err_msg="第 $i 路优先级无效，仅支持 1 至 10"
+				break
+			fi
+			if [ -n "$raw_mac" ] && ! md_valid_mac "$raw_mac"; then
+				err_msg="第 $i 路 MAC 地址格式无效，应为 aa:bb:cc:dd:ee:ff"
+				break
+			fi
+			if [ -n "$raw_mac" ]; then
+				if ! md_cap_macvlan; then
+					err_msg="当前内核未启用 macvlan，无法为第 $i 路创建独立 MAC 接口"
+					break
+				fi
+				need_macvlan=1
+			fi
+			if [ -n "$raw_loid" ] && ! md_valid_ascii "$raw_loid" 64; then
+				err_msg="第 $i 路 LOID 必须为 1 至 64 个可打印 ASCII 字符"
+				break
+			fi
+			host_uniq=""
+			if [ -n "$raw_sn" ]; then
+				if ! md_valid_ascii "$raw_sn" 64; then
+					err_msg="第 $i 路 SN 必须为 1 至 64 个可打印 ASCII 字符"
+					break
+				fi
+				host_uniq="$(md_sn_to_host_uniq "$raw_sn")"
+				if ! md_valid_host_uniq "$host_uniq"; then
+					err_msg="第 $i 路 SN 转 Host-Uniq 失败（需为普通文本或 0x 开头的偶数位十六进制）"
+					break
+				fi
+			fi
+			if [ "$raw_vlan" = "0" ]; then
+				device="$base"
+			else
+				device="$base.$raw_vlan"
+			fi
+			if [ "${#device}" -gt 15 ]; then
+				err_msg="第 $i 路绑定设备名 $device 超过 15 个字符"
+				break
+			fi
+			printf '%s' "$name" > "$tmpdir/l$i.name"
+			printf '%s' "$raw_username" > "$tmpdir/l$i.username"
+			printf '%s' "$raw_password" > "$tmpdir/l$i.password"
+			printf '%s' "$raw_vlan" > "$tmpdir/l$i.vlan"
+			printf '%s' "$raw_priority" > "$tmpdir/l$i.priority"
+			printf '%s' "$raw_mac" > "$tmpdir/l$i.mac"
+			printf '%s' "$raw_loid" > "$tmpdir/l$i.loid"
+			printf '%s' "$raw_sn" > "$tmpdir/l$i.sn"
+			printf '%s' "$host_uniq" > "$tmpdir/l$i.host_uniq"
+			printf '%s' "$device" > "$tmpdir/l$i.device"
+			i=$((i + 1))
+		done
+		if [ -n "$err_msg" ] || [ "$failed" = 1 ]; then
+			[ -n "$err_msg" ] || err_msg='线路字段校验失败'
+			rm -rf "$tmpdir"; trap - EXIT INT TERM
+			md_fail_json "$err_msg"
+			return 0
+		fi
+	fi
+
+	md_ensure_config_file || {
+		rm -rf "$tmpdir"; trap - EXIT INT TERM
+		md_fail_json '无法创建多拨配置文件'
+		return 0
+	}
+
+	already="$(md_uci_get multidial.globals.wan_disabled)"
+	if [ "$enabled" = "1" ]; then
+		# Prepare the WAN suspension record; network.wan itself is not removed.
+		if ! md_wan_suspend "$already"; then
+			md_revert_staged
+			rm -rf "$tmpdir"; trap - EXIT INT TERM
+			md_fail_json '无法保存现有 WAN 的恢复信息'
+			return 0
+		fi
+	else
+		md_wan_restore || {
+			md_revert_staged
+			rm -rf "$tmpdir"; trap - EXIT INT TERM
+			md_fail_json '无法恢复现有 WAN 配置'
+			return 0
+		}
+	fi
+
+	md_network_cleanup
+	md_fw_cleanup "$zone" || {
+		md_revert_staged
+		rm -rf "$tmpdir"; trap - EXIT INT TERM
+		md_fail_json '无法清理旧的多拨防火墙规则'
+		return 0
+	}
+
+	if [ "$enabled" = "1" ]; then
+		md_set_opt multidial.globals.enabled='1' || failed=1
+		md_set_opt multidial.globals.mode="$mode" || failed=1
+		md_set_opt multidial.globals.count="$count" || failed=1
+		md_set_opt multidial.globals.base_ifname="$base" || failed=1
+		md_set_opt multidial.globals.ipv6="$ipv6" || failed=1
+		for i in 1 2 3 4; do
+			"$UCI_BIN" -q delete "multidial.line$i" 2>/dev/null || true
+		done
+		i=1
+		while [ "$i" -le "$count" ] && [ "$failed" = 0 ]; do
+			name="$(cat "$tmpdir/l$i.name")"
+			username="$(cat "$tmpdir/l$i.username")"
+			password="$(cat "$tmpdir/l$i.password")"
+			vlan="$(cat "$tmpdir/l$i.vlan")"
+			priority="$(cat "$tmpdir/l$i.priority")"
+			device="$(cat "$tmpdir/l$i.device")"
+			mac="$(cat "$tmpdir/l$i.mac")"
+			loid="$(cat "$tmpdir/l$i.loid")"
+			sn="$(cat "$tmpdir/l$i.sn")"
+			host_uniq="$(cat "$tmpdir/l$i.host_uniq")"
+			ppp_device="$device"
+			[ -z "$mac" ] || ppp_device="mdmac$i"
+			md_set_opt "multidial.line$i=line" || failed=1
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.name=$name" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.username=$username" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.vlan=$vlan" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.priority=$priority" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.mac=$mac" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.loid=$loid" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_opt "multidial.line$i.sn=$sn" || failed=1; }
+			[ "$failed" = 0 ] && { md_set_secret "multidial.line$i.password" "$password" || failed=1; }
+			if [ "$failed" = 0 ]; then
+				md_set_opt "network.mdial$i=interface" || failed=1
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.proto=pppoe" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.device=$ppp_device" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.auto=1" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.username=$username" || failed=1; }
+				[ "$failed" = 0 ] && [ -n "$loid" ] && { md_set_opt "network.mdial$i.service=$loid" || failed=1; }
+				[ "$failed" = 0 ] && [ -n "$host_uniq" ] && { md_set_opt "network.mdial$i.host_uniq=$host_uniq" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.keepalive=3 10" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.persist=1" || failed=1; }
+				if [ "$mode" = "balanced" ]; then
+					metric=10
+				else
+					metric=$((10 + (priority - 1) * 10))
+				fi
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.metric=$metric" || failed=1; }
+				line_ipv6=0
+				[ "$i" = "1" ] && [ "$ipv6" = "1" ] && line_ipv6=1
+				[ "$failed" = 0 ] && { md_set_opt "network.mdial$i.ipv6=$line_ipv6" || failed=1; }
+				[ "$failed" = 0 ] && { md_set_secret "network.mdial$i.password" "$password" || failed=1; }
+			fi
+			i=$((i + 1))
+		done
+		# VLAN device sections are created once per unique VLAN unless an existing device already has that name.
+		i=1
+		while [ "$i" -le "$count" ] && [ "$failed" = 0 ]; do
+			vlan="$(cat "$tmpdir/l$i.vlan")"
+			device="$(cat "$tmpdir/l$i.device")"
+			if [ "$vlan" != "0" ] && ! md_network_device_exists "$device"; then
+				# Avoid duplicating a managed device if a previous line already queued it.
+				if ! printf '%s\n' "$existing_devices" | grep -qx "$vlan"; then
+					md_set_opt "network.md_vlan_$vlan=device" || { failed=1; break; }
+					md_set_opt "network.md_vlan_$vlan.name=$device" || { failed=1; break; }
+					md_set_opt "network.md_vlan_$vlan.type=8021q" || { failed=1; break; }
+					md_set_opt "network.md_vlan_$vlan.ifname=$base" || { failed=1; break; }
+					md_set_opt "network.md_vlan_$vlan.vid=$vlan" || { failed=1; break; }
+					existing_devices="${existing_devices}${existing_devices:+
+}$vlan"
+				fi
+			fi
+			mac="$(cat "$tmpdir/l$i.mac")"
+			if [ -n "$mac" ]; then
+				md_set_opt "network.md_mac_$i=device" || { failed=1; break; }
+				md_set_opt "network.md_mac_$i.name=mdmac$i" || { failed=1; break; }
+				md_set_opt "network.md_mac_$i.type=macvlan" || { failed=1; break; }
+				md_set_opt "network.md_mac_$i.ifname=$device" || { failed=1; break; }
+				md_set_opt "network.md_mac_$i.macaddr=$mac" || { failed=1; break; }
+			fi
+			i=$((i + 1))
+		done
+		[ "$failed" = 0 ] && { md_fw_add_lines "$zone" "$count" || failed=1; }
+	else
+		md_set_opt multidial.globals.enabled='0' || failed=1
+	fi
+
+	if [ "$failed" = 0 ]; then
+		"$UCI_BIN" -q commit multidial || failed=1
+		"$UCI_BIN" -q commit network || failed=1
+		"$UCI_BIN" -q commit firewall || failed=1
+	fi
+	if [ "$failed" = 0 ]; then
+		if md_reload_services; then
+			service_reloaded=true
+		else
+			err_msg='多拨配置已保存，但网络服务重载失败，请稍后刷新状态或重启网络服务'
+		fi
+	fi
+	rm -rf "$tmpdir"; trap - EXIT INT TERM
+
+	if [ "$failed" = 1 ]; then
+		md_revert_staged
+		md_fail_json '保存多拨配置失败，已尝试撤销未提交更改；部分配置可能已写入，请刷新状态核对 UCI 配置和系统日志'
+		return 0
+	fi
+	if [ -n "$err_msg" ]; then
+		printf '{"ok":false,"config_saved":true,"service_reloaded":false,"error":"%s"}\n' "$(emit_json_escaped_str "$err_msg")"
+		return 0
+	fi
+	if [ "$enabled" = "1" ]; then
+		resp_count="$count"
+	else
+		resp_count="$(md_uci_get multidial.globals.count)"
+		case "$resp_count" in ''|*[!0-9]*) resp_count=0 ;; esac
+	fi
+	[ "$(md_uci_get multidial.globals.wan_disabled)" = "1" ] && wan_disabled_out=true
+	printf '{"ok":true,"config_saved":true,"enabled":%s,"mode":"%s","count":%s,"wan_disabled":%s,"service_reloaded":%s}\n' \
+		"$enabled" "$mode" "$resp_count" "$wan_disabled_out" "$service_reloaded"
+}
+
+run_mgr() {
+	local subcmd="$1"
+	local use_stdin="${2:-0}"
+	local payload="${3:-}"
+	local tmpdir rc
+
+	umask 077
+	tmpdir="$(mktemp -d /tmp/zte-pon-rpc.XXXXXX 2>/dev/null)" || {
+		printf '{"code":1,"stdout":"","stderr":"failed to allocate temp dir"}\n'
+		return 0
+	}
+	trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+	if [ "$use_stdin" = "1" ]; then
+		printf '%s\n' "$payload" | "$MGR" "$subcmd" --stdin >"$tmpdir/out" 2>"$tmpdir/err"
+		rc=$?
+	else
+		"$MGR" "$subcmd" </dev/null >"$tmpdir/out" 2>"$tmpdir/err"
+		rc=$?
+	fi
+
+	printf '{"code":%d,"stdout":"' "$rc"
+	emit_json_escaped_file "$tmpdir/out"
+	printf '","stderr":"'
+	emit_json_escaped_file "$tmpdir/err"
+	printf '"}\n'
+
+	rm -rf "$tmpdir"
+	trap - EXIT INT TERM
+}
+
+run_bind_cmd() {
+	local subcmd="$1"
+	local input payload=""
+
+	input="$(cat)"
+	if [ -n "$input" ] && command -v jsonfilter >/dev/null 2>&1; then
+		payload="$(printf '%s' "$input" | jsonfilter -e '@.payload' 2>/dev/null || true)"
+	fi
+	run_mgr "$subcmd" 1 "$payload"
+}
+
+case "$1" in
+list)
+	cat <<'EOF'
+{
+	"status_json": {},
+	"bind_context": {},
+	"l2br_json": {},
+	"l2br": {},
+	"status": {},
+	"events": {},
+	"hw_regs": {},
+	"capture_omci": {},
+	"capture_omci_json": {},
+	"apply": {},
+	"reinit": {},
+	"register": {},
+	"stop": {},
+	"calibrate": {},
+	"backup_param": {},
+	"backup_calib": {},
+	"collect_debug": {},
+	"bind_wan": { "payload": "string" },
+	"bind_iptv": { "payload": "string" },
+	"bind_bridge": { "payload": "string" },
+	"unbind_bridge": { "payload": "string" },
+	"cleanup_download": { "path": "string" },
+	"olt_overview": {},
+	"olt_apply": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
+	"olt_set": { "enabled": 0, "mode": "string", "policy_mode": "string", "auth_mode": "string", "auth_me": "string", "auth_profile": "string", "loid": "string", "loid_password": "string", "clear_loid_password": 0 },
+	"olt_discover": { "mode": "string" },
+	"multidial_status": {},
+	"multidial_apply": {
+		"enabled": 0, "mode": "string", "count": 0, "base_ifname": "string", "ipv6": 0,
+		"line1_name": "string", "line1_username": "string", "line1_password": "string", "line1_vlan": "string", "line1_priority": 0, "line1_mac": "string", "line1_loid": "string", "line1_sn": "string",
+		"line2_name": "string", "line2_username": "string", "line2_password": "string", "line2_vlan": "string", "line2_priority": 0, "line2_mac": "string", "line2_loid": "string", "line2_sn": "string",
+		"line3_name": "string", "line3_username": "string", "line3_password": "string", "line3_vlan": "string", "line3_priority": 0, "line3_mac": "string", "line3_loid": "string", "line3_sn": "string",
+		"line4_name": "string", "line4_username": "string", "line4_password": "string", "line4_vlan": "string", "line4_priority": 0, "line4_mac": "string", "line4_loid": "string", "line4_sn": "string"
+	}
+}
+EOF
+	;;
+call)
+	case "$2" in
+	status_json)       run_mgr status-json ;;
+	bind_context)      run_mgr bind-context ;;
+	l2br_json)         run_mgr l2br-json ;;
+	l2br)              run_mgr l2br ;;
+	status)            run_mgr status ;;
+	events)            run_mgr events ;;
+	hw_regs)           run_mgr hw-regs ;;
+	capture_omci)      run_mgr capture-omci ;;
+	capture_omci_json) run_mgr capture-omci-json ;;
+	apply)             run_mgr apply ;;
+	reinit)            run_mgr reinit ;;
+	register)          run_mgr register ;;
+	stop)              run_mgr stop ;;
+	calibrate)         run_mgr calibrate ;;
+	backup_param)      run_mgr backup-param ;;
+	backup_calib)      run_mgr backup-calib ;;
+	collect_debug)     run_mgr collect-debug ;;
+	bind_wan)          run_bind_cmd bind-wan ;;
+	bind_iptv)         run_bind_cmd bind-iptv ;;
+	bind_bridge)       run_bind_cmd bind-bridge ;;
+	unbind_bridge)     run_bind_cmd unbind-bridge ;;
+	olt_overview)      olt_handle_overview ;;
+	olt_apply|olt_set) olt_handle_apply ;;
+	olt_discover)      olt_handle_discover ;;
+	multidial_status)  md_handle_status ;;
+	multidial_apply)   md_handle_apply ;;
+	cleanup_download)
+		input="$(cat)"
+		path=""
+		if [ -n "$input" ] && command -v jsonfilter >/dev/null 2>&1; then
+			path="$(printf '%s' "$input" | jsonfilter -e '@.path' 2>/dev/null || true)"
+		fi
+		case "$path" in
+		/tmp/zte-pon-debug.tar.gz|/tmp/zte-pon-mtd-param.bin|/tmp/zte-pon-mtd-calib.bin)
+			rm -f "$path" 2>/dev/null || true
+			printf '{"ok":true}\n'
+			;;
+		*)
+			printf '{"ok":false,"error":"%s"}\n' "$(emit_json_escaped_str "path not allowed")"
+			;;
+		esac
+		;;
+	*)
+		printf '{"code":1,"stdout":"","stderr":"unknown method"}\n'
+		;;
+	esac
+	;;
+esac

@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// FerroOS 4.0 Clean UI Kit & Shared Formatting Helpers (zero external dependencies).
+
+import { renderForgeCheckSvg, renderNavIconSvg } from './icons.js';
+import { h, clearEl } from './dom.js';
+
+export { h, clearEl };
+
+export function renderField(label, control, hint) {
+  return h('div', { class: 'field' }, h('label', null, label), control, hint ? h('small', { class: 'hint' }, hint) : null);
+}
+
+export function renderSelect(options, current, attrs, extraLabel) {
+  const value = String(current ?? '');
+  const sel = h('select', { class: 'select', ...attrs });
+  for (const [key, label] of options) {
+    sel.appendChild(h('option', { value: String(key), selected: String(key) === value }, label));
+  }
+  if (value && extraLabel && !options.some(([key]) => String(key) === value)) {
+    sel.appendChild(h('option', { value, selected: true }, extraLabel(value)));
+  }
+  if (current != null) sel.value = value;
+  return sel;
+}
+
+export function renderSwitchRow(title, description, control, tag = 'label') {
+  return h(tag, { class: 'switch-row' },
+    h('div', null, h('div', { class: 'switch-title' }, title), description ? h('div', { class: 'hint' }, description) : null),
+    control);
+}
+
+export function renderButton(label, cls, onClick, attrs) {
+  return h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', onClick, ...attrs }, label);
+}
+
+export function renderModalActions(ctx, ...actions) {
+  return h('div', { class: 'row' }, renderButton('取消', '', () => ctx.store.closeModal()), ...actions);
+}
+
+export function renderPasswordToggle(input, cls = 'icon-btn', onToggle) {
+  const button = h('button', { type: 'button', class: cls, disabled: input.disabled, onClick: () => {
+    input.type = input.type === 'text' ? 'password' : 'text';
+    sync();
+    onToggle?.(input.type === 'text');
+  } });
+  function sync() {
+    const visible = input.type === 'text';
+    button.title = visible ? '隐藏密码' : '显示密码';
+    button.setAttribute('aria-label', button.title);
+    clearEl(button);
+    button.appendChild(renderNavIconSvg(visible ? 'eyeOff' : 'eye'));
+    if (cls === 'btn btn-sm') button.appendChild(document.createTextNode(visible ? '隐藏' : '显示'));
+  }
+  sync();
+  return button;
+}
+
+export function renderForgeField({ icon, type = 'text', value = '', isValid, onVal, visible, onToggle, ...attrs }) {
+  const ck = renderForgeCheckSvg(isValid(value));
+  const sync = () => ck.setAttribute('class', `forge-check${isValid(input.value) ? ' is-valid' : ''}`);
+  const input = h('input', {
+    type: visible ? 'text' : type, ...attrs,
+    onInput: () => { sync(); onVal?.(input.value); },
+  });
+  // Keep secrets out of attributes, including on a wizard step repaint.
+  input.value = value;
+  const eye = type === 'password' ? renderPasswordToggle(input, 'forge-eye-btn', onToggle) : null;
+  return { input, sync, shell: h('div', { class: 'forge-input-shell' }, renderNavIconSvg(icon), input, eye, ck) };
+}
+
+// Clipboard actions also work over a local non-secure management connection.
+export async function copyText(ctx, text, message = '已复制到剪贴板') {
+  const value = String(text || '');
+  if (!value.trim()) return ctx.store.toast('当前没有可复制的内容', 'warn');
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(value);
+    ok = true;
+  } catch {
+    const area = h('textarea', { readonly: true, style: { position: 'fixed', left: '-9999px' } });
+    area.value = value;
+    document.body.appendChild(area);
+    try { area.select(); ok = document.execCommand('copy'); } catch {} finally { area.remove(); }
+  }
+  ctx.store.toast(ok ? message : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+}
+
+export function fmtTimestamp(sec, seconds = true) {
+  const d = new Date(Number(sec) * 1000);
+  if (!+sec || Number.isNaN(d.getTime())) return '--';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${d.toTimeString().slice(0, seconds ? 8 : 5)}`;
+}
+
+export const exportStamp = () => fmtTimestamp(Date.now() / 1000).replace(/[-:]/g, '').replace(' ', '-');
+
+export function downloadBlob(blob, filename) {
+  if (typeof globalThis.URL?.createObjectURL !== 'function') return false;
+  const href = URL.createObjectURL(blob);
+  const a = h('a', { href, download: filename, hidden: true });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(href); }, 1500);
+  return true;
+}
+
+export function fmtBytes(bytes) {
+  if (bytes === null || bytes === undefined || Number.isNaN(Number(bytes))) return '--';
+  const n = Number(bytes);
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function fmtBitRate(bitPerSec) {
+  if (bitPerSec === null || bitPerSec === undefined || Number.isNaN(Number(bitPerSec))) return '--';
+  const n = Number(bitPerSec);
+  if (n < 0) return `${Math.round(n)} bps`;
+  const { val, unit } = fmtSpeedPair(n);
+  return `${val} ${unit}`;
+}
+
+// Input MUST be bits per second (matching ubus zte.pon.home wan.rx_bps/tx_bps and traffic_history).
+export function fmtSpeedPair(bitsPerSec) {
+  const bps = Math.max(0, Number(bitsPerSec || 0));
+  if (bps < 1000) return { val: String(Math.round(bps)), unit: 'bps' };
+  if (bps < 1_000_000) return { val: (bps / 1000).toFixed(1), unit: 'Kbps' };
+  if (bps < 1_000_000_000) return { val: (bps / 1_000_000).toFixed(2), unit: 'Mbps' };
+  return { val: (bps / 1_000_000_000).toFixed(2), unit: 'Gbps' };
+}
+
+export function fmtDuration(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '--';
+  const s = Math.max(0, Math.floor(Number(sec)));
+  const d = Math.floor(s / 86400);
+  const hr = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (d > 0) return `${d} 天 ${hr} 小时`;
+  if (hr > 0) return `${hr} 小时 ${m} 分`;
+  if (m > 0) return `${m} 分 ${rem} 秒`;
+  return `${rem} 秒`;
+}
+
+export function fmtHwOffloadRatio(hwFlows, totalFlows) {
+  const hw = Number(hwFlows || 0);
+  const total = Number(totalFlows || 0);
+  if (hw <= 0) {
+    return { text: '0 (未命中硬解)', tone: total > 0 ? 'warn' : 'muted', pct: 0 };
+  }
+  if (total <= 0) {
+    return { text: `${hw} 条流`, tone: 'info', pct: null };
+  }
+  const pct = Math.min(100, Math.round((hw / total) * 100));
+  return { text: `${pct}% (${hw}/${total})`, tone: pct >= 70 ? 'ok' : 'warn', pct };
+}
+
+const STATUS_META = {
+  Error: { label: '异常', tone: 'danger' },
+  Failed: { label: '失败', tone: 'danger' },
+  RollbackRequired: { label: '需恢复', tone: 'danger' },
+  Unsupported: { label: '不支持', tone: 'muted' },
+  Degraded: { label: '需注意', tone: 'warn' },
+  Stale: { label: '已过期', tone: 'warn' },
+  Pending: { label: '待确认', tone: 'info' },
+  Replay: { label: '回放', tone: 'info' },
+  Verified: { label: '正常', tone: 'ok' },
+  Direct: { label: '正常', tone: 'ok' },
+  Ok: { label: '正常', tone: 'ok' },
+  Unknown: { label: '待检测', tone: 'muted' },
+};
+
+export function renderReceiptBadge(receipt) {
+  if (!receipt || typeof receipt !== 'object') {
+    return h('span', { class: 'badge badge-muted' }, '正常');
+  }
+  const top = receipt.top_status || receipt.top_level_status || 'Ok';
+  const meta = STATUS_META[top] || { label: '正常', tone: 'info' };
+  return h('span', { class: `badge badge-${meta.tone}` }, meta.label);
+}
+
+export function renderBadge(tone, text) {
+  return h('span', { class: `badge badge-${tone || 'muted'}` }, text);
+}
+
+export function renderSectionHeader(title, subtitle, rightSlot) {
+  return h(
+    'div',
+    { class: 'section-header' },
+    h('div', null, h('h2', { class: 'section-title' }, title), subtitle ? h('p', { class: 'section-sub' }, subtitle) : null),
+    rightSlot ? h('div', { class: 'section-actions' }, rightSlot) : null
+  );
+}
+
+export function renderCard(title, body, footer, extraClass = '') {
+  return h(
+    'section',
+    { class: `card ${extraClass}`.trim() },
+    title ? h('header', { class: 'card-head' }, typeof title === 'string' ? h('h3', null, title) : title) : null,
+    h('div', { class: 'card-body' }, body),
+    footer ? h('footer', { class: 'card-foot' }, footer) : null
+  );
+}
+
+export function renderStatTile(label, value, sub, tone = 'neutral') {
+  return h(
+    'div',
+    { class: `stat-tile stat-${tone}` },
+    h('div', { class: 'stat-label' }, label),
+    h('div', { class: 'stat-value mono' }, value),
+    sub ? h('div', { class: 'stat-sub' }, sub) : null
+  );
+}
+
+export function renderAlert(tone, title, body) {
+  return h(
+    'div',
+    { class: `alert alert-${tone}` },
+    h('strong', { class: 'alert-title' }, title),
+    body ? h('div', { class: 'alert-body' }, body) : null
+  );
+}
+
+export function renderDataTable(columns, rows, emptyText = '暂无记录') {
+  if (!rows || rows.length === 0) {
+    return h('div', { class: 'empty-box' }, emptyText);
+  }
+  return h(
+    'div',
+    { class: 'table-wrap' },
+    h(
+      'table',
+      { class: 'data-table' },
+      h('thead', null, h('tr', null, ...columns.map((c) => h('th', { class: c.align ? `ta-${c.align}` : null }, c.label)))),
+      h(
+        'tbody',
+        null,
+        ...rows.map((row) =>
+          h(
+            'tr',
+            null,
+            ...columns.map((c) =>
+              h(
+                'td',
+                { class: c.mono ? 'mono' : c.align ? `ta-${c.align}` : null },
+                typeof c.render === 'function' ? c.render(row) : row[c.key] ?? '--'
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+export function renderTabs(items, activeId, onChange) {
+  return h(
+    'div',
+    { class: 'subtabs', role: 'tablist' },
+    ...items.map((it) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          class: `subtab ${it.id === activeId ? 'active' : ''}`,
+          'aria-selected': it.id === activeId ? 'true' : 'false',
+          onClick: () => onChange(it.id),
+        },
+        it.label
+      )
+    )
+  );
+}
+
+export function renderSignalBars(dbm) {
+  if (dbm === null || dbm === undefined || Number.isNaN(Number(dbm))) {
+    return h('span', { class: 'mono', style: { color: 'var(--muted)' } }, '--');
+  }
+  const n = Number(dbm);
+  const level = n >= -55 ? 4 : n >= -66 ? 3 : n >= -76 ? 2 : 1;
+  const cls = level >= 3 ? '' : level === 2 ? 'is-mid' : 'is-weak';
+  return h(
+    'span',
+    { class: 'sig-wrap' },
+    h(
+      'span',
+      { class: `sig-bars ${cls}`.trim() },
+      ...[4, 7, 10, 13].map((ht, i) => h('i', { class: i < level ? 'on' : '', style: { height: `${ht}px` } }))
+    ),
+    h('span', { class: 'mono', style: { fontSize: '12.5px' } }, `${n} dBm`)
+  );
+}
+
+const PON_MODES = {
+  '10gepon_sym': ['10G-EPON 对称', '10G-EPON', '10G/10G', 1],
+  '10gepon_asym': ['10G-EPON 非对称', '10G-EPON', '10G/1G', 1],
+  epon: ['EPON', 'EPON', '1G/1G', 1],
+  xgspon: ['XGS-PON', 'XGS-PON', '10G/10G', 0],
+  xgpon: ['XG-PON', 'XG-PON', '10G/2.5G', 0],
+  gpon: ['GPON', 'GPON', '2.5G/1.25G', 0],
+};
+
+export function ponInfo(pon = {}) {
+  const raw = String(pon?.mode || '').trim().toLowerCase().replace(/-/g, '');
+  const key = Object.hasOwn(PON_MODES, raw) ? raw : raw.includes('10gepon') ? (raw.includes('asym') ? '10gepon_asym' : '10gepon_sym') : raw.includes('epon') ? 'epon' : raw.includes('xgs') ? 'xgspon' : raw.includes('xg') ? 'xgpon' : raw.includes('gpon') ? 'gpon' : '';
+  const [label, short, cap, isEpon] = PON_MODES[key] || [pon?.mode ? String(pon.mode).toUpperCase() : 'PON', 'PON', '10G/2.5G', 0];
+  const st = String(pon?.state || '').trim();
+  const online = Boolean(
+    pon?.state_num === 5 || pon?.service_ready === true || pon?.registered === true ||
+    String(pon?.auth_status || '').toLowerCase() === 'authenticated' ||
+    /^(?:O5\b|(?:EPON_)?LINK_UP|REGISTERED|AUTHENTICATED)/i.test(st)
+  );
+  const eponSt = Boolean(isEpon || /LINK_UP/i.test(st));
+  const stateTag = online ? (eponSt ? '已上线' : 'O5') : (st || '等待注册');
+  const stateText = online ? (eponSt ? `${st || 'EPON_LINK_UP'} 正常上线` : 'O5 正常上线') : (st || '等待注册');
+  return { label, short, cap, isEpon: Boolean(isEpon), online, stateTag, stateText, hasMode: Boolean(key || pon?.mode) };
+}
+
+export function renderRadarGrid(targets) {
+  return h('div', { class: 'radar-grid' }, ...targets.map(t => {
+    const ms = t?.ok && t.rtt_ms != null && Number.isFinite(+t.rtt_ms) ? +t.rtt_ms : null;
+    const [tone, label] = ms == null ? ['danger', '超时'] : ms < 60 ? ['ok', ms < 25 ? '极佳' : '良好']
+      : ms < 120 ? ['warn', '偏高'] : ['danger', '拥堵'];
+    return h('div', { class: 'radar-node' },
+      h('div', { class: 'rn-top' }, h('span', null, t?.label || '目标节点'), renderBadge(tone, label)),
+      h('div', { class: `rn-ms mono text-${tone}` }, ms == null ? '无响应' : `${ms.toFixed(1)} ms`),
+      h('div', { class: 'rn-host mono' }, t?.host || '--'));
+  }));
+}

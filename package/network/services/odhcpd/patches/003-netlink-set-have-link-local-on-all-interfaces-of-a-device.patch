@@ -1,0 +1,42 @@
+From 1223f99cef8da38888abf0a8b54fe15d4449f5e1 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 28 Oct 2026 14:36:49 +0100
+Subject: [PATCH] netlink: set have_link_local on all interfaces of a device
+
+More than one odhcpd interface can use the same device. On a new
+link-local address, handle_rtm_addr() returns after the first of them,
+and the others keep have_link_local false and skip their RAs.
+
+Continue the loop instead, and skip the address refresh after it as
+before.
+
+Fixes: 7c0f603abc14 ("router: skip RA and wait for LINK-LOCAL to be assigned")
+Link: https://github.com/openwrt/odhcpd/pull/430
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ src/netlink.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/netlink.c b/src/netlink.c
+index 8fd3872a..a700e1ae 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -371,7 +371,7 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 
+ 			if (add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr)) {
+ 				iface->have_link_local = true;
+-				return NL_SKIP;
++				continue;
+ 			}
+ 
+ 			debug("Netlink %s %s on %s", add ? "newaddr" : "deladdr",
+@@ -382,6 +382,9 @@ static int handle_rtm_addr(struct nlmsghdr *hdr, bool add)
+ 							&event_info);
+ 		}
+ 
++		if (add && IN6_IS_ADDR_LINKLOCAL(&event_info.addr))
++			return NL_SKIP;
++
+ 		refresh_iface_addr6(ifa->ifa_index);
+ 	} else {
+ 		if (!nla[IFA_LOCAL])
