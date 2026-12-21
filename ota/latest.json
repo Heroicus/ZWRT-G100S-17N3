@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-21T09:22:11Z",
+  "generated_at": "2026-12-21T10:27:08Z",
   "channels": {
     "stable": {
-      "version": "4.0.7",
-      "published_at": "2026-12-21T09:22:11Z",
-      "notes": "FerroOS 4.0.7（升级序号 407 · 恢复 Web 一键在线升级按钮与首页更新弹窗 · Linux 7.3.8 r27）\n1. 补全 Web 端完整在线 OTA 一键升级链路：系统「常规与固件」页自动展开可用更新卡片，新增「保留当前配置升级」开关、「一键下载并升级」按钮、实时下载/验签进度条与取消功能，校验通过后自动刷写并启动 90 秒重启探活刷新；\n2. 恢复首页更新弹窗与顶栏「新版」快捷徽章：登录后自动检测官方签名新版本，支持展示更新日志及「立即前往升级 / 稍后提醒 / 忽略此版本」；\n3. 完整包含 v4.0.6 全部更新（下联 FTTR Issue #33 彻底修复、原生零 LuCI 多厂商 Mesh 组网、上游 Wi-Fi 7/mt76/mac80211/IPTV 稳定性修复与 NPU 微码自动留底），内核沿用 Linux 7.3.8 r27；\n4. 技术交流 QQ 群：828206147（纯技术探讨与使用反馈）。",
+      "version": "4.0.8",
+      "published_at": "2026-12-21T10:27:08Z",
+      "notes": "FerroOS 4.0.8（升级序号 408 · 固件瘦身约 10.3 MiB + 中文分类软件中心 + 按需一键插件 · Linux 7.3.8 r27）1. 固件体积深度瘦身（~40.95 MiB → ~30.65 MiB）：将 prplMesh（含 prplmesh-helper / libstdcpp6）、DDNSTO 与 Btrfs（kmod-fs-btrfs + btrfs-progs）移入官方签名源 kmods/v4.0.8，完整保留原功能页面并在页面顶部提供「一键下载并安装」按钮；轻量 ZMesh 与 ttyd 网页终端继续内置；2. 全新中文分类软件中心（「系统设置 → 软件包管理」）：内置 35 款实测可用常用插件中文精选目录与 6 栏分类筛选（组网远程/下载存储/网络工具/驱动与文件系统/代理与安全），支持中英文双语搜索与已安装包中文释义；3. 首页 NPU 硬件加速卡片校准：进度条直接显示片上 ZCAM 占用率（如 0.18% · 9/5120），下方展示 DDR 硬件流与活跃连接数；4. 内核沿用 Linux 7.3.8 r27（零 ABI 变动），v4.0.7 可直接网页一键在线升级。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
-          "size": 40950160,
-          "sha256": "7615eec9406c2bf6dae0b12b909208fe1110eed1b0b7a3dc9fd95da6e4ab427c",
+          "size": 32143760,
+          "sha256": "280f4f7508dc100f00ab7f440b334fec1353681508d5dd14d47eb5fc0e07242f",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.7/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.8/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
-          "size": 40950384,
-          "sha256": "19b779a73c26ab8f8dd0791f030db96314a4adeafe982dbfb714358986715ed3",
+          "size": 32133744,
+          "sha256": "abcd8821e646d149cb921a19d2f46edae50b2db02991818746bb3ce388e3e664",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.7/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.8/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
-          "size": 40950426,
-          "sha256": "8513cc8efb9f382a007aa82426999433d925229dafec813a0058a743c57ea9eb",
+          "size": 32144026,
+          "sha256": "6717150210f0711bcd42a1d845def2bb6616a5a1864f0ba4256bb1fc11fd1e88",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.7/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.8/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "7b65d78124e8b513930dd44b9f3d5d9742d47c7b",
-      "release_sequence": 407,
-      "expires_at": 1829380931
+      "build_id": "9db976e183fb801ac10d4d69982b41adf3422e53",
+      "release_sequence": 408,
+      "expires_at": 1829384828
     },
     "beta": null
   }
