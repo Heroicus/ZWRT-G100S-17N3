@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-21T00:25:25Z",
+  "generated_at": "2026-12-21T01:41:07Z",
   "channels": {
     "stable": {
-      "version": "4.0.3",
-      "published_at": "2026-12-21T00:25:25Z",
-      "notes": "FerroOS 4.0.3（升级序号 403 · 社区 PR #28 / PR #30 / Discussion #29 专项修复）\n1. 修复 zwrt-olt 实时状态读取（合入并加固 PR #28，感谢 @mayipashu）：优先读取 /var/run/zwrt-olt/state.json 并校验运行态与 PID 存活，避免空 status JSON 异常，同时当 zwrt-olt 持有锁时跳过多余 zte-fttrd ubus 轮询；\n2. 修复关闭内置 PON 改用 2.5G 等物理网口作 WAN 时总览误报未连接（合入 PR #30，感谢 @568379030）：后端结合 UCI WAN 配置与 /proc/net/route 默认路由使物理 WAN 口优先级高于内部 conduit eth0（pppoe-wan/mdial 拨号口仍最高优），前端拓扑同步显示「WAN 网口 · 已连接」；\n3. 修复 G100P-17N6 / G100P-17N3-256M 登录页误显 G100S-17N3（Discussion #29）：动态按真实 board_id 就地刷新登录页型号文案且不清空已输入账密。\n内核 Linux 7.3.8 r26 ABI 与 4.0.1/4.0.2 逐位一致，同布局保留配置直接升级。",
+      "version": "4.0.4",
+      "published_at": "2026-12-21T01:41:07Z",
+      "notes": "FerroOS 4.0.4（升级序号 404 · 修复远程 HTTPS 反向代理与 DDNSTO 登录报 403）\n1. 彻底修复通过 DDNSTO、Lucky、Nginx、Caddy、Cloudflare Tunnel、FRP 等 HTTPS 反向代理或内网穿透访问路由器 :80 端口时登录与写操作报「403 cross-origin or scheme-downgrade login rejected」的问题；\n2. 零安全退化：仅对回环/内网/CGNAT 受信任代理对端兼容 TLS 终止反代（含非标端口如 :8443）与改写 Host 时的 Sec-Fetch-Site: same-origin 校验，继续严格拦截真跨站 CSRF 与 HTTPS 协议降级，且直连 HTTP 绝不误发 Secure Cookie；\n3. 内核 Linux 7.3.8 r26 ABI 与 4.0.1/4.0.2/4.0.3 逐位一致，同布局保留配置直接升级。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
           "filename": "G100SP-17N3-256M-sysupgrade.bin",
           "size": 37018000,
-          "sha256": "27bfd0e91e38826963d81f2a14798090198f399c521a8db86774da0e3e6e7540",
+          "sha256": "b87feef8f7b44ef244cf1b038eb92a9ae72252b3e5a627c7aad7b8f3d970a413",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.3/G100SP-17N3-256M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N3-256M-sysupgrade.bin"
         },
         "zte,g100p-17n6": {
           "filename": "G100SP-17N6-512M-sysupgrade.bin",
           "size": 37018224,
-          "sha256": "f4e6263cd5f54e70257cf9a48813219c2ef5a7612c015c8b15e11acbffafc038",
+          "sha256": "b0ba1761180b3c594b40990a986dc69c7735cf48461bea74be53c7b5d2033769",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.3/G100SP-17N6-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N6-512M-sysupgrade.bin"
         },
         "zte,g100s-17n3": {
           "filename": "G100SP-17N3-512M-sysupgrade.bin",
           "size": 37018266,
-          "sha256": "2ccae1ef24bdf7bf508bde8e92aee58d16ff64768dcf87482dfe3cd2b8c7e6b1",
+          "sha256": "e773c78e33a6582bf02c2c0d6d6a8573d2015bcce7ff9168e1f4bcbd9e942e6e",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.3/G100SP-17N3-512M-sysupgrade.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.0.4/G100SP-17N3-512M-sysupgrade.bin"
         }
       },
-      "build_id": "8b05afbbb6515b2e578ee86975549a9aa43919ca",
-      "release_sequence": 403,
-      "expires_at": 1829348725
+      "build_id": "7e19ec17e4b9763f3d400e21b949e13fd2966764",
+      "release_sequence": 404,
+      "expires_at": 1829353267
     },
     "beta": null
   }
