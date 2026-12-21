@@ -2134,13 +2134,148 @@ pub fn fetch_lowlat_status_json(sysroot: Option<&Path>) -> Option<String> {
     })
 }
 
-/// Zero-fork in-process `zwrt-olt status` JSON (FTTR OLT UX3326S optical DDM & ONU registry).
+const ZWRT_OLT_STATE_FILE: &str = "/var/run/zwrt-olt/state.json";
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], i: usize) -> Option<usize> {
+    match *bytes.get(i)? {
+        b'"' => scan_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' => j = scan_json_string(bytes, j)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        j += 1;
+                        if depth == 0 {
+                            return Some(j);
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut j = i;
+            while j < bytes.len()
+                && !matches!(bytes[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                j += 1;
+            }
+            (j > i).then_some(j)
+        }
+    }
+}
+
+/// Extracts a top-level object field's raw JSON payload without re-encoding it.
+fn top_level_json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_json_ws(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            return None;
+        }
+        let key_start = i;
+        let key_end = scan_json_string(bytes, i)?;
+        let raw_key = &json[key_start + 1..key_end - 1];
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        let value_start = i;
+        let value_end = skip_json_value(bytes, i)?;
+        if raw_key == key {
+            return Some(&json[value_start..value_end]);
+        }
+        i = skip_json_ws(bytes, value_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// Flattens the daemon's `state.json` into the `olt_live` shape expected by
+/// ferro-web (`status` fields at top level plus `onus`/`alarms`/`diag`/`policy`).
+fn build_live_olt_json_from_state(state: &str) -> Option<String> {
+    if top_level_json_field(state, "running")?.trim() != "true" {
+        return None;
+    }
+    let status = top_level_json_field(state, "status")?;
+    if !status.starts_with('{') || !status.ends_with('}') {
+        return None;
+    }
+    let mut out = String::with_capacity(state.len().min(4096) + 256);
+    out.push('{');
+    let inner = &status[1..status.len() - 1];
+    if !inner.is_empty() {
+        out.push_str(inner);
+    }
+    for key in ["onus", "alarms", "diag", "policy"] {
+        if let Some(value) = top_level_json_field(state, key) {
+            out.push(',');
+            out.push('"');
+            out.push_str(key);
+            out.push_str("\":");
+            out.push_str(value);
+        }
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Zero-fork in-process `zwrt-olt` status JSON (FTTR OLT UX3326S optical DDM & ONU registry).
+///
+/// The OLT daemon publishes its authoritative live snapshot to
+/// `/var/run/zwrt-olt/state.json`; the stateless in-process engine always
+/// reports stopped. Prefer the live state file while the owner is running,
+/// and only fall back to the hardware probe when it is absent.
 pub fn fetch_fttr_olt_json(sysroot: Option<&Path>) -> Option<String> {
     if sysroot.is_some() {
         return None;
     }
     static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
     cached_string(&CACHE, 3000, || {
+        if let Ok(state) = fs::read_to_string(ZWRT_OLT_STATE_FILE) {
+            if let Some(live) = build_live_olt_json_from_state(&state) {
+                return Some(live);
+            }
+        }
         let s = zwrt_olt::status_json()?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -3804,4 +3939,20 @@ Daemon Datapath    : {"service_ready":true,"count":5,"candidates":[]}
             Some(r#"{"available":true,"apps":[{"name":"抖音"}]}"#)
         );
     }
+    #[test]
+    fn live_olt_json_prefers_daemon_state_and_keeps_onu_list() {
+        let state = r#"{"running":true,"pid":123,"status":{"制式名称":"GPON（2.5G下行 / 1.25G上行）","运行状态":"running","已初始化":true,"在线从光猫数":2,"已登记从光猫总数":2,"下行激光已开启":true,"光模块":{"发射光功率dBm":3.55,"接收光功率dBm":-40.0}},"onus":{"制式名称":"GPON","总数":2,"从光猫列表":[{"编号":1,"序列号":"ZTEGD293AF5C","状态":"桥接业务已下发"},{"编号":2,"序列号":"HWTCB359755E","状态":"桥接业务已下发"}]},"alarms":{"告警条数":0},"diag":{"光模块型号":"UX3326S"},"policy":{"客户端横向隔离":false},"updated_at":123}"#;
+        let live = build_live_olt_json_from_state(state).expect("running state must flatten");
+        assert!(live.starts_with('{') && live.ends_with('}'));
+        assert!(live.contains("\"运行状态\":\"running\""));
+        assert!(live.contains("\"在线从光猫数\":2"));
+        assert!(live.contains("\"从光猫列表\":[{\"编号\":1"));
+        assert!(live.contains("\"onus\":"));
+        assert!(!live.contains("\"status\":"));
+        assert!(is_valid_json_obj(&live));
+        let stopped = state.replace("\"running\":true", "\"running\":false");
+        assert!(build_live_olt_json_from_state(&stopped).is_none());
+        assert!(build_live_olt_json_from_state("{}").is_none());
+    }
+
 }
