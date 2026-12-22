@@ -12,7 +12,12 @@ const API = '/api/wireless/mesh';
 const ARCH = [['zmesh_hybrid', 'ZMesh 混合模式'], ['prplmesh', 'prplMesh EasyMesh']];
 const ROLE = [['controller', '主路由 (Controller)'], ['agent', '子节点 (Agent)']];
 const BH = [['auto', '有线优先 / 无线回程'], ['wired', '仅有线回程'], ['wireless', '无线回程']];
-const ENC = [['sae-mixed', 'WPA2 / WPA3 混合'], ['sae', 'WPA3-SAE'], ['psk2', 'WPA2-PSK']];
+const ENC = [
+  ['sae-mixed', 'WPA2 / WPA3 混合'],
+  ['sae-compat', 'WPA2 / WPA3 兼容模式（RSN Override）'],
+  ['sae', 'WPA3-SAE'],
+  ['psk2', 'WPA2-PSK'],
+];
 const PROTOS = [
   ['zte_oem', 'ZTE FTTR'], ['easymesh', 'EasyMesh'], ['owrt_ubus', 'QWRT / OpenWrt'],
   ['aimesh', 'ASUS AiMesh'], ['tplink_tpds', 'TP-Link TPDS'], ['zml2', 'ZMesh L2'], ['zmesh_ext', 'ZMesh 扩展'],
@@ -590,7 +595,19 @@ export async function renderMeshTab(ctx) {
         const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_mode: bhS.value, smart_connect: scC.checked, ssid: s2, encryption: encS.value };
         if (passI.value) body.passphrase = passI.value;
         if (!scC.checked) {
-          body.ssid_5g = s5;
+          let effS5 = s5;
+          if (!effS5) {
+            const prev5 = String(d.ssid_5g || '').trim();
+            const base = s2 || String(d.ssid || '').trim();
+            const suf = String(d.ssid_5g_suffix || '-5G');
+            if (prev5 && !/^(zmesh|zwrt)$/i.test(prev5)) effS5 = prev5;
+            else if (base && !/^(zmesh|zwrt)$/i.test(base)) {
+              const cand = `${base}${suf}`;
+              if (utf8Len(cand) <= 32) effS5 = cand;
+              else if (enc5S.value !== encS.value) return ctx.store.toast(`请填写 5 GHz Wi-Fi 名称（自动拼接 ${suf} 超过 32 字节）`, 'warn');
+            }
+          }
+          body.ssid_5g = effS5;
           body.encryption_5g = enc5S.value;
           if (pass5I.value) body.passphrase_5g = pass5I.value;
         }

@@ -61,6 +61,8 @@ static uint8_t parse_akm_arg(const char *s)
 	if (!s || !s[0] || strcasecmp(s, "psk2-sae") == 0 ||
 	    strcasecmp(s, "sae-mixed") == 0 || strcasecmp(s, "mixed") == 0)
 		return ZMESH_AKM_PSK2_SAE;
+	if (strcasecmp(s, "sae-compat") == 0)
+		return ZMESH_AKM_SAE_COMPAT;
 	if (strcasecmp(s, "sae") == 0 || strcasecmp(s, "wpa3") == 0)
 		return ZMESH_AKM_SAE;
 	if (strcasecmp(s, "psk2") == 0 || strcasecmp(s, "wpa2") == 0)

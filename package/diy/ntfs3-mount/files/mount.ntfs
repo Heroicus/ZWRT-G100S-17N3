@@ -1,9 +1,98 @@
 #!/bin/sh
-if [[ "$1" != "-*" ]]; then
-	head -c 11 "$1" | tail -c 8 | grep -Fwq 'NTFS    ' || {
+src=
+selector=0
+fake=0
+skip_next=0
+end_opts=0
+for arg in "$@"; do
+	if [ "$skip_next" -eq 2 ]; then
+		[ -n "$arg" ] || exit 32
+		selector=1
+		skip_next=0
+		continue
+	fi
+	if [ "$skip_next" -eq 1 ]; then
+		skip_next=0
+		continue
+	fi
+	if [ "$end_opts" -eq 0 ]; then
+		case "$arg" in
+		--)
+			end_opts=1
+			continue
+			;;
+		--fake)
+			fake=1
+			continue
+			;;
+		--options|--types)
+			skip_next=1
+			continue
+			;;
+		--options=*|--types=*)
+			continue
+			;;
+		--label|--uuid)
+			skip_next=2
+			continue
+			;;
+		--label=?*|--uuid=?*)
+			selector=1
+			continue
+			;;
+		--label=|--uuid=)
+			exit 32
+			;;
+		--*)
+			continue
+			;;
+		-?*)
+			rest=${arg#-}
+			while [ -n "$rest" ]; do
+				ch=${rest%"${rest#?}"}
+				rest=${rest#?}
+				case "$ch" in
+				f)
+					fake=1
+					;;
+				o|t)
+					if [ -z "$rest" ]; then
+						skip_next=1
+					fi
+					break
+					;;
+				L|U)
+					if [ -z "$rest" ]; then
+						skip_next=2
+					else
+						selector=1
+					fi
+					break
+					;;
+				esac
+			done
+			continue
+			;;
+		esac
+	fi
+	if [ -z "$src" ]; then
+		src="$arg"
+	fi
+done
+
+if [ "$skip_next" -ne 0 ] || { [ "$selector" -eq 0 ] && [ -z "$src" ]; }; then
+	exit 32
+fi
+
+if [ "$fake" -eq 0 ] && [ "$selector" -eq 0 ]; then
+	head -c 11 -- "$src" | tail -c 8 | grep -Fwq 'NTFS    ' || {
 		echo "NTFS signature is missing." >&2
 		exit 32
 	}
+fi
+
+if [ "$fake" -eq 0 ]; then
+	[ -d /sys/module/ntfs3 ] || modprobe ntfs3 || exit 32
 fi
 
 mount -i -t ntfs3 -o iocharset=utf8,force "$@" || mount -i -t ntfs3 -o iocharset=utf8,ro "$@"

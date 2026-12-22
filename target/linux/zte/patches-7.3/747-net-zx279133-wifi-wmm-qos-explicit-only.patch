@@ -21,7 +21,7 @@ Subject: [PATCH] net: zx279133: gate Wi-Fi SQM->WMM DSCP rewrite on explicit pri
  	}
  	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
  		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
-@@ -4636,17 +4638,18 @@ static void zx279133_offload_recalc_queues_locked(
+@@ -4634,17 +4636,18 @@ static void zx279133_offload_recalc_queues_locked(
  		new_spec.sqm_dscp6_active = dscp6;
  		new_spec.sqm_wan_dl_pipe = wan_dl;
  		new_spec.sqm_wan_dl_ecn = wan_dl_ecn;

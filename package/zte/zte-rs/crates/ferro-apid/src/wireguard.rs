@@ -13,10 +13,10 @@
 //! - Strips `LD_PRELOAD` before spawning any OpenWrt CLI command.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
@@ -29,343 +29,16 @@ use crate::crypto::{random_bytes_32, random_hex_token};
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
+use crate::infra::sys::write_atomic_mode;
+use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
-use crate::snapshot::BoardCapabilities;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 static WG_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Debug)]
-enum UciEntry {
-    Option {
-        key: String,
-        val: String,
-        raw: Option<String>,
-    },
-    List {
-        key: String,
-        val: String,
-        raw: Option<String>,
-    },
-    Raw(String),
-}
-
-#[derive(Clone, Debug)]
-struct UciSection {
-    header_raw: String,
-    stype: String,
-    name: Option<String>,
-    entries: Vec<UciEntry>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct UciDoc {
-    preamble: Vec<String>,
-    sections: Vec<UciSection>,
-}
-
-fn format_uci_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 2);
-    out.push('\'');
-    for ch in val.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn parse_uci_token(input: &str) -> Option<(String, &str)> {
-    let s = input.trim_start();
-    if s.is_empty() || s.starts_with('#') {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'"' {
-                    i += 1;
-                }
-            }
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => break,
-            _ => {
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Some((out, &s[i..]))
-}
-
-impl UciSection {
-    fn new_named(stype: &str, name: &str) -> Self {
-        Self {
-            header_raw: format!("config {stype} {}", format_uci_value(name)),
-            stype: stype.to_string(),
-            name: Some(name.to_string()),
-            entries: Vec::new(),
-        }
-    }
-
-    fn get_option(&self, key: &str) -> Option<&str> {
-        let mut found = None;
-        for e in &self.entries {
-            if let UciEntry::Option { key: k, val, .. } = e {
-                if k == key {
-                    found = Some(val.as_str());
-                }
-            }
-        }
-        found
-    }
-
-    fn get_list(&self, key: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for e in &self.entries {
-            match e {
-                UciEntry::List { key: k, val, .. } if k == key => out.push(val.clone()),
-                UciEntry::Option { key: k, val, .. } if k == key => {
-                    for tok in val.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-                        let t = tok.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    }
-
-    fn set_option(&mut self, key: &str, val: &str) {
-        for e in &mut self.entries {
-            if let UciEntry::Option {
-                key: k,
-                val: v,
-                raw,
-            } = e
-            {
-                if k == key {
-                    *v = val.to_string();
-                    *raw = None;
-                    return;
-                }
-            }
-        }
-        let insert_idx = self
-            .entries
-            .iter()
-            .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len());
-        self.entries.insert(
-            insert_idx,
-            UciEntry::Option {
-                key: key.to_string(),
-                val: val.to_string(),
-                raw: None,
-            },
-        );
-    }
-
-    fn delete_option(&mut self, key: &str) {
-        self.entries
-            .retain(|e| !matches!(e, UciEntry::Option { key: k, .. } if k == key));
-    }
-
-    fn set_list(&mut self, key: &str, values: &[String]) {
-        let first_pos = self.entries.iter().position(|e| match e {
-            UciEntry::List { key: k, .. } | UciEntry::Option { key: k, .. } => k == key,
-            UciEntry::Raw(_) => false,
-        });
-        self.entries.retain(|e| match e {
-            UciEntry::List { key: k, .. } | UciEntry::Option { key: k, .. } => k != key,
-            UciEntry::Raw(_) => true,
-        });
-        let insert_at = first_pos.unwrap_or_else(|| {
-            self.entries
-                .iter()
-                .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-                .map(|i| i + 1)
-                .unwrap_or(self.entries.len())
-        });
-        for (offset, val) in values.iter().enumerate() {
-            self.entries.insert(
-                insert_at + offset,
-                UciEntry::List {
-                    key: key.to_string(),
-                    val: val.clone(),
-                    raw: None,
-                },
-            );
-        }
-    }
-}
-
-impl UciDoc {
-    fn parse(text: &str) -> Self {
-        let mut doc = Self::default();
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("config ")
-                .or_else(|| trimmed.strip_prefix("config\t"))
-            {
-                if let Some((stype, after)) = parse_uci_token(rest) {
-                    let name = parse_uci_token(after).map(|(n, _)| n);
-                    doc.sections.push(UciSection {
-                        header_raw: line.to_string(),
-                        stype,
-                        name,
-                        entries: Vec::new(),
-                    });
-                    continue;
-                }
-            }
-            if let Some(sec) = doc.sections.last_mut() {
-                if let Some(rest) = trimmed
-                    .strip_prefix("option ")
-                    .or_else(|| trimmed.strip_prefix("option\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::Option {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("list ")
-                    .or_else(|| trimmed.strip_prefix("list\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::List {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                }
-                sec.entries.push(UciEntry::Raw(line.to_string()));
-            } else {
-                doc.preamble.push(line.to_string());
-            }
-        }
-        doc
-    }
-
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for line in &self.preamble {
-            out.push_str(line);
-            out.push('\n');
-        }
-        for (idx, sec) in self.sections.iter().enumerate() {
-            if idx > 0 && !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(&sec.header_raw);
-            out.push('\n');
-            for entry in &sec.entries {
-                match entry {
-                    UciEntry::Option {
-                        raw: Some(r), ..
-                    }
-                    | UciEntry::List {
-                        raw: Some(r), ..
-                    }
-                    | UciEntry::Raw(r) => {
-                        out.push_str(r);
-                        out.push('\n');
-                    }
-                    UciEntry::Option {
-                        key,
-                        val,
-                        raw: None,
-                    } => {
-                        out.push_str(&format!("\toption {key} {}\n", format_uci_value(val)));
-                    }
-                    UciEntry::List {
-                        key,
-                        val,
-                        raw: None,
-                    } => {
-                        out.push_str(&format!("\tlist {key} {}\n", format_uci_value(val)));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn find_named(&self, stype: &str, name: &str) -> Option<&UciSection> {
-        self.sections
-            .iter()
-            .find(|s| s.stype == stype && s.name.as_deref() == Some(name))
-    }
-
-    fn find_named_mut(&mut self, stype: &str, name: &str) -> Option<&mut UciSection> {
-        self.sections
-            .iter_mut()
-            .find(|s| s.stype == stype && s.name.as_deref() == Some(name))
-    }
-}
-
-fn resolve_path(sysroot: Option<&Path>, abs: &str) -> PathBuf {
-    match sysroot {
-        Some(root) => root.join(abs.trim_start_matches('/')),
-        None => PathBuf::from(abs),
-    }
-}
-
-fn is_truthy(v: Option<&str>) -> bool {
-    matches!(v, Some("1" | "true" | "yes" | "on"))
-}
-
+// Narrower than infra::sys::has_control_chars (only NUL/CR/LF); kept to preserve behavior.
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
 }
@@ -591,38 +264,10 @@ fn generate_wg_keypair(sysroot: Option<&Path>) -> Result<(String, String), Strin
 }
 
 fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
-    }
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("network");
-    let tmp = path.with_file_name(format!(
-        ".{fname}.{}.{}.tmp",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp network config: {e}"))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing temp network config: {e}"));
-    }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing /etc/config/network atomically: {e}")
-    })
+    write_atomic_mode(path, content.as_bytes(), mode)
 }
 
 fn apply_network_live() -> Result<(), String> {
@@ -662,10 +307,10 @@ fn render_wireguard_json(
     applied_live: Option<bool>,
     message: Option<&str>,
 ) -> String {
-    let net_path = resolve_path(sysroot, "/etc/config/network");
+    let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let doc = UciDoc::parse(&raw);
-    let installed = resolve_path(sysroot, "/usr/bin/wg").exists();
+    let installed = resolve_in_sysroot(sysroot, "/usr/bin/wg").exists();
 
     let dump_text = if let Some(root) = sysroot {
         fs::read_to_string(root.join("tmp/wg-dump.txt")).unwrap_or_default()
@@ -755,7 +400,7 @@ fn render_wireguard_json(
                 .get_option("private_key")
                 .is_some_and(|v| !v.is_empty()),
         );
-        w.kv_bool("disabled", is_truthy(iface.get_option("disabled")));
+        w.kv_bool("disabled", is_uci_truthy(iface.get_option("disabled")));
         w.kv_u64("rx_bytes", live.map(|l| l.rx_bytes).unwrap_or(0));
         w.kv_u64("tx_bytes", live.map(|l| l.tx_bytes).unwrap_or(0));
         w.end_obj();
@@ -795,7 +440,7 @@ fn render_wireguard_json(
         );
         w.kv_bool(
             "route_allowed_ips",
-            is_truthy(peer.get_option("route_allowed_ips")),
+            is_uci_truthy(peer.get_option("route_allowed_ips")),
         );
         w.kv_bool(
             "has_preshared_key",
@@ -868,7 +513,7 @@ pub fn handle_security_wireguard_post(
     }
 
     let _guard = WG_LOCK.lock().unwrap();
-    let net_path = resolve_path(sysroot, "/etc/config/network");
+    let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let mut doc = UciDoc::parse(&raw);
 
@@ -1286,6 +931,7 @@ pub fn handle_security_wireguard_post(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     fn make_req(body: &str) -> HttpRequest {
         HttpRequest {

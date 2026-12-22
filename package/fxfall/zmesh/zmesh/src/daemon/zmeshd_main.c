@@ -324,15 +324,17 @@ static uint8_t parse_encryption_akm(const char *enc)
 {
 	if (!enc || !enc[0] || strcasecmp(enc, "sae-mixed") == 0 ||
 	    strcasecmp(enc, "psk2+sae") == 0 || strcasecmp(enc, "wpa2+wpa3") == 0)
-		return 0x03U;
+		return ZMESH_AKM_PSK2_SAE;
+	if (strcasecmp(enc, "sae-compat") == 0)
+		return ZMESH_AKM_SAE_COMPAT;
 	if (strcasecmp(enc, "sae") == 0 || strcasecmp(enc, "wpa3") == 0)
-		return 0x02U;
+		return ZMESH_AKM_SAE;
 	if (strcasecmp(enc, "none") == 0 || strcasecmp(enc, "open") == 0)
-		return 0x04U;
+		return ZMESH_AKM_OPEN;
 	if (strcasecmp(enc, "psk2") == 0 || strncasecmp(enc, "psk2+", 5U) == 0 ||
 	    strcasecmp(enc, "psk-mixed") == 0 || strcasecmp(enc, "wpa2") == 0)
-		return 0x01U;
-	return 0x03U;
+		return ZMESH_AKM_PSK2;
+	return ZMESH_AKM_PSK2_SAE;
 }
 
 static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)

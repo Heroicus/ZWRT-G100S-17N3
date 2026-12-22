@@ -47,6 +47,29 @@ class VendorKernels(unittest.TestCase):
         self.assertIn('test_and_clear_bit(zx279133_zcam_slot', self.host)
         self.assertIn('bpool_idle_timeout_ms = 120000;', self.sec)
         self.assertRegex(self.sec, r'#define\s+ZX_BOUNCE_POOL_DEF_SLOTS\s+128')
+        alloc_fn = region(self.sec, 'static int zx_bpool_alloc(', 'static void zx_bpool_put_locked(')
+        put_locked = region(self.sec, 'static void zx_bpool_put_locked(', 'static void zx_bpool_free(')
+        single_free = region(self.sec, 'static void zx_bpool_free(', 'static void zx_bpool_free_batch(')
+        batch_free = region(self.sec, 'static void zx_bpool_free_batch(', '/*\n * Stage key span')
+        init_locked = region(self.sec, 'static int zx_bpool_init_locked(', 'static int zx_bpool_ensure(')
+        destroy_locked = region(self.sec, 'static void zx_bpool_destroy_locked(', '/* Hold the published singleton')
+        self.assertIn('DECLARE_BITMAP(bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);', self.sec)
+        self.assertIn('bitmap_zero(priv->bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);', init_locked)
+        self.assertIn('bitmap_zero(priv->bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);', destroy_locked)
+        self.assertIn('set_bit(idx, priv->bpool_slot_in_use);', alloc_fn)
+        self.assertIn('lockdep_assert_held(&priv->bpool_lock);', put_locked)
+        self.assertIn('!priv->bpool_in_use ||', put_locked)
+        self.assertIn('!test_and_clear_bit(idx, priv->bpool_slot_in_use)', put_locked)
+        self.assertLess(put_locked.index('!priv->bpool_in_use'), put_locked.index('priv->bpool_free_ring['))
+        self.assertLess(put_locked.index('test_and_clear_bit(idx, priv->bpool_slot_in_use)'),
+                        put_locked.index('priv->bpool_free_ring['))
+        self.assertIn('if (!--priv->bpool_in_use)', put_locked)
+        self.assertIn('zx_bpool_mark_idle_locked(priv);', put_locked)
+        self.assertEqual(self.sec.count('--priv->bpool_in_use'), 1)
+        self.assertIn('zx_bpool_put_locked(priv, idx);', single_free)
+        self.assertIn('zx_bpool_put_locked(priv, ids[i]);', batch_free)
+        self.assertNotIn('bpool_free_count++', single_free)
+        self.assertNotIn('bpool_free_count++', batch_free)
         shutdown = region(self.sec, 'static void zx_bpool_shutdown', 'static int zx_bpool_alloc')
         for cancel in ['cancel_delayed_work_sync', 'cancel_work_sync']:
             self.assertLess(shutdown.index('bpool_removing, true'), shutdown.index(cancel))
@@ -244,3 +267,289 @@ int main(void) {
     assert(zx279133_offload_flush_wanid(&o,32,&flushed)==-EINVAL);
 }
 ''')
+
+    def test_bpool_put_batch_mixed_and_reinit(self):
+        if not shutil.which('clang'):
+            self.skipTest('requires clang')
+        src = r'''
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint16_t u16;
+typedef uint32_t u32;
+enum { ZX_BPOOL_UNINIT, ZX_BPOOL_ALLOCATING, ZX_BPOOL_READY, ZX_BPOOL_RELEASING };
+#define ZX_BOUNCE_SLOT_SIZE 20480
+#define ZX_BOUNCE_POOL_MAX_SLOTS 256U
+#define ZX_BPOOL_OOM_RETRY_JIFFIES 500UL
+#define MOCK_BPW (8U * (unsigned int)sizeof(unsigned long))
+#define DECLARE_BITMAP(name, bits) \
+    unsigned long name[((bits) + MOCK_BPW - 1U) / MOCK_BPW]
+static inline void bitmap_zero(unsigned long *dst, unsigned int nbits) {
+    memset(dst, 0, ((nbits + MOCK_BPW - 1U) / MOCK_BPW) * sizeof(unsigned long));
+}
+static inline void set_bit(unsigned int nr, unsigned long *addr) {
+    addr[nr / MOCK_BPW] |= 1UL << (nr % MOCK_BPW);
+}
+static inline int test_and_clear_bit(unsigned int nr, unsigned long *addr) {
+    unsigned long mask = 1UL << (nr % MOCK_BPW);
+    unsigned long *p = addr + (nr / MOCK_BPW);
+    int old = !!(*p & mask);
+    *p &= ~mask;
+    return old;
+}
+static unsigned long jiffies, pending;
+static unsigned int bounce_slots = 128;
+static unsigned int bpool_idle_timeout_ms = 120000;
+static int warn_count, init_work_sched, force_fail_init;
+static int mock_lock_check;
+struct zx279133_ipsec_dev {
+    pthread_mutex_t bpool_mutex;
+    pthread_mutex_t bpool_lock;
+    int bpool_state;
+    bool bpool_removing;
+    bool gcm_dual_dma_ok;
+    unsigned long bpool_idle_since;
+    unsigned long bpool_fail_jiffies;
+    size_t bpool_src_bytes;
+    u16 ring[128];
+    u16 *bpool_free_ring;
+    u32 bpool_free_head, bpool_free_tail, bpool_free_count;
+    u32 bpool_in_use, bpool_total_slots;
+    DECLARE_BITMAP(bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);
+    int bpool_lazy_inits, bpool_releases;
+};
+#define READ_ONCE(a) (__atomic_load_n(&(a), __ATOMIC_RELAXED))
+#define atomic_read(p) (__atomic_load_n((p), __ATOMIC_RELAXED))
+#define atomic_read_acquire(p) (__atomic_load_n((p), __ATOMIC_ACQUIRE))
+#define atomic_set(p,n) (__atomic_store_n((p), (n), __ATOMIC_RELAXED))
+#define atomic_set_release(p,n) (__atomic_store_n((p), (n), __ATOMIC_RELEASE))
+#define atomic64_inc(p) (__atomic_add_fetch((p), 1, __ATOMIC_RELAXED))
+#define unlikely(x) (x)
+#define in_task() 1
+#define irqs_disabled() 0
+#define in_atomic() 0
+#define WARN_ON_ONCE(cond) ({ int __c = !!(cond); if (__c) warn_count++; __c; })
+#define time_before(a,b) ((long)((a)-(b)) < 0)
+#define time_after_eq(a,b) ((long)((a)-(b)) >= 0)
+#define msecs_to_jiffies(n) (n)
+#define delayed_work_pending(p) (pending != 0)
+#define schedule_delayed_work(p,n) do { if (!pending) pending = (n); } while (0)
+#define schedule_work(p) (++init_work_sched)
+#define dev_info(dev, fmt, bytes) ((void)(bytes))
+#define mutex_lock(p) do { pthread_mutex_lock(p); } while (0)
+#define mutex_unlock(p) do { pthread_mutex_unlock(p); } while (0)
+#define spin_lock_irqsave(p, f) do { f = 0; pthread_mutex_lock(p); } while (0)
+#define spin_unlock_irqrestore(p, f) do { (void)f; pthread_mutex_unlock(p); } while (0)
+#define lockdep_assert_held(p) do { if (mock_lock_check) assert(pthread_mutex_trylock(p) == EBUSY); } while (0)
+static void zx_bpool_mark_idle_locked(struct zx279133_ipsec_dev *priv);
+static int zx_bpool_init_locked(struct zx279133_ipsec_dev *priv) {
+    unsigned long f;
+    if (force_fail_init)
+        return -ENOMEM;
+    spin_lock_irqsave(&priv->bpool_lock, f);
+    priv->bpool_free_ring = priv->ring;
+    for (u32 i = 0; i < 128; i++) priv->bpool_free_ring[i] = (u16)i;
+    priv->bpool_total_slots = 128;
+    priv->bpool_free_count = 128;
+    priv->bpool_free_head = 0;
+    priv->bpool_free_tail = 0;
+    priv->bpool_in_use = 0;
+    bitmap_zero(priv->bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);
+    priv->bpool_src_bytes = 128UL * ZX_BOUNCE_SLOT_SIZE;
+    atomic_set_release(&priv->bpool_state, ZX_BPOOL_READY);
+    zx_bpool_mark_idle_locked(priv);
+    spin_unlock_irqrestore(&priv->bpool_lock, f);
+    atomic64_inc(&priv->bpool_lazy_inits);
+    return 0;
+}
+static void zx_bpool_destroy_locked(struct zx279133_ipsec_dev *priv) {
+    unsigned long f;
+    spin_lock_irqsave(&priv->bpool_lock, f);
+    assert(priv->bpool_state == ZX_BPOOL_RELEASING);
+    assert(!priv->bpool_in_use);
+    priv->bpool_total_slots = 0;
+    priv->bpool_free_count = 0;
+    priv->bpool_free_head = 0;
+    priv->bpool_free_tail = 0;
+    priv->bpool_in_use = 0;
+    bitmap_zero(priv->bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);
+    spin_unlock_irqrestore(&priv->bpool_lock, f);
+}
+''' + region(self.sec, 'static void zx_bpool_mark_idle_locked', 'static int zx_bpool_set_timeout') + \
+            region(self.sec, 'static int zx_bpool_ensure(', 'static void zx_bpool_init_work_fn') + \
+            region(self.sec, 'static int zx_bpool_release_idle(', 'static void zx_bpool_idle_work_fn') + \
+            region(self.sec, 'static int zx_bpool_alloc(', '/*\n * Stage key span') + r'''
+struct worker_ctx {
+    struct zx279133_ipsec_dev *priv;
+    int id;
+};
+static void *bpool_worker(void *arg) {
+    struct worker_ctx *ctx = arg;
+    struct zx279133_ipsec_dev *p = ctx->priv;
+    u16 held[8];
+    for (int round = 0; round < 500; round++) {
+        u32 n = 0;
+        for (int k = 0; k < 4; k++) {
+            int idx = zx_bpool_alloc(p, true);
+            if (idx >= 0) held[n++] = (u16)idx;
+        }
+        if (n >= 2 && ((round + ctx->id) & 1)) {
+            zx_bpool_free(p, held[0]);
+            zx_bpool_free_batch(p, held + 1, n - 1);
+        } else if (n > 0) {
+            zx_bpool_free_batch(p, held, n);
+        }
+        if (round % 50 == 0) {
+            unsigned long f;
+            spin_lock_irqsave(&p->bpool_lock, f);
+            if (atomic_read(&p->bpool_state) == ZX_BPOOL_READY)
+                assert(p->bpool_free_count + p->bpool_in_use == p->bpool_total_slots);
+            spin_unlock_irqrestore(&p->bpool_lock, f);
+        }
+    }
+    return NULL;
+}
+int main(void) {
+    struct zx279133_ipsec_dev p = {.gcm_dual_dma_ok = true};
+    pthread_mutex_init(&p.bpool_mutex, NULL);
+    pthread_mutex_init(&p.bpool_lock, NULL);
+    mock_lock_check = 1;
+
+    /* 1. Lazy init on first alloc, single return, timeout boundary & release */
+    jiffies = 1000;
+    int a = zx_bpool_alloc(&p, true);
+    assert(a >= 0 && p.bpool_state == ZX_BPOOL_READY && p.bpool_lazy_inits == 1);
+    assert(p.bpool_free_count == 127 && p.bpool_in_use == 1);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    pending = 0;
+    zx_bpool_free(&p, (u16)a);
+    assert(p.bpool_free_count == 128 && p.bpool_in_use == 0 && pending == 120000);
+    pending = 0;
+    jiffies = 1000 + 119999;
+    assert(zx_bpool_release_idle(&p, true) == 0 && p.bpool_state == ZX_BPOOL_READY && !p.bpool_releases);
+    jiffies = 1000 + 120000;
+    assert(zx_bpool_release_idle(&p, true) == 0 && p.bpool_state == ZX_BPOOL_UNINIT && p.bpool_releases == 1);
+
+    /* 2. Re-init after release + pure batch return (reproduces original 5 MiB leak) */
+    int b0 = zx_bpool_alloc(&p, true);
+    int b1 = zx_bpool_alloc(&p, true);
+    assert(b0 >= 0 && b1 >= 0 && p.bpool_lazy_inits == 2);
+    assert(p.bpool_free_count == 126 && p.bpool_in_use == 2);
+    pending = 0;
+    u16 empty_ids[1] = {0};
+    zx_bpool_free_batch(&p, empty_ids, 0);
+    assert(p.bpool_free_count == 126 && p.bpool_in_use == 2 && !pending);
+    u16 pair[2] = {(u16)b0, (u16)b1};
+    zx_bpool_free_batch(&p, pair, 2);
+    assert(p.bpool_free_count == 128 && p.bpool_in_use == 0 && pending == 120000);
+    jiffies += 120000;
+    assert(zx_bpool_release_idle(&p, true) == 0 && p.bpool_state == ZX_BPOOL_UNINIT && p.bpool_releases == 2);
+
+    /* 3. Mixed single + partial batch + invalid index + overflow return */
+    assert(zx_bpool_ensure(&p, true) == 0 && p.bpool_lazy_inits == 3);
+    int s0 = zx_bpool_alloc(&p, true);
+    int s1 = zx_bpool_alloc(&p, true);
+    int s2 = zx_bpool_alloc(&p, true);
+    int s3 = zx_bpool_alloc(&p, true);
+    assert(s0 >= 0 && s1 >= 0 && s2 >= 0 && s3 >= 0);
+    assert(p.bpool_free_count == 124 && p.bpool_in_use == 4);
+    pending = 0;
+    zx_bpool_free(&p, (u16)s0);
+    assert(p.bpool_free_count == 125 && p.bpool_in_use == 3 && !pending);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    u16 mixed_bad[3] = {(u16)s1, 999, (u16)s2};
+    warn_count = 0;
+    zx_bpool_free_batch(&p, mixed_bad, 3);
+    assert(warn_count == 1 && p.bpool_free_count == 127 && p.bpool_in_use == 1 && !pending);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    u16 last_and_extra[2] = {(u16)s3, (u16)s0};
+    warn_count = 0;
+    zx_bpool_free_batch(&p, last_and_extra, 2);
+    assert(warn_count == 1 && p.bpool_free_count == 128 && p.bpool_in_use == 0 && pending == 120000);
+    /* Duplicate free of A while B is still held (single and batch) must not drop in_use to 0 */
+    int d0 = zx_bpool_alloc(&p, true);
+    int d1 = zx_bpool_alloc(&p, true);
+    assert(d0 >= 0 && d1 >= 0 && p.bpool_free_count == 126 && p.bpool_in_use == 2);
+    pending = 0;
+    warn_count = 0;
+    zx_bpool_free(&p, (u16)d0);
+    assert(warn_count == 0 && p.bpool_free_count == 127 && p.bpool_in_use == 1 && !pending);
+    u32 tail_before = p.bpool_free_tail;
+    u16 ring_sentinel = 0x5555;
+    p.bpool_free_ring[tail_before] = ring_sentinel;
+    zx_bpool_free(&p, (u16)d0);
+    assert(warn_count == 1 && p.bpool_free_count == 127 && p.bpool_in_use == 1 && !pending);
+    assert(p.bpool_free_tail == tail_before && p.bpool_free_ring[tail_before] == ring_sentinel);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    u16 dup_batch[2] = {(u16)d0, (u16)d0};
+    warn_count = 0;
+    zx_bpool_free_batch(&p, dup_batch, 2);
+    assert(warn_count == 2 && p.bpool_free_count == 127 && p.bpool_in_use == 1 && !pending);
+    assert(p.bpool_free_tail == tail_before && p.bpool_free_ring[tail_before] == ring_sentinel);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    zx_bpool_free(&p, (u16)d1);
+    assert(p.bpool_free_count == 128 && p.bpool_in_use == 0 && pending == 120000);
+    /* Duplicate batch {e0, e0} immediately after borrowing e0 and e1 */
+    int e0 = zx_bpool_alloc(&p, true);
+    int e1 = zx_bpool_alloc(&p, true);
+    assert(e0 >= 0 && e1 >= 0 && p.bpool_free_count == 126 && p.bpool_in_use == 2);
+    pending = 0;
+    warn_count = 0;
+    u16 dup_pair[2] = {(u16)e0, (u16)e0};
+    zx_bpool_free_batch(&p, dup_pair, 2);
+    assert(warn_count == 1 && p.bpool_free_count == 127 && p.bpool_in_use == 1 && !pending);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    zx_bpool_free(&p, (u16)e1);
+    assert(p.bpool_free_count == 128 && p.bpool_in_use == 0 && pending == 120000);
+    /* Idle invalid free must not corrupt ring, counters, or trigger release */
+    tail_before = p.bpool_free_tail;
+    p.bpool_free_ring[tail_before] = ring_sentinel;
+    warn_count = 0;
+    zx_bpool_free(&p, 999);
+    assert(warn_count == 1 && p.bpool_free_count == 128 && p.bpool_in_use == 0);
+    assert(p.bpool_free_tail == tail_before && p.bpool_free_ring[tail_before] == ring_sentinel);
+    /* Corrupt zero in_use with non-full ring and active bitmap bit must reject without mutating ring */
+    pending = 0;
+    p.bpool_free_count = 127;
+    p.bpool_in_use = 0;
+    set_bit(0, p.bpool_slot_in_use);
+    tail_before = p.bpool_free_tail;
+    p.bpool_free_ring[tail_before] = ring_sentinel;
+    warn_count = 0;
+    zx_bpool_free(&p, 0);
+    assert(warn_count == 1 && p.bpool_free_count == 127 && p.bpool_in_use == 0 && !pending);
+    assert(p.bpool_free_tail == tail_before && p.bpool_free_ring[tail_before] == ring_sentinel);
+    assert(zx_bpool_release_idle(&p, true) == -EBUSY);
+    p.bpool_free_count = 128;
+    bitmap_zero(p.bpool_slot_in_use, ZX_BOUNCE_POOL_MAX_SLOTS);
+    jiffies += 120000;
+    assert(zx_bpool_release_idle(&p, true) == 0 && p.bpool_state == ZX_BPOOL_UNINIT && p.bpool_releases == 3);
+
+    /* 4. Concurrent multi-thread alloc/free/batch stress preserving invariant */
+    mock_lock_check = 0;
+    warn_count = 0;
+    assert(zx_bpool_ensure(&p, true) == 0 && p.bpool_lazy_inits == 4);
+    pthread_t th[4];
+    struct worker_ctx ctx[4];
+    for (int i = 0; i < 4; i++) {
+        ctx[i] = (struct worker_ctx){.priv = &p, .id = i};
+        assert(pthread_create(&th[i], NULL, bpool_worker, &ctx[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++)
+        assert(pthread_join(th[i], NULL) == 0);
+    assert(warn_count == 0 && p.bpool_free_count == 128 && p.bpool_in_use == 0);
+    for (size_t i = 0; i < sizeof(p.bpool_slot_in_use) / sizeof(p.bpool_slot_in_use[0]); i++)
+        assert(p.bpool_slot_in_use[i] == 0);
+    jiffies = p.bpool_idle_since + 120000;
+    assert(zx_bpool_release_idle(&p, true) == 0 && p.bpool_state == ZX_BPOOL_UNINIT && p.bpool_releases == 4);
+    return 0;
+}
+'''
+        binary = self.root / 'run_bpool'
+        subprocess.run(['clang', '-std=gnu11', '-Wall', '-Werror', '-pthread', '-x', 'c',
+                        '-o', binary, '-'], input=src, text=True, check=True)
+        subprocess.run([binary], check=True)

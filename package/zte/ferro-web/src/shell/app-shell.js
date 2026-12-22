@@ -49,8 +49,47 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   let renderSeq = 0;
   let shellMounted = false;
   let txTickTimer = null;
+  let txExpireRetryTimer = null;
+  let txExpireRetries = 0;
+  let shellDestroyed = false;
   let txRemainingLocal = 0;
   let txBannerKey = '';
+  let txExpireRefreshSent = false;
+  let txPendingWaitUsed = false;
+  let txWasPending = false;
+  let txConfirmSucceeded = false;
+  const clearTxRetryTimer = (resetCount = true) => {
+    if (txExpireRetryTimer) {
+      clearTimeout(txExpireRetryTimer);
+      txExpireRetryTimer = null;
+    }
+    if (resetCount) txExpireRetries = 0;
+  };
+  const clearTxTimer = (resetRetry = true) => {
+    if (txTickTimer) {
+      clearInterval(txTickTimer);
+      txTickTimer = null;
+    }
+    if (resetRetry) clearTxRetryTimer();
+  };
+  const scheduleTxExpireRetry = (fn) => {
+    clearTxRetryTimer(false);
+    if (shellDestroyed || txTickTimer || txExpireRetries >= 5) return;
+    txExpireRetries += 1;
+    txExpireRetryTimer = setTimeout(fn, 3000);
+  };
+  const notifyTxReverted = () => {
+    if (!txWasPending || txConfirmSucceeded) {
+      txWasPending = false;
+      txConfirmSucceeded = false;
+      return;
+    }
+    txWasPending = false;
+    txConfirmSucceeded = false;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    }
+  };
   let showSetupPill = false;
   let setupAuditProbed = false;
   let setupDismissedInSession = false;
@@ -442,7 +481,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.3';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.4';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -471,7 +510,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.3')
+      h('span', { class: 'sb-ver' }, '4.4')
     );
 
     const groups = [
@@ -549,7 +588,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.3');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.4');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -731,7 +770,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   }
 
   function renderBanners() {
-    if (!bannerHost) return;
+    if (!bannerHost || shellDestroyed) return;
     clear(bannerHost);
     txCountdownEl = null;
     const st = store.getState();
@@ -768,62 +807,158 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     const tx = st.txStatus;
+    const isFailed = Boolean(tx && (tx.phase === 'reload_failed' || tx.phase === 'rollback_failed'));
     const isPending = Boolean(
-      tx && (
+      !isFailed && tx && (
         tx.phase === 'pending_confirm'
         || tx.phase === 'applied'
         || tx.state === 'applied'
         || tx.status === 'pending'
       )
     );
-    if (isPending) {
-      const key = `${tx.generation ?? tx.tx_id ?? ''}:${tx.deadline_remaining_s ?? tx.remaining_secs ?? ''}:${tx.phase ?? tx.state ?? ''}`;
+    if (isFailed) {
+      txBannerKey = '';
+      txRemainingLocal = 0;
+      txExpireRefreshSent = false;
+      txPendingWaitUsed = false;
+      txWasPending = false;
+      txConfirmSucceeded = false;
+      clearTxTimer();
+      const errTitle = tx.phase === 'reload_failed' ? '网络配置重载失败' : '网络配置回滚失败';
+      const errDetail = String(tx.detail || tx.message || tx.error || '').trim();
+      const errMeta = tx.tx_id ? `（事务 ${tx.tx_id}）` : '';
+      const errBody = errDetail ? `${errDetail}${errMeta}` : `后台报告${errTitle}${errMeta}，请立即核验网络状态与备份。`;
+      bannerHost.appendChild(
+        h(
+          'div',
+          { role: 'alert' },
+          renderAlert(
+            'danger',
+            errTitle,
+            h(
+              'div',
+              { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+              h('span', null, errBody),
+              h('button', {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => { Promise.resolve(store.refreshTxStatus?.()).catch(() => {}); },
+              }, '刷新状态')
+            )
+          )
+        )
+      );
+    } else if (isPending) {
+      txWasPending = true;
+      txConfirmSucceeded = false;
+      const remField = tx.deadline_remaining_s ?? tx.remaining_secs;
+      const cleanTxId = String(tx.tx_id || '').trim();
+      const cleanTxKind = String(tx.tx_kind || '').trim();
+      const key = `${cleanTxKind}:${cleanTxId}:${tx.generation ?? ''}:${tx.phase ?? tx.state ?? tx.status ?? ''}`;
       if (key !== txBannerKey) {
         txBannerKey = key;
-        const rawRem = Number(tx.deadline_remaining_s ?? tx.remaining_secs ?? 60);
-        txRemainingLocal = Number.isFinite(rawRem) && rawRem > 0 ? Math.round(rawRem) : 60;
+        const rawRem = remField == null || remField === '' ? NaN : Number(remField);
+        txRemainingLocal = Number.isFinite(rawRem) ? Math.max(0, Math.round(rawRem)) : 60;
+        txExpireRefreshSent = false;
+        txPendingWaitUsed = false;
+        clearTxRetryTimer();
       }
-      const formatTxText = (sec) => `新配置正在生效确认期（剩余 ${sec} 秒），如网络正常请点击确认，否则将自动恢复。`;
+      const txPayload = {
+        tx_id: cleanTxId,
+        ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
+      };
+      const formatTxText = (sec) => (
+        sec <= 0
+          ? '确认已超时，正在核验自动恢复状态…'
+          : `新配置正在生效确认期（剩余 ${sec} 秒），如网络正常请点击确认；若失联请勿断电，倒计时结束自动恢复。`
+      );
       txCountdownEl = h('span', null, formatTxText(txRemainingLocal));
-      if (!txTickTimer) {
-        txTickTimer = setInterval(() => {
-          if (txRemainingLocal > 0) txRemainingLocal -= 1;
-          if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal);
-        }, 1000);
-      }
       const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
       const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即恢复');
-      confirmBtn.addEventListener('click', async () => {
+      const expireTxBanner = () => {
+        confirmBtn.disabled = rollbackBtn.disabled = true;
+        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0);
+        clearTxTimer(false);
+        if (!txExpireRefreshSent) {
+          txExpireRefreshSent = true;
+          const checkKey = txBannerKey;
+          const runExpireCheck = () => {
+            txExpireRetryTimer = null;
+            if (shellDestroyed || txBannerKey !== checkKey || txTickTimer) return;
+            const prevTx = store.getState().txStatus;
+            let p;
+            try { p = Promise.resolve(store.refreshTxStatus?.()); } catch (err) { p = Promise.reject(err); }
+            p.then((res) => {
+              if (shellDestroyed || txBannerKey !== checkKey) return;
+              if (res === false) throw new Error('tx refresh failed');
+              const cur = store.getState().txStatus;
+              const stillPending = Boolean(cur && (
+                cur.phase === 'pending_confirm'
+                || cur.phase === 'applied'
+                || cur.state === 'applied'
+                || cur.status === 'pending'
+              ));
+              if (!stillPending || cur?.phase === 'rolled_back' || cur?.phase === 'reverted' || cur?.phase === 'expired') {
+                clearTxRetryTimer();
+                notifyTxReverted();
+                return;
+              }
+              const src = (res && typeof res === 'object') ? res : (res !== null && cur !== prevTx ? cur : null);
+              const rawNextRem = src ? (src.deadline_remaining_s ?? src.remaining_secs) : undefined;
+              const nextRem = rawNextRem == null || rawNextRem === '' ? NaN : Number(rawNextRem);
+              if (Number.isFinite(nextRem) && nextRem > 0 && !txPendingWaitUsed) {
+                txPendingWaitUsed = true;
+                txRemainingLocal = Math.max(1, Math.round(nextRem));
+                txExpireRefreshSent = false;
+                clearTxRetryTimer(false);
+                renderBanners();
+              } else {
+                scheduleTxExpireRetry(runExpireCheck);
+              }
+            }).catch(() => {
+              if (shellDestroyed || txBannerKey !== checkKey) return;
+              scheduleTxExpireRetry(runExpireCheck);
+            });
+          };
+          runExpireCheck();
+        }
+      };
+      clearTxTimer(false);
+      if (txRemainingLocal <= 0) {
+        expireTxBanner();
+      } else {
+        txTickTimer = setInterval(() => {
+          if (txRemainingLocal > 0) txRemainingLocal -= 1;
+          if (txRemainingLocal <= 0) expireTxBanner();
+          else if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal);
+        }, 1000);
+      }
+      const sendTxAction = (url, okMsg, tone, errPrefix) => async () => {
+        if (txRemainingLocal <= 0) return;
         confirmBtn.disabled = rollbackBtn.disabled = true;
         try {
-          await api.post('/api/tx/confirm', {});
-          store.toast('配置已确认生效', 'ok');
+          await api.post(url, txPayload);
+          const isRollback = url === '/api/tx/rollback';
+          if (url === '/api/tx/confirm') txConfirmSucceeded = true;
+          store.toast(okMsg, tone);
           await store.refreshTxStatus();
+          if (isRollback) notifyTxReverted();
         } catch (err) {
-          confirmBtn.disabled = rollbackBtn.disabled = false;
-          store.toast(`确认失败：${err?.message || err}`, 'danger');
+          if (txRemainingLocal > 0) confirmBtn.disabled = rollbackBtn.disabled = false;
+          store.toast(`${errPrefix}：${err?.message || err}`, 'danger');
         }
-      });
-      rollbackBtn.addEventListener('click', async () => {
-        confirmBtn.disabled = rollbackBtn.disabled = true;
-        try {
-          await api.post('/api/tx/rollback', {});
-          store.toast('已撤销并恢复原配置', 'warn');
-          await store.refreshTxStatus();
-        } catch (err) {
-          confirmBtn.disabled = rollbackBtn.disabled = false;
-          store.toast(`恢复失败：${err?.message || err}`, 'danger');
-        }
-      });
+      };
+      confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认生效', 'ok', '确认失败'));
+      rollbackBtn.addEventListener('click', sendTxAction('/api/tx/rollback', '已撤销并恢复原配置', 'warn', '恢复失败'));
       bannerHost.appendChild(
         h('div', { class: 'tx-banner' }, txCountdownEl, h('div', { class: 'row' }, confirmBtn, rollbackBtn))
       );
     } else {
       txBannerKey = '';
-      if (txTickTimer) {
-        clearInterval(txTickTimer);
-        txTickTimer = null;
-      }
+      txExpireRefreshSent = false;
+      txPendingWaitUsed = false;
+      clearTxTimer();
+      notifyTxReverted();
     }
   }
 
@@ -969,6 +1104,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     if (!force && key === lastRenderRouteKey) return;
     lastRenderRouteKey = key;
     const seq = ++renderSeq;
+    for (const ch of viewHost.children || []) ch?._cleanup?.();
     clear(viewHost);
     viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载…'));
     const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
@@ -1076,8 +1212,10 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   return {
     refreshView: () => renderActiveView(true),
     destroy: () => {
+      shellDestroyed = true;
       unsub();
-      if (txTickTimer) clearInterval(txTickTimer);
+      if (viewHost) for (const ch of viewHost.children || []) ch?._cleanup?.();
+      clearTxTimer();
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('ferro:setup-done', onSetupDone);

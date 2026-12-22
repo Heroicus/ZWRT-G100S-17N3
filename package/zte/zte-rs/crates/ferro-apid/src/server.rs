@@ -43,7 +43,7 @@ use crate::domains_net::{
     handle_overview_connections, handle_traffic_apps_get, handle_traffic_apps_override,
     handle_traffic_lowlat, handle_traffic_qos_get, handle_traffic_qos_set,
     handle_traffic_routing_set, handle_wan_dial_log, handle_wan_interfaces_get,
-    handle_wan_interfaces_set, handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6,
+    handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6,
     handle_wan_pon_get, handle_wan_pon_set, handle_wan_tunnels, handle_wireless_mesh_get,
     handle_wireless_radios_get, handle_wireless_roaming_get, handle_wireless_spectrum,
     handle_wireless_ssids_get, handle_wireless_state_post, has_pon_hardware_node,
@@ -2128,10 +2128,13 @@ fn dispatch_rest(
             }
         }
 
-        // --- Transactional Config & Artifacts (`zwrt-txcfg`) ---
-        ("GET", "/api/tx/status") => {
-            handle_tx_status(&shared.tx_state_dir, &shared.tx_config_path, req_id)
-        }
+        // --- Transactional Config & Artifacts (`zwrt-txcfg` + `ferro-net-tx`) ---
+        ("GET", "/api/tx/status") => handle_tx_status(
+            &shared.tx_state_dir,
+            &shared.tx_config_path,
+            shared.cfg.sysroot.as_deref(),
+            req_id,
+        ),
         ("POST", "/api/tx/diff") | ("POST", "/api/tx/preview") => {
             handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
         }
@@ -2143,12 +2146,22 @@ fn dispatch_rest(
             &board,
             req_id,
         ),
-        ("POST", "/api/tx/confirm") => {
-            handle_tx_confirm(&shared.tx_state_dir, &shared.sse, &board, req_id)
-        }
-        ("POST", "/api/tx/rollback") => {
-            handle_tx_rollback(req, &shared.tx_state_dir, &shared.sse, &board, req_id)
-        }
+        ("POST", "/api/tx/confirm") => handle_tx_confirm(
+            req,
+            &shared.tx_state_dir,
+            shared.cfg.sysroot.as_deref(),
+            &shared.sse,
+            &board,
+            req_id,
+        ),
+        ("POST", "/api/tx/rollback") => handle_tx_rollback(
+            req,
+            &shared.tx_state_dir,
+            shared.cfg.sysroot.as_deref(),
+            &shared.sse,
+            &board,
+            req_id,
+        ),
         ("POST", "/api/tx/recover") => handle_tx_recover(&shared.tx_state_dir, &board, req_id),
         ("GET", "/api/tx/drift") => {
             handle_tx_drift(&shared.tx_state_dir, &shared.tx_config_path, req_id)
@@ -2182,7 +2195,13 @@ fn dispatch_rest(
             handle_wan_multiwan(sysroot, &board)
         }
         ("POST", "/api/wan/multiwan") => {
-            handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
+            crate::domains_net::handle_wan_interfaces_set_with_sysroot(
+                req,
+                shared.cfg.sysroot.as_deref(),
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
         }
         ("POST", "/api/wan/flush") => handle_wan_flush(req, sysroot, &board, req_id),
         ("POST", "/api/wan/multiwan/redial") => {
@@ -2199,7 +2218,13 @@ fn dispatch_rest(
         }
         ("GET", "/api/wan/interfaces") => handle_wan_interfaces_get(sysroot, &board),
         ("POST", "/api/wan/interfaces") => {
-            handle_wan_interfaces_set(req, &shared.tx_state_dir, &board, req_id)
+            crate::domains_net::handle_wan_interfaces_set_with_sysroot(
+                req,
+                shared.cfg.sysroot.as_deref(),
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
         }
         ("GET", "/api/wan/ipv6") => handle_wan_ipv6(sysroot, &board),
         ("GET", "/api/wan/iptv") => handle_wan_iptv_get(sysroot, &shared.tx_state_dir, &board),

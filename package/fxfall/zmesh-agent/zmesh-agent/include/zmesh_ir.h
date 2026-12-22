@@ -18,6 +18,8 @@ extern "C" {
 #define ZMESH_AKM_PSK2_SAE      0x03U  /* WPA2-PSK + WPA3-SAE Mixed (sae-mixed) */
 #define ZMESH_AKM_OPEN          0x04U  /* Open / None */
 #define ZMESH_AKM_OWE           0x08U  /* Opportunistic Wireless Encryption */
+#define ZMESH_AKM_F_SAE_COMPAT  0x10U  /* Distinguishes sae-compat (RSN Override 2) from sae-mixed */
+#define ZMESH_AKM_SAE_COMPAT    (ZMESH_AKM_PSK2_SAE | ZMESH_AKM_F_SAE_COMPAT) /* 0x13U */
 
 /* Physical radio operable subband capability flags (FG-QWRT-006 tri-band safety) */
 #define ZMESH_SUBBAND_2G        0x01U  /* 2.4 GHz ch 1..14 */

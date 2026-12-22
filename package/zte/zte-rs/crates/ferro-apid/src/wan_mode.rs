@@ -12,8 +12,7 @@
 //! - Zero external crates, zero AI/MCP, never echoes plaintext passwords in API responses or logs,
 //!   and strips `LD_PRELOAD` before spawning live OpenWrt tools.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,10 +26,11 @@ use zte_npu_ctl::wan_ports::{
     WanBindingResolveError, WanLineIdentity,
 };
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::realtime_sec;
 
 use crate::crypto::random_hex_token;
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
-use crate::snapshot::BoardCapabilities;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 pub const ALLOWED_BRIDGE_PORTS: [&str; 5] = ["lan1", "lan2", "lan3", "lan4", "lan5"];
 pub const DEFAULT_BRIDGE_PORT: &str = "lan1";
@@ -39,11 +39,56 @@ pub const DEFAULT_LAN_IP: &str = "192.168.10.1";
 const BRIDGE_DEV_SECTION: &str = "wan_bridge_dev";
 const BRIDGE_DEV_NAME: &str = "br-wan-bridge";
 const BRIDGE_IFACE_SECTION: &str = "wan_bridge";
+pub(crate) const NET_TX_DIR: &str = "/tmp/ferro-net-tx";
+const NET_TX_LOCK_PATH: &str = "/tmp/ferro-net-tx.lock";
+pub(crate) const NET_TX_TIMEOUT_SECS: u64 = 90;
 
-static WAN_MODE_LOCK: Mutex<()> = Mutex::new(());
+static NETWORK_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+struct FileLockFd(std::os::raw::c_int);
+
+impl Drop for FileLockFd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = zte_sys::libc_ffi::flock(self.0, zte_sys::libc_ffi::LOCK_UN);
+            zte_sys::libc_ffi::close(self.0);
+        }
+    }
+}
+
+pub(crate) struct NetworkWriteGuard {
+    // Drop file lock before releasing the in-process mutex.
+    _file_lock: FileLockFd,
+    _mutex: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn lock_network_write(sysroot: Option<&Path>) -> Result<NetworkWriteGuard, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use zte_sys::libc_ffi::{close, flock, open, LOCK_EX, O_CLOEXEC, O_CREAT, O_RDWR};
+
+    let mutex = NETWORK_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = resolve_in_sysroot(sysroot, NET_TX_LOCK_PATH);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create lock dir: {e}"))?;
+    }
+    let c_path = CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| "invalid lock path")?;
+    let fd = unsafe { open(c_path.as_ptr(), O_CREAT | O_RDWR | O_CLOEXEC, 0o600) };
+    if fd < 0 {
+        return Err(format!("open {} failed", lock_path.display()));
+    }
+    while unsafe { flock(fd, LOCK_EX) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            unsafe { close(fd) };
+            return Err(format!("flock {} failed: {err}", lock_path.display()));
+        }
+    }
+    Ok(NetworkWriteGuard { _file_lock: FileLockFd(fd), _mutex: mutex })
+}
 
 #[derive(Clone, Debug)]
-enum UciEntry {
+pub(crate) enum UciEntry {
     Option {
         key: String,
         val: String,
@@ -58,17 +103,17 @@ enum UciEntry {
 }
 
 #[derive(Clone, Debug)]
-struct UciSection {
+pub(crate) struct UciSection {
     header_raw: String,
-    stype: String,
-    name: Option<String>,
+    pub(crate) stype: String,
+    pub(crate) name: Option<String>,
     entries: Vec<UciEntry>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct UciDocument {
+pub(crate) struct UciDocument {
     preamble: Vec<String>,
-    sections: Vec<UciSection>,
+    pub(crate) sections: Vec<UciSection>,
 }
 
 fn format_uci_value(val: &str) -> String {
@@ -85,12 +130,13 @@ fn format_uci_value(val: &str) -> String {
     out
 }
 
-/// Parse one UCI token (single-quoted with `'\''`, double-quoted, or bare word) and return
-/// `(decoded_value, remaining_slice)`.
-fn parse_uci_token(input: &str) -> Option<(String, &str)> {
-    let s = input.trim_start();
+/// Strictly parse one UCI token (single-quoted, double-quoted, or bare word) and return
+/// `Ok(Some((decoded_value, remaining_slice)))`, `Ok(None)` at end/comment, or `Err` on
+/// unterminated quotes or dangling escape backslashes.
+fn parse_uci_token_strict(input: &str) -> Result<Option<(String, &str)>, String> {
+    let s = input.trim_start_matches([' ', '\t']);
     if s.is_empty() || s.starts_with('#') {
-        return None;
+        return Ok(None);
     }
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -99,30 +145,48 @@ fn parse_uci_token(input: &str) -> Option<(String, &str)> {
         match bytes[i] {
             b'\'' => {
                 i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
                     let ch = s[i..].chars().next().unwrap();
                     out.push(ch);
                     i += ch.len_utf8();
                 }
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    i += 1;
+                if !closed {
+                    return Err("unterminated single-quoted string".to_string());
                 }
             }
             b'"' => {
                 i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == b'\\' {
+                        if i + 1 >= bytes.len() {
+                            return Err("dangling escape inside double-quoted string".to_string());
+                        }
                         i += 1;
                     }
                     let ch = s[i..].chars().next().unwrap();
                     out.push(ch);
                     i += ch.len_utf8();
                 }
-                if i < bytes.len() && bytes[i] == b'"' {
-                    i += 1;
+                if !closed {
+                    return Err("unterminated double-quoted string".to_string());
                 }
             }
-            b'\\' if i + 1 < bytes.len() => {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return Err("dangling escape backslash".to_string());
+                }
                 i += 1;
                 let ch = s[i..].chars().next().unwrap();
                 out.push(ch);
@@ -136,7 +200,11 @@ fn parse_uci_token(input: &str) -> Option<(String, &str)> {
             }
         }
     }
-    Some((out, &s[i..]))
+    Ok(Some((out, &s[i..])))
+}
+
+fn is_valid_uci_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 impl UciSection {
@@ -149,7 +217,16 @@ impl UciSection {
         }
     }
 
-    fn get_option(&self, key: &str) -> Option<&str> {
+    pub(crate) fn new_anon(stype: &str) -> Self {
+        Self {
+            header_raw: format!("config {stype}"),
+            stype: stype.to_string(),
+            name: None,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get_option(&self, key: &str) -> Option<&str> {
         let mut found = None;
         for e in &self.entries {
             if let UciEntry::Option { key: k, val, .. } = e {
@@ -161,7 +238,7 @@ impl UciSection {
         found
     }
 
-    fn get_list(&self, key: &str) -> Vec<String> {
+    pub(crate) fn get_list(&self, key: &str) -> Vec<String> {
         let mut out = Vec::new();
         for e in &self.entries {
             match e {
@@ -179,7 +256,14 @@ impl UciSection {
         out
     }
 
-    fn set_option(&mut self, key: &str, val: &str) {
+    pub(crate) fn delete_option(&mut self, key: &str) {
+        self.entries.retain(|e| match e {
+            UciEntry::Option { key: k, .. } | UciEntry::List { key: k, .. } => k != key,
+            UciEntry::Raw(_) => true,
+        });
+    }
+
+    pub(crate) fn set_option(&mut self, key: &str, val: &str) {
         for e in &mut self.entries {
             if let UciEntry::Option {
                 key: k,
@@ -210,7 +294,7 @@ impl UciSection {
         );
     }
 
-    fn set_list(&mut self, key: &str, values: &[String]) {
+    pub(crate) fn set_list(&mut self, key: &str, values: &[String]) {
         let first_pos = self.entries.iter().position(|e| match e {
             UciEntry::List { key: k, .. } | UciEntry::Option { key: k, .. } => k == key,
             UciEntry::Raw(_) => false,
@@ -240,55 +324,96 @@ impl UciSection {
 }
 
 impl UciDocument {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse_strict(raw: &str) -> Result<Self, String> {
+        if raw.trim().is_empty() {
+            return Err("network UCI is empty".to_string());
+        }
+        if let Some(bad) = raw.chars().find(|c| c.is_control() && !matches!(*c, '\t' | '\n' | '\r')) {
+            return Err(format!("invalid control character 0x{:02x}", bad as u32));
+        }
+        let mut doc = Self::default();
+        for (idx, raw_line) in raw.lines().enumerate() {
+            let lineno = idx + 1;
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                match doc.sections.last_mut() {
+                    Some(sec) => sec.entries.push(UciEntry::Raw(line.to_string())),
+                    None => doc.preamble.push(line.to_string()),
+                }
+                continue;
+            }
+            let kw_end = trimmed.find(|c: char| c == ' ' || c == '\t').unwrap_or(trimmed.len());
+            let (kw, rest) = (&trimmed[..kw_end], &trimmed[kw_end..]);
+            let tok = |s| parse_uci_token_strict(s).map_err(|e| format!("line {lineno}: {e}"));
+            match kw {
+                "config" => {
+                    let Some((stype, after)) = tok(rest)? else {
+                        return Err(format!("line {lineno}: missing section type"));
+                    };
+                    if !is_valid_uci_ident(&stype) {
+                        return Err(format!("line {lineno}: invalid section type '{stype}'"));
+                    }
+                    let name = match tok(after)? {
+                        Some((n, tail)) if !n.is_empty() => {
+                            if let Some((extra, _)) = tok(tail)? {
+                                return Err(format!("line {lineno}: trailing token '{extra}'"));
+                            }
+                            Some(n)
+                        }
+                        Some(_) => return Err(format!("line {lineno}: empty section name")),
+                        None => None,
+                    };
+                    doc.sections.push(UciSection { header_raw: line.to_string(), stype, name, entries: Vec::new() });
+                }
+                "option" | "list" => {
+                    let sec = doc.sections.last_mut().ok_or_else(|| format!("line {lineno}: orphan {kw}"))?;
+                    let Some((key, after)) = tok(rest)? else {
+                        return Err(format!("line {lineno}: missing key in {kw}"));
+                    };
+                    if !is_valid_uci_ident(&key) {
+                        return Err(format!("line {lineno}: invalid {kw} key '{key}'"));
+                    }
+                    let Some((val, tail)) = tok(after)? else {
+                        return Err(format!("line {lineno}: missing value for {kw} '{key}'"));
+                    };
+                    if let Some((extra, _)) = tok(tail)? {
+                        return Err(format!("line {lineno}: trailing token '{extra}'"));
+                    }
+                    let raw = Some(line.to_string());
+                    sec.entries.push(if kw == "option" {
+                        UciEntry::Option { key, val, raw }
+                    } else {
+                        UciEntry::List { key, val, raw }
+                    });
+                }
+                _ => return Err(format!("line {lineno}: unknown directive '{kw}'")),
+            }
+        }
+        Ok(doc)
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
         let mut doc = Self::default();
         for raw_line in text.lines() {
             let line = raw_line.trim_end_matches('\r');
             let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("config ")
-                .or_else(|| trimmed.strip_prefix("config\t"))
-            {
-                if let Some((stype, after_type)) = parse_uci_token(rest) {
-                    let name = parse_uci_token(after_type).map(|(n, _)| n);
-                    doc.sections.push(UciSection {
-                        header_raw: line.to_string(),
-                        stype,
-                        name,
-                        entries: Vec::new(),
-                    });
+            if let Some(rest) = trimmed.strip_prefix("config ").or_else(|| trimmed.strip_prefix("config\t")) {
+                if let Ok(Some((stype, after))) = parse_uci_token_strict(rest) {
+                    let name = parse_uci_token_strict(after).ok().flatten().map(|(n, _)| n);
+                    doc.sections.push(UciSection { header_raw: line.to_string(), stype, name, entries: Vec::new() });
                     continue;
                 }
             }
             if let Some(sec) = doc.sections.last_mut() {
-                if let Some(rest) = trimmed
-                    .strip_prefix("option ")
-                    .or_else(|| trimmed.strip_prefix("option\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::Option {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("list ")
-                    .or_else(|| trimmed.strip_prefix("list\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::List {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
+                let kv = trimmed
+                    .strip_prefix("option ").or_else(|| trimmed.strip_prefix("option\t")).map(|r| (true, r))
+                    .or_else(|| trimmed.strip_prefix("list ").or_else(|| trimmed.strip_prefix("list\t")).map(|r| (false, r)));
+                if let Some((is_opt, rest)) = kv {
+                    if let Ok(Some((key, after))) = parse_uci_token_strict(rest) {
+                        let val = parse_uci_token_strict(after).ok().flatten().map(|(v, _)| v).unwrap_or_default();
+                        let raw = Some(line.to_string());
+                        sec.entries.push(if is_opt { UciEntry::Option { key, val, raw } } else { UciEntry::List { key, val, raw } });
                         continue;
                     }
                 }
@@ -300,7 +425,7 @@ impl UciDocument {
         doc
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut out = String::new();
         for line in &self.preamble {
             out.push_str(line);
@@ -344,6 +469,26 @@ impl UciDocument {
         out
     }
 
+    pub(crate) fn canonical_ref(&self, target_idx: usize) -> String {
+        let sec = &self.sections[target_idx];
+        if let Some(ref name) = sec.name {
+            if !name.is_empty() && !name.starts_with('@') {
+                return name.clone();
+            }
+        }
+        let type_idx = self.sections[..target_idx]
+            .iter()
+            .filter(|s| s.stype == sec.stype)
+            .count();
+        format!("@{}[{type_idx}]", sec.stype)
+    }
+
+    pub(crate) fn remove_section_at(&mut self, idx: usize) {
+        if idx < self.sections.len() {
+            self.sections.remove(idx);
+        }
+    }
+
     fn find_named(&self, stype: &str, name: &str) -> Option<&UciSection> {
         self.sections
             .iter()
@@ -369,7 +514,7 @@ impl UciDocument {
     }
 }
 
-fn network_uci_path(sysroot: Option<&Path>) -> PathBuf {
+pub(crate) fn network_uci_path(sysroot: Option<&Path>) -> PathBuf {
     match sysroot {
         Some(root) => root.join("etc/config/network"),
         None => PathBuf::from("/etc/config/network"),
@@ -433,9 +578,10 @@ pub struct WanModeState {
     pub bridge_upstream: String,
     pub lan_ip: String,
     pub br_lan_ports: Vec<String>,
+    pub available_ports: Vec<String>,
 }
 
-fn inspect_wan_mode(doc: &UciDocument) -> WanModeState {
+fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
     let wan = doc.find_named("interface", "wan");
     let wan_proto = wan
         .and_then(|s| s.get_option("proto"))
@@ -470,10 +616,22 @@ fn inspect_wan_mode(doc: &UciDocument) -> WanModeState {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_LAN_IP.to_string());
 
+    let other_bridge_ports =
+        crate::domains_net::ports_occupied_by_other_bridges(doc, &["br-lan", BRIDGE_DEV_NAME]);
     let br_lan_ports = doc
         .find_device_by_name("br-lan")
         .map(|s| s.get_list("ports"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !other_bridge_ports.contains_key(p.split(':').next().unwrap_or(p).trim()))
+        .collect();
+    let available_ports = ALLOWED_BRIDGE_PORTS
+        .iter()
+        .filter(|&&p| {
+            crate::domains_net::is_port_available_for_wan_bridge(doc, sysroot, p).is_ok()
+        })
+        .map(|&p| p.to_string())
+        .collect();
 
     let wan_bridge_if = doc.find_named("interface", BRIDGE_IFACE_SECTION);
     let wan_bridge_dev = doc
@@ -558,11 +716,13 @@ fn inspect_wan_mode(doc: &UciDocument) -> WanModeState {
         bridge_upstream,
         lan_ip,
         br_lan_ports,
+        available_ports,
     }
 }
 
 fn apply_switch_to_bridge(
     doc: &mut UciDocument,
+    sysroot: Option<&Path>,
     bridge_port: &str,
     bridge_vlan_mode: &str,
 ) -> Result<(), (u16, &'static str, String)> {
@@ -580,8 +740,9 @@ fn apply_switch_to_bridge(
             "bridge_vlan_mode must be 'untag' or 'passthrough'".to_string(),
         ));
     }
+    crate::domains_net::is_port_available_for_wan_bridge(doc, sysroot, bridge_port)?;
 
-    let prev_state = inspect_wan_mode(doc);
+    let prev_state = inspect_wan_mode(doc, sysroot);
     let prev_bridged_port = if prev_state.mode == "bridge" && prev_state.bridge_port != bridge_port
     {
         Some(prev_state.bridge_port.clone())
@@ -595,8 +756,10 @@ fn apply_switch_to_bridge(
         format!("{}.{}", prev_state.wan_base_device, prev_state.wan_vlan)
     };
 
-    // Update br-lan ports: return any previously bridged port (if changing ports) and remove
-    // the newly selected bridge_port, refusing to leave br-lan without management ports.
+    // Update br-lan ports: return any previously bridged port (if changing ports and still free)
+    // and remove the newly selected bridge_port, refusing to leave br-lan without management ports.
+    let other_bridge_ports =
+        crate::domains_net::ports_occupied_by_other_bridges(doc, &["br-lan", BRIDGE_DEV_NAME]);
     let br_lan = doc.find_device_by_name_mut("br-lan").ok_or_else(|| {
         (
             409,
@@ -606,7 +769,9 @@ fn apply_switch_to_bridge(
     })?;
     let mut ports = br_lan.get_list("ports");
     if let Some(ref old_p) = prev_bridged_port {
-        insert_port_ordered(&mut ports, old_p);
+        if !other_bridge_ports.contains_key(old_p.as_str()) {
+            insert_port_ordered(&mut ports, old_p);
+        }
     }
     ports.retain(|p| p != bridge_port);
     if ports.is_empty() {
@@ -660,8 +825,11 @@ fn apply_switch_to_bridge(
     Ok(())
 }
 
-fn apply_switch_to_router(doc: &mut UciDocument) -> Result<(), (u16, &'static str, String)> {
-    let prev = inspect_wan_mode(doc);
+fn apply_switch_to_router(
+    doc: &mut UciDocument,
+    sysroot: Option<&Path>,
+) -> Result<(), (u16, &'static str, String)> {
+    let prev = inspect_wan_mode(doc, sysroot);
     let port_to_restore = doc
         .find_named("interface", BRIDGE_IFACE_SECTION)
         .and_then(|s| s.get_option("ferro_bridge_port"))
@@ -692,10 +860,14 @@ fn apply_switch_to_router(doc: &mut UciDocument) -> Result<(), (u16, &'static st
     });
 
     if let Some(port) = port_to_restore {
-        if let Some(br_lan) = doc.find_device_by_name_mut("br-lan") {
-            let mut ports = br_lan.get_list("ports");
-            insert_port_ordered(&mut ports, &port);
-            br_lan.set_list("ports", &ports);
+        let other_bridge_ports =
+            crate::domains_net::ports_occupied_by_other_bridges(doc, &["br-lan", BRIDGE_DEV_NAME]);
+        if !other_bridge_ports.contains_key(port.as_str()) {
+            if let Some(br_lan) = doc.find_device_by_name_mut("br-lan") {
+                let mut ports = br_lan.get_list("ports");
+                insert_port_ordered(&mut ports, &port);
+                br_lan.set_list("ports", &ports);
+            }
         }
     }
 
@@ -711,53 +883,330 @@ fn apply_switch_to_router(doc: &mut UciDocument) -> Result<(), (u16, &'static st
     Ok(())
 }
 
-fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
+pub(crate) fn validate_rendered_network_uci(raw: &str) -> Result<(), String> {
+    let doc = UciDocument::parse_strict(raw)?;
+    let lan = doc
+        .find_named("interface", "lan")
+        .ok_or_else(|| "rendered network UCI missing interface 'lan'".to_string())?;
+    let dev = lan
+        .get_option("device")
+        .or_else(|| lan.get_option("ifname"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "interface 'lan' missing management device".to_string())?;
+    let base = split_device_vlan(dev).0;
+    if doc.find_device_by_name(dev).is_none() && doc.find_device_by_name(&base).is_none() {
+        return Err(format!("missing device section for '{base}'"));
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("network");
-    let tmp = path.with_file_name(format!(
-        ".{fname}.{}.{}.tmp",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp network config: {e}"))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing temp network config: {e}"));
+    Ok(())
+}
+
+pub(crate) fn read_network_uci_strict(net_path: &Path) -> Result<(String, UciDocument), String> {
+    let raw = fs::read_to_string(net_path).map_err(|e| format!("read {}: {e}", net_path.display()))?;
+    let doc = UciDocument::parse_strict(&raw).map_err(|e| format!("invalid UCI {}: {e}", net_path.display()))?;
+    Ok((raw, doc))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetTxHandle {
+    pub tx_id: String,
+    pub deadline_sec: u64,
+    pub remaining_sec: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NetTxStatus {
+    pub tx_id: String,
+    pub deadline_sec: u64,
+    pub remaining_sec: u64,
+    pub phase: String,
+    pub detail: Option<String>,
+}
+
+fn net_tx_dir(sysroot: Option<&Path>) -> PathBuf {
+    resolve_in_sysroot(sysroot, NET_TX_DIR)
+}
+
+fn parse_kv_line(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+        .filter(|v| !v.is_empty())
+}
+
+fn read_active_tx(tx_dir: &Path) -> Option<(String, u64, Option<PathBuf>)> {
+    let text = fs::read_to_string(tx_dir.join("active.tx")).ok()?;
+    let tx_id = parse_kv_line(&text, "tx_id")?;
+    let deadline_sec = parse_kv_line(&text, "deadline_sec")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let target = parse_kv_line(&text, "target").map(PathBuf::from);
+    Some((tx_id, deadline_sec, target))
+}
+
+fn kill_watchdog(tx_dir: &Path) {
+    let pid_path = tx_dir.join("watchdog.pid");
+    if let Ok(text) = fs::read_to_string(&pid_path) {
+        if let Ok(pid) = text.trim().parse::<i32>() {
+            if pid > 1 {
+                unsafe {
+                    let _ = zte_sys::libc_ffi::kill(pid, zte_sys::libc_ffi::SIGTERM);
+                }
+            }
+        }
     }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing /etc/config/network atomically: {e}")
+    let _ = fs::remove_file(&pid_path);
+}
+
+const NET_TX_WATCHDOG_SCRIPT: &str = r#"umask 077
+tx_dir="$1"; tx_id="$2"; net_path="$3"; secs="$4"
+(
+  umask 077
+  sleep "$secs"
+  cur="$(sed -n 's/^tx_id=//p' "$tx_dir/active.tx" 2>/dev/null | head -n 1)"
+  [ "$cur" = "$tx_id" ] || exit 0
+  [ -s "$tx_dir/baseline.network" ] || exit 1
+  tmp="${net_path}.txrb.$$"
+  cp -f "$tx_dir/baseline.network" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$net_path" || { rm -f "$tmp"; exit 1; }
+  rm -rf "$tx_dir"
+  uci revert network >/dev/null 2>&1 || true
+  /etc/init.d/network reload >/dev/null 2>&1 || true
+) </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$tx_dir/watchdog.pid"
+"#;
+
+pub(crate) fn begin_net_tx(
+    sysroot: Option<&Path>,
+    net_path: &Path,
+    baseline_raw: &str,
+    live: bool,
+) -> Result<NetTxHandle, String> {
+    let tx_dir = net_tx_dir(sysroot);
+    fs::create_dir_all(&tx_dir)
+        .map_err(|e| format!("failed to create {}: {e}", tx_dir.display()))?;
+
+    let now = realtime_sec();
+    let baseline_p = tx_dir.join("baseline.network");
+    let has_pending = read_active_tx(&tx_dir).is_some_and(|(_, dl, _)| dl > now)
+        && baseline_p.exists();
+    if !has_pending {
+        if baseline_raw.trim().is_empty() {
+            return Err("network baseline is empty".to_string());
+        }
+        crate::infra::sys::write_atomic_0600(&baseline_p, baseline_raw)?;
+    }
+
+    kill_watchdog(&tx_dir);
+    let tx_id = format!("net-{now}-{}", &random_hex_token()[..12]);
+    let deadline_sec = now.saturating_add(NET_TX_TIMEOUT_SECS);
+    let min_confirm_line = if live {
+        format!("min_confirm_at={}\n", now.saturating_add(2))
+    } else {
+        String::new()
+    };
+    let active_body = format!(
+        "tx_id={tx_id}\ndeadline_sec={deadline_sec}\ntarget={}\n{min_confirm_line}",
+        net_path.display()
+    );
+    crate::infra::sys::write_atomic_0600(&tx_dir.join("active.tx"), &active_body)?;
+
+    Ok(NetTxHandle {
+        tx_id,
+        deadline_sec,
+        remaining_sec: NET_TX_TIMEOUT_SECS,
     })
 }
 
-fn run_uci_commit_network() -> Result<(), String> {
-    let status = Command::new("uci")
-        .args(["commit", "network"])
+pub(crate) fn spawn_net_tx_watchdog(
+    sysroot: Option<&Path>,
+    tx: &NetTxHandle,
+    live: bool,
+) -> Result<(), String> {
+    if !live {
+        return Ok(());
+    }
+    let tx_dir = net_tx_dir(sysroot);
+    let net_path = read_active_tx(&tx_dir)
+        .and_then(|(_, _, t)| t)
+        .unwrap_or_else(|| network_uci_path(sysroot));
+    kill_watchdog(&tx_dir);
+    let secs = tx.remaining_sec.max(1).to_string();
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            NET_TX_WATCHDOG_SCRIPT,
+            "ferro-net-wd",
+            &tx_dir.to_string_lossy(),
+            &tx.tx_id,
+            &net_path.to_string_lossy(),
+            &secs,
+        ])
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to spawn net rollback watchdog: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("net rollback watchdog launcher exited {status}"))
+    }
+}
+
+pub(crate) fn abort_net_tx(sysroot: Option<&Path>, tx_id: &str) {
+    let tx_dir = net_tx_dir(sysroot);
+    if read_active_tx(&tx_dir).is_some_and(|(id, _, _)| id == tx_id) {
+        kill_watchdog(&tx_dir);
+        let _ = fs::remove_dir_all(&tx_dir);
+    }
+}
+
+pub(crate) fn net_tx_status(sysroot: Option<&Path>) -> Option<NetTxStatus> {
+    let (tx_id, deadline_sec, _) = read_active_tx(&net_tx_dir(sysroot))?;
+    let now = realtime_sec();
+    if deadline_sec == 0 || now >= deadline_sec {
+        return None;
+    }
+    Some(NetTxStatus {
+        tx_id,
+        deadline_sec,
+        remaining_sec: deadline_sec - now,
+        phase: "applied".to_string(),
+        detail: None,
+    })
+}
+
+pub(crate) fn confirm_net_tx(
+    sysroot: Option<&Path>,
+    req_tx_id: Option<&str>,
+) -> Result<String, (u16, &'static str, String)> {
+    let tx_dir = net_tx_dir(sysroot);
+    let Some((active_id, deadline_sec, _)) = read_active_tx(&tx_dir) else {
+        return Err((404, "NET_TX_NOT_FOUND", "当前没有待确认的网络事务".to_string()));
+    };
+    let now = realtime_sec();
+    if deadline_sec == 0 || now >= deadline_sec {
+        return Err((
+            409,
+            "NET_TX_EXPIRED",
+            format!("网络事务 '{active_id}' 已超过确认期限，拒绝确认"),
+        ));
+    }
+    if let Some(want) = req_tx_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if want != active_id {
+            return Err((
+                409,
+                "NET_TX_MISMATCH",
+                format!("待确认事务为 '{active_id}'，与请求 '{want}' 不一致"),
+            ));
+        }
+    }
+    let min_confirm_at = fs::read_to_string(tx_dir.join("active.tx"))
+        .ok()
+        .and_then(|t| parse_kv_line(&t, "min_confirm_at"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if min_confirm_at > 0 && now < min_confirm_at {
+        return Err((
+            409,
+            "TX_RELOADING",
+            "网络正在重载生效中，请等待 2 秒后再确认".to_string(),
+        ));
+    }
+    kill_watchdog(&tx_dir);
+    let _ = fs::remove_dir_all(&tx_dir);
+    Ok(active_id)
+}
+
+pub(crate) fn rollback_net_tx(
+    sysroot: Option<&Path>,
+    req_tx_id: Option<&str>,
+    live: bool,
+) -> Result<String, (u16, &'static str, String)> {
+    let tx_dir = net_tx_dir(sysroot);
+    let Some((active_id, _, saved_target)) = read_active_tx(&tx_dir) else {
+        return Err((404, "NET_TX_NOT_FOUND", "当前没有可回滚的网络事务".to_string()));
+    };
+    if let Some(want) = req_tx_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if want != active_id {
+            return Err((
+                409,
+                "NET_TX_MISMATCH",
+                format!("待回滚事务为 '{active_id}'，与请求 '{want}' 不一致"),
+            ));
+        }
+    }
+    let baseline_raw = fs::read_to_string(tx_dir.join("baseline.network"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| (500, "NET_TX_BACKUP_MISSING", "回滚基线缺失".to_string()))?;
+    let target = saved_target.unwrap_or_else(|| network_uci_path(sysroot));
+    write_atomic_preserve_mode(&target, &baseline_raw)
+        .map_err(|e| (500, "UCI_APPLY_ERROR", format!("网络回滚写盘失败: {e}")))?;
+    kill_watchdog(&tx_dir);
+    let _ = fs::remove_dir_all(&tx_dir);
+    if live {
+        let _ = run_uci_revert_network();
+        schedule_live_network_reload(true);
+    }
+    Ok(active_id)
+}
+
+pub(crate) fn run_uci_revert_network() -> Result<(), String> {
+    run_uci_network_cmd("revert")
+}
+
+pub(crate) fn restore_network_with_errors(
+    net_path: &Path,
+    orig_raw: &str,
+    live: bool,
+) -> Result<(), String> {
+    write_atomic_preserve_mode(net_path, orig_raw)?;
+    if !live {
+        return Ok(());
+    }
+    let _ = run_uci_revert_network();
+    let res = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/network", &["reload"], 10_000);
+    crate::live_hw::invalidate_live_caches_for_pkg("network");
+    match res {
+        Ok((0, _, _)) => Ok(()),
+        Ok((code, _, stderr)) => Err(format!("rollback reload exited {code}: {}", stderr.trim())),
+        Err(e) => Err(format!("rollback reload failed: {e}")),
+    }
+}
+
+pub(crate) fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> {
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    crate::infra::sys::write_atomic_mode(path, content.as_bytes(), mode)
+}
+
+/// Preserves existing file mode (defaults to `0o600` when creating anew) so network configs
+/// carrying PPPoE credentials are never widened to world-readable permissions.
+pub(crate) fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_preserve_mode(path, content)
+}
+
+fn run_uci_network_cmd(sub: &str) -> Result<(), String> {
+    let out = Command::new("uci")
+        .args([sub, "network"])
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("failed to run uci commit network: {e}"))?;
-    if status.status.success() {
+        .map_err(|e| format!("uci {sub} network: {e}"))?;
+    if out.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&status.stderr);
-        Err(format!("uci commit network failed: {}", stderr.trim()))
+        Err(format!("uci {sub} network failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+pub(crate) fn run_uci_commit_network() -> Result<(), String> {
+    run_uci_network_cmd("commit")
 }
 
 fn flush_wan_npu_flows_live(board: &BoardCapabilities) -> String {
@@ -793,12 +1242,14 @@ fn flush_wan_npu_flows_live(board: &BoardCapabilities) -> String {
     }
 }
 
-fn schedule_live_network_reload() {
+pub(crate) fn schedule_live_network_reload(live: bool) {
+    if !live {
+        return;
+    }
     let _ = thread::Builder::new()
-        .name("ferro-wan-mode-reload".to_string())
+        .name("ferro-net-reload".to_string())
         .spawn(|| {
-            // Brief delay lets the HTTP 200 JSON response flush cleanly before netifd bounces links.
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(500));
             let _ = Command::new("/etc/init.d/network")
                 .arg("reload")
                 .env_remove("LD_PRELOAD")
@@ -815,8 +1266,10 @@ fn render_wan_mode_json(
     applied_live: Option<bool>,
     npu_flush: Option<&str>,
     message: Option<&str>,
+    tx_handle: Option<&NetTxHandle>,
+    pending_tx: Option<&NetTxStatus>,
 ) -> String {
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     w.kv_bool("ok", true);
     w.kv_str("board_id", &board.board_id);
@@ -834,7 +1287,7 @@ fn render_wan_mode_json(
     w.kv_str("bridge_upstream", &st.bridge_upstream);
     w.key("available_ports");
     w.begin_arr();
-    for p in ALLOWED_BRIDGE_PORTS {
+    for p in &st.available_ports {
         w.val_str(p);
     }
     w.end_arr();
@@ -854,6 +1307,20 @@ fn render_wan_mode_json(
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
+    if let Some(t) = tx_handle {
+        w.kv_str("tx_id", &t.tx_id);
+        w.kv_bool("confirm_required", true);
+        w.kv_u64("rollback_timeout_s", t.remaining_sec);
+        w.kv_str("state", "pending_confirm");
+    }
+    if let Some(pt) = pending_tx {
+        w.key_obj("pending_tx");
+        w.kv_str("tx_id", &pt.tx_id);
+        w.kv_u64("deadline_sec", pt.deadline_sec);
+        w.kv_u64("remaining_sec", pt.remaining_sec);
+        w.kv_u64("rollback_timeout_s", NET_TX_TIMEOUT_SECS);
+        w.end_obj();
+    }
     w.end_obj();
     w.into_string()
 }
@@ -863,11 +1330,15 @@ pub fn handle_wan_mode_get(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     let net_path = network_uci_path(sysroot);
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let doc = UciDocument::parse(&raw);
-    let st = inspect_wan_mode(&doc);
-    HttpResponse::json(200, render_wan_mode_json(board, &st, None, None, None))
+    let st = inspect_wan_mode(&doc, sysroot);
+    let pending = net_tx_status(sysroot);
+    HttpResponse::json(
+        200,
+        render_wan_mode_json(board, &st, None, None, None, None, pending.as_ref()),
+    )
 }
 
-/// `POST /api/wan/mode` — switch cleanly between `bridge` and `router` modes.
+/// `POST /api/wan/mode` — switch cleanly between `bridge` and `router` modes (or confirm/rollback pending tx).
 pub fn handle_wan_mode_post(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -875,6 +1346,39 @@ pub fn handle_wan_mode_post(
     request_id: &str,
 ) -> HttpResponse {
     let body = String::from_utf8_lossy(&req.body);
+    let action = extract_json_string(&body, "action")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(action.as_str(), "confirm_tx" | "rollback_tx") {
+        let _guard = match lock_network_write(sysroot) {
+            Ok(g) => g,
+            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+        };
+        let req_tx = extract_json_string(&body, "tx_id");
+        let res = if action == "confirm_tx" {
+            confirm_net_tx(sysroot, req_tx.as_deref())
+        } else {
+            rollback_net_tx(sysroot, req_tx.as_deref(), sysroot.is_none())
+        };
+        return match res {
+            Ok(tx_id) => {
+                let mut w = JsonWriter::with_capacity(192);
+                w.begin_obj();
+                w.kv_bool("ok", true);
+                w.kv_str("board_id", &board.board_id);
+                w.kv_str("compatible", &board.compatible);
+                w.kv_str("action", &action);
+                w.kv_str("tx_id", &tx_id);
+                w.kv_bool("confirmed", action == "confirm_tx");
+                w.kv_bool("rolled_back", action == "rollback_tx");
+                w.end_obj();
+                HttpResponse::json(200, w.into_string())
+            }
+            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        };
+    }
+
     let target_mode = extract_json_string(&body, "mode")
         .unwrap_or_default()
         .trim()
@@ -897,46 +1401,64 @@ pub fn handle_wan_mode_post(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_BRIDGE_VLAN_MODE.to_string());
 
-    let _guard = WAN_MODE_LOCK.lock().unwrap();
+    let _guard = match lock_network_write(sysroot) {
+        Ok(g) => g,
+        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+    };
     let net_path = network_uci_path(sysroot);
-    let raw = match fs::read_to_string(&net_path) {
-        Ok(s) => s,
+    let (raw, mut doc) = match read_network_uci_strict(&net_path) {
+        Ok(v) => v,
         Err(e) => {
-            return HttpResponse::error_json(
-                500,
-                "UCI_READ_ERROR",
-                &format!("failed to read {}: {e}", net_path.display()),
-                request_id,
-            );
+            return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id);
         }
     };
 
-    let mut doc = UciDocument::parse(&raw);
     let mutate_res = if target_mode == "bridge" {
-        apply_switch_to_bridge(&mut doc, &bridge_port, &bridge_vlan_mode)
+        apply_switch_to_bridge(&mut doc, sysroot, &bridge_port, &bridge_vlan_mode)
     } else {
-        apply_switch_to_router(&mut doc)
+        apply_switch_to_router(&mut doc, sysroot)
     };
     if let Err((status, code, msg)) = mutate_res {
         return HttpResponse::error_json(status, code, &msg, request_id);
     }
+    if let Err((status, code, msg)) =
+        crate::domains_net::validate_mgmt_bridge_candidate(&doc, sysroot)
+    {
+        return HttpResponse::error_json(status, code, &msg, request_id);
+    }
 
     let rendered = doc.render();
-    if let Err(e) = write_atomic_0644(&net_path, &rendered) {
+    if let Err(e) = validate_rendered_network_uci(&rendered) {
+        return HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id);
+    }
+    let live = sysroot.is_none();
+    let tx = match begin_net_tx(sysroot, &net_path, &raw, live) {
+        Ok(t) => t,
+        Err(e) => return HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id),
+    };
+    if let Err(e) = write_atomic_preserve_mode(&net_path, &rendered) {
+        abort_net_tx(sysroot, &tx.tx_id);
         return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
     }
 
-    let new_state = inspect_wan_mode(&doc);
-    let (applied_live, npu_flush) = if sysroot.is_none() {
+    let new_state = inspect_wan_mode(&doc, sysroot);
+    let (applied_live, npu_flush) = if live {
         if let Err(e) = run_uci_commit_network() {
+            let _ = restore_network_with_errors(&net_path, &raw, true);
+            abort_net_tx(sysroot, &tx.tx_id);
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
         if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
             let _ = crate::live_hw::enable_l2br_untagged_params(None);
         }
         let fl = flush_wan_npu_flows_live(board);
-        schedule_live_network_reload();
-        (true, fl)
+        if let Err(e) = spawn_net_tx_watchdog(sysroot, &tx, true) {
+            let _ = restore_network_with_errors(&net_path, &raw, true);
+            abort_net_tx(sysroot, &tx.tx_id);
+            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        schedule_live_network_reload(true);
+        (false, fl)
     } else {
         if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
             let _ = crate::live_hw::enable_l2br_untagged_params(sysroot);
@@ -946,14 +1468,15 @@ pub fn handle_wan_mode_post(
 
     let msg = if new_state.mode == "bridge" {
         format!(
-            "已切换至光猫桥接模式（{} ↔ {}），原拨号配置已完整保留",
+            "已切换至光猫桥接模式（{} ↔ {}），请在 {} 秒内确认连通性，超时自动回滚",
             new_state.bridge_upstream,
-            new_state.bridge_port.to_ascii_uppercase()
+            new_state.bridge_port.to_ascii_uppercase(),
+            tx.remaining_sec
         )
     } else {
         format!(
-            "已切换回路由拨号模式（{}），原桥接网口已归还内网",
-            new_state.wan_device
+            "已切换回路由拨号模式（{}），请在 {} 秒内确认连通性，超时自动回滚",
+            new_state.wan_device, tx.remaining_sec
         )
     };
 
@@ -965,6 +1488,8 @@ pub fn handle_wan_mode_post(
             Some(applied_live),
             Some(&npu_flush),
             Some(&msg),
+            Some(&tx),
+            None,
         ),
     )
 }
@@ -1239,6 +1764,146 @@ config device
             doc3.find_named("interface", "wan").unwrap().get_option("password"),
             Some("S3cret'Pass#41")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_tx_begin_confirm_rollback_and_expired_rejected() {
+        let dir = setup_dir("net_tx");
+        let board = BoardCapabilities::g100s_17n3();
+        let net_path = dir.join("etc/config/network");
+        let orig = fs::read_to_string(&net_path).unwrap();
+
+        let missing = setup_dir("net_tx_missing");
+        fs::remove_file(missing.join("etc/config/network")).unwrap();
+        let r_err = handle_wan_mode_post(&make_req(r#"{"mode":"bridge","bridge_port":"lan1"}"#), Some(&missing), &board, "m");
+        assert_eq!(r_err.status, 500);
+        assert!(String::from_utf8_lossy(&r_err.body).contains("UCI_READ_ERROR"));
+
+        // Switch -> pending tx -> rollback restores baseline verbatim.
+        let p = handle_wan_mode_post(&make_req(r#"{"mode":"bridge","bridge_port":"lan1"}"#), Some(&dir), &board, "sw");
+        assert_eq!(p.status, 200);
+        let pb = String::from_utf8_lossy(&p.body).to_string();
+        let tx_id = extract_json_string(&pb, "tx_id").expect("tx_id");
+        assert!(pb.contains(r#""rollback_timeout_s":90"#));
+        assert!(String::from_utf8_lossy(&handle_wan_mode_get(Some(&dir), &board).body).contains(&tx_id));
+        let rb = handle_wan_mode_post(&make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{tx_id}"}}"#)), Some(&dir), &board, "rb");
+        assert_eq!(rb.status, 200);
+        assert_eq!(fs::read_to_string(&net_path).unwrap(), orig);
+        assert!(net_tx_status(Some(&dir)).is_none());
+
+        // Second edit preserves baseline; abort matches tx_id; confirm clears tx.
+        let t1 = begin_net_tx(Some(&dir), &net_path, &orig, false).unwrap();
+        let edited = orig.replace("192.168.10.1", "192.168.11.1");
+        fs::write(&net_path, &edited).unwrap();
+        let t2 = begin_net_tx(Some(&dir), &net_path, &edited, false).unwrap();
+        assert_eq!(fs::read_to_string(net_tx_dir(Some(&dir)).join("baseline.network")).unwrap(), orig);
+        abort_net_tx(Some(&dir), &t1.tx_id);
+        assert_eq!(net_tx_status(Some(&dir)).unwrap().tx_id, t2.tx_id);
+        assert_eq!(confirm_net_tx(Some(&dir), Some(&t2.tx_id)).unwrap(), t2.tx_id);
+        assert!(net_tx_status(Some(&dir)).is_none());
+
+        // Expired deadline hides status and rejects confirm.
+        let t3 = begin_net_tx(Some(&dir), &net_path, &orig, false).unwrap();
+        assert_eq!(fs::metadata(net_tx_dir(Some(&dir)).join("baseline.network")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(net_tx_dir(Some(&dir)).join("active.tx")).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(net_tx_dir(Some(&dir)).join("active.tx"), format!("tx_id={}\ndeadline_sec=1\n", t3.tx_id)).unwrap();
+        assert!(net_tx_status(Some(&dir)).is_none());
+        assert_eq!(confirm_net_tx(Some(&dir), Some(&t3.tx_id)).unwrap_err().1, "NET_TX_EXPIRED");
+        abort_net_tx(Some(&dir), &t3.tx_id);
+
+        // Polish-1 P1-07/P1-08: preserve mode (default 0600), private watchdog restore, live min_confirm_at guard.
+        let new_cfg = dir.join("etc/config/network.new");
+        write_atomic_preserve_mode(&new_cfg, &orig).unwrap();
+        assert_eq!(fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&new_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic_preserve_mode(&new_cfg, &orig).unwrap();
+        assert_eq!(fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(NET_TX_WATCHDOG_SCRIPT.contains("umask 077"));
+        assert!(NET_TX_WATCHDOG_SCRIPT.contains("chmod 600"));
+        assert!(!NET_TX_WATCHDOG_SCRIPT.contains("chmod 644"));
+        let t_live = begin_net_tx(Some(&dir), &net_path, &orig, true).unwrap();
+        assert_eq!(confirm_net_tx(Some(&dir), Some(&t_live.tx_id)).unwrap_err().1, "TX_RELOADING");
+        assert!(net_tx_dir(Some(&dir)).join("baseline.network").exists());
+        abort_net_tx(Some(&dir), &t_live.tx_id);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn strict_uci_parser_rejects_malformed_and_validates_candidate() {
+        let dir = setup_dir("strict_parse");
+        let bad = [
+            "", "config interface 'lan'\n\toption ipaddr '192.168.10.1'\0\n",
+            "config interface 'lan'\n\toption ipaddr '192.168.10.1\n",
+            "config interface 'lan'\n\toption ipaddr \"192.168.10.1\n",
+            "config interface 'lan'\n\toption proto\n", "\toption proto 'static'\n",
+            "config interface 'lan'\n\tbogus foo 'bar'\n",
+            "config interface 'lan'\n\toption proto 'static' extra\n",
+            "config interface 'lan'\n\toption desc abc\\\n",
+        ];
+        for (i, content) in bad.iter().enumerate() {
+            let p = dir.join(format!("etc/config/bad_{i}"));
+            fs::write(&p, content).unwrap();
+            assert!(read_network_uci_strict(&p).is_err(), "bad_{i} must fail");
+        }
+        let ok_doc = UciDocument::parse_strict(SAMPLE_NETWORK_UCI).unwrap();
+        assert_eq!(ok_doc.find_named("interface", "wan").unwrap().get_option("password"), Some("S3cret'Pass#41"));
+        validate_rendered_network_uci(SAMPLE_NETWORK_UCI).unwrap();
+        assert!(validate_rendered_network_uci("config interface 'wan'\n\toption proto 'dhcp'\n").is_err());
+        assert!(validate_rendered_network_uci("config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_mode_rejects_and_hides_ports_owned_by_other_bridges() {
+        let dir = setup_dir("other_bridge");
+        let net_path = dir.join("etc/config/network");
+        let custom = SAMPLE_NETWORK_UCI
+            .replace("\tlist ports 'lan4'\n", "")
+            + "\nconfig device\n\toption name 'br-iot'\n\toption type 'bridge'\n\tlist ports 'lan4'\n";
+        fs::write(&net_path, &custom).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        let g = String::from_utf8_lossy(&handle_wan_mode_get(Some(&dir), &board).body).to_string();
+        assert!(g.contains(r#""available_ports":["lan1","lan2","lan3","lan5"]"#), "{g}");
+        assert!(!g.contains(r#""br_lan_ports":["lan1","lan2","lan3","lan4""#), "{g}");
+
+        let bad = handle_wan_mode_post(
+            &make_req(r#"{"mode":"bridge","bridge_port":"lan4"}"#),
+            Some(&dir),
+            &board,
+            "b-iot",
+        );
+        assert_eq!(bad.status, 409, "{}", String::from_utf8_lossy(&bad.body));
+        assert!(String::from_utf8_lossy(&bad.body).contains("PORT_IN_USE"));
+
+        // Switch to lan2, then move lan2 into br-iot; switching back to router must skip restoring lan2.
+        assert_eq!(
+            handle_wan_mode_post(
+                &make_req(r#"{"mode":"bridge","bridge_port":"lan2"}"#),
+                Some(&dir),
+                &board,
+                "b-l2"
+            )
+            .status,
+            200
+        );
+        let hijacked = fs::read_to_string(&net_path)
+            .unwrap()
+            .replace("\tlist ports 'lan4'\n", "\tlist ports 'lan4'\n\tlist ports 'lan2'\n");
+        fs::write(&net_path, hijacked).unwrap();
+        assert_eq!(
+            handle_wan_mode_post(&make_req(r#"{"mode":"router"}"#), Some(&dir), &board, "b-rt")
+                .status,
+            200
+        );
+        let doc_after = UciDocument::parse(&fs::read_to_string(&net_path).unwrap());
+        let br_lan_ports = doc_after.find_device_by_name("br-lan").unwrap().get_list("ports");
+        assert!(!br_lan_ports.contains(&"lan2".to_string()), "{br_lan_ports:?}");
+        assert!(!br_lan_ports.contains(&"lan4".to_string()), "{br_lan_ports:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -119,7 +119,9 @@ struct owrt_peer {
 	char               ap_if_2g[16];
 	char               ap_if_5g[16];
 
+	bool               uci_wireless_done;
 	bool               pending_sync;
+	bool               sync_uci_fresh;
 	bool               ft_state_known;
 	bool               ft_enabled;
 	uint16_t           ft_mdid;
@@ -741,6 +743,8 @@ static const char *akm_to_uci_encryption(uint8_t akm_mask, const char *passphras
 {
 	if (!passphrase || !passphrase[0] || (akm_mask & ZMESH_AKM_OPEN) != 0U)
 		return "none";
+	if ((akm_mask & ZMESH_AKM_SAE_COMPAT) == ZMESH_AKM_SAE_COMPAT)
+		return "sae-compat";
 	if ((akm_mask & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE)
 		return "sae-mixed";
 	if ((akm_mask & ZMESH_AKM_SAE) != 0U)
@@ -1076,11 +1080,12 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		const char *eff_pass = host->passphrase;
 		uint8_t eff_akm = host->akm_mask;
 		const char *enc;
-		char esec[64], essid[80], ekey[160], ft_ext[240] = "";
+		char esec[64], essid[80], ekey[160], sec_ext[96] = "", ft_ext[240] = "";
 
-		if (step == OWRT_STEP_UCI_SET_5G && host->split_band && host->ssid_5g[0]) {
-			eff_ssid = host->ssid_5g;
-			if (host->passphrase_5g[0])
+		if (step == OWRT_STEP_UCI_SET_5G && host->split_band) {
+			if (host->ssid_5g[0])
+				eff_ssid = host->ssid_5g;
+			if (host->passphrase_5g[0] || (host->akm_mask_5g & ZMESH_AKM_OPEN) != 0U)
 				eff_pass = host->passphrase_5g;
 			if (host->akm_mask_5g != 0U)
 				eff_akm = host->akm_mask_5g;
@@ -1089,10 +1094,18 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		zmesh_json_escape(essid, sizeof(essid), eff_ssid);
 		zmesh_json_escape(ekey, sizeof(ekey), eff_pass);
+		if (strcmp(enc, "sae-compat") == 0) {
+			(void)snprintf(sec_ext, sizeof(sec_ext),
+				       ",\"ieee80211w\":\"0\",\"gcmp256\":\"1\",\"sae_ext_key\":\"1\"");
+		} else if (strcmp(enc, "sae") == 0) {
+			(void)snprintf(sec_ext, sizeof(sec_ext),
+				       ",\"ieee80211w\":\"2\"");
+		}
 		if (p->ft_state_known) {
 			bool can_ft = p->ft_enabled && strcmp(enc, "none") != 0 &&
 				      strlen(eff_pass) >= 8U;
-			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
+				       strcmp(enc, "sae-compat") == 0);
 			uint16_t mdid = p->ft_mdid ? p->ft_mdid : 0x5A4DU;
 			if (can_ft && is_sae) {
 				char kh[33];
@@ -1119,18 +1132,30 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				"{\"config\":\"wireless\",\"section\":\"%s\","
 				"\"values\":{\"ssid\":\"%s\",\"encryption\":\"%s\","
 				"\"key\":\"%s\",\"ieee80211k\":\"1\","
-				"\"ieee80211v\":\"1\",\"bss_transition\":\"1\"%s}}]}",
-				(unsigned)id, sid, esec, essid, enc, ekey, ft_ext);
+				"\"ieee80211v\":\"1\",\"bss_transition\":\"1\"%s%s}}]}",
+				(unsigned)id, sid, esec, essid, enc, ekey, sec_ext, ft_ext);
 		zmesh_wipe_secret(ekey, sizeof(ekey));
 		break;
 	}
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_DEL_FT_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_DEL_FT_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *enc = akm_to_uci_encryption(host->akm_mask, host->passphrase);
-		bool keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				    strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
+		const char *eff_pass = host->passphrase;
+		uint8_t eff_akm = host->akm_mask;
+		const char *enc;
+		bool keep_psk_gen;
 		char esec[64];
+
+		if (step == OWRT_STEP_UCI_DEL_FT_5G && host->split_band) {
+			if (host->passphrase_5g[0] || (host->akm_mask_5g & ZMESH_AKM_OPEN) != 0U)
+				eff_pass = host->passphrase_5g;
+			if (host->akm_mask_5g != 0U)
+				eff_akm = host->akm_mask_5g;
+		}
+		enc = akm_to_uci_encryption(eff_akm, eff_pass);
+		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
+			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0 &&
+			       strcmp(enc, "sae-compat") != 0;
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
@@ -1473,8 +1498,93 @@ static bool is_plausible_wifi_ifname(const char *s)
 	return false;
 }
 
+static bool owrt_str_eq_trimmed_icase(const char *s, const char *want)
+{
+	size_t wlen = strlen(want);
+
+	while (isspace((unsigned char)*s))
+		s++;
+	if (strncasecmp(s, want, wlen) != 0)
+		return false;
+	s += wlen;
+	while (isspace((unsigned char)*s))
+		s++;
+	return *s == '\0';
+}
+
+static bool owrt_is_uci_true(const char *s)
+{
+	if (!s)
+		return false;
+	return owrt_str_eq_trimmed_icase(s, "1") ||
+	       owrt_str_eq_trimmed_icase(s, "on") ||
+	       owrt_str_eq_trimmed_icase(s, "true") ||
+	       owrt_str_eq_trimmed_icase(s, "yes");
+}
+
+static bool owrt_str_nonempty(const char *s)
+{
+	if (!s)
+		return false;
+	while (isspace((unsigned char)*s))
+		s++;
+	return *s != '\0';
+}
+
+static bool owrt_has_multi_device_json(const char *sb, const char *se)
+{
+	const char *db, *de;
+	char dev[64];
+
+	if (!j_find_field(sb, se, "device", &db, &de))
+		return false;
+	db = j_skip_ws(db, de);
+	if (db < de && *db == '[') {
+		const char *cur = NULL, *eb, *ee;
+		size_t cnt = 0U;
+
+		while (j_next_elem(db, de, &cur, &eb, &ee)) {
+			cnt++;
+			if (cnt > 1U)
+				return true;
+			if (j_val_str(eb, ee, dev, sizeof(dev)) &&
+			    (strchr(dev, ' ') != NULL || strchr(dev, ',') != NULL))
+				return true;
+		}
+		return false;
+	}
+	if (j_val_str(db, de, dev, sizeof(dev)))
+		return strchr(dev, ' ') != NULL || strchr(dev, ',') != NULL;
+	return false;
+}
+
+static bool owrt_is_mlo_iface(const char *sec, const char *ifn,
+			      const char *cb, const char *ce)
+{
+	char val[64] = "";
+	bool bval = false;
+
+	if (sec && strcmp(sec, "zte_wifi7_mlo") == 0)
+		return true;
+	if (ifn && strcmp(ifn, "zte-mld0") == 0)
+		return true;
+	if (!cb || !ce)
+		return false;
+	if (j_get_str(cb, ce, "ifname", val, sizeof(val)) &&
+	    strcmp(val, "zte-mld0") == 0)
+		return true;
+	val[0] = '\0';
+	if ((j_get_bool(cb, ce, "mlo", &bval) && bval) ||
+	    (j_get_str(cb, ce, "mlo", val, sizeof(val)) && owrt_is_uci_true(val)))
+		return true;
+	val[0] = '\0';
+	if (j_get_str(cb, ce, "mld", val, sizeof(val)) && owrt_str_nonempty(val))
+		return true;
+	return owrt_has_multi_device_json(cb, ce);
+}
+
 ZMESH_NOINLINE
-static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
+static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			       const char *pb, const char *pe)
 {
 	const char *vb, *ve, *cur = NULL, *sb, *se;
@@ -1486,7 +1596,13 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 	size_t dev_cnt = 0U;
 
 	if (!j_find_field(pb, pe, "values", &vb, &ve))
-		return;
+		return false;
+	p->uci_sec_2g[0] = '\0';
+	p->uci_sec_5g[0] = '\0';
+	p->ap_if_2g[0] = '\0';
+	p->ap_if_5g[0] = '\0';
+	p->uci_wireless_done = true;
+	p->sync_uci_fresh = true;
 
 	/* Pass 1: wifi-device sections -> radio band map */
 	nd->caps_mask |= ZMESH_CAP_11R_FT;
@@ -1542,6 +1658,8 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			continue;
 		(void)j_get_str(sb, se, "device", dev, sizeof(dev));
 		(void)j_get_str(sb, se, "ifname", ifn, sizeof(ifn));
+		if (owrt_is_mlo_iface(sec, ifn, sb, se))
+			continue;
 		(void)j_get_str(sb, se, "ssid", ssid, sizeof(ssid));
 		{
 			const char *eff_ifn = ifn[0] ? ifn :
@@ -1575,6 +1693,7 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			}
 		}
 	}
+	return true;
 }
 
 ZMESH_NOINLINE
@@ -1583,6 +1702,16 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 {
 	const char *cur = NULL, *rb, *re;
 	char rname[32];
+	char prev_sec_2g[32], prev_sec_5g[32];
+	char prev_if_2g[16], prev_if_5g[16];
+	bool saw_ifs_2g = false, saw_ifs_5g = false;
+	bool kept_2g = false, kept_5g = false;
+	bool mlo_hit_2g = false, mlo_hit_5g = false;
+
+	(void)snprintf(prev_sec_2g, sizeof(prev_sec_2g), "%s", p->uci_sec_2g);
+	(void)snprintf(prev_sec_5g, sizeof(prev_sec_5g), "%s", p->uci_sec_5g);
+	(void)snprintf(prev_if_2g, sizeof(prev_if_2g), "%s", p->ap_if_2g);
+	(void)snprintf(prev_if_5g, sizeof(prev_if_5g), "%s", p->ap_if_5g);
 
 	while (j_next_member(pb, pe, &cur, rname, sizeof(rname), &rb, &re)) {
 		const char *cb, *ce, *ib, *ie, *icur = NULL, *eb, *ee;
@@ -1618,9 +1747,18 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 		}
 
 		if (j_find_field(rb, re, "interfaces", &ib, &ie)) {
+			if (b == 0U && !saw_ifs_2g) {
+				p->uci_sec_2g[0] = '\0';
+				p->ap_if_2g[0] = '\0';
+				saw_ifs_2g = true;
+			} else if (b >= 1U && !saw_ifs_5g) {
+				p->uci_sec_5g[0] = '\0';
+				p->ap_if_5g[0] = '\0';
+				saw_ifs_5g = true;
+			}
 			while (j_next_elem(ib, ie, &icur, &eb, &ee)) {
 				char sec[32] = "", ifn[16] = "", mode[16] = "", ssid[33] = "";
-				const char *icb, *ice;
+				const char *icb = NULL, *ice = NULL;
 
 				(void)j_get_str(eb, ee, "section", sec, sizeof(sec));
 				(void)j_get_str(eb, ee, "ifname", ifn, sizeof(ifn));
@@ -1630,22 +1768,51 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				}
 				if (mode[0] && strcmp(mode, "ap") != 0)
 					continue;
-				if (b == 0U) {
-					if (ifn[0])
-						(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%s", ifn);
-					else if (!p->ap_if_2g[0] && is_plausible_wifi_ifname(sec))
-						(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%.15s", sec);
-					if (sec[0] && !p->uci_sec_2g[0])
-						(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%s", sec);
-				} else {
-					if (ifn[0])
-						(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%s", ifn);
-					else if (!p->ap_if_5g[0] && is_plausible_wifi_ifname(sec))
-						(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%.15s", sec);
-					if (sec[0] && !p->uci_sec_5g[0])
-						(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%s", sec);
+				if (owrt_is_mlo_iface(sec, ifn, icb, ice) ||
+				    owrt_is_mlo_iface(sec, ifn, eb, ee)) {
+					if ((sec[0] && strcmp(sec, prev_sec_2g) == 0) ||
+					    (ifn[0] && strcmp(ifn, prev_if_2g) == 0))
+						mlo_hit_2g = true;
+					if ((sec[0] && strcmp(sec, prev_sec_5g) == 0) ||
+					    (ifn[0] && strcmp(ifn, prev_if_5g) == 0))
+						mlo_hit_5g = true;
+					continue;
 				}
-				if (r) {
+				bool sec_ok;
+				if (b == 0U) {
+					sec_ok = !p->uci_wireless_done ||
+						 (prev_sec_2g[0] && sec[0] &&
+						  strcmp(sec, prev_sec_2g) == 0);
+					if (sec_ok) {
+						kept_2g = true;
+						if (ifn[0])
+							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%s", ifn);
+						else if (!p->ap_if_2g[0] && prev_if_2g[0] &&
+							 prev_sec_2g[0] && strcmp(sec, prev_sec_2g) == 0)
+							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%s", prev_if_2g);
+						else if (!p->ap_if_2g[0] && is_plausible_wifi_ifname(sec))
+							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%.15s", sec);
+						if (sec[0] && !p->uci_sec_2g[0])
+							(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%s", sec);
+					}
+				} else {
+					sec_ok = !p->uci_wireless_done ||
+						 (prev_sec_5g[0] && sec[0] &&
+						  strcmp(sec, prev_sec_5g) == 0);
+					if (sec_ok) {
+						kept_5g = true;
+						if (ifn[0])
+							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%s", ifn);
+						else if (!p->ap_if_5g[0] && prev_if_5g[0] &&
+							 prev_sec_5g[0] && strcmp(sec, prev_sec_5g) == 0)
+							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%s", prev_if_5g);
+						else if (!p->ap_if_5g[0] && is_plausible_wifi_ifname(sec))
+							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%.15s", sec);
+						if (sec[0] && !p->uci_sec_5g[0])
+							(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%s", sec);
+					}
+				}
+				if (r && sec_ok) {
 					if (ifn[0])
 						(void)snprintf(r->ifname, sizeof(r->ifname), "%s", ifn);
 					else if (!r->ifname[0] && is_plausible_wifi_ifname(sec))
@@ -1655,6 +1822,18 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				}
 			}
 		}
+	}
+	if (saw_ifs_2g && kept_2g && !p->uci_sec_2g[0] && !mlo_hit_2g && prev_sec_2g[0])
+		(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%s", prev_sec_2g);
+	if (saw_ifs_5g && kept_5g && !p->uci_sec_5g[0] && !mlo_hit_5g && prev_sec_5g[0])
+		(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%s", prev_sec_5g);
+	if (mlo_hit_2g && prev_sec_2g[0] && strcmp(p->uci_sec_2g, prev_sec_2g) == 0) {
+		p->uci_sec_2g[0] = '\0';
+		p->ap_if_2g[0] = '\0';
+	}
+	if (mlo_hit_5g && prev_sec_5g[0] && strcmp(p->uci_sec_5g, prev_sec_5g) == 0) {
+		p->uci_sec_5g[0] = '\0';
+		p->ap_if_5g[0] = '\0';
 	}
 }
 
@@ -2040,36 +2219,51 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 	if (finished == OWRT_STEP_UCI_GET_WIRELESS)
 		return OWRT_STEP_WIFI_STATUS;
 
-	if (p->pending_sync && (p->uci_sec_2g[0] || p->uci_sec_5g[0])) {
-		bool need_del_ft = p->ft_state_known && !p->ft_enabled;
-		if (finished != OWRT_STEP_UCI_SET_2G &&
-		    finished != OWRT_STEP_UCI_DEL_FT_2G &&
-		    finished != OWRT_STEP_UCI_SET_5G &&
-		    finished != OWRT_STEP_UCI_DEL_FT_5G &&
-		    finished != OWRT_STEP_UCI_APPLY) {
-			if (p->uci_sec_2g[0])
-				return OWRT_STEP_UCI_SET_2G;
-			return OWRT_STEP_UCI_SET_5G;
-		}
-		if (finished == OWRT_STEP_UCI_SET_2G) {
-			if (need_del_ft)
-				return OWRT_STEP_UCI_DEL_FT_2G;
-			if (p->uci_sec_5g[0])
+	if ((p->uci_sec_2g[0] || p->ap_if_2g[0]) &&
+	    owrt_is_mlo_iface(p->uci_sec_2g, p->ap_if_2g, NULL, NULL)) {
+		p->uci_sec_2g[0] = '\0';
+		p->ap_if_2g[0] = '\0';
+	}
+	if ((p->uci_sec_5g[0] || p->ap_if_5g[0]) &&
+	    owrt_is_mlo_iface(p->uci_sec_5g, p->ap_if_5g, NULL, NULL)) {
+		p->uci_sec_5g[0] = '\0';
+		p->ap_if_5g[0] = '\0';
+	}
+	if (p->pending_sync &&
+	    !(finished >= OWRT_STEP_AP_SET_DHCP &&
+	      finished <= OWRT_STEP_AP_ADD_WAN_PORT)) {
+		bool in_wireless_tx = (finished >= OWRT_STEP_UCI_SET_2G &&
+				       finished <= OWRT_STEP_UCI_DEL_FT_5G);
+		if (!p->sync_uci_fresh && finished != OWRT_STEP_UCI_APPLY &&
+		    !in_wireless_tx)
+			return OWRT_STEP_UCI_GET_WIRELESS;
+		if (p->uci_sec_2g[0] || p->uci_sec_5g[0]) {
+			bool need_del_ft = p->ft_state_known && !p->ft_enabled;
+			if (!in_wireless_tx && finished != OWRT_STEP_UCI_APPLY) {
+				if (p->uci_sec_2g[0])
+					return OWRT_STEP_UCI_SET_2G;
 				return OWRT_STEP_UCI_SET_5G;
-			return OWRT_STEP_UCI_APPLY;
+			}
+			if (finished == OWRT_STEP_UCI_SET_2G) {
+				if (need_del_ft)
+					return OWRT_STEP_UCI_DEL_FT_2G;
+				if (p->uci_sec_5g[0])
+					return OWRT_STEP_UCI_SET_5G;
+				return OWRT_STEP_UCI_APPLY;
+			}
+			if (finished == OWRT_STEP_UCI_DEL_FT_2G) {
+				if (p->uci_sec_5g[0])
+					return OWRT_STEP_UCI_SET_5G;
+				return OWRT_STEP_UCI_APPLY;
+			}
+			if (finished == OWRT_STEP_UCI_SET_5G) {
+				if (need_del_ft)
+					return OWRT_STEP_UCI_DEL_FT_5G;
+				return OWRT_STEP_UCI_APPLY;
+			}
+			if (finished == OWRT_STEP_UCI_DEL_FT_5G)
+				return OWRT_STEP_UCI_APPLY;
 		}
-		if (finished == OWRT_STEP_UCI_DEL_FT_2G) {
-			if (p->uci_sec_5g[0])
-				return OWRT_STEP_UCI_SET_5G;
-			return OWRT_STEP_UCI_APPLY;
-		}
-		if (finished == OWRT_STEP_UCI_SET_5G) {
-			if (need_del_ft)
-				return OWRT_STEP_UCI_DEL_FT_5G;
-			return OWRT_STEP_UCI_APPLY;
-		}
-		if (finished == OWRT_STEP_UCI_DEL_FT_5G)
-			return OWRT_STEP_UCI_APPLY;
 	}
 
 	if (finished == OWRT_STEP_WIFI_STATUS) {
@@ -2458,8 +2652,11 @@ static void handle_rpc_response(struct owrt_peer *p,
 		break;
 
 	case OWRT_STEP_UCI_GET_WIRELESS:
-		if (v1b)
-			parse_uci_wireless(p, nd, v1b, v1e);
+		if (!v1b || !parse_uci_wireless(p, nd, v1b, v1e)) {
+			p->last_poll_ms = host->now_ms;
+			p->next_allowed_ms = host->now_ms + OWRT_RETRY_BACKOFF_MS;
+			return;
+		}
 		break;
 
 	case OWRT_STEP_WIFI_STATUS:
@@ -2476,8 +2673,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 				}
 			}
 			p->auto_synced = true;
-			if (need_sync)
+			if (need_sync) {
 				p->pending_sync = true;
+				p->sync_uci_fresh = false;
+			}
 		}
 		break;
 
@@ -2572,6 +2771,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 
 	case OWRT_STEP_UCI_APPLY:
 		p->pending_sync = false;
+		p->sync_uci_fresh = false;
 		p->pending_ap_mode = false;
 		p->pending_confirm = true;
 		if (p->ap_applying)
@@ -3027,6 +3227,7 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 
 	case ZMESH_ACT_WIRELESS_SYNC:
 		p->pending_sync = true;
+		p->sync_uci_fresh = false;
 		p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;
@@ -3090,6 +3291,7 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		p->ft_enabled = act->ft_enable;
 		p->ft_mdid = act->mdid ? act->mdid : 0x5A4DU;
 		p->pending_sync = true;
+		p->sync_uci_fresh = false;
 		p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;

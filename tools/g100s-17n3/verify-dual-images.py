@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.3"
-WIRE_VERSION = "4.3.0"
-SEQUENCE = 430
+VERSION = "4.4"
+WIRE_VERSION = "4.4.0"
+SEQUENCE = 440
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -40,12 +40,17 @@ ROM_EXCLUDED_OPTIONAL_PACKAGES = frozenset({
 })
 COMPANION = "kmod-zte-zx279201"
 COMPANION_MODULES = ("spi-zx279133-ssp", "zx279201")
+VERMAGIC_SUFFIX = "SMP preempt mod_unload aarch64"
+ON_DEMAND_FS_MODULES = (("cifs", "fs-cifs"), ("netfs", "fs-netfs"), ("ntfs3", "fs-ntfs3"))
+FORBIDDEN_AUTOLOAD_MODULES = frozenset({
+    "ksmbd", "cifs", "smb3", "fs_cifs", "fs_smb3", "netfs", "ntfs3", "fs_ntfs3",
+})
 AUTOLOAD = "etc/modules.d/29-zte-zx279201"
 BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/libexec/zwrt-ttyd-reload",
            "etc/init.d/ttyd", "etc/init.d/ferro-apid",
            "etc/init.d/zte-ota-confirm", "etc/init.d/zte-pond", "etc/init.d/cpufreq",
-           "etc/init.d/g100s-lowlat", "sbin/cpuinfo")
+           "etc/init.d/g100s-lowlat", "sbin/cpuinfo", "sbin/mount.ntfs")
 TTYD_BIN = "usr/bin/ttyd"
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
@@ -499,10 +504,12 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 28), ("kmod-zte-npu", 28), ("kmod-zte-npu-pon", 28),
-                          ("kmod-zte-zx279201", 28), ("kmod-nf-flow", 28),
-                          ("kmod-nft-offload", 28), ("kmod-npu-tun", 28),
-                          ("kmod-fs-ksmbd", 28),
+    for name, minimum in (("kernel", 29), ("kmod-zte-npu", 29), ("kmod-zte-npu-pon", 29),
+                          ("kmod-zte-zx279201", 29), ("kmod-nf-flow", 29),
+                          ("kmod-nft-offload", 29), ("kmod-npu-tun", 29),
+                          ("kmod-fs-ksmbd", 29),
+                          ("kmod-fs-cifs", 29), ("kmod-fs-netfs", 29),
+                          ("kmod-fs-ntfs3", 29),
                           ("kmod-mt7996e", 22), ("kmod-mac80211", 12), ("wpad-openssl", 11),
                           ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 5),
                           ("netifd", 3), ("firewall4", 4), ("zte-pon-core", 19), ("zte-pon-tools", 19),
@@ -552,6 +559,20 @@ def check_ui_helpers(listing, read):
     require(b"-MLO" not in core_bin, "Legacy -MLO suffix marker found in zte-core")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
+    mount_ntfs = read("sbin/mount.ntfs")
+    require(re.match(rb"^#!/bin/sh(?:[ \t].*)?\r?\n", mount_ntfs),
+            "Bad POSIX shebang in sbin/mount.ntfs")
+    mount_ntfs_code = "\n".join(
+        line.split("#", 1)[0]
+        for line in mount_ntfs.decode("utf-8", errors="replace").splitlines()[1:]
+    )
+    require(
+        re.search(
+            r"(?:^|[;\n|&({]\s*)(?:/sbin/)?modprobe(?:\s+-[A-Za-z]+)*\s+ntfs3(?:\s|$|[;&|)])",
+            mount_ntfs_code,
+        ),
+        "sbin/mount.ntfs must execute `modprobe ntfs3` on demand",
+    )
     expected = [b"mt7996e", b"zte_woe_en=1", b"zte_mld5_direct=1",
                 b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1", b"zte_mru=1"]
     require(read("etc/modules.d/mt7996e").split() == expected,
@@ -590,8 +611,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.3/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.3 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.4/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.4 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -629,7 +650,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.3)")
+            "Missing or unexpected etc/zwrt_version (expected 4.4)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,
@@ -648,8 +669,26 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
             "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 4.0 ROM")
-    require(not re.search(r"squashfs-root/etc/modules(?:-boot)?\.d/\S*ksmbd", listing),
-            "Unconditional ksmbd autoload")
+    for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
+        pattern = mod.replace("_", "[-_]")
+        require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),
+                f"Unconditional {mod} autoload")
+    for row in listing.splitlines():
+        if " squashfs-root/" not in row:
+            continue
+        head, rel = row.split(" squashfs-root/", 1)
+        if head.split()[0].startswith("d"):
+            continue
+        path = rel.split(" -> ", 1)[0]
+        if path.startswith(("etc/modules.d/", "etc/modules-boot.d/")):
+            raw = read(path).decode("utf-8", errors="replace")
+            for line in raw.splitlines():
+                code = line.split("#", 1)[0].strip()
+                if not code:
+                    continue
+                mod = normalize_module_token(code.split()[0])
+                require(mod not in FORBIDDEN_AUTOLOAD_MODULES,
+                        f"Unconditional {mod} autoload in {path}")
     oaf_db = read("usr/share/sqm-npu/oaf.db")
     require(oaf_db.startswith(b"ZOAF") and len(oaf_db) >= 8000, "Missing or truncated ZOAF v2 oaf.db")
 
@@ -741,6 +780,93 @@ def check_npu(module):
         require(b"parmtype=" + param + b":" not in module, f"Debug npu.ko: {param.decode()}")
 
 
+def normalize_module_token(token):
+    name = token.rsplit("/", 1)[-1]
+    for suffix in (".ko.xz", ".ko.gz", ".ko.zst", ".ko"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return name.replace("-", "_")
+
+
+def parse_elf64_ko(path, data):
+    """Validate an uncompressed ELF64 LE ET_REL EM_AARCH64 kernel module without .BTF."""
+    require(len(data) >= 64, f"Truncated ELF header: {path}")
+    require(data[:4] == b"\x7fELF", f"Invalid ELF magic: {path}")
+    require(data[4] == 2, f"Expected ELF64 module: {path}")
+    require(data[5] == 1, f"Expected little-endian ELF module: {path}")
+    require(data[6] == 1, f"Invalid ELF ident version: {path}")
+    (e_type, e_machine, e_version, _e_entry, _e_phoff, e_shoff, _e_flags,
+     e_ehsize, _e_phentsize, _e_phnum, e_shentsize, e_shnum, e_shstrndx) = (
+        struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+    )
+    require(e_type == 1, f"Expected ET_REL module (got {e_type}): {path}")
+    require(e_machine == 183, f"Expected EM_AARCH64 module (got {e_machine}): {path}")
+    require(e_version == 1 and e_ehsize == 64 and e_shentsize == 64,
+            f"Invalid ELF64 header geometry: {path}")
+    require(64 <= e_shoff <= len(data), f"Invalid ELF section header offset: {path}")
+    if e_shnum == 0:
+        require(e_shoff + e_shentsize <= len(data), f"Truncated ELF section 0: {path}")
+        e_shnum = struct.unpack_from("<Q", data, e_shoff + 32)[0]
+        require(e_shnum > 0, f"Empty ELF section table: {path}")
+    require(e_shnum <= (len(data) - e_shoff) // e_shentsize,
+            f"ELF section header table out of bounds: {path}")
+    if e_shstrndx == 0xFFFF:
+        e_shstrndx = struct.unpack_from("<I", data, e_shoff + 40)[0]
+    require(0 < e_shstrndx < e_shnum, f"Invalid ELF shstrndx ({e_shstrndx}): {path}")
+
+    shdrs = [
+        struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + idx * e_shentsize)
+        for idx in range(e_shnum)
+    ]
+    shstr = shdrs[e_shstrndx]
+    require(shstr[1] == 3 and shstr[4] <= len(data) and shstr[5] <= len(data) - shstr[4],
+            f"Invalid .shstrtab section: {path}")
+    shstrtab = data[shstr[4]:shstr[4] + shstr[5]]
+
+    sections = {}
+    for idx, shdr in enumerate(shdrs):
+        sh_name, sh_type, _flags, _addr, sh_offset, sh_size = shdr[:6]
+        require(sh_name < len(shstrtab), f"Section name offset out of bounds: {path}")
+        end = shstrtab.find(b"\0", sh_name)
+        require(end != -1, f"Unterminated section name in .shstrtab: {path}")
+        sec_name = shstrtab[sh_name:end]
+        if idx > 0 and sh_type != 8:  # SHT_NOBITS
+            require(sh_offset <= len(data) and sh_size <= len(data) - sh_offset,
+                    f"Section {sec_name!r} out of bounds: {path}")
+        sections.setdefault(sec_name, []).append((sh_type, sh_offset, sh_size))
+    require(b".BTF" not in sections, f"Unexpected .BTF section in ROM module: {path}")
+    return sections
+
+
+def parse_modinfo(path, data, sections):
+    entries = sections.get(b".modinfo", ())
+    require(len(entries) == 1, f"Expected exactly one .modinfo section in {path}")
+    sh_type, sh_offset, sh_size = entries[0]
+    require(sh_type == 1 and sh_size > 0, f"Invalid .modinfo section in {path}")
+    info = {}
+    for item in data[sh_offset:sh_offset + sh_size].split(b"\0"):
+        if not item:
+            continue
+        key, sep, value = item.partition(b"=")
+        require(sep and key, f"Malformed .modinfo entry in {path}")
+        info.setdefault(key, []).append(value)
+    return info
+
+
+def check_module_modinfo(path, data, name, release):
+    sections = parse_elf64_ko(path, data)
+    info = parse_modinfo(path, data, sections)
+    expected_name = name.replace("-", "_").encode("ascii")
+    expected_vermagic = f"{release} {VERMAGIC_SUFFIX}".encode("ascii")
+    require(info.get(b"name") == [expected_name],
+            f"Wrong .modinfo name in {path}: {info.get(b'name')!r} != {[expected_name]!r}")
+    vermagics = info.get(b"vermagic")
+    require(vermagics is not None and len(vermagics) == 1 and
+            vermagics[0].rstrip(b" ") == expected_vermagic,
+            f"Wrong .modinfo vermagic in {path}: {vermagics!r} != {[expected_vermagic]!r}")
+
+
 def module_data(path, data):
     if path.endswith(".xz"):
         data = lzma.decompress(data, memlimit=128 << 20)
@@ -748,7 +874,7 @@ def module_data(path, data):
         data = gzip.decompress(data)
     elif path.endswith(".zst"):
         data = subprocess.check_output(["zstd", "-dqc"], input=data)
-    require(data.startswith(b"\x7fELF"), f"Invalid module: {path}")
+    parse_elf64_ko(path, data)
     return data
 
 
@@ -790,9 +916,7 @@ def check_companion(read, packages):
         require(module_path(listed, release, name) == path, f"APK file list mismatch: {path}")
         module = module_data(path, read(path))
         # Kbuild converts '-' in the module basename to '_' in ELF .modinfo.
-        require(b"name=" + name.replace("-", "_").encode() + b"\0" in module and
-                b"vermagic=" + release.encode() + b" " in module,
-                f"Wrong module identity or kernel release: {path}")
+        check_module_modinfo(path, module, name, release)
 
 
 def check_rescue_lan1(files, read, release):
@@ -821,7 +945,8 @@ def check_board_gates(board, read, files):
             f"{board} transit signature verification unavailable")
 
 
-def check_board(directory, board, public=None, expected_build=None, signed=False):
+def check_board(directory, board, public=None, expected_build=None, signed=False,
+                fs_module_digests=None):
     base = RELEASE_STEMS[board]
     sysfile = directory / (base + ".bin")
     packages = manifest(directory / (base + ".manifest"))
@@ -846,8 +971,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
         listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}
         driver = module_path(listed, release, name)
         data = module_data(driver, read(driver))
-        require(b"name=" + name.replace("-", "_").encode() + b"\0" in data and
-                b"vermagic=" + release.encode() + b" " in data, "Wrong Wi-Fi module: " + name)
+        check_module_modinfo(driver, data, name, release)
         if name == "mt7996e":
             require(b"g100_mld_woe=direct\0" in data and b"g100_mld_woe=trial\0" not in data,
                     "Mismatched MLD direct profile in mt7996e.ko and preserved-config defaults")
@@ -865,30 +989,40 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
                            b"WOE disabled after reset, using native TX",
                            b"zte_wifi_mld5_add\0", b"zte_wifi_mld5_remove\0"):
                 require(marker in data, f"Missing G100 driver feature: {marker!r}")
-    module = module_path(files, packages["kernel"].split("~")[0], "npu")
+    module = module_path(files, release, "npu")
     npu = module_data(module, read(module))
     require(npu == module_data(module, files[module]), "Transit NPU mismatch")
+    check_module_modinfo(module, npu, "npu", release)
     check_npu(npu)
     require(b"ps_changes=" in npu, "No per-port WOE sleep gate counters")
     require(b"retire_stage=" in npu, "No MLD output retirement diagnostics")
     for file, name in (("mac80211", "mac80211"), ("mt76-core", "mt76")):
         paths = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{file}.list").decode().splitlines()}
         path = module_path(paths, release, name)
-        require(b"ieee80211_txq_aql_pending\0" in module_data(path, read(path)),
+        data = module_data(path, read(path))
+        check_module_modinfo(path, data, name, release)
+        require(b"ieee80211_txq_aql_pending\0" in data,
                 f"Missing PS airtime interface: {name}")
         if name == "mac80211":
-            data = module_data(path, read(path))
             for symbol in (b"ieee80211_sta_ps_aql_limit\0", b"ieee80211_sta_ps_backlog\0"):
                 require(symbol in data, f"Missing PS drain interface: {symbol!r}")
     for pkg, modname in (("nf-flow", "nf_flow_table"), ("nft-offload", "nft_flow_offload")):
         listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}
         path = module_path(listed, release, modname)
         mod_elf = module_data(path, read(path))
+        check_module_modinfo(path, mod_elf, modname, release)
         require(b"BCM-NAT\0" in mod_elf, f"Missing 984 BCM-NAT flowtable coexistence in {modname}.ko")
+    for name, pkg in ON_DEMAND_FS_MODULES:
+        listed = {row.lstrip("/") for row in read(f"lib/apk/packages/kmod-{pkg}.list").decode().splitlines()}
+        path = module_path(listed, release, name)
+        mod_elf = module_data(path, read(path))
+        check_module_modinfo(path, mod_elf, name, release)
+        if fs_module_digests is not None:
+            fs_module_digests[(name, pkg)] = hashlib.sha256(mod_elf).hexdigest()
     return revision, key, packages, system_kernel, build
 
 
-def check_feed(directory, apk, key, packages):
+def check_feed(directory, apk, key, packages, rom_fs_digests=None):
     index = directory / "packages.adb"
     require(not (directory / "public-key.pem").is_symlink() and
             (directory / "public-key.pem").read_bytes() == key, "Feed key mismatch")
@@ -934,6 +1068,36 @@ def check_feed(directory, apk, key, packages):
             f"Missing feed compat packages: {sorted(FEED_COMPAT_PACKAGES - versions.keys())}")
     require(FEED_OPTIONAL_PACKAGES <= versions.keys() and "kmod-fs-btrfs" in versions,
             f"Missing optional feed packages: {sorted((FEED_OPTIONAL_PACKAGES | {'kmod-fs-btrfs'}) - versions.keys())}")
+    if rom_fs_digests is not None:
+        release = packages["kernel"].split("~")[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            key_dir = Path(tmp) / "keys"
+            key_dir.mkdir()
+            (key_dir / "public-key.pem").write_bytes(key)
+            for name, pkg in ON_DEMAND_FS_MODULES:
+                require((name, pkg) in rom_fs_digests, f"Missing ROM digest for {name}")
+                apk_name = f"kmod-{pkg}"
+                require(apk_name in versions, f"Missing feed APK for {apk_name}")
+                apk_path = directory / f"{apk_name}-{versions[apk_name]}.apk"
+                extract_dir = Path(tmp) / f"ex-{pkg}"
+                extract_dir.mkdir()
+                subprocess.run(
+                    [apk, "extract", "--keys-dir", str(key_dir),
+                     "--destination", str(extract_dir), str(apk_path)],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
+                extracted = {
+                    p.relative_to(extract_dir).as_posix()
+                    for p in extract_dir.rglob("*")
+                    if p.is_file() and not p.is_symlink()
+                }
+                mod_rel = module_path(extracted, release, name)
+                apk_mod_elf = module_data(mod_rel, (extract_dir / mod_rel).read_bytes())
+                check_module_modinfo(mod_rel, apk_mod_elf, name, release)
+                apk_digest = hashlib.sha256(apk_mod_elf).hexdigest()
+                require(apk_digest == rom_fs_digests[(name, pkg)],
+                        f"ROM vs feed APK SHA-256 mismatch for {name}: "
+                        f"{rom_fs_digests[(name, pkg)]} != {apk_digest}")
     print(f"Verified {len(signed)} individual APK signatures")
 
 
@@ -981,10 +1145,16 @@ def main():
         required.add(RELEASE_STEMS[BRIDGE_BOARD] + ".bin")
     checksums(args.release, required)
     first = None
+    first_fs_digests = None
     for board in BOARDS:
-        result = check_board(args.release, board, public, args.expected_build_id, signed)
+        board_fs_digests = {}
+        result = check_board(args.release, board, public, args.expected_build_id, signed,
+                             fs_module_digests=board_fs_digests)
         require(first is None or first == result, "Boards differ in kernel, revision, key or manifest")
+        require(first_fs_digests is None or first_fs_digests == board_fs_digests,
+                "Boards differ in on-demand filesystem modules")
         first = result
+        first_fs_digests = board_fs_digests
         print(f"{board}: sysupgrade, LAN1 modules and boot order, transit, manifest OK")
     _, key, packages, _, build = first
     if signed:
@@ -1002,7 +1172,7 @@ def main():
     require(not args.key_sha256 or args.key_sha256.lower() == digest, "Public key pin mismatch")
     print("APK public key DER SHA256:", digest)
     if args.kmods:
-        check_feed(args.kmods, args.apk, key, packages)
+        check_feed(args.kmods, args.apk, key, packages, rom_fs_digests=first_fs_digests)
         print("Signed APK index, kernel dependencies, sizes and checksums OK")
     else:
         print("Feed signature not checked (no --kmods)")

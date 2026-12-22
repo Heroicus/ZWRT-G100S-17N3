@@ -15,11 +15,14 @@
  *           & zmesh.roam.status IPC observability
  */
 #include <assert.h>
+#include <fcntl.h>
 #include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "zmesh_1905.h"
@@ -519,6 +522,616 @@ static void test_m5_r3_and_t3_gating_and_roam_status(void)
 	printf("[PASS] M5-R3 & M5-T3: hetero auto-avoidance, mtwifi SAE gate, 60s boot grace & zmesh.roam.status\n");
 }
 
+/* M5-MLO: sync-local-wifi.uc respects /var/run/zte-wifi7/lock, writes zmesh-sync.pending, and protects active zte_wifi7_mlo */
+static void test_sync_local_wifi_mlo_guard(const char *ucode_bin)
+{
+	char sdir[160] = "/tmp/zmesh-m5-uc-sandbox";
+	char db_json[200], orig_json[200], lock_path[200], pending_path[200], runner[200], cmd[1280];
+	FILE *fp;
+	int lfd;
+
+	(void)snprintf(db_json, sizeof(db_json), "%s/uci_db.json", sdir);
+	(void)snprintf(orig_json, sizeof(orig_json), "%s/orig.json", sdir);
+	(void)snprintf(lock_path, sizeof(lock_path), "%s/zte-wifi7.lock", sdir);
+	(void)snprintf(pending_path, sizeof(pending_path), "%s/zmesh-sync.pending", sdir);
+	(void)snprintf(runner, sizeof(runner), "%s/verify_mlo_guard.uc", sdir);
+	(void)unlink(pending_path);
+
+	/* 1. Non-MLO DB: independently prove exclusive flock blocks a mutation that WOULD happen once unlocked */
+	fp = fopen(db_json, "wb");
+	assert(fp != NULL);
+	fputs("{\n"
+	      "  \"zmesh\": {\n"
+	      "    \"global\": {\n"
+	      "      \".type\": \"zmesh\", \"enabled\": \"1\", \"role\": \"controller\",\n"
+	      "      \"ssid\": \"AfterUnlock\", \"passphrase\": \"UnlockPass#2026\",\n"
+	      "      \"encryption\": \"sae\", \"roam_11r\": \"1\", \"bridge\": \"br-lan\"\n"
+	      "    }\n"
+	      "  },\n"
+	      "  \"wireless\": {\n"
+	      "    \"radio0\": { \".type\": \"wifi-device\", \"band\": \"2g\", \"channel\": \"6\", \"htmode\": \"EHT40\" },\n"
+	      "    \"default_radio0\": {\n"
+	      "      \".type\": \"wifi-iface\", \"device\": \"radio0\", \"mode\": \"ap\", \"network\": \"lan\",\n"
+	      "      \"ssid\": \"BeforeLock\", \"encryption\": \"sae\", \"key\": \"BeforePass#1\", \"disabled\": \"0\"\n"
+	      "    }\n"
+	      "  }\n"
+	      "}\n", fp);
+	fclose(fp);
+
+	fp = fopen(orig_json, "wb");
+	assert(fp != NULL);
+	fputs("{\"version\":2,\"sections\":{\"default_radio0\":{\"orig\":{\"ssid\":\"BeforeLock\"},\"applied\":{\"ssid\":\"BeforeLock\"}}}}\n", fp);
+	fclose(fp);
+
+	lfd = open(lock_path, O_CREAT | O_RDWR, 0600);
+	assert(lfd >= 0);
+	assert(flock(lfd, LOCK_EX | LOCK_NB) == 0);
+
+	/* While lock is held: --force defers without modifying DB, writes 'sync', and exits 0 */
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --force",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	assert(access(pending_path, F_OK) == 0);
+
+	fp = fopen(runner, "wb");
+	assert(fp != NULL);
+	fprintf(fp,
+		"import { readfile } from 'fs';\n"
+		"function die(m) { warn('FAIL: ' + m + '\\n'); exit(1); }\n"
+		"const db = json(readfile('%s'));\n"
+		"if (db.wireless.default_radio0.ssid !== 'BeforeLock') die('locked sync mutated SSID');\n"
+		"if (readfile('%s') !== 'sync\\n') die('pending marker != sync\\n');\n",
+		db_json, pending_path);
+	fclose(fp);
+	(void)snprintf(cmd, sizeof(cmd), "'%s' -L '%s' '%s'", ucode_bin, sdir, runner);
+	assert(system(cmd) == 0);
+
+	/* While lock is held: --restore defers without deleting snapshot, writes 'restore', and exits 0 */
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --restore",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	assert(access(orig_json, F_OK) == 0);
+
+	fp = fopen(runner, "wb");
+	assert(fp != NULL);
+	fprintf(fp,
+		"import { readfile } from 'fs';\n"
+		"function die(m) { warn('FAIL: ' + m + '\\n'); exit(1); }\n"
+		"if (readfile('%s') !== 'restore\\n') die('pending marker != restore\\n');\n",
+		pending_path);
+	fclose(fp);
+	(void)snprintf(cmd, sizeof(cmd), "'%s' -L '%s' '%s'", ucode_bin, sdir, runner);
+	assert(system(cmd) == 0);
+
+	/* Release lock and verify normal --force now applies AfterUnlock. */
+	(void)flock(lfd, LOCK_UN);
+	(void)close(lfd);
+	(void)unlink(pending_path);
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --force",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	fp = fopen(runner, "wb");
+	assert(fp != NULL);
+	fprintf(fp,
+		"import { readfile } from 'fs';\n"
+		"function die(m) { warn('FAIL: ' + m + '\\n'); exit(1); }\n"
+		"const db = json(readfile('%s'));\n"
+		"if (db.wireless.default_radio0.ssid !== 'AfterUnlock') die('unlocked sync did not update SSID');\n",
+		db_json);
+	fclose(fp);
+	(void)snprintf(cmd, sizeof(cmd), "'%s' -L '%s' '%s'", ucode_bin, sdir, runner);
+	assert(system(cmd) == 0);
+
+	/* 2. Active zte_wifi7_mlo with unlocked flock -> primary AP / radio / 11r untouched & snapshot kept on --restore */
+	fp = fopen(db_json, "wb");
+	assert(fp != NULL);
+	fputs("{\n"
+	      "  \"zmesh\": {\n"
+	      "    \"global\": {\n"
+	      "      \".type\": \"zmesh\", \"enabled\": \"1\", \"role\": \"controller\",\n"
+	      "      \"ssid\": \"ZMesh-MLO\", \"passphrase\": \"SaePass#2026\",\n"
+	      "      \"encryption\": \"sae\", \"roam_11r\": \"1\", \"bridge\": \"br-lan\"\n"
+	      "    }\n"
+	      "  },\n"
+	      "  \"wireless\": {\n"
+	      "    \"radio0\": { \".type\": \"wifi-device\", \"band\": \"2g\", \"channel\": \"6\", \"htmode\": \"EHT40\" },\n"
+	      "    \"radio1\": { \".type\": \"wifi-device\", \"band\": \"5g\", \"channel\": \"36\", \"htmode\": \"EHT160\" },\n"
+	      "    \"zte_wifi7_mlo\": {\n"
+	      "      \".type\": \"wifi-iface\", \"zte_owner\": \"zte-wifi7-v2\", \"ifname\": \"zte-mld0\",\n"
+	      "      \"device\": [ \"radio0\", \"radio1\" ], \"mode\": \"ap\", \"network\": \"lan\",\n"
+	      "      \"mlo\": \"1\", \"ssid\": \"KeepMLO\", \"encryption\": \"sae\", \"key\": \"SaePass#2026\",\n"
+	      "      \"ieee80211r\": \"0\", \"disabled\": \"0\"\n"
+	      "    },\n"
+	      "    \"extra_lan\": {\n"
+	      "      \".type\": \"wifi-iface\", \"device\": \"radio0\", \"mode\": \"ap\", \"network\": \"lan\",\n"
+	      "      \"ssid\": \"ExtraAP\", \"encryption\": \"sae\", \"key\": \"ExtraPass#1\", \"ieee80211r\": \"0\", \"disabled\": \"0\"\n"
+	      "    }\n"
+	      "  }\n"
+	      "}\n", fp);
+	fclose(fp);
+	fp = fopen(orig_json, "wb");
+	assert(fp != NULL);
+	fputs("{\"version\":2,\"sections\":{\"radio1\":{\"orig\":{\"channel\":\"149\"},\"applied\":{\"channel\":\"36\"}}}}\n", fp);
+	fclose(fp);
+
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --force",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --restore",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	assert(access(orig_json, F_OK) == 0);
+
+	fp = fopen(runner, "wb");
+	assert(fp != NULL);
+	fprintf(fp,
+		"import { readfile } from 'fs';\n"
+		"function die(m) { warn('FAIL: ' + m + '\\n'); exit(1); }\n"
+		"const db = json(readfile('%s'));\n"
+		"if (db.wireless.radio1.channel !== '36') die('MLO radio1 channel overwritten');\n"
+		"if (db.wireless.zte_wifi7_mlo.ssid !== 'KeepMLO') die('MLO SSID overwritten');\n"
+		"if (db.wireless.zte_wifi7_mlo.ieee80211r !== '0') die('MLO 11r re-enabled');\n"
+		"if (db.wireless.extra_lan.ieee80211r !== '0') die('extra_lan 11r re-enabled on MLO radio');\n",
+		db_json);
+	fclose(fp);
+	(void)snprintf(cmd, sizeof(cmd), "'%s' -L '%s' '%s'", ucode_bin, sdir, runner);
+	assert(system(cmd) == 0);
+	printf("[PASS] M5-MLO: sync-local-wifi.uc lock-block counter-proof + pending marker + active MLO protection\n");
+
+	/* 3. Split-band smart_connect=0 with empty ssid_5g and encryption_5g='sae-compat' preserves 5G sae-compat */
+	fp = fopen(db_json, "wb");
+	assert(fp != NULL);
+	fputs("{\n"
+	      "  \"zmesh\": {\n"
+	      "    \"global\": {\n"
+	      "      \".type\": \"zmesh\", \"enabled\": \"1\", \"role\": \"controller\",\n"
+	      "      \"ssid\": \"SplitNet\", \"passphrase\": \"SplitPass#2026\",\n"
+	      "      \"encryption\": \"psk2\", \"smart_connect\": \"0\",\n"
+	      "      \"ssid_5g\": \"\", \"encryption_5g\": \"sae-compat\",\n"
+	      "      \"roam_11r\": \"1\", \"mobility_domain\": \"5a4d\", \"bridge\": \"br-lan\"\n"
+	      "    }\n"
+	      "  },\n"
+	      "  \"wireless\": {\n"
+	      "    \"radio0\": { \".type\": \"wifi-device\", \"band\": \"2g\", \"channel\": \"6\" },\n"
+	      "    \"radio1\": { \".type\": \"wifi-device\", \"band\": \"5g\", \"channel\": \"36\" },\n"
+	      "    \"default_radio0\": { \".type\": \"wifi-iface\", \"device\": \"radio0\", \"mode\": \"ap\", \"network\": \"lan\", \"ssid\": \"Old\" },\n"
+	      "    \"default_radio1\": { \".type\": \"wifi-iface\", \"device\": \"radio1\", \"mode\": \"ap\", \"network\": \"lan\", \"ssid\": \"Old\" }\n"
+	      "  }\n"
+	      "}\n", fp);
+	fclose(fp);
+	(void)unlink(orig_json);
+	(void)snprintf(cmd, sizeof(cmd),
+		       "ZMESH_UCI_CONFDIR='%s' ZMESH_ORIG_JSON='%s' ZMESH_WIFI7_LOCK='%s' "
+		       "ZMESH_SYNC_PENDING='%s' ZMESH_DRY_RUN=1 "
+		       "'%s' -L '%s' files/sync-local-wifi.uc --force",
+		       sdir, orig_json, lock_path, pending_path, ucode_bin, sdir);
+	assert(system(cmd) == 0);
+	fp = fopen(runner, "wb");
+	assert(fp != NULL);
+	fprintf(fp,
+		"import { readfile } from 'fs';\n"
+		"function die(m) { warn('FAIL: ' + m + '\\n'); exit(1); }\n"
+		"const db = json(readfile('%s'));\n"
+		"const r1 = db.wireless.default_radio1;\n"
+		"if (r1.encryption !== 'sae-compat') die('5G encryption != sae-compat: ' + r1.encryption);\n"
+		"if (r1.ieee80211w !== '0' || r1.gcmp256 !== '1' || r1.sae_ext_key !== '1') die('5G sae-compat flags missing');\n"
+		"if (r1.ft_psk_generate_local !== '0') die('5G sae-compat ft_psk_generate_local != 0');\n"
+		"if (db.wireless.default_radio0.encryption !== 'psk2') die('2G encryption != psk2');\n",
+		db_json);
+	fclose(fp);
+	(void)snprintf(cmd, sizeof(cmd), "'%s' -L '%s' '%s'", ucode_bin, sdir, runner);
+	assert(system(cmd) == 0);
+	printf("[PASS] M5-2B9: sync-local-wifi.uc split_band empty ssid_5g preserves 5G sae-compat\n");
+}
+
+#ifdef ZMESH_BUILTIN_MOD_OWRT_UBUS
+extern void zmesh_owrt_ubus_set_test_dialer(
+	int (*fn)(const char *host, uint16_t port, void *ctx), void *ctx);
+
+struct m5_owrt_mock {
+	int      srv_fd;
+	int      mode; /* 0=mixed, 1=mlo_only, 2=single_ap, 3=single_ap_to_mld, 4=uci_mld_ws_unmarked */
+	unsigned uci_get_calls;
+	unsigned wifi_status_calls;
+	unsigned iwinfo_calls;
+	unsigned uci_set_calls;
+	bool     track_next_rpc;
+	char     first_rpc_after_iwinfo[48];
+	char     set_2g[1024];
+	char     set_5g[1024];
+};
+
+static int m5_owrt_dial(const char *host, uint16_t port, void *ctx)
+{
+	struct m5_owrt_mock *m = (struct m5_owrt_mock *)ctx;
+	int sv[2], fl;
+
+	(void)host;
+	(void)port;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+		return -1;
+	if (m->srv_fd >= 0) {
+		(void)close(m->srv_fd);
+		m->srv_fd = -1;
+	}
+	fl = fcntl(sv[1], F_GETFL, 0);
+	if (fl >= 0)
+		(void)fcntl(sv[1], F_SETFL, fl | O_NONBLOCK);
+	m->srv_fd = sv[1];
+	return sv[0];
+}
+
+static bool m5_owrt_get_cred(void *ctx, const uint8_t al_mac[6],
+			     const char *mgmt_ip, struct zmesh_node_cred *out)
+{
+	(void)ctx;
+	(void)al_mac;
+	(void)mgmt_ip;
+	memset(out, 0, sizeof(*out));
+	(void)snprintf(out->host, sizeof(out->host), "twin:192.0.2.10");
+	out->port = 80U;
+	(void)snprintf(out->username, sizeof(out->username), "root");
+	(void)snprintf(out->password, sizeof(out->password), "TestPass#2026");
+	out->has_explicit = true;
+	return true;
+}
+
+static void m5_owrt_reply_json(int fd, const char *json_body)
+{
+	char resp[4096];
+	int n = snprintf(resp, sizeof(resp),
+			 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+			 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+			 strlen(json_body), json_body);
+	if (n > 0)
+		(void)send(fd, resp, (size_t)n, 0);
+}
+
+static void m5_owrt_pump_srv(struct m5_owrt_mock *m)
+{
+	char buf[4096];
+	ssize_t r;
+	const char *body = NULL;
+	const char *cl;
+	size_t hdr_end = 0U, need = 0U;
+
+	if (m->srv_fd < 0)
+		return;
+	r = recv(m->srv_fd, buf, sizeof(buf) - 1U, MSG_PEEK);
+	if (r <= 0)
+		return;
+	buf[r] = '\0';
+	body = strstr(buf, "\r\n\r\n");
+	if (!body)
+		return;
+	hdr_end = (size_t)((body + 4) - buf);
+	cl = strstr(buf, "Content-Length:");
+	if (cl)
+		need = (size_t)strtoul(cl + 15, NULL, 10);
+	if ((size_t)r < hdr_end + need)
+		return;
+	r = recv(m->srv_fd, buf, hdr_end + need, 0);
+	if (r <= 0)
+		return;
+	buf[r] = '\0';
+
+	if (m->track_next_rpc && !m->first_rpc_after_iwinfo[0]) {
+		const char *tag = strstr(buf, "\"uci\",\"get\"") ? "uci.get" :
+				  strstr(buf, "\"uci\",\"set\"") ? "uci.set" :
+				  strstr(buf, "\"network.wireless\",\"status\"") ? "wifi.status" :
+				  strstr(buf, "\"iwinfo\"") ? "iwinfo" : "other";
+		(void)snprintf(m->first_rpc_after_iwinfo,
+			       sizeof(m->first_rpc_after_iwinfo), "%s", tag);
+	}
+
+	if (strstr(buf, "\"session\",\"login\"")) {
+		m5_owrt_reply_json(m->srv_fd,
+				   "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"ubus_rpc_session\":\"0123456789abcdef0123456789abcdef\"}]}");
+	} else if (strstr(buf, "\"system\",\"board\"")) {
+		m5_owrt_reply_json(m->srv_fd,
+				   "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[0,{\"hostname\":\"ap\",\"model\":\"M\",\"board_name\":\"b\",\"release\":{\"description\":\"OpenWrt\"}}]}");
+	} else if (strstr(buf, "\"uci\",\"get\"") && strstr(buf, "\"wireless\"")) {
+		const char *w_mlo_only =
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[0,{\"values\":{"
+			"\"radio0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\"},"
+			"\"radio1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"36\"},"
+			"\"zte_wifi7_mlo\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"ssid\":\"Z\"},"
+			"\"mld_flag\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"mlo\":\"1\",\"ssid\":\"M1\"},"
+			"\"mld_ref\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\",\"mld\":\"mld0\",\"ssid\":\"M2\"},"
+			"\"multi_arr\":{\".type\":\"wifi-iface\",\"device\":[\"radio0\",\"radio1\"],\"mode\":\"ap\",\"ssid\":\"M3\"},"
+			"\"multi_str\":{\".type\":\"wifi-iface\",\"device\":\"radio0 radio1\",\"mode\":\"ap\",\"ssid\":\"M4\"},"
+			"\"mld_ifn\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"ifname\":\"zte-mld0\",\"mode\":\"ap\",\"ssid\":\"M5\"}"
+			"}}]}";
+		const char *w_mixed =
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[0,{\"values\":{"
+			"\"radio0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\"},"
+			"\"radio1\":{\".type\":\"wifi-device\",\"band\":\"5g\",\"channel\":\"36\"},"
+			"\"zte_wifi7_mlo\":{\".type\":\"wifi-iface\",\"device\":[\"radio0\",\"radio1\"],\"ifname\":\"zte-mld0\",\"mlo\":\"1\",\"mode\":\"ap\",\"ssid\":\"Z\"},"
+			"\"mld_ref\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\",\"mld\":\"mld0\",\"ssid\":\"M2\"},"
+			"\"default_radio0\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"ifname\":\"wlan0\",\"mode\":\"ap\",\"ssid\":\"Old2\"},"
+			"\"default_radio1\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"ifname\":\"wlan1\",\"mode\":\"ap\",\"ssid\":\"Old5\"}"
+			"}}]}";
+		const char *w_single_ap =
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[0,{\"values\":{"
+			"\"radio0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\"},"
+			"\"default_radio0\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"ifname\":\"wlan0\",\"mode\":\"ap\",\"ssid\":\"Old2\"}"
+			"}}]}";
+		const char *w_single_ap_mld =
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[0,{\"values\":{"
+			"\"radio0\":{\".type\":\"wifi-device\",\"band\":\"2g\",\"channel\":\"6\"},"
+			"\"default_radio0\":{\".type\":\"wifi-iface\",\"device\":[\"radio0\",\"radio1\"],\"ifname\":\"wlan0\",\"mlo\":\"1\",\"mode\":\"ap\",\"ssid\":\"Old2\"}"
+			"}}]}";
+		const char *w_resp = (m->mode == 1) ? w_mlo_only :
+				     (m->mode == 2) ? w_single_ap :
+				     (m->mode == 3 || m->mode == 4) ? w_single_ap_mld : w_mixed;
+		m->uci_get_calls++;
+		m5_owrt_reply_json(m->srv_fd, w_resp);
+	} else if (strstr(buf, "\"network.wireless\",\"status\"")) {
+		const char *ws_mlo_only =
+			"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[0,{"
+			"\"radio0\":{\"config\":{\"band\":\"2g\",\"channel\":6},\"interfaces\":["
+			"{\"section\":\"zte_wifi7_mlo\",\"ifname\":\"zte-mld0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Z\"}},"
+			"{\"section\":\"mld_bool\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"mlo\":true,\"ssid\":\"M\"}},"
+			"{\"section\":\"mld_cfg\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"mld\":\"mld0\",\"ssid\":\"M\"}}"
+			"]},"
+			"\"radio1\":{\"config\":{\"band\":\"5g\",\"channel\":36},\"interfaces\":["
+			"{\"section\":\"multi_arr\",\"ifname\":\"wlan1\",\"config\":{\"mode\":\"ap\",\"device\":[\"radio0\",\"radio1\"],\"ssid\":\"M\"}}"
+			"]}}]}";
+		const char *ws_mixed =
+			"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[0,{"
+			"\"radio0\":{\"config\":{\"band\":\"2g\",\"channel\":6},\"interfaces\":["
+			"{\"section\":\"zte_wifi7_mlo\",\"ifname\":\"zte-mld0\",\"config\":{\"mode\":\"ap\",\"mlo\":\"1\",\"ssid\":\"Z\"}},"
+			"{\"section\":\"default_radio0\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Old2\"}}"
+			"]},"
+			"\"radio1\":{\"config\":{\"band\":\"5g\",\"channel\":36},\"interfaces\":["
+			"{\"section\":\"mld_ref\",\"ifname\":\"zte-mld0\",\"config\":{\"mode\":\"ap\",\"mld\":\"mld0\",\"ssid\":\"M2\"}},"
+			"{\"section\":\"default_radio1\",\"ifname\":\"wlan1\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Old5\"}}"
+			"]}}]}";
+		const char *ws_single_ap =
+			"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[0,{"
+			"\"radio0\":{\"config\":{\"band\":\"2g\",\"channel\":6},\"interfaces\":["
+			"{\"section\":\"default_radio0\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Old2\"}}"
+			"]}}]}";
+		const char *ws_single_ap_mld =
+			"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[0,{"
+			"\"radio0\":{\"config\":{\"band\":\"2g\",\"channel\":6},\"interfaces\":["
+			"{\"section\":\"default_radio0\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"mlo\":true,\"device\":[\"radio0\",\"radio1\"],\"ssid\":\"Old2\"}}"
+			"]}}]}";
+		const char *ws_resp = (m->mode == 1) ? ws_mlo_only :
+				      (m->mode == 2 || m->mode == 4) ? ws_single_ap :
+				      (m->mode == 3) ? ws_single_ap_mld : ws_mixed;
+		m->wifi_status_calls++;
+		m5_owrt_reply_json(m->srv_fd, ws_resp);
+	} else if (strstr(buf, "\"iwinfo\"")) {
+		m->iwinfo_calls++;
+		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[0,{}]}");
+	} else if (strstr(buf, "\"uci\",\"set\"")) {
+		m->uci_set_calls++;
+		if (strstr(buf, "\"default_radio0\""))
+			(void)snprintf(m->set_2g, sizeof(m->set_2g), "%s", body + 4);
+		else if (strstr(buf, "\"default_radio1\""))
+			(void)snprintf(m->set_5g, sizeof(m->set_5g), "%s", body + 4);
+		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[0]}");
+	} else {
+		m5_owrt_reply_json(m->srv_fd, "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":[0,{}]}");
+	}
+	(void)close(m->srv_fd);
+	m->srv_fd = -1;
+}
+
+static void test_owrt_mlo_and_split_5g_overrides(void)
+{
+	struct zmeshd_ir_ctx ir;
+	struct m5_owrt_mock srv;
+	struct zmesh_mod_host_api hapi;
+	struct zmesh_node_ir nd;
+	struct zmesh_action_ir act;
+	const uint8_t mac_a[6] = { 0x02, 0x00, 0x5E, 0x00, 0x01, 0x01 };
+	const uint8_t mac_b[6] = { 0x02, 0x00, 0x5E, 0x00, 0x01, 0x02 };
+	const uint8_t mac_c[6] = { 0x02, 0x00, 0x5E, 0x00, 0x01, 0x03 };
+	const uint8_t mac_d[6] = { 0x02, 0x00, 0x5E, 0x00, 0x01, 0x04 };
+	int i;
+
+	zmeshd_ir_init(&ir);
+	zmeshd_ir_register_builtins(&ir);
+	memset(&srv, 0, sizeof(srv));
+	srv.srv_fd = -1;
+	zmesh_owrt_ubus_set_test_dialer(m5_owrt_dial, &srv);
+
+	memset(&hapi, 0, sizeof(hapi));
+	(void)snprintf(hapi.ssid, sizeof(hapi.ssid), "MainNet");
+	(void)snprintf(hapi.passphrase, sizeof(hapi.passphrase), "MainPass#2026");
+	hapi.akm_mask = ZMESH_AKM_PSK2;
+	hapi.split_band = true;
+	hapi.ssid_5g[0] = '\0';
+	hapi.passphrase_5g[0] = '\0';
+	hapi.akm_mask_5g = ZMESH_AKM_SAE_COMPAT;
+	hapi.host_ctx = &srv;
+	hapi.get_node_cred = m5_owrt_get_cred;
+
+	/* 2B #6: MLD/MLO-only peer must never receive uci.set (neither creds nor ieee80211r=1) */
+	srv.mode = 1;
+	memset(&nd, 0, sizeof(nd));
+	memcpy(nd.al_mac, mac_a, 6U);
+	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
+	nd.online = true;
+	memset(&act, 0, sizeof(act));
+	act.kind = ZMESH_ACT_SYNC_FT;
+	act.ft_enable = true;
+	act.mdid = 0x5A4DU;
+	hapi.now_ms = 1000ULL;
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 40; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_set_calls == 0U);
+
+	/* 2B #6 + 2B #9: mixed peer skips MLD/MLO, syncs default_radio1 with 5G sae-compat despite empty ssid_5g */
+	srv.mode = 0;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	srv.set_5g[0] = '\0';
+	memset(&nd, 0, sizeof(nd));
+	memcpy(nd.al_mac, mac_b, 6U);
+	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
+	nd.online = true;
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 60 && strcmp(nd.tx_status, "synced") != 0; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_set_calls == 2U);
+	assert(strstr(srv.set_2g, "\"encryption\":\"psk2+ccmp\"") != NULL);
+	assert(strstr(srv.set_2g, "\"ft_psk_generate_local\":\"1\"") != NULL);
+	assert(strstr(srv.set_5g, "\"ssid\":\"MainNet\"") != NULL);
+	assert(strstr(srv.set_5g, "\"encryption\":\"sae-compat\"") != NULL);
+	assert(strstr(srv.set_5g, "\"ieee80211w\":\"0\"") != NULL);
+	assert(strstr(srv.set_5g, "\"gcmp256\":\"1\"") != NULL);
+	assert(strstr(srv.set_5g, "\"sae_ext_key\":\"1\"") != NULL);
+	assert(strstr(srv.set_5g, "\"ft_psk_generate_local\":\"0\"") != NULL);
+
+	/* Polish-3 2B P1 #1: select plain default_radio0, convert in-place to MLD, re-probe -> cache cleared & zero uci.set/iwinfo */
+	srv.mode = 2;
+	srv.uci_get_calls = 0U;
+	srv.wifi_status_calls = 0U;
+	srv.iwinfo_calls = 0U;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	memset(&nd, 0, sizeof(nd));
+	memcpy(nd.al_mac, mac_c, 6U);
+	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
+	nd.online = true;
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 60 && strcmp(nd.tx_status, "synced") != 0; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_set_calls == 1U);
+	assert(strstr(srv.set_2g, "\"ieee80211r\":\"1\"") != NULL);
+
+	srv.mode = 3;
+	srv.uci_get_calls = 0U;
+	srv.wifi_status_calls = 0U;
+	srv.iwinfo_calls = 0U;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 40; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_get_calls >= 1U);
+	assert(srv.wifi_status_calls >= 1U);
+	assert(srv.iwinfo_calls == 0U);
+	assert(srv.uci_set_calls == 0U);
+	assert(srv.set_2g[0] == '\0');
+
+	/* Codex 2B P1 #1 (Root Cause A): uci.get excludes default_radio0, wifi.status omits MLD markers -> zero uci.set/iwinfo */
+	srv.mode = 4;
+	srv.uci_get_calls = 0U;
+	srv.wifi_status_calls = 0U;
+	srv.iwinfo_calls = 0U;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	memset(&nd, 0, sizeof(nd));
+	memcpy(nd.al_mac, mac_d, 6U);
+	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "owrt_ubus");
+	nd.online = true;
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 40; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_get_calls >= 1U);
+	assert(srv.wifi_status_calls >= 1U);
+	assert(srv.iwinfo_calls == 0U);
+	assert(srv.uci_set_calls == 0U);
+	assert(srv.set_2g[0] == '\0');
+
+	/* Codex 2B P1 #1 (Root Cause B): pending_sync raised mid-poll during IWINFO_2G must refresh uci.get before uci.set */
+	srv.mode = 2;
+	srv.uci_get_calls = 0U;
+	srv.wifi_status_calls = 0U;
+	srv.iwinfo_calls = 0U;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	for (i = 0; i < 60 && strcmp(nd.tx_status, "synced") != 0; ++i) {
+		m5_owrt_pump_srv(&srv);
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	}
+	assert(srv.uci_set_calls == 1U);
+
+	/* Start periodic poll and pause right when IWINFO_2G request is pending on srv_fd */
+	hapi.now_ms += 6000ULL;
+	zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+	m5_owrt_pump_srv(&srv); /* replies to wifi.status */
+	hapi.now_ms += 100ULL;
+	zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U); /* sends iwinfo.info */
+	{
+		char peek[1024];
+		ssize_t pr = recv(srv.srv_fd, peek, sizeof(peek) - 1U, MSG_PEEK);
+		assert(pr > 0);
+		peek[pr] = '\0';
+		assert(strstr(peek, "\"iwinfo\"") != NULL);
+	}
+	/* Now convert default_radio0 to MLD in uci.get (unmarked in wifi.status) and raise pending_sync mid-IWINFO_2G */
+	srv.mode = 4;
+	srv.uci_get_calls = 0U;
+	srv.wifi_status_calls = 0U;
+	srv.iwinfo_calls = 0U;
+	srv.uci_set_calls = 0U;
+	srv.set_2g[0] = '\0';
+	srv.track_next_rpc = false;
+	srv.first_rpc_after_iwinfo[0] = '\0';
+	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
+	m5_owrt_pump_srv(&srv); /* replies to the in-flight iwinfo.info */
+	assert(srv.iwinfo_calls == 1U);
+	srv.iwinfo_calls = 0U;
+	srv.track_next_rpc = true;
+	for (i = 0; i < 40; ++i) {
+		hapi.now_ms += 100ULL;
+		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
+		m5_owrt_pump_srv(&srv);
+	}
+	srv.track_next_rpc = false;
+	assert(strcmp(srv.first_rpc_after_iwinfo, "uci.get") == 0);
+	assert(srv.uci_get_calls >= 1U);
+	assert(srv.wifi_status_calls >= 1U);
+	assert(srv.iwinfo_calls == 0U);
+	assert(srv.uci_set_calls == 0U);
+	assert(srv.set_2g[0] == '\0');
+
+	if (srv.srv_fd >= 0)
+		(void)close(srv.srv_fd);
+	zmesh_owrt_ubus_set_test_dialer(NULL, NULL);
+	zmeshd_ir_destroy(&ir);
+	printf("[PASS] M5-OWRT-2B: MLD/MLO skipped + split_band empty ssid_5g preserves 5G sae-compat\n");
+}
+#endif
+
 int main(void)
 {
 	char ucode_bin[256] = "";
@@ -526,6 +1139,10 @@ int main(void)
 	assert(find_host_ucode(ucode_bin, sizeof(ucode_bin)));
 	test_m5_r1_zero_wire_key_and_vectors(ucode_bin);
 	test_m5_r2_and_r4_ucode_ft_sae_and_luci(ucode_bin);
+	test_sync_local_wifi_mlo_guard(ucode_bin);
+#ifdef ZMESH_BUILTIN_MOD_OWRT_UBUS
+	test_owrt_mlo_and_split_5g_overrides();
+#endif
 	test_m5_r3_and_t3_gating_and_roam_status();
 	printf("=== ALL M5 L3 802.11r AUTO-GATING, FT-SAE, LUCI & OBSERVABILITY TESTS PASSED ===\n");
 	return 0;

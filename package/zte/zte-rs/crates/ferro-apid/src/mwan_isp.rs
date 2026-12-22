@@ -39,6 +39,7 @@ use zwrt_txcfg::write_file_atomic;
 use crate::crypto::random_hex_token;
 use crate::domains_net::{find_json_array_body, parse_uci_file, split_json_array_objects};
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::json::find_json_object_raw;
 use crate::live_hw::run_cmd_capture_timeout;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -526,7 +527,7 @@ pub fn handle_mwan_policy_post(
             if let Some(sh) = extract_json_bool(&body, "sticky_hash") {
                 cfg.sticky_hash = sh;
             }
-            if let Some(w_obj) = find_json_object_body(&body, "weights") {
+            if let Some(w_obj) = find_json_object_raw(&body, "weights") {
                 let mut next_w = BTreeMap::new();
                 for (k, v) in parse_flat_u32_map(w_obj) {
                     if !is_valid_iface_name(&k) {
@@ -543,7 +544,7 @@ pub fn handle_mwan_policy_post(
                 cfg.weights = next_w;
                 weights_updated = true;
             }
-            if let Some(isp_obj) = find_json_object_body(&body, "isp_routes") {
+            if let Some(isp_obj) = find_json_object_raw(&body, "isp_routes") {
                 for key in ["ct", "cu", "cm", "cernet"] {
                     if let Some(val) = extract_json_string(isp_obj, key) {
                         let v = val.trim().to_string();
@@ -1438,14 +1439,14 @@ fn parse_config_json(raw: &str) -> MwanPolicyConfig {
     if let Some(sh) = extract_json_bool(raw, "sticky_hash") {
         cfg.sticky_hash = sh;
     }
-    if let Some(w_obj) = find_json_object_body(raw, "weights") {
+    if let Some(w_obj) = find_json_object_raw(raw, "weights") {
         for (k, v) in parse_flat_u32_map(w_obj) {
             if is_valid_iface_name(&k) {
                 cfg.weights.insert(k, v.clamp(1, 100));
             }
         }
     }
-    if let Some(isp_obj) = find_json_object_body(raw, "isp_routes") {
+    if let Some(isp_obj) = find_json_object_raw(raw, "isp_routes") {
         for key in ["ct", "cu", "cm", "cernet"] {
             if let Some(val) = extract_json_string(isp_obj, key) {
                 if val.is_empty() || is_valid_iface_name(&val) {
@@ -1685,79 +1686,6 @@ fn parse_and_validate_custom_route(obj: &str) -> Result<CustomMwanRoute, String>
         wan_iface,
         enabled,
     })
-}
-
-fn find_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let bytes = json.as_bytes();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            if depth == 1 && json[i..].starts_with(&needle) {
-                let after = json[i + needle.len()..].trim_start();
-                if let Some(after_colon) = after.strip_prefix(':') {
-                    let v = after_colon.trim_start();
-                    if v.starts_with('{') {
-                        let start = (v.as_ptr() as usize) - (json.as_ptr() as usize);
-                        let mut odepth = 0i32;
-                        let mut o_in_str = false;
-                        let mut o_esc = false;
-                        let mut j = start;
-                        while j < bytes.len() {
-                            let c = bytes[j];
-                            if o_in_str {
-                                if o_esc {
-                                    o_esc = false;
-                                } else if c == b'\\' {
-                                    o_esc = true;
-                                } else if c == b'"' {
-                                    o_in_str = false;
-                                }
-                            } else {
-                                match c {
-                                    b'"' => o_in_str = true,
-                                    b'{' => odepth += 1,
-                                    b'}' => {
-                                        odepth -= 1;
-                                        if odepth == 0 {
-                                            return Some(&json[start..=j]);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-            }
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn parse_flat_u32_map(obj: &str) -> Vec<(String, u32)> {

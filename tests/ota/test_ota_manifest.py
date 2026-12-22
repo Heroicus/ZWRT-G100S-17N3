@@ -85,11 +85,12 @@ class TestGenOtaManifest(unittest.TestCase):
         include_sums: bool = True,
         g100s_alias: bool = True,
         payload_suffix: bytes = b"v2.0.0",
+        release_ver: str = "4.4",
     ) -> tuple[Path, dict[str, dict]]:
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
 
-        g100s_name = "FerroOS-G100-17N3-4.3.bin"
+        g100s_name = f"FerroOS-G100-17N3-{release_ver}.bin"
         g100s_dev = "zte,zxen-g100s-17n3" if g100s_alias else "zte,g100s-17n3"
         g100s_meta = {
             "metadata_version": "1.1",
@@ -109,7 +110,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100s_bytes = make_fwtool_image(b"G100S-SYSUPGRADE-" + payload_suffix, g100s_meta)
         (release_dir / g100s_name).write_bytes(g100s_bytes)
 
-        g100p_name = "FerroOS-G100-17N3-4.3-256M-ota-bridge.bin"
+        g100p_name = f"FerroOS-G100-17N3-{release_ver}-256M-ota-bridge.bin"
         g100p_meta = {
             "metadata_version": "1.1",
             "compat_version": "1.0",
@@ -125,7 +126,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100p_bytes = make_fwtool_image(b"G100P-SYSUPGRADE-" + payload_suffix, g100p_meta)
         (release_dir / g100p_name).write_bytes(g100p_bytes)
 
-        n6_name = "FerroOS-G100-17N6-4.3.bin"
+        n6_name = f"FerroOS-G100-17N6-{release_ver}.bin"
         n6_bytes = make_fwtool_image(b"N6-SYSUPGRADE-" + payload_suffix, {
             "metadata_version": "1.1",
             "compat_version": "2.0",
@@ -210,7 +211,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "FerroOS-G100-17N6-4.3.bin"
+        path = release / "FerroOS-G100-17N6-4.4.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
                         {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
@@ -296,12 +297,13 @@ class TestGenOtaManifest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
             validate(v43_bad, signed=True)
 
-        release_v43, _ = self._stage_synthetic_release(subdir="release-v43", payload_suffix=b"v4.3.0")
-        v44_bad = gen["build_manifest"](release_v43, "v4.4.0", now_iso="2026-02-01T00:00:00Z")
-        v44_bad["channels"]["stable"].update(build_id="2" * 40, release_sequence=440, expires_at=1900000000)
+        release_v44, _ = self._stage_synthetic_release(subdir="release-v44", payload_suffix=b"v4.4.0")
+        v45_bad = gen["build_manifest"](release_v44, "v4.5.0", now_iso="2026-02-01T00:00:00Z")
+        v45_bad["channels"]["stable"].update(build_id="2" * 40, release_sequence=450, expires_at=1900000000)
         with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
-            validate(v44_bad, signed=True)
+            validate(v45_bad, signed=True)
 
+        release_v43, _ = self._stage_synthetic_release(subdir="release-v43", payload_suffix=b"v4.3.0", release_ver="4.3")
         # Merge historical v4.2.2 stable with a new signed v4.3 beta channel.
         pub_path = self.tmp / "release.pub"
         sig_path = self.tmp / "v422-latest.json.sig"
@@ -486,7 +488,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "FerroOS-G100-17N3-4.3.bin" in line:
+            if "FerroOS-G100-17N3-4.4.bin" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -504,7 +506,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-4.3.bin" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-4.4.bin" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -593,9 +595,9 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
         expected = {
-            "zte,g100s-17n3": ("FerroOS-G100-17N3-4.3.bin", "2.0"),
-            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-4.3-256M-ota-bridge.bin", "1.0"),
-            "zte,g100p-17n6": ("FerroOS-G100-17N6-4.3.bin", "2.0"),
+            "zte,g100s-17n3": ("FerroOS-G100-17N3-4.4.bin", "2.0"),
+            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-4.4-256M-ota-bridge.bin", "1.0"),
+            "zte,g100p-17n6": ("FerroOS-G100-17N6-4.4.bin", "2.0"),
         }
         self.assertEqual(boards.keys(), expected.keys())
         for board, (name, compat) in expected.items():

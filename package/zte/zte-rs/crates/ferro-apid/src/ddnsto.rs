@@ -11,10 +11,8 @@
 //! - Strips `LD_PRELOAD` before spawning any OpenWrt init/CLI child process.
 //! - Supports full `sysroot` isolation for deterministic offline unit tests.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
@@ -22,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use zte_sys::json::JsonWriter;
 
-use crate::crypto::random_hex_token;
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
-use crate::snapshot::BoardCapabilities;
+use crate::infra::sys::write_atomic_0600;
+use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 const DEFAULT_FEAT_PORT: u16 = 3033;
 const MAX_INDEX: u64 = 99;
@@ -50,251 +49,15 @@ static PROBE_CACHE: Mutex<ProbeCache> = Mutex::new(ProbeCache {
     fetched_at: None,
 });
 
-#[derive(Clone, Debug)]
-enum UciEntry {
-    Option {
-        key: String,
-        val: String,
-        raw: Option<String>,
-    },
-    Raw(String),
+fn ensure_ddnsto_mut(doc: &mut UciDoc) -> &mut UciSection {
+    if let Some(idx) = doc.sections.iter().position(|s| s.stype == "ddnsto") {
+        return &mut doc.sections[idx];
+    }
+    doc.sections.push(UciSection::new_unnamed("ddnsto"));
+    doc.sections.last_mut().unwrap()
 }
 
-#[derive(Clone, Debug)]
-struct UciSection {
-    header_raw: String,
-    stype: String,
-    entries: Vec<UciEntry>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct UciDoc {
-    preamble: Vec<String>,
-    sections: Vec<UciSection>,
-}
-
-fn format_uci_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 2);
-    out.push('\'');
-    for ch in val.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn parse_uci_token(input: &str) -> Option<(String, &str)> {
-    let s = input.trim_start();
-    if s.is_empty() || s.starts_with('#') {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'"' {
-                    i += 1;
-                }
-            }
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => break,
-            _ => {
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Some((out, &s[i..]))
-}
-
-impl UciSection {
-    fn get_option(&self, key: &str) -> Option<&str> {
-        let mut found = None;
-        for e in &self.entries {
-            if let UciEntry::Option { key: k, val, .. } = e {
-                if k == key {
-                    found = Some(val.as_str());
-                }
-            }
-        }
-        found
-    }
-
-    fn set_option(&mut self, key: &str, val: &str) {
-        for e in &mut self.entries {
-            if let UciEntry::Option {
-                key: k,
-                val: v,
-                raw,
-            } = e
-            {
-                if k == key {
-                    *v = val.to_string();
-                    *raw = None;
-                    return;
-                }
-            }
-        }
-        let insert_idx = self
-            .entries
-            .iter()
-            .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len());
-        self.entries.insert(
-            insert_idx,
-            UciEntry::Option {
-                key: key.to_string(),
-                val: val.to_string(),
-                raw: None,
-            },
-        );
-    }
-
-    fn delete_option(&mut self, key: &str) {
-        self.entries
-            .retain(|e| !matches!(e, UciEntry::Option { key: k, .. } if k == key));
-    }
-}
-
-impl UciDoc {
-    fn parse(text: &str) -> Self {
-        let mut doc = Self::default();
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("config ")
-                .or_else(|| trimmed.strip_prefix("config\t"))
-            {
-                if let Some((stype, _)) = parse_uci_token(rest) {
-                    doc.sections.push(UciSection {
-                        header_raw: line.to_string(),
-                        stype,
-                        entries: Vec::new(),
-                    });
-                    continue;
-                }
-            }
-            if let Some(sec) = doc.sections.last_mut() {
-                if let Some(rest) = trimmed
-                    .strip_prefix("option ")
-                    .or_else(|| trimmed.strip_prefix("option\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::Option {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                }
-                sec.entries.push(UciEntry::Raw(line.to_string()));
-            } else {
-                doc.preamble.push(line.to_string());
-            }
-        }
-        doc
-    }
-
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for line in &self.preamble {
-            out.push_str(line);
-            out.push('\n');
-        }
-        for (idx, sec) in self.sections.iter().enumerate() {
-            if idx > 0 && !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(&sec.header_raw);
-            out.push('\n');
-            for entry in &sec.entries {
-                match entry {
-                    UciEntry::Option {
-                        raw: Some(r), ..
-                    }
-                    | UciEntry::Raw(r) => {
-                        out.push_str(r);
-                        out.push('\n');
-                    }
-                    UciEntry::Option {
-                        key,
-                        val,
-                        raw: None,
-                    } => {
-                        out.push_str(&format!("\toption {key} {}\n", format_uci_value(val)));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn first_ddnsto(&self) -> Option<&UciSection> {
-        self.sections.iter().find(|s| s.stype == "ddnsto")
-    }
-
-    fn ensure_ddnsto_mut(&mut self) -> &mut UciSection {
-        if let Some(idx) = self.sections.iter().position(|s| s.stype == "ddnsto") {
-            return &mut self.sections[idx];
-        }
-        self.sections.push(UciSection {
-            header_raw: "config ddnsto".to_string(),
-            stype: "ddnsto".to_string(),
-            entries: Vec::new(),
-        });
-        self.sections.last_mut().unwrap()
-    }
-}
-
-fn resolve_path(sysroot: Option<&Path>, abs: &str) -> PathBuf {
-    match sysroot {
-        Some(root) => root.join(abs.trim_start_matches('/')),
-        None => PathBuf::from(abs),
-    }
-}
-
-fn is_truthy(v: Option<&str>) -> bool {
-    matches!(v, Some("1" | "true" | "yes" | "on"))
-}
-
+// Narrower than infra::sys::has_control_chars (only NUL/CR/LF); kept to preserve behavior.
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
 }
@@ -455,7 +218,7 @@ struct DdnstoConfigState {
 }
 
 fn read_ddnsto_config(doc: &UciDoc) -> DdnstoConfigState {
-    let sec = doc.first_ddnsto();
+    let sec = doc.first_by_type("ddnsto");
     let raw_token = sec
         .and_then(|s| s.get_option("token"))
         .unwrap_or("")
@@ -476,12 +239,12 @@ fn read_ddnsto_config(doc: &UciDoc) -> DdnstoConfigState {
         .unwrap_or(DEFAULT_FEAT_PORT);
 
     DdnstoConfigState {
-        enabled: is_truthy(sec.and_then(|s| s.get_option("enabled"))),
+        enabled: is_uci_truthy(sec.and_then(|s| s.get_option("enabled"))),
         has_token: !raw_token.is_empty(),
         raw_token,
         index,
-        logger: is_truthy(sec.and_then(|s| s.get_option("logger"))),
-        feat_enabled: is_truthy(sec.and_then(|s| s.get_option("feat_enabled"))),
+        logger: is_uci_truthy(sec.and_then(|s| s.get_option("logger"))),
+        feat_enabled: is_uci_truthy(sec.and_then(|s| s.get_option("feat_enabled"))),
         feat_port,
         feat_username: sec
             .and_then(|s| s.get_option("feat_username"))
@@ -506,38 +269,6 @@ fn read_ddnsto_config(doc: &UciDoc) -> DdnstoConfigState {
             .unwrap_or("")
             .to_string(),
     }
-}
-
-fn write_atomic_0600(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
-    }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ddnsto");
-    let tmp = path.with_file_name(format!(
-        ".{fname}.{}.{}.tmp",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp ddnsto config: {e}"))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing temp ddnsto config: {e}"));
-    }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing /etc/config/ddnsto atomically: {e}")
-    })
 }
 
 fn ddnsto_service_action_cmds(action: &str) -> &'static [&'static str] {
@@ -670,12 +401,12 @@ pub fn handle_security_ddnsto_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let bin_path = resolve_path(sysroot, "/usr/sbin/ddnstod");
+    let bin_path = resolve_in_sysroot(sysroot, "/usr/sbin/ddnstod");
     let installed = bin_path.exists();
-    let proc_root = resolve_path(sysroot, "/proc");
+    let proc_root = resolve_in_sysroot(sysroot, "/proc");
     let pid = scan_proc_for_ddnstod(&proc_root);
 
-    let cfg_path = resolve_path(sysroot, "/etc/config/ddnsto");
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ddnsto");
     let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
     let doc = UciDoc::parse(&raw);
     let cfg = read_ddnsto_config(&doc);
@@ -711,10 +442,10 @@ pub fn handle_security_ddnsto_post(
         .filter(|s| !s.is_empty());
 
     let _guard = DDNSTO_LOCK.lock().unwrap();
-    let bin_path = resolve_path(sysroot, "/usr/sbin/ddnstod");
+    let bin_path = resolve_in_sysroot(sysroot, "/usr/sbin/ddnstod");
     let installed = bin_path.exists();
-    let cfg_path = resolve_path(sysroot, "/etc/config/ddnsto");
-    let proc_root = resolve_path(sysroot, "/proc");
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ddnsto");
+    let proc_root = resolve_in_sysroot(sysroot, "/proc");
 
     // Branch 1: Service control action (`start` | `stop` | `restart`).
     if let Some(ref action) = action_opt {
@@ -960,7 +691,7 @@ pub fn handle_security_ddnsto_post(
 
     // Apply validated whitelisted updates to first `config ddnsto` section.
     {
-        let sec = doc.ensure_ddnsto_mut();
+        let sec = ensure_ddnsto_mut(&mut doc);
         if let Some(b) = enabled_upd {
             sec.set_option("enabled", if b { "1" } else { "0" });
         }
@@ -1078,7 +809,7 @@ pub fn handle_security_ddnsto_logs(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let cfg_path = resolve_path(sysroot, "/etc/config/ddnsto");
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ddnsto");
     let doc = UciDoc::parse(&fs::read_to_string(&cfg_path).unwrap_or_default());
     let cfg = read_ddnsto_config(&doc);
     let secrets = [cfg.raw_token.as_str(), cfg.raw_feat_password.as_str()];
@@ -1125,6 +856,8 @@ pub fn handle_security_ddnsto_logs(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     const STOCK_DDNSTO_UCI: &str = "\
 config ddnsto

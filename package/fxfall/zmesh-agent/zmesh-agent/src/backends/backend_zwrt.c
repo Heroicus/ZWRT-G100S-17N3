@@ -37,6 +37,9 @@ struct zwrt_radio_cfg {
 struct zwrt_iface_cfg {
 	char uci_name[32];
 	char device[24];
+	char ifname[24];
+	char zte_owner[24];
+	char mld[32];
 	char network[24];
 	char mode[16];
 	char ssid[36];
@@ -44,7 +47,12 @@ struct zwrt_iface_cfg {
 	char key[68];
 	char mobility_domain[8];
 	char ft_psk_gen[4];
+	char ieee80211w[4];
+	char gcmp256[4];
+	char sae_ext_key[4];
 	char r0kh[64];
+	uint8_t device_count;
+	bool mlo;
 	bool ieee80211r;
 	bool disabled;
 };
@@ -171,6 +179,51 @@ static uint16_t htmode_to_bw(const char *ht)
 	return 20U;
 }
 
+static bool zwrt_is_uci_true(const char *s)
+{
+	if (!s)
+		return false;
+	return strcmp(s, "1") == 0 || strcasecmp(s, "on") == 0 ||
+	       strcasecmp(s, "true") == 0 || strcasecmp(s, "yes") == 0;
+}
+
+static bool zwrt_str_nonempty(const char *s)
+{
+	if (!s)
+		return false;
+	while (isspace((unsigned char)*s))
+		s++;
+	return *s != '\0';
+}
+
+static bool zwrt_is_mlo_iface(const struct zwrt_iface_cfg *vi)
+{
+	if (!vi)
+		return false;
+	if (strcmp(vi->uci_name, "zte_wifi7_mlo") == 0 ||
+	    strcmp(vi->ifname, "zte-mld0") == 0 ||
+	    vi->mlo || zwrt_str_nonempty(vi->mld) ||
+	    vi->device_count > 1U)
+		return true;
+	return strchr(vi->device, ' ') != NULL ||
+	       strchr(vi->device, '\t') != NULL ||
+	       strchr(vi->device, ',') != NULL;
+}
+
+static bool zwrt_has_managed_mlo(size_t n_if)
+{
+	size_t i;
+
+	for (i = 0U; i < n_if; ++i) {
+		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
+		if (strcmp(vi->uci_name, "zte_wifi7_mlo") == 0 ||
+		    strcmp(vi->ifname, "zte-mld0") == 0 ||
+		    strcmp(vi->zte_owner, "zte-wifi7-v2") == 0)
+			return true;
+	}
+	return false;
+}
+
 static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 {
 	char path[256];
@@ -224,9 +277,16 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			continue;
 		}
 		if (strcmp(tok1, "list") == 0) {
-			if (cur_kind == 2 && ic > 0U && strcmp(tok2, "r0kh") == 0) {
-				(void)snprintf(g_ifaces[ic - 1U].r0kh,
-					       sizeof(g_ifaces[ic - 1U].r0kh), "%.63s", rest);
+			if (cur_kind == 2 && ic > 0U) {
+				struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
+				if (strcmp(tok2, "r0kh") == 0) {
+					(void)snprintf(vi->r0kh, sizeof(vi->r0kh), "%.63s", rest);
+				} else if (strcmp(tok2, "device") == 0 && rest[0]) {
+					if (vi->device_count == 0U && !vi->device[0])
+						(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
+					if (vi->device_count < 255U)
+						vi->device_count++;
+				}
 			}
 			continue;
 		}
@@ -252,8 +312,18 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			}
 		} else if (cur_kind == 2 && ic > 0U) {
 			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
-			if (strcmp(tok2, "device") == 0)
+			if (strcmp(tok2, "device") == 0) {
 				(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
+				if (rest[0] && vi->device_count == 0U)
+					vi->device_count = 1U;
+			} else if (strcmp(tok2, "ifname") == 0)
+				(void)snprintf(vi->ifname, sizeof(vi->ifname), "%.23s", rest);
+			else if (strcmp(tok2, "zte_owner") == 0)
+				(void)snprintf(vi->zte_owner, sizeof(vi->zte_owner), "%.23s", rest);
+			else if (strcmp(tok2, "mlo") == 0)
+				vi->mlo = zwrt_is_uci_true(rest);
+			else if (strcmp(tok2, "mld") == 0)
+				(void)snprintf(vi->mld, sizeof(vi->mld), "%.31s", rest);
 			else if (strcmp(tok2, "network") == 0)
 				(void)snprintf(vi->network, sizeof(vi->network), "%.23s", rest);
 			else if (strcmp(tok2, "mode") == 0)
@@ -270,6 +340,12 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 				(void)snprintf(vi->mobility_domain, sizeof(vi->mobility_domain), "%.7s", rest);
 			else if (strcmp(tok2, "ft_psk_generate_local") == 0)
 				(void)snprintf(vi->ft_psk_gen, sizeof(vi->ft_psk_gen), "%.3s", rest);
+			else if (strcmp(tok2, "ieee80211w") == 0)
+				(void)snprintf(vi->ieee80211w, sizeof(vi->ieee80211w), "%.3s", rest);
+			else if (strcmp(tok2, "gcmp256") == 0)
+				(void)snprintf(vi->gcmp256, sizeof(vi->gcmp256), "%.3s", rest);
+			else if (strcmp(tok2, "sae_ext_key") == 0)
+				(void)snprintf(vi->sae_ext_key, sizeof(vi->sae_ext_key), "%.3s", rest);
 			else if (strcmp(tok2, "disabled") == 0)
 				vi->disabled = (strcmp(rest, "1") == 0);
 		}
@@ -370,9 +446,13 @@ static zmesh_err_t zwrt_probe_radio(struct zmesh_radio_ir *out)
 
 static const char *akm_to_uci_enc(const struct zmesh_intent_ir *intent)
 {
-	if (!intent || !intent->passphrase[0] || intent->akm_mask == ZMESH_AKM_OPEN)
+	if (!intent || !intent->passphrase[0] || (intent->akm_mask & ZMESH_AKM_OPEN) != 0U)
 		return "none";
-	if (intent->akm_mask == ZMESH_AKM_SAE)
+	if ((intent->akm_mask & ZMESH_AKM_SAE_COMPAT) == ZMESH_AKM_SAE_COMPAT)
+		return "sae-compat";
+	if ((intent->akm_mask & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE)
+		return "sae-mixed";
+	if ((intent->akm_mask & ZMESH_AKM_SAE) != 0U)
 		return "sae";
 	if (intent->akm_mask == ZMESH_AKM_PSK2)
 		return "psk2+ccmp";
@@ -383,6 +463,8 @@ static bool radio_matches_band_mask(const char *dev_name, size_t n_rad, uint8_t 
 {
 	size_t i;
 
+	if (!dev_name || !dev_name[0])
+		return false;
 	if (band_mask == 0U)
 		return true;
 	for (i = 0U; i < n_rad; ++i) {
@@ -391,7 +473,19 @@ static bool radio_matches_band_mask(const char *dev_name, size_t n_rad, uint8_t 
 			return (band_mask & bit) != 0U;
 		}
 	}
-	return true;
+	return false;
+}
+
+static bool zwrt_iface_is_sync_target(const struct zwrt_iface_cfg *vi,
+				      size_t n_rad, uint8_t band_mask)
+{
+	if (!vi || !vi->uci_name[0] || strcmp(vi->mode, "ap") != 0)
+		return false;
+	if (vi->network[0] && strcmp(vi->network, "lan") != 0)
+		return false;
+	if (zwrt_is_mlo_iface(vi))
+		return false;
+	return radio_matches_band_mask(vi->device, n_rad, band_mask);
 }
 
 static void spawn_exec_detached(char *const argv[])
@@ -676,12 +770,23 @@ static void uci_add_list_kv(const char *key, const char *val)
 
 static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 				     const struct zmesh_intent_ir *intent,
-				     const char *enc)
+				     const char *enc, bool force_no_11r)
 {
 	uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-	bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
+	bool can_ft = !force_no_11r && intent->roam_11r && strcmp(enc, "none") != 0 &&
 		      strlen(intent->passphrase) >= 8U;
-	bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+	bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
+		       strcmp(enc, "sae-compat") == 0);
+
+	if (strcmp(enc, "sae-compat") == 0) {
+		off += (size_t)snprintf(buf + off, cap - off,
+					"\toption ieee80211w '0'\n"
+					"\toption gcmp256 '1'\n"
+					"\toption sae_ext_key '1'\n");
+	} else if (strcmp(enc, "sae") == 0) {
+		off += (size_t)snprintf(buf + off, cap - off,
+					"\toption ieee80211w '2'\n");
+	}
 
 	off += (size_t)snprintf(buf + off, cap - off,
 				"\toption ieee80211k '%u'\n\toption bss_transition '%u'\n",
@@ -716,7 +821,7 @@ static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 
 static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 	const struct zmesh_intent_ir *intent,
-	size_t n_rad, const char *enc)
+	size_t n_rad, const char *enc, bool force_no_11r)
 {
 	char path[256];
 	FILE *fp;
@@ -759,7 +864,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 								    "\toption key '%s'\n",
 								    intent->passphrase);
 				out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
-								 out_off, intent, enc);
+								 out_off, intent, enc, force_no_11r);
 			}
 			in_target_iface = false;
 			wrote_ssid = wrote_enc = wrote_key = false;
@@ -769,14 +874,9 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			if (strcmp(tok2, "wifi-iface") == 0) {
 				(void)snprintf(cur_sec, sizeof(cur_sec), "%.31s", rest);
 				for (i = 0U; i < ZWRT_MAX_IFACES; ++i) {
-					if (!g_ifaces[i].uci_name[0])
-						continue;
 					if (strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
-					    strcmp(g_ifaces[i].mode, "ap") == 0 &&
-					    (g_ifaces[i].network[0] == '\0' ||
-					     strcmp(g_ifaces[i].network, "lan") == 0) &&
-					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
-								    intent->band_mask)) {
+					    zwrt_iface_is_sync_target(&g_ifaces[i], n_rad,
+								      intent->band_mask)) {
 						in_target_iface = true;
 						break;
 					}
@@ -795,7 +895,11 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			    strcmp(tok2, "ft_over_ds") == 0 ||
 			    strcmp(tok2, "ft_psk_generate_local") == 0 ||
 			    strcmp(tok2, "r0kh") == 0 ||
-			    strcmp(tok2, "r1kh") == 0) {
+			    strcmp(tok2, "r1kh") == 0 ||
+			    ((strcmp(enc, "sae-compat") == 0 || strcmp(enc, "sae") == 0) &&
+			     strcmp(tok2, "ieee80211w") == 0) ||
+			    (strcmp(enc, "sae-compat") == 0 &&
+			     (strcmp(tok2, "gcmp256") == 0 || strcmp(tok2, "sae_ext_key") == 0))) {
 				continue;
 			}
 		}
@@ -849,7 +953,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 						    sizeof(g_out_buf) - out_off,
 						    "\toption key '%s'\n", intent->passphrase);
 		out_off = emit_sandbox_roam_opts(g_out_buf, sizeof(g_out_buf),
-						 out_off, intent, enc);
+						 out_off, intent, enc, force_no_11r);
 	}
 	fclose(fp);
 
@@ -927,15 +1031,19 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	if (!is_safe_uci_val(intent->ssid) || !is_safe_uci_val(intent->passphrase))
 		return ZMESH_ERR_INVAL;
 
+	bool has_managed_mlo;
+
 	parse_wireless_uci(&n_rad, &n_if);
+	has_managed_mlo = zwrt_has_managed_mlo(n_if);
 	enc = akm_to_uci_enc(intent);
 
 	{
 		uint16_t want_mdid = intent->mdid ? intent->mdid : 0x5A4DU;
 		char want_md_s[8], want_r0[64] = "";
-		bool want_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
+		bool want_ft = !has_managed_mlo && intent->roam_11r && strcmp(enc, "none") != 0 &&
 			       strlen(intent->passphrase) >= 8U;
-		bool want_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+		bool want_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
+				 strcmp(enc, "sae-compat") == 0);
 		(void)snprintf(want_md_s, sizeof(want_md_s), "%04x", (unsigned)want_mdid);
 		if (want_ft && want_sae) {
 			char kh[33];
@@ -944,16 +1052,17 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		}
 		for (i = 0U; i < n_if; ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
-			if (!vi->uci_name[0] || strcmp(vi->mode, "ap") != 0)
-				continue;
-			if (vi->network[0] && strcmp(vi->network, "lan") != 0)
-				continue;
-			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+			if (!zwrt_iface_is_sync_target(vi, n_rad, intent->band_mask))
 				continue;
 			matched++;
 			if (strcmp(vi->ssid, intent->ssid) != 0 ||
 			    strcmp(vi->encryption, enc) != 0 ||
 			    (strcmp(enc, "none") != 0 && strcmp(vi->key, intent->passphrase) != 0) ||
+			    (strcmp(enc, "sae-compat") == 0 &&
+			     (strcmp(vi->ieee80211w, "0") != 0 ||
+			      strcmp(vi->gcmp256, "1") != 0 ||
+			      strcmp(vi->sae_ext_key, "1") != 0)) ||
+			    (strcmp(enc, "sae") == 0 && strcmp(vi->ieee80211w, "2") != 0) ||
 			    vi->ieee80211r != want_ft ||
 			    (want_ft && strcasecmp(vi->mobility_domain, want_md_s) != 0) ||
 			    (want_ft && want_sae && (strcmp(vi->ft_psk_gen, "0") != 0 || strcmp(vi->r0kh, want_r0) != 0)) ||
@@ -995,13 +1104,14 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	}
 
 	if (g_root_prefix[0] != '\0') {
-		if (!rewrite_sandbox_wireless(intent, n_rad, enc))
+		if (!rewrite_sandbox_wireless(intent, n_rad, enc, has_managed_mlo))
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
-		bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
+		bool can_ft = !has_managed_mlo && intent->roam_11r && strcmp(enc, "none") != 0 &&
 			      strlen(intent->passphrase) >= 8U;
-		bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
+		bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0 ||
+			       strcmp(enc, "sae-compat") == 0);
 		char md_s[8], kh[33] = "";
 		(void)snprintf(md_s, sizeof(md_s), "%04x", (unsigned)mdid);
 		if (can_ft && is_sae)
@@ -1010,11 +1120,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		for (i = 0U; i < n_if; ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 			char key_buf[80];
-			if (!vi->uci_name[0] || strcmp(vi->mode, "ap") != 0)
-				continue;
-			if (vi->network[0] && strcmp(vi->network, "lan") != 0)
-				continue;
-			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+			if (!zwrt_iface_is_sync_target(vi, n_rad, intent->band_mask))
 				continue;
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
@@ -1028,6 +1134,17 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				uci_del_k(key_buf);
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.disabled", vi->uci_name);
 			uci_set_kv(key_buf, "0");
+			if (strcmp(enc, "sae-compat") == 0) {
+				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211w", vi->uci_name);
+				uci_set_kv(key_buf, "0");
+				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.gcmp256", vi->uci_name);
+				uci_set_kv(key_buf, "1");
+				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.sae_ext_key", vi->uci_name);
+				uci_set_kv(key_buf, "1");
+			} else if (strcmp(enc, "sae") == 0) {
+				(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211w", vi->uci_name);
+				uci_set_kv(key_buf, "2");
+			}
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ieee80211k", vi->uci_name);
 			uci_set_kv(key_buf, intent->roam_11k ? "1" : "0");
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.bss_transition", vi->uci_name);

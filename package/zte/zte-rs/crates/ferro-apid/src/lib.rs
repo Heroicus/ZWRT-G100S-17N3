@@ -22,6 +22,7 @@ pub mod domains_ops;
 pub mod gateway_opt;
 pub mod http;
 pub mod ikuai_ctrl;
+pub(crate) mod infra;
 pub mod ipsec_gw;
 pub mod live_hw;
 pub mod mwan_isp;

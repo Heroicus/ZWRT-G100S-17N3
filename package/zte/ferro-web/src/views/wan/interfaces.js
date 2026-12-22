@@ -21,11 +21,21 @@ const KNOWN_ZONES = [
   { id: 'vpn', title: 'VPN / 专网区域', tone: 'warn', border: 'var(--amber)', desc: '隧道与专网互联区域。' },
   { id: '', title: '未指定区域', tone: 'muted', border: 'var(--line)', desc: '不加入防火墙区域，用于桥接/隔离。' },
 ];
-const FALLBACK_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'fttr0', 'pon'];
+const DEV_TYPES = [['bridge', '网桥 (bridge)'], ['8021q', '802.1Q VLAN (8021q)'], ['8021ad', '802.1ad QinQ (8021ad)'], ['macvlan', 'MAC VLAN (macvlan)']];
+const DEV_TYPE_SET = new Set(['bridge', '8021q', '8021ad', 'macvlan']);
+const MACVLAN_MODES = [['private', 'private（私有隔离）'], ['vepa', 'vepa（经交换机转发）'], ['bridge', 'bridge（同父口桥接）'], ['passthru', 'passthru（独占透传）']];
 const PPPOE_V6 = [['1', '自动开启（推荐）'], ['auto', '自动 (wan6)'], ['0', '关闭']];
 const V6_LBL = { server: '服务端', relay: '中继', hybrid: '混合', disabled: '已禁用' };
 const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,14}$/;
 const KA_RE = /^\d+(\s+\d+)?$/;
+const DYNAMIC_WIFI_RE = /^(phy\d+-ap\d+|wlan\d+)/i;
+const EXCLUDED_PORT_RE = /^(lo|pppoe-|phy\d+-ap|wlan\d+|zte_pon_|zte_iptv_|br-pon-|br-wan-bridge|br-iptv|pon(?:$|\.)|fttr|zx201_conduit)/i;
+const MANAGED_IFACE_RE = /^zte_pon_|^zx201_conduit$|^wan_bridge$/i;
+const isManagedIface = (iface) => Boolean(iface && (iface.managed === true || MANAGED_IFACE_RE.test(String(iface.name || ''))));
+const isProtectedIface = (iface) => Boolean(iface && (iface.protected === true || iface.name === 'lan' || iface.name === 'loopback'));
+const utf8Len = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s)).length : String(s).length);
+const asBool = (v) => v === true || v === '1' || v === 1;
+const asStrArr = (v) => (Array.isArray(v) ? v.map((x) => String(x || '').trim()).filter(Boolean) : []);
 
 const fmtPort = (p) => (/^(phy\d+-ap\d+|wlan\d+)/i.test(String(p || '')) ? 'Wi-Fi' : String(p || ''));
 const fmtPkts = (n) => (n == null || Number.isNaN(Number(n)) || Number(n) < 0 ? '无包计数' : `${Number(n).toLocaleString('en-US')} 包`);
@@ -47,27 +57,140 @@ function buildZones(dataZones, cur) {
 }
 
 const isUp = (i) => (!i || i.disabled === true || i.disabled === '1' ? false : typeof i.up === 'boolean' ? i.up : String(i.operstate || '').toLowerCase() === 'up');
-const devNorm = (t, n, br) => { const s = String(t || '').toLowerCase(); return s === 'bridge' || br ? 'bridge' : (s === '8021q' || s === 'vlan' || String(n || '').includes('.')) ? '8021q' : (s === 'macvlan' || s === 'device' ? s : 'netdev'); };
-const devMeta = (t, n) => { const s = String(t || '').toLowerCase(), m = String(n || '').toLowerCase(); return s === 'bridge' || m.startsWith('br-') ? ['info', '网桥'] : s === '8021q' || s === 'vlan' || m.includes('.') ? ['warn', 'VLAN'] : s === 'wireguard' || s === 'tunnel' || m.startsWith('pppoe-') ? ['muted', '通道'] : ['ok', '物理网卡']; };
+
+export function devNorm(t, n, br = false) {
+  const s = String(t || '').trim().toLowerCase();
+  const name = String(n || '').trim();
+  if (s === 'bridge') return 'bridge';
+  if (s === '8021ad') return '8021ad';
+  if (s === '8021q' || s === 'vlan') return '8021q';
+  if (s === 'macvlan') return 'macvlan';
+  if (s === 'wireguard' || s === 'tunnel') return s;
+  if ((!s || s === 'network') && name.includes('.')) return '8021q';
+  if (br || name.startsWith('br-')) return 'bridge';
+  if (s === 'device') return 'device';
+  return 'netdev';
+}
+
+export function devMeta(t, n) {
+  const norm = devNorm(t, n);
+  const m = String(n || '').trim().toLowerCase();
+  if (norm === 'bridge') return ['info', '网桥'];
+  if (norm === '8021ad') return ['warn', '802.1ad QinQ'];
+  if (norm === '8021q') return ['warn', '802.1Q VLAN'];
+  if (norm === 'macvlan') return ['info', 'MAC VLAN'];
+  if (norm === 'wireguard' || norm === 'tunnel' || m.startsWith('pppoe-')) return ['muted', '通道'];
+  return ['ok', '物理网卡'];
+}
+
+export function validateDeviceName(raw, existingNames = []) {
+  const name = String(raw || '').trim();
+  if (!name) return '请填写设备名称';
+  if (utf8Len(name) > 15) return '设备名称不能超过 15 字节';
+  if (name === '.' || name === '..' || name.startsWith('.') || name.endsWith('.') || /[\s@/\\:\x00-\x1f\x7f]/.test(name)) {
+    return '设备名不能含空白、@、/、\\、: 或非法点号';
+  }
+  if (existingNames.some((x) => String(x || '').toLowerCase() === name.toLowerCase())) {
+    return `设备「${name}」已存在`;
+  }
+  return null;
+}
+
+export function candidatePhysicalPorts(allDevs, extraSelected = []) {
+  const out = new Set();
+  for (const x of allDevs || []) {
+    if (!x?.name || x.can_be_bridge_port === false || x.can_be_parent === false || x.managed === true) continue;
+    if (x.type !== 'netdev' && x.type !== 'device') continue;
+    if (EXCLUDED_PORT_RE.test(x.name)) continue;
+    out.add(x.name);
+  }
+  for (const p of extraSelected || []) if (p && !DYNAMIC_WIFI_RE.test(p)) out.add(p);
+  return [...out].sort((a, b) => a.localeCompare(b));
+}
+
+function parentDeviceCandidates(allDevs, selfName = '') {
+  return (allDevs || [])
+    .filter((x) => {
+      if (!x?.name || x.name === selfName) return false;
+      if (x.can_be_parent === false) return false;
+      if (x.can_be_parent !== true && (x.managed === true || EXCLUDED_PORT_RE.test(x.name))) return false;
+      return x.type !== 'wireguard' && x.type !== 'tunnel';
+    })
+    .sort((a, b) => ((a.type === 'netdev' || a.type === 'device') ? 0 : 1) - ((b.type === 'netdev' || b.type === 'device') ? 0 : 1) || a.name.localeCompare(b.name))
+    .map((x) => x.name);
+}
+
 const fmtSpd = (sp, mbps) => { if (sp) return String(sp); const n = Number(mbps); return !mbps || Number.isNaN(n) || n <= 0 ? '' : n >= 1000 ? `${Number.isInteger(n / 1000) ? n / 1000 : (n / 1000).toFixed(1)} Gbps` : `${Math.round(n)} Mbps`; };
 
-function normalizeDevices(data) {
+export function normalizeDevices(data) {
   const map = new Map();
-  const base = (name, ex = {}) => ({ section: '', name, type: 'netdev', ports: [], mtu: null, mac: '', macaddr: '', operstate: '', carrier: null, speed: '', rx_bytes: null, tx_bytes: null, igmp_snooping: false, bridge_empty: false, vlan_filtering: false, ipv6: true, ...ex });
+  const base = (name, ex = {}) => {
+    const dtype = ex.type || 'netdev';
+    const managed = Boolean(ex.managed);
+    return {
+      section: '', name, type: 'netdev', ports: [], configured_ports: [], runtime_ports: [],
+      ifname: '', vid: null, mode: '', stp: false, multicast_querier: false,
+      mtu: null, mtu6: null, txqueuelen: null, mac: '', macaddr: '',
+      operstate: '', carrier: null, speed: '', rx_bytes: null, tx_bytes: null,
+      igmp_snooping: false, bridge_empty: false, vlan_filtering: false, ipv6: true,
+      configured: false, managed: false, protected: false, references: [],
+      can_edit: !managed, can_delete: false,
+      can_be_parent: !managed && !EXCLUDED_PORT_RE.test(name) && dtype !== 'wireguard' && dtype !== 'tunnel',
+      can_be_bridge_port: !managed && !EXCLUDED_PORT_RE.test(name) && (dtype === 'netdev' || dtype === 'device'),
+      blocked_reason: '',
+      ...ex,
+    };
+  };
   for (const d of data?.devices || []) {
     if (!d?.name || d.name === 'lo') continue;
-    const ports = parseList(d.ports), st = String(d.operstate || '').toLowerCase();
-    const br = String(d.type || '').toLowerCase() === 'bridge' || d.name.startsWith('br-') || ports.length > 0;
+    const rawCfg = d.configured_ports !== undefined ? parseList(d.configured_ports) : parseList(d.ports);
+    const cfgPorts = rawCfg.filter((p) => !DYNAMIC_WIFI_RE.test(p));
+    const runPorts = d.runtime_ports !== undefined ? parseList(d.runtime_ports) : parseList(d.ports);
+    const st = String(d.operstate || '').toLowerCase();
+    const hasDot = d.name.includes('.');
+    const rawType = String(d.type || '').trim().toLowerCase();
+    const br = rawType === 'bridge' || (!hasDot && (d.name.startsWith('br-') || cfgPorts.length > 0 || runPorts.length > 0));
+    const dtype = devNorm(d.type, d.name, br);
+    const configured = d.configured !== undefined ? asBool(d.configured) : Boolean(d.section);
+    const managed = asBool(d.managed);
+    const isProtected = asBool(d.protected);
+    const canEdit = typeof d.can_edit === 'boolean' ? d.can_edit : !managed;
+    const canBeParent = typeof d.can_be_parent === 'boolean'
+      ? d.can_be_parent
+      : (!managed && !EXCLUDED_PORT_RE.test(d.name) && dtype !== 'wireguard' && dtype !== 'tunnel');
+    const canBeBridgePort = typeof d.can_be_bridge_port === 'boolean'
+      ? d.can_be_bridge_port
+      : (canBeParent && (dtype === 'netdev' || dtype === 'device'));
     map.set(d.name, base(d.name, {
-      section: d.section || '', type: devNorm(d.type, d.name, br), ports, mtu: d.mtu ?? null,
+      section: d.section || '', type: dtype,
+      ports: runPorts.length ? runPorts : cfgPorts,
+      configured_ports: cfgPorts,
+      runtime_ports: runPorts,
+      ifname: String(d.ifname || '').trim(),
+      vid: d.vid != null && d.vid !== '' ? Number(d.vid) : null,
+      mode: String(d.mode || '').trim().toLowerCase(),
+      stp: asBool(d.stp),
+      multicast_querier: asBool(d.multicast_querier),
+      mtu: d.mtu ?? null,
+      mtu6: d.mtu6 ?? null,
+      txqueuelen: d.txqueuelen ?? null,
       mac: d.mac || d.macaddr || '', macaddr: d.macaddr || '',
       operstate: d.operstate || (d.carrier || d.up ? 'up' : d.carrier === false || d.up === false ? 'down' : ''),
       carrier: d.carrier ?? (d.up || st === 'up' ? true : d.up === false || st === 'down' ? false : null),
       speed: fmtSpd(d.speed, d.speed_mbps), rx_bytes: d.rx_bytes ?? null, tx_bytes: d.tx_bytes ?? null,
-      igmp_snooping: d.igmp_snooping === true || d.igmp_snooping === '1',
-      bridge_empty: d.bridge_empty === true || d.bridge_empty === '1',
-      vlan_filtering: d.vlan_filtering === true || d.vlan_filtering === '1',
-      ipv6: d.ipv6 !== false && d.ipv6 !== '0',
+      igmp_snooping: asBool(d.igmp_snooping),
+      bridge_empty: asBool(d.bridge_empty),
+      vlan_filtering: asBool(d.vlan_filtering),
+      ipv6: d.ipv6 !== false && d.ipv6 !== '0' && d.ipv6 !== 0,
+      configured,
+      managed,
+      protected: isProtected,
+      references: asStrArr(d.references),
+      can_edit: canEdit,
+      can_delete: d.can_delete === true,
+      can_be_parent: canBeParent,
+      can_be_bridge_port: canBeBridgePort,
+      blocked_reason: String(d.blocked_reason || '').trim(),
     }));
   }
   for (const i of data?.interfaces || []) {
@@ -75,8 +198,18 @@ function normalizeDevices(data) {
     const bp = parseList(i.bridge_ports), dn = i.config_device || i.device;
     if (dn && !dn.startsWith('@') && !map.has(dn)) {
       const u = isUp(i);
-      map.set(dn, base(dn, { type: devNorm('', dn, dn.startsWith('br-') || bp.length > 0), ports: bp, mtu: i.mtu ?? null, mac: i.mac || '', macaddr: i.macaddr || '', operstate: u ? 'up' : 'down', carrier: u, rx_bytes: i.rx_bytes ?? null, tx_bytes: i.tx_bytes ?? null }));
-    } else if (dn && map.has(dn) && bp.length && !map.get(dn).ports.length) map.get(dn).ports = bp;
+      const cfgBp = bp.filter((p) => !DYNAMIC_WIFI_RE.test(p));
+      map.set(dn, base(dn, {
+        type: devNorm('', dn, !dn.includes('.') && (dn.startsWith('br-') || bp.length > 0)),
+        ports: bp, configured_ports: cfgBp, runtime_ports: bp,
+        mtu: i.mtu ?? null, mac: i.mac || '', macaddr: i.macaddr || '',
+        operstate: u ? 'up' : 'down', carrier: u, rx_bytes: i.rx_bytes ?? null, tx_bytes: i.tx_bytes ?? null,
+      }));
+    } else if (dn && map.has(dn) && bp.length && !map.get(dn).ports.length) {
+      const cur = map.get(dn);
+      cur.ports = bp;
+      if (!cur.runtime_ports.length) cur.runtime_ports = bp;
+    }
     for (const p of bp) if (!map.has(p)) map.set(p, base(p));
   }
   return [...map.values()].sort((a, b) => (a.type === 'bridge' ? 0 : 1) - (b.type === 'bridge' ? 0 : 1) || a.name.localeCompare(b.name));
@@ -184,7 +317,7 @@ function buildPayload(action, d) {
   return p;
 }
 
-const devOptsOf = (devs, ifaces, cur) => [...new Set([...devs.map((d) => d.name), ...FALLBACK_PORTS, '@wan', ...(ifaces || []).flatMap((i) => [i.config_device, i.device]), cur])].filter((x) => x && x !== 'lo');
+const devOptsOf = (devs, ifaces, cur) => [...new Set([...devs.map((d) => d.name), ...candidatePhysicalPorts(devs), '@wan', ...(ifaces || []).flatMap((i) => [i.config_device, i.device]), cur])].filter((x) => x && x !== 'lo');
 
 function openEditModal(ctx, iface, data, devices, onReload) {
   const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false), zones = buildZones(data.zones, d.zone);
@@ -238,8 +371,11 @@ function openEditModal(ctx, iface, data, devices, onReload) {
       run: async () => {
         const ve = validateDraft(d, []);
         if (ve) { errHost.appendChild(renderAlert('warn', '校验未通过', ve)); return false; }
-        await ctx.api.post('/api/wan/interfaces', buildPayload('save', d), { timeoutMs: WAN_WRITE_TIMEOUT_MS });
-        ctx.store.closeModal(); ctx.store.toast(`接口 ${d.name.toUpperCase()} 已应用`, 'ok'); await onReload();
+        const res = await ctx.api.post('/api/wan/interfaces', buildPayload('save', d), { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '保存接口失败');
+        ctx.store.closeModal();
+        notifyDeviceTxResult(ctx, res, `接口 ${d.name.toUpperCase()} 已应用`);
+        await onReload();
       },
     }));
 }
@@ -269,55 +405,266 @@ function openCreateModal(ctx, data, devices, onReload) {
     }));
 }
 
-function openDeviceModal(ctx, dev, allDevs, onReload) {
-  const dis = ctx.api.isReplayMode(), isBr = dev.type === 'bridge' || dev.name.startsWith('br-'), isBrLan = dev.name === 'br-lan';
-  const selP = new Set(dev.ports || []);
-  const cands = [...new Set([...allDevs.filter((x) => x.type !== 'bridge' && !x.name.startsWith('br-') && !x.name.startsWith('pppoe-')).map((x) => x.name), ...allDevs.flatMap((x) => x.ports || []), ...FALLBACK_PORTS, ...selP])];
-  const initMtu = dev.mtu != null ? String(dev.mtu) : '';
-  const d = { mtu: initMtu, initialMtu: initMtu, macaddr: dev.macaddr || '', igmp_snooping: Boolean(dev.igmp_snooping), bridge_empty: Boolean(dev.bridge_empty), vlan_filtering: Boolean(dev.vlan_filtering), ipv6: dev.ipv6 !== false, extra: '' };
-  const errHost = h('div', null), warnHost = h('div', null), root = h('div', { class: 'stack', style: { gap: '14px' } }, errHost, warnHost);
+function notifyDeviceTxResult(ctx, res, okMsg) {
+  if (!(res?.confirm_required === true || (res?.tx_id && res?.confirmed !== true && res?.confirm_required !== false))) {
+    ctx.store.toast(okMsg, 'ok');
+    return;
+  }
+  const raw = res.deadline_remaining_s ?? res.remaining_secs ?? res.confirm_timeout_s ?? res.rollback_timeout_s ?? res.timeout_s;
+  const rem = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
+  const txId = String(res.tx_id || '').trim();
+  const txKind = String(res.tx_kind || 'net_tx').trim() || 'net_tx';
+  ctx.store.setState?.({ txStatus: { tx_id: txId, tx_kind: txKind, phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+  ctx.store.toast(`${okMsg}${txId ? `（事务 ${txId}）` : ''}，安全变更已生效，请在 ${rem} 秒内确认保留，超时将自动回退`, 'warn', 8000);
+}
+
+function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReload }) {
+  const isCreate = mode === 'create';
+  const dis = ctx.api.isReplayMode();
+  const baseType = isCreate ? 'bridge' : dev.type;
+  const isMgmtBridge = !isCreate && (dev.name === 'br-lan' || (dev.protected && dev.type === 'bridge'));
+  const lockVlanFilter = isMgmtBridge && !dev.vlan_filtering;
+  const initCfgPorts = isCreate ? [] : (Array.isArray(dev.configured_ports) ? dev.configured_ports : []).filter((p) => !DYNAMIC_WIFI_RE.test(p));
+  const selP = new Set(initCfgPorts);
+  const parentCands = parentDeviceCandidates(allDevs, isCreate ? '' : dev.name);
+  const initParent = isCreate ? (parentCands[0] || '') : (dev.ifname || '');
+  const initMtu = !isCreate && dev.mtu != null ? String(dev.mtu) : '';
+  const initMtu6 = !isCreate && dev.mtu6 != null ? String(dev.mtu6) : '';
+  const initTxq = !isCreate && dev.txqueuelen != null ? String(dev.txqueuelen) : '';
+  const initMac = isCreate ? '' : normMac(dev.macaddr || '');
+  const initVid = !isCreate && dev.vid != null ? String(dev.vid) : '';
+  const initMode = isCreate ? 'bridge' : (dev.mode || 'bridge');
+  const d = {
+    name: isCreate ? '' : dev.name,
+    type: baseType,
+    ifname: initParent,
+    vid: initVid,
+    mode: initMode,
+    stp: !isCreate && Boolean(dev.stp),
+    igmp_snooping: !isCreate && Boolean(dev.igmp_snooping),
+    multicast_querier: !isCreate && Boolean(dev.multicast_querier),
+    bridge_empty: !isCreate && Boolean(dev.bridge_empty),
+    vlan_filtering: !isCreate && Boolean(dev.vlan_filtering),
+    mtu: initMtu,
+    mtu6: initMtu6,
+    txqueuelen: initTxq,
+    macaddr: initMac,
+    ipv6: isCreate ? true : dev.ipv6 !== false,
+    extra: '',
+  };
+  let nameTouched = !isCreate;
+  let lastAutoName = '';
+
+  const errHost = h('div', null);
+  const warnHost = h('div', null);
+  const dynHost = h('div', { class: 'stack', style: { gap: '12px' } });
+  const root = h('div', { class: 'stack', style: { gap: '14px' } }, errHost, warnHost);
+  const nameIn = mkBindIn(d.name, 'br-iot / lan4.100 / mv0', dis || !isCreate, (v) => {
+    d.name = v.trim();
+    nameTouched = true;
+  }, { maxlength: 15 });
+
+  const maybeSuggestVlanName = () => {
+    if (!isCreate || nameTouched || (d.type !== '8021q' && d.type !== '8021ad')) return;
+    const cand = d.ifname && inRange(d.vid, 1, 4094) ? `${d.ifname}.${Number(d.vid)}` : '';
+    if (cand && utf8Len(cand) <= 15 && (!d.name || d.name === lastAutoName)) {
+      d.name = cand;
+      lastAutoName = cand;
+      nameIn.value = cand;
+    }
+  };
 
   const checkSafe = () => {
     clearEl(warnHost);
-    if (!isBrLan) return;
-    const m = [...new Set([...selP, ...parseList(d.extra)])];
-    if (!m.length) warnHost.appendChild(renderAlert('danger', '禁止清空 br-lan', '至少须保留 1 个有效端口以防管理后台失联。'));
-    else if (!m.some((p) => /^lan[1-5]$/i.test(p))) warnHost.appendChild(renderAlert('warn', '未保留有线 LAN 口', '保存后仅能通过 Wi-Fi 访问后台。'));
+    if (isMgmtBridge) {
+      const m = [...new Set([...selP, ...parseList(d.extra)])];
+      if (!m.length) warnHost.appendChild(renderAlert('danger', `禁止清空 ${dev.name}`, '至少须保留 1 个有效端口以防管理后台失联。'));
+      else if (!m.some((p) => /^lan[1-5]$/i.test(p))) warnHost.appendChild(renderAlert('warn', '未保留有线 LAN 口', '保存后仅能通过 Wi-Fi 访问后台。'));
+      if (lockVlanFilter) {
+        warnHost.appendChild(renderAlert('info', '管理桥 VLAN 过滤保持关闭', '在完成 bridge-vlan 表与管理 VLAN 校验前，已禁止直接开启以避免管理口失联。'));
+      }
+    }
   };
 
-  if (isBr) {
-    root.appendChild(renderField('网桥成员端口', h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(104px, 1fr))', gap: '8px' } },
-      ...cands.map((p) => {
-        const cb = h('input', { type: 'checkbox', checked: selP.has(p), disabled: dis, onChange: () => { if (cb.checked) selP.add(p); else selP.delete(p); checkSafe(); } });
-        return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '8px 10px', fontSize: '13px', fontWeight: '600' } }, cb, h('span', { class: 'mono' }, p));
-      }))));
-    root.appendChild(renderField('附加成员端口', mkBindIn('', '可选，空格分隔如 eth1.10', dis, (v) => { d.extra = v; checkSafe(); })));
+  const drawTypeFields = () => {
+    clearEl(dynHost);
+    const t = d.type;
+    if (t === 'bridge') {
+      const cands = candidatePhysicalPorts(allDevs, selP);
+      dynHost.appendChild(renderField(
+        isCreate ? '网桥成员端口' : '网桥成员端口（仅编辑静态有线配置，不含动态 Wi-Fi）',
+        cands.length
+          ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(104px, 1fr))', gap: '8px' } },
+            ...cands.map((p) => {
+              const cb = h('input', { type: 'checkbox', checked: selP.has(p), disabled: dis, onChange: () => { if (cb.checked) selP.add(p); else selP.delete(p); checkSafe(); } });
+              return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '8px 10px', fontSize: '13px', fontWeight: '600' } }, cb, h('span', { class: 'mono' }, p));
+            }))
+          : h('div', { class: 'empty-box' }, '未检测到可用非受管物理网卡，可在下方手动补充或启用空网桥。')
+      ));
+      dynHost.appendChild(renderField('附加成员端口', mkBindIn(d.extra, '可选，空格分隔如 eth1.10', dis, (v) => { d.extra = v; checkSafe(); })));
+      dynHost.appendChild(mkSw('启用生成树协议 (STP)', '避免二层环路广播风暴', d.stp, (v) => { d.stp = v; }, dis));
+      dynHost.appendChild(mkSw('IGMP 组播监听', '优化组播转发', d.igmp_snooping, (v) => { d.igmp_snooping = v; }, dis));
+      dynHost.appendChild(mkSw('组播查询器', '在当前网桥发送 IGMP 查询', d.multicast_querier, (v) => { d.multicast_querier = v; }, dis));
+      dynHost.appendChild(mkSw('网桥 VLAN 过滤', lockVlanFilter ? '管理桥当前为关闭状态，已锁定防失联' : '802.1Q VLAN 过滤', d.vlan_filtering, (v) => { d.vlan_filtering = v; }, dis || lockVlanFilter));
+      dynHost.appendChild(mkSw('允许空网桥启动', '无成员口保持在线', d.bridge_empty, (v) => { d.bridge_empty = v; }, dis));
+    } else if (t === '8021q' || t === '8021ad') {
+      const pOpts = parentCands.map((n) => [n, n]);
+      if (d.ifname && !pOpts.some(([v]) => v === d.ifname)) pOpts.unshift([d.ifname, `${d.ifname}（当前）`]);
+      dynHost.appendChild(h('div', { class: 'form-grid' },
+        renderField('父设备 (ifname)', mkSel(pOpts.length ? pOpts : [['', '无可用父设备']], d.ifname, dis || !pOpts.length, (v) => { d.ifname = v; maybeSuggestVlanName(); })),
+        renderField('VLAN ID (1–4094)', mkBindIn(d.vid, '如 100', dis, (v) => { d.vid = v.trim(); maybeSuggestVlanName(); }, { type: 'number', min: 1, max: 4094 }))));
+    } else if (t === 'macvlan') {
+      const pOpts = parentCands.map((n) => [n, n]);
+      if (d.ifname && !pOpts.some(([v]) => v === d.ifname)) pOpts.unshift([d.ifname, `${d.ifname}（当前）`]);
+      dynHost.appendChild(h('div', { class: 'form-grid' },
+        renderField('父设备 (ifname)', mkSel(pOpts.length ? pOpts : [['', '无可用父设备']], d.ifname, dis || !pOpts.length, (v) => { d.ifname = v; })),
+        renderField('MAC VLAN 模式', mkSel(MACVLAN_MODES, d.mode, dis, (v) => { d.mode = v; }))));
+    }
     checkSafe();
+  };
+
+  if (isCreate) {
+    root.appendChild(h('div', { class: 'form-grid' },
+      renderField('设备类型', mkSel(DEV_TYPES, d.type, dis, (v) => { d.type = v; maybeSuggestVlanName(); drawTypeFields(); })),
+      renderField('设备名称', nameIn, '最长 15 字节；VLAN 可自动建议 父设备.VID')));
+  } else {
+    const [, typeLbl] = devMeta(dev.type, dev.name);
+    root.appendChild(h('div', { class: 'soft-panel spread', style: { padding: '10px 12px', gap: '10px', flexWrap: 'wrap' } },
+      h('span', { class: 'hint' }, '名称与类型已锁定，编辑仅更新改动字段'),
+      h('div', { class: 'row', style: { gap: '6px' } }, h('strong', { class: 'mono' }, dev.name), renderBadge('info', typeLbl))));
   }
+
+  root.appendChild(dynHost);
   root.appendChild(h('div', { class: 'form-grid' },
     renderField('MTU', mkBindIn(d.mtu, '默认 1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: 576, max: 9000 })),
-    renderField('自定义 MAC', mkBindIn(d.macaddr, dev.mac || '出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
-  if (isBr) {
-    root.appendChild(mkSw('IGMP 组播监听', '优化组播转发', d.igmp_snooping, (v) => { d.igmp_snooping = v; }, dis));
-    root.appendChild(mkSw('网桥 VLAN 过滤', '802.1Q VLAN 过滤', d.vlan_filtering, (v) => { d.vlan_filtering = v; }, dis));
-    root.appendChild(mkSw('允许空网桥启动', '无成员口保持在线', d.bridge_empty, (v) => { d.bridge_empty = v; }, dis));
-  }
+    renderField('IPv6 MTU (mtu6)', mkBindIn(d.mtu6, '留空默认', dis, (v) => { d.mtu6 = v.trim(); }, { type: 'number', min: 1280, max: 9000 })),
+    renderField('发送队列长度 (txqueuelen)', mkBindIn(d.txqueuelen, '留空默认', dis, (v) => { d.txqueuelen = v.trim(); }, { type: 'number', min: 0, max: 65536 })),
+    renderField('自定义 MAC', mkBindIn(d.macaddr, isCreate ? '留空自动分配' : (dev.mac || '出厂 MAC'), dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
   root.appendChild(mkSw('启用 IPv6', '', d.ipv6, (v) => { d.ipv6 = v; }, dis));
+  drawTypeFields();
 
-  ctx.store.openModal(`配置设备 · ${dev.name}`, root, mkActionFoot(ctx, {
-    label: '保存配置', dis, errHost, errTitle: '保存设备失败',
+  const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  ctx.store.openModal(isCreate ? '添加设备配置' : `配置设备 · ${dev.name}`, root, mkActionFoot(ctx, {
+    label: isCreate ? '创建设备' : '保存配置',
+    busyLabel: isCreate ? '创建中…' : '保存中…',
+    dis,
+    errHost,
+    errTitle: isCreate ? '创建设备失败' : '保存设备失败',
     run: async () => {
-      if (d.mtu !== '' && !inRange(d.mtu, 576, 9000)) { errHost.appendChild(renderAlert('warn', 'MTU 无效', '须为 576–9000')); return false; }
+      if (isCreate) {
+        const ne = validateDeviceName(d.name, allDevs.map((x) => x.name));
+        if (ne) { errHost.appendChild(renderAlert('warn', '设备名无效', ne)); return false; }
+      }
       const mac = normMac(d.macaddr);
-      if (mac && !validUnicastMac(mac)) { errHost.appendChild(renderAlert('warn', 'MAC 无效', '须为非零单播 MAC')); return false; }
-      const ports = isBr ? [...new Set([...selP, ...parseList(d.extra)])] : null;
-      if (isBrLan && (!ports || !ports.length)) { errHost.appendChild(renderAlert('danger', '防失联拦截', 'br-lan 至少须保留 1 个端口。')); return false; }
-      const p = { action: 'save_device', name: dev.name, type: devNorm(dev.type, dev.name, isBr), macaddr: mac, ipv6: Boolean(d.ipv6) };
-      if (dev.section) p.section = dev.section;
-      if (d.mtu !== d.initialMtu) p.mtu = d.mtu === '' ? '' : Number(d.mtu);
-      if (isBr) Object.assign(p, { ports, igmp_snooping: Boolean(d.igmp_snooping), bridge_empty: Boolean(d.bridge_empty), vlan_filtering: Boolean(d.vlan_filtering) });
-      await ctx.api.post('/api/wan/interfaces', p, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
-      ctx.store.closeModal(); ctx.store.toast(`设备 ${dev.name} 已保存`, 'ok'); await onReload();
+      const mtuChanged = isCreate || d.mtu !== initMtu;
+      const mtu6Changed = isCreate || d.mtu6 !== initMtu6;
+      const txqChanged = isCreate || d.txqueuelen !== initTxq;
+      const macChanged = isCreate || mac !== initMac;
+      if (mtuChanged && d.mtu !== '' && !inRange(d.mtu, 576, 9000)) { errHost.appendChild(renderAlert('warn', 'MTU 无效', '须为 576–9000 整数')); return false; }
+      if (mtu6Changed && d.mtu6 !== '' && !inRange(d.mtu6, 1280, 9000)) { errHost.appendChild(renderAlert('warn', 'MTU6 无效', '须为 1280–9000 整数')); return false; }
+      if (txqChanged && d.txqueuelen !== '' && !inRange(d.txqueuelen, 0, 65536)) { errHost.appendChild(renderAlert('warn', '队列长度无效', 'txqueuelen 须为 0–65536 整数')); return false; }
+      if (macChanged && mac && !validUnicastMac(mac)) { errHost.appendChild(renderAlert('warn', 'MAC 无效', '须为非零单播 MAC')); return false; }
+
+      const ports = d.type === 'bridge' ? [...new Set([...selP, ...parseList(d.extra)])].filter((p) => !DYNAMIC_WIFI_RE.test(p)) : null;
+      const sortedNewPorts = ports ? [...ports].sort() : [];
+      const sortedOldPorts = [...initCfgPorts].sort();
+      const portsChanged = isCreate || (d.type === 'bridge' && (!sameList(sortedNewPorts, sortedOldPorts) || Boolean(d.bridge_empty) !== Boolean(dev.bridge_empty)));
+      const ifnameChanged = isCreate || d.ifname !== initParent;
+      const vidChanged = isCreate || d.vid !== initVid;
+      const modeChanged = isCreate || d.mode !== initMode;
+      if (d.type === 'bridge' && portsChanged) {
+        if (isMgmtBridge && (!ports || !ports.length)) { errHost.appendChild(renderAlert('danger', '防失联拦截', `${dev.name} 至少须保留 1 个端口。`)); return false; }
+        if (!d.bridge_empty && (!ports || !ports.length)) { errHost.appendChild(renderAlert('warn', '网桥成员为空', '请选择至少 1 个成员端口，或开启「允许空网桥启动」。')); return false; }
+      } else if (d.type === '8021q' || d.type === '8021ad') {
+        if (ifnameChanged && !d.ifname) { errHost.appendChild(renderAlert('warn', '缺少父设备', '请选择 VLAN 父设备 (ifname)。')); return false; }
+        if (vidChanged && !inRange(d.vid, 1, 4094)) { errHost.appendChild(renderAlert('warn', 'VLAN ID 无效', 'VID 须为 1–4094 整数。')); return false; }
+      } else if (d.type === 'macvlan') {
+        if (ifnameChanged && !d.ifname) { errHost.appendChild(renderAlert('warn', '缺少父设备', '请选择 MAC VLAN 父设备 (ifname)。')); return false; }
+        if (modeChanged && !MACVLAN_MODES.some(([v]) => v === d.mode)) { errHost.appendChild(renderAlert('warn', '模式无效', '请选择合法的 MAC VLAN 模式。')); return false; }
+      }
+
+      let payload;
+      if (isCreate) {
+        payload = { action: 'create_device', name: d.name, type: d.type, ipv6: Boolean(d.ipv6) };
+        if (d.type === 'bridge') Object.assign(payload, { ports, stp: Boolean(d.stp), igmp_snooping: Boolean(d.igmp_snooping), multicast_querier: Boolean(d.multicast_querier), bridge_empty: Boolean(d.bridge_empty), vlan_filtering: Boolean(d.vlan_filtering) });
+        else if (d.type === '8021q' || d.type === '8021ad') Object.assign(payload, { ifname: d.ifname, vid: Number(d.vid) });
+        else if (d.type === 'macvlan') Object.assign(payload, { ifname: d.ifname, mode: d.mode });
+        if (d.mtu !== '') payload.mtu = Number(d.mtu);
+        if (d.mtu6 !== '') payload.mtu6 = Number(d.mtu6);
+        if (d.txqueuelen !== '') payload.txqueuelen = Number(d.txqueuelen);
+        if (mac) payload.macaddr = mac;
+      } else {
+        payload = { action: 'save_device', name: dev.name };
+        if (dev.section) payload.section = dev.section;
+        if (DEV_TYPE_SET.has(dev.type)) payload.type = dev.type;
+        let changed = 0;
+        const setCh = (cond, k, v) => { if (cond) { payload[k] = v; changed += 1; } };
+        setCh(mtuChanged, 'mtu', d.mtu === '' ? '' : Number(d.mtu));
+        setCh(mtu6Changed, 'mtu6', d.mtu6 === '' ? '' : Number(d.mtu6));
+        setCh(txqChanged, 'txqueuelen', d.txqueuelen === '' ? '' : Number(d.txqueuelen));
+        setCh(macChanged, 'macaddr', mac);
+        setCh(Boolean(d.ipv6) !== (dev.ipv6 !== false), 'ipv6', Boolean(d.ipv6));
+        if (d.type === 'bridge') {
+          setCh(!sameList(sortedNewPorts, sortedOldPorts), 'ports', ports);
+          setCh(Boolean(d.stp) !== Boolean(dev.stp), 'stp', Boolean(d.stp));
+          setCh(Boolean(d.igmp_snooping) !== Boolean(dev.igmp_snooping), 'igmp_snooping', Boolean(d.igmp_snooping));
+          setCh(Boolean(d.multicast_querier) !== Boolean(dev.multicast_querier), 'multicast_querier', Boolean(d.multicast_querier));
+          setCh(Boolean(d.bridge_empty) !== Boolean(dev.bridge_empty), 'bridge_empty', Boolean(d.bridge_empty));
+          if (!lockVlanFilter) setCh(Boolean(d.vlan_filtering) !== Boolean(dev.vlan_filtering), 'vlan_filtering', Boolean(d.vlan_filtering));
+        } else if (d.type === '8021q' || d.type === '8021ad') {
+          setCh(ifnameChanged, 'ifname', d.ifname);
+          setCh(vidChanged, 'vid', Number(d.vid));
+        } else if (d.type === 'macvlan') {
+          setCh(ifnameChanged, 'ifname', d.ifname);
+          setCh(modeChanged, 'mode', d.mode);
+        }
+        if (!changed) {
+          ctx.store.closeModal();
+          ctx.store.toast('设备配置未变更', 'info');
+          return true;
+        }
+      }
+
+      const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+      if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '操作失败');
+      ctx.store.closeModal();
+      notifyDeviceTxResult(ctx, res, isCreate ? `已创建设备 ${d.name}` : `设备 ${dev.name} 已保存`);
+      await onReload();
+    },
+  }));
+}
+
+function openDeleteDeviceModal(ctx, dev, onReload) {
+  const errHost = h('div', null);
+  const refsBox = h('div', null);
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
+    renderAlert('danger', `确认删除设备配置「${dev.name}」？`, '仅删除自定义 UCI 设备配置并重载网络；如仍被引用将安全拒绝。'),
+    errHost,
+    refsBox);
+  ctx.store.openModal(`删除设备 · ${dev.name}`, body, mkActionFoot(ctx, {
+    label: '确认删除',
+    busyLabel: '删除中…',
+    cls: 'btn btn-danger',
+    dis: ctx.api.isReplayMode(),
+    errHost,
+    errTitle: '删除设备失败',
+    run: async () => {
+      clearEl(refsBox);
+      try {
+        const p = { action: 'delete_device', name: dev.name };
+        if (dev.section) p.section = dev.section;
+        const res = await ctx.api.post('/api/wan/interfaces', p, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '删除失败');
+        ctx.store.closeModal();
+        notifyDeviceTxResult(ctx, res, `已删除设备 ${dev.name}`);
+        await onReload();
+      } catch (err) {
+        const refs = asStrArr(err?.details?.references);
+        if (err?.code === 'DEVICE_IN_USE' || refs.length) {
+          refsBox.appendChild(renderAlert('warn', '以下对象仍在使用该设备，请先解除绑定后再删除：', refs.length ? h('div', { class: 'stack', style: { gap: '4px', marginTop: '6px' } }, ...refs.map((r) => h('code', { class: 'mono', style: { fontSize: '12px' } }, r))) : (err?.message || '请检查引用关系。')));
+        }
+        throw err;
+      }
     },
   }));
 }
@@ -329,6 +676,8 @@ function renderIfaceCard(ctx, iface, data, devs, devMap, onReload) {
   const dis = ctx.api.isReplayMode(), up = isUp(iface), off = iface.disabled === true || iface.disabled === '1';
   const pend = iface.pending === true || iface.pending === '1', errs = parseErrors(iface.errors), zm = zoneMeta(iface.zone);
   const protoLow = String(iface.proto || '').toLowerCase(), isPpp = protoLow === 'pppoe', core = iface.name === 'lan' || iface.name === 'wan';
+  const managedIface = isManagedIface(iface);
+  const protectedIface = isProtectedIface(iface);
   const bp = parseList(iface.bridge_ports).length ? parseList(iface.bridge_ports) : (devMap.get(iface.config_device || iface.device)?.ports || []);
   const devLbl = iface.device || iface.config_device || iface.name, cfgLbl = iface.config_device && iface.config_device !== devLbl ? iface.config_device : '';
   const [stTone, stTxt] = off ? ['warn', '已停用'] : up ? ['ok', '已连接'] : errs.length ? ['danger', isPpp ? '拨号异常' : '异常'] : pend ? ['info', isPpp ? '拨号中…' : '连接中…'] : iface.carrier === true ? ['warn', '物理在线 · 未拨通'] : ['muted', '未连接'];
@@ -395,10 +744,11 @@ function renderIfaceCard(ctx, iface, data, devs, devMap, onReload) {
         Number(iface.uptime || 0) > 0 ? h('span', { class: 'mono hint' }, `运行 ${fmtDuration(iface.uptime)}`) : null),
       h('div', { class: 'iface-actions', style: { flexWrap: 'wrap' } },
         iface.name === 'lan' ? renderButton('局域网设置 →', 'btn-sm', () => ctx.store.navigate('services/lan')) : null,
-        pBtn, tBtn,
+        pBtn,
+        managedIface ? renderBadge('muted', '受托管') : !(protectedIface && tAct === 'stop') ? tBtn : null,
         isPpp ? renderButton('拨号日志', 'btn-sm', () => openDialLogModal(ctx, iface.name)) : null,
-        renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }),
-        !core ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
+        !managedIface ? renderButton('编辑', 'btn-sm btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }) : null,
+        !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-sm btn-danger', () => openConfirmModal(ctx, {
           title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
           onConfirm: async () => { try { await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已删除 ${iface.name.toUpperCase()}`, 'ok'); await onReload(); } catch (e) { ctx.store.toast(`删除失败：${e?.message || e}`, 'danger'); } },
         }), { disabled: dis }) : null)),
@@ -452,18 +802,66 @@ function renderSfpCard(ctx, sfp, wm, onReload) {
 
 function renderDevicesTab(ctx, data, devs, wm, onReload) {
   const dis = ctx.api.isReplayMode(), devMap = new Map(devs.map((d) => [d.name, d]));
+  const ifaceBound = new Set((data?.interfaces || []).flatMap((i) => [i?.config_device, i?.device]).filter(Boolean));
   const box = h('div', { class: 'stack' }), sfp = renderSfpCard(ctx, data?.sfp_combo, wm, onReload);
   if (sfp) box.appendChild(sfp);
   box.appendChild(renderCard(
-    mkHead('网络设备与网桥', renderBadge('info', `${devs.length} 台`)),
+    mkHead('网络设备与网桥', renderBadge('info', `${devs.length} 台`), renderButton('+ 添加设备配置', 'btn-sm btn-primary', () => openDeviceModal(ctx, { mode: 'create', allDevs: devs, onReload }), { disabled: dis })),
     renderDataTable([
-      { key: 'name', label: '设备名称', render: (d) => { const br = d.type === 'bridge' || d.name.startsWith('br-'); return h('div', { class: 'stack', style: { gap: '4px' } }, h('div', { class: 'row', style: { gap: '6px' } }, h('strong', { class: 'mono' }, d.name), br && d.igmp_snooping ? renderBadge('info', 'IGMP') : null, br && d.vlan_filtering ? renderBadge('warn', 'VLAN 过滤') : null), br && d.ports.length ? portStrip(d.ports, devMap) : null); } },
+      {
+        key: 'name',
+        label: '设备名称',
+        render: (d) => {
+          const br = d.type === 'bridge';
+          const dispPorts = d.runtime_ports?.length ? d.runtime_ports : d.ports;
+          const subTxt = (d.type === '8021q' || d.type === '8021ad') && (d.ifname || d.vid != null)
+            ? `${d.ifname || '--'} · VID ${d.vid ?? '--'}`
+            : d.type === 'macvlan' && (d.ifname || d.mode)
+              ? `${d.ifname || '--'} · ${d.mode || 'bridge'}`
+              : '';
+          return h('div', { class: 'stack', style: { gap: '4px' } },
+            h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+              h('strong', { class: 'mono' }, d.name),
+              br && d.stp ? renderBadge('info', 'STP') : null,
+              br && d.igmp_snooping ? renderBadge('info', 'IGMP') : null,
+              br && d.vlan_filtering ? renderBadge('warn', 'VLAN 过滤') : null,
+              d.can_edit === false || (d.can_edit == null && d.managed) ? renderBadge('muted', '受托管') : d.protected ? renderBadge('muted', '受保护') : null),
+            subTxt ? h('span', { class: 'mono hint' }, subTxt) : null,
+            br && dispPorts.length ? portStrip(dispPorts, devMap) : null);
+        },
+      },
       { key: 'type', label: '类型', render: (d) => { const [t, l] = devMeta(d.type, d.name); return renderBadge(t, l); } },
       { key: 'mac', label: 'MAC', mono: true, render: (d) => (d.mac ? d.mac.toUpperCase() : '--') },
       { key: 'mtu', label: 'MTU', mono: true, render: (d) => (d.mtu != null ? String(d.mtu) : '--') },
-      { key: 'st', label: '链路', render: (d) => { const u = d.carrier === true || String(d.operstate || '').toLowerCase() === 'up'; return h('div', { class: 'row', style: { gap: '6px' } }, renderBadge(u ? 'ok' : 'muted', u ? '已连' : '未连'), d.speed ? h('span', { class: 'mono hint' }, d.speed) : null); } },
+      {
+        key: 'st',
+        label: '链路',
+        render: (d) => {
+          const u = d.carrier === true || String(d.operstate || '').toLowerCase() === 'up';
+          const isVirtual = DEV_TYPE_SET.has(d.type);
+          const isBound = ifaceBound.has(d.name) || d.references.some((r) => String(r).startsWith('network.'));
+          if (!u && isVirtual && !isBound) return renderBadge('info', '已配置，待绑定');
+          return h('div', { class: 'row', style: { gap: '6px' } }, renderBadge(u ? 'ok' : 'muted', u ? '已连' : '未连'), d.speed ? h('span', { class: 'mono hint' }, d.speed) : null);
+        },
+      },
       { key: 'rx', label: '流量', mono: true, render: (d) => (d.rx_bytes == null && d.tx_bytes == null ? '--' : `↓${fmtBytes(d.rx_bytes)} / ↑${fmtBytes(d.tx_bytes)}`) },
-      { key: 'ops', label: '操作', align: 'right', render: (d) => renderButton('配置', 'btn-sm btn-primary', () => openDeviceModal(ctx, d, devs, onReload), { disabled: dis }) },
+      {
+        key: 'ops',
+        label: '操作',
+        align: 'right',
+        render: (d) => {
+          const reason = d.blocked_reason || (d.references.length ? `引用：${d.references.join(', ')}` : '');
+          const readOnly = d.can_edit === false || (d.can_edit == null && d.managed === true);
+          if (readOnly) {
+            return h('span', { class: 'badge badge-muted', title: reason || '受系统业务托管，禁止通用修改或删除' }, '受托管');
+          }
+          return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
+            renderButton('配置', 'btn-sm btn-primary', () => openDeviceModal(ctx, { mode: 'edit', dev: d, allDevs: devs, onReload }), { disabled: dis }),
+            d.can_delete
+              ? renderButton('删除', 'btn-sm btn-danger', () => openDeleteDeviceModal(ctx, d, onReload), { disabled: dis })
+              : (d.protected || reason ? h('span', { class: 'badge badge-muted', title: reason || '系统保护设备，不可删除' }, d.protected ? '保护' : '禁删') : null));
+        },
+      },
     ], devs, '未检测到网络设备')));
   return box;
 }
@@ -488,7 +886,7 @@ function renderIpv6Tab(ctx, data, devs, v6, v6Err, onReload) {
           { key: 'proto', label: '协议', render: (r) => renderBadge('info', PROTO_LBL[r.proto] || r.proto || '--') },
           { key: 'ipv6addr', label: 'IPv6 地址', mono: true, render: (r) => r.ipv6addr || '--' },
           { key: 'ipv6_pd', label: '前缀委派 (PD)', mono: true, render: (r) => (r.ipv6_pd ? renderBadge('ok', r.ipv6_pd) : `请求 /${r.reqprefix || 'auto'} · 分配 /${r.ip6assign || '60'}`) },
-          { key: 'ops', label: '操作', align: 'right', render: (r) => (r.live ? renderButton('编辑', 'btn-sm', () => openEditModal(ctx, r.live, data, devs, onReload), { disabled: dis }) : '--') },
+          { key: 'ops', label: '操作', align: 'right', render: (r) => (isManagedIface(r) || isManagedIface(r.live) ? renderBadge('muted', '受托管') : r.live ? renderButton('编辑', 'btn-sm', () => openEditModal(ctx, r.live, data, devs, onReload), { disabled: dis }) : '--') },
         ], rows, '暂无独立 IPv6 接口'))));
   }
 
@@ -557,6 +955,19 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     wrap.appendChild(slot);
     draw();
   }
+
+  const onTxReverted = () => {
+    if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    load();
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('ferro:tx-reverted', onTxReverted);
+  }
+  wrap._cleanup = () => {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('ferro:tx-reverted', onTxReverted);
+    }
+  };
 
   await load();
   return wrap;

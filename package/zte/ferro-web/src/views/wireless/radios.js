@@ -42,6 +42,8 @@ const HTMODE_5G = [
   ['HE40', 'Wi-Fi 6 · 40 MHz (HE40)'],
   ['VHT80', 'Wi-Fi 5 · 80 MHz (VHT80)'],
 ];
+const MLO_HTMODE_2G = HTMODE_2G.filter(([v]) => v.startsWith('EHT'));
+const MLO_HTMODE_5G = HTMODE_5G.filter(([v]) => v.startsWith('EHT'));
 const TXPOWER_OPTIONS = [
   ['auto', '自动满功 (Auto)'],
   ['23', '23 dBm (高功率)'],
@@ -53,12 +55,18 @@ const TXPOWER_OPTIONS = [
 ];
 const ENC_OPTIONS = [
   ['sae', 'WPA3-SAE（推荐 · Wi-Fi 7）'],
-  ['sae-mixed', 'WPA2 / WPA3 混合（最佳兼容）'],
+  ['sae-compat', 'WPA2 / WPA3 兼容模式（Wi-Fi 7 RSN Override）'],
+  ['sae-mixed', 'WPA2 / WPA3 混合（传统过渡兼容）'],
   ['psk2', 'WPA2-PSK（传统终端兼容）'],
   ['none', '开放无密码（不加密）'],
 ];
+const MLO_ENC_OPTIONS = [
+  ['sae', 'WPA3-SAE（纯 Wi-Fi 7 · 推荐）'],
+  ['sae-compat', 'WPA2 / WPA3 兼容模式（RSN Override · 兼顾老设备）'],
+];
 const ENC_SHORT = {
   sae: 'WPA3-SAE',
+  'sae-compat': 'WPA2/WPA3 兼容 (RSN Override)',
   'sae-mixed': 'WPA2/WPA3 混合',
   psk2: 'WPA2-PSK',
   'psk-mixed': 'WPA/WPA2 混合',
@@ -141,51 +149,99 @@ function fix5gCh(raw, htmode) {
   return { value: fb, adjusted: true, reason };
 }
 
-function resolveRadios(radios) {
+const normBand = (raw) => {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === '2g' || s === '2.4g' || s === '2.4ghz') return '2g';
+  if (s === '5g' || s === '5ghz') return '5g';
+  return '';
+};
+
+export function resolveRadios(radios) {
   const list = Array.isArray(radios) ? radios : [];
-  const radio2g = list.find((r) => String(r.band || '').toLowerCase() === '2g') || list.find((r) => r.name === 'radio0' && String(r.band || '').toLowerCase() !== '5g') || null;
-  const radio5g = list.find((r) => String(r.band || '').toLowerCase() === '5g') || list.find((r) => r.name === 'radio1' && r !== radio2g) || null;
-  return { radio2g, radio5g, radioMap: { r2g: radio2g?.name || 'radio0', r5g: radio5g?.name || 'radio1' } };
+  const radio2g = list.find((r) => normBand(r?.band) === '2g') || list.find((r) => !normBand(r?.band) && r?.name === 'radio0') || null;
+  const radio5g = list.find((r) => normBand(r?.band) === '5g') || list.find((r) => r !== radio2g && !normBand(r?.band) && r?.name === 'radio1') || null;
+  return { radio2g, radio5g, radioMap: { r2g: radio2g?.name || '', r5g: radio5g?.name || '' } };
 }
 
-function bandOf(item, rm) {
+export function bandOf(item, rm = {}) {
   const dev = String(item?.device || '').trim();
-  if (item?.mlo || item?.mld || dev.includes(',')) return 'mlo';
-  return dev === rm.r5g || dev === 'radio1' || dev.includes('5g') ? '5g' : '2g';
+  const role = String(item?.role || '').trim().toLowerCase();
+  if (item?.mlo || item?.mld || dev.includes(',') || role === 'mlo' || role === 'third_party_mlo') return 'mlo';
+  const explicitBand = normBand(item?.band);
+  if (explicitBand) return explicitBand;
+  if (rm?.r5g && dev === rm.r5g) return '5g';
+  if (rm?.r2g && dev === rm.r2g) return '2g';
+  if (dev.toLowerCase().includes('5g')) return '5g';
+  if (dev.toLowerCase().includes('2g')) return '2g';
+  return '2g';
 }
-const devOf = (k, rm) => (k === 'mlo' ? `${rm.r2g},${rm.r5g}` : k === '5g' ? rm.r5g : rm.r2g);
+const devOf = (k, rm) => (k === 'mlo' ? [rm.r2g || 'radio0', rm.r5g || 'radio1'].join(',') : k === '5g' ? (rm.r5g || 'radio1') : (rm.r2g || 'radio0'));
 const bandBadge = (it, rm) => {
   const k = bandOf(it, rm);
   return renderBadge(k === '2g' ? 'ok' : 'info', k === 'mlo' ? '2.4G + 5G (MLO)' : k === '5g' ? '5 GHz' : '2.4 GHz');
 };
-const secRef = (it) => it?.uci_section || it?.name || '';
-const isExtra = (it) => Boolean(it?.isolate || it?.network === 'guest');
+const secRef = (it) => String(it?.uci_section || it?.section || it?.name || '').trim();
+const isManagedMloRef = (it) => [it?.section, it?.uci_section, it?.name].some((v) => String(v || '').trim().toLowerCase() === 'zte_wifi7_mlo');
+const isThirdPartyMloItem = (it, radioMap = {}) => {
+  if (!it) return false;
+  if (String(it.role || '').trim().toLowerCase() === 'third_party_mlo') return true;
+  const multi = bandOf(it, radioMap) === 'mlo' || Boolean(it.mlo || it.mld || String(it.device || '').includes(','));
+  return multi && !isManagedMloRef(it) && it.managed !== true;
+};
 const isZmeshAp = (it) => /^zmesh_ap_/i.test(secRef(it));
 const isZmeshExt = (it) => /^zmesh_ext/i.test(secRef(it));
 const isDefaultRadio = (it) => /^default_radio/i.test(secRef(it));
+const matchesRef = (it, ref) => {
+  const target = String(ref || '').trim();
+  return Boolean(target && [secRef(it), it?.section, it?.uci_section, it?.name].some((v) => String(v || '').trim() === target));
+};
+const isNonPrimary = (it) => {
+  const role = String(it?.role || '').trim().toLowerCase();
+  if (role === 'third_party_mlo') return true;
+  if (it?.is_primary === true || role === 'primary' || role === 'mlo' || isManagedMloRef(it) || it?.managed === true) return false;
+  if (it?.readonly === true) return true;
+  if (role === 'guest' || role === 'iot' || role === 'extra' || role === 'backhaul') return true;
+  if (it?.is_primary === false) return true;
+  const ref = secRef(it).toLowerCase();
+  return Boolean(
+    it?.isolate ||
+    it?.network === 'guest' ||
+    it?.network === 'iot' ||
+    /(?:^|_)iot(?:_|$)|(?:^|_)guest(?:_|$)|(?:^|_)ext(?:_|$)|backhaul|^zmesh_ext/i.test(ref)
+  );
+};
 
 function pickActiveFirst(list) {
   return (
     list.find((s) => !s.disabled && s.ap_enabled === true && isZmeshAp(s)) ||
-    list.find((s) => !s.disabled && s.ap_enabled === true && !isDefaultRadio(s)) ||
+    list.find((s) => !s.disabled && s.ap_enabled === true && isDefaultRadio(s)) ||
     list.find((s) => !s.disabled && s.ap_enabled === true) ||
     list.find((s) => !s.disabled && isZmeshAp(s)) ||
+    list.find((s) => !s.disabled && isDefaultRadio(s)) ||
     list.find((s) => !s.disabled) ||
     list[0] ||
     null
   );
 }
 
-function pickPrimarySsid(ssids, radioMap, band) {
-  return pickActiveFirst(ssids.filter((s) => !isExtra(s) && bandOf(s, radioMap) === band));
+export function pickPrimarySsid(ssids, radioMap, band, mlo = null) {
+  const list = (Array.isArray(ssids) ? ssids : []).filter((s) => bandOf(s, radioMap) === band);
+  const hint = band === '5g' ? mlo?.primary_5g : mlo?.primary_2g;
+  if (hint) {
+    const byHint = list.find((s) => matchesRef(s, hint));
+    if (byHint) return byHint;
+  }
+  const byFlag = list.filter((s) => s?.is_primary === true || String(s?.role || '').toLowerCase() === 'primary');
+  if (byFlag.length) return pickActiveFirst(byFlag);
+  const fallback = list.filter((s) => !isNonPrimary(s));
+  return pickActiveFirst(fallback);
 }
 
-function pickPrimaryMlo(ssids, mloIfaces, mlo) {
-  return (
-    pickActiveFirst(mloIfaces.filter((s) => !isExtra(s))) ||
-    (mlo?.ssid ? pickActiveFirst(ssids.filter((s) => !isExtra(s) && s.ssid === mlo.ssid)) : null) ||
-    pickActiveFirst(ssids.filter((s) => !isExtra(s)))
+export function pickPrimaryMlo(_ssids, mloIfaces) {
+  const list = (Array.isArray(mloIfaces) ? mloIfaces : []).filter(
+    (s) => s && isManagedMloRef(s) && s.managed !== false && String(s.role || '').trim().toLowerCase() !== 'third_party_mlo'
   );
+  return list.length ? pickActiveFirst(list) : null;
 }
 const fmtLive = (r) => {
   if (!r) return '未检出射频';
@@ -193,19 +249,102 @@ const fmtLive = (r) => {
   return `${ch} · ${r.active_width_mhz ? `${r.active_width_mhz} MHz` : r.htmode || '--'}`;
 };
 
-function resolveMlo(mlo, mloIfaces, mloFlag) {
-  const supported = mlo?.supported !== false;
-  const reason = String(mlo?.reason || mlo?.last_error || '').trim();
+export function resolveMlo(mlo, mloIfaces = []) {
+  const hasStatus = Boolean(mlo && typeof mlo === 'object' && Object.keys(mlo).length > 0);
+  const managed = mlo?.managed === true;
+  const configured = Boolean(mlo?.configured);
   const active = Boolean(mlo?.active);
-  const managed = Boolean(mlo?.managed || mlo?.configured || mloIfaces.length > 0 || mloFlag);
+  const opPhase = String(mlo?.op_phase || '').trim().toLowerCase();
+  const opTarget = String(mlo?.op_target || '').trim().toLowerCase();
+  const opResult = String(mlo?.op_result || '').trim();
+  const pending = mlo?.pending === true || opPhase === 'pending';
+  const lastError = String(mlo?.last_error || '').trim();
+  const warning = String(mlo?.warning || '').trim();
+  const reason = String(mlo?.reason || '').trim();
+  const restoreMode = String(mlo?.restore_mode || 'none').trim().toLowerCase() || 'none';
+  const snapshotAvailable = typeof mlo?.snapshot_available === 'boolean' ? mlo.snapshot_available : restoreMode === 'snapshot';
+  const credentialsChanged = mlo?.credentials_changed === true;
+  const hasRequiredConfirmationsField = Array.isArray(mlo?.required_confirmations);
+  const requiredConfirmations = hasRequiredConfirmationsField
+    ? mlo.required_confirmations.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const operationId = String(mlo?.operation_id || '').trim();
+  const thirdParty = !managed && (configured || active || (Array.isArray(mloIfaces) && mloIfaces.length > 0));
+  const canEnable = hasStatus && typeof mlo.can_enable === 'boolean' ? mlo.can_enable && !pending : false;
+  const canDisable = hasStatus && typeof mlo.can_disable === 'boolean' ? mlo.can_disable && !pending : false;
   const links = mlo?.links != null && !Number.isNaN(Number(mlo.links)) ? Number(mlo.links) : active ? 2 : 0;
   const max = Math.max(2, Number(mlo?.max_links || mlo?.total_links || 2));
-  if (managed) {
-    if (active && links >= 2) return { managed: true, supported, active: true, links, reason, tone: 'ok', badgeText: `2.4G + 5G 双链路聚合 · ${mlo?.ifname || 'zte-mld0'}` };
-    if (links === 1) return { managed: true, supported, active: false, links, reason: reason || '仅单链路在线 (1/2)，请核查 2.4G / 5G 固定信道。', tone: 'warn', badgeText: `单链路运行 (${links}/${max})` };
-    return { managed: true, supported, active: false, links, reason, tone: 'warn', badgeText: `待就绪 (${links}/${max})` };
+
+  const [tone, badgeText] = pending ? ['info', '正在切换中…']
+    : managed ? (active && links >= 2 ? [lastError || warning ? 'warn' : 'ok', `2.4G + 5G 双链路聚合 · ${mlo?.ifname || 'zte-mld0'}`]
+      : links === 1 ? ['warn', `单链路运行 (${links}/${max})`]
+        : [lastError ? 'danger' : 'warn', `待就绪 (${links}/${max})`])
+      : thirdParty ? ['warn', '非受管 MLD']
+        : !hasStatus ? ['muted', '状态未获取']
+          : lastError ? ['danger', '切换失败']
+            : (canEnable || requiredConfirmations.length > 0) ? ['muted', '独立分频模式']
+              : ['warn', '暂不可开启'];
+
+  return {
+    hasStatus, managed, thirdParty, configured, active, pending, supported: mlo?.supported === true,
+    canEnable, canDisable, restoreMode, snapshotAvailable, credentialsChanged,
+    requiredConfirmations, hasRequiredConfirmationsField,
+    operationId, opTarget, opPhase, opResult, warning,
+    links, max, lastError, reason, tone, badgeText,
+  };
+}
+
+export function evaluateMloPoll({ expectMlo, res, ssidsRes = null, ssidFailed = false, expectedOpId = '' }) {
+  const m = res?.wifi7_live?.mlo;
+  if (!m || typeof m !== 'object' || !Object.keys(m).length) {
+    return { done: true, ok: false, pending: false, status: 'unknown', error: '缺少 wifi7_live 状态，无法确认 MLO 切换结果' };
   }
-  return { managed: false, supported, active: false, links: 0, reason, tone: supported ? 'muted' : 'warn', badgeText: supported ? '未开启' : '需调整条件' };
+  const liveOpId = String(m.operation_id || '').trim();
+  const expId = String(expectedOpId || '').trim();
+  if (expId && liveOpId !== expId) return { done: false, ok: false, pending: true, status: 'pending' };
+
+  const phase = String(m.op_phase || '').trim().toLowerCase();
+  const result = String(m.op_result || '').trim().toLowerCase();
+  if (m.pending === true || phase === 'pending') return { done: false, ok: false, pending: true, status: 'pending' };
+
+  const lastError = String(m.last_error || '').trim();
+  if (lastError || phase === 'failed' || result === 'failed') {
+    return { done: true, ok: false, pending: false, status: 'failed', error: lastError || String(m.reason || 'MLO 切换失败') };
+  }
+
+  const links = Number(m.links || 0);
+  const checkEnabled = () => (m.managed === true && m.configured === true && m.active === true && links >= 2
+    ? { done: true, ok: true, pending: false, status: 'ok' }
+    : { done: true, ok: false, pending: false, status: 'failed', error: String(m.reason || `MLO 开启未就绪（active=${Boolean(m.active)}, links=${links}）`) });
+
+  const checkDisabled = () => {
+    if (m.managed === true || m.configured === true || m.active === true) {
+      return { done: true, ok: false, pending: false, status: 'failed', error: String(m.reason || 'MLO 关闭后受管 MLD 仍在配置或运行中') };
+    }
+    if (ssidFailed || !Array.isArray(ssidsRes?.ssids)) {
+      return { done: true, ok: false, pending: false, status: 'unknown', error: '无法读取热点列表，无法确认普通 2.4G / 5G 主热点已恢复' };
+    }
+    const { radioMap } = resolveRadios(res?.radios);
+    const hasAp = (band, hint) => {
+      const hSec = String(hint || '').trim();
+      const ap = hSec
+        ? ssidsRes.ssids.find((s) => bandOf(s, radioMap) === band && String(s?.uci_section || s?.section || '').trim() === hSec)
+        : null;
+      return Boolean(ap && !ap.disabled && ap.ap_enabled === true);
+    };
+    if (!String(m.primary_2g || '').trim() || !String(m.primary_5g || '').trim()) {
+      return { done: true, ok: false, pending: false, status: 'unknown', error: '缺少主热点 section 标识 (primary_2g / primary_5g)，无法确认普通双频主热点已恢复' };
+    }
+    return hasAp('2g', m.primary_2g) && hasAp('5g', m.primary_5g)
+      ? { done: true, ok: true, pending: false, status: 'ok' }
+      : { done: true, ok: false, pending: false, status: 'failed', error: String(m.reason || 'MLO 已关闭，但普通 2.4G / 5G 主热点尚未全部就绪') };
+  };
+
+  if (expectMlo === true) return checkEnabled();
+  if (expectMlo === false) return checkDisabled();
+  if (m.managed === true && m.configured === true && m.active === true && links >= 2) return { done: true, ok: true, pending: false, status: 'ok' };
+  if (m.managed === false && m.configured === false && m.active === false) return checkDisabled();
+  return { done: true, ok: false, pending: false, status: 'unknown', error: String(m.reason || 'MLO 切换已结束，但当前状态仍需确认') };
 }
 
 function resolveMru(mruLive) {
@@ -240,6 +379,10 @@ function buildTxPower(raw, dis) {
 
 function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onDone }) {
   const isEdit = mode === 'edit' && item;
+  if (isEdit && (item.readonly === true || isThirdPartyMloItem(item, radioMap) || bandOf(item, radioMap) === 'mlo')) {
+    ctx.store.toast('只读或 MLD 接口禁止通过通用热点编辑器修改', 'warn');
+    return;
+  }
   let tpl = isEdit ? (item.isolate ? 'guest' : 'standard') : 'guest';
   const ssidIn = h('input', { class: 'input', type: 'text', maxlength: 32, disabled: isReplay, placeholder: '1–32 字节名称', value: isEdit ? item.ssid || '' : 'FerroOS-Guest' });
   const bandOpts = [['2g', `2.4 GHz (${radioMap.r2g} · 兼容 IoT)`], ['5g', `5 GHz (${radioMap.r5g} · 高速)`]];
@@ -384,36 +527,150 @@ function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone) {
   );
 }
 
-function openMloModal(ctx, { nextVal, has11r, mlo, onDone }) {
-  const label = nextVal ? (has11r ? '关闭 802.11r 并开启 MLO' : '确认开启 MLO') : '确认关闭 MLO';
+function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5g, onAccepted, onImmediate }) {
+  const errHost = h('div', null);
+  const alertHost = h('div', null);
+  const extraHost = h('div', { class: 'stack', style: { gap: '10px' } });
+  const reqSet = new Set(Array.isArray(mloState?.requiredConfirmations) ? mloState.requiredConfirmations : []);
+  const hasStructuredReqs = Boolean(mloState?.hasRequiredConfirmationsField || reqSet.size > 0);
+  const enc2 = String(primary2g?.encryption || '').toLowerCase();
+  const enc5 = String(primary5g?.encryption || '').toLowerCase();
+  const isWpa2Only = (e) => e === 'psk' || e === 'psk2' || e === 'psk-mixed';
+  let needDisable11r = nextVal && (reqSet.has('disable_80211r') || (!hasStructuredReqs && Boolean(has11r)));
+  let needWpa3Upgrade = nextVal && (
+    reqSet.has('upgrade_wpa3') ||
+    (!hasStructuredReqs && (isWpa2Only(enc2) || isWpa2Only(enc5) || /WPA2.*WPA3|upgrade_wpa3|升级.*WPA3/i.test(mloState?.reason || '')))
+  );
+  const credsDiffer = Boolean(
+    primary2g && primary5g && (
+      (primary2g.ssid && primary5g.ssid && primary2g.ssid !== primary5g.ssid) ||
+      Boolean(primary2g.has_key) !== Boolean(primary5g.has_key)
+    )
+  );
+  let showSourceBand = nextVal && (
+    reqSet.has('select_source_band') ||
+    (!hasStructuredReqs && (credsDiffer || /source_band|名称.*不同|密码.*不同|不一致/i.test(mloState?.reason || '')))
+  );
+  let sourceBand = '5g';
+  let upgradeWpa3 = false;
+  let mloEncryption = enc5 === 'sae-compat' || enc2 === 'sae-compat' ? 'sae-compat' : '';
+  let keepCurrentCreds = true;
+  const canRestoreSnapshot = Boolean(mloState?.snapshotAvailable);
+
+  const isCompatSelected = () => mloEncryption === 'sae-compat';
+  const drawAlert = () => {
+    clearEl(alertHost);
+    const encDesc = isCompatSelected()
+      ? 'WPA2/WPA3 兼容模式（RSN Override 2），兼顾老旧 WPA2 设备与 Wi-Fi 7 MLO'
+      : '纯 WPA3-SAE（强制 PMF）';
+    const node = nextVal
+      ? needDisable11r
+        ? renderAlert('warn', '已开启 802.11r 快速漫游，与 MLO 冲突', `确认后将仅在候选配置中关闭 802.11r 并开启 MLO（${encDesc}）。`)
+        : renderAlert('info', '开启 Wi-Fi 7 MLO 双频融合', `2.4G 与 5G 将合并为单一融合入口，当前模式：${encDesc}；如涉及 DFS 信道检测，可能需要 60–240 秒。`)
+      : renderAlert('warn', '关闭 Wi-Fi 7 MLO', '关闭后恢复独立 2.4G / 5G 热点，终端将短暂重连。');
+    alertHost.appendChild(node);
+  };
+
+  const drawExtras = () => {
+    drawAlert();
+    clearEl(extraHost);
+    if (mloState?.warning) {
+      extraHost.appendChild(renderAlert('warn', 'MLO 状态提醒', mloState.warning));
+    }
+    if (nextVal) {
+      if (needDisable11r) {
+        extraHost.appendChild(renderAlert('warn', '将自动关闭 802.11r 快速漫游', '802.11r 与 Wi-Fi 7 MLO 互斥；确认后将在候选配置中自动关闭 802.11r 并传 disable_80211r: true。'));
+      }
+      if (showSourceBand) {
+        const mkBandOpt = (val, title, subTxt) => {
+          const r = h('input', { type: 'radio', name: 'mlo-source-band', value: val, checked: sourceBand === val, onChange: () => { sourceBand = val; } });
+          return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '10px 12px', cursor: 'pointer' } }, r, h('div', null, h('div', { style: { fontWeight: '600', fontSize: '13.5px' } }, title), h('div', { class: 'hint mono' }, subTxt)));
+        };
+        extraHost.appendChild(h('div', { class: 'stack', style: { gap: '6px' } },
+          h('strong', { style: { fontSize: '13px' } }, '检测到 2.4G / 5G 热点配置不同，请选择合并主源：'),
+          mkBandOpt('5g', '以 5G 热点为主合并（推荐）', primary5g?.ssid || '5 GHz 主热点'),
+          mkBandOpt('2g', '以 2.4G 热点为主合并', primary2g?.ssid || '2.4 GHz 主热点')));
+      }
+      const encPick = buildSel(MLO_ENC_OPTIONS, mloEncryption || 'sae', false);
+      encPick.addEventListener('change', () => { mloEncryption = encPick.value; drawAlert(); });
+      extraHost.appendChild(fld('MLO 加密模式（支持纯 WPA3 或 RSN Override 兼容老设备）', encPick));
+      if (needWpa3Upgrade) {
+        const cb = h('input', { type: 'checkbox', checked: upgradeWpa3, onChange: () => { upgradeWpa3 = cb.checked; } });
+        extraHost.appendChild(renderSwitchRow('确认升级加密以开启 MLO', '当前存在 WPA2-only 主热点，开启 Wi-Fi 7 MLO 须升级为 WPA3-SAE 或 WPA2/WPA3 兼容模式 (RSN Override)。', cb));
+      }
+    } else if (canRestoreSnapshot) {
+      const mkRestoreOpt = (val, title, desc) => {
+        const r = h('input', { type: 'radio', name: 'mlo-restore-creds', value: String(val), checked: keepCurrentCreds === val, onChange: () => { keepCurrentCreds = val; } });
+        return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '10px 12px', cursor: 'pointer' } }, r, h('div', null, h('div', { style: { fontWeight: '600', fontSize: '13.5px' } }, title), h('div', { class: 'hint' }, desc)));
+      };
+      extraHost.appendChild(h('div', { class: 'stack', style: { gap: '6px' } },
+        h('strong', { style: { fontSize: '13px' } }, '关闭后凭据恢复策略：'),
+        mloState?.credentialsChanged ? renderAlert('info', '检测到 MLO 期间凭据已变更', '可保留当前名称和密码拆回双频，或还原开启 MLO 前的旧配置快照。') : null,
+        mkRestoreOpt(true, '保留当前 Wi-Fi 名称和密码拆回双频（推荐）', '若 MLO 期间修改过凭据，保留当前 SSID 与密码拆回双频；未修改则等效还原。'),
+        mkRestoreOpt(false, '恢复开启 MLO 前的旧配置', '强制还原开启 MLO 前快照保存的原双频名称、密码与参数。')));
+    } else if (mloState?.restoreMode === 'split') {
+      extraHost.appendChild(renderAlert('info', '安全拆分模式', '当前无可用旧快照，将按当前名称和密码安全拆回独立 2.4G / 5G 热点。'));
+    } else if (mloState?.restoreMode === 'legacy') {
+      extraHost.appendChild(renderAlert('info', '旧版 MLO 兼容恢复', '将移除旧版 MLO 配置并核验原有双频主热点。'));
+    }
+  };
+  drawExtras();
+
+  const label = nextVal ? (needDisable11r ? '关闭 802.11r 并开启 MLO' : '确认开启 MLO') : '确认关闭 MLO';
   const okB = h('button', { type: 'button', class: `btn ${nextVal ? 'btn-primary' : 'btn-danger'}` }, label);
   okB.addEventListener('click', async () => {
+    clearEl(errHost);
+    if (nextVal && needWpa3Upgrade && !upgradeWpa3) {
+      errHost.appendChild(renderAlert('warn', isCompatSelected() ? '需要确认升级加密模式' : '需要确认升级 WPA3-SAE',
+        isCompatSelected()
+          ? '请先勾选「确认升级加密以开启 MLO」（WPA2/WPA3 兼容模式 · RSN Override 2）再开启 MLO。'
+          : '请先勾选「确认升级加密至 WPA3-SAE」再开启 MLO。'));
+      return;
+    }
     okB.disabled = true;
     okB.textContent = '正在下发…';
     try {
       const body = { action: 'set_mlo', mlo: nextVal, enabled: nextVal };
-      if (nextVal && has11r) body.disable_80211r = true;
+      if (nextVal) {
+        if (needDisable11r) body.disable_80211r = true;
+        if (showSourceBand) body.source_band = sourceBand;
+        if (needWpa3Upgrade) body.upgrade_wpa3 = true;
+        if (mloEncryption) body.encryption = mloEncryption;
+      } else if (canRestoreSnapshot) {
+        body.keep_current_creds = Boolean(keepCurrentCreds);
+      } else if (mloState?.restoreMode === 'split') {
+        body.keep_current_creds = true;
+      }
       const res = await ctx.api.post('/api/wireless/radios', body, { timeoutMs: 60000 });
       if (res?.ok === false) throw new Error(res?.message || res?.error || '切换失败');
       ctx.store.closeModal();
-      ctx.store.toast(nextVal ? '已下发开启 MLO，正在平滑重载双链路…' : '已下发关闭 MLO，正在恢复分频热点…', 'ok', 5000);
-      if (onDone) onDone(nextVal);
+      const pending = Boolean(res?.pending ?? res?.mlo?.pending);
+      const opId = String(res?.operation_id || res?.mlo?.operation_id || '').trim();
+      const opDeadlineSec = res?.mlo?.op_deadline_sec ?? res?.op_deadline_sec ?? null;
+      if (pending) {
+        ctx.store.toast(nextVal ? '已受理开启 MLO，正在后台切换并核验双链路…' : '已受理关闭 MLO，正在后台恢复分频热点…', 'info', 5000);
+        if (onAccepted) onAccepted(nextVal, opId, opDeadlineSec);
+      } else {
+        ctx.store.toast(res?.message || (nextVal ? 'MLO 已处于开启状态' : 'MLO 已处于关闭状态'), 'ok', 4000);
+        if (onImmediate) onImmediate();
+      }
     } catch (e) {
-      ctx.store.toast(`切换 MLO 失败：${e?.message || e}`, 'danger');
+      const msg = String(e?.message || e || '切换失败');
+      const reqs = Array.isArray(e?.details?.required_confirmations) ? e.details.required_confirmations : [];
+      let changed = false;
+      if (nextVal && !needDisable11r && reqs.includes('disable_80211r')) { needDisable11r = true; changed = true; }
+      if (nextVal && !showSourceBand && (reqs.includes('select_source_band') || /source_band|名称.*不同|密码.*不同|不一致/i.test(msg))) { showSourceBand = true; changed = true; }
+      if (nextVal && !needWpa3Upgrade && (reqs.includes('upgrade_wpa3') || /upgrade_wpa3|WPA2.*WPA3|升级.*WPA3/i.test(msg))) { needWpa3Upgrade = true; changed = true; }
+      if (changed) drawExtras();
+      errHost.appendChild(renderAlert('danger', e?.status === 409 ? '切换被拒绝 (409)' : '切换 MLO 失败', msg));
       okB.disabled = false;
       okB.textContent = label;
     }
   });
 
-  const alert = nextVal
-    ? has11r
-      ? renderAlert('warn', '已开启 802.11r 快速漫游，与 MLO 冲突', '确认后将自动关闭 802.11r 并开启 MLO（WPA3-SAE，重启约 6–10 秒）。')
-      : renderAlert('info', '开启 Wi-Fi 7 MLO 双频融合', '2.4G 与 5G 将合并为单一 WPA3-SAE 融合入口，重启约 6–10 秒。')
-    : renderAlert('warn', '关闭 Wi-Fi 7 MLO', '关闭后恢复独立 2.4G / 5G 热点，设备将短暂重连 6–10 秒。');
-
   ctx.store.openModal(
-    nextVal ? (has11r ? '自动关闭 802.11r 并开启 MLO' : '开启 Wi-Fi 7 MLO 双频融合') : '关闭 Wi-Fi 7 MLO 双频融合',
-    h('div', { class: 'stack', style: { gap: '12px' } }, alert, mlo?.ssid ? h('div', { class: 'hint mono' }, `融合网络：${mlo.ssid}`) : null),
+    nextVal ? (needDisable11r ? '自动关闭 802.11r 并开启 MLO' : '开启 Wi-Fi 7 MLO 双频融合') : '关闭 Wi-Fi 7 MLO 双频融合',
+    h('div', { class: 'stack', style: { gap: '12px' } }, errHost, alertHost, extraHost, mlo?.ssid ? h('div', { class: 'hint mono' }, `融合网络：${mlo.ssid}`) : null),
     row(8, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), okB)
   );
 }
@@ -489,29 +746,135 @@ export async function renderRadiosTab(ctx, opts = {}) {
   const host = h('div', { class: 'stack' });
   wrap.appendChild(host);
 
+  const MLO_POLL_DEFAULT_MS = 40_000;
+  const MLO_POLL_MAX_MS = 60_000;
+  const MLO_POLL_INTERVAL_MS = 2000;
   let pollTimer = null;
-  const stopPoll = () => { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } };
-  wrap._cleanup = stopPoll;
+  let refreshTimer = null;
+  let pendingRetryCount = 0;
+  let pollSeq = 0;
+  let pollingActive = false;
+  let pollStoppedOnTimeout = false;
+  let transientErr = '';
+  let timedOutBanner = '';
+  const bannerHost = h('div', null);
+  const stopPoll = () => { pollSeq += 1; pollingActive = false; if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } };
+  const stopAllTimers = () => { stopPoll(); if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; } };
+  wrap._cleanup = stopAllTimers;
 
-  function pollReady(expectMlo, left = 8) {
+  const setBanner = (node) => {
+    clearEl(bannerHost);
+    if (node) bannerHost.appendChild(node);
+  };
+  const renderTimeoutBanner = () => renderAlert(
+    'warn',
+    'MLO 状态等待超时',
+    h(
+      'div',
+      { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+      h('span', null, timedOutBanner),
+      h('button', {
+        type: 'button',
+        class: 'btn btn-sm',
+        onClick: () => {
+          pollStoppedOnTimeout = false;
+          timedOutBanner = '';
+          transientErr = '';
+          loadAndRender();
+        },
+      }, '刷新状态')
+    )
+  );
+  wrap.appendChild(bannerHost);
+  wrap.removeChild(host);
+  wrap.appendChild(host);
+
+  function scheduleSimpleRefresh(delayMs = 1500) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (wrap.isConnected) loadAndRender();
+    }, delayMs);
+  }
+
+  function startMloPoll(target, opId = '', opDeadlineSec = null) {
     stopPoll();
-    pollTimer = setTimeout(async () => {
-      if (!wrap.isConnected) return;
-      try {
-        const res = await ctx.api.get('/api/wireless/radios');
-        const liveMlo = res?.wifi7_live?.mlo || {};
-        const ready = expectMlo
-          ? Boolean(liveMlo.active && Number(liveMlo.links || 0) >= 2)
-          : (res?.radios || []).filter((r) => !r.disabled).every((r) => r.ap_enabled);
-        if (ready || left <= 1) return loadAndRender();
-      } catch (_) {}
-      if (left > 1) pollReady(expectMlo, left - 1);
-      else loadAndRender();
-    }, 2000);
+    const normTarget = target === 'enable' || target === 'disable' ? target : 'unknown';
+    const cleanId = String(opId || '').trim();
+    const expectMlo = normTarget === 'enable' ? true : normTarget === 'disable' ? false : null;
+    const startedAtMs = Date.now();
+    const rawSec = Number(opDeadlineSec);
+    const backendMs = Number.isFinite(rawSec) && rawSec > 1_000_000_000 ? Math.round(rawSec * 1000) : 0;
+    const deadlineMs = backendMs > startedAtMs
+      ? Math.min(startedAtMs + MLO_POLL_MAX_MS, backendMs)
+      : startedAtMs + MLO_POLL_DEFAULT_MS;
+    const totalSec = Math.max(1, Math.round((deadlineMs - startedAtMs) / 1000));
+    const seq = pollSeq;
+    pollingActive = true;
+    pollStoppedOnTimeout = false;
+    timedOutBanner = '';
+    transientErr = '';
+
+    const finishTimeout = async () => {
+      stopPoll();
+      pollStoppedOnTimeout = true;
+      timedOutBanner = '配置较慢，请手动刷新查看';
+      ctx.store.toast(timedOutBanner, 'warn', 6000);
+      await loadAndRender();
+    };
+
+    const tick = (tried = 0) => {
+      if (seq !== pollSeq) return;
+      const elapsedSec = Math.max(0, Math.round((Date.now() - startedAtMs) / 1000));
+      const label = normTarget === 'enable' ? '正在开启并核验 MLO…' : normTarget === 'disable' ? '正在关闭 MLO 并恢复双频…' : '正在核验 MLO 切换状态…';
+      setBanner(renderAlert('info', label, `第 ${tried + 1} 次核验（已等待约 ${elapsedSec}/${totalSec} 秒）。`));
+      const delay = Math.min(MLO_POLL_INTERVAL_MS, Math.max(0, deadlineMs - Date.now()));
+      pollTimer = setTimeout(async () => {
+        pollTimer = null;
+        if (seq !== pollSeq || !wrap.isConnected) return;
+        try {
+          const res = await ctx.api.get('/api/wireless/radios');
+          if (seq !== pollSeq || !wrap.isConnected) return;
+          const liveMlo = res?.wifi7_live?.mlo;
+          const livePhase = String(liveMlo?.op_phase || '').trim().toLowerCase();
+          let ssidsRes = null;
+          let ssidFailed = false;
+          const needSsids = Boolean(
+            liveMlo && !liveMlo.last_error && livePhase !== 'failed' && liveMlo.pending !== true && livePhase !== 'pending'
+            && (expectMlo === false || (expectMlo === null && !liveMlo.managed && !liveMlo.configured && !liveMlo.active))
+          );
+          if (needSsids) {
+            try { ssidsRes = await ctx.api.get('/api/wireless/ssids'); } catch (_) { ssidFailed = true; }
+            if (seq !== pollSeq || !wrap.isConnected) return;
+          }
+          const ev = evaluateMloPoll({ expectMlo, res, ssidsRes, ssidFailed, expectedOpId: cleanId });
+          if (ev.pending) {
+            if (Date.now() >= deadlineMs) return finishTimeout();
+            tick(tried + 1);
+            return;
+          }
+          stopPoll();
+          if (ev.ok) {
+            transientErr = '';
+            ctx.store.toast(expectMlo === true ? 'MLO 双链路已就绪' : expectMlo === false ? 'MLO 已关闭，普通双频主热点已恢复' : 'MLO 状态切换已完成', 'ok', 4500);
+          } else {
+            transientErr = ev.error || 'MLO 切换未达预期状态';
+            ctx.store.toast(ev.status === 'unknown' ? transientErr : `MLO 切换失败：${transientErr}`, ev.status === 'unknown' ? 'warn' : 'danger', 7000);
+          }
+          await loadAndRender();
+        } catch (_) {
+          if (seq !== pollSeq || !wrap.isConnected) return;
+          if (Date.now() >= deadlineMs) return finishTimeout();
+          tick(tried + 1);
+        }
+      }, delay);
+    };
+    tick(0);
   }
 
   async function loadAndRender() {
     stopPoll();
+    if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
     clearEl(host);
     const [radioRes, ssidRes, roamRes] = await Promise.allSettled([
       ctx.api.get('/api/wireless/radios'),
@@ -539,10 +902,27 @@ export async function renderRadiosTab(ctx, opts = {}) {
     const isReplay = Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
     const mlo = data.wifi7_live?.mlo || ssidsData.wifi7_live?.mlo || {};
     const mloIfaces = ssids.filter((s) => bandOf(s, radioMap) === 'mlo');
-    const mloState = resolveMlo(mlo, mloIfaces, data.mlo_enabled);
+    const mloState = resolveMlo(mlo, mloIfaces);
     const mruState = resolveMru(data.mru_live || ssidsData.mru_live);
-    const has11r = Boolean(roamData.ieee80211r) || /802\.11r|快速漫游/i.test(mloState.reason);
+    const has11r = mloState.requiredConfirmations.includes('disable_80211r') ||
+      (!mloState.hasRequiredConfirmationsField && (Boolean(roamData.ieee80211r) || /802\.11r|快速漫游/i.test(mloState.reason)));
     const chHooks = {};
+
+    if (timedOutBanner) {
+      setBanner(renderTimeoutBanner());
+    } else if (transientErr && transientErr !== mloState.lastError) {
+      setBanner(renderAlert('danger', 'MLO 切换失败', transientErr));
+    } else if (mloState.pending) {
+      setBanner(renderAlert('info', '正在切换中…', '后台正在处理 MLO 状态切换，已暂停重复提交。'));
+    } else {
+      setBanner(null);
+    }
+    const renderMloAlerts = () => [
+      mloState.lastError ? renderAlert('danger', 'MLO 上次操作失败', mloState.lastError) : null,
+      mloState.warning ? renderAlert('warn', 'MLO 状态提醒', mloState.warning) : null,
+      mloState.thirdParty ? renderAlert('warn', '检测到非本系统管理的 MLD', '当前存在第三方或手工创建的 MLD 接口；为防误覆盖，系统不会自动修改或删除它。') : null,
+      !mloState.lastError && mloState.pending ? renderAlert('info', '正在切换中…', mloState.reason || '无线链路切换中，完成后自动刷新。') : null,
+    ].filter(Boolean);
 
     const buildMruRow = () => {
       const mruChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: mruState.on, disabled: isReplay || !mruState.supported });
@@ -564,10 +944,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
     };
 
     let extraSsids = [];
+    let primaryMlo = null;
 
     if (mloState.managed) {
       // STRICT SINGLE UNIFIED MLO ENTRY
-      const primaryMlo = pickPrimaryMlo(ssids, mloIfaces, mlo);
+      primaryMlo = pickPrimaryMlo(ssids, mloIfaces, mlo);
       extraSsids = ssids.filter((s) => {
         if (primaryMlo && (s === primaryMlo || (s.mld && primaryMlo.mld && s.mld === primaryMlo.mld))) return false;
         if (s.disabled && isDefaultRadio(s) && primaryMlo && !primaryMlo.disabled) return false;
@@ -575,30 +956,46 @@ export async function renderRadiosTab(ctx, opts = {}) {
       });
 
       const initCountry = radio5g?.country || radio2g?.country || 'CN';
-      const initHt2 = radio2g?.htmode || 'EHT40';
-      const initHt5 = radio5g?.htmode || 'EHT160';
+      const initHt2 = MLO_HTMODE_2G.some(([v]) => v === radio2g?.htmode) ? radio2g.htmode : 'EHT40';
+      const initHt5 = MLO_HTMODE_5G.some(([v]) => v === radio5g?.htmode) ? radio5g.htmode : 'EHT160';
       const s2 = fix2gCh(radio2g?.channel, initCountry);
       const s5 = fix5gCh(radio5g?.channel, initHt5);
 
-      const mloSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: true, disabled: isReplay, 'aria-label': 'MLO 总开关' });
+      const mloSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: true, disabled: isReplay || mloState.pending || !mloState.canDisable, 'aria-label': 'MLO 总开关' });
       mloSw.addEventListener('change', () => {
         mloSw.checked = true;
-        if (!isReplay) openMloModal(ctx, { nextVal: false, has11r: false, mlo, onDone: () => { mloSw.disabled = true; pollReady(false, 8); } });
+        if (!isReplay && !mloState.pending && mloState.canDisable) {
+          openMloModal(ctx, {
+            nextVal: false,
+            has11r: false,
+            mlo,
+            mloState,
+            onAccepted: (acceptedVal, opId, opDeadlineSec) => {
+              mloSw.disabled = true;
+              startMloPoll(acceptedVal ? 'enable' : 'disable', opId, opDeadlineSec);
+            },
+            onImmediate: () => { timedOutBanner = ''; transientErr = ''; loadAndRender(); },
+          });
+        }
       });
-      const bcSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: primaryMlo ? !primaryMlo.disabled : true, disabled: isReplay || ssidFailed });
-      const ssidIn = h('input', { class: 'input', type: 'text', maxlength: 32, disabled: isReplay || ssidFailed, placeholder: '统一 Wi-Fi 名称 (1–32 字节)', value: primaryMlo?.ssid || mlo.ssid || '' });
-      const pwdIn = h('input', { class: 'input mono', type: 'password', autocomplete: 'new-password', maxlength: 63, disabled: isReplay || ssidFailed, style: { flex: '1 1 0', minWidth: 0 }, placeholder: primaryMlo?.has_key ? '已设密码，留空保持不变' : '8–63 字节 Wi-Fi 密码' });
-      const hidChk = h('input', { type: 'checkbox', checked: Boolean(primaryMlo?.hidden), disabled: isReplay || ssidFailed });
-      const ctrySel = buildSel(COUNTRY_OPTIONS, initCountry, isReplay, (v) => `${v} · 自定义地区`);
+      const mloTargetMissing = !primaryMlo;
+      const mloEditDisabled = isReplay || ssidFailed || mloState.pending || mloTargetMissing;
+      const bcSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: primaryMlo ? !primaryMlo.disabled : false, disabled: mloEditDisabled });
+      const ssidIn = h('input', { class: 'input', type: 'text', maxlength: 32, disabled: mloEditDisabled, placeholder: '统一 Wi-Fi 名称 (1–32 字节)', value: primaryMlo?.ssid || mlo.ssid || '' });
+      const pwdIn = h('input', { class: 'input mono', type: 'password', autocomplete: 'new-password', maxlength: 63, disabled: mloEditDisabled, style: { flex: '1 1 0', minWidth: 0 }, placeholder: primaryMlo?.has_key ? '已设密码，留空保持不变' : '8–63 字节 Wi-Fi 密码' });
+      const initMloEnc = String(primaryMlo?.encryption || mlo?.encryption || 'sae').trim().toLowerCase() === 'sae-compat' ? 'sae-compat' : 'sae';
+      const mloEncSel = buildSel(MLO_ENC_OPTIONS, initMloEnc, mloEditDisabled);
+      const hidChk = h('input', { type: 'checkbox', checked: Boolean(primaryMlo?.hidden), disabled: mloEditDisabled });
+      const ctrySel = buildSel(COUNTRY_OPTIONS, initCountry, isReplay || mloTargetMissing, (v) => `${v} · 自定义地区`);
 
-      const ch2Sel = buildSel(ch2gOpts(initCountry), s2.value, isReplay || !radio2g);
-      const ht2Sel = buildSel(HTMODE_2G, initHt2, isReplay || !radio2g);
-      const pwr2 = buildTxPower(radio2g?.txpower ?? 'auto', isReplay || !radio2g);
+      const ch2Sel = buildSel(ch2gOpts(initCountry), s2.value, isReplay || !radio2g || mloTargetMissing);
+      const ht2Sel = buildSel(MLO_HTMODE_2G, initHt2, isReplay || !radio2g || mloTargetMissing);
+      const pwr2 = buildTxPower(radio2g?.txpower ?? 'auto', isReplay || !radio2g || mloTargetMissing);
       const h2 = h('div', { class: 'hint', style: { color: s2.adjusted ? 'var(--amber)' : 'var(--muted)' } }, s2.reason);
 
-      const ch5Sel = buildSel(ch5gOpts(initHt5), s5.value, isReplay || !radio5g);
-      const ht5Sel = buildSel(HTMODE_5G, initHt5, isReplay || !radio5g);
-      const pwr5 = buildTxPower(radio5g?.txpower ?? 'auto', isReplay || !radio5g);
+      const ch5Sel = buildSel(ch5gOpts(initHt5), s5.value, isReplay || !radio5g || mloTargetMissing);
+      const ht5Sel = buildSel(MLO_HTMODE_5G, initHt5, isReplay || !radio5g || mloTargetMissing);
+      const pwr5 = buildTxPower(radio5g?.txpower ?? 'auto', isReplay || !radio5g || mloTargetMissing);
       const h5 = h('div', { class: 'hint', style: { color: s5.adjusted || s5.reason ? 'var(--amber)' : 'var(--muted)' } }, s5.reason);
 
       const sync2 = () => {
@@ -632,7 +1029,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
         ctx.store.toast(`5 GHz 已填入推荐信道 ${r.value}`, 'info');
       };
 
-      const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary', disabled: isReplay || ssidFailed }, '保存并应用全部 MLO 设置');
+      const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary', disabled: mloEditDisabled }, '保存并应用全部 MLO 设置');
       const form = h(
         'form',
         {
@@ -640,6 +1037,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
           style: { gap: '16px' },
           onSubmit: async (ev) => {
             ev.preventDefault();
+            if (mloTargetMissing) {
+              return ctx.store.toast('未定位到受管 MLD 热点记录，已阻止保存以防覆盖，请刷新核验', 'warn');
+            }
             const ssid = ssidIn.value.trim();
             if (!ssid || utf8Len(ssid) > 32) return ctx.store.toast('请输入 1–32 字节的统一 Wi-Fi 名称', 'warn');
             const key = pwdIn.value;
@@ -655,6 +1055,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
             const ch5 = fix5gCh(ch5Sel.value, ht5Sel.value).value;
             const radiosPatch = [];
             if (radio2g || radioMap.r2g) {
+              if (!MLO_HTMODE_2G.some(([v]) => v === ht2Sel.value)) {
+                return ctx.store.toast('MLO 2.4 GHz 仅支持 Wi-Fi 7 EHT20 / EHT40 模式', 'warn');
+              }
               radiosPatch.push({
                 name: radio2g?.name || radioMap.r2g,
                 band: '2g',
@@ -665,6 +1068,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
               });
             }
             if (radio5g || radioMap.r5g) {
+              if (!MLO_HTMODE_5G.some(([v]) => v === ht5Sel.value)) {
+                return ctx.store.toast('MLO 5 GHz 仅支持 Wi-Fi 7 EHT20 / EHT40 / EHT80 / EHT160 模式', 'warn');
+              }
               radiosPatch.push({
                 name: radio5g?.name || radioMap.r5g,
                 band: '5g',
@@ -677,8 +1083,10 @@ export async function renderRadiosTab(ctx, opts = {}) {
             const payload = {
               action: 'save_mlo_unified',
               ssid,
-              encryption: 'sae',
+              encryption: mloEncSel.value === 'sae-compat' ? 'sae-compat' : 'sae',
               hidden: hidChk.checked,
+              disabled: !bcSw.checked,
+              enabled: bcSw.checked,
               country,
               radios: radiosPatch,
             };
@@ -688,38 +1096,29 @@ export async function renderRadiosTab(ctx, opts = {}) {
             saveBtn.disabled = true;
             saveBtn.textContent = '正在原子下发并重启双频…';
             try {
-              if (bcChanged) {
-                const sp = {
-                  action: 'save',
-                  section: secRef(primaryMlo),
-                  ...(primaryMlo.uci_section ? { uci_section: primaryMlo.uci_section } : { name: primaryMlo.name }),
-                  ssid,
-                  mlo: true,
-                  encryption: 'sae',
-                  has_existing_key: Boolean(primaryMlo.has_key || key),
-                  disabled: !bcSw.checked,
-                  enabled: bcSw.checked,
-                };
-                if (key) sp.key = key;
-                const sr = await ctx.api.post('/api/wireless/ssids', sp, { timeoutMs: 60000 });
-                if (sr?.ok === false) throw new Error(sr?.message || sr?.error || '广播开关更新失败');
-              }
               const res = await ctx.api.post('/api/wireless/radios', payload, { timeoutMs: 60000 });
               if (res?.ok === false) throw new Error(res?.message || res?.error || '保存被拒绝');
-              ctx.store.toast('MLO 融合与双频射频已下发，正在核验双链路…', 'ok', 5000);
-              pollReady(true, 9);
+              transientErr = '';
+              ctx.store.toast(bcChanged && !bcSw.checked ? '已关闭 MLO 广播，正在刷新状态…' : 'MLO 设置已保存，正在刷新状态…', 'ok', 4000);
+              scheduleSimpleRefresh(1500);
             } catch (e) {
               ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
-              saveBtn.disabled = isReplay || ssidFailed;
+              saveBtn.disabled = mloEditDisabled;
               saveBtn.textContent = '保存并应用全部 MLO 设置';
             }
           },
         },
+        ...renderMloAlerts(),
+        mloTargetMissing
+          ? renderAlert('warn', '未找到受管 MLD 热点详情', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } }, h('span', null, '后端热点列表缺失受管 MLD 记录，已禁用统一保存表单以防默认状态误覆盖，请刷新核验。'), h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '刷新核验')))
+          : null,
         s2.adjusted || s5.adjusted
           ? renderAlert('warn', '已自动预选安全固定信道', `${[s2.adjusted ? `2.4G：${s2.reason}` : '', s5.adjusted ? `5G：${s5.reason}` : ''].filter(Boolean).join(' ')} 点击下方保存立即修复。`)
           : !mloState.active && mloState.reason
             ? renderAlert('warn', 'MLO 双链路尚未就绪', mloState.reason)
-            : null,
+            : !mloState.canDisable && !mloState.pending && mloState.reason
+              ? renderAlert('info', '当前暂不可关闭 MLO', mloState.reason)
+              : null,
         h(
           'div',
           { class: 'mlo-shared-box' },
@@ -727,17 +1126,14 @@ export async function renderRadiosTab(ctx, opts = {}) {
             'div',
             { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
             h('div', null, h('strong', null, '统一共享设置'), h('div', { class: 'hint' }, '共享参数由此统一提交生效。')),
-            h('label', { class: 'row', style: { gap: '8px', fontWeight: 600, fontSize: '13px', cursor: isReplay || ssidFailed ? 'not-allowed' : 'pointer' } }, '无线广播', bcSw)
+            h('label', { class: 'row', style: { gap: '8px', fontWeight: 600, fontSize: '13px', cursor: mloEditDisabled ? 'not-allowed' : 'pointer' } }, '无线广播', bcSw)
           ),
           h(
             'div',
             { class: 'grid-2' },
             fld('统一 Wi-Fi 名称 (SSID)', ssidIn),
             fld(primaryMlo?.has_key ? '统一 Wi-Fi 密码（留空不改）' : '统一 Wi-Fi 密码', pwdWrap(pwdIn, renderPasswordToggle(pwdIn))),
-            fld(
-              '加密方式（已锁定防冲突）',
-              h('div', { class: 'input spread', style: { background: 'var(--soft)', cursor: 'default' } }, h('strong', { style: { fontSize: '13.5px' } }, 'WPA3-SAE'), renderBadge('info', 'WPA3-SAE (MLO 强制要求)'))
-            ),
+            fld('加密方式（支持纯 WPA3 或 RSN Override 兼容老设备）', mloEncSel),
             fld('国家 / 地区码（双频统一）', ctrySel)
           ),
           renderSwitchRow('隐藏无线网络名称 (隐藏 SSID)', '周边扫描不可见，需手动输入名称连接', hidChk),
@@ -776,15 +1172,15 @@ export async function renderRadiosTab(ctx, opts = {}) {
             'div',
             { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
             row(8, h('h3', null, 'Wi-Fi 7 双频融合 (MLO)'), renderBadge(mloState.tone, row(6, dot(mloState.tone === 'ok' ? 'ok' : 'warn'), mloState.badgeText))),
-            h('label', { class: 'row', style: { gap: '8px', fontWeight: 600, fontSize: '13px', cursor: isReplay ? 'not-allowed' : 'pointer' } }, 'MLO 融合', mloSw)
+            h('label', { class: 'row', style: { gap: '8px', fontWeight: 600, fontSize: '13px', cursor: isReplay || mloState.pending || !mloState.canDisable ? 'not-allowed' : 'pointer' } }, mloState.pending ? '正在切换中…' : 'MLO 融合', mloSw)
           ),
           form
         )
       );
     } else {
       // MLO OFF — CLEAN ENABLE BAR + INDEPENDENT 2.4G / 5G CARDS
-      const primary2g = pickPrimarySsid(ssids, radioMap, '2g');
-      const primary5g = pickPrimarySsid(ssids, radioMap, '5g');
+      const primary2g = pickPrimarySsid(ssids, radioMap, '2g', mlo);
+      const primary5g = pickPrimarySsid(ssids, radioMap, '5g', mlo);
       extraSsids = ssids.filter((s) => {
         if (s === primary2g || s === primary5g) return false;
         const band = bandOf(s, radioMap);
@@ -792,24 +1188,58 @@ export async function renderRadiosTab(ctx, opts = {}) {
         return true;
       });
 
+      const canOpenEnableModal = mloState.canEnable || mloState.requiredConfirmations.length > 0;
+      const enDisabled = isReplay || mloState.pending || !canOpenEnableModal;
+      const enBtnLabel = mloState.pending
+        ? '正在切换中…'
+        : has11r && canOpenEnableModal
+          ? '开启 MLO (确认关 802.11r)'
+          : '开启 Wi-Fi 7 MLO';
       const enMloBtn = h(
         'button',
         {
           type: 'button',
           class: 'btn btn-sm btn-primary',
-          disabled: isReplay || !(mloState.supported || has11r),
-          onClick: () => openMloModal(ctx, { nextVal: true, has11r, mlo, onDone: () => { enMloBtn.disabled = true; enMloBtn.textContent = '切换中…'; pollReady(true, 10); } }),
+          disabled: enDisabled,
+          title: !canOpenEnableModal && mloState.reason ? mloState.reason : undefined,
+          onClick: () => openMloModal(ctx, {
+            nextVal: true,
+            has11r,
+            mlo,
+            mloState,
+            primary2g,
+            primary5g,
+            onAccepted: (acceptedVal, opId, opDeadlineSec) => {
+              enMloBtn.disabled = true;
+              enMloBtn.textContent = '正在切换中…';
+              startMloPoll(acceptedVal ? 'enable' : 'disable', opId, opDeadlineSec);
+            },
+            onImmediate: () => { timedOutBanner = ''; transientErr = ''; loadAndRender(); },
+          }),
         },
-        has11r ? '开启 MLO (自动关 802.11r)' : '开启 Wi-Fi 7 MLO'
+        enBtnLabel
       );
+
+      const mloHint = mloState.pending
+        ? '后台正在处理 MLO 切换，完成后将自动更新。'
+        : mloState.thirdParty
+          ? '当前检测到非本系统管理的 MLD 配置，已锁定自动开启以防覆写。'
+          : canOpenEnableModal
+            ? (has11r
+                ? '已开启 802.11r 快速漫游（与 MLO 互斥），点击右上角确认将关闭 802.11r 并开启 MLO。'
+                : mloState.requiredConfirmations.length > 0
+                  ? '存在需要确认的兼容项，点击右上角按钮在弹窗中完成确认并开启 MLO。'
+                  : '开启后 2.4G 与 5G 合并为单一 Wi-Fi 7 MLO 入口。')
+            : (mloState.reason || '当前未满足 MLO 开启条件，暂不可开启。');
 
       host.appendChild(
         renderCard(
-          h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, row(8, h('h3', null, 'Wi-Fi 7 双频融合 (MLO)'), renderBadge(has11r || !mloState.supported ? 'warn' : 'muted', has11r ? '需关闭 802.11r' : mloState.supported ? '独立分频模式' : '需调整条件')), enMloBtn),
+          h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, row(8, h('h3', null, 'Wi-Fi 7 双频融合 (MLO)'), renderBadge(mloState.tone, mloState.badgeText)), enMloBtn),
           h(
             'div',
             { class: 'stack', style: { gap: '10px' } },
-            h('div', { class: 'hint' }, has11r ? '已开启 802.11r 快速漫游（与 MLO 互斥），点击右上角确认将自动关闭 802.11r 并开启 MLO。' : mloState.supported ? '开启后 2.4G 与 5G 合并为单一 Wi-Fi 7 MLO 入口。' : mloState.reason || '需同时启用同名同密码的 2.4G 与 5G EHT 主热点。'),
+            ...renderMloAlerts(),
+            h('div', { class: 'hint' }, mloHint),
             h('details', { class: 'details-card' }, h('summary', null, row(8, h('span', null, '高级抗干扰选项'), renderBadge(mruState.tone, `MRU ${mruState.badgeText}`))), h('div', { class: 'details-body' }, buildMruRow()))
           )
         )
@@ -902,8 +1332,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
                 }
                 const rr = await ctx.api.post('/api/wireless/radios', { name: radio.name, device: radio.name, band: radio.band || bandKey, disabled: !enSw.checked, enabled: enSw.checked, channel: safeCh, htmode: htSel.value, txpower: pv.value, country: ctrySel.value || 'CN' }, { timeoutMs: 60000 });
                 if (rr?.ok === false) throw new Error(rr?.message || rr?.error || '射频保存失败');
-                ctx.store.toast(`${title} 已下发，正在重载…`, 'ok', 4000);
-                pollReady(false, 7);
+                ctx.store.toast(`${title} 已保存，正在刷新状态…`, 'ok', 4000);
+                transientErr = '';
+                scheduleSimpleRefresh(1500);
               } catch (e) {
                 ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
                 saveB.disabled = isReplay || !radio;
@@ -944,7 +1375,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
         ),
         renderDataTable(
           [
-            { key: 'ssid', label: 'Wi-Fi 名称', render: (r) => row(6, h('strong', null, r.ssid || '(未命名)'), r.hidden ? renderBadge('muted', '隐藏') : null, r.isolate || r.network === 'guest' ? renderBadge('warn', '终端隔离') : null) },
+            { key: 'ssid', label: 'Wi-Fi 名称', render: (r) => row(6, h('strong', null, r.ssid || '(未命名)'), isThirdPartyMloItem(r, radioMap) ? renderBadge('warn', '第三方 MLD · 只读') : null, r.hidden ? renderBadge('muted', '隐藏') : null, r.isolate || r.network === 'guest' ? renderBadge('warn', '终端隔离') : null) },
             { key: 'device', label: '频段', render: (r) => bandBadge(r, radioMap) },
             { key: 'encryption', label: '加密', render: (r) => ENC_SHORT[r.encryption] || r.encryption || '开放无密码' },
             { key: 'ap_enabled', label: '状态', render: (r) => row(6, dot(r.disabled ? '' : r.ap_enabled ? 'ok' : 'warn'), r.disabled ? '已停用' : r.ap_enabled ? '广播中' : '未就绪') },
@@ -953,12 +1384,17 @@ export async function renderRadiosTab(ctx, opts = {}) {
               label: '操作',
               align: 'right',
               render: (r) => {
-                const lockedPrimary = !r.disabled && isZmeshAp(r);
+                if (isThirdPartyMloItem(r, radioMap)) {
+                  return renderBadge('warn', '第三方 MLD · 只读');
+                }
+                const role = String(r.role || '').toLowerCase();
+                const lockedPrimary = !r.disabled && (isZmeshAp(r) || role === 'mlo' || r.is_primary === true);
+                const editLocked = isReplay || r.readonly === true || isManagedMloRef(r) || role === 'mlo';
                 return h(
                   'div',
                   { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
-                  h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay, onClick: () => openExtraModal(ctx, { mode: 'edit', item: r, radioMap, isReplay, onDone: loadAndRender }) }, '编辑'),
-                  h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: isReplay || lockedPrimary, title: lockedPrimary ? 'Mesh 主用热点受保护，不可直接删除' : undefined, onClick: () => openDeleteModal(ctx, r, enabledCnt, radioMap, loadAndRender) }, '删除')
+                  h('button', { type: 'button', class: 'btn btn-sm', disabled: editLocked, title: editLocked && !isReplay ? '受管或只读热点不可通过通用编辑器修改' : undefined, onClick: () => openExtraModal(ctx, { mode: 'edit', item: r, radioMap, isReplay, onDone: loadAndRender }) }, '编辑'),
+                  h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: isReplay || lockedPrimary, title: lockedPrimary ? '主用 / 受管热点受保护，不可直接删除' : undefined, onClick: () => openDeleteModal(ctx, r, enabledCnt, radioMap, loadAndRender) }, '删除')
                 );
               },
             },
@@ -978,6 +1414,20 @@ export async function renderRadiosTab(ctx, opts = {}) {
       })
     );
     opts.openSpectrum = false;
+    const isActiveMloOp = (mloState.opPhase === 'running' || mloState.opPhase === 'pending')
+      && (mloState.opTarget === 'enable' || mloState.opTarget === 'disable')
+      && Boolean(mloState.operationId);
+    if (mloState.pending && isActiveMloOp && !pollStoppedOnTimeout) {
+      pendingRetryCount = 0;
+      startMloPoll(mloState.opTarget, mloState.operationId, mlo.op_deadline_sec);
+    } else if (mloState.pending && mloState.opPhase !== 'running' && mloState.opPhase !== 'pending' && !pollStoppedOnTimeout) {
+      if (pendingRetryCount < 8) {
+        pendingRetryCount += 1;
+        scheduleSimpleRefresh(2000);
+      }
+    } else {
+      pendingRetryCount = 0;
+    }
   }
 
   await loadAndRender();

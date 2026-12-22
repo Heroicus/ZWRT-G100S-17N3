@@ -33,11 +33,13 @@ use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
     MAX_FILETRANSFER_BYTES,
 };
+use crate::infra::sys::{write_atomic_0644, write_atomic_mode};
+use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
 use crate::live_hw::fs_avail_bytes;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
-use crate::snapshot::BoardCapabilities;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 const DEFAULT_UPLOAD_DIR: &str = "/tmp/upload";
 const MIN_UPLOAD_TMPFS_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
@@ -45,258 +47,15 @@ const MIN_UPLOAD_TMPFS_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 static STORAGE_LOCK: Mutex<()> = Mutex::new(());
 static FILETRANSFER_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Debug)]
-enum UciEntry {
-    Option {
-        key: String,
-        val: String,
-        raw: Option<String>,
-    },
-    Raw(String),
+fn ensure_globals_mut(doc: &mut UciDoc) -> &mut UciSection {
+    if let Some(idx) = doc.sections.iter().position(|s| s.stype == "globals") {
+        return &mut doc.sections[idx];
+    }
+    doc.sections.insert(0, UciSection::new_unnamed("globals"));
+    &mut doc.sections[0]
 }
 
-#[derive(Clone, Debug)]
-struct UciSection {
-    header_raw: String,
-    stype: String,
-    name: Option<String>,
-    entries: Vec<UciEntry>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct UciDoc {
-    preamble: Vec<String>,
-    sections: Vec<UciSection>,
-}
-
-fn format_uci_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 2);
-    out.push('\'');
-    for ch in val.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn parse_uci_token(input: &str) -> Option<(String, &str)> {
-    let s = input.trim_start();
-    if s.is_empty() || s.starts_with('#') {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'"' {
-                    i += 1;
-                }
-            }
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => break,
-            _ => {
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Some((out, &s[i..]))
-}
-
-impl UciSection {
-    fn get_option(&self, key: &str) -> Option<&str> {
-        let mut found = None;
-        for e in &self.entries {
-            if let UciEntry::Option { key: k, val, .. } = e {
-                if k == key {
-                    found = Some(val.as_str());
-                }
-            }
-        }
-        found
-    }
-
-    fn set_option(&mut self, key: &str, val: &str) {
-        for e in &mut self.entries {
-            if let UciEntry::Option {
-                key: k,
-                val: v,
-                raw,
-            } = e
-            {
-                if k == key {
-                    *v = val.to_string();
-                    *raw = None;
-                    return;
-                }
-            }
-        }
-        let insert_idx = self
-            .entries
-            .iter()
-            .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len());
-        self.entries.insert(
-            insert_idx,
-            UciEntry::Option {
-                key: key.to_string(),
-                val: val.to_string(),
-                raw: None,
-            },
-        );
-    }
-
-    fn delete_option(&mut self, key: &str) {
-        self.entries
-            .retain(|e| !matches!(e, UciEntry::Option { key: k, .. } if k == key));
-    }
-}
-
-impl UciDoc {
-    fn parse(text: &str) -> Self {
-        let mut doc = Self::default();
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("config ")
-                .or_else(|| trimmed.strip_prefix("config\t"))
-            {
-                if let Some((stype, after)) = parse_uci_token(rest) {
-                    let name = parse_uci_token(after).map(|(n, _)| n);
-                    doc.sections.push(UciSection {
-                        header_raw: line.to_string(),
-                        stype,
-                        name,
-                        entries: Vec::new(),
-                    });
-                    continue;
-                }
-            }
-            if let Some(sec) = doc.sections.last_mut() {
-                if let Some(rest) = trimmed
-                    .strip_prefix("option ")
-                    .or_else(|| trimmed.strip_prefix("option\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::Option {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                }
-                sec.entries.push(UciEntry::Raw(line.to_string()));
-            } else {
-                doc.preamble.push(line.to_string());
-            }
-        }
-        doc
-    }
-
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for line in &self.preamble {
-            out.push_str(line);
-            out.push('\n');
-        }
-        for (idx, sec) in self.sections.iter().enumerate() {
-            if idx > 0 && !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(&sec.header_raw);
-            out.push('\n');
-            for entry in &sec.entries {
-                match entry {
-                    UciEntry::Option {
-                        raw: Some(r), ..
-                    }
-                    | UciEntry::Raw(r) => {
-                        out.push_str(r);
-                        out.push('\n');
-                    }
-                    UciEntry::Option {
-                        key,
-                        val,
-                        raw: None,
-                    } => {
-                        out.push_str(&format!("\toption {key} {}\n", format_uci_value(val)));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn globals(&self) -> Option<&UciSection> {
-        self.sections.iter().find(|s| s.stype == "globals")
-    }
-
-    fn ensure_globals_mut(&mut self) -> &mut UciSection {
-        if let Some(idx) = self.sections.iter().position(|s| s.stype == "globals") {
-            return &mut self.sections[idx];
-        }
-        self.sections.insert(
-            0,
-            UciSection {
-                header_raw: "config globals".to_string(),
-                stype: "globals".to_string(),
-                name: None,
-                entries: Vec::new(),
-            },
-        );
-        &mut self.sections[0]
-    }
-}
-
-fn resolve_path(sysroot: Option<&Path>, abs: &str) -> PathBuf {
-    match sysroot {
-        Some(root) => root.join(abs.trim_start_matches('/')),
-        None => PathBuf::from(abs),
-    }
-}
-
-fn is_truthy(v: Option<&str>) -> bool {
-    matches!(v, Some("1" | "true" | "yes" | "on"))
-}
-
+// Narrower than infra::sys::has_control_chars (only NUL/CR/LF); kept to preserve behavior.
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
 }
@@ -467,58 +226,41 @@ fn find_system_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn write_atomic_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
+fn cifs_registered_in_proc(sysroot: Option<&Path>) -> bool {
+    if let Ok(fs_list) = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/filesystems")) {
+        return fs_list
+            .lines()
+            .any(|l| l.split_ascii_whitespace().any(|tok| tok == "cifs"));
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ferro");
-    let tmp = path.with_file_name(format!(
-        ".{fname}.{}.{}.tmp",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp file: {e}"))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
-    if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing temp file: {e}"));
-    }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing {} atomically: {e}", path.display())
-    })
+    false
 }
 
 fn detect_cifs_supported(sysroot: Option<&Path>) -> bool {
-    if let Ok(fs_list) = fs::read_to_string(resolve_path(sysroot, "/proc/filesystems")) {
-        if fs_list
-            .lines()
-            .any(|l| l.split_ascii_whitespace().any(|tok| tok == "cifs"))
-        {
-            return true;
-        }
+    if cifs_registered_in_proc(sysroot) {
+        return true;
     }
-    let mods_root = resolve_path(sysroot, "/lib/modules");
+    let mods_root = resolve_in_sysroot(sysroot, "/lib/modules");
     if let Ok(rd) = fs::read_dir(&mods_root) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.join("cifs.ko").exists() || p.join("cifs.ko.gz").exists() {
+            if ["cifs.ko", "cifs.ko.gz", "cifs.ko.xz", "cifs.ko.zst"]
+                .iter()
+                .any(|name| p.join(name).exists())
+            {
                 return true;
             }
         }
     }
     false
+}
+
+fn ensure_cifs_module_loaded() -> Result<(), String> {
+    if cifs_registered_in_proc(None) || Path::new("/sys/module/cifs").is_dir() {
+        return Ok(());
+    }
+    let modprobe = find_system_bin("modprobe").unwrap_or_else(|| PathBuf::from("modprobe"));
+    run_clean_status(&modprobe.to_string_lossy(), &["cifs"])
+        .map_err(|e| format!("failed loading cifs kernel module: {e}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -626,6 +368,8 @@ fn mount_cifs_live(
     iocharset: &str,
     read_only: bool,
 ) -> Result<(), String> {
+    ensure_cifs_module_loaded()?;
+
     fs::create_dir_all(mountpoint)
         .map_err(|e| format!("failed creating mountpoint {mountpoint}: {e}"))?;
 
@@ -889,7 +633,7 @@ fn parse_lsblk_pairs(text: &str) -> Vec<DiskEntry> {
 }
 
 fn scan_sys_block_disks(sysroot: Option<&Path>, mounts: &[MountEntry]) -> Vec<DiskEntry> {
-    let sys_block = resolve_path(sysroot, "/sys/block");
+    let sys_block = resolve_in_sysroot(sysroot, "/sys/block");
     let Ok(rd) = fs::read_dir(&sys_block) else {
         return Vec::new();
     };
@@ -980,7 +724,7 @@ fn scan_ksmbd_pid(proc_root: &Path) -> Option<u32> {
 }
 
 fn is_ksmbd_rc_enabled(sysroot: Option<&Path>) -> bool {
-    let rcd = resolve_path(sysroot, "/etc/rc.d");
+    let rcd = resolve_in_sysroot(sysroot, "/etc/rc.d");
     if let Ok(rd) = fs::read_dir(&rcd) {
         for ent in rd.flatten() {
             let n = ent.file_name();
@@ -1036,10 +780,6 @@ fn run_clean_status(bin: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
-    write_atomic_mode(path, content.as_bytes(), 0o644)
-}
-
 fn build_storage_receipt(has_data: bool, summary: String) -> Receipt5D {
     Receipt5D {
         config_saved: true,
@@ -1078,7 +818,7 @@ fn render_storage_json(
     message: Option<&str>,
 ) -> String {
     let mounts_raw =
-        fs::read_to_string(resolve_path(sysroot, "/proc/mounts")).unwrap_or_default();
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/mounts")).unwrap_or_default();
     let mounts = parse_proc_mounts(&mounts_raw);
 
     let lsblk_text = if let Some(root) = sysroot {
@@ -1108,19 +848,19 @@ fn render_storage_json(
         }
     }
 
-    let ksmbd_cfg_path = resolve_path(sysroot, "/etc/config/ksmbd");
+    let ksmbd_cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ksmbd");
     let ksmbd_raw = fs::read_to_string(&ksmbd_cfg_path).unwrap_or_default();
     let ksmbd_doc = UciDoc::parse(&ksmbd_raw);
     let cifs_supported = detect_cifs_supported(sysroot);
-    let cifs_cfg_path = resolve_path(sysroot, "/etc/config/cifs");
+    let cifs_cfg_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
     let cifs_raw = fs::read_to_string(&cifs_cfg_path).unwrap_or_default();
     let cifs_doc = UciDoc::parse(&cifs_raw);
-    let g = ksmbd_doc.globals();
-    let ksmbd_installed = resolve_path(sysroot, "/usr/sbin/ksmbd.mountd").exists();
-    let ksmbd_pid = scan_ksmbd_pid(&resolve_path(sysroot, "/proc"));
+    let g = ksmbd_doc.first_by_type("globals");
+    let ksmbd_installed = resolve_in_sysroot(sysroot, "/usr/sbin/ksmbd.mountd").exists();
+    let ksmbd_pid = scan_ksmbd_pid(&resolve_in_sysroot(sysroot, "/proc"));
     let ksmbd_enabled = g
         .and_then(|s| s.get_option("enabled"))
-        .map(|v| is_truthy(Some(v)))
+        .map(|v| is_uci_truthy(Some(v)))
         .unwrap_or_else(|| ksmbd_pid.is_some() || is_ksmbd_rc_enabled(sysroot));
 
     let workgroup = g
@@ -1154,11 +894,11 @@ fn render_storage_json(
         ),
     );
 
-    let btrfs_tool = resolve_path(sysroot, "/usr/bin/mkfs.btrfs").exists()
-        || resolve_path(sysroot, "/sbin/mkfs.btrfs").exists()
-        || resolve_path(sysroot, "/usr/sbin/mkfs.btrfs").exists();
-    let btrfs_kmod = resolve_path(sysroot, "/sys/fs/btrfs").exists()
-        || fs::read_to_string(resolve_path(sysroot, "/lib/apk/db/installed"))
+    let btrfs_tool = resolve_in_sysroot(sysroot, "/usr/bin/mkfs.btrfs").exists()
+        || resolve_in_sysroot(sysroot, "/sbin/mkfs.btrfs").exists()
+        || resolve_in_sysroot(sysroot, "/usr/sbin/mkfs.btrfs").exists();
+    let btrfs_kmod = resolve_in_sysroot(sysroot, "/sys/fs/btrfs").exists()
+        || fs::read_to_string(resolve_in_sysroot(sysroot, "/lib/apk/db/installed"))
             .map(|db| db.contains("P:kmod-fs-btrfs\n"))
             .unwrap_or(false);
     let btrfs_installed = btrfs_tool && btrfs_kmod;
@@ -1222,15 +962,15 @@ fn render_storage_json(
             .unwrap_or("");
         let spath = sec.get_option("path").unwrap_or("");
         let read_only = match sec.get_option("read_only") {
-            Some(v) => is_truthy(Some(v)),
+            Some(v) => is_uci_truthy(Some(v)),
             None => sec
                 .get_option("writeable")
-                .is_some_and(|v| !is_truthy(Some(v))),
+                .is_some_and(|v| !is_uci_truthy(Some(v))),
         };
-        let guest_ok = is_truthy(sec.get_option("guest_ok"));
+        let guest_ok = is_uci_truthy(sec.get_option("guest_ok"));
         let browseable = sec
             .get_option("browseable")
-            .map(|v| is_truthy(Some(v)))
+            .map(|v| is_uci_truthy(Some(v)))
             .unwrap_or(true);
         w.begin_obj();
         w.kv_str("id", sec.name.as_deref().unwrap_or(&format!("share_{idx}")));
@@ -1340,7 +1080,7 @@ pub fn handle_services_storage_post(
         .to_ascii_lowercase();
 
     let _guard = STORAGE_LOCK.lock().unwrap();
-    let cfg_path = resolve_path(sysroot, "/etc/config/ksmbd");
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ksmbd");
 
     match action.as_str() {
         "mount" => {
@@ -1390,7 +1130,7 @@ pub fn handle_services_storage_post(
                 }
                 true
             } else {
-                let _ = fs::create_dir_all(resolve_path(sysroot, &mp));
+                let _ = fs::create_dir_all(resolve_in_sysroot(sysroot, &mp));
                 false
             };
 
@@ -1483,7 +1223,7 @@ pub fn handle_services_storage_post(
             let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
             {
-                let g = doc.ensure_globals_mut();
+                let g = ensure_globals_mut(&mut doc);
                 if let Some(en) = enabled {
                     g.set_option("enabled", if en { "1" } else { "0" });
                 }
@@ -1605,12 +1345,7 @@ pub fn handle_services_storage_post(
             let sec = if let Some(idx) = existing_idx {
                 &mut doc.sections[idx]
             } else {
-                doc.sections.push(UciSection {
-                    header_raw: "config share".to_string(),
-                    stype: "share".to_string(),
-                    name: None,
-                    entries: Vec::new(),
-                });
+                doc.sections.push(UciSection::new_unnamed("share"));
                 doc.sections.last_mut().unwrap()
             };
             sec.set_option("name", &name);
@@ -1816,7 +1551,7 @@ pub fn handle_services_storage_post(
                 );
             }
 
-            let cifs_path = resolve_path(sysroot, "/etc/config/cifs");
+            let cifs_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
             let raw = fs::read_to_string(&cifs_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
             let req_id_opt = extract_json_string(&body, "id")
@@ -1837,12 +1572,7 @@ pub fn handle_services_storage_post(
             } else {
                 let cid = req_id_opt
                     .unwrap_or_else(|| format!("cifs_{}", &random_hex_token()[..8]));
-                doc.sections.push(UciSection {
-                    header_raw: format!("config natshare {}", format_uci_value(&cid)),
-                    stype: "natshare".to_string(),
-                    name: Some(cid),
-                    entries: Vec::new(),
-                });
+                doc.sections.push(UciSection::new_named("natshare", &cid));
                 doc.sections.last_mut().unwrap()
             };
             sec.set_option("server", &server);
@@ -1902,7 +1632,7 @@ pub fn handle_services_storage_post(
                     request_id,
                 );
             }
-            let cifs_path = resolve_path(sysroot, "/etc/config/cifs");
+            let cifs_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
             let raw = fs::read_to_string(&cifs_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
             let has_exact_id = !id.is_empty()
@@ -1974,7 +1704,7 @@ pub fn handle_services_storage_post(
             let mp_req = extract_json_string(&body, "mountpoint")
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            let cifs_path = resolve_path(sysroot, "/etc/config/cifs");
+            let cifs_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
             let doc = UciDoc::parse(&fs::read_to_string(&cifs_path).unwrap_or_default());
             let Some(sec) = doc.sections.iter().find(|s| {
                 (s.stype == "natshare" || s.stype == "share")
@@ -2040,7 +1770,7 @@ pub fn handle_services_storage_post(
                 }
                 true
             } else {
-                let _ = fs::create_dir_all(resolve_path(sysroot, mountpoint));
+                let _ = fs::create_dir_all(resolve_in_sysroot(sysroot, mountpoint));
                 false
             };
 
@@ -2065,7 +1795,7 @@ pub fn handle_services_storage_post(
             let mountpoint = if !mp_req.is_empty() {
                 mp_req
             } else {
-                let cifs_path = resolve_path(sysroot, "/etc/config/cifs");
+                let cifs_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
                 let doc = UciDoc::parse(&fs::read_to_string(&cifs_path).unwrap_or_default());
                 doc.sections
                     .iter()
@@ -2227,7 +1957,7 @@ pub fn handle_services_storage_post(
 
             // Hard guard: NEVER format a currently mounted partition!
             let mounts_raw =
-                fs::read_to_string(resolve_path(sysroot, "/proc/mounts")).unwrap_or_default();
+                fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/mounts")).unwrap_or_default();
             if parse_proc_mounts(&mounts_raw)
                 .iter()
                 .any(|m| m.device == dev)
@@ -2392,7 +2122,7 @@ pub fn handle_services_filetransfer_get(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let upload_dir = resolve_path(sysroot, DEFAULT_UPLOAD_DIR);
+    let upload_dir = resolve_in_sysroot(sysroot, DEFAULT_UPLOAD_DIR);
     let _ = fs::create_dir_all(&upload_dir);
     let _ = fs::set_permissions(&upload_dir, fs::Permissions::from_mode(0o755));
 
@@ -2476,7 +2206,7 @@ pub fn handle_services_filetransfer_post(
     request_id: &str,
 ) -> HttpResponse {
     let _guard = FILETRANSFER_LOCK.lock().unwrap();
-    let upload_dir = resolve_path(sysroot, DEFAULT_UPLOAD_DIR);
+    let upload_dir = resolve_in_sysroot(sysroot, DEFAULT_UPLOAD_DIR);
     if let Err(e) = fs::create_dir_all(&upload_dir) {
         return HttpResponse::error_json(
             500,

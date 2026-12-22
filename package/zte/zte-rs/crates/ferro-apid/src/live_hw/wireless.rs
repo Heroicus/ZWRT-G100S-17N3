@@ -1,0 +1,1357 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Wi-Fi 7/MRU generation guard, radio bands/MLD/AP bridge ports, and `nl80211` station telemetry.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+use zte_sys::libc_ffi::monotonic_ms;
+use zwrt_netd::netlink::format_mac as format_mac_bytes;
+#[cfg(any(target_os = "linux", test))]
+use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
+
+#[cfg(target_os = "linux")]
+use super::cache::read_u64_file;
+use super::cache::{
+    cached_string, extract_u64_field, is_valid_json_obj, parse_mac_hex, read_line_trimmed,
+    TtlCache, CACHE_MRU_STATUS, CACHE_WIFI7_GEN, CACHE_WIFI7_STATUS, TTL_WIFI7_STATUS_MS,
+};
+use super::network::fetch_npu_status_json;
+
+fn wifi_name_is_mld(ifname: &str) -> bool {
+    let b = ifname.as_bytes();
+    for tag in [b"mld", b"mlo"] {
+        for i in 0..b.len().saturating_sub(tag.len()) {
+            let prev_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+            if prev_ok && &b[i..i + tag.len()] == tag && b[i + tag.len()].is_ascii_digit() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn wifi_ifname_bands(ifname: &str) -> u8 {
+    if wifi_name_is_mld(ifname) {
+        return 0x03;
+    }
+    if let Some(rest) = ifname.strip_prefix("phy") {
+        let after_num = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let Some(after_dot) = after_num.strip_prefix('.') {
+            if let Some((band_s, _)) = after_dot.split_once('-') {
+                return match band_s {
+                    "0" => 0x01,
+                    "1" => 0x02,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    0
+}
+
+pub(super) fn netdev_is_wireless(ifname: &str) -> bool {
+    if ifname.is_empty() {
+        return false;
+    }
+    let base = Path::new("/sys/class/net").join(ifname);
+    if base.join("phy80211").exists() || base.join("wireless").exists() {
+        return true;
+    }
+    if wifi_name_is_mld(ifname)
+        || ifname.starts_with("wlan")
+        || ifname.starts_with("wl")
+        || ifname.starts_with("phy")
+        || ifname.starts_with("rax")
+        || ifname.starts_with("ra")
+        || ifname.starts_with("ath")
+    {
+        return true;
+    }
+    if let Ok(uev) = fs::read_to_string(base.join("uevent")) {
+        if uev.lines().any(|l| l.trim() == "DEVTYPE=wlan") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_local_ap_brport(name: &str) -> bool {
+    if name.is_empty() || !netdev_is_wireless(name) {
+        return false;
+    }
+    let lo = name.to_ascii_lowercase();
+    if lo.contains("wds")
+        || lo.contains(".sta")
+        || lo.contains("-sta")
+        || lo.starts_with("apcli")
+        || lo.starts_with("mesh")
+        || lo.starts_with("fttr")
+        || lo.contains("_bh")
+        || lo.contains("-bh")
+    {
+        return false;
+    }
+    true
+}
+
+/// Collect local wireless MACs with `(ifname, associated)`.
+/// `associated == true` comes strictly from live mac80211 debugfs `stations/` or `mt76/woe_tx`;
+/// `associated == false` comes from bridge FDB (`brforward`) on pure local AP ports (hint only,
+/// never treated as proof of active association or forced online).
+fn collect_home_wifi_macs_with_ifnames() -> BTreeMap<[u8; 6], (String, bool)> {
+    let mut macs: BTreeMap<[u8; 6], (String, bool)> = BTreeMap::new();
+    let mut add_mac = |m: [u8; 6], ifname: &str, associated: bool| {
+        if m == [0; 6] || m == [0xff; 6] {
+            return;
+        }
+        if let Some((cur_ifn, cur_assoc)) = macs.get_mut(&m) {
+            if associated && !*cur_assoc {
+                *cur_assoc = true;
+                if !ifname.is_empty() {
+                    *cur_ifn = ifname.to_string();
+                }
+            } else if cur_ifn.is_empty() && !ifname.is_empty() {
+                *cur_ifn = ifname.to_string();
+            }
+        } else if macs.len() < 512 {
+            macs.insert(m, (ifname.to_string(), associated));
+        }
+    };
+
+    // 1. Live mac80211 / MT7996 WOE debugfs stations (true association evidence)
+    if let Ok(phys) = fs::read_dir("/sys/kernel/debug/ieee80211") {
+        for phy in phys.flatten().take(8) {
+            let pname = phy.file_name().to_string_lossy().to_string();
+            if !pname.starts_with("phy") {
+                continue;
+            }
+            if let Ok(nd_rd) = fs::read_dir(phy.path()) {
+                for nd in nd_rd.flatten() {
+                    let nd_name = nd.file_name().to_string_lossy().to_string();
+                    let Some(ifn) = nd_name.strip_prefix("netdev:") else {
+                        continue;
+                    };
+                    if !is_pure_local_ap_brport(ifn) {
+                        continue;
+                    }
+                    if let Ok(st_rd) = fs::read_dir(nd.path().join("stations")) {
+                        for st in st_rd.flatten() {
+                            if let Some(m) = parse_mac_hex(&st.file_name().to_string_lossy()) {
+                                add_mac(m, ifn, true);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(woe) = fs::read_to_string(phy.path().join("mt76/woe_tx")) {
+                for line in woe.lines() {
+                    if let Some(m) = parse_mac_hex(line.trim_start()) {
+                        add_mac(m, "", true);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Bridge FDB binary records (/sys/class/net/br-lan/brforward) on pure local AP ports only
+    //    (excludes WDS/4addr/mesh/fttr backhaul ports; marked associated=false as forwarding hint only)
+    let mut wifi_ports: BTreeMap<u16, String> = BTreeMap::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/net/br-lan/brif") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || !is_pure_local_ap_brport(&name) {
+                continue;
+            }
+            if let Some(pno_s) =
+                read_line_trimmed(&format!("/sys/class/net/br-lan/brif/{name}/port_no"))
+            {
+                let pno = u32::from_str_radix(pno_s.trim_start_matches("0x"), 16)
+                    .or_else(|_| pno_s.parse::<u32>())
+                    .unwrap_or(0);
+                if pno > 0 && pno <= 0xffff {
+                    wifi_ports.insert(pno as u16, name);
+                }
+            }
+        }
+    }
+    if !wifi_ports.is_empty() {
+        if let Ok(raw) = fs::read("/sys/class/net/br-lan/brforward") {
+            for chunk in raw.chunks_exact(16).take(4096) {
+                if chunk[7] != 0 {
+                    // is_local
+                    continue;
+                }
+                let pno = ((chunk[12] as u16) << 8) | (chunk[6] as u16);
+                if let Some(ifn) = wifi_ports.get(&pno) {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(&chunk[0..6]);
+                    add_mac(m, ifn, false);
+                }
+            }
+        }
+    }
+    macs
+}
+
+pub(super) fn collect_home_wifi_macs() -> Vec<[u8; 6]> {
+    let mut macs: Vec<[u8; 6]> = collect_home_wifi_macs_with_ifnames().into_keys().collect();
+    // 3. Include remote Mesh / FTTR sub-node Wi-Fi stations reported by zmeshd
+    for mac_s in crate::zmesh::fetch_mesh_remote_wifi_clients(None).keys() {
+        if let Some(m) = parse_mac_hex(mac_s) {
+            if macs.len() < 512 && !macs.contains(&m) {
+                macs.push(m);
+            }
+        }
+    }
+    macs
+}
+
+fn should_bypass_wifi7_cache(
+    cached: Option<&str>,
+    fetched_ms: u64,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> bool {
+    let Some(raw) = cached else {
+        return true;
+    };
+    if now_ms.saturating_sub(fetched_ms) >= ttl_ms {
+        return true;
+    }
+    match zte_ota::json::parse_json(raw) {
+        Ok(val) => val
+            .get("mlo")
+            .and_then(|m| m.get_bool("pending"))
+            .unwrap_or(false),
+        Err(_) => true,
+    }
+}
+
+fn apply_versioned_wifi7_cache_write(
+    slot: &mut TtlCache<String>,
+    req_gen: u64,
+    fresh: Option<String>,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<String> {
+    if req_gen < slot.generation {
+        return slot.value.clone();
+    }
+    if fresh.is_some() {
+        slot.generation = req_gen;
+        slot.fetched_ms = now_ms;
+        slot.value = fresh.clone();
+        return fresh;
+    }
+    if slot.value.is_some() && now_ms.saturating_sub(slot.fetched_ms) < ttl_ms.saturating_mul(3) {
+        return slot.value.clone();
+    }
+    slot.generation = req_gen;
+    slot.value = None;
+    None
+}
+
+/// Zero-fork in-process `zte-wifi7 status` JSON (MLO capabilities/state/operation_id/ssid).
+/// Immediately bypasses the 15s cache whenever the previous snapshot reported `pending=true`,
+/// and guards writes with a monotonic generation so slow earlier queries cannot overwrite newer state.
+pub fn fetch_wifi7_status_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return None;
+    }
+    let mtx = CACHE_WIFI7_STATUS.get_or_init(|| Mutex::new(TtlCache::new()));
+    let now = monotonic_ms();
+    {
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_bypass_wifi7_cache(g.value.as_deref(), g.fetched_ms, now, TTL_WIFI7_STATUS_MS) {
+            return g.value.clone();
+        }
+    }
+    for attempt in 0..2 {
+        let req_gen = CACHE_WIFI7_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let s = zte_sqm_helpers::wifi7::status_json();
+        let fresh = is_valid_json_obj(&s).then_some(s);
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let now2 = monotonic_ms();
+        let invalidated_in_flight = req_gen < g.generation && g.value.is_none();
+        if let Some(val) =
+            apply_versioned_wifi7_cache_write(&mut g, req_gen, fresh, now2, TTL_WIFI7_STATUS_MS)
+        {
+            return Some(val);
+        }
+        if !invalidated_in_flight || attempt == 1 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Zero-fork in-process `zte-mru status` JSON (Wi-Fi 7 MRU puncturing/capability state).
+pub fn fetch_mru_status_json(sysroot: Option<&Path>) -> Option<String> {
+    if sysroot.is_some() {
+        return None;
+    }
+    cached_string(&CACHE_MRU_STATUS, TTL_WIFI7_STATUS_MS, || {
+        let s = zte_sqm_helpers::mru::status_json();
+        is_valid_json_obj(&s).then_some(s)
+    })
+}
+
+/// Live Wi-Fi radio band summary parsed from `zte-npu-status` (`wifi.bands`).
+#[derive(Clone, Debug, Default)]
+pub struct LiveWifiBand {
+    pub enabled: bool,
+    pub channel: u64,
+    pub width_mhz: u64,
+    pub ap_state: String,
+    pub mld: bool,
+    pub hw_free: u64,
+    pub batches: u64,
+}
+
+pub fn fetch_live_wifi_bands(sysroot: Option<&Path>) -> Vec<LiveWifiBand> {
+    let Some(raw) = fetch_npu_status_json(sysroot) else {
+        return Vec::new();
+    };
+    let Some(b_idx) = raw.find("\"bands\":[") else {
+        return Vec::new();
+    };
+    let rest = &raw[b_idx + 9..];
+    let Some(end_idx) = rest.find(']') else {
+        return Vec::new();
+    };
+    let arr = &rest[..end_idx];
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(s) = arr[pos..].find('{') {
+        let start = pos + s;
+        let Some(e) = arr[start..].find('}') else {
+            break;
+        };
+        let obj = &arr[start..=start + e];
+        let enabled = obj.contains("\"en\":true");
+        let channel = extract_u64_field(obj, "channel").unwrap_or(0);
+        let width_mhz = extract_u64_field(obj, "width_mhz").unwrap_or(0);
+        let hw_free = extract_u64_field(obj, "hw_free").unwrap_or(0);
+        let batches = extract_u64_field(obj, "batches").unwrap_or(0);
+        let mld = obj.contains("\"mld\":true");
+        let ap_state = crate::http::extract_json_string(obj, "ap_state").unwrap_or_default();
+        out.push(LiveWifiBand {
+            enabled,
+            channel,
+            width_mhz,
+            ap_state,
+            mld,
+            hw_free,
+            batches,
+        });
+        pos = start + e + 1;
+    }
+    out
+}
+
+/// Linux Generic Netlink + `nl80211` UAPI constants (verified against `uapi/linux/nl80211.h`).
+#[cfg(target_os = "linux")]
+const NETLINK_GENERIC: i32 = 16;
+#[cfg(any(target_os = "linux", test))]
+const GENL_ID_CTRL: u16 = 0x10;
+#[cfg(target_os = "linux")]
+const CTRL_CMD_GETFAMILY: u8 = 3;
+#[cfg(any(target_os = "linux", test))]
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+#[cfg(target_os = "linux")]
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+
+#[cfg(target_os = "linux")]
+const NL80211_CMD_GET_INTERFACE: u8 = 5;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_CMD_NEW_INTERFACE: u8 = 7;
+#[cfg(target_os = "linux")]
+const NL80211_CMD_GET_STATION: u8 = 17;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_CMD_NEW_STATION: u8 = 19;
+#[cfg(target_os = "linux")]
+const NL80211_CMD_GET_SURVEY: u8 = 50;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_CMD_NEW_SURVEY_RESULTS: u8 = 51;
+
+#[cfg(target_os = "linux")]
+const NL80211_ATTR_IFINDEX: u16 = 3;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_IFTYPE: u16 = 5;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_MAC: u16 = 6;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_IFTYPE_AP: u32 = 3;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_STA_INFO: u16 = 21;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_SURVEY_INFO: u16 = 84;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_MLO_LINKS: u16 = 312;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_ATTR_MLD_ADDR: u16 = 314;
+
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_SIGNAL: u16 = 7;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_SIGNAL_AVG: u16 = 13;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_RX_BITRATE: u16 = 14;
+
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_BITRATE: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_MCS: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_BITRATE32: u16 = 5;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_VHT_MCS: u16 = 6;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_HE_MCS: u16 = 13;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_RATE_INFO_EHT_MCS: u16 = 19;
+
+#[cfg(any(target_os = "linux", test))]
+const NL80211_SURVEY_INFO_NOISE: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_SURVEY_INFO_IN_USE: u16 = 3;
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GenlMsgHdr {
+    cmd: u8,
+    version: u8,
+    reserved: u16,
+}
+
+#[cfg(any(target_os = "linux", test))]
+const NLM_F_DUMP_INTR: u16 = 0x10;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NlDumpStep {
+    Continue,
+    Done,
+    Interrupted,
+    Error(i32),
+}
+
+/// Live per-client Wi-Fi telemetry collected 100% in-process via `nl80211` Generic Netlink
+/// and `zte-pon` SHM/debugfs/brforward (zero `iwinfo`/`ubus` forks).
+#[derive(Clone, Debug, Default)]
+pub struct WifiClientInfo {
+    pub is_wireless: bool,
+    /// True only when backed by live `nl80211` STA / mac80211 debugfs / WOE association
+    /// (false for bridge FDB-only forwarding hints).
+    pub associated: bool,
+    pub ifname: String,
+    pub signal_dbm: Option<i32>,
+    pub noise_dbm: Option<i32>,
+    pub snr: Option<i32>,
+    pub rx_rate_mbps: Option<f64>,
+    pub tx_rate_mbps: Option<f64>,
+    pub wifi_standard: String,
+    pub mld_sta: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nl80211_family_id(buf: &[u8]) -> Option<u16> {
+    for (hdr, payload) in NlMsgIter::new(buf) {
+        if hdr.nlmsg_type == NLMSG_ERROR || hdr.nlmsg_type == NLMSG_DONE {
+            continue;
+        }
+        if payload.len() < 4 {
+            continue;
+        }
+        for (ty, val) in NlAttrIter::new(&payload[4..]) {
+            if ty == CTRL_ATTR_FAMILY_ID && val.len() >= 2 {
+                return Some(u16::from_ne_bytes([val[0], val[1]]));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nl80211_rate_info(data: &[u8]) -> (Option<f64>, Option<&'static str>) {
+    let mut rate16: Option<f64> = None;
+    let mut rate32: Option<f64> = None;
+    let mut std_rank = 0u8;
+    let mut std_str: Option<&'static str> = None;
+
+    for (ty, val) in NlAttrIter::new(data) {
+        match ty {
+            NL80211_RATE_INFO_BITRATE32 if val.len() >= 4 => {
+                let raw = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+                if raw > 0 {
+                    rate32 = Some(raw as f64 / 10.0);
+                }
+            }
+            NL80211_RATE_INFO_BITRATE if val.len() >= 2 => {
+                let raw = u16::from_ne_bytes([val[0], val[1]]);
+                if raw > 0 {
+                    rate16 = Some(raw as f64 / 10.0);
+                }
+            }
+            NL80211_RATE_INFO_EHT_MCS if std_rank < 4 => {
+                std_rank = 4;
+                std_str = Some("Wi-Fi 7");
+            }
+            NL80211_RATE_INFO_HE_MCS if std_rank < 3 => {
+                std_rank = 3;
+                std_str = Some("Wi-Fi 6");
+            }
+            NL80211_RATE_INFO_VHT_MCS if std_rank < 2 => {
+                std_rank = 2;
+                std_str = Some("Wi-Fi 5");
+            }
+            NL80211_RATE_INFO_MCS if std_rank < 1 => {
+                std_rank = 1;
+                std_str = Some("Wi-Fi 4");
+            }
+            _ => {}
+        }
+    }
+    (rate32.or(rate16), std_str)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn wifi_std_rank(s: &str) -> u8 {
+    if s.contains("Wi-Fi 7") {
+        4
+    } else if s.contains("Wi-Fi 6") {
+        3
+    } else if s.contains("Wi-Fi 5") {
+        2
+    } else if s.contains("Wi-Fi 4") {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
+    let mut sig_last: Option<i32> = None;
+    let mut sig_avg: Option<i32> = None;
+
+    for (ty, val) in NlAttrIter::new(sta_info) {
+        match ty {
+            NL80211_STA_INFO_SIGNAL if !val.is_empty() => {
+                let dbm = (val[0] as i8) as i32;
+                if dbm < 0 {
+                    sig_last = Some(dbm);
+                }
+            }
+            NL80211_STA_INFO_SIGNAL_AVG if !val.is_empty() => {
+                let dbm = (val[0] as i8) as i32;
+                if dbm < 0 {
+                    sig_avg = Some(dbm);
+                }
+            }
+            NL80211_STA_INFO_RX_BITRATE => {
+                let (rate, std) = parse_nl80211_rate_info(val);
+                if let Some(r) = rate {
+                    if entry.rx_rate_mbps.map_or(true, |cur| r > cur) {
+                        entry.rx_rate_mbps = Some(r);
+                    }
+                }
+                if let Some(s) = std {
+                    if wifi_std_rank(s) > wifi_std_rank(&entry.wifi_standard) {
+                        entry.wifi_standard = s.to_string();
+                    }
+                }
+            }
+            NL80211_STA_INFO_TX_BITRATE => {
+                let (rate, std) = parse_nl80211_rate_info(val);
+                if let Some(r) = rate {
+                    if entry.tx_rate_mbps.map_or(true, |cur| r > cur) {
+                        entry.tx_rate_mbps = Some(r);
+                    }
+                }
+                if let Some(s) = std {
+                    if wifi_std_rank(s) > wifi_std_rank(&entry.wifi_standard) {
+                        entry.wifi_standard = s.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sig) = sig_avg.or(sig_last) {
+        if entry.signal_dbm.map_or(true, |cur| sig > cur) {
+            entry.signal_dbm = Some(sig);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nl80211_iftype(buf: &[u8], expected_seq: u32) -> Option<Result<u32, i32>> {
+    for (hdr, payload) in NlMsgIter::new(buf) {
+        if expected_seq != 0 && hdr.nlmsg_seq != expected_seq {
+            continue;
+        }
+        if hdr.nlmsg_type == NLMSG_ERROR {
+            let err = if payload.len() >= 4 {
+                i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]])
+            } else {
+                -5
+            };
+            if err == 0 {
+                continue;
+            }
+            return Some(Err(err));
+        }
+        if hdr.nlmsg_type == NLMSG_DONE {
+            if payload.len() >= 4 {
+                let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if err < 0 {
+                    return Some(Err(err));
+                }
+            }
+            return Some(Err(-2));
+        }
+        if payload.len() < 4 || payload[0] != NL80211_CMD_NEW_INTERFACE {
+            continue;
+        }
+        for (ty, val) in NlAttrIter::new(&payload[4..]) {
+            if ty == NL80211_ATTR_IFTYPE && val.len() >= 4 {
+                return Some(Ok(u32::from_ne_bytes([val[0], val[1], val[2], val[3]])));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nl80211_survey_noise(
+    buf: &[u8],
+    expected_seq: u32,
+    in_use_noise: &mut Option<i32>,
+    any_noise: &mut Option<i32>,
+) -> NlDumpStep {
+    for (hdr, payload) in NlMsgIter::new(buf) {
+        if expected_seq != 0 && hdr.nlmsg_seq != expected_seq {
+            continue;
+        }
+        if (hdr.nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+            return NlDumpStep::Interrupted;
+        }
+        if hdr.nlmsg_type == NLMSG_DONE {
+            if payload.len() >= 4 {
+                let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if err < 0 {
+                    return NlDumpStep::Error(err);
+                }
+            }
+            return NlDumpStep::Done;
+        }
+        if hdr.nlmsg_type == NLMSG_ERROR {
+            let err = if payload.len() >= 4 {
+                i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]])
+            } else {
+                -5
+            };
+            if err == 0 {
+                continue;
+            }
+            return NlDumpStep::Error(err);
+        }
+        if payload.len() < 4 || payload[0] != NL80211_CMD_NEW_SURVEY_RESULTS {
+            continue;
+        }
+        for (ty, val) in NlAttrIter::new(&payload[4..]) {
+            if ty != NL80211_ATTR_SURVEY_INFO {
+                continue;
+            }
+            let mut in_use = false;
+            let mut noise: Option<i32> = None;
+            for (sty, sval) in NlAttrIter::new(val) {
+                if sty == NL80211_SURVEY_INFO_IN_USE {
+                    in_use = true;
+                } else if sty == NL80211_SURVEY_INFO_NOISE && !sval.is_empty() {
+                    let n = (sval[0] as i8) as i32;
+                    if (-120..=-30).contains(&n) {
+                        noise = Some(n);
+                    }
+                }
+            }
+            if let Some(n) = noise {
+                if in_use {
+                    *in_use_noise = Some(n);
+                } else if any_noise.is_none() {
+                    *any_noise = Some(n);
+                }
+            }
+        }
+    }
+    NlDumpStep::Continue
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nl80211_stations(
+    buf: &[u8],
+    expected_seq: u32,
+    ifname: &str,
+    noise_dbm: Option<i32>,
+    map: &mut BTreeMap<String, WifiClientInfo>,
+) -> NlDumpStep {
+    for (hdr, payload) in NlMsgIter::new(buf) {
+        if expected_seq != 0 && hdr.nlmsg_seq != expected_seq {
+            continue;
+        }
+        if (hdr.nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+            return NlDumpStep::Interrupted;
+        }
+        if hdr.nlmsg_type == NLMSG_DONE {
+            if payload.len() >= 4 {
+                let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if err < 0 {
+                    return NlDumpStep::Error(err);
+                }
+            }
+            return NlDumpStep::Done;
+        }
+        if hdr.nlmsg_type == NLMSG_ERROR {
+            let err = if payload.len() >= 4 {
+                i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]])
+            } else {
+                -5
+            };
+            if err == 0 {
+                continue;
+            }
+            return NlDumpStep::Error(err);
+        }
+        if payload.len() < 4 || payload[0] != NL80211_CMD_NEW_STATION {
+            continue;
+        }
+        let mut mac_opt: Option<[u8; 6]> = None;
+        let mut mld_addr_opt: Option<[u8; 6]> = None;
+        let mut sta_info_top: Option<&[u8]> = None;
+        let mut mlo_links_raw: Option<&[u8]> = None;
+
+        for (ty, val) in NlAttrIter::new(&payload[4..]) {
+            match ty {
+                NL80211_ATTR_MAC if val.len() == 6 => {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(val);
+                    mac_opt = Some(m);
+                }
+                NL80211_ATTR_MLD_ADDR if val.len() == 6 => {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(val);
+                    mld_addr_opt = Some(m);
+                }
+                NL80211_ATTR_STA_INFO => sta_info_top = Some(val),
+                NL80211_ATTR_MLO_LINKS => mlo_links_raw = Some(val),
+                _ => {}
+            }
+        }
+        let Some(mac_bytes) = mld_addr_opt.or(mac_opt) else {
+            continue;
+        };
+        let key = format_mac_bytes(&mac_bytes);
+        let entry = map.entry(key).or_default();
+        entry.is_wireless = true;
+        entry.associated = true;
+        entry.ifname = ifname.to_string();
+
+        if let Some(si) = sta_info_top {
+            apply_sta_info_attrs(si, entry);
+        }
+        let mut link_count = 0usize;
+        if let Some(links) = mlo_links_raw {
+            for (_idx, link_payload) in NlAttrIter::new(links) {
+                link_count += 1;
+                for (lty, lval) in NlAttrIter::new(link_payload) {
+                    if lty == NL80211_ATTR_STA_INFO {
+                        apply_sta_info_attrs(lval, entry);
+                    }
+                }
+            }
+        }
+        if mld_addr_opt.is_some()
+            || link_count >= 2
+            || (wifi_name_is_mld(ifname) && link_count >= 1)
+        {
+            entry.mld_sta = true;
+        }
+        if entry.mld_sta {
+            if entry.wifi_standard.is_empty() {
+                entry.wifi_standard = "Wi-Fi 7 MLO".to_string();
+            } else if !entry.wifi_standard.contains("MLO") {
+                entry.wifi_standard = format!("{} MLO", entry.wifi_standard);
+            }
+        }
+        if let Some(n) = noise_dbm {
+            entry.noise_dbm = Some(n);
+            if let Some(sig) = entry.signal_dbm {
+                entry.snr = Some(sig - n);
+            }
+        }
+    }
+    NlDumpStep::Continue
+}
+
+#[cfg(target_os = "linux")]
+mod nl80211_linux {
+    use super::*;
+    use std::os::raw::{c_int, c_void};
+    use zte_sys::libc_ffi::{
+        bind, close, ifname_to_index, recvfrom, sendto, setsockopt, socket, socklen_t, timeval,
+        AF_NETLINK, EINTR, SOCK_CLOEXEC, SOCK_RAW, SOL_SOCKET, SO_RCVBUF, SO_RCVTIMEO,
+    };
+    use zwrt_netd::netlink::{NlMsgBuilder, SockAddrNl, NLM_F_DUMP, NLM_F_REQUEST};
+
+    struct GenlSock {
+        fd: c_int,
+        seq: u32,
+    }
+
+    impl GenlSock {
+        fn open() -> Option<Self> {
+            let fd = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC) };
+            if fd < 0 {
+                return None;
+            }
+            let rcvbuf: c_int = 256 * 1024;
+            let tv = timeval {
+                tv_sec: 1,
+                tv_usec: 0,
+            };
+            unsafe {
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    &rcvbuf as *const c_int as *const c_void,
+                    std::mem::size_of::<c_int>() as socklen_t,
+                );
+                setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_RCVTIMEO,
+                    &tv as *const timeval as *const c_void,
+                    std::mem::size_of::<timeval>() as socklen_t,
+                );
+            }
+            let sa = SockAddrNl {
+                nl_family: AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            };
+            let rc = unsafe {
+                bind(
+                    fd,
+                    &sa as *const SockAddrNl as *const c_void,
+                    std::mem::size_of::<SockAddrNl>() as socklen_t,
+                )
+            };
+            if rc < 0 {
+                unsafe { close(fd) };
+                return None;
+            }
+            Some(Self { fd, seq: 1 })
+        }
+
+        fn next_seq(&mut self) -> u32 {
+            let s = self.seq;
+            self.seq = self.seq.wrapping_add(1).max(1);
+            s
+        }
+
+        fn send(&self, msg: &[u8]) -> bool {
+            let dst = SockAddrNl {
+                nl_family: AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            };
+            let n = unsafe {
+                sendto(
+                    self.fd,
+                    msg.as_ptr() as *const c_void,
+                    msg.len(),
+                    0,
+                    &dst as *const SockAddrNl as *const c_void,
+                    std::mem::size_of::<SockAddrNl>() as socklen_t,
+                )
+            };
+            n >= 0
+        }
+
+        fn recv(&self, buf: &mut [u8]) -> Option<usize> {
+            loop {
+                let n = unsafe {
+                    recvfrom(
+                        self.fd,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINTR) {
+                        continue;
+                    }
+                    return None;
+                }
+                return Some(n as usize);
+            }
+        }
+
+        fn resolve_nl80211_family(&mut self) -> Option<u16> {
+            let seq = self.next_seq();
+            let mut b = NlMsgBuilder::new(GENL_ID_CTRL, NLM_F_REQUEST, seq);
+            b.push_struct(&GenlMsgHdr {
+                cmd: CTRL_CMD_GETFAMILY,
+                version: 1,
+                reserved: 0,
+            });
+            b.put_attr_str(CTRL_ATTR_FAMILY_NAME, "nl80211");
+            if !self.send(&b.finish()) {
+                return None;
+            }
+            let mut buf = [0u8; 8192];
+            let n = self.recv(&mut buf)?;
+            parse_nl80211_family_id(&buf[..n])
+        }
+
+        fn query_iftype(&mut self, fam_id: u16, ifindex: u32) -> Option<u32> {
+            let seq = self.next_seq();
+            let mut b = NlMsgBuilder::new(fam_id, NLM_F_REQUEST, seq);
+            b.push_struct(&GenlMsgHdr {
+                cmd: NL80211_CMD_GET_INTERFACE,
+                version: 1,
+                reserved: 0,
+            });
+            b.put_attr_u32(NL80211_ATTR_IFINDEX, ifindex);
+            if !self.send(&b.finish()) {
+                return None;
+            }
+            let mut buf = [0u8; 8192];
+            for _ in 0..16 {
+                let n = self.recv(&mut buf)?;
+                if n == 0 {
+                    return None;
+                }
+                if let Some(res) = parse_nl80211_iftype(&buf[..n], seq) {
+                    return res.ok();
+                }
+            }
+            None
+        }
+
+        fn query_noise_dbm(&mut self, fam_id: u16, ifindex: u32) -> (Option<i32>, NlDumpStep) {
+            let seq = self.next_seq();
+            let mut b = NlMsgBuilder::new(fam_id, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            b.push_struct(&GenlMsgHdr {
+                cmd: NL80211_CMD_GET_SURVEY,
+                version: 1,
+                reserved: 0,
+            });
+            b.put_attr_u32(NL80211_ATTR_IFINDEX, ifindex);
+            if !self.send(&b.finish()) {
+                return (None, NlDumpStep::Error(-5));
+            }
+            let mut buf = vec![0u8; 32768];
+            let mut in_use_noise = None;
+            let mut any_noise = None;
+            for _ in 0..256 {
+                let Some(n) = self.recv(&mut buf) else {
+                    return (None, NlDumpStep::Continue);
+                };
+                if n == 0 {
+                    return (None, NlDumpStep::Continue);
+                }
+                match parse_nl80211_survey_noise(&buf[..n], seq, &mut in_use_noise, &mut any_noise)
+                {
+                    NlDumpStep::Continue => {}
+                    NlDumpStep::Done => return (in_use_noise.or(any_noise), NlDumpStep::Done),
+                    other => return (None, other),
+                }
+            }
+            (None, NlDumpStep::Continue)
+        }
+
+        fn dump_stations(
+            &mut self,
+            fam_id: u16,
+            ifindex: u32,
+            ifname: &str,
+            noise_dbm: Option<i32>,
+            staged: &mut BTreeMap<String, WifiClientInfo>,
+        ) -> NlDumpStep {
+            let seq = self.next_seq();
+            let mut b = NlMsgBuilder::new(fam_id, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            b.push_struct(&GenlMsgHdr {
+                cmd: NL80211_CMD_GET_STATION,
+                version: 1,
+                reserved: 0,
+            });
+            b.put_attr_u32(NL80211_ATTR_IFINDEX, ifindex);
+            if !self.send(&b.finish()) {
+                return NlDumpStep::Error(-5);
+            }
+            let mut buf = vec![0u8; 32768];
+            for _ in 0..512 {
+                let Some(n) = self.recv(&mut buf) else {
+                    return NlDumpStep::Continue;
+                };
+                if n == 0 {
+                    return NlDumpStep::Continue;
+                }
+                match parse_nl80211_stations(&buf[..n], seq, ifname, noise_dbm, staged) {
+                    NlDumpStep::Continue => {}
+                    done_or_err => return done_or_err,
+                }
+            }
+            NlDumpStep::Continue
+        }
+    }
+
+    impl Drop for GenlSock {
+        fn drop(&mut self) {
+            if self.fd >= 0 {
+                unsafe { close(self.fd) };
+            }
+        }
+    }
+
+    pub(super) fn collect_into(ifaces: &[String], map: &mut BTreeMap<String, WifiClientInfo>) {
+        let Some(mut sock) = GenlSock::open() else {
+            return;
+        };
+        let Some(fam_id) = sock.resolve_nl80211_family() else {
+            return;
+        };
+        for ifn in ifaces {
+            if !is_pure_local_ap_brport(ifn) {
+                continue;
+            }
+            let ifindex = read_u64_file(&format!("/sys/class/net/{ifn}/ifindex"), 0) as u32;
+            let ifindex = if ifindex != 0 {
+                ifindex
+            } else {
+                ifname_to_index(ifn)
+            };
+            if ifindex == 0 {
+                continue;
+            }
+            if sock.query_iftype(fam_id, ifindex) != Some(NL80211_IFTYPE_AP) {
+                continue;
+            }
+            // Retry interrupted or timed-out dumps atomically (never merge partial dumps).
+            let mut noise = None;
+            for _attempt in 0..3 {
+                let (n_opt, step) = sock.query_noise_dbm(fam_id, ifindex);
+                match step {
+                    NlDumpStep::Done => {
+                        noise = n_opt;
+                        break;
+                    }
+                    NlDumpStep::Error(_) => break,
+                    NlDumpStep::Interrupted | NlDumpStep::Continue => {
+                        if let Some(fresh) = GenlSock::open() {
+                            sock = fresh;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            for _attempt in 0..3 {
+                let mut staged: BTreeMap<String, WifiClientInfo> = BTreeMap::new();
+                let step = sock.dump_stations(fam_id, ifindex, ifn, noise, &mut staged);
+                match step {
+                    NlDumpStep::Done => {
+                        for (k, v) in staged {
+                            map.insert(k, v);
+                        }
+                        break;
+                    }
+                    NlDumpStep::Error(_) => break,
+                    NlDumpStep::Interrupted | NlDumpStep::Continue => {
+                        if let Some(fresh) = GenlSock::open() {
+                            sock = fresh;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_wifi_clients_uncached() -> BTreeMap<String, WifiClientInfo> {
+    let mut map: BTreeMap<String, WifiClientInfo> = BTreeMap::new();
+
+    // 1. Seed local wireless MACs from mac80211/WOE debugfs (associated=true) and pure-AP
+    //    bridge FDB hints (associated=false, never forced online or blocking Mesh roaming).
+    for (mac_bytes, (ifname, associated)) in collect_home_wifi_macs_with_ifnames() {
+        let key = format_mac_bytes(&mac_bytes);
+        map.entry(key).or_insert_with(|| WifiClientInfo {
+            is_wireless: true,
+            associated,
+            ifname,
+            ..Default::default()
+        });
+    }
+
+    // 2. Discover active wireless netdevs from sysfs and query directly via `nl80211` Generic Netlink
+    let mut ifaces: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') && is_pure_local_ap_brport(&name) {
+                ifaces.push(name);
+            }
+        }
+    }
+    ifaces.sort();
+    #[cfg(target_os = "linux")]
+    nl80211_linux::collect_into(&ifaces, &mut map);
+    #[cfg(not(target_os = "linux"))]
+    let _ = &ifaces;
+
+    map
+}
+
+pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> BTreeMap<String, WifiClientInfo> {
+    if sysroot.is_some() {
+        return BTreeMap::new();
+    }
+    static CACHE: OnceLock<Mutex<TtlCache<BTreeMap<String, WifiClientInfo>>>> = OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
+    let now = monotonic_ms();
+    {
+        let g = mtx.lock().unwrap();
+        if let Some(ref val) = g.value {
+            if now.saturating_sub(g.fetched_ms) < 3000 {
+                return val.clone();
+            }
+        }
+    }
+    let fresh = collect_wifi_clients_uncached();
+    let mut g = mtx.lock().unwrap();
+    g.fetched_ms = monotonic_ms();
+    g.value = Some(fresh.clone());
+    fresh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwrt_netd::netlink::NlMsgBuilder;
+
+    #[test]
+    fn wifi7_cache_bypass_and_generation_guard() {
+        // Bypass triggers immediately on pending=true, missing/invalid JSON, or TTL expiry
+        let pending_json = r#"{"ok":true,"mlo":{"pending":true,"operation_id":"op-1"}}"#;
+        let idle_json = r#"{"ok":true,"mlo":{"pending":false,"operation_id":"op-1"}}"#;
+        let newer_json = r#"{"ok":true,"mlo":{"pending":false,"operation_id":"op-2"}}"#;
+        assert!(should_bypass_wifi7_cache(Some(pending_json), 1000, 1100, 15_000));
+        assert!(!should_bypass_wifi7_cache(Some(idle_json), 1000, 1100, 15_000));
+        assert!(should_bypass_wifi7_cache(Some(idle_json), 1000, 16_000, 15_000));
+        assert!(should_bypass_wifi7_cache(None, 0, 100, 15_000));
+        assert!(should_bypass_wifi7_cache(Some("{broken"), 1000, 1100, 15_000));
+
+        // Out-of-order slow fetch (gen 1) must never overwrite newer cached state (gen 2)
+        let mut slot = TtlCache::new();
+        assert_eq!(
+            apply_versioned_wifi7_cache_write(&mut slot, 2, Some(newer_json.into()), 2000, 15_000)
+                .as_deref(),
+            Some(newer_json)
+        );
+        assert_eq!(
+            apply_versioned_wifi7_cache_write(&mut slot, 1, Some(idle_json.into()), 2500, 15_000)
+                .as_deref(),
+            Some(newer_json)
+        );
+        assert_eq!(slot.generation, 2);
+        assert_eq!(slot.fetched_ms, 2000);
+        assert_eq!(slot.value.as_deref(), Some(newer_json));
+
+        // Cache invalidation bumps generation so an in-flight older fetch cannot repopulate
+        // or leak its pre-invalidation snapshot back to the caller.
+        slot.generation = 3;
+        slot.value = None;
+        slot.fetched_ms = 0;
+        let stale_res =
+            apply_versioned_wifi7_cache_write(&mut slot, 2, Some(idle_json.into()), 3000, 15_000);
+        assert_eq!(stale_res, None);
+        assert!(slot.value.is_none());
+    }
+
+    #[test]
+    fn nl80211_station_and_survey_tlv_parser_decodes_wifi7_mlo_and_rates() {
+        // Build synthetic CTRL_CMD_GETFAMILY reply
+        let mut fam_msg = NlMsgBuilder::new(GENL_ID_CTRL, 0, 1);
+        fam_msg.push_struct(&GenlMsgHdr {
+            cmd: 1,
+            version: 2,
+            reserved: 0,
+        });
+        fam_msg.put_attr_u16(CTRL_ATTR_FAMILY_ID, 29);
+        assert_eq!(parse_nl80211_family_id(&fam_msg.finish()), Some(29));
+
+        // Build synthetic NL80211_CMD_NEW_SURVEY_RESULTS with IN_USE + NOISE (-96 dBm)
+        let mut surv = NlMsgBuilder::new(29, 0, 2);
+        surv.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_SURVEY_RESULTS,
+            version: 1,
+            reserved: 0,
+        });
+        let s_nest = surv.begin_nested(NL80211_ATTR_SURVEY_INFO);
+        surv.put_attr(NL80211_SURVEY_INFO_IN_USE, &[]);
+        surv.put_attr(NL80211_SURVEY_INFO_NOISE, &[(-96i8) as u8]);
+        surv.end_nested(s_nest);
+        let mut in_use_n = None;
+        let mut any_n = None;
+        parse_nl80211_survey_noise(&surv.finish(), 2, &mut in_use_n, &mut any_n);
+        assert_eq!(in_use_n, Some(-96));
+
+        // Build synthetic NL80211_CMD_NEW_STATION for Wi-Fi 7 MLO STA (EHT-MCS 13, 2882.4 Mbps)
+        let mut sta = NlMsgBuilder::new(29, 0, 3);
+        sta.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        sta.put_attr(NL80211_ATTR_MAC, &[0x32, 0x5a, 0x17, 0x4a, 0xa1, 0x6a]);
+        sta.put_attr(NL80211_ATTR_MLD_ADDR, &[0x32, 0x5a, 0x17, 0x4a, 0xa1, 0x6a]);
+        let si = sta.begin_nested(NL80211_ATTR_STA_INFO);
+        sta.put_attr(NL80211_STA_INFO_SIGNAL_AVG, &[(-43i8) as u8]);
+        let rx = sta.begin_nested(NL80211_STA_INFO_RX_BITRATE);
+        sta.put_attr_u32(NL80211_RATE_INFO_BITRATE32, 28824); // 2882.4 Mbps
+        sta.put_attr(NL80211_RATE_INFO_EHT_MCS, &[13]);
+        sta.end_nested(rx);
+        let tx = sta.begin_nested(NL80211_STA_INFO_TX_BITRATE);
+        sta.put_attr_u32(NL80211_RATE_INFO_BITRATE32, 24020); // 2402.0 Mbps
+        sta.put_attr(NL80211_RATE_INFO_EHT_MCS, &[11]);
+        sta.end_nested(tx);
+        sta.end_nested(si);
+        let links = sta.begin_nested(NL80211_ATTR_MLO_LINKS);
+        let l0 = sta.begin_nested(0);
+        sta.put_attr(313, &[0]); // link_id 0
+        sta.end_nested(l0);
+        let l1 = sta.begin_nested(1);
+        sta.put_attr(313, &[1]); // link_id 1
+        sta.end_nested(l1);
+        sta.end_nested(links);
+
+        let mut map = BTreeMap::new();
+        parse_nl80211_stations(&sta.finish(), 3, "zte-mld0", in_use_n, &mut map);
+        let info = map.get("32:5a:17:4a:a1:6a").expect("parsed Wi-Fi 7 MLO STA");
+        assert!(info.is_wireless);
+        assert!(info.mld_sta);
+        assert_eq!(info.ifname, "zte-mld0");
+        assert_eq!(info.signal_dbm, Some(-43));
+        assert_eq!(info.noise_dbm, Some(-96));
+        assert_eq!(info.snr, Some(53));
+        assert!((info.rx_rate_mbps.unwrap() - 2882.4).abs() < 0.05);
+        assert!((info.tx_rate_mbps.unwrap() - 2402.0).abs() < 0.05);
+        assert_eq!(info.wifi_standard, "Wi-Fi 7 MLO");
+
+        // Verify stale NLMSG_DONE from a previous nlmsg_seq is ignored and does not drop non-MLO STAs!
+        let mut mixed = NlMsgBuilder::new(NLMSG_DONE, 0, 2).finish();
+        let mut non_mlo = NlMsgBuilder::new(29, 0, 4);
+        non_mlo.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        non_mlo.put_attr(NL80211_ATTR_MAC, &[0xaa, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let si2 = non_mlo.begin_nested(NL80211_ATTR_STA_INFO);
+        non_mlo.put_attr(NL80211_STA_INFO_SIGNAL, &[(-52i8) as u8]);
+        let tx2 = non_mlo.begin_nested(NL80211_STA_INFO_TX_BITRATE);
+        non_mlo.put_attr_u32(NL80211_RATE_INFO_BITRATE32, 12010);
+        non_mlo.put_attr(NL80211_RATE_INFO_HE_MCS, &[11]);
+        non_mlo.end_nested(tx2);
+        non_mlo.end_nested(si2);
+        mixed.extend_from_slice(&non_mlo.finish());
+        mixed.extend_from_slice(&NlMsgBuilder::new(NLMSG_DONE, 0, 4).finish());
+
+        let mut map2 = BTreeMap::new();
+        let step2 = parse_nl80211_stations(&mixed, 4, "phy0.1-ap1", Some(-94), &mut map2);
+        assert_eq!(step2, NlDumpStep::Done);
+        let sta2 = map2.get("aa:11:22:33:44:55").expect("non-MLO STA must survive stale seq DONE");
+        assert!(sta2.is_wireless);
+        assert!(sta2.associated);
+        assert!(!sta2.mld_sta);
+        assert_eq!(sta2.ifname, "phy0.1-ap1");
+        assert_eq!(sta2.signal_dbm, Some(-52));
+        assert_eq!(sta2.wifi_standard, "Wi-Fi 6");
+
+        // P1-6: nlmsg_seq == 0 must be ignored when expected_seq != 0, NLM_F_DUMP_INTR returns
+        // Interrupted, and NLMSG_ERROR with negative errno returns Error(err).
+        let seq0_done = NlMsgBuilder::new(NLMSG_DONE, 0, 0).finish();
+        assert_eq!(
+            parse_nl80211_stations(&seq0_done, 5, "phy0.1-ap1", None, &mut map2),
+            NlDumpStep::Continue
+        );
+        let intr_msg = NlMsgBuilder::new(NLMSG_DONE, NLM_F_DUMP_INTR, 5).finish();
+        assert_eq!(
+            parse_nl80211_stations(&intr_msg, 5, "phy0.1-ap1", None, &mut map2),
+            NlDumpStep::Interrupted
+        );
+        let mut err_b = NlMsgBuilder::new(NLMSG_ERROR, 0, 5);
+        err_b.push_struct(&(-16i32));
+        assert_eq!(
+            parse_nl80211_stations(&err_b.finish(), 5, "phy0.1-ap1", None, &mut map2),
+            NlDumpStep::Error(-16)
+        );
+        // P1-C: NLMSG_DONE with negative errno payload MUST return Error(err), never Done;
+        // NLMSG_ERROR(0) ACK MUST return Continue (never terminate NLM_F_DUMP).
+        let mut done_err = NlMsgBuilder::new(NLMSG_DONE, 0, 6);
+        done_err.push_struct(&(-16i32));
+        let done_err_buf = done_err.finish();
+        assert_eq!(
+            parse_nl80211_stations(&done_err_buf, 6, "phy0.1-ap1", None, &mut map2),
+            NlDumpStep::Error(-16)
+        );
+        let mut s_in = None;
+        let mut s_any = None;
+        assert_eq!(
+            parse_nl80211_survey_noise(&done_err_buf, 6, &mut s_in, &mut s_any),
+            NlDumpStep::Error(-16)
+        );
+        let mut ack_b = NlMsgBuilder::new(NLMSG_ERROR, 0, 7);
+        ack_b.push_struct(&(0i32));
+        let ack_buf = ack_b.finish();
+        assert_eq!(
+            parse_nl80211_stations(&ack_buf, 7, "phy0.1-ap1", None, &mut map2),
+            NlDumpStep::Continue
+        );
+        assert_eq!(
+            parse_nl80211_survey_noise(&ack_buf, 7, &mut s_in, &mut s_any),
+            NlDumpStep::Continue
+        );
+        // P1-C: nl80211 iftype parsing filters strictly for NL80211_IFTYPE_AP (3).
+        let mut ift_ap = NlMsgBuilder::new(29, 0, 8);
+        ift_ap.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_INTERFACE,
+            version: 1,
+            reserved: 0,
+        });
+        ift_ap.put_attr_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_AP);
+        assert_eq!(parse_nl80211_iftype(&ift_ap.finish(), 8), Some(Ok(NL80211_IFTYPE_AP)));
+        assert!(is_pure_local_ap_brport("phy0.1-ap1"));
+        assert!(is_pure_local_ap_brport("zte-mld0"));
+        assert!(!is_pure_local_ap_brport("phy0.1-ap0.sta1"));
+        assert!(!is_pure_local_ap_brport("phy0.1-sta0"));
+        assert!(!is_pure_local_ap_brport("wlan1-wds0"));
+    }
+}

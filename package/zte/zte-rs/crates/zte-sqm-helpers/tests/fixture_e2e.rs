@@ -444,10 +444,12 @@ if [ \"$1 $2 $3 $5\" = \"-i zte-mld0 -l status\" ]; then\n\
 fi\n\
 [ \"$1 $3\" = \"-i status\" ] || exit 1\n\
 case \"$2\" in\n\
-    phy0-ap0) freq=2412; addr=\"{low}\" ;;\n\
-    phy0-ap1) freq=5745; addr=\"{seed}\" ;;\n\
+    phy0-ap0) freq=2412; dev=lowradio; defaddr=\"{low}\" ;;\n\
+    phy0-ap1) freq=5745; dev=highradio; defaddr=\"{seed}\" ;;\n\
     *) exit 1 ;;\n\
 esac\n\
+addr=$(awk -v d=\"$dev\" '/^config wifi-iface/{{insec=1; matchd=0; mac=\"\"}} insec && $1==\"option\" && $2==\"device\"{{gsub(/\\047/,\"\",$3); if($3==d) matchd=1}} insec && $1==\"option\" && $2==\"macaddr\"{{gsub(/\\047/,\"\",$3); mac=$3}} matchd && mac!=\"\"{{print mac; exit}}' \"$R/etc/config/wireless\")\n\
+[ -n \"$addr\" ] || addr=\"$defaddr\"\n\
 state=ENABLED\n\
 if [ \"$2\" = phy0-ap0 ] && [ -e \"$R/wrong-ap\" ]; then addr=unrelated; fi\n\
 echo \"state=$state\"\necho \"freq=$freq\"\necho \"bss[0]=$2\"\necho \"bssid[0]=$addr\"\n\
@@ -470,6 +472,15 @@ printf '%s\\n' 'ssid[0]=Home'\\''s \\\"test\\\"'\n",
     (base_cfg, seed, expected_macs)
 }
 
+fn read_op_field(fx: &Fixture, key: &str) -> String {
+    let text = fs::read_to_string(fx.path("var/run/zte-wifi7/op.state")).unwrap_or_default();
+    let prefix = format!("{key}=");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or("")
+        .to_string()
+}
+
 #[test]
 fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
     let _guard = ENV_LOCK.lock().unwrap();
@@ -480,8 +491,10 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
 
     // 1. Enable MLO synchronously
     assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
-    let result_err = fs::read_to_string(fx.path("var/run/zte-wifi7/result")).unwrap();
+    let result_err = read_op_field(&fx, "op_result");
     assert_eq!(result_err.trim(), "", "enable failed: {result_err}");
+    assert_eq!(read_op_field(&fx, "op_phase"), "succeeded");
+    assert_eq!(read_op_field(&fx, "op_target"), "enable");
 
     let enabled_cfg = fs::read_to_string(&cfg_path).unwrap();
     assert_eq!(enabled_cfg.matches("config wifi-iface").count(), 1);
@@ -516,12 +529,9 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
 
     // 2. Disable MLO restores EXACT original bytes and removes backup directory.
     assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
-    assert_eq!(
-        fs::read_to_string(fx.path("var/run/zte-wifi7/result"))
-            .unwrap()
-            .trim(),
-        ""
-    );
+    assert_eq!(read_op_field(&fx, "op_result").trim(), "");
+    assert_eq!(read_op_field(&fx, "op_phase"), "succeeded");
+    assert_eq!(read_op_field(&fx, "op_target"), "disable");
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), base_cfg);
     assert!(!backup_dir.exists());
 
@@ -533,12 +543,7 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
         + "\nconfig wifi-iface 'custom'\n option ssid 'unrelated'\n";
     fs::write(&cfg_path, &reformatted).unwrap();
     assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
-    assert_eq!(
-        fs::read_to_string(fx.path("var/run/zte-wifi7/result"))
-            .unwrap()
-            .trim(),
-        ""
-    );
+    assert_eq!(read_op_field(&fx, "op_result").trim(), "");
     let merged = fs::read_to_string(&cfg_path).unwrap();
     let merged_doc = UciDoc::parse_strict(&merged).unwrap();
     assert_eq!(
@@ -552,34 +557,50 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
     fs::write(&cfg_path, &base_cfg).unwrap();
     fs::write(fx.path("fail"), "").unwrap();
     assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
-    let fail_msg = fs::read_to_string(fx.path("var/run/zte-wifi7/result")).unwrap();
+    let fail_msg = read_op_field(&fx, "op_result");
     assert!(!fail_msg.trim().is_empty());
+    assert_eq!(read_op_field(&fx, "op_phase"), "failed");
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), base_cfg);
     assert!(!backup_dir.exists());
 
-    // 5. Tampered backup blocks disable.
+    // 5. Tampered backup still safely splits managed MLD instead of deadlocking disable.
     assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
     let orig_aps = fs::read_to_string(backup_dir.join("aps")).unwrap();
     fs::write(backup_dir.join("aps"), format!("{orig_aps}# tamper\n")).unwrap();
     assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
-    // Config stays managed because preflight refused tampered snapshot.
-    assert!(fs::read_to_string(&cfg_path).unwrap().contains("zte_wifi7_mlo"));
-    fs::write(backup_dir.join("aps"), &orig_aps).unwrap();
+    let split_msg = read_op_field(&fx, "op_result");
+    assert_eq!(split_msg.trim(), "", "tampered backup disable must succeed via split: {split_msg}");
+    let split_cfg = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!split_cfg.contains("zte_wifi7_mlo"));
+    let split_doc = UciDoc::parse_strict(&split_cfg).unwrap();
+    assert_eq!(split_doc.sections_by_type("wifi-iface").count(), 2);
+    // Clean any quarantined backup dir before step 6.
+    for ent in fs::read_dir(fx.path("etc/config")).unwrap().flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with(".zte-wifi7-original") {
+            let _ = fs::remove_dir_all(ent.path());
+        }
+    }
 
-    // 6. Wrong AP BSSID during disable times out WITHOUT rolling back or deleting backup.
+    // 6. P1-06: Wrong AP BSSID during disable with healthy iw & no DFS CAC rolls back to original MLO
+    //    and leaves the backup snapshot intact.
+    fs::write(&cfg_path, &base_cfg).unwrap();
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
     fs::write(fx.path("wrong-ap"), "").unwrap();
     let calls_before = fs::read_to_string(fx.path("calls")).unwrap().lines().count();
     assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
     let calls_after = fs::read_to_string(fx.path("calls")).unwrap().lines().count();
-    assert_eq!(calls_after, calls_before + 1);
-    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), base_cfg);
+    assert_eq!(calls_after, calls_before + 2);
+    assert!(fs::read_to_string(&cfg_path).unwrap().contains("zte_wifi7_mlo"));
     assert!(backup_dir.exists());
-    let timeout_msg = fs::read_to_string(fx.path("var/run/zte-wifi7/result")).unwrap();
-    assert!(!timeout_msg.trim().is_empty());
+    let timeout_msg = read_op_field(&fx, "op_result");
+    assert!(timeout_msg.contains("已恢复原配置"), "{timeout_msg}");
     fs::remove_file(fx.path("wrong-ap")).unwrap();
     fs::remove_dir_all(&backup_dir).unwrap();
 
     // 7. Concurrent edit during failed enable does NOT overwrite user's concurrent edit.
+    fs::write(&cfg_path, &base_cfg).unwrap();
+    let _ = fs::remove_file(fx.path("live"));
     fs::write(fx.path("conflict"), "").unwrap();
     assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
     assert!(fs::read_to_string(&cfg_path).unwrap().contains("# concurrent edit"));
@@ -685,18 +706,32 @@ fn test_wifi7_rejection_matrix_and_legacy_v1() {
     }
     fs::remove_file(fx.path("tmp/.uci/wireless")).unwrap();
 
-    // 3. Occupied backup dir blocks enable without touching unrelated files.
+    // 3. Stale backup dir does NOT deadlock enable; unrelated files are quarantined intact.
     fx.write("etc/config/.zte-wifi7-original/unrelated", "preserve", false);
     {
         let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
         ctx.prepare();
-        assert!(!ctx.state.supported);
+        assert!(ctx.state.supported && ctx.state.can_enable, "{}", ctx.state.reason);
+        assert!(ctx.state.reason.contains("隔离"), "{}", ctx.state.reason);
         assert_eq!(
             fs::read_to_string(backup_dir.join("unrelated")).unwrap(),
             "preserve"
         );
     }
-    fs::remove_dir_all(&backup_dir).unwrap();
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+    assert_eq!(read_op_field(&fx, "op_result").trim(), "");
+    let mut quarantined_found = false;
+    for ent in fs::read_dir(fx.path("etc/config")).unwrap().flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with(".zte-wifi7-original.stale.") {
+            assert_eq!(fs::read_to_string(ent.path().join("unrelated")).unwrap(), "preserve");
+            quarantined_found = true;
+            let _ = fs::remove_dir_all(ent.path());
+        }
+    }
+    assert!(quarantined_found, "stale backup must be quarantined, not deleted");
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
+    assert!(!backup_dir.exists());
 
     // 4. Legacy zte-wifi7-v1 section: detected as legacy, refuses enable, removes cleanly on disable.
     let legacy_cfg = format!(
@@ -708,14 +743,668 @@ fn test_wifi7_rejection_matrix_and_legacy_v1() {
     {
         let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
         ctx.prepare();
-        assert!(ctx.state.legacy && ctx.state.managed && ctx.state.supported);
+        assert!(ctx.state.legacy && ctx.state.managed && ctx.state.supported && ctx.state.can_disable);
+        assert_eq!(ctx.state.restore_mode, "legacy");
     }
     assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
-    assert_eq!(
-        fs::read_to_string(fx.path("var/run/zte-wifi7/result"))
-            .unwrap()
-            .trim(),
-        ""
-    );
+    assert_eq!(read_op_field(&fx, "op_result").trim(), "");
     assert!(!fs::read_to_string(&cfg_path).unwrap().contains("zte_wifi7_mlo"));
+}
+
+#[test]
+fn test_wifi7_cycle_enable_disable_20_rounds() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-20rounds-", false);
+    let (base_cfg, _seed, _macs) = setup_wifi7_fixture(&fx);
+    fx.write(
+        "etc/config/zmesh",
+        "config zmesh 'global'\n\toption enabled '1'\n\toption mlo_enable '0'\n",
+        false,
+    );
+    let cfg_path = fx.path("etc/config/wireless");
+    let zmesh_path = fx.path("etc/config/zmesh");
+    let backup_dir = fx.path("etc/config/.zte-wifi7-original");
+
+    for round in 0..20 {
+        assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+        let err_on = read_op_field(&fx, "op_result");
+        assert_eq!(err_on.trim(), "", "round {round} enable failed: {err_on}");
+        assert!(fs::read_to_string(&cfg_path).unwrap().contains("zte_wifi7_mlo"));
+        assert!(fs::read_to_string(&zmesh_path).unwrap().contains("option mlo_enable '1'"));
+
+        assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
+        let err_off = read_op_field(&fx, "op_result");
+        assert_eq!(err_off.trim(), "", "round {round} disable failed: {err_off}");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), base_cfg, "round {round} mismatch");
+        assert!(fs::read_to_string(&zmesh_path).unwrap().contains("option mlo_enable '0'"));
+        assert!(!backup_dir.exists(), "round {round} backup leaked");
+    }
+}
+
+#[test]
+fn test_wifi7_11r_cleanup_side_configs_and_rollback() {
+    use zte_sqm_helpers::wifi7::parsers::ApplyOptions;
+    use zte_sqm_helpers::wifi7::run_with_options;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-11r-", false);
+    let (base_cfg, _seed, _macs) = setup_wifi7_fixture(&fx);
+    let cfg_11r = format!(
+        "{}\nconfig wifi-iface 'zmesh_extra_keep'\n\toption device 'lowradio'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'KeepMeta'\n\toption key '12345678'\n\toption encryption 'sae'\n\toption ieee80211r '1'\n\toption mobility_domain '5a4d'\n\toption zmesh_orig_ssid 'OrigSSID'\n\toption disabled '1'\n",
+        base_cfg
+            .replace(
+                "option ieee80211r '0'",
+                "option ieee80211r '1'\n option mobility_domain '5a4d'\n option ft_over_ds '0'\n list r0kh 'ff:ff:ff:ff:ff:ff,*,0011'\n option ieee80211v '1'\n option zmesh_managed '1'",
+            )
+            .replace("option bss_transition '1'\n", "")
+    );
+    let roam_orig = "config zte_roam 'global'\n\toption ieee80211r '1'\n\toption ieee80211v '1'\n";
+    let zmesh_orig = "config zmesh 'global'\n\toption roam_11r '1'\n\toption mlo_enable '0'\n";
+    let ztemesh_orig = "config zte_mesh 'global'\n\toption ieee80211r '1'\n";
+
+    fx.write("etc/config/wireless", &cfg_11r, false);
+    fx.write("etc/config/zte_roam", roam_orig, false);
+    fx.write("etc/config/zmesh", zmesh_orig, false);
+    fx.write("etc/config/zte_mesh", ztemesh_orig, false);
+
+    // 1. Without disable_80211r: rejected with ZERO byte changes across ALL 4 UCI files.
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_roam")).unwrap(), roam_orig);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap(), zmesh_orig);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_mesh")).unwrap(), ztemesh_orig);
+
+    let opts = ApplyOptions {
+        disable_80211r: true,
+        ..ApplyOptions::default()
+    };
+
+    // 2. Failed reload WITH disable_80211r: rolls back wireless AND all 3 side configs byte-for-byte.
+    fx.write("fail", "", false);
+    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts), 0);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_roam")).unwrap(), roam_orig);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap(), zmesh_orig);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_mesh")).unwrap(), ztemesh_orig);
+
+    // 3. Confirmed enable succeeds, migrates ieee80211v -> bss_transition, cleans FT & side configs,
+    //    preserves zmesh_orig_* metadata on other APs, and syncs mlo_enable=1.
+    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts), 0);
+    let err = read_op_field(&fx, "op_result");
+    assert_eq!(err.trim(), "", "confirmed 11r enable failed: {err}");
+    let mlo_doc = UciDoc::load_file(&fx.path("etc/config/wireless")).unwrap();
+    let mlo = mlo_doc.section_by_name("zte_wifi7_mlo").unwrap();
+    assert_eq!(mlo.get_option("ieee80211r"), Some("0"));
+    assert_eq!(mlo.get_option("bss_transition"), Some("1"));
+    assert!(mlo.get_entry("ieee80211v").is_none());
+    assert!(mlo.get_entry("mobility_domain").is_none());
+    assert!(mlo.get_entry("r0kh").is_none());
+    assert!(mlo.get_entry("zmesh_managed").is_none());
+    let extra = mlo_doc.section_by_name("zmesh_extra_keep").unwrap();
+    assert_eq!(extra.get_option("ieee80211r"), Some("0"));
+    assert!(extra.get_entry("mobility_domain").is_none());
+    assert_eq!(extra.get_option("zmesh_orig_ssid"), Some("OrigSSID"));
+    let roam = fs::read_to_string(fx.path("etc/config/zte_roam")).unwrap();
+    assert!(roam.contains("option ieee80211r '0'") && !roam.contains("ieee80211v"));
+    let zmesh = fs::read_to_string(fx.path("etc/config/zmesh")).unwrap();
+    assert!(zmesh.contains("option roam_11r '0'") && zmesh.contains("option mlo_enable '1'"));
+    assert!(fs::read_to_string(fx.path("etc/config/zte_mesh")).unwrap().contains("option ieee80211r '0'"));
+}
+
+#[test]
+fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
+    use zte_sqm_helpers::wifi7::parsers::ApplyOptions;
+    use zte_sqm_helpers::wifi7::run_with_options;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-mixed-", false);
+    let seed = "02:00:00:00:00:5a";
+    let cfg = format!(
+        "config wifi-device 'radio0'\n\
+         \toption type 'mac80211'\n\
+         \toption path 'test/phy'\n\
+         \toption band '2g'\n\
+         \toption radio '0'\n\
+         \toption htmode 'EHT40'\n\
+         \toption channel '6'\n\n\
+         config wifi-device 'radio1'\n\
+         \toption type 'mac80211'\n\
+         \toption path 'test/phy'\n\
+         \toption band '5g'\n\
+         \toption radio '1'\n\
+         \toption htmode 'EHT160'\n\
+         \toption channel 'auto'\n\n\
+         config wifi-iface 'zmesh_ap_radio0'\n\
+         \toption device 'radio0'\n\
+         \toption mode 'ap'\n\
+         \toption network 'lan'\n\
+         \toption ssid 'Home2G'\n\
+         \toption key 'pass2g1234'\n\
+         \toption encryption 'psk2'\n\
+         \toption hidden 'false'\n\
+         \toption disabled '0'\n\n\
+         config wifi-iface 'zmesh_ap_radio1'\n\
+         \toption device 'radio1'\n\
+         \toption mode 'ap'\n\
+         \toption network 'lan'\n\
+         \toption macaddr '{seed}'\n\
+         \toption ssid 'Home5G'\n\
+         \toption key 'pass5g5678'\n\
+         \toption encryption 'psk2+ccmp'\n\
+         \toption hidden '0'\n\
+         \toption disabled '0'\n\n\
+         config wifi-iface 'zmesh_guest_radio0'\n\
+         \toption device 'radio0'\n\
+         \toption mode 'ap'\n\
+         \toption network 'lan'\n\
+         \toption ssid 'Guest2G'\n\
+         \toption key 'guestpass99'\n\
+         \toption encryption 'psk2'\n\
+         \toption isolate '1'\n\
+         \toption disabled '0'\n"
+    );
+    fx.write("etc/config/wireless", &cfg, false);
+    let root_s = fx.root.display().to_string();
+    fx.write(
+        "iw",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if [ \"$#\" = 1 ] && [ \"$1\" = dev ]; then\n\
+               if [ -e \"$R/live\" ]; then\n\
+                 echo 'Interface phy0-ap0\n type AP\n channel 6 (2437 MHz)'\n\
+               else\n\
+                 echo 'Interface phy0-ap0\n type AP\n channel 6 (2437 MHz)\nInterface phy0-ap1\n type AP\n channel 6 (2437 MHz)\nInterface phy1-ap0\n type AP\n channel 36 (5180 MHz)'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             [ \"$*\" = \"dev zte-mld0 info\" ] && [ -e \"$R/live\" ] || exit 1\n\
+             echo 'Interface zte-mld0\n type AP\n MLD with links:\n  - link ID  0\n    channel 6 (2437 MHz)\n  - link ID  1\n    channel 36 (5180 MHz)'\n"
+        ),
+        true,
+    );
+    fx.write(
+        "wifi",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if grep -q 'zte_wifi7_mlo' \"$R/etc/config/wireless\"; then touch \"$R/live\"; else rm -f \"$R/live\"; fi\n\
+             exit 0\n"
+        ),
+        true,
+    );
+    fx.write(
+        "hostapd_cli",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if [ \"$1 $2 $3 $5\" = \"-i zte-mld0 -l status\" ]; then echo state=ENABLED; exit 0; fi\n\
+             case \"$2\" in\n\
+               phy0-ap0)\n\
+                 if [ -e \"$R/live\" ]; then s=Guest2G; else s=Home2G; fi\n\
+                 echo 'state=ENABLED'; echo 'freq=2437'; echo 'bss[0]=phy0-ap0'; echo \"ssid[0]=$s\" ;;\n\
+               phy0-ap1)\n\
+                 echo 'state=ENABLED'; echo 'freq=2437'; echo 'bss[0]=phy0-ap1'; echo 'ssid[0]=Guest2G' ;;\n\
+               phy1-ap0)\n\
+                 echo 'state=ENABLED'; echo 'freq=5180'; echo 'bss[0]=phy1-ap0'; echo 'bssid[0]={seed}'; echo 'ssid[0]=Home5G' ;;\n\
+               *) exit 1 ;;\n\
+             esac\n"
+        ),
+        true,
+    );
+    fx.write("ubus", "#!/bin/sh\necho '\"mld_set\": {}'\n", true);
+    fx.write("sync", "#!/bin/sh\nexit 0\n", true);
+    fx.write("sleep", "#!/bin/sh\nexit 0\n", true);
+
+    // 1. Default options expose confirmable conflicts (can_enable=true, supported=false);
+    //    unconfirmed set-mlo 1 is still refused without touching wireless.
+    let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
+    ctx.prepare();
+    assert!(ctx.state.can_enable);
+    assert!(!ctx.state.supported);
+    assert_eq!(
+        ctx.state.required_confirmations,
+        vec!["select_source_band", "upgrade_wpa3"]
+    );
+    assert_eq!(ctx.state.primary_2g, "zmesh_ap_radio0");
+    assert_eq!(ctx.state.primary_5g, "zmesh_ap_radio1");
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg);
+
+    // 2. source_band="5g" alone still requires upgrade_wpa3 confirmation.
+    let opts_no_wpa3 = ApplyOptions {
+        source_band: "5g".to_string(),
+        upgrade_wpa3: false,
+        ..ApplyOptions::default()
+    };
+    ctx.prepare_with_options(&opts_no_wpa3);
+    assert!(ctx.state.can_enable);
+    assert!(!ctx.state.supported);
+    assert_eq!(ctx.state.required_confirmations, vec!["upgrade_wpa3"]);
+    assert!(ctx.state.reason.contains("WPA3"), "{}", ctx.state.reason);
+
+    // 3. source_band="5g" + upgrade_wpa3=true enables MLO, pins CN EHT160 ch=36 + background_radar=0,
+    //    normalizes hidden false==0, AND preserves Guest2G untouched (even as netifd renames phy0-ap1 -> phy0-ap0!).
+    let opts_ok = ApplyOptions {
+        source_band: "5g".to_string(),
+        upgrade_wpa3: true,
+        ..ApplyOptions::default()
+    };
+    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts_ok), 0);
+    let err = read_op_field(&fx, "op_result");
+    assert_eq!(err.trim(), "", "mixed enable failed: {err}");
+    let doc = UciDoc::load_file(&fx.path("etc/config/wireless")).unwrap();
+    let mlo = doc.section_by_name("zte_wifi7_mlo").unwrap();
+    assert_eq!(mlo.get_option("ssid"), Some("Home5G"));
+    assert_eq!(mlo.get_option("key"), Some("pass5g5678"));
+    assert_eq!(mlo.get_option("encryption"), Some("sae"));
+    assert_eq!(mlo.get_option("ieee80211w"), Some("2"));
+    assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
+    assert_eq!(doc.section_by_name("radio1").unwrap().get_option("background_radar"), Some("0"));
+    let guest = doc.section_by_name("zmesh_guest_radio0").unwrap();
+    assert_eq!(guest.get_option("ssid"), Some("Guest2G"));
+    assert_eq!(guest.get_option("key"), Some("guestpass99"));
+
+    // 3b. 2B #4: After merging 5G over different 2.4G credentials, status MUST report
+    //     credentials_changed=true, snapshot_available=true, restore_mode="split" even when
+    //     only channel changed (so default keep_current_creds=true never silently reverts 2.4G).
+    let mlo_saved = fs::read_to_string(fx.path("etc/config/wireless")).unwrap();
+    let ch_only = mlo_saved.replace("option channel '36'", "option channel '44'");
+    fx.write("etc/config/wireless", &ch_only, false);
+    ctx.prepare();
+    assert!(ctx.state.snapshot_available);
+    assert!(ctx.state.credentials_changed);
+    assert_eq!(ctx.state.restore_mode, "split");
+
+    let ssid_edited = ch_only.replace("option ssid 'Home5G'", "option ssid 'Edited5G'");
+    fx.write("etc/config/wireless", &ssid_edited, false);
+    ctx.prepare();
+    assert!(ctx.state.snapshot_available);
+    assert!(ctx.state.credentials_changed);
+    assert_eq!(ctx.state.restore_mode, "split");
+
+    fx.write("etc/config/wireless", &mlo_saved, false);
+
+    // 4. Explicit keep_current_creds=false restores exact original bytes including Guest2G.
+    assert_eq!(
+        run_with_options(
+            &svec(&["set-mlo", "0"]),
+            ApplyMode::Sync,
+            &ApplyOptions {
+                keep_current_creds: false,
+                ..ApplyOptions::default()
+            }
+        ),
+        0
+    );
+    let err_off = read_op_field(&fx, "op_result");
+    assert_eq!(err_off.trim(), "", "mixed disable failed: {err_off}");
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg);
+
+    // 5. Rollback on failed reload preserves Guest2G too!
+    fx.write(
+        "wifi",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if [ -e \"$R/fail\" ]; then rm \"$R/fail\"; exit 1; fi\n\
+             if grep -q 'zte_wifi7_mlo' \"$R/etc/config/wireless\"; then touch \"$R/live\"; else rm -f \"$R/live\"; fi\n\
+             exit 0\n"
+        ),
+        true,
+    );
+    fx.write("fail", "", false);
+    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts_ok), 0);
+    let rb_err = read_op_field(&fx, "op_result");
+    assert!(rb_err.contains("已恢复原配置"), "unexpected rollback msg: {rb_err}");
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg);
+
+    // 6. Conflicting original section name on restore allocates a conflict-free name without deleting occupier,
+    //    AND extra file causing remove_dir failure quarantines backup and still reports disable success with warning!
+    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts_ok), 0);
+    let cur_mlo = fs::read_to_string(fx.path("etc/config/wireless")).unwrap();
+    let with_occupier = format!(
+        "{cur_mlo}\nconfig wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'sta'\n\toption ssid 'Occupier'\n"
+    );
+    fx.write("etc/config/wireless", &with_occupier, false);
+    fx.write("etc/config/.zte-wifi7-original/extra_leftover", "keep", false);
+    assert_eq!(
+        run_with_options(
+            &svec(&["set-mlo", "0"]),
+            ApplyMode::Sync,
+            &ApplyOptions {
+                keep_current_creds: false,
+                ..ApplyOptions::default()
+            }
+        ),
+        0
+    );
+    let occ_res = read_op_field(&fx, "op_result");
+    assert_eq!(occ_res.trim(), "", "disable with occupier + leftover failed: {occ_res}");
+    let warn_txt = read_op_field(&fx, "warning");
+    assert!(warn_txt.contains("隔离") || warn_txt.contains("快照"), "expected warning: {warn_txt}");
+    assert!(!fx.path("etc/config/.zte-wifi7-original").exists());
+    let final_doc = UciDoc::load_file(&fx.path("etc/config/wireless")).unwrap();
+    assert_eq!(
+        final_doc.section_by_name("zmesh_ap_radio0").unwrap().get_option("ssid"),
+        Some("Occupier")
+    );
+    assert_eq!(
+        final_doc.section_by_name("zmesh_ap_radio0_mlo_split").unwrap().get_option("ssid"),
+        Some("Home2G")
+    );
+    assert!(final_doc.section_by_name("zmesh_guest_radio0").is_some());
+}
+
+#[test]
+fn test_wifi7_fork_mode_process_level() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::Duration;
+    use zte_sys::libc_ffi::{close, flock, open, LOCK_EX, LOCK_NB, LOCK_UN, O_RDONLY};
+
+    // Subprocess branch invoked by the outer test below (runs in a clean single-threaded process).
+    if env::var("ZTE_WIFI7_FORK_SUBPROC").ok().as_deref() == Some("1") {
+        let arg = env::var("ZTE_WIFI7_FORK_ARG").unwrap_or_else(|_| "1".to_string());
+        let rc = run_with_mode(&svec(&["set-mlo", &arg]), ApplyMode::Fork);
+        assert_eq!(rc, 0);
+        return;
+    }
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-fork-", false);
+    let (base_cfg, _seed, _macs) = setup_wifi7_fixture(&fx);
+    fx.write(
+        "etc/config/zmesh",
+        "config zmesh 'global'\n\toption enabled '1'\n\toption mlo_enable '0'\n",
+        false,
+    );
+    let exe = env::current_exe().expect("current_exe");
+
+    // 1. Rejection in Fork mode returns ok:false synchronously with zero UCI modifications.
+    let cfg_11r = base_cfg.replace("option ieee80211r '0'", "option ieee80211r '1'");
+    fx.write("etc/config/wireless", &cfg_11r, false);
+    let out_rej = Command::new(&exe)
+        .args(["--exact", "test_wifi7_fork_mode_process_level"])
+        .env("ZTE_WIFI7_FORK_SUBPROC", "1")
+        .env("ZTE_WIFI7_FORK_ARG", "1")
+        .env("ZTE_SYSROOT", &fx.root)
+        .env("PATH", env::var("PATH").unwrap())
+        .env("ZTE_WIFI7_POLL_MS", "0")
+        .stdout(Stdio::piped())
+        .output()
+        .expect("spawn rej");
+    assert!(out_rej.status.success());
+    let rej_stdout = String::from_utf8_lossy(&out_rej.stdout);
+    let rej_json = rej_stdout
+        .lines()
+        .find(|l| l.starts_with("{\"ok\":"))
+        .expect(&format!("missing JSON in {rej_stdout}"));
+    assert!(rej_json.contains("\"ok\":false"), "{rej_json}");
+    assert!(rej_json.contains("802.11r"), "{rej_json}");
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
+
+    // 2. Accepted enable in Fork mode: parent returns pending:true + operation_id immediately,
+    //    detached child holds flock and completes enable + zmesh.global.mlo_enable='1'.
+    fx.write("etc/config/wireless", &base_cfg, false);
+    let out_ok = Command::new(&exe)
+        .args(["--exact", "test_wifi7_fork_mode_process_level"])
+        .env("ZTE_WIFI7_FORK_SUBPROC", "1")
+        .env("ZTE_WIFI7_FORK_ARG", "1")
+        .env("ZTE_SYSROOT", &fx.root)
+        .env("PATH", env::var("PATH").unwrap())
+        .env("ZTE_WIFI7_POLL_MS", "0")
+        .stdout(Stdio::piped())
+        .output()
+        .expect("spawn fork enable");
+    assert!(out_ok.status.success());
+    let ok_stdout = String::from_utf8_lossy(&out_ok.stdout);
+    let ok_json = ok_stdout
+        .lines()
+        .find(|l| l.starts_with("{\"ok\":"))
+        .expect(&format!("missing JSON in {ok_stdout}"));
+    assert!(ok_json.contains("\"ok\":true"), "{ok_json}");
+    assert!(ok_json.contains("\"pending\":true"), "{ok_json}");
+    assert!(ok_json.contains("\"operation_id\":\""), "{ok_json}");
+    assert!(!ok_json.contains("\"op_deadline_sec\":0,"), "{ok_json}");
+    let op_id_start = ok_json.find("\"operation_id\":\"").unwrap() + "\"operation_id\":\"".len();
+    let op_id_end = ok_json[op_id_start..].find('"').unwrap() + op_id_start;
+    let op_id = &ok_json[op_id_start..op_id_end];
+    assert!(!op_id.is_empty());
+
+    // Wait for detached child to release flock (max 5s).
+    let lock_path = fx.path("var/run/zte-wifi7/lock");
+    let c_lock = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unlocked = false;
+    while Instant::now() < deadline {
+        let fd = unsafe { open(c_lock.as_ptr(), O_RDONLY, 0) };
+        if fd >= 0 {
+            if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == 0 {
+                unsafe {
+                    let _ = flock(fd, LOCK_UN);
+                    close(fd);
+                }
+                unlocked = true;
+                break;
+            }
+            unsafe { close(fd) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(unlocked, "fork worker never released lock");
+    let res = read_op_field(&fx, "op_result");
+    assert_eq!(res.trim(), "", "fork worker failed: {res}");
+    assert_eq!(read_op_field(&fx, "op_phase"), "succeeded");
+    assert_eq!(read_op_field(&fx, "op_target"), "enable");
+    assert_eq!(read_op_field(&fx, "op_deadline_sec"), "0");
+    assert!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap().contains("zte_wifi7_mlo"));
+    assert!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap().contains("option mlo_enable '1'"));
+    let st = zte_sqm_helpers::wifi7::status_json();
+    assert!(st.contains(&format!("\"operation_id\":\"{op_id}\"")), "{st}");
+    assert!(st.contains("\"op_phase\":\"succeeded\""), "{st}");
+    assert!(st.contains("\"op_target\":\"enable\""), "{st}");
+    assert!(st.contains("\"op_deadline_sec\":0,"), "{st}");
+    assert!(st.contains("\"pending\":false"), "{st}");
+    assert!(st.contains("\"can_disable\":true"), "{st}");
+    assert!(st.contains("\"active\":true"), "{st}");
+
+    // 2b. Normal disable in Fork mode: new operation_id, op_target="disable", completes cleanly.
+    let out_off = Command::new(&exe)
+        .args(["--exact", "test_wifi7_fork_mode_process_level"])
+        .env("ZTE_WIFI7_FORK_SUBPROC", "1")
+        .env("ZTE_WIFI7_FORK_ARG", "0")
+        .env("ZTE_SYSROOT", &fx.root)
+        .env("PATH", env::var("PATH").unwrap())
+        .env("ZTE_WIFI7_POLL_MS", "0")
+        .stdout(Stdio::piped())
+        .output()
+        .expect("spawn fork disable");
+    assert!(out_off.status.success());
+    let off_stdout = String::from_utf8_lossy(&out_off.stdout);
+    let off_json = off_stdout
+        .lines()
+        .find(|l| l.starts_with("{\"ok\":"))
+        .expect(&format!("missing JSON in {off_stdout}"));
+    assert!(off_json.contains("\"ok\":true"), "{off_json}");
+    assert!(off_json.contains("\"op_target\":\"disable\""), "{off_json}");
+    assert!(off_json.contains("\"op_phase\":\"pending\""), "{off_json}");
+    let off_s = off_json.find("\"operation_id\":\"").unwrap() + "\"operation_id\":\"".len();
+    let off_e = off_json[off_s..].find('"').unwrap() + off_s;
+    let op_id_off = &off_json[off_s..off_e];
+    assert_ne!(op_id_off, op_id);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut off_done = false;
+    while Instant::now() < deadline {
+        let fd = unsafe { open(c_lock.as_ptr(), O_RDONLY, 0) };
+        if fd >= 0 {
+            if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == 0 {
+                unsafe {
+                    let _ = flock(fd, LOCK_UN);
+                    close(fd);
+                }
+                off_done = true;
+                break;
+            }
+            unsafe { close(fd) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(off_done, "fork disable worker never released lock");
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), base_cfg);
+    assert!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap().contains("option mlo_enable '0'"));
+    let st_off = zte_sqm_helpers::wifi7::status_json();
+    assert!(st_off.contains(&format!("\"operation_id\":\"{op_id_off}\"")), "{st_off}");
+    assert!(st_off.contains("\"op_phase\":\"succeeded\""), "{st_off}");
+    assert!(st_off.contains("\"op_target\":\"disable\""), "{st_off}");
+
+    // 2c. Crashed/interrupted pending op.state while lock is free auto-heals to failed,
+    //     and starting a new op cleanly clears old error under a distinct operation_id.
+    fx.write(
+        "var/run/zte-wifi7/op.state",
+        "operation_id=stale-crash-1\nop_target=enable\nop_phase=pending\nop_result=\nwarning=\n",
+        false,
+    );
+    let healed_st = zte_sqm_helpers::wifi7::status_json();
+    assert!(healed_st.contains("\"op_phase\":\"failed\""), "{healed_st}");
+    assert!(healed_st.contains("上次切换任务意外中断"), "{healed_st}");
+    assert!(healed_st.contains("\"last_error\":\"上次切换任务意外中断"), "{healed_st}");
+    assert_eq!(read_op_field(&fx, "op_phase"), "failed");
+
+    let out_fresh = Command::new(&exe)
+        .args(["--exact", "test_wifi7_fork_mode_process_level"])
+        .env("ZTE_WIFI7_FORK_SUBPROC", "1")
+        .env("ZTE_WIFI7_FORK_ARG", "1")
+        .env("ZTE_SYSROOT", &fx.root)
+        .env("PATH", env::var("PATH").unwrap())
+        .env("ZTE_WIFI7_POLL_MS", "0")
+        .stdout(Stdio::piped())
+        .output()
+        .expect("spawn fork after crash");
+    let fresh_stdout = String::from_utf8_lossy(&out_fresh.stdout);
+    let fresh_json = fresh_stdout
+        .lines()
+        .find(|l| l.starts_with("{\"ok\":"))
+        .expect(&format!("missing JSON in {fresh_stdout}"));
+    assert!(!fresh_json.contains("stale-crash-1"), "{fresh_json}");
+    assert!(fresh_json.contains("\"op_phase\":\"pending\""), "{fresh_json}");
+    assert!(fresh_json.contains("\"last_error\":\"\""), "{fresh_json}");
+    assert!(fresh_json.contains("\"op_result\":\"\""), "{fresh_json}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let fd = unsafe { open(c_lock.as_ptr(), O_RDONLY, 0) };
+        if fd >= 0 && unsafe { flock(fd, LOCK_EX | LOCK_NB) } == 0 {
+            unsafe {
+                let _ = flock(fd, LOCK_UN);
+                close(fd);
+            }
+            break;
+        }
+        if fd >= 0 {
+            unsafe { close(fd) };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. Read-only status_json() must NOT block when lock is held exclusively.
+    let held_fd = unsafe { open(c_lock.as_ptr(), O_RDONLY, 0) };
+    assert!(held_fd >= 0);
+    assert_eq!(unsafe { flock(held_fd, LOCK_EX | LOCK_NB) }, 0);
+    let t0 = Instant::now();
+    let busy_st = zte_sqm_helpers::wifi7::status_json();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(busy_st.contains("\"pending\":true"), "{busy_st}");
+    unsafe {
+        let _ = flock(held_fd, LOCK_UN);
+        close(held_fd);
+    }
+}
+
+#[test]
+fn test_wifi7_audit2_regressions() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-wifi7-audit2-", false);
+    let (base_cfg, _seed, _macs) = setup_wifi7_fixture(&fx);
+    let cfg_path = fx.path("etc/config/wireless");
+    let backup_dir = fx.path("etc/config/.zte-wifi7-original");
+
+    // 1. P1-10: Anonymous primary wifi-iface sections output canonical @wifi-iface[N] refs.
+    let anon_st = zte_sqm_helpers::wifi7::status_json();
+    assert!(anon_st.contains("\"primary_2g\":\"@wifi-iface[0]\""), "{anon_st}");
+    assert!(anon_st.contains("\"primary_5g\":\"@wifi-iface[1]\""), "{anon_st}");
+
+    // 2. P0-01: Same SSID + different password still yields select_source_band with can_enable=true.
+    let diff_key_cfg = base_cfg.replacen(
+        "option key 'fixture'\\''$home\\test!#&'",
+        "option key 'different_key_9'",
+        1,
+    );
+    fx.write("etc/config/wireless", &diff_key_cfg, false);
+    let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
+    ctx.prepare();
+    assert!(ctx.state.can_enable);
+    assert!(!ctx.state.supported);
+    assert_eq!(ctx.state.required_confirmations, vec!["select_source_band"]);
+
+    // 3. P1-05: Deleting or tampering merged_creds invalidates snapshot -> snapshot_available=false, split mode.
+    fx.write("etc/config/wireless", &base_cfg, false);
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+    assert!(backup_dir.join("merged_creds").is_file());
+    fs::write(backup_dir.join("merged_creds"), "badhash\n").unwrap();
+    ctx.prepare();
+    assert!(!ctx.state.snapshot_available);
+    assert_eq!(ctx.state.restore_mode, "split");
+
+    // 4. P1-06: Disabled radio blocks split; enabled radios with disabled='1' on MLD still split as disabled='0'.
+    let mlo_cfg = fs::read_to_string(&cfg_path).unwrap();
+    let mlo_disabled_radio = mlo_cfg.replace("option band '5g'", "option band '5g'\n\toption disabled '1'");
+    fx.write("etc/config/wireless", &mlo_disabled_radio, false);
+    ctx.prepare();
+    assert!(!ctx.state.can_disable);
+
+    let mlo_disabled_ap = mlo_cfg.replace("option disabled '0'", "option disabled '1'");
+    fx.write("etc/config/wireless", &mlo_disabled_ap, false);
+    ctx.prepare();
+    assert!(ctx.state.can_disable);
+    assert_eq!(ctx.state.restore_mode, "split");
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
+    let split_doc = UciDoc::load_file(&cfg_path).unwrap();
+    assert_eq!(split_doc.sections_by_type("wifi-iface").count(), 2);
+    for ap in split_doc.sections_by_type("wifi-iface") {
+        assert_eq!(ap.get_option("disabled"), Some("0"));
+    }
+    let _ = fs::remove_dir_all(&backup_dir);
+
+    // 5. P1-06: Legacy removal must NOT fake-pass when `iw dev` returns empty output.
+    let legacy_cfg = format!(
+        "{base_cfg}\nconfig wifi-iface 'zte_wifi7_mlo'\n option ifname 'zte-mld0'\n \
+         option zte_owner 'zte-wifi7-v1'\n option mode 'ap'\n option mlo '1'\n option ssid 'legacy'\n"
+    );
+    fx.write("etc/config/wireless", &legacy_cfg, false);
+    fx.write("iw", "#!/bin/sh\nexit 1\n", true);
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
+    let legacy_err = read_op_field(&fx, "op_result");
+    assert!(!legacy_err.trim().is_empty(), "empty iw dev must not fake-pass legacy disable");
+    assert!(legacy_err.contains("iw 异常"), "{legacy_err}");
+
+    // 6. Simple pending compensation: after releasing the lock, consume zmesh-sync.pending
+    //    and invoke /usr/libexec/zmesh/sync-local-wifi once with the recorded action.
+    let (_b2, _s2, _m2) = setup_wifi7_fixture(&fx);
+    let sync_log = fx.path("zmesh-sync.log");
+    let pending_file = fx.path("var/run/zte-wifi7/zmesh-sync.pending");
+    fx.write(
+        "usr/libexec/zmesh/sync-local-wifi",
+        &format!("#!/bin/sh\necho \"args=$*\" >> \"{}\"\nexit 0\n", sync_log.display()),
+        true,
+    );
+
+    fx.write("var/run/zte-wifi7/zmesh-sync.pending", "restore\n", false);
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
+    assert!(!pending_file.exists());
+    assert_eq!(fs::read_to_string(&sync_log).unwrap().trim(), "args=--restore");
+
+    fx.write("var/run/zte-wifi7/zmesh-sync.pending", "sync\n", false);
+    fs::write(&sync_log, "").unwrap();
+    assert_eq!(run_with_mode(&svec(&["set-mlo", "0"]), ApplyMode::Sync), 0);
+    assert!(!pending_file.exists());
+    assert_eq!(fs::read_to_string(&sync_log).unwrap().trim(), "args=");
 }

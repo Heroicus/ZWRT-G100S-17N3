@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! System init.d services inventory, optional plugin `/proc` RSS accounting,
+//! and protected core/plugin start-stop-toggle guards.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use zte_sys::json::JsonWriter;
+
+use super::super::shared::{
+    find_live_uci_section_ref, is_live_openwrt_sysroot, read_ttyd_uci_enabled, run_uci_cmd,
+    uci_set,
+};
+use crate::domains_net::{
+    build_read_receipt, build_write_receipt, parse_uci_file, write_board_header,
+};
+use crate::http::HttpResponse;
+use crate::receipt::HwProgrammed;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
+
+const PROTECTED_CORE_SERVICES: [&str; 5] = [
+    "ferro-apid",
+    "uhttpd",
+    "dropbear",
+    "network",
+    "firewall",
+];
+
+/// Common optional (non-core) plugins exposed with live `/proc` running state,
+/// real `VmRSS` memory footprint, and atomic `on`/`off` UCI+init.d switch semantics.
+/// Multiple entries sharing one service name (e.g. `prplmesh`) sum their child daemon RSS.
+const OPTIONAL_PLUGIN_PROCS: [(&str, &str); 15] = [
+    ("ddnsto", "ddnstod"),
+    ("ttyd", "ttyd"),
+    ("swanctl", "charon"),
+    ("ksmbd", "ksmbd.mountd"),
+    ("miniupnpd", "miniupnpd"),
+    ("usteer", "usteerd"),
+    ("zte-fttrd", "zte-fttrd"),
+    ("zmeshd", "zmeshd"),
+    ("zmesh-agent", "zmesh-agent"),
+    ("prplmesh", "ieee1905_transport"),
+    ("prplmesh", "beerocks_controller"),
+    ("prplmesh", "beerocks_agent"),
+    ("sqm-npu", "sqm-npu-autorate"),
+    ("g100s-lowlat", "zte-lowlat"),
+    ("ddns", "dynamic_dns_updater"),
+];
+
+fn parse_proc_vm_rss_kb(status_text: &str) -> u64 {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(tok) = rest.split_ascii_whitespace().next() {
+                if let Ok(kb) = tok.parse::<u64>() {
+                    return kb;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn proc_is_zombie(status_text: &str) -> bool {
+    status_text.lines().any(|l| {
+        l.starts_with("State:") && l["State:".len()..].trim_start().starts_with('Z')
+    })
+}
+
+fn proc_matches_optional_plugin(comm: &str, cmdline_bytes: &[u8], proc_name: &str) -> bool {
+    if comm == proc_name {
+        return true;
+    }
+    // Linux `/proc/<pid>/comm` truncates at 15 chars (`TASK_COMM_LEN - 1`), e.g.
+    // `sqm-npu-autorate` -> `sqm-npu-autorat`, `dynamic_dns_updater` -> `dynamic_dns_upd`.
+    if proc_name.len() > 15 && comm == &proc_name[..15] {
+        return true;
+    }
+    if !cmdline_bytes.is_empty() {
+        let mut args = cmdline_bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
+        if let Some(arg0) = args.next() {
+            let s0 = String::from_utf8_lossy(arg0);
+            let base0 = s0.rsplit('/').next().unwrap_or(s0.as_ref());
+            if base0 == proc_name || base0.strip_suffix(".sh") == Some(proc_name) {
+                return true;
+            }
+            // Shell-wrapped scripts (e.g. `/bin/sh /usr/lib/ddns/dynamic_dns_updater.sh ...`)
+            if matches!(base0, "sh" | "ash" | "busybox") {
+                for arg in args.take(3) {
+                    let sa = String::from_utf8_lossy(arg);
+                    let base = sa.rsplit('/').next().unwrap_or(sa.as_ref());
+                    if base == proc_name || base.strip_suffix(".sh") == Some(proc_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Single-pass `/proc` scan collecting `(running, total_rss_kb)` for all optional plugins.
+fn scan_optional_plugin_procs(sysroot: Option<&Path>) -> BTreeMap<&'static str, (bool, u64)> {
+    let mut stats: BTreeMap<&'static str, (bool, u64)> = OPTIONAL_PLUGIN_PROCS
+        .iter()
+        .map(|&(svc, _)| (svc, (false, 0u64)))
+        .collect();
+    let proc_dir = resolve_in_sysroot(sysroot, "/proc");
+    let Ok(entries) = fs::read_dir(&proc_dir) else {
+        return stats;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = ent.path();
+        let comm_raw = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let comm = comm_raw.trim();
+        let cmdline = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
+
+        let mut matched_svc: Option<&'static str> = None;
+        for &(svc, proc_name) in &OPTIONAL_PLUGIN_PROCS {
+            if proc_matches_optional_plugin(comm, &cmdline, proc_name) {
+                matched_svc = Some(svc);
+                break;
+            }
+        }
+        let Some(svc) = matched_svc else {
+            continue;
+        };
+        let status = fs::read_to_string(pid_dir.join("status")).unwrap_or_default();
+        if proc_is_zombie(&status) {
+            continue;
+        }
+        let rss_kb = parse_proc_vm_rss_kb(&status);
+        if let Some(slot) = stats.get_mut(svc) {
+            slot.0 = true;
+            slot.1 = slot.1.saturating_add(rss_kb);
+        }
+    }
+    stats
+}
+
+fn read_uci_opt_bool(
+    sysroot: Option<&Path>,
+    uci_path: &str,
+    stype: &str,
+    key: &str,
+) -> Option<bool> {
+    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, uci_path));
+    let sec = uci.iter().find(|s| s.stype == stype)?;
+    sec.opt(key).map(|_| sec.opt_bool(key, false))
+}
+
+fn ddnsto_has_configured_token(sysroot: Option<&Path>) -> bool {
+    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/ddnsto"));
+    uci.iter()
+        .filter(|s| s.stype == "ddnsto")
+        .any(|s| s.opt("token").map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
+fn merge_cmd_output(out: String, err: String) -> String {
+    if err.trim().is_empty() {
+        out
+    } else if out.trim().is_empty() {
+        err
+    } else {
+        format!("{}\n{}", out.trim_end(), err.trim_end())
+    }
+}
+
+fn sync_optional_plugin_uci_live(name: &str, turn_on: bool) {
+    let val = if turn_on { "1" } else { "0" };
+    match name {
+        "ddnsto" => {
+            if Path::new("/etc/config/ddnsto").exists() {
+                let sec = find_live_uci_section_ref("ddnsto", "ddnsto", |_| true)
+                    .unwrap_or_else(|| "ddnsto.@ddnsto[0]".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "ddnsto"]);
+            }
+        }
+        "ttyd" => {
+            if Path::new("/etc/config/ttyd").exists() {
+                let sec = find_live_uci_section_ref("ttyd", "ttyd", |_| true)
+                    .unwrap_or_else(|| "ttyd.@ttyd[0]".to_string());
+                let _ = uci_set(&format!("{sec}.enable"), val);
+                let _ = run_uci_cmd(&["commit", "ttyd"]);
+            }
+        }
+        "miniupnpd" => {
+            if Path::new("/etc/config/upnpd").exists() {
+                let sec = find_live_uci_section_ref("upnpd", "upnpd", |_| true)
+                    .unwrap_or_else(|| "upnpd.config".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "upnpd"]);
+            }
+        }
+        "zte-fttrd" => {
+            if Path::new("/etc/config/zte_fttr").exists() {
+                let sec = find_live_uci_section_ref("zte_fttr", "fttr", |_| true)
+                    .unwrap_or_else(|| "zte_fttr.global".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "zte_fttr"]);
+            }
+        }
+        "sqm-npu" => {
+            if Path::new("/etc/config/sqm-npu").exists() {
+                let sec = find_live_uci_section_ref("sqm-npu", "wan", |_| true)
+                    .unwrap_or_else(|| "sqm-npu.wan".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "sqm-npu"]);
+            }
+        }
+        "ksmbd" => {
+            if Path::new("/etc/config/ksmbd").exists() {
+                let sec = find_live_uci_section_ref("ksmbd", "globals", |_| true)
+                    .unwrap_or_else(|| "ksmbd.@globals[0]".to_string());
+                let _ = uci_set(&format!("{sec}.enabled"), val);
+                let _ = run_uci_cmd(&["commit", "ksmbd"]);
+            }
+        }
+        "zmeshd" => {
+            if turn_on {
+                if Path::new("/etc/config/prplmesh").exists() {
+                    let _ = uci_set("prplmesh.config.enabled", "0");
+                    let _ = run_uci_cmd(&["commit", "prplmesh"]);
+                }
+                if Path::new("/etc/init.d/prplmesh").exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/prplmesh",
+                        &["stop"],
+                        5000,
+                    );
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/prplmesh",
+                        &["disable"],
+                        5000,
+                    );
+                }
+            }
+            if Path::new("/etc/config/zmesh").exists() {
+                let _ = uci_set("zmesh.global.enabled", val);
+                if turn_on {
+                    let _ = uci_set("zmesh.global.arch_mode", "zmesh_hybrid");
+                }
+                let _ = run_uci_cmd(&["commit", "zmesh"]);
+            }
+        }
+        "zmesh-agent" => {
+            if Path::new("/etc/config/zmesh").exists() {
+                let _ = uci_set("zmesh.global.agent_enabled", val);
+                let _ = run_uci_cmd(&["commit", "zmesh"]);
+            }
+        }
+        "prplmesh" => {
+            if turn_on {
+                if Path::new("/etc/init.d/zmeshd").exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zmeshd",
+                        &["stop"],
+                        5000,
+                    );
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zmeshd",
+                        &["disable"],
+                        5000,
+                    );
+                }
+                if Path::new("/etc/init.d/zmesh-agent").exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zmesh-agent",
+                        &["stop"],
+                        5000,
+                    );
+                }
+                if Path::new("/etc/config/zmesh").exists() {
+                    let _ = uci_set("zmesh.global.arch_mode", "prplmesh");
+                    let _ = run_uci_cmd(&["commit", "zmesh"]);
+                }
+            }
+            if Path::new("/etc/config/prplmesh").exists() {
+                let _ = uci_set("prplmesh.config.enabled", val);
+                if !turn_on {
+                    let _ = uci_set("prplmesh.config.auto_adopt_state", "disabled");
+                }
+                let _ = run_uci_cmd(&["commit", "prplmesh"]);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_optional_plugin_toggle_live(
+    name: &str,
+    turn_on: bool,
+    script_str: &str,
+) -> (i32, &'static str, String) {
+    // `swanctl`: delegate to `ipsec-gw-ctl` when present (on `off`, only invoke
+    // `ipsec-gw-ctl disable` when IPsec-GW is active so non-IPsec custom dnsmasq
+    // configs are never disturbed, then stop + disable `swanctl` unconditionally).
+    if name == "swanctl" && Path::new("/usr/sbin/ipsec-gw-ctl").exists() {
+        let ipsec_active = Path::new("/etc/ipsec-gw/enabled").exists()
+            || read_uci_opt_bool(None, "/etc/config/ipsec_gw", "ipsec_gw", "enabled")
+                .unwrap_or(false);
+        if turn_on {
+            let res =
+                match crate::live_hw::run_cmd_capture_timeout("/usr/sbin/ipsec-gw-ctl", &["enable"], 25_000) {
+                    Ok((code, out, err)) => {
+                        (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+                    }
+                    Err(e) => (-1, "failed", e),
+                };
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return res;
+        } else if ipsec_active {
+            let res =
+                match crate::live_hw::run_cmd_capture_timeout("/usr/sbin/ipsec-gw-ctl", &["disable"], 15_000) {
+                    Ok((code, out, err)) => {
+                        (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+                    }
+                    Err(e) => (-1, "failed", e),
+                };
+            let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 5000);
+            let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 5000);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return res;
+        }
+    }
+
+    sync_optional_plugin_uci_live(name, turn_on);
+
+    let res = if turn_on {
+        let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["enable"], 8000);
+        let start_verb = if matches!(name, "ddnsto" | "ksmbd" | "miniupnpd" | "zmeshd" | "prplmesh") {
+            "restart"
+        } else {
+            "start"
+        };
+        match crate::live_hw::run_cmd_capture_timeout(script_str, &[start_verb], 8000) {
+            Ok((code, out, err)) => {
+                (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+            }
+            Err(e) => (-1, "failed", e),
+        }
+    } else {
+        let stop_res = match crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 8000) {
+            Ok((code, out, err)) => {
+                (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+            }
+            Err(e) => (-1, "failed", e),
+        };
+        let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
+        stop_res
+    };
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    res
+}
+
+pub fn handle_system_services_get(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    let init_dir = resolve_in_sysroot(sysroot, "/etc/init.d");
+    let mut names = Vec::new();
+    if let Ok(rd) = fs::read_dir(&init_dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    let plugin_procs = scan_optional_plugin_procs(sysroot);
+    let receipt = build_read_receipt(
+        board,
+        init_dir.exists(),
+        HwProgrammed::NotApplicable,
+        "init.d service inventory with managed-core protection markers and optional plugin RSS",
+    );
+    let mut w = JsonWriter::with_capacity(2048);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.key_arr("services");
+    for name in &names {
+        let protected = PROTECTED_CORE_SERVICES.contains(&name.as_str());
+        let rc_enabled = crate::live_hw::check_init_enabled(sysroot, name);
+        let enabled = match name.as_str() {
+            "ttyd" => rc_enabled && read_ttyd_uci_enabled(sysroot).unwrap_or(false),
+            "ddnsto" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/ddnsto", "ddnsto", "enabled")
+                        .unwrap_or(true)
+            }
+            "miniupnpd" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/upnpd", "upnpd", "enabled")
+                        .unwrap_or(true)
+            }
+            "zte-fttrd" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/zte_fttr", "fttr", "enabled")
+                        .unwrap_or(true)
+            }
+            "sqm-npu" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/sqm-npu", "wan", "enabled")
+                        .unwrap_or(true)
+            }
+            "ksmbd" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/ksmbd", "globals", "enabled")
+                        .unwrap_or(true)
+            }
+            "zmeshd" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/zmesh", "zmesh", "enabled")
+                        .unwrap_or(false)
+            }
+            "zmesh-agent" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/zmesh", "zmesh", "agent_enabled")
+                        .unwrap_or(false)
+            }
+            "prplmesh" => {
+                rc_enabled
+                    && read_uci_opt_bool(sysroot, "/etc/config/prplmesh", "prplmesh", "enabled")
+                        .unwrap_or(false)
+            }
+            _ => rc_enabled,
+        };
+        w.begin_obj();
+        w.kv_str("name", name);
+        w.kv_bool("protected_core", protected);
+        w.kv_bool("enabled", enabled);
+        if let Some(&(running, rss_kb)) = plugin_procs.get(name.as_str()) {
+            w.kv_bool("running", running);
+            w.kv_u64("rss_kb", rss_kb);
+        }
+        w.end_obj();
+    }
+    w.end_arr();
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+pub fn handle_system_service_action(
+    name: &str,
+    action: &str,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    if !matches!(
+        action,
+        "start" | "stop" | "restart" | "reload" | "enable" | "disable" | "on" | "off"
+    ) {
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", "unsupported service action", request_id);
+    }
+    if name.contains('/') || name.contains("..") || name.is_empty() {
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid service name", request_id);
+    }
+    if PROTECTED_CORE_SERVICES.contains(&name) && matches!(action, "stop" | "disable" | "off") {
+        return HttpResponse::error_json_reason(
+            409,
+            "AUTHORITY_VIOLATION",
+            "refusing raw stop/disable/off on managed core control-plane service",
+            request_id,
+            "protected_core_service",
+        );
+    }
+    let script = resolve_in_sysroot(sysroot, &format!("/etc/init.d/{name}"));
+    if !script.exists() {
+        return HttpResponse::error_json(404, "NOT_FOUND", "init.d service not found", request_id);
+    }
+
+    if name == "ddnsto" && action == "on" && !ddnsto_has_configured_token(sysroot) {
+        return HttpResponse::error_json_reason(
+            400,
+            "VALIDATION_ERROR",
+            "请先在「安全与 VPN → DDNSTO」页面填写有效的 Token 后再开启服务",
+            request_id,
+            "ddnsto_token_missing",
+        );
+    }
+    if name == "zte-fttrd"
+        && action == "on"
+        && board.fttr_matrix.support_tier == zte_npu_ctl::fttr::FttrSupportTier::Unsupported
+    {
+        return HttpResponse::error_json_reason(
+            409,
+            "BOARD_CAPABILITY_UNSUPPORTED",
+            "当前主板硬件不支持 FTTR 从光猫控制",
+            request_id,
+            "fttr_unsupported_on_board",
+        );
+    }
+
+    let live = is_live_openwrt_sysroot(sysroot);
+    let (exit_code, status_str, output) = if live {
+        let script_str = script.to_string_lossy().to_string();
+        if matches!(action, "on" | "off") {
+            apply_optional_plugin_toggle_live(name, action == "on", &script_str)
+        } else {
+            if name == "ttyd" {
+                let ttyd_ref = find_live_uci_section_ref("ttyd", "ttyd", |_| true)
+                    .unwrap_or_else(|| "ttyd.@ttyd[0]".to_string());
+                if matches!(action, "start" | "restart" | "enable") {
+                    let _ = uci_set(&format!("{ttyd_ref}.enable"), "1");
+                    let _ = run_uci_cmd(&["commit", "ttyd"]);
+                } else if matches!(action, "stop" | "disable") {
+                    let _ = uci_set(&format!("{ttyd_ref}.enable"), "0");
+                    let _ = run_uci_cmd(&["commit", "ttyd"]);
+                }
+            }
+            match crate::live_hw::run_cmd_capture_timeout(&script_str, &[action], 8000) {
+                Ok((code, out, err)) => {
+                    (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+                }
+                Err(e) => (-1, "failed", e),
+            }
+        }
+    } else {
+        (0, "accepted", String::new())
+    };
+
+    let receipt = build_write_receipt(
+        board,
+        HwProgrammed::NotApplicable,
+        format!("service '{name}' action '{action}' {status_str} (exit={exit_code})"),
+    );
+    let mut w = JsonWriter::with_capacity(output.len() + 512);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_str("name", name);
+    w.kv_str("action", action);
+    w.kv_bool("accepted", exit_code == 0);
+    w.kv_bool("ok", exit_code == 0);
+    w.kv_i64("exit_code", exit_code as i64);
+    w.kv_str("status", status_str);
+    w.kv_bool("applied_live", live);
+    w.kv_str("output", &output);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}

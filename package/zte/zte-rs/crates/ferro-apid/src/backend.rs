@@ -53,6 +53,7 @@ use crate::auth::AuthConfig;
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
+use crate::infra::sys::is_live_openwrt_sysroot;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D,
 };
@@ -65,7 +66,7 @@ use crate::sse::SseBus;
 pub fn init_hw_slot_manager(sysroot: Option<&Path>) -> HwRateSlotManager {
     let uci_path = resolve_in_sysroot(sysroot, "/etc/config/sqm-npu");
     let doc = UciDoc::load_path(&uci_path).ok();
-    let hw_resp = if sysroot.is_none() && is_live_openwrt_router() {
+    let hw_resp = if is_live_openwrt_sysroot(sysroot) {
         let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
         resp.version = zte_sys::uapi_npu::ZTE_NPU_CTL_VERSION;
         LinuxNpuCtl::new().get_clients(&mut resp).ok().map(|()| resp)
@@ -216,7 +217,7 @@ pub(crate) fn apply_client_limits_json_readback(mgr: &mut HwRateSlotManager, jso
 }
 
 fn refresh_hw_readback_live(slots: &Mutex<HwRateSlotManager>) {
-    if !is_live_openwrt_router() {
+    if !is_live_openwrt_sysroot(None) {
         return;
     }
     let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
@@ -298,15 +299,8 @@ fn write_hw_slot_entry_json(w: &mut JsonWriter, e: &zte_sqm_ctl::hw_slots::HwRat
     w.end_obj();
 }
 
-fn is_live_openwrt_router() -> bool {
-    !cfg!(test)
-        && cfg!(target_os = "linux")
-        && Path::new("/etc/openwrt_release").exists()
-        && Path::new("/etc/config").is_dir()
-}
-
 fn is_live_zte_core() -> bool {
-    is_live_openwrt_router() && Path::new("/usr/sbin/zte-core").exists()
+    is_live_openwrt_sysroot(None) && Path::new("/usr/sbin/zte-core").exists()
 }
 
 /// Read authoritative `(head_valid, config_gen, phase_str)` from `zwrt-txcfg`.
@@ -513,7 +507,9 @@ fn map_tx_error(err: &TxError, request_id: &str) -> HttpResponse {
 
 fn publish_tx_state_event(
     sse: &Arc<SseBus>,
-    state_name: &str,
+    tx_kind: &str,
+    tx_id: &str,
+    phase: &str,
     head_gen: u64,
     pending_gen: Option<u64>,
     deadline_remaining_s: u64,
@@ -521,7 +517,7 @@ fn publish_tx_state_event(
     cap_rev: &str,
 ) {
     sse.publish_with_id("tx.state", |seq| {
-        let mut w = JsonWriter::with_capacity(256);
+        let mut w = JsonWriter::with_capacity(320);
         w.begin_obj();
         w.kv_u64("seq", seq);
         w.kv_u64("mono_ms", monotonic_ms());
@@ -529,7 +525,10 @@ fn publish_tx_state_event(
         w.kv_str("capability_rev", cap_rev);
         w.kv_str("evidence_state", EvidenceLevel::Direct.as_str());
         w.kv_u64("ttl_ms", 5000);
-        w.kv_str("state", state_name);
+        w.kv_str("tx_kind", tx_kind);
+        w.kv_str("tx_id", tx_id);
+        w.kv_str("phase", phase);
+        w.kv_str("state", phase);
         w.kv_u64("head_gen", head_gen);
         match pending_gen {
             Some(g) => w.kv_u64("pending_gen", g),
@@ -546,7 +545,12 @@ fn publish_tx_state_event(
 // Transactional Config Endpoints (`/api/tx/*`) backed by real `zwrt-txcfg`
 // ---------------------------------------------------------------------------
 
-pub fn handle_tx_status(state_dir: &Path, config_path: &Path, request_id: &str) -> HttpResponse {
+pub fn handle_tx_status(
+    state_dir: &Path,
+    config_path: &Path,
+    sysroot: Option<&Path>,
+    request_id: &str,
+) -> HttpResponse {
     let now = realtime_sec();
     let st = match tx_status(state_dir) {
         Ok(s) => s,
@@ -555,6 +559,30 @@ pub fn handle_tx_status(state_dir: &Path, config_path: &Path, request_id: &str) 
     let head = HeadManifest::load(state_dir).ok().flatten();
     let drift = detect_external_drift(state_dir, config_path, &[]).ok();
     let txguard = TxGuardHandshake::load(state_dir).ok().flatten();
+
+    let head_gen = head.as_ref().map(|h| h.generation).unwrap_or(0);
+    let drift_detected = drift.as_ref().map(|d| d.has_drift).unwrap_or(false);
+
+    if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        w.kv_str("status", "pending");
+        w.kv_str("phase", "pending_confirm");
+        w.kv_str("state", &net.phase);
+        w.kv_str("tx_kind", "net_tx");
+        w.kv_str("tx_id", &net.tx_id);
+        w.kv_str("net_tx_id", &net.tx_id);
+        w.kv_u64("head_generation", head_gen);
+        w.kv_u64("generation", st.generation);
+        w.kv_u64("deadline_sec", net.deadline_sec);
+        w.kv_u64("deadline_remaining_s", net.remaining_sec);
+        w.kv_bool("drift_detected", drift_detected);
+        w.kv_bool("head_valid", head.is_some());
+        w.kv_opt_str("txguard_state", Some("observing"));
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
     let remaining = if st.phase == TxPhase::Applied && st.deadline_sec > now {
         st.deadline_sec - now
     } else {
@@ -565,12 +593,13 @@ pub fn handle_tx_status(state_dir: &Path, config_path: &Path, request_id: &str) 
     w.begin_obj();
     w.kv_str("status", st.status.as_str());
     w.kv_str("phase", st.phase.as_str());
+    w.kv_str("tx_kind", "txcfg");
     w.kv_str("tx_id", &st.tx_id);
-    w.kv_u64("head_generation", head.as_ref().map(|h| h.generation).unwrap_or(0));
+    w.kv_u64("head_generation", head_gen);
     w.kv_u64("generation", st.generation);
     w.kv_u64("deadline_sec", st.deadline_sec);
     w.kv_u64("deadline_remaining_s", remaining);
-    w.kv_bool("drift_detected", drift.as_ref().map(|d| d.has_drift).unwrap_or(false));
+    w.kv_bool("drift_detected", drift_detected);
     w.kv_bool("head_valid", head.is_some() || !st.phase.is_in_flight());
     w.kv_opt_str("txguard_state", txguard.as_ref().map(|g| g.state.as_str()));
     w.end_obj();
@@ -744,6 +773,8 @@ pub fn handle_tx_commit(
             let remaining = st.deadline_sec.saturating_sub(now_sec);
             publish_tx_state_event(
                 sse,
+                "txcfg",
+                &st.tx_id,
                 st.phase.as_str(),
                 head_gen,
                 Some(st.generation),
@@ -791,14 +822,67 @@ pub fn handle_tx_commit(
     }
 }
 
+fn parse_tx_selector(body: &str, sysroot: Option<&Path>, request_id: &str) -> Result<(Option<String>, bool), HttpResponse> {
+    let tx_id = extract_json_string(body, "tx_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let kind = extract_json_string(body, "tx_kind").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let use_net = match kind.as_deref() {
+        Some("net_tx") => true,
+        Some("txcfg") => false,
+        Some(_) => return Err(HttpResponse::error_json(400, "VALIDATION_ERROR", "tx_kind must be 'net_tx' or 'txcfg'", request_id)),
+        None => tx_id.as_deref().map_or_else(|| crate::wan_mode::net_tx_status(sysroot).is_some(), |id| id.starts_with("net-")),
+    };
+    Ok((tx_id, use_net))
+}
+
+fn check_txcfg_id(state_dir: &Path, req_tx_id: Option<&str>, request_id: &str) -> Option<HttpResponse> {
+    let want = req_tx_id?;
+    let st = tx_status(state_dir).ok();
+    let actual = st.as_ref().map(|s| s.tx_id.as_str()).unwrap_or("");
+    (!st.as_ref().is_some_and(|s| s.phase.is_in_flight()) || actual != want).then(|| {
+        HttpResponse::error_json(409, "TX_MISMATCH", &format!("待处理事务为 '{actual}'，与请求 '{want}' 不一致"), request_id)
+    })
+}
+
+fn net_tx_action_resp(sse: &Arc<SseBus>, state_dir: &Path, board: &BoardCapabilities, tx_id: &str, phase: &str, flag: &str) -> HttpResponse {
+    let head_gen = HeadManifest::load(state_dir).ok().flatten().map(|h| h.generation).unwrap_or(0);
+    publish_tx_state_event(sse, "net_tx", tx_id, phase, head_gen, None, 0, false, &board.capability_rev_str());
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    w.kv_bool("ok", true); w.kv_str("tx_kind", "net_tx"); w.kv_str("tx_id", tx_id);
+    w.kv_str("status", phase); w.kv_str("phase", phase); w.kv_bool(flag, true);
+    w.kv_u64("head_generation", head_gen); w.kv_u64("generation", head_gen);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
 pub fn handle_tx_confirm(
+    req: &HttpRequest,
     state_dir: &Path,
+    sysroot: Option<&Path>,
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
     let now_sec = realtime_sec();
     let now_ms = monotonic_ms();
+    let (req_tx_id, use_net) = match parse_tx_selector(std::str::from_utf8(&req.body).unwrap_or(""), sysroot, request_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if use_net {
+        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+            Ok(g) => g,
+            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+        };
+        return match crate::wan_mode::confirm_net_tx(sysroot, req_tx_id.as_deref()) {
+            Ok(tx_id) => net_tx_action_resp(sse, state_dir, board, &tx_id, "confirmed", "confirmed"),
+            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        };
+    }
+    if let Some(resp) = check_txcfg_id(state_dir, req_tx_id.as_deref(), request_id) {
+        return resp;
+    }
+
     match confirm_tx_at(state_dir, now_sec) {
         Ok(st) => {
             if let Ok(Some(mut hs)) = TxGuardHandshake::load(state_dir) {
@@ -806,6 +890,8 @@ pub fn handle_tx_confirm(
             }
             publish_tx_state_event(
                 sse,
+                "txcfg",
+                &st.tx_id,
                 st.phase.as_str(),
                 st.generation,
                 None,
@@ -830,6 +916,7 @@ pub fn handle_tx_confirm(
             };
             let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
+            w.kv_str("tx_kind", "txcfg");
             w.kv_str("tx_id", &st.tx_id);
             w.kv_str("status", st.status.as_str());
             w.kv_str("phase", st.phase.as_str());
@@ -846,15 +933,31 @@ pub fn handle_tx_confirm(
 pub fn handle_tx_rollback(
     req: &HttpRequest,
     state_dir: &Path,
+    sysroot: Option<&Path>,
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
     let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-    let reason =
-        extract_json_string(body_str, "reason").unwrap_or_else(|| "operator_rollback".to_string());
-    let now_sec = realtime_sec();
-    let now_ms = monotonic_ms();
+    let reason = extract_json_string(body_str, "reason").unwrap_or_else(|| "operator_rollback".to_string());
+    let (now_sec, now_ms) = (realtime_sec(), monotonic_ms());
+    let (req_tx_id, use_net) = match parse_tx_selector(body_str, sysroot, request_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if use_net {
+        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+            Ok(g) => g,
+            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+        };
+        return match crate::wan_mode::rollback_net_tx(sysroot, req_tx_id.as_deref(), sysroot.is_none()) {
+            Ok(tx_id) => net_tx_action_resp(sse, state_dir, board, &tx_id, "rolled_back", "rolled_back"),
+            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        };
+    }
+    if let Some(resp) = check_txcfg_id(state_dir, req_tx_id.as_deref(), request_id) {
+        return resp;
+    }
 
     match rollback_tx_at(state_dir, TxPhase::RolledBack, &reason, now_sec) {
         Ok(st) => {
@@ -868,6 +971,8 @@ pub fn handle_tx_rollback(
                 .unwrap_or(0);
             publish_tx_state_event(
                 sse,
+                "txcfg",
+                &st.tx_id,
                 st.phase.as_str(),
                 head_gen,
                 None,
@@ -892,6 +997,7 @@ pub fn handle_tx_rollback(
             };
             let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
+            w.kv_str("tx_kind", "txcfg");
             w.kv_str("tx_id", &st.tx_id);
             w.kv_str("status", st.status.as_str());
             w.kv_str("phase", st.phase.as_str());
@@ -1123,7 +1229,7 @@ pub fn handle_traffic_limits_set(
                 SlotMutationOutcome::UpdatedExisting { .. } => "updated_existing",
             };
 
-            let live_router = is_live_openwrt_router();
+            let live_router = is_live_openwrt_sysroot(None);
             let mut config_saved = !live_router;
             if live_router {
                 if let Err(e) = persist_host_limit_live(&mac_bytes, up_kbps, down_kbps, burst_bytes) {
@@ -1327,7 +1433,7 @@ pub fn handle_traffic_limits_delete(
         (released, counts)
     };
     let mac_fmt = format_mac_str(&mac_bytes);
-    if is_live_openwrt_router() {
+    if is_live_openwrt_sysroot(None) {
         let _ = persist_host_limit_live(&mac_bytes, 0, 0, 0);
     }
     let hw_cleared = if is_live_zte_core() {
@@ -2334,7 +2440,7 @@ fn execute_fttr_laser_action(
         );
     }
 
-    let live = sysroot.is_none() && is_live_openwrt_router();
+    let live = is_live_openwrt_sysroot(sysroot);
     let mut executed = false;
     let mut exit_code: i32 = 0;
     let mut detail = format!("FTTR OLT action '{action}' validated");
@@ -2671,7 +2777,7 @@ pub fn handle_ota_status_req(
         req.query_param("check"),
         Some("1" | "true" | "yes" | "force")
     );
-    if want_check && sysroot.is_none() && is_live_openwrt_router() {
+    if want_check && is_live_openwrt_sysroot(sysroot) {
         run_live_ota_check();
     }
     handle_ota_status(sysroot, board)
@@ -2844,7 +2950,7 @@ pub fn handle_ota_apply_guard(
     let action = extract_json_string(body_str, "action");
     match action.as_deref() {
         Some("check") => {
-            if sysroot.is_none() && is_live_openwrt_router() {
+            if is_live_openwrt_sysroot(sysroot) {
                 run_live_ota_check();
             }
             return handle_ota_status(sysroot, board);
@@ -2858,7 +2964,7 @@ pub fn handle_ota_apply_guard(
                 "auto" | "direct" | "proxy" | "custom" => Some(s),
                 _ => None,
             });
-            if sysroot.is_none() && is_live_openwrt_router() {
+            if is_live_openwrt_sysroot(sysroot) {
                 let mut args: Vec<&str> = vec!["download", "--background"];
                 args.push(if keep_config {
                     "--keep-config"
@@ -2901,7 +3007,7 @@ pub fn handle_ota_apply_guard(
                 return resp;
             }
             let keep_config = extract_json_bool(body_str, "keep_config").unwrap_or(true);
-            if sysroot.is_none() && is_live_openwrt_router() {
+            if is_live_openwrt_sysroot(sysroot) {
                 let flag = if keep_config {
                     "--keep-config"
                 } else {
@@ -2944,7 +3050,7 @@ pub fn handle_ota_apply_guard(
             return HttpResponse::json(202, w.into_string());
         }
         Some("cancel") => {
-            if sysroot.is_none() && is_live_openwrt_router() {
+            if is_live_openwrt_sysroot(sysroot) {
                 let _ = run_live_ota_cmd(&["cancel"], 6_000);
             }
             return handle_ota_status(sysroot, board);
@@ -3597,6 +3703,47 @@ mod tests {
         let rescan_resp = handle_fttr_laser_req(&rescan_req, Some(&dir), &fttr_board, "fttr-r");
         assert_eq!(rescan_resp.status, 200, "{}", String::from_utf8_lossy(&rescan_resp.body));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tx_endpoints_route_net_tx_and_txcfg() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_tx_bind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (state_dir, config_path, net_path) = (dir.join("tx_state"), dir.join("zwrt.toml"), dir.join("etc/config/network"));
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(net_path.parent().unwrap()).unwrap();
+        let baseline = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n";
+        fs::write(&net_path, baseline).unwrap();
+        let (sse, board) = (Arc::new(SseBus::new(4, 16)), BoardCapabilities::g100s_17n3());
+        let base_cfg = ZwrtConfig::default();
+        base_cfg.save_atomic(&config_path).unwrap();
+        let mut cand_cfg = base_cfg.clone();
+        cand_cfg.system.hostname = "ferro-test-tx".to_string();
+        let (txcfg_st, _) = begin_tx_at(&state_dir, &config_path, &cand_cfg, &TxOptions::default(), realtime_sec()).unwrap();
+        let net_tx = crate::wan_mode::begin_net_tx(Some(&dir), &net_path, baseline, false).unwrap();
+        fs::write(&net_path, baseline.replace("lan1", "lan2")).unwrap();
+
+        let sn = String::from_utf8_lossy(&handle_tx_status(&state_dir, &config_path, Some(&dir), "s1").body).to_string();
+        assert!(sn.contains(r#""tx_kind":"net_tx""#) && sn.contains(&net_tx.tx_id), "{sn}");
+        assert_eq!(handle_tx_rollback(&make_req("POST", "/api/tx/rollback", "", r#"{"tx_kind":"bad"}"#), &state_dir, Some(&dir), &sse, &board, "bk").status, 400);
+        assert_eq!(handle_tx_confirm(&make_req("POST", "/api/tx/confirm", "", &format!(r#"{{"tx_kind":"net_tx","tx_id":"{}"}}"#, txcfg_st.tx_id)), &state_dir, Some(&dir), &sse, &board, "bn").status, 409);
+
+        let sub = sse.subscribe("sess-tx".to_string(), None).unwrap();
+        let r_rb = handle_tx_rollback(&make_req("POST", "/api/tx/rollback", "", "{}"), &state_dir, Some(&dir), &sse, &board, "rb");
+        assert_eq!(r_rb.status, 200);
+        assert!(String::from_utf8_lossy(&r_rb.body).contains(r#""tx_kind":"net_tx""#));
+        assert_eq!(fs::read_to_string(&net_path).unwrap(), baseline);
+        assert!(tx_status(&state_dir).unwrap().phase.is_in_flight());
+        match sub.recv_timeout(std::time::Duration::from_millis(50)) {
+            crate::sse::SseRecv::Event(ev) => assert!(ev.event == "tx.state" && ev.data.contains(r#""tx_kind":"net_tx""#) && ev.data.contains(&net_tx.tx_id)),
+            other => panic!("expected tx.state SSE event, got {other:?}"),
+        }
+
+        assert!(String::from_utf8_lossy(&handle_tx_status(&state_dir, &config_path, Some(&dir), "s2").body).contains(r#""tx_kind":"txcfg""#));
+        let r_cf = handle_tx_confirm(&make_req("POST", "/api/tx/confirm", "", &format!(r#"{{"tx_id":"{}"}}"#, txcfg_st.tx_id)), &state_dir, Some(&dir), &sse, &board, "cf");
+        assert_eq!(r_cf.status, 200);
+        assert!(String::from_utf8_lossy(&r_cf.body).contains(r#""tx_kind":"txcfg""#));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,7 +23,7 @@ const MODES = [
 ];
 const DNS = [['cn_fast', '公共 DNS · 223.5.5.5 / 119.29.29.29'], ['isp', '运营商 DNS'], ['keep', '保持当前']];
 const WANS = [['keep', '保持当前（推荐）', '不断网不改账号'], ['pppoe', '重设 PPPoE', '新装或换账号'], ['dhcp', '自动 DHCP', '上级路由/光猫拨号']];
-const STM = { optimal: ['ok', '正常'], warn: ['warn', '待优化'], critical: ['danger', '瓶颈'], applied: ['ok', '已应用'], skipped: ['muted', '保持'], failed: ['danger', '失败'] };
+const STM = { optimal: ['ok', '正常'], warn: ['warn', '待优化'], critical: ['danger', '瓶颈'], applied: ['ok', '已应用'], pending: ['info', '切换中'], skipped: ['muted', '保持'], failed: ['danger', '失败'] };
 const DEF = { wan_action: 'keep', pppoe_user: '', pppoe_pass: '', down_mbps: 1000, up_mbps: 50, wifi_optimize: true, wifi_mlo: true, wifi_ssid: '', wifi_password: '', profile: 'max_speed', hw_offload_optimize: true, qos_optimize: true, dns_optimize: true, dns_preset: 'cn_fast' };
 
 const okN = (v) => v != null && v !== '' && Number.isFinite(+v);
@@ -56,15 +56,74 @@ function ringSvg(score) {
     svgEl('text', { x: 50, y: 69, fill: 'var(--muted)' }, lbl));
 }
 
+export function resolveSetupMlo(c = {}) {
+  const m = c?.wifi7_live?.mlo && typeof c.wifi7_live.mlo === 'object' ? c.wifi7_live.mlo : {};
+  const hasLive = Object.keys(m).length > 0;
+  const pick = (k, fk) => (m[k] !== undefined ? m[k] : c[fk]);
+  const hasNew = hasLive || c.wifi_mlo_managed != null || c.wifi_mlo_can_enable != null || c.wifi_mlo_can_disable != null || c.wifi_mlo_pending != null;
+  const rawReq = pick('required_confirmations', 'wifi_mlo_required_confirmations');
+  const requiredConfirmations = Array.isArray(rawReq) ? rawReq.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  const opPhase = String(pick('op_phase', 'wifi_mlo_op_phase') || '').trim().toLowerCase();
+  const opResult = String(pick('op_result', 'wifi_mlo_op_result') || '').trim();
+  const managed = pick('managed', 'wifi_mlo_managed') === true;
+  const pending = Boolean(pick('pending', 'wifi_mlo_pending') === true || opPhase === 'pending');
+  const active = pick('active', 'wifi_mlo_active') ?? null;
+  const rawLinks = pick('links', 'wifi_mlo_links');
+  const links = rawLinks != null && rawLinks !== '' && !Number.isNaN(Number(rawLinks)) ? Number(rawLinks) : null;
+  const configured = m.configured !== undefined ? m.configured : (c.wifi_mlo ?? null);
+  const rawEn = pick('can_enable', 'wifi_mlo_can_enable');
+  const rawDis = pick('can_disable', 'wifi_mlo_can_disable');
+  return {
+    hasLive, hasNew, managed,
+    thirdParty: hasNew && !managed && (configured === true || active === true),
+    pending, active, links, configured,
+    requiredConfirmations,
+    opPhase,
+    opTarget: String(pick('op_target', 'wifi_mlo_op_target') || '').trim().toLowerCase(),
+    opResult,
+    operationId: String(pick('operation_id', 'wifi_mlo_operation_id') || '').trim(),
+    lastError: String(pick('last_error', 'wifi_mlo_last_error') || '').trim(),
+    warning: String(pick('warning', 'wifi_mlo_warning') || '').trim(),
+    reason: String(pick('reason', 'wifi_mlo_reason') || '').trim(),
+    canEnable: typeof rawEn === 'boolean' ? rawEn && !pending : (!hasNew && c.wifi_mlo_supported === true && configured !== true && active !== true && !pending),
+    canDisable: typeof rawDis === 'boolean' ? rawDis && !pending : (hasNew ? (managed && !pending) : (configured === true && !pending)),
+  };
+}
+
+const isResPending = (r = {}) => Boolean(
+  r.pending === true ||
+  r.mlo_pending === true ||
+  r.wifi7_live?.mlo?.pending === true ||
+  String(r.wifi7_live?.mlo?.op_phase || '').trim().toLowerCase() === 'pending' ||
+  (Array.isArray(r.steps) && r.steps.some((s) => s?.pending === true || s?.status === 'pending'))
+);
+
 function heroBdgs(c = {}) {
-  const rx = numF(c.pon_rx_dbm); const pon = optical(c);
+  const rx = numF(c.pon_rx_dbm); const pon = optical(c); const mlo = resolveSetupMlo(c);
   const st = (k, v, y, n, t = 'warn') => (v == null ? B('muted', `${k}·${NA}`) : v ? B('ok', y) : B(t, n));
   const cpu = [c.cpu_governor, c.cpu_cur_mhz ? `${c.cpu_cur_mhz}MHz` : ''].filter(Boolean).join(' · ');
+  const mloBadge = mlo.pending
+    ? B('info', 'MLO 切换中…')
+    : mlo.lastError
+      ? B('danger', 'MLO 异常')
+      : mlo.thirdParty
+        ? B('warn', 'MLO 非受管')
+        : mlo.active === true && (!mlo.hasNew || mlo.managed)
+          ? B('ok', 'MLO 活跃')
+          : mlo.configured === true
+            ? B('info', mlo.active === false ? 'MLO 待激活' : 'MLO 已配')
+            : !mlo.managed && mlo.requiredConfirmations.length > 0
+              ? B('warn', 'MLO 待确认')
+              : c.wifi_mlo_supported === false || (mlo.hasNew && !mlo.canEnable)
+                ? B('muted', 'MLO 不可用')
+              : mlo.configured === false
+                ? B('warn', 'MLO 未开')
+                : B('muted', `MLO·${NA}`);
   return [
     isEth(c) ? B(c.wan_ipv4 ? 'ok' : 'muted', wanL(c)) : c.pon_o_state ? B(pon.on ? 'ok' : 'warn', `${pon.l || '光口'} ${c.pon_o_state}${rx ? ` · ${rx}dBm` : ''}`) : B('muted', `光口·${NA}`),
     st('NPU', c.npu_ready, 'NPU 就绪', 'NPU 未就绪', 'danger'),
     st('WOE', c.woe_active, 'WOE 活跃', 'WOE 未活跃'),
-    c.wifi_mlo_supported === false ? B('muted', 'MLO 不可用') : c.wifi_mlo_active ? B('ok', 'MLO 活跃') : c.wifi_mlo ? B('info', c.wifi_mlo_active === false ? 'MLO 待激活' : 'MLO 已配') : c.wifi_mlo === false ? B('warn', 'MLO 未开') : B('muted', `MLO·${NA}`),
+    mloBadge,
     h('span', { class: 'badge badge-info' }, renderUiIconSvg('cpu'), cpu || `CPU·${NA}`),
     c.ipsec_gw_dns_active === true ? B('ok', 'IPsec 分流 DNS 保护') : null,
   ];
@@ -79,8 +138,49 @@ export async function renderSetupWizardView(ctx) {
   const wrap = dv('stack', dv('forge-bezel', card));
   const ro = () => Boolean(api?.isReplayMode?.() || store?.getState?.()?.viewMode === 'replay');
   const toast = (m, t = 'info') => store?.toast?.(m, t);
-  const st = { step: 1, load: false, busy: false, wait: 0, rLoad: false, rErr: '', done: false, err: '', shake: false, audit: null, radar: null, res: null, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF } };
+  const st = { step: 1, load: false, busy: false, wait: 0, rLoad: false, rErr: '', done: false, err: '', shake: false, audit: null, radar: null, res: null, resPending: false, pendingOpId: '', resResolved: false, pre: null, dirty: false, wPw: false, fPw: false, f: { ...DEF } };
   let rTm = null;
+
+  const isCurrentlyPending = () => Boolean(st.resPending || st.pendingOpId || resolveSetupMlo(st.audit?.current || {}).pending);
+  const syncPendingOp = (current = {}) => {
+    const mlo = resolveSetupMlo(current);
+    if (mlo.pending) {
+      st.resPending = true;
+      st.resResolved = false;
+      if (!st.pendingOpId && mlo.operationId) st.pendingOpId = mlo.operationId;
+      return;
+    }
+    if (!st.resPending && !st.pendingOpId) return;
+    if (st.pendingOpId && mlo.operationId !== st.pendingOpId) return;
+    const isEnableOp = mlo.opTarget !== 'disable';
+    const dualLinkReady = mlo.active === true && (mlo.links ?? 0) >= 2;
+    const ok = mlo.opPhase === 'succeeded' && !mlo.lastError && mlo.opResult.toLowerCase() !== 'failed' && (!isEnableOp || dualLinkReady);
+    const detail = ok
+      ? (mlo.reason || 'MLO 后台切换已完成')
+      : (mlo.opPhase === 'succeeded' && isEnableOp && !dualLinkReady
+        ? (mlo.reason || `MLO 未达双链路生效（active=${Boolean(mlo.active)}, links=${mlo.links ?? 0}）`)
+        : (mlo.lastError || mlo.opResult || mlo.reason || 'MLO 后台切换失败'));
+    if (st.res && typeof st.res === 'object') {
+      const steps = Array.isArray(st.res.steps)
+        ? st.res.steps.map((s) => (s && (s.pending === true || s.status === 'pending')
+          ? { ...s, pending: false, status: ok ? 'applied' : 'failed', detail }
+          : s))
+        : [];
+      const cnt = (k) => steps.filter((s) => s?.status === k).length;
+      st.res = {
+        ...st.res,
+        ok: ok && st.res.ok !== false && cnt('failed') === 0,
+        pending: false,
+        mlo_pending: false,
+        steps,
+        ...(steps.length ? { applied_count: cnt('applied'), skipped_count: cnt('skipped'), failed_count: cnt('failed') } : {}),
+        note: detail,
+      };
+    }
+    st.pendingOpId = '';
+    st.resPending = false;
+    st.resResolved = true;
+  };
 
   const tabs = STEPS.map(([id, title, hint, icon]) => {
     const tick = renderForgeCheckSvg();
@@ -112,7 +212,10 @@ export async function renderSetupWizardView(ctx) {
         st.f.down_mbps = +c.down_mbps >= 10 ? Math.round(+c.down_mbps) : 1000;
         st.f.up_mbps = +c.up_mbps >= 5 ? Math.round(+c.up_mbps) : 50;
       }
-      if (d.current?.wifi_mlo_supported === false) st.f.wifi_mlo = false;
+      const mlo = resolveSetupMlo(d.current || {});
+      syncPendingOp(d.current || {});
+      if (mlo.managed) st.f.wifi_mlo = true;
+      else if (!mlo.canEnable || mlo.pending || mlo.requiredConfirmations.length > 0) st.f.wifi_mlo = false;
       if (say) toast('体检完成', 'ok');
     } catch (e) { st.err = String(e?.message || e || '接口不可用'); if (say) toast(`体检失败：${st.err}`, 'danger'); }
     finally { st.load = false; paint(true); }
@@ -143,33 +246,44 @@ export async function renderSetupWizardView(ctx) {
 
   async function postRefresh() {
     const [a, r] = await Promise.allSettled([api.get(`${API}audit`, { timeoutMs: 20000 }), api.get(API_R, { timeoutMs: 15000 })]);
-    if (a.status === 'fulfilled' && a.value) st.audit = a.value;
+    if (a.status === 'fulfilled' && a.value) {
+      st.audit = a.value;
+      syncPendingOp(a.value.current || {});
+      if (!isCurrentlyPending() && a.value.setup_completed === true) { st.done = true; markDone(); }
+    }
     if (r.status === 'fulfilled' && r.value) { st.radar = r.value; st.rErr = ''; } else if (r.status === 'rejected') st.rErr = String(r.reason?.message || r.reason);
     Promise.resolve(store?.refreshOverview?.()).catch(() => {});
   }
 
   async function runApply() {
     if (ro()) return toast(RO, 'warn');
+    if (st.busy) return;
+    if (isCurrentlyPending()) return toast('MLO 正在后台切换中，请勿重复提交', 'warn');
     if (st.err || !st.audit) return toast('请先完成体检', 'warn');
     const f = st.f;
     const bad = checkForm(f);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
+    const mlo = resolveSetupMlo(st.audit?.current || {});
     const b = {
       ...f, down_mbps: clp(f.down_mbps, 10, 10000, 1000), up_mbps: clp(f.up_mbps, 5, 10000, 50),
-      wifi_mlo: f.wifi_optimize && f.wifi_mlo && st.audit?.current?.wifi_mlo_supported !== false,
+      wifi_mlo: f.wifi_optimize && ((mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)) ? mlo.managed : (f.wifi_mlo ? (mlo.managed || mlo.canEnable) : (mlo.managed && !mlo.canDisable))),
       pppoe_user: f.wan_action === 'pppoe' ? String(f.pppoe_user || '').trim() : '', pppoe_pass: f.wan_action === 'pppoe' ? String(f.pppoe_pass || '') : '',
       wifi_ssid: f.wifi_optimize ? String(f.wifi_ssid || '').trim() : '', wifi_password: f.wifi_optimize ? String(f.wifi_password || '') : '',
     };
     for (const k of ['pppoe_user', 'pppoe_pass', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
 
-    st.step = 3; st.busy = true; st.res = null; st.pre = st.audit?.score ?? null; st.wait = 0; paint(true);
+    st.step = 3; st.busy = true; st.res = null; st.resPending = false; st.pendingOpId = ''; st.resResolved = false; st.pre = st.audit?.score ?? null; st.wait = 0; paint(true);
     try {
       const r = await api.post(`${API}optimize`, b, { timeoutMs: 35000 });
       if (typeof r?.ok !== 'boolean') throw new Error('无效回执');
       st.res = r; st.f.pppoe_pass = ''; st.f.wifi_password = ''; st.wPw = false; st.fPw = false;
-      const aN = +(r.applied_count ?? 0); const fN = +(r.failed_count ?? 0); const w = r.ok === false || fN > 0;
-      if (r.applied_live !== false && (!w || r.setup_completed)) { st.done = true; markDone(); }
-      toast(r.applied_live === false ? '已完成演练（未写设备）' : w ? `应用 ${aN}，失败 ${fN}` : `已提交 (${aN} 项)`, r.applied_live === false ? 'info' : w ? 'warn' : 'ok');
+      const aN = +(r.applied_count ?? 0); const fN = +(r.failed_count ?? 0); const w = r.ok === false || fN > 0; const pend = isResPending(r);
+      const opId = String(r.operation_id || r.mlo_operation_id || r.wifi7_live?.mlo?.operation_id || '').trim();
+      st.resPending = pend;
+      st.pendingOpId = pend ? opId : '';
+      st.resResolved = false;
+      if (r.applied_live !== false && !pend && (!w || r.setup_completed)) { st.done = true; markDone(); }
+      toast(r.applied_live === false ? '已完成演练（未写设备）' : pend ? 'MLO 正在后台切换中，请等待完成后刷新' : w ? `应用 ${aN}，失败 ${fN}` : `已提交 (${aN} 项)`, r.applied_live === false || pend ? 'info' : w ? 'warn' : 'ok');
       const eta = r.reload_pending ? Math.min(12, Math.max(3, +(r.reload_eta_sec || 6))) : 0;
       if (eta > 0 && r.applied_live !== false) {
         st.wait = eta; st.busy = false; paint(true);
@@ -189,6 +303,8 @@ export async function renderSetupWizardView(ctx) {
 
   function confirmApply() {
     if (ro()) return toast(RO, 'warn');
+    if (st.busy) return;
+    if (isCurrentlyPending()) return toast('MLO 正在后台切换中，请勿重复提交', 'warn');
     if (st.err || !st.audit) return toast('请先完成体检', 'warn');
     const bad = checkForm(st.f);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
@@ -242,7 +358,19 @@ export async function renderSetupWizardView(ctx) {
 
   function step2() {
     const c = st.audit?.current || {}; const f = st.f; const dis = ro();
-    const mloDis = dis || !f.wifi_optimize || c.wifi_mlo_supported === false;
+    const mlo = resolveSetupMlo(c);
+    const mloDis = dis || !f.wifi_optimize || mlo.pending || mlo.thirdParty || (mlo.managed ? !mlo.canDisable : (!mlo.canEnable || mlo.requiredConfirmations.length > 0));
+    const mloDesc = mlo.pending
+      ? 'MLO 正在切换中，请稍候'
+      : mlo.thirdParty
+        ? '检测到非受管 MLD，向导不会覆盖'
+        : mlo.managed && !mlo.canDisable
+          ? (mlo.reason || '当前暂不可关闭 MLO')
+          : !mlo.managed && mlo.requiredConfirmations.length > 0
+            ? '存在待确认项，请前往「无线设置」完成 MLO 确认开启'
+            : !mlo.managed && !mlo.canEnable
+              ? (mlo.reason || '暂不满足 MLO 开启条件')
+              : (mlo.reason || '2.4G + 5G 聚合');
     const c5 = c.wifi_5g_configured_channel || c.wifi_5g_channel || '';
     const c2 = c.wifi_2g_channel || '';
     return dv('stack forge-stagger',
@@ -250,15 +378,18 @@ export async function renderSetupWizardView(ctx) {
         isAuto(c5) || isAuto(c2)
           ? A('warn', '检测到自动信道 (auto) 风险', 'MT7993 MLO 禁开 auto 信道以防 ACS 冲突掉 5G。应用后锁定固定信道（2.4G: 6 · 5G: 36）。')
           : A('info', '固定信道（MT7993）', `2.4G: 6 · 5G: 36(160M)/149(80M)，禁用 auto。当前 2.4G=${c2 || '6'} · 5G=${c5 || '36'}。`),
+        mlo.pending ? A('info', 'MLO 正在切换中…', mlo.reason || '后台正在处理 MLO 状态切换，请等待完成后再修改或标记完成。') : null,
+        mlo.warning ? A('warn', 'MLO 状态提醒', mlo.warning) : null,
+        mlo.lastError ? A('danger', 'MLO 上次操作失败', mlo.lastError) : null,
         swRow('5G 160MHz 与固定信道', `当前 ${c.wifi_5g_htmode || NA} · ${c.wifi_country || NA}`, chk('wifi_optimize', true, dis)),
-        swRow('Wi-Fi 7 MLO 双频聚合', c.wifi_mlo_supported === false ? (c.wifi_mlo_reason || '需先关 802.11r') : '2.4G + 5G 聚合', chk('wifi_mlo', false, mloDis)),
+        swRow('Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', false, mloDis)),
         f.wifi_optimize ? dv('forge-fold',
           dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '仅作用于主 Wi-Fi / MLO，不影响访客与 IoT 热点')),
           dv('form-grid',
             field('wifi_ssid', '主 Wi-Fi 名称', 'wifi', okSsid, { maxlength: 32, placeholder: c.wifi_ssid || '留空不变' }).el,
             field('wifi_password', '主 Wi-Fi 密码', 'lock', okKey, { placeholder: '8–63 字节，留空不变' }, 'fPw').el)) : null),
       dv('stack forge-stagger forge-d2',
-        dv('spread', h('strong', null, '流控加速场景'), st.dirty ? bt('btn btn-sm btn-ghost', '恢复推荐值', () => { st.f = { ...DEF, down_mbps: st.f.down_mbps, up_mbps: st.f.up_mbps, wifi_mlo: c.wifi_mlo_supported !== false }; st.dirty = false; toast('已恢复推荐参数'); paint(true); }, { disabled: dis }) : null),
+        dv('spread', h('strong', null, '流控加速场景'), st.dirty ? bt('btn btn-sm btn-ghost', '恢复推荐值', () => { st.f = { ...DEF, down_mbps: st.f.down_mbps, up_mbps: st.f.up_mbps, wifi_mlo: mlo.managed || (mlo.canEnable && !mlo.pending && mlo.requiredConfirmations.length === 0) }; st.dirty = false; toast('已恢复推荐参数'); paint(true); }, { disabled: dis }) : null),
         dv('grid-3', ...MODES.map(([id, t, tag, tone, d]) => {
           const on = f.profile === id;
           return h('button', { type: 'button', class: `forge-opt${on ? ' is-on' : ''}`, disabled: dis, dataset: { profile: id }, onClick: () => set('profile', id, true) },
@@ -276,12 +407,13 @@ export async function renderSetupWizardView(ctx) {
     if (!r) return null;
     const pre = r.before_score ?? st.pre; const aft = r.after_score ?? st.audit?.score ?? null;
     const diff = okN(pre) && okN(aft) ? +aft - +pre : null;
-    const prev = r.applied_live === false; const ok = r.ok && !r.failed_count;
+    const prev = r.applied_live === false; const pend = !st.resResolved && (st.resPending || isResPending(r)); const ok = r.ok && !r.failed_count && !pend;
     const tg = Array.isArray(st.radar?.targets) ? st.radar.targets : [];
     return dv('forge-fold forge-stagger',
+      pend ? A('info', 'MLO 正在后台切换中…', '切勿重复提交，切换完成前暂不标记向导已完成。') : null,
       st.wait > 0 ? A('info', `无线 / 网络后台重载中（剩余约 ${st.wait} 秒）`, '完成后自动复检状态与延迟雷达。') : null,
-      dv(`spread alert alert-${prev ? 'info' : ok ? 'ok' : 'warn'}`,
-        dv(null, dv('row', prev ? B('info', '演练') : B(ok ? 'ok' : 'warn', st.wait > 0 ? '已提交待复检' : ok ? '已应用' : '部分失败'), h('strong', null, pName(r.profile || st.f.profile))),
+      dv(`spread alert alert-${prev || pend ? 'info' : ok ? 'ok' : 'warn'}`,
+        dv(null, dv('row', prev ? B('info', '演练') : B(pend ? 'info' : ok ? 'ok' : 'warn', pend ? '切换中…' : st.wait > 0 ? '已提交待复检' : ok ? '已应用' : '部分失败'), h('strong', null, pName(r.profile || st.f.profile))),
           dv('alert-body', `应用 ${+(r.applied_count ?? 0)} · 保持 ${+(r.skipped_count ?? 0)} · 失败 ${+(r.failed_count ?? 0)}${r.note ? ` · ${r.note}` : ''}`)),
         dv('row', h('span', { class: 'mono' }, `${pre ?? '--'}→`), h('strong', { class: 'mono receipt-score', style: { color: scInfo(aft)[0] } }, `${aft ?? '--'}分`), diff > 0 ? B('ok', `+${diff}`) : null)),
       T([{ label: '项', render: (x) => h('strong', null, x.title || x.id || '--') }, { label: '结果', render: (x) => (prev && x.status === 'applied' ? B('info', '演练') : bdg(x.status)) }, { key: 'detail', label: '详情' }], Array.isArray(r.steps) ? r.steps : [], '无明细'),
@@ -291,7 +423,8 @@ export async function renderSetupWizardView(ctx) {
 
   function step3() {
     const ls = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
-    const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit;
+    const pend = isCurrentlyPending();
+    const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit || pend;
     return dv('stack forge-stagger',
       ls.length ? dv('forge-audit forge-stagger forge-d1', ...ls.map((r) => {
         const opt = r.status === 'optimal';
@@ -300,9 +433,9 @@ export async function renderSetupWizardView(ctx) {
             h('div', { class: 'mono section-sub' }, `${r.current ?? NA} → ${r.recommended ?? '--'}`), r.impact ? sub(r.impact) : null));
       })) : dv('empty-box', st.load ? '体检中…' : '暂无体检项'),
       dv('spread forge-stagger forge-d2',
-        sub(ro() ? RO : '仅重载变更项，保留固定信道且不影响访客/IoT 热点'),
+        sub(ro() ? RO : pend ? 'MLO 正在后台切换中，请等待完成后再应用' : '仅重载变更项，保留固定信道且不影响访客/IoT 热点'),
         h('button', { type: 'button', class: 'btn btn-primary', disabled: dis, 'data-mutates-hw': 'true', onClick: confirmApply },
-          st.busy ? h('span', { class: 'forge-spin', 'aria-hidden': 'true' }) : renderUiIconSvg('bolt', 16), st.busy ? '应用中…' : (st.dirty ? '应用当前配置' : '应用推荐配置'))),
+          st.busy ? h('span', { class: 'forge-spin', 'aria-hidden': 'true' }) : renderUiIconSvg('bolt', 16), st.busy ? '应用中…' : pend ? 'MLO 切换中…' : (st.dirty ? '应用当前配置' : '应用推荐配置'))),
       receipt());
   }
 
@@ -317,7 +450,7 @@ export async function renderSetupWizardView(ctx) {
 
   function paint(rH = false) {
     if (rH) paintHero();
-    const ap = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false;
+    const ap = st.res?.ok && !st.res.failed_count && st.res.applied_live !== false && !isCurrentlyPending() && (st.resResolved || !isResPending(st.res));
     const inv = checkForm(st.f)?.[0];
     bar.style.width = `${ap ? 100 : Math.round((st.step / 3) * 100)}%`;
     card.className = `forge-card${st.shake ? ' is-shake' : ''}`;

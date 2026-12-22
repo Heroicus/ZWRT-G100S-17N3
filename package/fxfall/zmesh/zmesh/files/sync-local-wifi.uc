@@ -156,6 +156,104 @@ const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
 const orig_path = getenv('ZMESH_ORIG_JSON') ||
 	(confdir ? `${confdir}/zmesh_local_wifi_orig.json` : '/etc/zmesh/local_wifi_orig.json');
+const wifi7_lock_path = getenv('ZMESH_WIFI7_LOCK') ||
+	(confdir ? `${confdir}/zte-wifi7.lock` : '/var/run/zte-wifi7/lock');
+const wifi7_pending_path = getenv('ZMESH_SYNC_PENDING') ||
+	(confdir ? `${confdir}/zmesh-sync.pending` : '/var/run/zte-wifi7/zmesh-sync.pending');
+const sync_action = do_restore ? 'restore' : 'sync';
+let wifi7_lock_fh = null;
+
+function ensure_wifi7_state_dir(path) {
+	if (!confdir && index(path, '/var/run/zte-wifi7/') == 0 && !stat('/var/run/zte-wifi7'))
+		mkdir('/var/run/zte-wifi7', 0700);
+}
+
+function record_sync_pending(action) {
+	ensure_wifi7_state_dir(wifi7_pending_path);
+	const fh = open(wifi7_pending_path, 'we', 0600);
+	if (!fh)
+		return;
+	fh.write(`${action}\n`);
+	fh.close();
+}
+
+function finish_sync(code) {
+	if (wifi7_lock_fh) {
+		wifi7_lock_fh.close();
+		wifi7_lock_fh = null;
+	}
+	exit(code);
+}
+
+function acquire_wifi7_lock() {
+	ensure_wifi7_state_dir(wifi7_lock_path);
+	const fh = open(wifi7_lock_path, 'ae', 0600);
+	if (!fh || (type(fh.lock) == 'function' && fh.lock('xn') !== true)) {
+		if (fh)
+			fh.close();
+		record_sync_pending(sync_action);
+		warn(`sync-local-wifi: zte-wifi7 lock busy, deferring ${sync_action}\n`);
+		return false;
+	}
+	wifi7_lock_fh = fh;
+	return true;
+}
+
+function is_uci_true(v) {
+	const t = lc(trim('' + (v ?? '')));
+	return t == '1' || t == 'on' || t == 'true' || t == 'yes';
+}
+
+function has_multi_device(dev) {
+	if (type(dev) == 'array') {
+		if (length(dev) > 1)
+			return true;
+		if (length(dev) == 1) {
+			const s = '' + (dev[0] ?? '');
+			return index(s, ' ') >= 0 || index(s, ',') >= 0;
+		}
+		return false;
+	}
+	const s = '' + (dev ?? '');
+	return index(s, ' ') >= 0 || index(s, ',') >= 0;
+}
+
+function is_managed_mlo_iface(sec, sec_name) {
+	if (!sec || sec['.type'] != 'wifi-iface')
+		return false;
+	const sn = (sec_name != null) ? sec_name : (sec['.name'] || '');
+	return sn == 'zte_wifi7_mlo' &&
+	       sec.zte_owner == 'zte-wifi7-v2' &&
+	       sec.ifname == 'zte-mld0' &&
+	       sec.mode == 'ap' &&
+	       is_uci_true(sec.mlo);
+}
+
+function is_third_party_mlo_iface(sec, sec_name) {
+	if (!sec || sec['.type'] != 'wifi-iface' || is_managed_mlo_iface(sec, sec_name))
+		return false;
+	return is_uci_true(sec.mlo) ||
+	       (sec.mld != null && length(trim('' + sec.mld)) > 0) ||
+	       has_multi_device(sec.device) ||
+	       sec.ifname == 'zte-mld0';
+}
+
+function detect_managed_mlo() {
+	const info = { active: false, disabled: false, radios: {} };
+	const mlo = uci.get_all('wireless', 'zte_wifi7_mlo');
+	if (!is_managed_mlo_iface(mlo, 'zte_wifi7_mlo'))
+		return info;
+	info.active = true;
+	info.disabled = is_uci_true(mlo.disabled);
+	const devs = (type(mlo.device) == 'array') ? mlo.device : (mlo.device ? [ mlo.device ] : []);
+	for (let d in devs) {
+		for (let tok in split(trim('' + d), /[[:space:],]+/)) {
+			if (length(tok) > 0)
+				info.radios[tok] = true;
+		}
+	}
+	return info;
+}
 
 function list_eq(a, b) {
 	const aa = (type(a) == 'array') ? a : (a == null ? [] : [ a ]);
@@ -324,12 +422,17 @@ function cred_pair_matches(m, cur_enc_raw, cur_key_raw) {
 	       val_eq(cur_key_raw, m.key);
 }
 
+if (!acquire_wifi7_lock())
+	exit(0);
+
 if (do_restore) {
 	let rchanged = false;
 	if (uci.load('wireless') !== true) {
 		warn('sync-local-wifi: uci.load(wireless) failed during restore\n');
 		exit(1);
 	}
+	const mlo_info = detect_managed_mlo();
+	let skipped_for_mlo = false;
 	const orig_res = load_orig_state();
 	if (!orig_res.ok) {
 		warn(`sync-local-wifi: failed to load snapshot during restore (${orig_res.error}); aborting without deleting snapshot\n`);
@@ -340,12 +443,23 @@ if (do_restore) {
 	const sec_types = {};
 	const legacy_keys = [];
 	const applied_restores = [];
+	const third_party_mlo_secs = {};
+	const managed_mlo_secs = {};
 
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		const sn = s['.name'] || '';
 		if (!sn)
 			return;
 		sec_types[sn] = 'wifi-iface';
+		if (is_third_party_mlo_iface(s, sn)) {
+			third_party_mlo_secs[sn] = true;
+			return;
+		}
+		if (is_managed_mlo_iface(s, sn) && mlo_info.active) {
+			managed_mlo_secs[sn] = true;
+			skipped_for_mlo = true;
+			return;
+		}
 		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0) {
 			push(del_secs, sn);
 			return;
@@ -365,6 +479,10 @@ if (do_restore) {
 		if (!sn)
 			return;
 		sec_types[sn] = 'wifi-device';
+		if (mlo_info.radios[sn]) {
+			skipped_for_mlo = true;
+			return;
+		}
 		for (let k in keys(s)) {
 			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11) {
 				const opt = substr(k, 11);
@@ -377,7 +495,7 @@ if (do_restore) {
 	});
 
 	if (!orig_res.exists && length(legacy_keys) == 0 && length(del_secs) == 0)
-		exit(0);
+		finish_sync(0);
 
 	for (let sn in del_secs) {
 		uci.delete('wireless', sn);
@@ -390,8 +508,23 @@ if (do_restore) {
 		const opts = (type(ent) == 'object' && type(ent.orig) == 'object') ? ent.orig : null;
 		const applied = (type(ent) == 'object' && type(ent.applied) == 'object') ? ent.applied : {};
 		const pending = (type(ent) == 'object' && type(ent.pending) == 'object') ? ent.pending : {};
-		if (!opts || !sec_types[sn])
+		if (!opts || !sec_types[sn]) {
+			if (mlo_info.active)
+				skipped_for_mlo = true;
 			continue;
+		}
+		if (third_party_mlo_secs[sn]) {
+			skipped_for_mlo = true;
+			continue;
+		}
+		if (managed_mlo_secs[sn] && mlo_info.active) {
+			skipped_for_mlo = true;
+			continue;
+		}
+		if (mlo_info.radios[sn]) {
+			skipped_for_mlo = true;
+			continue;
+		}
 		const is_iface = (sec_types[sn] == 'wifi-iface');
 		const cur_key_raw = is_iface ? uci.get('wireless', sn, 'key') : null;
 		const cur_enc_raw = is_iface ? uci.get('wireless', sn, 'encryption') : null;
@@ -469,13 +602,13 @@ if (do_restore) {
 			}
 		}
 	}
-	if (orig_res.exists && unlink(orig_path) !== true) {
+	if (orig_res.exists && !skipped_for_mlo && unlink(orig_path) !== true) {
 		warn(`sync-local-wifi: failed to unlink snapshot ${orig_path} after restore\n`);
 		exit(1);
 	}
 	if (rchanged && !dry_run && !no_reload)
 		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
-	exit(0);
+	finish_sync(0);
 }
 
 if (uci.load('zmesh') !== true) {
@@ -485,7 +618,7 @@ if (uci.load('zmesh') !== true) {
 const g = uci.get_all('zmesh', 'global') || {};
 
 if (g.enabled != '1' || g.role == 'agent' || g.fttr_slave == '1')
-	exit(0);
+	finish_sync(0);
 
 function is_placeholder_ssid(s) {
 	const t = lc(trim('' + (s ?? '')));
@@ -494,7 +627,7 @@ function is_placeholder_ssid(s) {
 
 const ssid = trim('' + (g.ssid || ''));
 if (length(ssid) == 0)
-	exit(0);
+	finish_sync(0);
 
 const raw_ssid_5g = '' + (g.ssid_5g ?? '');
 const ssid_5g_set = (length(raw_ssid_5g) > 0);
@@ -503,12 +636,13 @@ const enc_raw = trim('' + (g.encryption || 'sae-mixed'));
 
 /* Protect factory-default / migrated-placeholder Wi-Fi even with --force or non-empty passphrase */
 if (is_placeholder_ssid(ssid) || (ssid_5g_set && is_placeholder_ssid(raw_ssid_5g)))
-	exit(0);
+	finish_sync(0);
 
 if (uci.load('wireless') !== true) {
 	warn('sync-local-wifi: uci.load(wireless) failed\n');
 	exit(1);
 }
+const mlo_info = detect_managed_mlo();
 const radios = [];
 let seen_5g = false;
 uci.foreach('wireless', 'wifi-device', (s) => {
@@ -534,7 +668,7 @@ uci.foreach('wireless', 'wifi-device', (s) => {
 });
 
 if (length(radios) == 0)
-	exit(0);
+	finish_sync(0);
 
 /* Locate optional local node override matching bridge MAC */
 const bridge = trim('' + (g.bridge || 'br-lan'));
@@ -567,6 +701,11 @@ for (let sn in keys(orig_state.sections)) {
 	if (!stype)
 		continue;
 	const is_iface = (stype == 'wifi-iface');
+	if (is_iface) {
+		const sec_obj = uci.get_all('wireless', sn);
+		if (is_third_party_mlo_iface(sec_obj, sn) || (mlo_info.active && is_managed_mlo_iface(sec_obj, sn)))
+			continue;
+	}
 	if (is_iface && has_cred_pair(ent.pending)) {
 		const ce = uci.get('wireless', sn, 'encryption');
 		const ck = uci.get('wireless', sn, 'key');
@@ -596,6 +735,10 @@ for (let stype in [ 'wifi-device', 'wifi-iface' ]) {
 		if (!sn)
 			return;
 		sec_type_map[sn] = stype;
+		if (stype == 'wifi-iface' && (is_third_party_mlo_iface(s, sn) || (mlo_info.active && is_managed_mlo_iface(s, sn))))
+			return;
+		if (stype == 'wifi-device' && mlo_info.radios[sn])
+			return;
 		for (let lk in keys(s)) {
 			if (index(lk, 'zmesh_orig_') == 0 && length(lk) > 11) {
 				const lopt = substr(lk, 11);
@@ -694,7 +837,7 @@ function normalize_sec(req_enc, req_key, band) {
 	let k = trim('' + (req_key || ''));
 	if (e == 'none' || length(k) < 8)
 		return { enc: 'none', key: '' };
-	if (!(e in [ 'sae-mixed', 'sae', 'psk2', 'psk-mixed', 'psk2+ccmp' ]))
+	if (!(e in [ 'sae-mixed', 'sae-compat', 'sae', 'psk2', 'psk-mixed', 'psk2+ccmp' ]))
 		e = 'sae-mixed';
 	if (band == '6g' && e != 'sae')
 		e = 'sae';
@@ -759,6 +902,18 @@ uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
 });
 
+function is_excluded_primary_name(name) {
+	const lower = lc(trim('' + (name ?? '')));
+	if (index(lower, 'zmesh_ext') == 0)
+		return true;
+	const parts = split(lower, /[_-]/);
+	for (let p in parts) {
+		if (p == 'guest' || p == 'iot' || p == 'extra' || p == 'ext' || p == 'backhaul' || p == 'bh')
+			return true;
+	}
+	return false;
+}
+
 const keep_guest = {};
 const keep_iot = {};
 
@@ -766,8 +921,8 @@ for (let r in radios) {
 	const dev = r.name;
 	const band = r.band;
 
-	/* Optional local radio overrides from zmesh node section */
-	if (local_ov) {
+	/* Optional local radio overrides from zmesh node section (never override MLO-owned radios) */
+	if (local_ov && !mlo_info.radios[dev]) {
 		const rk = `band_${band}`;
 		const ch = trim('' + (local_ov[`${rk}_channel`] || ''));
 		const ht = trim('' + (local_ov[`${rk}_htmode`] || ''));
@@ -788,28 +943,43 @@ for (let r in radios) {
 	/* Find active primary LAN AP wifi-iface for this radio (never mutate disabled/suspended or MLO/ext APs) */
 	let primary = null;
 	let primary_prio = -1;
-	for (let s in all_ifaces) {
-		if (type(s.device) == 'array' || s.device != dev || s.mode != 'ap')
-			continue;
-		const sn = s['.name'] || '';
-		if (sn == 'zte_wifi7_mlo' || s.mlo == '1')
-			continue;
-		if (s.disabled == '1' || s.zmesh_suspended == '1' || s.isolate == '1')
-			continue;
-		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0 ||
-		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_ext') == 0 ||
-		    index(sn, 'zmesh_bh_') == 0)
-			continue;
-		if (s.network && s.network != 'lan')
-			continue;
-		let prio = 1;
-		if (sn == `zmesh_ap_${dev}` || index(sn, 'zmesh_ap_') == 0)
-			prio = 3;
-		else if (sn == `default_${dev}`)
-			prio = 2;
-		if (prio > primary_prio) {
-			primary = s;
-			primary_prio = prio;
+	let primary_tied = false;
+	if (!mlo_info.radios[dev] && !(mlo_info.disabled && length(keys(mlo_info.radios)) == 0)) {
+		for (let s in all_ifaces) {
+			const sn = s['.name'] || '';
+			if (is_managed_mlo_iface(s, sn) || is_third_party_mlo_iface(s, sn) || sn == 'zte_wifi7_mlo')
+				continue;
+			if (type(s.device) == 'array' || s.device != dev || s.mode != 'ap')
+				continue;
+			if (is_uci_true(s.disabled) || is_uci_true(s.zmesh_suspended) ||
+			    is_uci_true(s.isolate) || is_uci_true(s.guest) ||
+			    is_uci_true(s.backhaul) || trim('' + (s.multi_ap ?? '')) == '1')
+				continue;
+			if (is_excluded_primary_name(sn))
+				continue;
+			if (s.network != 'lan')
+				continue;
+			const role = lc(trim('' + (s.zte_role ?? s.zmesh_role ?? '')));
+			if (role == 'guest' || role == 'iot' || role == 'extra' || role == 'backhaul')
+				continue;
+			let prio = 1;
+			if (is_uci_true(s.zte_primary) || is_uci_true(s.zmesh_primary) || role == 'primary')
+				prio = 4;
+			else if (sn == `zmesh_ap_${dev}` || index(sn, 'zmesh_ap_') == 0)
+				prio = 3;
+			else if (sn == `default_${dev}`)
+				prio = 2;
+			if (prio > primary_prio) {
+				primary = s;
+				primary_prio = prio;
+				primary_tied = false;
+			} else if (prio == primary_prio) {
+				primary_tied = true;
+			}
+		}
+		if (primary_tied) {
+			warn(`sync-local-wifi: ambiguous primary AP candidates on ${dev}, refusing to overwrite\n`);
+			primary = null;
 		}
 	}
 
@@ -861,13 +1031,20 @@ for (let r in radios) {
 				set_if_diff(psec, 'key', sec_cfg.key);
 			}
 			set_if_diff(psec, 'hidden', hidden);
+			if (sec_cfg.enc == 'sae-compat') {
+				set_if_diff(psec, 'ieee80211w', '0');
+				set_if_diff(psec, 'gcmp256', '1');
+				set_if_diff(psec, 'sae_ext_key', '1');
+			} else if (sec_cfg.enc == 'sae') {
+				set_if_diff(psec, 'ieee80211w', '2');
+			}
 		}
 		set_if_diff(psec, 'ieee80211k', r11k);
 		set_if_diff(psec, 'bss_transition', r11v);
 		set_if_diff(psec, 'wnm_sleep_mode', r11v);
 
 		if (r11r && sec_cfg.enc != 'none' && length(sec_cfg.key) >= 8) {
-			const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed');
+			const is_sae = (sec_cfg.enc == 'sae' || sec_cfg.enc == 'sae-mixed' || sec_cfg.enc == 'sae-compat');
 			set_if_diff(psec, 'ieee80211r', '1');
 			set_if_diff(psec, 'mobility_domain', mdom);
 			set_if_diff(psec, 'ft_over_ds', '0');
@@ -949,6 +1126,8 @@ for (let r in radios) {
 
 for (let s in all_ifaces) {
 	const sn = s['.name'] || '';
+	if (is_managed_mlo_iface(s, sn) || is_third_party_mlo_iface(s, sn))
+		continue;
 	if (index(sn, 'zmesh_guest_') == 0 && !keep_guest[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
@@ -1003,4 +1182,4 @@ if (changed) {
 	if (!dry_run && !no_reload)
 		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
 }
-exit(0);
+finish_sync(0);

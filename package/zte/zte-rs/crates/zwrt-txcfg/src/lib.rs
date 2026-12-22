@@ -373,11 +373,11 @@ config iptv 'main'
             "ZWRT-G100S"
         );
 
-        // 3. Begin confirmed + permanent confirm
+        // 3. Begin confirmed + permanent confirm (within synthetic deadline 3060)
         let mut cand3 = baseline.clone();
         cand3.system.hostname = "Test-Confirmed".to_string();
         let _ = begin_confirmed_at(&dir, &active_path, &cand3, 60, 3000).unwrap();
-        let conf = confirm(&dir).unwrap();
+        let conf = confirm_tx_at(&dir, 3030).unwrap();
         assert_eq!(conf.status, TxStatus::Confirmed);
         assert_eq!(conf.phase, TxPhase::Confirmed);
         assert!(check_expired_at(&dir, 9999).unwrap().is_none());

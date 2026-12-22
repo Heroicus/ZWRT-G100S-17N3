@@ -42,8 +42,40 @@ done
 grep -qx "CONFIG_RD_XZ=y" "$ldir/.config"
 grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$ldir/.config"
 grep -qx 'CONFIG_INITRAMFS_SOURCE=""' "$ldir/.config"
+[[ -s "$ldir/.config" && -s "$ldir/vmlinux" ]] || die "Missing kernel .config or vmlinux"
+grep -Fxq 'CONFIG_NR_CPUS=4' "$ldir/.config" || die "Expected CONFIG_NR_CPUS=4"
+for opt in \
+    SMP DEBUG_INFO_BTF KALLSYMS \
+    BPF_SYSCALL BPF_JIT BPF_EVENTS \
+    KPROBES KPROBE_EVENTS XDP_SOCKETS \
+    CGROUPS MEMCG CPUSETS CGROUP_BPF \
+    CMA MIGRATION \
+    UBIFS_FS UBIFS_FS_ADVANCED_COMPR UBIFS_FS_LZO UBIFS_FS_ZLIB UBIFS_FS_ZSTD \
+    JFFS2_FS JFFS2_FS_WRITEBUFFER JFFS2_ZLIB JFFS2_RTIME \
+    CRYPTO_ZSTD \
+    CRYPTO_DEV_ZX279133_IPSEC \
+    ZRAM_BACKEND_LZ4 ZRAM_BACKEND_LZO \
+    ZRAM_BACKEND_ZSTD ZRAM_DEF_COMP_LZ4; do
+    grep -Fxq "CONFIG_${opt}=y" "$ldir/.config" || die "Missing kernel gate: CONFIG_${opt}=y"
+done
+for opt in \
+    DEBUG_INFO_BTF_MODULES NUMA \
+    NUMA_BALANCING NUMA_BALANCING_DEFAULT_ENABLED \
+    NUMA_MIGRATION NUMA_MEMBLKS GENERIC_ARCH_NUMA OF_NUMA; do
+    if grep -Eq "^CONFIG_${opt}=[ym]$" "$ldir/.config"; then
+        die "Kernel gate unexpectedly enabled: CONFIG_${opt}"
+    fi
+done
+for opt_m in CIFS NTFS3_FS NETFS_SUPPORT; do
+    grep -Fxq "CONFIG_${opt_m}=m" "$ldir/.config" || die "Expected CONFIG_${opt_m}=m"
+done
+grep -Fxq 'CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config || die "Missing CONFIG_KERNEL_DEBUG_INFO_BTF=y"
+if grep -Eq '^CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES=[ym]$' .config; then
+    die "CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES must be disabled"
+fi
 for option in SIGNED_PACKAGES USE_APK SIGNATURE_CHECK TARGET_MULTI_PROFILE \
               PACKAGE_kmod-zte-zx279201 PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e \
+              PACKAGE_kmod-fs-cifs PACKAGE_kmod-fs-netfs PACKAGE_kmod-fs-ntfs3 \
               PACKAGE_zte-miniolt PACKAGE_zte-core PACKAGE_ferro-web \
               PACKAGE_ferro-base-defaults PACKAGE_zte-pon-core PACKAGE_zte-pon-tools \
               PACKAGE_zte-pon-runtime PACKAGE_zte-sqm-runtime PACKAGE_zte-wifi7-runtime \
@@ -78,8 +110,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-4.3
-n=FerroOS-G100-17N6-4.3
+s=FerroOS-G100-17N3-4.4
+n=FerroOS-G100-17N6-4.4
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -134,7 +166,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "4.3":
+    if read("etc/zwrt_version").strip() != "4.4":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -159,8 +191,8 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.3/packages.adb" not in defaults:
-        sys.exit(f"Missing v4.3 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.4/packages.adb" not in defaults:
+        sys.exit(f"Missing v4.4 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")
@@ -173,6 +205,12 @@ ccs=("$STAGING_DIR"/toolchain-aarch64_*/bin/aarch64-openwrt-linux-musl-gcc)
 [[ ${#ccs[@]} == 1 && -x ${ccs[0]} ]] || die "Expected one aarch64 cross compiler"
 cc=${ccs[0]}
 objdump=${cc%gcc}objdump
+readelf=${cc%gcc}readelf
+[[ -x $readelf ]] || readelf=readelf
+btf_re='[[:space:]]\.BTF([[:space:]]|$)'
+vmlinux_sections=$("$readelf" -SW "$ldir/vmlinux") || die "Cannot inspect ELF: $ldir/vmlinux"
+[[ $vmlinux_sections =~ [^[:space:]] ]] || die "Empty ELF section table: $ldir/vmlinux"
+[[ $vmlinux_sections =~ $btf_re ]] || die "Missing .BTF section in vmlinux"
 for helper in mtd_erase_strict mtd_write_strict; do
     "$cc" -O2 -static -s "$tools/$helper.c" -o "$release/$helper"
     file "$release/$helper" | grep -Eq 'aarch64.*statically linked'
@@ -261,7 +299,7 @@ done
 
 # Check ELF vermagic inside the selected APKs, not intermediate build objects.
 for pkg in zte-npu zte-npu-pon zte-fnoffload zte-zx279201 npu-tun cfg80211 mac80211 \
-           mt76-core mt76-connac mt7996e; do
+           mt76-core mt76-connac mt7996e fs-cifs fs-netfs fs-ntfs3; do
     files=("$feed/kmod-$pkg"-[0-9]*.apk)
     [[ ${#files[@]} == 1 && -f ${files[0]} ]] || die "Missing or duplicate kmod-$pkg"
     dest=$work/ex-$pkg
@@ -280,6 +318,28 @@ for pkg in zte-npu zte-npu-pon zte-fnoffload zte-zx279201 npu-tun cfg80211 mac80
         count=$((count+1))
     done
     (( count > 0 )) || die "Empty kernel package: $pkg"
+done
+
+# Ensure no shipped kernel module APK retains a split .BTF section.
+for apkfile in "$feed"/kmod-*.apk; do
+    dest=$work/btf-check
+    rm -rf "$dest"
+    mkdir "$dest"
+    "$apk" extract --keys-dir "$work/keys" --destination "$dest" "$apkfile" >/dev/null
+    for mod in "$dest/lib/modules/$linux/"*.ko{,.xz,.gz,.zst}; do
+        [[ -f $mod ]] || continue
+        case $mod in
+            *.xz) xz -dc "$mod" > "${mod%.xz}"; mod=${mod%.xz} ;;
+            *.gz) gzip -dc "$mod" > "${mod%.gz}"; mod=${mod%.gz} ;;
+            *.zst) zstd -dqc "$mod" > "${mod%.zst}"; mod=${mod%.zst} ;;
+        esac
+        sections=$("$readelf" -SW "$mod") || die "Cannot inspect ELF: $mod"
+        [[ $sections =~ [^[:space:]] ]] || die "Empty ELF section table: $mod"
+        if [[ $sections =~ $btf_re ]]; then
+            die "Unexpected .BTF section in module $mod from $apkfile"
+        fi
+    done
+    rm -rf "$dest"
 done
 
 # Compare the compiled cfg80211 load offset with offsetof() from this exact kernel.

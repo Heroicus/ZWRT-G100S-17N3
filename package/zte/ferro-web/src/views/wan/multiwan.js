@@ -24,7 +24,6 @@ const MWAN_MODES = [
   ['isp_routing', '运营商智能分流', '电信 / 联通 / 移动 / 教育网定向出口'],
 ];
 const ISPS = [['ct', '中国电信', 'CT'], ['cu', '中国联通', 'CU'], ['cm', '中国移动', 'CM'], ['cernet', '中国教育网', 'CERNET']];
-const BRIDGE_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5'];
 const BRIDGE_VLANS = [
   ['untag', '光猫解 VLAN，下级主路由直接拨号（推荐）', '下级主路由直接填账号密码拨号，无需再设 VLAN。'],
   ['passthrough', '全 VLAN 透传', '保留原 VLAN 标签，由下级主路由自行拆分。'],
@@ -70,11 +69,21 @@ function lineStatus(line, redialing) {
 
 function openWanModeModal(ctx, target, wm, onReload) {
   const dis = ctx.api.isReplayMode(), toBr = target === 'bridge';
-  const rawP = Array.isArray(wm.available_ports) && wm.available_ports.length ? wm.available_ports : BRIDGE_PORTS;
   const upBase = String(wm.wan_base_device || '').trim().toLowerCase();
-  const ports = rawP.filter((p) => String(p).toLowerCase() !== upBase);
-  const avail = ports.length ? ports : rawP;
-  let bPort = avail.includes(wm.bridge_port) ? wm.bridge_port : avail[0];
+  const isBridgeLan = (p) => {
+    const s = String(p || '').trim().toLowerCase();
+    return /^lan\d+$/.test(s) && s !== upBase;
+  };
+  const srcP = Array.isArray(wm.bridge_port_candidates) && wm.bridge_port_candidates.length
+    ? wm.bridge_port_candidates
+    : Array.isArray(wm.br_lan_ports) && wm.br_lan_ports.length
+      ? wm.br_lan_ports
+      : (Array.isArray(wm.available_ports) ? wm.available_ports : []);
+  const filtered = [...new Set(srcP.filter(isBridgeLan))];
+  const avail = wm.mode === 'bridge' && wm.bridge_port && isBridgeLan(wm.bridge_port) && !filtered.includes(wm.bridge_port)
+    ? [wm.bridge_port, ...filtered]
+    : filtered;
+  let bPort = avail.includes(wm.bridge_port) ? wm.bridge_port : (avail[0] || '');
   let bVlan = wm.bridge_vlan_mode === 'passthrough' ? 'passthrough' : 'untag';
   const lanIp = wm.lan_ip || '192.168.10.1', errHost = h('div', null);
   const body = h('div', { class: 'stack', style: { gap: '12px' } }, errHost);
@@ -82,7 +91,7 @@ function openWanModeModal(ctx, target, wm, onReload) {
   if (toBr) {
     body.appendChild(renderAlert('warn', '切换前请核对网线连接',
       `选中的桥接网口会立即移出 br-lan，请勿把当前管理电脑插在该口上。其余 LAN 口与 Wi-Fi 仍可通过 ${lanIp} 管理；原宽带凭据将保留。`));
-    body.appendChild(renderField('桥接出口（接下级主路由 WAN）', renderSelect(avail.map((p) => [p, pLabel(p)]), bPort, { disabled: dis, onChange: (e) => { bPort = e.target.value; } })));
+    body.appendChild(renderField('桥接出口（接下级主路由 WAN）', renderSelect(avail.length ? avail.map((p) => [p, pLabel(p)]) : [['', '无可用物理 LAN 口']], bPort, { disabled: dis || !avail.length, onChange: (e) => { bPort = e.target.value; } })));
     const vWrap = h('div', { class: 'stack', style: { gap: '8px' } });
     const drawV = () => { clearEl(vWrap); for (const [id, t, d] of BRIDGE_VLANS) vWrap.appendChild(mkChoice(bVlan === id, dis, () => { bVlan = id; drawV(); }, t, d, '已选')); };
     drawV();
@@ -101,10 +110,21 @@ function openWanModeModal(ctx, target, wm, onReload) {
     label: toBr ? '确认切换为桥接' : '确认切回路由', busyLabel: '切换中…', cls: toBr ? 'btn btn-danger' : 'btn btn-primary',
     dis, errHost, errTitle: '切换失败',
     run: async () => {
+      if (toBr && !bPort) { errHost.appendChild(renderAlert('warn', '无可用网口', '当前 br-lan 中没有可移作桥接的物理 LAN 口。')); return false; }
       const res = await ctx.api.post('/api/wan/mode', toBr ? { mode: 'bridge', bridge_port: bPort, bridge_vlan_mode: bVlan } : { mode: 'router' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
       if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '切换失败');
       ctx.store.closeModal();
-      ctx.store.toast(toBr ? `已切换为桥接模式（${pShort(bPort)}）` : '已切回路由模式', 'ok');
+      const baseMsg = toBr ? `已切换为桥接模式（${pShort(bPort)}）` : '已切回路由模式';
+      if (res?.confirm_required === true || (res?.tx_id && res?.confirmed !== true && res?.confirm_required !== false)) {
+        const raw = res.deadline_remaining_s ?? res.rollback_timeout_s;
+        const rem = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
+        const txId = String(res.tx_id || '').trim();
+        const txKind = String(res.tx_kind || 'net_tx').trim() || 'net_tx';
+        ctx.store.setState?.({ txStatus: { tx_id: txId, tx_kind: txKind, phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+        ctx.store.toast(`${baseMsg}，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动恢复`, 'warn', 8000);
+      } else {
+        ctx.store.toast(baseMsg, 'ok');
+      }
       await onReload();
     },
   }));
@@ -577,6 +597,21 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
     wm = wR.status === 'fulfilled' && wR.value?.mode ? wR.value : null;
     draw();
   }
+
+  const onTxReverted = () => {
+    if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    loadAll();
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('ferro:tx-reverted', onTxReverted);
+  }
+  wrap._cleanup = () => {
+    for (const id of timers.values()) clearTimeout(id);
+    timers.clear();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('ferro:tx-reverted', onTxReverted);
+    }
+  };
 
   await loadAll();
   return wrap;

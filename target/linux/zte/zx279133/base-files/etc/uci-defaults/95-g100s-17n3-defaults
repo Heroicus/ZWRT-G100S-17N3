@@ -48,7 +48,7 @@ g100_conntrack_defaults() {
 }
 g100_conntrack_defaults
 
-# Configure zstd ZRAM dynamically from non-CMA RAM (192M / 256M / 512M)
+# Configure lz4 ZRAM dynamically from non-CMA RAM (192M / 256M / 512M)
 # without re-enabling the service if the user disabled it in System -> Startup.
 if [ -x /etc/init.d/zram ]; then
 	_zram_mb=192
@@ -68,7 +68,7 @@ if [ -x /etc/init.d/zram ]; then
 	[ -z "$(uci -q get system.@system[0].zram_size_mb)" ] && \
 		uci -q set system.@system[0].zram_size_mb="$_zram_mb"
 	[ -z "$(uci -q get system.@system[0].zram_comp_algo)" ] && \
-		uci -q set system.@system[0].zram_comp_algo='zstd'
+		uci -q set system.@system[0].zram_comp_algo='lz4'
 	uci -q commit system
 fi
 
@@ -381,7 +381,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.3/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.4/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

@@ -132,7 +132,8 @@ define KernelPackage/fs-cifs
 	CONFIG_CIFS_UPCALL=n
   FILES:= \
 	$(LINUX_DIR)/fs/smb/client/cifs.ko
-  AUTOLOAD:=$(call AutoLoad,30,cifs)
+  # G100 loads CIFS on demand when mounting a share.
+  AUTOLOAD:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n6) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6)),,$(call AutoLoad,30,cifs))
   $(call AddDepends/nls)
   DEPENDS+= \
     +kmod-fs-smbfs-common \
@@ -439,7 +440,8 @@ define KernelPackage/fs-netfs
 	CONFIG_FSCACHE=y \
 	CONFIG_FSCACHE_STATS=y
   FILES:=$(wildcard $(LINUX_DIR)/fs/netfs/netfs.ko)
-  AUTOLOAD:=$(if $(wildcard $(LINUX_DIR)/fs/netfs/netfs.ko),$(call AutoLoad,28,netfs))
+  # G100 loads NETFS on demand via module dependency (e.g. CIFS).
+  AUTOLOAD:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n6) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6)),,$(if $(wildcard $(LINUX_DIR)/fs/netfs/netfs.ko),$(call AutoLoad,28,netfs)))
 endef
 
 $(eval $(call KernelPackage,fs-netfs))
@@ -601,7 +603,8 @@ define KernelPackage/fs-ntfs3
   KCONFIG:= CONFIG_NTFS3_FS CONFIG_NTFS3_FS_POSIX_ACL=y
   FILES:=$(LINUX_DIR)/fs/ntfs3/ntfs3.ko
   $(call AddDepends/nls)
-  AUTOLOAD:=$(call AutoLoad,80,ntfs3)
+  # G100 loads NTFS3 on demand from mount.ntfs.
+  AUTOLOAD:=$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100p-17n6) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m) $(CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6)),,$(call AutoLoad,80,ntfs3))
 endef
 
 define KernelPackage/fs-ntfs3/description

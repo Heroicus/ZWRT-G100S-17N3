@@ -1567,6 +1567,12 @@ pub fn confirm_tx_at(state_dir: &Path, now_sec: u64) -> Result<TransactionState,
             attempted: "confirm".to_string(),
         });
     }
+    if journal.deadline_sec > 0 && now_sec >= journal.deadline_sec {
+        return Err(TxError::InvalidTransition {
+            current_phase: TxPhase::Applied,
+            attempted: "confirm_expired".to_string(),
+        });
+    }
 
     // Verify active config has not been externally overwritten while pending.
     let active_path = if journal.active_config_path.is_empty() {
@@ -2389,5 +2395,47 @@ pub fn run_txguard(opts: &TxGuardRunOptions) -> Result<TxGuardRunReport, TxError
 
         let remaining = deadline_dur.saturating_sub(elapsed);
         thread::sleep(remaining.min(poll_dur));
+    }
+}
+
+#[cfg(test)]
+mod confirm_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn confirm_tx_at_rejects_expired_deadline() {
+        let dir = PathBuf::from(format!("/tmp/zwrt_txcfg_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("config.toml");
+        let base = ZwrtConfig::default();
+        base.save_atomic(&active).unwrap();
+
+        let mut cand = base.clone();
+        cand.system.hostname = "exp-test".to_string();
+        let opts = TxOptions {
+            timeout_secs: 30,
+            ..TxOptions::default()
+        };
+        let (st, _) = begin_tx_at(&dir, &active, &cand, &opts, 2000).unwrap();
+        assert_eq!(st.deadline_sec, 2030);
+
+        let err = confirm_tx_at(&dir, 2030).unwrap_err();
+        assert_eq!(
+            err,
+            TxError::InvalidTransition {
+                current_phase: TxPhase::Applied,
+                attempted: "confirm_expired".to_string(),
+            }
+        );
+
+        let err_late = confirm_tx_at(&dir, 2099).unwrap_err();
+        assert_eq!(err_late, err);
+
+        // Confirming before deadline still succeeds.
+        let ok = confirm_tx_at(&dir, 2029).unwrap();
+        assert_eq!(ok.phase, TxPhase::Confirmed);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

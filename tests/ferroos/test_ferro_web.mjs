@@ -21,6 +21,27 @@ import { NAV_DOMAINS, getAllCanonicalRoutes, parseHash } from '../../package/zte
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
+import {
+  devNorm,
+  devMeta,
+  normalizeDevices,
+  candidatePhysicalPorts,
+  validateDeviceName,
+  renderInterfacesTab,
+} from '../../package/zte/ferro-web/src/views/wan/interfaces.js';
+import {
+  resolveRadios,
+  bandOf,
+  pickPrimarySsid,
+  pickPrimaryMlo,
+  resolveMlo,
+  evaluateMloPoll,
+  renderRadiosTab,
+} from '../../package/zte/ferro-web/src/views/wireless/radios.js';
+import { mountAppShell } from '../../package/zte/ferro-web/src/shell/app-shell.js';
+import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
+import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
+import { renderMeshTab } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -41,10 +62,15 @@ function installMiniDom() {
       className: '',
       textContent: '',
       value: '',
+      checked: false,
       disabled: false,
       get firstChild() { return this.children[0] || null; },
-      setAttribute(k, v) { this.attrs[k] = String(v); },
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+        if (k === 'value') this.value = String(v);
+      },
       getAttribute(k) { return this.attrs[k]; },
+      removeAttribute(k) { delete this.attrs[k]; },
       appendChild(c) { this.children.push(c); return c; },
       removeChild(c) {
         const i = this.children.indexOf(c);
@@ -54,6 +80,13 @@ function installMiniDom() {
       addEventListener(ev, fn) {
         (this.listeners[ev] ||= []).push(fn);
       },
+      async dispatch(ev, eventObj = {}) {
+        const e = { preventDefault() {}, target: this, ...eventObj };
+        for (const fn of this.listeners[ev] || []) {
+          await fn(e);
+        }
+      },
+      click() { return this.dispatch('click'); },
       remove() {},
     };
   }
@@ -61,6 +94,16 @@ function installMiniDom() {
     if (!node) return '';
     if (node.nodeType === 3) return node.textContent || '';
     return (node.textContent || '') + (node.children || []).map(collectText).join(' ');
+  }
+  function walk(node, fn) {
+    if (!node || typeof node !== 'object') return;
+    fn(node);
+    for (const c of node.children || []) walk(c, fn);
+  }
+  function findAll(root, pred) {
+    const out = [];
+    walk(root, (n) => { if (pred(n)) out.push(n); });
+    return out;
   }
   globalThis.document = {
     documentElement: makeNode('html'),
@@ -71,6 +114,8 @@ function installMiniDom() {
   };
   return {
     collectText,
+    walk,
+    findAll,
     restore() {
       globalThis.document = prevDoc;
     },
@@ -385,5 +430,937 @@ test('ferro-web core sources have zero AI/MCP artifacts and zero external CDN/fo
     for (const pat of forbiddenExternal) {
       assert.equal(pat.test(text), false, `${rel} matched forbidden external link ${pat}`);
     }
+  }
+});
+
+test('device normalization, CRUD (8021ad/8021q/macvlan, txqueuelen=0, DEVICE_IN_USE) and LAN save tx banner', async () => {
+  assert.equal(devNorm('8021ad', 'eth1.100'), '8021ad');
+  assert.deepEqual(devMeta('8021ad', 'eth1.100'), ['warn', '802.1ad QinQ']);
+  assert.equal(devNorm('8021q', 'lan4.100'), '8021q');
+  assert.equal(devNorm('macvlan', 'mv0'), 'macvlan');
+  assert.equal(devNorm('', 'br-lan.100', true), '8021q');
+  assert.equal(devNorm('bridge', 'br-lan', true), 'bridge');
+  assert.equal(devNorm('bridge', 'br.iot', false), 'bridge');
+  assert.equal(devNorm('bridge', 'br.iot', true), 'bridge');
+  assert.equal(devNorm('macvlan', 'mv.0', false), 'macvlan');
+
+  assert.equal(validateDeviceName('lan4.100', []), null);
+  assert.ok(validateDeviceName('br-iot', ['br-iot']));
+  assert.ok(validateDeviceName('device-name-too-long', []));
+  assert.ok(validateDeviceName('@device[0]', []));
+  assert.ok(validateDeviceName('eth/0', []));
+
+  const devicesPayload = {
+    devices: [
+      { name: 'br-lan', type: 'bridge', section: 'cfg_brlan', configured: true, managed: false, protected: true, can_edit: true, can_delete: false, can_be_parent: true, can_be_bridge_port: false, configured_ports: ['lan1'], runtime_ports: ['lan1', 'phy0-ap0'], blocked_reason: '管理网桥不可删除', references: ['network.lan'] },
+      { name: 'br-iot', type: 'bridge', section: 'cfg_briot', configured: true, managed: false, protected: false, can_edit: true, can_delete: true, can_be_parent: true, configured_ports: ['lan4'], runtime_ports: ['lan4'], mtu: 1500, txqueuelen: 0, references: [] },
+      { name: 'br.iot', type: 'bridge', section: 'cfg_brdot', configured: true, managed: false, protected: false, can_edit: true, can_delete: true, configured_ports: [], references: [] },
+      { name: 'br-lan.100', type: '', operstate: 'down' },
+      { name: 'eth1.200', type: '8021ad', section: 'cfg_q', configured: true, managed: false, can_edit: true, can_delete: true, ifname: 'eth1', vid: 200, references: [] },
+      { name: 'mv0', type: 'macvlan', ifname: 'lan4', mode: 'bridge', can_delete: true, references: [] },
+      { name: 'lan4', type: 'netdev', configured: true, managed: false, protected: true, can_edit: true, can_delete: false, can_be_bridge_port: true, operstate: 'up' },
+      { name: 'pon', type: 'netdev', managed: true, protected: true, can_edit: false, can_delete: false, can_be_parent: false, can_be_bridge_port: false },
+      { name: 'fttr0', type: 'netdev', managed: true },
+      { name: 'zx201_conduit', type: 'netdev', protected: true },
+    ],
+    interfaces: [
+      { name: 'lan', device: 'br-lan', config_device: 'br-lan', proto: 'static', ipaddr: '192.168.10.1', netmask: '255.255.255.0', zone: 'lan', up: true },
+    ],
+    zones: ['lan', 'wan'],
+  };
+
+  const normalized = normalizeDevices(devicesPayload);
+  const byName = new Map(normalized.map((d) => [d.name, d]));
+  assert.equal(byName.get('br.iot').type, 'bridge');
+  assert.equal(byName.get('br-lan.100').type, '8021q');
+  assert.equal(byName.get('eth1.200').type, '8021ad');
+  assert.equal(byName.get('mv0').type, 'macvlan');
+  assert.deepEqual(byName.get('br-lan').configured_ports, ['lan1']);
+  assert.deepEqual(byName.get('br-lan').runtime_ports, ['lan1', 'phy0-ap0']);
+  assert.deepEqual(candidatePhysicalPorts(normalized), ['lan4']);
+
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const posts = [];
+    let deleteConflict = false;
+    let postResp = { ok: true, confirm_required: true, tx_id: 'tx-dev-99', tx_kind: 'net_tx', deadline_remaining_s: 90 };
+    const ctx = {
+      store,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wan/interfaces' ? devicesPayload : {}),
+        post: async (url, body) => {
+          posts.push({ url, body });
+          if (body?.action === 'delete_device' && deleteConflict) {
+            throw new ApiError(409, 'DEVICE_IN_USE', '设备仍被引用', 'req-in-use', { references: ['network.iot', 'firewall.zone_iot'] });
+          }
+          return postResp;
+        },
+      },
+    };
+
+    const view = await renderInterfacesTab(ctx, 'devices');
+    const txt = dom.collectText(view);
+    assert.ok(txt.includes('+ 添加设备配置') && txt.includes('802.1ad QinQ') && txt.includes('MAC VLAN') && txt.includes('已配置，待绑定'));
+    const rows = dom.findAll(view, (n) => n.tagName === 'TR' && n.children.length === 7 && n.children[0].tagName === 'TD');
+    const rowOps = (name) => dom.findAll(rows.find((r) => dom.collectText(r.children[0]).includes(name)).children[6], (n) => n.tagName === 'BUTTON');
+    assert.equal(rowOps('br-iot').length, 2);
+    assert.equal(rowOps('br-lan').length, 1);
+    assert.equal(rowOps('pon').length, 0);
+
+    // Edit br-iot (txqueuelen=0), change only MTU -> succeeds and sets 90s txStatus
+    await rowOps('br-iot')[0].click();
+    const mtuIn = dom.findAll(store.getState().modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.min === '576')[0];
+    mtuIn.value = '1492';
+    await mtuIn.dispatch('input');
+    await dom.findAll(store.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存配置'))[0].click();
+    assert.deepEqual(posts[0].body, { action: 'save_device', name: 'br-iot', section: 'cfg_briot', type: 'bridge', mtu: 1492 });
+    assert.equal(store.getState().txStatus?.tx_id, 'tx-dev-99');
+    assert.equal(store.getState().txStatus?.tx_kind, 'net_tx');
+    assert.equal(store.getState().txStatus?.deadline_remaining_s, 90);
+
+    // Create bridge modal includes protected:true lan4 and excludes managed pon
+    await dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('+ 添加设备配置'))[0].click();
+    const portLabels = dom.findAll(store.getState().modal.content, (n) => n.tagName === 'LABEL').map((l) => dom.collectText(l).trim());
+    assert.ok(portLabels.includes('lan4'));
+    assert.equal(portLabels.includes('pon'), false);
+
+    // Delete 409 DEVICE_IN_USE surfaces references
+    deleteConflict = true;
+    await rowOps('br-iot')[1].click();
+    await dom.findAll(store.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认删除'))[0].click();
+    const delTxt = dom.collectText(store.getState().modal.content);
+    assert.ok(delTxt.includes('network.iot') && delTxt.includes('firewall.zone_iot'));
+
+    // Logical LAN edit save triggers 90s txStatus, managed interfaces hide stop/edit/delete
+    const ifacesPayload = {
+      ...devicesPayload,
+      interfaces: [
+        { name: 'lan', device: 'br-lan', config_device: 'br-lan', proto: 'static', ipaddr: '192.168.10.1', netmask: '255.255.255.0', zone: 'lan', protected: true, up: true },
+        { name: 'wan6', device: 'pon', proto: 'dhcpv6', up: true },
+        { name: 'zte_pon_l2_66', device: 'pon.66', proto: 'none', up: true },
+        { name: 'zte_pon_1', device: 'pon.41', proto: 'dhcp', up: true },
+        { name: 'zx201_conduit', device: 'eth0', proto: 'none', up: true },
+        { name: 'wan_bridge', device: 'br-wan-bridge', proto: 'none', up: true },
+        { name: 'cust_ro', device: 'eth2', proto: 'dhcp', managed: true, up: true },
+      ],
+    };
+    const ipv6Payload = {
+      interfaces: [
+        { name: 'lan', proto: 'static' },
+        { name: 'wan6', proto: 'dhcpv6' },
+        { name: 'zte_pon_l2_66', proto: 'none' },
+      ],
+    };
+    const origGet = ctx.api.get;
+    ctx.api.get = async (url) => (url === '/api/wan/interfaces' ? ifacesPayload : url === '/api/wan/ipv6' ? ipv6Payload : origGet(url));
+    postResp = { ok: true, confirm_required: true, tx_id: 'net-lan-1', tx_kind: 'net_tx', deadline_remaining_s: 90 };
+    const ifView = await renderInterfacesTab(ctx, 'interfaces');
+    const cards = dom.findAll(ifView, (n) => String(n.className).includes('iface-card'));
+    const lanCard = cards.find((c) => dom.collectText(c).includes('LAN'));
+    const lanLabels = dom.findAll(lanCard, (n) => n.tagName === 'BUTTON').map((b) => dom.collectText(b).trim());
+    assert.equal(lanLabels.includes('编辑'), true, 'protected lan must keep 编辑');
+    assert.equal(lanLabels.includes('停止'), false, 'protected lan must hide 停止');
+    assert.equal(lanLabels.includes('删除'), false, 'protected lan must hide 删除');
+    assert.equal(dom.collectText(lanCard).includes('受托管'), false, 'protected lan must not show 受托管');
+    for (const roName of ['ZTE_PON_1', 'ZX201_CONDUIT', 'WAN_BRIDGE', 'CUST_RO']) {
+      const card = cards.find((c) => dom.collectText(c).includes(roName));
+      assert.ok(card, `missing card ${roName}`);
+      const labels = dom.findAll(card, (n) => n.tagName === 'BUTTON').map((b) => dom.collectText(b).trim());
+      assert.equal(labels.includes('停止'), false, `${roName} must hide 停止`);
+      assert.equal(labels.includes('编辑'), false, `${roName} must hide 编辑`);
+      assert.equal(labels.includes('删除'), false, `${roName} must hide 删除`);
+      assert.ok(dom.collectText(card).includes('受托管'));
+    }
+    const v6View = await renderInterfacesTab(ctx, 'ipv6');
+    const v6Rows = dom.findAll(v6View, (n) => n.tagName === 'TR' && n.children.length === 5 && n.children[0].tagName === 'TD');
+    const v6RowBy = (n) => v6Rows.find((r) => dom.collectText(r.children[0]).includes(n));
+    assert.equal(dom.findAll(v6RowBy('ZTE_PON_L2_66').children[4], (n) => n.tagName === 'BUTTON').length, 0);
+    assert.ok(dom.collectText(v6RowBy('ZTE_PON_L2_66').children[4]).includes('受托管'));
+    assert.equal(dom.findAll(v6RowBy('LAN').children[4], (n) => n.tagName === 'BUTTON').length, 1);
+    assert.equal(dom.findAll(v6RowBy('WAN6').children[4], (n) => n.tagName === 'BUTTON').length, 1);
+    v6View._cleanup?.();
+    await dom.findAll(lanCard, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('编辑'))[0].click();
+    await dom.findAll(store.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存并应用'))[0].click();
+    assert.equal(store.getState().txStatus?.tx_id, 'net-lan-1');
+    assert.equal(store.getState().txStatus?.deadline_remaining_s, 90);
+    ifView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+// Helper: deterministic fake clock + timer scheduler
+function installFakeTimers() {
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const prevDateNow = Date.now;
+  let now = 1_700_000_000_000;
+  let nextId = 1;
+  const timers = new Map();
+  globalThis.Date.now = () => now;
+  globalThis.setTimeout = (fn, ms = 0) => {
+    const id = nextId++;
+    const delay = Math.max(0, Number(ms) || 0);
+    timers.set(id, { fn, due: now + delay, ms: delay, interval: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  globalThis.setInterval = (fn, ms = 0) => {
+    const id = nextId++;
+    const delay = Math.max(1, Number(ms) || 1);
+    timers.set(id, { fn, due: now + delay, ms: delay, interval: true });
+    return id;
+  };
+  globalThis.clearInterval = (id) => { timers.delete(id); };
+  const flushMicrotasks = async (n = 8) => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
+  async function stepNext() {
+    if (!timers.size) return false;
+    let bestId = null;
+    let best = null;
+    for (const [id, entry] of timers.entries()) {
+      if (!best || entry.due < best.due) { bestId = id; best = entry; }
+    }
+    now = Math.max(now, best.due);
+    if (best.interval) best.due = now + best.ms;
+    else timers.delete(bestId);
+    await best.fn();
+    await flushMicrotasks();
+    return true;
+  }
+  async function advanceBy(ms) {
+    const target = now + ms;
+    let ran = 0;
+    while (timers.size && ran < 1000) {
+      let best = null;
+      for (const entry of timers.values()) if (!best || entry.due < best.due) best = entry;
+      if (!best || best.due > target) break;
+      await stepNext();
+      ran += 1;
+    }
+    now = Math.max(now, target);
+    await flushMicrotasks();
+  }
+  return {
+    get pendingCount() { return timers.size; },
+    pollPendingCount() { return [...timers.values()].filter((t) => !t.interval && t.ms <= 2000).length; },
+    intervalCount() { return [...timers.values()].filter((t) => t.interval).length; },
+    get now() { return now; },
+    stepNext,
+    advanceBy,
+    flushMicrotasks,
+    restore() {
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+      globalThis.setInterval = prevSetInterval;
+      globalThis.clearInterval = prevClearInterval;
+      globalThis.Date.now = prevDateNow;
+    },
+  };
+}
+
+test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, disables on expiry, and shows single failure alert', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  let revertedEvents = 0;
+  winEt.addEventListener('ferro:tx-reverted', () => { revertedEvents += 1; });
+  try {
+    const mwStore = createStore();
+    let mwModeGet = 0;
+    const mwCtx = {
+      store: mwStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wan/mode') {
+            mwModeGet += 1;
+            return { mode: 'router', wan_proto: 'pppoe', bridge_port: 'lan1', bridge_port_candidates: ['lan2', 'lan3'], br_lan_ports: ['lan1', 'lan2', 'lan3', 'fttr0', 'pon'], available_ports: ['lan1', 'lan2', 'lan3', 'lan4'], lan_ip: '192.168.10.1' };
+          }
+          return { lines: [] };
+        },
+        post: async () => ({ ok: true, confirm_required: true, tx_id: 'net-mw-1', deadline_remaining_s: 90 }),
+      },
+    };
+    const mwView = await renderMultiwanTab(mwCtx, 'dial');
+    const mwGetsBefore = mwModeGet;
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(mwModeGet, mwGetsBefore + 1, 'multiwan reloads on ferro:tx-reverted');
+    await dom.findAll(mwView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('切换为桥接模式'))[0].click();
+    const portVals = dom.findAll(mwStore.getState().modal.content, (n) => n.tagName === 'OPTION').map((o) => o.attrs?.value ?? o.value);
+    assert.deepEqual(portVals, ['lan2', 'lan3']);
+    await dom.findAll(mwStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认切换为桥接'))[0].click();
+    assert.equal(mwStore.getState().txStatus?.tx_id, 'net-mw-1');
+    assert.equal(mwStore.getState().txStatus?.tx_kind, 'net_tx');
+    const mwGetsAfterSubmit = mwModeGet;
+    mwView._cleanup?.();
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(mwModeGet, mwGetsAfterSubmit, 'multiwan unbinds ferro:tx-reverted on cleanup');
+
+    const posts = [];
+    let txRefreshCount = 0;
+    let txFailRemaining = 0;
+    let clearOnRefresh = false;
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'net-A', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied', deadline_remaining_s: 90 },
+    });
+    store.bindHooks({
+      refreshTxStatus: async () => {
+        txRefreshCount += 1;
+        if (txFailRemaining > 0) {
+          txFailRemaining -= 1;
+          throw new Error('network restarting');
+        }
+        if (clearOnRefresh) store.setState({ txStatus: null });
+      },
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const api = {
+      isReplayMode: () => false,
+      get: async () => ({}),
+      post: async (url, body) => {
+        posts.push({ url, body });
+        if (url === '/api/tx/confirm') throw new Error('模拟重试');
+        return { ok: true };
+      },
+      authStatus: async () => ({ password_empty: false }),
+    };
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    await ft.flushMicrotasks();
+
+    const getBtns = () => {
+      const banner = dom.findAll(root, (n) => n.className === 'tx-banner')[0];
+      assert.ok(banner, 'tx-banner must render');
+      const btns = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
+      return { confirmBtn: btns[0], rollbackBtn: btns[1] };
+    };
+    let { confirmBtn, rollbackBtn } = getBtns();
+    await confirmBtn.click();
+    assert.deepEqual(posts[0], { url: '/api/tx/confirm', body: { tx_id: 'net-A', tx_kind: 'net_tx' } });
+    assert.equal(confirmBtn.disabled, false);
+    const revBefore = revertedEvents;
+    await rollbackBtn.click();
+    assert.deepEqual(posts[1], { url: '/api/tx/rollback', body: { tx_id: 'net-A', tx_kind: 'net_tx' } });
+    assert.equal(revertedEvents, revBefore + 1, 'rollback emits ferro:tx-reverted');
+
+    const prevRef = txRefreshCount;
+    clearOnRefresh = true;
+    store.setState({ txStatus: { tx_id: 'net-B', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied', deadline_remaining_s: 3 } });
+    await ft.flushMicrotasks();
+    ({ confirmBtn, rollbackBtn } = getBtns());
+    await ft.advanceBy(3500);
+    assert.equal(confirmBtn.disabled, true);
+    assert.equal(rollbackBtn.disabled, true);
+    assert.equal(ft.intervalCount(), 0);
+    assert.equal(txRefreshCount, prevRef + 1);
+    assert.equal(revertedEvents, revBefore + 2, 'expiry revert emits ferro:tx-reverted');
+
+    // Expiry retries every 3s on transient failure then emits ferro:tx-reverted when cleared
+    const prevRefRetry = txRefreshCount;
+    txFailRemaining = 2;
+    clearOnRefresh = true;
+    store.setState({ txStatus: { tx_id: 'net-C', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied', deadline_remaining_s: 1 } });
+    await ft.flushMicrotasks();
+    await ft.advanceBy(7500);
+    assert.equal(txRefreshCount, prevRefRetry + 3);
+    assert.equal(revertedEvents, revBefore + 3, 'retry after failure emits ferro:tx-reverted');
+
+    // interfaces.js reloads on ferro:tx-reverted and unbinds on _cleanup
+    let ifGets = 0;
+    const ifCtx = {
+      store: createStore(),
+      api: { isReplayMode: () => false, get: async (u) => { if (u === '/api/wan/interfaces') ifGets += 1; return { interfaces: [], devices: [] }; }, post: async () => ({ ok: true }) },
+    };
+    const ifView = await renderInterfacesTab(ifCtx, 'interfaces');
+    assert.equal(ifGets, 1);
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(ifGets, 2);
+    ifView._cleanup?.();
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(ifGets, 2);
+
+    for (const phase of ['reload_failed', 'rollback_failed']) {
+      store.setState({ txStatus: { tx_id: 'net-F', tx_kind: 'net_tx', phase, detail: `err-${phase}` } });
+      await ft.flushMicrotasks();
+      assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0);
+      const alerts = dom.findAll(root, (n) => String(n.className).includes('alert-danger'));
+      assert.equal(alerts.length, 1);
+      assert.ok(dom.collectText(alerts[0]).includes(`err-${phase}`));
+    }
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only modes, confirmations and snapshot restore', async () => {
+  const emptyMlo = resolveMlo({}, []);
+  assert.equal(emptyMlo.canEnable, false);
+  assert.equal(emptyMlo.managed, false);
+
+  const thirdParty = resolveMlo({ managed: false, configured: true, active: true, can_enable: false, can_disable: false, reason: '非本系统管理' }, [{ device: 'radio0,radio1', mld: 'custom0' }]);
+  assert.equal(thirdParty.thirdParty, true);
+
+  const { radio2g, radio5g, radioMap } = resolveRadios([
+    { name: 'radio0', band: '5g', channel: '36', htmode: 'EHT160' },
+    { name: 'radio1', band: '2g', channel: '6', htmode: 'EHT40' },
+  ]);
+  assert.equal(radio2g.name, 'radio1');
+  assert.equal(radio5g.name, 'radio0');
+  assert.equal(bandOf({ device: 'radio1' }, radioMap), '2g');
+  assert.equal(bandOf({ device: 'radio0' }, radioMap), '5g');
+
+  const ssids = [
+    { uci_section: 'zmesh_iot_radio0', name: 'zmesh_iot_radio0', device: 'radio1', ssid: 'MyIoT', disabled: false, ap_enabled: true, role: 'iot', is_primary: false },
+    { uci_section: 'default_radio1', name: 'default_radio1', device: 'radio1', ssid: 'Home-2G', encryption: 'psk2', has_key: true, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+    { uci_section: 'default_radio0', name: 'default_radio0', device: 'radio0', ssid: 'Home-5G', encryption: 'sae', has_key: true, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+  ];
+  assert.equal(pickPrimarySsid(ssids, radioMap, '2g').uci_section, 'default_radio1');
+  assert.equal(pickPrimarySsid(ssids, radioMap, '5g').uci_section, 'default_radio0');
+
+  const foreignMld = { section: 'custom_mld', uci_section: 'custom_mld', name: 'custom_mld', device: 'radio0,radio1', mld: 'custom0', role: 'mlo', readonly: true, ssid: 'ForeignMLD', encryption: 'sae', disabled: false, ap_enabled: true };
+  const managedMld = { section: 'zte_wifi7_mlo', uci_section: 'zte_wifi7_mlo', name: 'zte_wifi7_mlo', device: 'radio0,radio1', mld: 'zte-mld0', role: 'mlo', managed: true, readonly: true, ssid: 'RealMLO', encryption: 'sae-compat', has_key: true, disabled: false, hidden: true, ap_enabled: true };
+  assert.equal(pickPrimaryMlo([foreignMld, managedMld], [foreignMld, managedMld]).name, 'zte_wifi7_mlo');
+  assert.equal(pickPrimaryMlo([foreignMld], [foreignMld]), null);
+
+  const dom = installMiniDom();
+  try {
+    // 1. Enable modal with required_confirmations + dynamic sae/sae-compat copy
+    const store = createStore();
+    const posts = [];
+    const ctxOff = {
+      store,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? {
+              radios: [
+                { name: 'radio0', band: '5g', channel: '52', htmode: 'EHT160', ap_enabled: true },
+                { name: 'radio1', band: '2g', channel: '6', htmode: 'EHT40', ap_enabled: true },
+              ],
+              wifi7_live: {
+                mlo: {
+                  managed: false, configured: false, active: false, pending: false,
+                  can_enable: true, can_disable: false,
+                  required_confirmations: ['disable_80211r', 'select_source_band', 'upgrade_wpa3'],
+                  last_error: 'DFS 启动失败已回滚',
+                },
+              },
+            }
+          : url === '/api/wireless/ssids' ? { ssids } : {}),
+        post: async (url, body) => { posts.push({ url, body }); return { ok: true, pending: false }; },
+      },
+    };
+    const offView = await renderRadiosTab(ctxOff);
+    assert.ok(dom.collectText(offView).includes('DFS 启动失败已回滚'));
+    await dom.findAll(offView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 MLO'))[0].click();
+    const modal = store.getState().modal;
+    assert.ok(dom.collectText(modal.content).includes('WPA3-SAE'));
+    const encPick = dom.findAll(modal.content, (n) => n.tagName === 'SELECT')[0];
+    encPick.value = 'sae-compat';
+    await encPick.dispatch('change');
+    assert.ok(dom.collectText(modal.content).includes('RSN Override 2'));
+    const okBtn = dom.findAll(modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 MLO'))[0];
+    await okBtn.click();
+    assert.equal(posts.length, 0, 'must require upgrade checkbox');
+    const r2g = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '2g')[0];
+    r2g.checked = true; await r2g.dispatch('change');
+    const wpaCb = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
+    wpaCb.checked = true; await wpaCb.dispatch('change');
+    await okBtn.click();
+    assert.deepEqual(posts[0].body, {
+      action: 'set_mlo', mlo: true, enabled: true,
+      disable_80211r: true, source_band: '2g', upgrade_wpa3: true, encryption: 'sae-compat',
+    });
+
+    // 2. Managed MLO unified card: EHT-only htmodes, sae-compat preselected, blank-password save, third-party MLD readonly, disable snapshot restore
+    posts.length = 0;
+    const storeOn = createStore();
+    const ctxOn = {
+      store: storeOn,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? {
+              radios: [
+                { name: 'radio0', band: '2g', channel: '6', htmode: 'HE20', country: 'CN', ap_enabled: true },
+                { name: 'radio1', band: '5g', channel: '36', htmode: 'VHT80', country: 'CN', ap_enabled: true },
+              ],
+              wifi7_live: {
+                mlo: {
+                  managed: true, configured: true, active: true, pending: false, links: 2,
+                  can_disable: true, restore_mode: 'split', snapshot_available: true,
+                  ifname: 'zte-mld0', ssid: 'RealMLO', encryption: 'sae-compat',
+                },
+              },
+            }
+          : url === '/api/wireless/ssids' ? { ssids: [foreignMld, managedMld] } : {}),
+        post: async (url, body) => { posts.push({ url, body }); return { ok: true, pending: false }; },
+      },
+    };
+    const onView = await renderRadiosTab(ctxOn);
+    const form = dom.findAll(onView, (n) => n.tagName === 'FORM')[0];
+    const optVals = dom.findAll(form, (n) => n.tagName === 'OPTION').map((o) => o.attrs?.value ?? o.value);
+    assert.equal(optVals.includes('HE20'), false);
+    assert.equal(optVals.includes('VHT80'), false);
+    assert.ok(optVals.includes('EHT40') && optVals.includes('EHT160'));
+    const mloSelect = dom.findAll(form, (n) => n.tagName === 'SELECT').find((s) => dom.findAll(s, (o) => o.tagName === 'OPTION' && (o.attrs?.value ?? o.value) === 'sae-compat').length > 0);
+    assert.equal(mloSelect.value, 'sae-compat');
+    await form.dispatch('submit');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.action, 'save_mlo_unified');
+    assert.equal(posts[0].body.encryption, 'sae-compat');
+    assert.equal(posts[0].body.hidden, true);
+    assert.equal('key' in posts[0].body, false);
+
+    const foreignRow = dom.findAll(onView, (n) => n.tagName === 'TR' && n.children.length === 5 && n.children[0].tagName === 'TD').find((r) => dom.collectText(r.children[0]).includes('ForeignMLD'));
+    assert.ok(foreignRow && dom.collectText(foreignRow).includes('第三方 MLD · 只读'));
+    assert.equal(dom.findAll(foreignRow.children[4], (n) => n.tagName === 'BUTTON').length, 0);
+
+    posts.length = 0;
+    const mloSw = dom.findAll(onView, (n) => n.tagName === 'INPUT' && n.attrs?.['aria-label'] === 'MLO 总开关')[0];
+    await mloSw.dispatch('change');
+    const disModal = storeOn.getState().modal;
+    assert.ok(dom.collectText(disModal.content).includes('恢复开启 MLO 前的旧配置'));
+    await dom.findAll(disModal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认关闭 MLO'))[0].click();
+    assert.deepEqual(posts[0].body, { action: 'set_mlo', mlo: false, enabled: false, keep_current_creds: true });
+    posts.length = 0;
+    await mloSw.dispatch('change');
+    const disModal2 = storeOn.getState().modal;
+    const restoreOld = dom.findAll(disModal2.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-restore-creds' && n.attrs?.value === 'false')[0];
+    restoreOld.checked = true; await restoreOld.dispatch('change');
+    await dom.findAll(disModal2.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认关闭 MLO'))[0].click();
+    assert.deepEqual(posts[0].body, { action: 'set_mlo', mlo: false, enabled: false, keep_current_creds: false });
+    onView._cleanup();
+
+    // 3. Missing primaryMlo disables unified save
+    const ctxMiss = {
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? { radios: [radio2g, radio5g], wifi7_live: { mlo: { managed: true, configured: true, active: true, pending: false, links: 2, can_disable: true, ifname: 'zte-mld0', ssid: 'RealMLO' } } }
+          : { ssids: [] }),
+        post: async () => ({ ok: true }),
+      },
+    };
+    const missView = await renderRadiosTab(ctxMiss);
+    assert.equal(dom.findAll(dom.findAll(missView, (n) => n.tagName === 'FORM')[0], (n) => n.tagName === 'BUTTON' && n.attrs?.type === 'submit')[0].disabled, true);
+    missView._cleanup();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('MLO finite polling avoids false green, finishes on matching op, and stops cleanly at timeout', async () => {
+  const readyRadios = [
+    { name: 'radio0', band: '5g', disabled: false, ap_enabled: true },
+    { name: 'radio1', band: '2g', disabled: false, ap_enabled: true },
+  ];
+  assert.equal(evaluateMloPoll({ expectMlo: true, res: { wifi7_live: { mlo: { pending: true } } } }).pending, true);
+  assert.equal(evaluateMloPoll({ expectMlo: true, res: { wifi7_live: { mlo: { pending: false, managed: true, configured: true, active: true, links: 1 } } } }).ok, false);
+  assert.equal(evaluateMloPoll({ expectMlo: true, res: { wifi7_live: { mlo: { pending: false, managed: true, configured: true, active: true, links: 2 } } } }).ok, true);
+  assert.equal(evaluateMloPoll({ expectMlo: false, res: { radios: readyRadios } }).status, 'unknown');
+  assert.equal(evaluateMloPoll({
+    expectMlo: true,
+    expectedOpId: 'op-new',
+    res: { wifi7_live: { mlo: { pending: false, operation_id: 'op-old', last_error: '旧失败' } } },
+  }).pending, true);
+
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  try {
+    // Succeeds when matching operation completes
+    const storeA = createStore();
+    let getCountA = 0;
+    const ctxA = {
+      store: storeA,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wireless/radios') {
+            getCountA += 1;
+            if (getCountA === 1) return { radios: readyRadios, wifi7_live: { mlo: { managed: false, configured: false, active: false, pending: false, can_enable: true } } };
+            if (getCountA === 2) return { radios: readyRadios, wifi7_live: { mlo: { pending: false, operation_id: 'op-old', last_error: '旧失败' } } };
+            return { radios: readyRadios, wifi7_live: { mlo: { managed: true, configured: true, active: true, links: 2, pending: false, operation_id: 'op-new', op_phase: 'succeeded', can_disable: true } } };
+          }
+          return { ssids: [{ section: 'zte_wifi7_mlo', uci_section: 'zte_wifi7_mlo', name: 'zte_wifi7_mlo', device: 'radio0,radio1', role: 'mlo', managed: true, ssid: 'MyMLO', encryption: 'sae', has_key: true, disabled: false, ap_enabled: true }] };
+        },
+        post: async () => ({ ok: true, pending: true, operation_id: 'op-new' }),
+      },
+    };
+    const vA = await renderRadiosTab(ctxA);
+    vA.isConnected = true;
+    await dom.findAll(vA, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 Wi-Fi 7 MLO'))[0].click();
+    await dom.findAll(storeA.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0].click();
+    await ft.stepNext();
+    assert.equal(storeA.getState().toasts.some((t) => t.message.includes('旧失败')), false);
+    await ft.stepNext();
+    assert.ok(storeA.getState().toasts.some((t) => t.message.includes('MLO 双链路已就绪')));
+    vA._cleanup();
+
+    // Persistent pending stops at default 40s timeout with manual refresh hint
+    let callsB = 0;
+    const startMs = ft.now;
+    const ctxB = {
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wireless/radios') {
+            callsB += 1;
+            return { radios: readyRadios, wifi7_live: { mlo: { managed: false, configured: true, active: false, pending: true, operation_id: 'op-stuck', op_target: 'enable', op_phase: 'pending' } } };
+          }
+          return { ssids: [] };
+        },
+        post: async () => ({ ok: true }),
+      },
+    };
+    const vB = await renderRadiosTab(ctxB);
+    vB.isConnected = true;
+    let guard = 0;
+    while (ft.pendingCount > 0 && guard < 100) { await ft.stepNext(); guard += 1; }
+    assert.equal(ft.pollPendingCount(), 0);
+    assert.ok(ft.now - startMs >= 38_000 && ft.now - startMs <= 48_000, `expected ~40s timeout, got ${ft.now - startMs}ms`);
+    assert.ok(callsB <= 25, `expected bounded polls (~21), got ${callsB}`);
+    assert.ok(dom.collectText(vB).includes('配置较慢，请手动刷新查看'));
+    vB._cleanup();
+
+    // save_mlo_unified with stale op_phase='succeeded' + pending=true must NOT hijack old enable operation_id,
+    // and auto-refresh retries are strictly bounded at 8
+    const storeC = createStore();
+    let callsC = 0;
+    const ctxC = {
+      store: storeC,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wireless/radios') {
+            callsC += 1;
+            return { radios: readyRadios, wifi7_live: { mlo: { managed: true, configured: true, active: false, links: 0, pending: true, operation_id: 'op-old-en', op_target: 'enable', op_phase: 'succeeded', can_disable: true } } };
+          }
+          return { ssids: [{ section: 'zte_wifi7_mlo', uci_section: 'zte_wifi7_mlo', name: 'zte_wifi7_mlo', device: 'radio0,radio1', role: 'mlo', managed: true, ssid: 'MyMLO', encryption: 'sae', has_key: true, disabled: true, ap_enabled: false }] };
+        },
+        post: async () => ({ ok: true, pending: true, operation_id: 'op-old-en' }),
+      },
+    };
+    const vC = await renderRadiosTab(ctxC);
+    vC.isConnected = true;
+    await ft.advanceBy(20_000);
+    assert.equal(storeC.getState().toasts.some((t) => t.message.includes('MLO 切换失败')), false);
+    assert.equal(dom.collectText(vC).includes('正在开启并核验 MLO…'), false);
+    assert.equal(callsC, 9, '1 initial + 8 bounded simple refreshes');
+    assert.equal(ft.pollPendingCount(), 0);
+    vC._cleanup();
+
+    // Unified save hitting transient wifi lock ({pending:true, op_phase:'succeeded'}) retries and unlocks controls
+    const storeD = createStore();
+    let callsD = 0;
+    const ctxD = {
+      store: storeD,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/wireless/radios') {
+            callsD += 1;
+            const locked = callsD === 2;
+            return {
+              radios: readyRadios,
+              wifi7_live: {
+                mlo: {
+                  managed: true, configured: true, active: !locked, links: locked ? 0 : 2,
+                  pending: locked, operation_id: 'op-old-en', op_target: 'enable', op_phase: 'succeeded', can_disable: !locked,
+                },
+              },
+            };
+          }
+          return { ssids: [{ section: 'zte_wifi7_mlo', uci_section: 'zte_wifi7_mlo', name: 'zte_wifi7_mlo', device: 'radio0,radio1', role: 'mlo', managed: true, ssid: 'MyMLO', encryption: 'sae', has_key: true, disabled: false, ap_enabled: true }] };
+        },
+        post: async () => ({ ok: true }),
+      },
+    };
+    const vD = await renderRadiosTab(ctxD);
+    vD.isConnected = true;
+    await dom.findAll(vD, (n) => n.tagName === 'FORM')[0].dispatch('submit');
+    await ft.advanceBy(1600);
+    assert.equal(dom.findAll(vD, (n) => n.tagName === 'INPUT' && n.attrs?.['aria-label'] === 'MLO 总开关')[0].disabled, true);
+    assert.equal(dom.findAll(vD, (n) => n.tagName === 'BUTTON' && n.attrs?.type === 'submit')[0].disabled, true);
+    await ft.advanceBy(2100);
+    assert.equal(dom.findAll(vD, (n) => n.tagName === 'INPUT' && n.attrs?.['aria-label'] === 'MLO 总开关')[0].disabled, false);
+    assert.equal(dom.findAll(vD, (n) => n.tagName === 'BUTTON' && n.attrs?.type === 'submit')[0].disabled, false);
+    assert.equal(ft.pollPendingCount(), 0);
+    vD._cleanup();
+  } finally {
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('mesh preserves dual-band sae-compat and setup wizard handles MLO pending/terminal states', async () => {
+  const dom = installMiniDom();
+  const flush = async () => { for (let i = 0; i < 24; i += 1) await Promise.resolve(); };
+  try {
+    // 1. mesh.js preserves sae-compat
+    const meshPosts = [];
+    const mView = await renderMeshTab({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/mesh'
+          ? { enabled: true, running: true, arch_mode: 'zmesh_hybrid', role: 'controller', backhaul_mode: 'auto', smart_connect: false, ssid: 'Mesh2G', ssid_5g: 'Mesh5G', encryption: 'sae-compat', encryption_5g: 'sae-compat', has_passphrase: true, has_passphrase_5g: true, nodes: [], discovered: [] }
+          : { clients: [] }),
+        post: async (url, body) => { meshPosts.push({ url, body }); return { ok: true }; },
+      },
+    });
+    const encSels = dom.findAll(mView, (n) => n.tagName === 'SELECT').filter((s) => dom.findAll(s, (o) => o.tagName === 'OPTION' && (o.attrs?.value ?? o.value) === 'sae-compat').length > 0);
+    assert.equal(encSels.length, 2);
+    await dom.findAll(mView, (n) => n.tagName === 'FORM')[0].dispatch('submit');
+    await flush();
+    assert.equal(meshPosts[0].body.encryption, 'sae-compat');
+    assert.equal(meshPosts[0].body.encryption_5g, 'sae-compat');
+
+    // 1b. mesh.js synthesizes 5G SSID when smart_connect=false and ssid_5g is blank so encryption_5g isn't dropped
+    const meshPostsBlank = [];
+    const mViewBlank = await renderMeshTab({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/mesh'
+          ? { enabled: true, running: true, arch_mode: 'zmesh_hybrid', role: 'controller', backhaul_mode: 'auto', smart_connect: false, ssid: 'HomeMesh', ssid_5g: '', encryption: 'sae-mixed', encryption_5g: 'sae-compat', has_passphrase: true, nodes: [], discovered: [] }
+          : { clients: [] }),
+        post: async (url, body) => { meshPostsBlank.push({ url, body }); return { ok: true }; },
+      },
+    });
+    await dom.findAll(mViewBlank, (n) => n.tagName === 'FORM')[0].dispatch('submit');
+    await flush();
+    assert.equal(meshPostsBlank[0].body.ssid_5g, 'HomeMesh-5G');
+    assert.equal(meshPostsBlank[0].body.encryption_5g, 'sae-compat');
+
+    // 2. setup.js resolveSetupMlo + pending blocks duplicate submit + matching terminal updates receipt
+    assert.equal(resolveSetupMlo({ wifi_mlo_managed: false, wifi_mlo_can_enable: false, wifi_mlo_last_error: 'MLO 失败' }).lastError, 'MLO 失败');
+    assert.equal(resolveSetupMlo({ wifi_mlo: true, wifi_mlo_active: true, wifi_mlo_supported: true }).canEnable, false);
+
+    const posts = [];
+    let auditState = {
+      score: 80, issue_count: 1, optimal_count: 2, setup_completed: false,
+      checks: [{ id: 'wifi', title: 'Wi-Fi 7', status: 'warn', current: 'auto', recommended: '36', auto_fixable: true }],
+      current: { wifi7_live: { mlo: { managed: false, configured: false, active: false, pending: false, can_enable: true, required_confirmations: [] } } },
+    };
+    const store = createStore();
+    const view = await renderSetupWizardView({
+      store,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url.includes('audit') ? auditState : { targets: [] }),
+        post: async (url, body) => {
+          posts.push({ url, body });
+          return { ok: true, pending: true, operation_id: 'op-setup-1', applied_count: 0, skipped_count: 0, failed_count: 0, steps: [{ id: 'mlo', title: 'MLO', status: 'pending', pending: true, detail: '切换中' }] };
+        },
+      },
+    });
+    await dom.findAll(view, (n) => n.tagName === 'BUTTON' && n.dataset?.step === '3')[0].click();
+    await dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用推荐配置'))[0].click();
+    await dom.findAll(store.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认应用'))[0].click();
+    await flush();
+    assert.equal(posts.length, 1);
+    const pendingBtn = dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('MLO 切换中…'))[0];
+    assert.equal(pendingBtn.disabled, true);
+    await pendingBtn.click();
+    assert.equal(posts.length, 1);
+
+    auditState = {
+      ...auditState,
+      current: { wifi7_live: { mlo: { managed: true, configured: true, active: false, links: 1, pending: false, operation_id: 'op-setup-1', op_target: 'enable', op_phase: 'succeeded', can_disable: true } } },
+    };
+    await dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('重新体检'))[0].click();
+    await flush();
+    const warnTxt = dom.collectText(view);
+    assert.equal(warnTxt.includes('已应用'), false, 'active=false/links=1 must not show green 已应用');
+    assert.ok(warnTxt.includes('部分失败') && warnTxt.includes('active=false, links=1'));
+
+    // Re-verify normal succeeded dual-link case
+    const storeOk = createStore();
+    let okAudit = {
+      score: 80, issue_count: 1, optimal_count: 2, setup_completed: false,
+      checks: [{ id: 'wifi', title: 'Wi-Fi 7', status: 'warn', current: 'auto', recommended: '36', auto_fixable: true }],
+      current: { wifi7_live: { mlo: { managed: false, configured: false, active: false, pending: false, can_enable: true, required_confirmations: [] } } },
+    };
+    const vOk = await renderSetupWizardView({
+      store: storeOk,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url.includes('audit') ? okAudit : { targets: [] }),
+        post: async () => ({ ok: true, pending: true, operation_id: 'op-setup-2', applied_count: 0, skipped_count: 0, failed_count: 0, steps: [{ id: 'mlo', title: 'MLO', status: 'pending', pending: true, detail: '切换中' }] }),
+      },
+    });
+    await dom.findAll(vOk, (n) => n.tagName === 'BUTTON' && n.dataset?.step === '3')[0].click();
+    await dom.findAll(vOk, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用推荐配置'))[0].click();
+    await dom.findAll(storeOk.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认应用'))[0].click();
+    await flush();
+    okAudit = {
+      ...okAudit,
+      current: { wifi7_live: { mlo: { managed: true, configured: true, active: true, links: 2, pending: false, operation_id: 'op-setup-2', op_target: 'enable', op_phase: 'succeeded', can_disable: true } } },
+    };
+    await dom.findAll(vOk, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('重新体检'))[0].click();
+    await flush();
+    assert.ok(dom.collectText(vOk).includes('已应用'));
+  } finally {
+    dom.restore();
+  }
+});
+
+test('app-shell tx expiry uses single non-overlapping retry chain on pending+1s, recovers after +12s outage, and leaves zero timers on destroy', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  const mkApi = () => ({
+    isReplayMode: () => false,
+    get: async () => ({}),
+    post: async () => ({ ok: true }),
+    authStatus: async () => ({ password_empty: false }),
+  });
+  const mkStore = (txStatus) => createStore({
+    auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+    txStatus,
+  });
+  let revertedEvents = 0;
+  winEt.addEventListener('ferro:tx-reverted', () => { revertedEvents += 1; });
+  try {
+    // 1. Codex 2A P1-04 exact repro: 90s expiry returns pending + deadline_remaining_s=1,
+    // then network drops until +12s (102s) and recovers to idle.
+    const t0 = ft.now;
+    const txBase = { tx_id: 'net-P104', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied' };
+    const store1 = mkStore({ ...txBase, deadline_remaining_s: 90 });
+    const reqTimesSec = [];
+    let networkRecovered = false;
+    store1.bindHooks({
+      refreshTxStatus: async () => {
+        const elapsedSec = Math.round((ft.now - t0) / 1000);
+        reqTimesSec.push(elapsedSec);
+        if (reqTimesSec.length === 1) {
+          const pendingOne = { ...txBase, deadline_remaining_s: 1 };
+          store1.setState({ txStatus: pendingOne });
+          return pendingOne;
+        }
+        if (!networkRecovered) throw new Error('network down');
+        store1.setState({ txStatus: null });
+        return null;
+      },
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const shell1 = mountAppShell({ rootEl: document.createElement('div'), store: store1, api: mkApi() });
+    await ft.advanceBy(90_000);
+    assert.deepEqual(reqTimesSec, [90], 'expiry triggers single initial refresh at 90s');
+    assert.equal(ft.pendingCount, 1, 'only the single 1s countdown timer may remain active after pending+1s');
+    assert.equal(ft.intervalCount(), 1);
+    assert.equal(revertedEvents, 0);
+
+    await ft.advanceBy(12_000);
+    assert.deepEqual(reqTimesSec, [90, 91, 94, 97, 100], 'single retry chain must not overlap at 93/96/99s');
+    assert.equal(ft.pendingCount, 1, 'only one retry timeout must remain scheduled');
+    assert.equal(ft.intervalCount(), 0);
+    networkRecovered = true;
+    await ft.advanceBy(2_000);
+    assert.deepEqual(reqTimesSec, [90, 91, 94, 97, 100, 103]);
+    assert.equal(revertedEvents, 1, 'must emit ferro:tx-reverted once network recovers after +12s');
+    assert.equal(ft.pendingCount, 0);
+    shell1.destroy();
+
+    // 2. Destroy at 90s + 1s (after retry scheduled) leaves zero dangling timers
+    const tx2 = { tx_id: 'net-D1', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied' };
+    const store2 = mkStore({ ...tx2, deadline_remaining_s: 90 });
+    let calls2 = 0;
+    store2.bindHooks({
+      refreshTxStatus: async () => {
+        calls2 += 1;
+        if (calls2 === 1) {
+          const pendingOne = { ...tx2, deadline_remaining_s: 1 };
+          store2.setState({ txStatus: pendingOne });
+          return pendingOne;
+        }
+        throw new Error('offline');
+      },
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const shell2 = mountAppShell({ rootEl: document.createElement('div'), store: store2, api: mkApi() });
+    await ft.advanceBy(91_000);
+    assert.equal(calls2, 2);
+    shell2.destroy();
+    const timersAfterDestroy = ft.pendingCount;
+    assert.equal(timersAfterDestroy, 0);
+    await ft.advanceBy(30_000);
+    assert.equal(calls2, 2);
+    assert.equal(revertedEvents, 1);
+
+    // 3. Destroy while refreshTxStatus() is in flight prevents resolving promise from arming new timers
+    const tx3 = { tx_id: 'net-D2', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied' };
+    const store3 = mkStore({ ...tx3, deadline_remaining_s: 90 });
+    let resolveInFlight;
+    store3.bindHooks({
+      refreshTxStatus: () => new Promise((resolve) => { resolveInFlight = resolve; }),
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const shell3 = mountAppShell({ rootEl: document.createElement('div'), store: store3, api: mkApi() });
+    await ft.advanceBy(91_000);
+    shell3.destroy();
+    assert.equal(ft.pendingCount, 0);
+    resolveInFlight({ ...tx3, deadline_remaining_s: 1 });
+    await ft.flushMicrotasks();
+    assert.equal(ft.pendingCount, 0);
+    assert.equal(revertedEvents, 1);
+
+    // 4. Server repeatedly returning pending + deadline_remaining_s=1 stays bounded (no infinite 1s loop)
+    const tx4 = { tx_id: 'net-LOOP', tx_kind: 'net_tx', phase: 'pending_confirm', state: 'applied' };
+    const store4 = mkStore({ ...tx4, deadline_remaining_s: 90 });
+    let calls4 = 0;
+    store4.bindHooks({
+      refreshTxStatus: async () => {
+        calls4 += 1;
+        const stuck = { ...tx4, deadline_remaining_s: 1 };
+        store4.setState({ txStatus: stuck });
+        return stuck;
+      },
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const shell4 = mountAppShell({ rootEl: document.createElement('div'), store: store4, api: mkApi() });
+    await ft.advanceBy(150_000);
+    assert.equal(calls4, 7, '1 initial + 1 single countdown wait + 5 bounded retries');
+    assert.equal(ft.pendingCount, 0);
+    assert.equal(revertedEvents, 1);
+    shell4.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
   }
 });

@@ -37,3 +37,5 @@ git-src
 .ccache
 .vscode*
 /out-g100p-256m/
+
+package/zte/zte-rs/target/

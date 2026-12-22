@@ -13,19 +13,18 @@
 //!   or deletes existing hand-tuned `/etc/swanctl/conf.d/*.conf` files.
 //! - Strips `LD_PRELOAD` before spawning any OpenWrt CLI child process.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use zte_sys::json::JsonWriter;
 
-use crate::crypto::random_hex_token;
 use crate::http::{extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
-use crate::snapshot::BoardCapabilities;
+use crate::infra::sys::write_atomic_0600;
+use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 const DEFAULT_TUNNEL_V4: &str = "10.250.0.2/30";
 const DEFAULT_TUNNEL_V6: &str = "fd25::2/126";
@@ -36,257 +35,25 @@ const DEFAULT_ROUTE_MODE: &str = "split";
 
 static IPSEC_GW_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Debug)]
-enum UciEntry {
-    Option {
-        key: String,
-        val: String,
-        raw: Option<String>,
-    },
-    Raw(String),
+fn first_ipsec_gw(doc: &UciDoc) -> Option<&UciSection> {
+    doc.sections
+        .iter()
+        .find(|s| s.stype == "ipsec_gw" || s.stype == "global")
 }
 
-#[derive(Clone, Debug)]
-struct UciSection {
-    header_raw: String,
-    stype: String,
-    entries: Vec<UciEntry>,
+fn ensure_ipsec_gw_mut(doc: &mut UciDoc) -> &mut UciSection {
+    if let Some(idx) = doc
+        .sections
+        .iter()
+        .position(|s| s.stype == "ipsec_gw" || s.stype == "global")
+    {
+        return &mut doc.sections[idx];
+    }
+    doc.sections.push(UciSection::new_named("ipsec_gw", "main"));
+    doc.sections.last_mut().unwrap()
 }
 
-#[derive(Clone, Debug, Default)]
-struct UciDoc {
-    preamble: Vec<String>,
-    sections: Vec<UciSection>,
-}
-
-fn format_uci_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 2);
-    out.push('\'');
-    for ch in val.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn parse_uci_token(input: &str) -> Option<(String, &str)> {
-    let s = input.trim_start();
-    if s.is_empty() || s.starts_with('#') {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                    }
-                    let ch = s[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() && bytes[i] == b'"' {
-                    i += 1;
-                }
-            }
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            b' ' | b'\t' | b'\r' | b'\n' => break,
-            _ => {
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Some((out, &s[i..]))
-}
-
-impl UciSection {
-    fn get_option(&self, key: &str) -> Option<&str> {
-        let mut found = None;
-        for e in &self.entries {
-            if let UciEntry::Option { key: k, val, .. } = e {
-                if k == key {
-                    found = Some(val.as_str());
-                }
-            }
-        }
-        found
-    }
-
-    fn set_option(&mut self, key: &str, val: &str) {
-        for e in &mut self.entries {
-            if let UciEntry::Option {
-                key: k,
-                val: v,
-                raw,
-            } = e
-            {
-                if k == key {
-                    *v = val.to_string();
-                    *raw = None;
-                    return;
-                }
-            }
-        }
-        let insert_idx = self
-            .entries
-            .iter()
-            .rposition(|e| !matches!(e, UciEntry::Raw(r) if r.trim().is_empty()))
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len());
-        self.entries.insert(
-            insert_idx,
-            UciEntry::Option {
-                key: key.to_string(),
-                val: val.to_string(),
-                raw: None,
-            },
-        );
-    }
-
-    fn delete_option(&mut self, key: &str) {
-        self.entries
-            .retain(|e| !matches!(e, UciEntry::Option { key: k, .. } if k == key));
-    }
-}
-
-impl UciDoc {
-    fn parse(text: &str) -> Self {
-        let mut doc = Self::default();
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("config ")
-                .or_else(|| trimmed.strip_prefix("config\t"))
-            {
-                if let Some((stype, _)) = parse_uci_token(rest) {
-                    doc.sections.push(UciSection {
-                        header_raw: line.to_string(),
-                        stype,
-                        entries: Vec::new(),
-                    });
-                    continue;
-                }
-            }
-            if let Some(sec) = doc.sections.last_mut() {
-                if let Some(rest) = trimmed
-                    .strip_prefix("option ")
-                    .or_else(|| trimmed.strip_prefix("option\t"))
-                {
-                    if let Some((key, after_key)) = parse_uci_token(rest) {
-                        let val = parse_uci_token(after_key)
-                            .map(|(v, _)| v)
-                            .unwrap_or_default();
-                        sec.entries.push(UciEntry::Option {
-                            key,
-                            val,
-                            raw: Some(line.to_string()),
-                        });
-                        continue;
-                    }
-                }
-                sec.entries.push(UciEntry::Raw(line.to_string()));
-            } else {
-                doc.preamble.push(line.to_string());
-            }
-        }
-        doc
-    }
-
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for line in &self.preamble {
-            out.push_str(line);
-            out.push('\n');
-        }
-        for (idx, sec) in self.sections.iter().enumerate() {
-            if idx > 0 && !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(&sec.header_raw);
-            out.push('\n');
-            for entry in &sec.entries {
-                match entry {
-                    UciEntry::Option {
-                        raw: Some(r), ..
-                    }
-                    | UciEntry::Raw(r) => {
-                        out.push_str(r);
-                        out.push('\n');
-                    }
-                    UciEntry::Option {
-                        key,
-                        val,
-                        raw: None,
-                    } => {
-                        out.push_str(&format!("\toption {key} {}\n", format_uci_value(val)));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn first_ipsec_gw(&self) -> Option<&UciSection> {
-        self.sections
-            .iter()
-            .find(|s| s.stype == "ipsec_gw" || s.stype == "global")
-    }
-
-    fn ensure_ipsec_gw_mut(&mut self) -> &mut UciSection {
-        if let Some(idx) = self
-            .sections
-            .iter()
-            .position(|s| s.stype == "ipsec_gw" || s.stype == "global")
-        {
-            return &mut self.sections[idx];
-        }
-        self.sections.push(UciSection {
-            header_raw: "config ipsec_gw 'main'".to_string(),
-            stype: "ipsec_gw".to_string(),
-            entries: Vec::new(),
-        });
-        self.sections.last_mut().unwrap()
-    }
-}
-
-fn resolve_path(sysroot: Option<&Path>, abs: &str) -> PathBuf {
-    match sysroot {
-        Some(root) => root.join(abs.trim_start_matches('/')),
-        None => PathBuf::from(abs),
-    }
-}
-
-fn is_truthy(v: Option<&str>) -> bool {
-    matches!(v, Some("1" | "true" | "yes" | "on"))
-}
-
+// Narrower than infra::sys::has_control_chars (only NUL/CR/LF); kept to preserve behavior.
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
 }
@@ -596,7 +363,7 @@ struct IpsecGwConfig {
 }
 
 fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
-    let sec = doc.first_ipsec_gw();
+    let sec = first_ipsec_gw(doc);
     let raw_psk = sec.and_then(|s| s.get_option("psk")).unwrap_or("");
     let auth_mode = sec
         .and_then(|s| s.get_option("auth_mode"))
@@ -604,7 +371,7 @@ fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
         .unwrap_or("psk")
         .to_string();
     let block_dot = match sec.and_then(|s| s.get_option("block_dot")) {
-        Some(v) => is_truthy(Some(v)),
+        Some(v) => is_uci_truthy(Some(v)),
         None => true,
     };
     let route_mode = sec
@@ -614,7 +381,7 @@ fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
         .to_string();
 
     IpsecGwConfig {
-        uci_enabled: is_truthy(sec.and_then(|s| s.get_option("enabled"))),
+        uci_enabled: is_uci_truthy(sec.and_then(|s| s.get_option("enabled"))),
         server_v4: sec
             .and_then(|s| s.get_option("server_v4"))
             .unwrap_or("")
@@ -663,38 +430,6 @@ fn read_ipsec_gw_config(doc: &UciDoc) -> IpsecGwConfig {
     }
 }
 
-fn write_atomic_0600(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
-    }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ipsec_gw");
-    let tmp = path.with_file_name(format!(
-        ".{fname}.{}.{}.tmp",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("failed creating temp ipsec_gw config: {e}"))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing temp ipsec_gw config: {e}"));
-    }
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing /etc/config/ipsec_gw atomically: {e}")
-    })
-}
-
 fn collect_ipsec_gw_json(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -702,13 +437,13 @@ fn collect_ipsec_gw_json(
     applied_live: Option<bool>,
     message: Option<&str>,
 ) -> String {
-    let ctl_path = resolve_path(sysroot, "/usr/sbin/ipsec-gw-ctl");
+    let ctl_path = resolve_in_sysroot(sysroot, "/usr/sbin/ipsec-gw-ctl");
     let installed = ctl_path.exists();
-    let enabled_flag = resolve_path(sysroot, "/etc/ipsec-gw/enabled");
+    let enabled_flag = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled");
     let enabled = enabled_flag.exists();
 
     let stats_text =
-        fs::read_to_string(resolve_path(sysroot, "/sys/kernel/debug/zx279133-ipsec/stats"))
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133-ipsec/stats"))
             .unwrap_or_default();
     let hw = parse_zx279133_ipsec_stats(&stats_text);
 
@@ -731,19 +466,19 @@ fn collect_ipsec_gw_json(
     let (xfrm0_v4, xfrm0_v6) = parse_xfrm0_addrs(&xfrm_text);
 
     let (geoip_v4_ok, geoip_v4_bytes) =
-        rule_file_status(&resolve_path(sysroot, "/etc/ipsec-gw/geoip_cn.nft"));
+        rule_file_status(&resolve_in_sysroot(sysroot, "/etc/ipsec-gw/geoip_cn.nft"));
     let (geoip_v6_ok, geoip_v6_bytes) =
-        rule_file_status(&resolve_path(sysroot, "/etc/ipsec-gw/geoip6_cn.nft"));
-    let (cn_domains_ok, cn_domains_bytes) = rule_file_status(&resolve_path(
+        rule_file_status(&resolve_in_sysroot(sysroot, "/etc/ipsec-gw/geoip6_cn.nft"));
+    let (cn_domains_ok, cn_domains_bytes) = rule_file_status(&resolve_in_sysroot(
         sysroot,
         "/etc/ipsec-gw/dnsmasq.d/10-cn-domains.conf",
     ));
 
-    let custom_files = list_custom_swanctl_files(&resolve_path(sysroot, "/etc/swanctl/conf.d"));
+    let custom_files = list_custom_swanctl_files(&resolve_in_sysroot(sysroot, "/etc/swanctl/conf.d"));
     let custom_swanctl = !custom_files.is_empty();
 
     let cfg_raw =
-        fs::read_to_string(resolve_path(sysroot, "/etc/config/ipsec_gw")).unwrap_or_default();
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/ipsec_gw")).unwrap_or_default();
     let cfg = read_ipsec_gw_config(&UciDoc::parse(&cfg_raw));
 
     let mut w = JsonWriter::with_capacity(1024);
@@ -830,9 +565,9 @@ pub fn handle_security_ipsec_gw_post(
         .filter(|s| !s.is_empty());
 
     let _guard = IPSEC_GW_LOCK.lock().unwrap();
-    let ctl_path = resolve_path(sysroot, "/usr/sbin/ipsec-gw-ctl");
-    let update_path = resolve_path(sysroot, "/usr/sbin/ipsec-gw-update");
-    let cfg_path = resolve_path(sysroot, "/etc/config/ipsec_gw");
+    let ctl_path = resolve_in_sysroot(sysroot, "/usr/sbin/ipsec-gw-ctl");
+    let update_path = resolve_in_sysroot(sysroot, "/usr/sbin/ipsec-gw-update");
+    let cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ipsec_gw");
 
     if let Some(ref action) = action_opt {
         if matches!(action.as_str(), "up" | "down" | "restart" | "update_rules") {
@@ -896,7 +631,7 @@ pub fn handle_security_ipsec_gw_post(
                 true
             } else {
                 // Offline sysroot test simulation: toggle `/etc/ipsec-gw/enabled` marker.
-                let flag = resolve_path(sysroot, "/etc/ipsec-gw/enabled");
+                let flag = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled");
                 match action.as_str() {
                     "up" | "restart" => {
                         if let Some(p) = flag.parent() {
@@ -937,14 +672,14 @@ pub fn handle_security_ipsec_gw_post(
             let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
             {
-                let sec = doc.ensure_ipsec_gw_mut();
+                let sec = ensure_ipsec_gw_mut(&mut doc);
                 sec.set_option("route_mode", &mode);
             }
             let rendered = doc.render();
             if let Err(e) = write_atomic_0600(&cfg_path, &rendered) {
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
             }
-            let enabled_live = resolve_path(sysroot, "/etc/ipsec-gw/enabled").exists();
+            let enabled_live = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists();
             let applied_live = if sysroot.is_none() {
                 if let Err(e) = run_clean_status("uci", &["commit", "ipsec_gw"]) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
@@ -1146,7 +881,7 @@ pub fn handle_security_ipsec_gw_post(
     let mut doc = UciDoc::parse(&raw);
     let prev_route_mode = read_ipsec_gw_config(&doc).route_mode;
     {
-        let sec = doc.ensure_ipsec_gw_mut();
+        let sec = ensure_ipsec_gw_mut(&mut doc);
         if let Some(b) = enabled_upd {
             sec.set_option("enabled", if b { "1" } else { "0" });
         }
@@ -1199,7 +934,7 @@ pub fn handle_security_ipsec_gw_post(
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
         if mode_changed
-            && resolve_path(sysroot, "/etc/ipsec-gw/enabled").exists()
+            && resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists()
             && ctl_path.exists()
         {
             if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["reload-nft"]) {
@@ -1227,6 +962,8 @@ pub fn handle_security_ipsec_gw_post(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     const SAMPLE_DEBUGFS_STATS: &str = "\
 ZTE ZX279133/ZX279132 BTTL SEC Adaptive Multi-Queue + TRNG Accelerator

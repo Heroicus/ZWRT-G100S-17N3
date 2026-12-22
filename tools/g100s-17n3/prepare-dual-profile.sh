@@ -30,9 +30,27 @@ if any(seed != seeds[0] for seed in seeds[1:]):
     sys.exit("Board defconfigs differ beyond the device selector. Review package choices.")
 lines = seeds[0]
 for required in ("CONFIG_SIGNED_PACKAGES=y", "# CONFIG_BUILDBOT is not set",
-                 "# CONFIG_ALL_KMODS is not set", "# CONFIG_PACKAGE_kmod-tun is not set"):
+                 "# CONFIG_ALL_KMODS is not set", "# CONFIG_PACKAGE_kmod-tun is not set",
+                 "CONFIG_KERNEL_DEBUG_INFO=y",
+                 "# CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set",
+                 "CONFIG_KERNEL_DEBUG_INFO_BTF=y",
+                 "# CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES is not set",
+                 "CONFIG_KERNEL_KALLSYMS=y",
+                 "CONFIG_KERNEL_KPROBES=y",
+                 "CONFIG_KERNEL_KPROBE_EVENTS=y",
+                 "CONFIG_KERNEL_BPF_EVENTS=y",
+                 "CONFIG_KERNEL_XDP_SOCKETS=y",
+                 "CONFIG_KERNEL_ZRAM_BACKEND_LZO=y",
+                 "CONFIG_KERNEL_ZRAM_BACKEND_LZ4=y",
+                 "CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y",
+                 "CONFIG_KERNEL_ZRAM_DEF_COMP_LZ4=y",
+                 "# CONFIG_KERNEL_ZRAM_DEF_COMP_ZSTD is not set"):
     if required not in lines:
         sys.exit("Missing release constraint: " + required)
+for forbidden in ("CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES=y",
+                  "CONFIG_KERNEL_ZRAM_DEF_COMP_ZSTD=y"):
+    if forbidden in lines:
+        sys.exit("Conflicting release constraint: " + forbidden)
 if existing.name != ".config" and existing.suffix.lower() in (".pem", ".key"):
     sys.exit("Expected a Kconfig file.")
 if not existing.is_file():
