@@ -535,14 +535,6 @@ pub fn preflight_check_for_board(
             "control_plane.session_timeout_secs must be >= 60 seconds",
         );
     }
-    if cfg.fttr.enabled && cfg.system.board == "zte,g100p-17n6" {
-        push_err(
-            &mut issues,
-            "FTTR_BOARD_UNSUPPORTED",
-            "fttr.enabled",
-            "FTTR Mini-OLT is unsupported on G100P-17N6",
-        );
-    }
 
     let mut total_sb_mb = 0u32;
     for (name, app) in &cfg.sandbox {
@@ -574,4 +566,30 @@ pub fn preflight_check_for_board(
 
     let ok = !issues.iter().any(|i| i.severity == IssueSeverity::Error);
     PreflightReport { ok, issues }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_permits_fttr_on_g100p_17n6() {
+        let mut cfg = ZwrtConfig::default();
+        cfg.system.board = "zte,g100p-17n6".to_string();
+        cfg.fttr.enabled = true;
+        let report = preflight_check(&cfg);
+        assert!(
+            report.ok,
+            "G100P-17N6 must be permitted to enable FTTR cleanly: {}",
+            report.to_text()
+        );
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.code == "FTTR_BOARD_UNSUPPORTED"),
+            "unexpected FTTR_BOARD_UNSUPPORTED on G100P-17N6: {:?}",
+            report.issues
+        );
+    }
 }

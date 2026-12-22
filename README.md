@@ -1,16 +1,16 @@
-# FerroOS v4.2.1（铁核）· 中兴 G100 系列社区固件
+# FerroOS v4.2.2（铁核）· 中兴 G100 系列社区固件
 
-[![Release v4.2.1](https://img.shields.io/badge/release-v4.2.1-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
+[![Release v4.2.2](https://img.shields.io/badge/release-v4.2.2-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
 
 > [!IMPORTANT]
 > **独立非商业声明**：FerroOS（铁核）是完全免费、开源的独立第三方社区固件项目，与中兴通讯股份有限公司（ZTE）、中兴微电子（Sanechips）及任何电信运营商均无任何隶属、授权或合作关系。本项目仅供个人学习研究与自有设备自用，**严禁任何形式的商业预刷、打包售卖、收费下载或有偿代刷**；由此引发的一切法律责任与售后风险均由行为人自行承担。
 
 **FerroOS（铁核）** 是面向中兴 ZX279133 平台 G100 系列光猫的纯 Rust 驱动 Wi-Fi 7 & FTTR 全光路由社区固件（前身为 ZWRT G100 系列）。自 **`v4.0`** 起彻底告别 LuCI / iStoreOS / Lua，由纯 Rust 后台 **`ferro-apid`** 直接托管 Web 界面与原生硬件遥测，统一管理光纤接入、ZFP V4.0 硬件转发、Wi-Fi 7 MLO/MRU/WOE、下联 FTTR 光口、交互式 Mesh 拓扑、全局代理（硬件 IPsec / Mihomo 订阅）、爱快风格流控认证与 DDNSTO。
 
-> **发布状态：`v4.2.1` 正式版** · OTA 稳定频道序号 `421` · 内核 **`Linux 7.3.10 r28`**（同步上游 `fxfall/ZWRT` 升级 `Linux 7.3.10`、`zmesh r7` / `zmesh-agent r4` 与软件内核隧道流表卸载，**随上游主干正式恢复完整开源下联 FTTR 支持**；重绘交互式 **Mesh 多级 SVG 拓扑画布**，重构 **「全局代理（梯子）」** 场景切换并新增 **Mihomo 一键安装 + Clash 订阅导入**）。
+> **发布状态：`v4.2.2` 正式版** · OTA 稳定频道序号 `422` · 内核 **`Linux 7.3.10 r28`**（**全系三板解锁开源下联 FTTR——正式补齐 `G100P-17N6` 下行 `UX3326S` / `fttr0` / `mini-olt` 完整链路**；全面解决 Issue #36 实机复测反馈的 8 项无线与 Mesh 问题：修复主 Wi-Fi 卡片绑定停用段、消除 EasyMesh 节点瞬时顶替主路由抖动、统一 MLO/802.11r 与分频 RSSI 门限口径、修复以太网回程误标 FTTR、新增 2.4G/5G 分频 Mesh 同步与 Smart Connect、升级 `zmesh r8` 降级正常 WSC 握手日志）。
 > **技术交流 QQ 群：`828206147`**（仅限固件技术探讨、使用反馈与排障交流，谢绝商业广告与预刷倒卖）。禾扬 256M（`01,25`）仍仅开放内存识别与只读备份。
 
-**[下载 v4.2.1][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
+**[下载 v4.2.2][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
 
 ---
 
@@ -21,7 +21,7 @@
    - **全新刷机默认 IP**：`G100S/P-17N3 512M` 为 **`192.168.100.1`**；`G100P-17N3 256M` 与 `G100P-17N6` 为 **`192.168.1.1`**（保留配置升级沿用你原设定的 LAN IP）。
    - **默认密码**：全新刷机 / 恢复出厂后 **`root` 为空密码**，登录页留空直接登录，进后台自动弹窗设密码；保留配置升级沿用原系统 `root` 密码。
 2. **4.2.x 与 3.3.1 怎么选？**
-   - **`v4.2.1`（推荐主力版）**：纯 Rust 零 LuCI + **`Linux 7.3.10 r28`** + `zmesh r7` + 软件内核隧道流表卸载 + **完整开源下联 FTTR 光口**（与上游 `fxfall/ZWRT` 主干同步）+ **交互式 Mesh 多级 SVG 拓扑画布** + **全局代理（硬件 IPsec 专线 / Mihomo 一键安装与 Clash 订阅导入）** + 全系三板 2.5G SFP / LAN1 光电复用网页切换 + 爱快风格流控/Portal/PPPoE 认证/审计 + 全中文分类软件中心与 Web 一键在线 OTA；
+   - **`v4.2.2`（推荐主力版）**：纯 Rust 零 LuCI + **`Linux 7.3.10 r28`** + `zmesh r8` + 软件内核隧道流表卸载 + **全系三板（含 `G100P-17N6`）完整开源下联 FTTR 光口** + **交互式 Mesh 多级 SVG 拓扑与 2.4G/5G 分频同步** + **全局代理（硬件 IPsec 专线 / Mihomo 一键安装与 Clash 订阅导入）** + 全系三板 2.5G SFP / LAN1 光电复用网页切换 + 爱快风格流控/Portal/PPPoE 认证/审计 + 全中文分类软件中心与 Web 一键在线 OTA；
    - **[`v3.3.1`][v331]（LuCI / iStoreOS 传统版）**：若你强依赖 `luci-app-passwall`、`luci-app-daed` 等带 LuCI 网页界面的第三方插件，可继续使用保留在 Release 中的 `v3.3.1`（含完整 LuCI + eBPF/BTF 内核支持）。
 3. **遇到登录、光口拨号（`O2/O3/EPON_WAIT_LINK`）、获取不到 IP、装插件等问题**：请先查阅 **[常见问题与排障速查手册](docs/FAQ_TROUBLESHOOTING_ZH.md)**。
 
@@ -52,7 +52,17 @@
 
 ## v4.x 系列更新日志
 
-### v4.2.1（当前最新 · `seq=421`）
+### v4.2.2（当前最新 · `seq=422`）
+- **正式解锁 `G100P-17N6` 下联 FTTR 全链路（全系三板支持，默认关光）**：
+  - 核对原厂 `G100P-17N6` 备份驱动与 `parameter tags` 5744B `bob_ux3326s.bin`（CRC32 一致）并经 N6 实机 `GPIO6` + `I2C-1 @0x60` 探针确认后，移除 `zx279133-zte-g100p-17n6.dts` 的 `G100_NO_FTTR` 宏及 `zte-npu-ctl` / `zwrt-olt` / `zte-miniolt` / `zwrt-txcfg` / `zte-fttrd` 6 处静态拦截，全系统一按运行态 DTB `zte,companion-fttr` 门控；FTTR 页面在不支持机型上亦保留只读 OLT 诊断摘要。
+- **全面修复 Issue #36 无线、MLO 与 Mesh 实机问题（`zmesh r8` + `ferro-apid` + `ferro-web`）**：
+  - **主 Wi-Fi 卡片绑定修复**：`radios.js` 严格按活动广播（`!disabled && ap_enabled`，优先 `zmesh_ap_radio*`）选择 2.4G/5G 主网络，隐藏停用 `default_radio*` 占位项并禁止误删活动主网络；
+  - **消除 Mesh 外部节点瞬时顶替 `[主路由]` 抖动**：修复 `proto_easymesh.c` 双角色 `SupportedService` TLV 误判、`zmeshd_main.c` 远端节点角色覆写、`zmesh.rs` 原子分区计数与 `mesh.js` 本机 `al_mac` 主控校验；
+  - **MLO / `802.11r` 与分频 RSSI 口径统一**：`wifi7/engine.rs` 与 `setup_wizard.rs` 先判多热点结构冲突再判 11r，`roaming` 读取同步核对活动 AP 段，关闭 11r 时全量清理含 `zmesh_*` 在内的全部 AP 段并立即刷新 MLO 缓存；Mesh 与漫游页统一使用分频门限（默认 `-72/-78 dBm`）；
+  - **Mesh 2.4G/5G 分频同步 & 误标修正**：前端接入 `Smart Connect`、`ssid_5g`、`encryption_5g`、`passphrase_5g`（留空保密）、`fttr_auto_enroll`、`fttr_cascade`，修复 `sync-local-wifi.uc` 漏读 `passphrase_5g`，修正 `bhOf()` 以太网节点被误标为 `FTTR 光纤`；
+  - **日志降噪**：`zmeshd` 正常 WSC M1/M2 握手日志由 `daemon.err` 降级为 `daemon.info`。
+
+### v4.2.1（`seq=421`）
 - **内核升级 `Linux 7.3.10 r28` + 上游 `fxfall/ZWRT` 关键修复全量同步**：
   - 同步上游 `Linux 7.3.8 → 7.3.10` 与配套签名的 `kmods/v4.2.1/`（272 个正式签名 APK 包）；
   - 合入 `firewall4 r4`（`007-fw4-tunnel-netdevs-as-flowtable-members`）与 `zx279133` 内核隧道流表软件卸载补丁（支持 `xfrm0`/WireGuard 隧道流表加速并严格排除 `/dev/net/tun`）；
@@ -139,7 +149,7 @@
 
 ### 同布局升级
 
-已是单 UBI 分区布局的 `v2.2.x` / `v3.x` / `v4.x` 设备可直接在线 OTA 升级至 **`v4.2.1`**（`4.0.7+` 在首页更新弹窗或 **「系统设置 → 常规与固件」** 一键在线升级；`4.0.0–4.0.6` 可在该页「手动上传固件刷写」上传对应板型 `.bin` 或 SSH 执行 `zte-ota check --force && zte-ota download && zte-ota apply --keep-config`；`3.x` 在 LuCI 首页 OTA 或固件升级页上传 `.bin`）。升级前建议先导出配置备份，并核对同板型 `.bin` 的 [SHA-256][sums]。
+已是单 UBI 分区布局的 `v2.2.x` / `v3.x` / `v4.x` 设备可直接在线 OTA 升级至 **`v4.2.2`**（`4.0.7+` 在首页更新弹窗或 **「系统设置 → 常规与固件」** 一键在线升级；`4.0.0–4.0.6` 可在该页「手动上传固件刷写」上传对应板型 `.bin` 或 SSH 执行 `zte-ota check --force && zte-ota download && zte-ota apply --keep-config`；`3.x` 在 LuCI 首页 OTA 或固件升级页上传 `.bin`）。升级前建议先导出配置备份，并核对同板型 `.bin` 的 [SHA-256][sums]。
 
 ---
 
@@ -163,24 +173,24 @@
 
 ## 软件源与构建
 
-- **内核模块与可选官方插件源**：[v4.2.1 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r28`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
+- **内核模块与可选官方插件源**：[v4.2.2 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r28`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
 - **OTA**：[更新清单][ota]与[签名][ota-sig]沿用固定地址（同时提供 `ota.heroicus.cn` 镜像加速）。三种板型共用[构建流程](.github/workflows/build-istoreos-g100s.yml)，分别提供软件包清单：[17N3 512M][n3-512-pkgs] · [17N3 256M][n3-256-pkgs] · [17N6 512M][n6-pkgs]。
 - **技术交流**：QQ 群 **`828206147`**（纯技术交流、配置分享与问题反馈，非商业社区）。
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.2.1
+[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.2.2
 [v331]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v3.3.1
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/SHA256SUMS.txt
-[n3-512-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-512M-sysupgrade.bin
-[n3-512-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-512M-transit.itb
-[n3-512-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-512M.manifest
-[n3-256-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-256M-sysupgrade.bin
-[n3-256-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-256M-transit.itb
-[n3-256-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N3-256M.manifest
-[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N6-512M-transit.itb
-[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N6-512M-sysupgrade.bin
-[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.1/G100SP-17N6-512M.manifest
-[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.1/packages.adb
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/SHA256SUMS.txt
+[n3-512-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M-sysupgrade.bin
+[n3-512-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M-transit.itb
+[n3-512-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M.manifest
+[n3-256-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M-sysupgrade.bin
+[n3-256-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M-transit.itb
+[n3-256-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M.manifest
+[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M-transit.itb
+[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M-sysupgrade.bin
+[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M.manifest
+[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.2/packages.adb
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

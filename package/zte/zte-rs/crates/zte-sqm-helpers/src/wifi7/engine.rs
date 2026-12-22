@@ -300,30 +300,38 @@ impl Wifi7Context {
             return;
         }
 
-        // Validate every wifi-iface and select the unambiguous 2g & 5g LAN AP pair.
+        // Pass 1a: Detect any self-built MLD or occupied interface name across ALL wifi-iface
+        // sections before band pairing so section ordering never masks a conflicting MLD.
+        for sec in &self.plan.snapshot_doc.sections {
+            if sec.stype != "wifi-iface" {
+                continue;
+            }
+            let devices = sec.get_str_joined("device").unwrap_or_default();
+            let occupied = matches!(
+                sec.get_str_joined("mlo").as_deref(),
+                Some("1" | "true" | "on" | "yes")
+            ) || devices.contains(' ');
+            if occupied || sec.get_option("ifname") == Some(IFNAME) {
+                self.state.reason = "检测到自建多链路配置或同名接口，已保留原配置".to_string();
+                return;
+            }
+        }
+
+        // Pass 1b: Discover the unambiguous enabled 2g & 5g AP pair across ALL wifi-iface
+        // sections BEFORE per-AP option checks (e.g. an earlier enabled AP with ieee80211r='1'
+        // must not return a misleading 802.11r reason when a second enabled AP also exists on
+        // the same band).
         let mut low_ap_idx: Option<usize> = None;
         let mut source_ap_idx: Option<usize> = None;
-        let mut occupied = false;
 
         for (idx, sec) in self.plan.snapshot_doc.sections.iter().enumerate() {
             if sec.stype != "wifi-iface" {
                 continue;
             }
-            let devices = sec.get_str_joined("device").unwrap_or_default();
-            if matches!(
-                sec.get_str_joined("mlo").as_deref(),
-                Some("1" | "true" | "on" | "yes")
-            ) || devices.contains(' ')
-            {
-                occupied = true;
-            }
-            if occupied || sec.get_option("ifname") == Some(IFNAME) {
-                self.state.reason = "检测到自建多链路配置或同名接口，已保留原配置".to_string();
-                return;
-            }
             if !sec.is_enabled() || sec.get_option("mode") != Some("ap") {
                 continue;
             }
+            let devices = sec.get_str_joined("device").unwrap_or_default();
             if devices == low_name {
                 if low_ap_idx.is_some() {
                     self.state.reason = "2.4 GHz 有多个运行热点，无法安全合并".to_string();
@@ -336,10 +344,20 @@ impl Wifi7Context {
                     return;
                 }
                 source_ap_idx = Some(idx);
-            } else {
-                continue;
             }
+        }
 
+        let (Some(src_idx), Some(low_idx)) = (source_ap_idx, low_ap_idx) else {
+            self.state.reason = "需启用一对同名同口令的 2.4 GHz 和 5 GHz 主热点".to_string();
+            return;
+        };
+
+        // Pass 2: Validate per-AP eligibility on the selected unambiguous 2g & 5g LAN AP pair
+        // in original document order.
+        let mut pair = [low_idx, src_idx];
+        pair.sort_unstable();
+        for idx in pair {
+            let sec = &self.plan.snapshot_doc.sections[idx];
             if sec.get_option("network") != Some("lan") {
                 self.state.reason =
                     "两个热点都必须直接接入 LAN，不能自动切换 VLAN 或访客网络".to_string();
@@ -360,7 +378,11 @@ impl Wifi7Context {
                     return;
                 }
             }
-            match sec.get_option("ieee80211r") {
+            match sec
+                .get_option("ieee80211r")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
                 None | Some("") | Some("0") | Some("off") | Some("no") | Some("false") => {}
                 _ => {
                     self.state.reason =
@@ -376,11 +398,6 @@ impl Wifi7Context {
                 }
             }
         }
-
-        let (Some(src_idx), Some(low_idx)) = (source_ap_idx, low_ap_idx) else {
-            self.state.reason = "需启用一对同名同口令的 2.4 GHz 和 5 GHz 主热点".to_string();
-            return;
-        };
 
         let src_sec = &self.plan.snapshot_doc.sections[src_idx];
         let low_sec = &self.plan.snapshot_doc.sections[low_idx];
@@ -2748,5 +2765,131 @@ exit 1
         assert!(ctx_heal.state.active && ctx_heal.state.links == 2);
         let calls = fs::read_to_string(&wifi_log).unwrap();
         assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["down", "up"]);
+    }
+
+    #[test]
+    fn preflight_checks_structural_multi_ap_before_11r_and_ignores_disabled_11r() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnvGuard::new("zte-wifi7-11r-order.");
+        env.install_mock_bins();
+
+        // 1. Disabled default_radio0/1 with ieee80211r='1' MUST NOT trigger 802.11r conflict
+        //    when active zmesh_ap_radio0/1 pair has ieee80211r='0'.
+        let cfg_disabled_11r = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '2g'
+\toption radio '0'
+\toption htmode 'EHT40'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '5g'
+\toption radio '1'
+\toption htmode 'EHT160'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Legacy2G'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption ieee80211r '1'
+\toption disabled '1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Legacy5G'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption ieee80211r '1'
+\toption disabled '1'
+
+config wifi-iface 'zmesh_ap_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroHome'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption ocv '0'
+\toption ieee80211r '0'
+\toption disabled '0'
+
+config wifi-iface 'zmesh_ap_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroHome'
+\toption key '12345678'
+\toption encryption 'sae-mixed'
+\toption ocv '0'
+\toption ieee80211r '0'
+\toption disabled '0'
+";
+        env.write("etc/config/wireless", cfg_disabled_11r, false);
+        let mut ctx_ok = Wifi7Context::new();
+        ctx_ok.prepare();
+        assert!(
+            ctx_ok.state.supported,
+            "disabled default_radio0/1 with ieee80211r=1 must not block MLO: {}",
+            ctx_ok.state.reason
+        );
+
+        // 2. Real-device 6-section layout: zmesh_ap_radio0 (ieee80211r='1') + zmesh_ext1_radio0
+        //    on radio0 MUST report multi-AP structural conflict BEFORE per-AP 802.11r check.
+        let cfg_multi_ap_with_11r = format!(
+            "{}\n\
+config wifi-iface 'zmesh_ext1_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroIoT'
+\toption key '12345678'
+\toption encryption 'psk2'
+\toption disabled '0'
+
+config wifi-iface 'zmesh_ext1_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'FerroIoT5G'
+\toption key '12345678'
+\toption encryption 'psk2'
+\toption disabled '0'
+",
+            cfg_disabled_11r.replace(
+                "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '0'",
+                "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '1'"
+            )
+        );
+        env.write("etc/config/wireless", &cfg_multi_ap_with_11r, false);
+        let mut ctx_multi = Wifi7Context::new();
+        ctx_multi.prepare();
+        assert!(!ctx_multi.state.supported);
+        assert_eq!(
+            ctx_multi.state.reason,
+            "2.4 GHz 有多个运行热点，无法安全合并",
+            "multi-AP structural blocker must take precedence over per-AP 11r check"
+        );
+
+        // 3. Single active AP per band with ieee80211r='1' on zmesh_ap_radio0 MUST report 802.11r conflict.
+        let cfg_single_pair_11r = cfg_disabled_11r.replace(
+            "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '0'",
+            "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '1'",
+        );
+        env.write("etc/config/wireless", &cfg_single_pair_11r, false);
+        let mut ctx_11r = Wifi7Context::new();
+        ctx_11r.prepare();
+        assert!(!ctx_11r.state.supported);
+        assert_eq!(
+            ctx_11r.state.reason,
+            "原热点启用了 802.11r，当前 MLO 无法保留快速漫游"
+        );
     }
 }

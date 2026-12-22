@@ -3,8 +3,8 @@
 //!
 //! Wire-compatible with `zte-npu-ctl::fttr` (`/var/lock/ferro-olt-owner.lock`).
 //! Prevents concurrent `/dev/peripheral` laser and ZX279201/UX3326S register writes
-//! between `zwrt-olt`, `zte-fttrd`, and `zte-miniolt`, and refuses hardware ownership
-//! on `g100p-17n6` (`G100_NO_FTTR`).
+//! between `zwrt-olt`, `zte-fttrd`, and `zte-miniolt`, and enforces runtime DTB
+//! `zte,companion-fttr` / `zte,companion-miniolt` presence before granting hardware ownership.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -342,7 +342,28 @@ fn legacy_lock_present(root: Option<&Path>, stack: OltControllerStack) -> Option
     Some(rel.to_string())
 }
 
-/// Enforce DTB board FTTR gate (`g100p-17n6` defines `G100_NO_FTTR` and is unsupported).
+fn dt_has_companion_fttr(dt_base_dir: &Path) -> bool {
+    let eth_dir = dt_base_dir.join("soc/ethernet@19000000");
+    if eth_dir.join("zte,companion-fttr").exists() || eth_dir.join("zte,companion-miniolt").exists()
+    {
+        return true;
+    }
+    let soc_dir = dt_base_dir.join("soc");
+    if let Ok(entries) = fs::read_dir(&soc_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && (p.join("zte,companion-fttr").exists()
+                    || p.join("zte,companion-miniolt").exists())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Enforce runtime DTB board FTTR gate (`zte,companion-fttr` or `zte,companion-miniolt`).
 pub fn check_board_supports_fttr(root: Option<&Path>) -> Result<(), OltOwnershipError> {
     let dt_roots = ["/proc/device-tree", "/sys/firmware/devicetree/base"];
     let mut compat_found: Option<(String, &str)> = None;
@@ -363,30 +384,25 @@ pub fn check_board_supports_fttr(root: Option<&Path>) -> Result<(), OltOwnership
     let Some((compat, dt_base)) = compat_found else {
         return Ok(());
     };
+    let dt_base_dir = resolve_root_path(root, dt_base);
+    if dt_has_companion_fttr(&dt_base_dir) {
+        return Ok(());
+    }
     let lower = compat.to_ascii_lowercase();
-    if lower.contains("g100p-17n6") {
-        return Err(OltOwnershipError::BoardUnsupported {
-            board_id: "g100p-17n6".to_string(),
-            reason: "当前板型的下行 FTTR 与相关控制路径尚未启用（DTS 定义 G100_NO_FTTR）"
-                .to_string(),
-        });
-    }
-    if lower.contains("g100s-17n3") || lower.contains("g100p-17n3") {
-        let eth_dir = resolve_root_path(root, &format!("{dt_base}/soc/ethernet@19000000"));
-        let fttr_prop = eth_dir.join("zte,companion-fttr");
-        if eth_dir.exists() && !fttr_prop.exists() {
-            let board_id = if lower.contains("g100p-17n3") {
-                "g100p-17n3-256m"
-            } else {
-                "g100s-17n3"
-            };
-            return Err(OltOwnershipError::BoardUnsupported {
-                board_id: board_id.to_string(),
-                reason: "当前运行 DTB 未启用 zte,companion-fttr，下行 FTTR 不可用".to_string(),
-            });
-        }
-    }
-    Ok(())
+    let board_id = if lower.contains("g100p-17n6") {
+        "g100p-17n6"
+    } else if lower.contains("g100p-17n3") {
+        "g100p-17n3-256m"
+    } else if lower.contains("g100s-17n3") {
+        "g100s-17n3"
+    } else {
+        compat.split(',').next().unwrap_or("unknown")
+    };
+    Err(OltOwnershipError::BoardUnsupported {
+        board_id: board_id.to_string(),
+        reason: "当前运行 DTB 未启用 zte,companion-fttr 或 zte,companion-miniolt，下行 FTTR 不可用"
+            .to_string(),
+    })
 }
 
 /// Assert no competing live OLT owner holds `/var/lock/ferro-olt-owner.lock` or legacy locks.
@@ -692,10 +708,11 @@ mod tests {
     }
 
     #[test]
-    fn p007_zwrt_olt_rejects_g100p_17n6_board_and_reg_poke_competing_owner() {
-        let root = TempRoot::new("board-17n6");
+    fn p007_zwrt_olt_gates_by_runtime_dtb_companion_fttr_and_reg_poke_competing_owner() {
+        let root = TempRoot::new("board-17n6-dtb");
         let live_pid = std::process::id();
 
+        // 1. G100P-17N6 booted on older DTB WITHOUT zte,companion-fttr -> blocked
         root.write(
             "/proc/device-tree/compatible",
             b"zte,g100p-17n6\0zte,zx279133\0",
@@ -703,7 +720,31 @@ mod tests {
         let err = acquire_zwrt_olt_ownership_with_root(Some(&root.0), live_pid, true).unwrap_err();
         assert_eq!(err.error_code(), "FTTR_BOARD_UNSUPPORTED");
 
-        // Switch fixture to 17N3 with `zte,companion-fttr`, verify reg-poke guard catches competing owner
+        // 2. G100P-17N6 booted on v4.2.2+ DTB WITH zte,companion-fttr -> allowed!
+        root.write(
+            "/proc/device-tree/soc/ethernet@19000000/zte,companion-fttr",
+            b"",
+        );
+        let guard_n6 = acquire_zwrt_olt_ownership_with_root(Some(&root.0), live_pid, true)
+            .expect("g100p-17n6 with zte,companion-fttr DTB must acquire lock cleanly");
+        assert_eq!(guard_n6.record().owner, OltControllerStack::ZwrtOlt);
+        drop(guard_n6);
+
+        // 2b. G100P-17N6 WITH zte,companion-miniolt only -> also allowed!
+        let root_mini = TempRoot::new("board-17n6-miniolt");
+        root_mini.write(
+            "/proc/device-tree/compatible",
+            b"zte,g100p-17n6\0zte,zx279133\0",
+        );
+        root_mini.write(
+            "/proc/device-tree/soc/ethernet@19000000/zte,companion-miniolt",
+            b"",
+        );
+        let guard_mini = acquire_zwrt_olt_ownership_with_root(Some(&root_mini.0), live_pid, true)
+            .expect("g100p-17n6 with zte,companion-miniolt DTB must acquire lock cleanly");
+        drop(guard_mini);
+
+        // 3. Switch fixture to 17N3 with `zte,companion-fttr`, verify reg-poke guard catches competing owner
         let root_ok = TempRoot::new("reg-poke-guard");
         root_ok.write(
             "/proc/device-tree/compatible",

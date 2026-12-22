@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * VID 11 shares the 512 MiB partition map, fixed-rail clock policy and
- * MT7993 firmware request, not the G100S TCF DMA arena. Ethernet, LED and
- * optical GPIO routing are provisional until checked in RAM on this board.
+ * MT7993 firmware request, not the G100S TCF DMA arena.
  */
 #define G100_NO_TCF
 /*
- * Do not inherit the G100S-17N3 FTTR enablement: VID 11 uses a different
- * (GN28L96) optical assembly and its downstream BOSA/reset routing has not
- * been verified. Keep the previous board behavior until checked in RAM.
+ * Downstream FTTR hardware parity with G100S-17N3 is verified from both the
+ * complete factory NAND dump of G100P-17N6 (vid=11) and live telemetry:
+ *  - UX3326S.ko, zx279051.ko, peripheral.ko, optical.ko, plat_132.ko are
+ *    byte-for-byte SHA256-identical to G100S-17N3; 198/199 functions in
+ *    bspdriver.ko (including bsp_ux3326_reset, bob_i2c1_*, i2c1_readb) match.
+ *  - mtd3 ("parameter tags") JFFS2 ships the exact 5,744-byte bob_ux3326s.bin
+ *    calibration blob with valid trailing IEEE CRC32 (0x3cf2f6bb).
+ *  - Live G100P-17N6 probe confirmed ZX279201 GPIO6 reset release and I2C-1
+ *    (i2c@14f04000) @0x60 ACK from UX3326S.
+ * Inherit fttr_i2c, zx279201 gpio-controller/zte,miniolt-enable/ux3326-reset-gpios,
+ * and &nppt zte,companion-miniolt / zte,companion-fttr from zx279133-zte-g100s-17n3.dts
+ * (downstream laser stays off by default at boot: zte_fttr.global.enabled=0).
  */
-#define G100_NO_FTTR
 #include "zx279133-zte-g100s-17n3.dts"
 
 / {

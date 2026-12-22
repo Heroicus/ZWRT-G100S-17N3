@@ -753,7 +753,8 @@ mod tests {
         let ok_freeze = post_authed(&sock, "/api/blackbox/freeze", &cookie_a, &csrf_a, body_freeze);
         assert!(ok_freeze.starts_with("HTTP/1.1 200 OK"), "freeze failed: {ok_freeze}");
 
-        // 4. Capabilities honesty for 17N6: dual board_id + compatible + OpenAPI string enums
+        // 4. Capabilities honesty for 17N6 without zte,companion-fttr (older DTB):
+        //    dual board_id + compatible + OpenAPI string enums report fttr_uni56=Unsupported
         let caps = get_authed(&sock, "/api/capabilities", &cookie_a);
         assert!(caps.starts_with("HTTP/1.1 200 OK"));
         assert!(caps.contains("\"board_id\":\"g100p-17n6\""));
@@ -1223,8 +1224,42 @@ mod tests {
         assert_eq!(g100p_n6.compatible, "zte,g100p-17n6");
         assert_eq!(g100p_n6.tcf_pool_mib, 0);
         assert_eq!(g100p_n6.board_maturity, SupportLevel::Experimental);
-        assert_eq!(g100p_n6.fttr_uni56, SupportLevel::Unsupported);
+        assert_eq!(g100p_n6.fttr_uni56, SupportLevel::Experimental);
+        assert!(!g100p_n6.fttr_vlan_aware_tx);
+        assert!(g100p_n6.fttr_matrix.is_supported());
         assert_eq!(g100p_n6.usb_wan_d22, SupportLevel::Unsupported);
+
+        // Runtime DTB probing on g100p-17n6: WITH zte,companion-fttr -> ExperimentalUni56/supported=true,
+        // WITHOUT zte,companion-fttr -> Unsupported/supported=false
+        let n6_dt_dir = make_test_dir("n6_dt_fttr");
+        setup_sysroot(&n6_dt_dir, "zte,g100p-17n6", "", true);
+        let n6_no_fttr = BoardCapabilities::detect(Some(&n6_dt_dir));
+        assert_eq!(n6_no_fttr.fttr_uni56, SupportLevel::Unsupported);
+        assert!(!n6_no_fttr.fttr_matrix.is_supported());
+        let mut w_off = zte_sys::json::JsonWriter::with_capacity(2048);
+        n6_no_fttr.write_json(&mut w_off);
+        let j_off = w_off.into_string();
+        assert!(j_off.contains("\"fttr_uni56\":\"Unsupported\""), "{j_off}");
+        assert!(j_off.contains("\"supported\":false"), "{j_off}");
+
+        fs::write(
+            n6_dt_dir.join("proc/device-tree/soc/ethernet@19000000/zte,companion-fttr"),
+            b"",
+        )
+        .unwrap();
+        let n6_with_fttr = BoardCapabilities::detect(Some(&n6_dt_dir));
+        assert_eq!(n6_with_fttr.fttr_uni56, SupportLevel::Experimental);
+        assert!(n6_with_fttr.fttr_matrix.is_supported());
+        let mut w_on = zte_sys::json::JsonWriter::with_capacity(2048);
+        n6_with_fttr.write_json(&mut w_on);
+        let j_on = w_on.into_string();
+        assert!(j_on.contains("\"fttr_uni56\":\"Experimental\""), "{j_on}");
+        assert!(
+            j_on.contains("\"support_tier\":\"experimental_uni56\""),
+            "{j_on}"
+        );
+        assert!(j_on.contains("\"supported\":true"), "{j_on}");
+        let _ = fs::remove_dir_all(&n6_dt_dir);
 
         assert_eq!(run_cli(&["ferro-apid".into(), "--help".into()]), 0);
         assert_eq!(run_cli(&["ferro-apid".into(), "--version".into()]), 0);

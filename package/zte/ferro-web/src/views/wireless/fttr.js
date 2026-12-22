@@ -5,12 +5,17 @@ import {
   h,
   clearEl,
   fmtDuration,
-  renderAlert,
-  renderBadge,
-  renderCard,
-  renderDataTable,
-  renderSwitchRow,
+  renderAlert as alrt,
+  renderBadge as bdg,
+  renderCard as crd,
+  renderDataTable as tbl,
+  renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
+
+const mkBtn = (label, cls, dis, onClick) => h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
+const kvList = (rows, cols = 'minmax(118px, 158px) minmax(0, 1fr)') =>
+  h('dl', { class: 'kv-list', style: { gridTemplateColumns: cols } }, ...rows.filter(Boolean).flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
+const cardHead = (left, right) => h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, left, right);
 
 function fmtNum(val, digits = 2, suffix = '') {
   if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '--';
@@ -67,6 +72,10 @@ function collectConflictStacks(ownership) {
   for (const s of ownership?.enabled_in_uci || []) if (s) set.add(String(s));
   for (const s of ownership?.legacy_locks_present || []) if (s) set.add(String(s));
   return [...set];
+}
+
+function onuStatus(r) {
+  return r['状态'] || (r.blocked ? '已阻断' : r.state || (r.online === true ? '在线' : r.online === false ? '离线' : '已登记'));
 }
 
 function onuStatusTone(statusText, row) {
@@ -127,7 +136,7 @@ function buildOpticalGauge(rxDbm, txDbm) {
           h('div', { class: 'mono', style: { fontSize: '20px', fontWeight: 700, color: 'var(--blue)' } }, fmtNum(rxDbm, 2, ' dBm'))
         )
       ),
-      renderBadge(rxQuality.tone, rxQuality.label)
+      bdg(rxQuality.tone, rxQuality.label)
     ),
     h(
       'div',
@@ -157,8 +166,7 @@ const ACTION_CONFIG = {
     btnClass: 'btn btn-primary',
     alertTone: 'warn',
     alertTitle: '不可见红外激光安全确认（Class 1M / 1490nm）',
-    alertBody:
-      '启动 OLT 服务将自动点亮 UX3326S 下行光口激光并发现从光猫。请先确认尾纤已牢固插入、无裸露光纤端面，严禁肉眼直视光口。',
+    alertBody: '启动 OLT 将点亮下行光口激光并发现从光猫。请确认尾纤已牢固插入、无裸露端面，严禁直视光口。',
     requireEyeCheck: true,
     okToast: 'FTTR OLT 已启动，正在发现从光猫',
   },
@@ -168,8 +176,7 @@ const ACTION_CONFIG = {
     btnClass: 'btn btn-primary',
     alertTone: 'warn',
     alertTitle: '不可见红外激光安全确认（1490nm）',
-    alertBody:
-      '即将通过热控指令开启下行光口激光发射，请确保 FC/SC 光纤跳线连接牢固且无裸露端面，切勿直视光口。',
+    alertBody: '即将开启下行光口激光发射，请确认光纤跳线连接牢固且无裸露端面，切勿直视光口。',
     requireEyeCheck: true,
     okToast: '已开启 FTTR 下行激光',
   },
@@ -178,20 +185,18 @@ const ACTION_CONFIG = {
     btnText: '立即关闭激光',
     btnClass: 'btn btn-danger',
     alertTone: 'danger',
-    alertTitle: '安全维护：立即切断下行激光（保留 OLT 遥测监控）',
-    alertBody:
-      '关闭下行激光后可安全插拔尾纤，期间所有通过光纤接入的从光猫将暂时断链；OLT 守护进程与温压监控将保持在线。',
+    alertTitle: '立即切断下行激光（保留 OLT 遥测监控）',
+    alertBody: '关闭激光后可安全插拔尾纤，从光猫将暂时断链；OLT 守护进程与温压监控保持在线。',
     requireEyeCheck: false,
-    okToast: '已确认关闭 FTTR 下行激光',
+    okToast: '已关闭 FTTR 下行激光',
   },
   stop: {
     title: '停止 FTTR OLT 服务',
     btnText: '确认停止 OLT',
     btnClass: 'btn btn-danger',
     alertTone: 'danger',
-    alertTitle: '将关闭激光并停止 OLT 主控服务（开机不再自启）',
-    alertBody:
-      '停止后系统会先安全关闭下行激光器再释放硬件资源，全部 FTTR 从光猫将离线。如仅为临时插拔光纤，建议使用「紧急关闭激光」。',
+    alertTitle: '关闭激光并停止 OLT 主控（开机不自启）',
+    alertBody: '停止后将安全关闭激光并释放硬件，全部从光猫将离线。临时插拔尾纤建议使用「紧急关闭激光」。',
     requireEyeCheck: false,
     okToast: '已停止 FTTR OLT 服务',
   },
@@ -247,50 +252,28 @@ function openSafetyConfirmModal(ctx, { action, runState, laser, txDbm, rxDbm, on
   const body = h(
     'div',
     { class: 'stack', style: { gap: '12px' } },
-    renderAlert(cfg.alertTone, cfg.alertTitle, cfg.alertBody),
-    h(
-      'dl',
-      { class: 'kv-list', style: { gridTemplateColumns: 'minmax(108px, 145px) minmax(0, 1fr)' } },
-      h('dt', null, '当前 OLT 状态'),
-      h('dd', null, renderBadge(runState.tone, runState.label)),
-      h('dt', null, '下行激光状态'),
-      h('dd', null, renderBadge(laser.tone, laser.label)),
-      h('dt', null, '实测光功率 (TX / RX)'),
-      h('dd', { class: 'mono' }, `${fmtNum(txDbm, 2, ' dBm')} / ${fmtNum(rxDbm, 2, ' dBm')}`)
-    ),
+    alrt(cfg.alertTone, cfg.alertTitle, cfg.alertBody),
+    kvList([
+      ['当前 OLT 状态', bdg(runState.tone, runState.label)],
+      ['下行激光状态', bdg(laser.tone, laser.label)],
+      ['实测光功率 (TX / RX)', `${fmtNum(txDbm, 2, ' dBm')} / ${fmtNum(rxDbm, 2, ' dBm')}`, 1],
+    ], 'minmax(108px, 145px) minmax(0, 1fr)'),
     cfg.requireEyeCheck
-      ? renderSwitchRow(
-          '安全护眼二次确认',
-          '我已确认下行光纤跳线连接稳固、无裸露端面，允许发射不可见红外激光',
-          eyeChk
-        )
+      ? swRow('安全护眼二次确认', '我已确认下行光纤跳线连接稳固、无裸露端面，允许发射不可见红外激光', eyeChk)
       : null
   );
 
-  ctx.store.openModal(
-    cfg.title,
-    body,
-    h(
-      'div',
-      { class: 'row', style: { gap: '8px' } },
-      h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'),
-      confirmBtn
-    )
-  );
+  ctx.store.openModal(cfg.title, body, h('div', { class: 'row', style: { gap: '8px' } }, mkBtn('取消', '', false, () => ctx.store.closeModal()), confirmBtn));
 }
 
 function openOnuDrawer(ctx, row) {
   const sn = row['序列号'] || row.sn || row.serial || '--';
   const title = row.alias && row.alias !== sn ? `${row.alias}` : `从光猫 #${row['编号'] ?? row.onu_id ?? '--'}`;
-  const st =
-    row['状态'] ||
-    (row.blocked ? '已阻断' : row.state || (row.online === true ? '在线' : row.online === false ? '离线' : '已登记'));
+  const st = onuStatus(row);
   const onuRx = row['接收光功率dBm'] ?? row.onu_rx_dbm;
   const onuTx = row['发射光功率dBm'] ?? row.onu_tx_dbm;
   const oltRx = row.olt_rx_dbm;
-
   const uniList = Array.isArray(row.unis) ? row.unis : [];
-  const kvStyle = { gridTemplateColumns: 'minmax(112px, 150px) minmax(0, 1fr)' };
 
   const content = h(
     'div',
@@ -298,71 +281,36 @@ function openOnuDrawer(ctx, row) {
     h(
       'div',
       { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-      renderBadge(onuStatusTone(st, row), st),
-      row.model ? renderBadge('muted', row.model) : null,
-      row['光链路健康'] ? renderBadge(opticalHealthTone(row['光链路健康']), row['光链路健康']) : null
+      bdg(onuStatusTone(st, row), st),
+      row.model ? bdg('muted', row.model) : null,
+      row['光链路健康'] ? bdg(opticalHealthTone(row['光链路健康']), row['光链路健康']) : null
     ),
-    h(
-      'dl',
-      { class: 'kv-list', style: kvStyle },
-      h('dt', null, 'ONU 编号'),
-      h('dd', { class: 'mono' }, `#${row['编号'] ?? row.onu_id ?? '--'}`),
-      h('dt', null, '序列号 (SN)'),
-      h('dd', { class: 'mono' }, sn),
-      h('dt', null, '厂商 / 型号'),
-      h('dd', null, [row['厂商识别码'] || row.vendor_oui, row.model].filter(Boolean).join(' · ') || '--'),
-      row.loid ? h('dt', null, 'LOID') : null,
-      row.loid ? h('dd', { class: 'mono' }, row.loid) : null,
-      h('dt', null, '从光猫接收光功率'),
-      h('dd', { class: 'mono' }, fmtNum(onuRx, 2, ' dBm')),
-      h('dt', null, '从光猫发射光功率'),
-      h('dd', { class: 'mono' }, fmtNum(onuTx, 2, ' dBm')),
-      h('dt', null, '主光口收到回光 (OLT RX)'),
-      h('dd', { class: 'mono' }, fmtNum(oltRx, 2, ' dBm')),
-      h('dt', null, '光纤测距 / 在线时长'),
-      h(
-        'dd',
-        { class: 'mono' },
-        [
-          row.distance_m != null ? `${fmtNum(row.distance_m, 0, ' m')}` : '',
-          row.uptime_s != null && Number(row.uptime_s) > 0 ? fmtDuration(row.uptime_s) : '',
-        ]
-          .filter(Boolean)
-          .join(' · ') || '--'
-      ),
-      h('dt', null, '业务通道 (Alloc / GEM)'),
-      h(
-        'dd',
-        { class: 'mono' },
-        [
-          row['分配通道ID'] != null ? `Alloc ${row['分配通道ID']}` : '',
-          (row['业务GEM通道'] ?? row.data_gem) != null ? `GEM ${row['业务GEM通道'] ?? row.data_gem}` : '',
-          row['隔离VLAN'] != null ? `VLAN ${row['隔离VLAN']}` : '',
-        ]
-          .filter(Boolean)
-          .join(' · ') || '--'
-      )
-    ),
+    kvList([
+      ['ONU 编号', `#${row['编号'] ?? row.onu_id ?? '--'}`, 1],
+      ['序列号 (SN)', sn, 1],
+      ['厂商 / 型号', [row['厂商识别码'] || row.vendor_oui, row.model].filter(Boolean).join(' · ') || '--'],
+      row.loid ? ['LOID', row.loid, 1] : null,
+      ['从光猫接收光功率', fmtNum(onuRx, 2, ' dBm'), 1],
+      ['从光猫发射光功率', fmtNum(onuTx, 2, ' dBm'), 1],
+      ['主光口收到回光 (OLT RX)', fmtNum(oltRx, 2, ' dBm'), 1],
+      ['光纤测距 / 在线时长', [row.distance_m != null ? fmtNum(row.distance_m, 0, ' m') : '', row.uptime_s != null && Number(row.uptime_s) > 0 ? fmtDuration(row.uptime_s) : ''].filter(Boolean).join(' · ') || '--', 1],
+      ['业务通道 (Alloc / GEM)', [row['分配通道ID'] != null ? `Alloc ${row['分配通道ID']}` : '', (row['业务GEM通道'] ?? row.data_gem) != null ? `GEM ${row['业务GEM通道'] ?? row.data_gem}` : '', row['隔离VLAN'] != null ? `VLAN ${row['隔离VLAN']}` : ''].filter(Boolean).join(' · ') || '--', 1],
+    ], 'minmax(112px, 150px) minmax(0, 1fr)'),
     uniList.length
       ? h(
           'div',
           { class: 'stack', style: { gap: '8px' } },
           h('strong', { style: { fontSize: '13.5px' } }, `从光猫以太网口 (${uniList.length})`),
-          renderDataTable(
+          tbl(
             [
               { key: 'port', label: '端口', mono: true, render: (u) => `LAN ${u.port ?? '--'}` },
-              {
-                key: 'link',
-                label: '链路',
-                render: (u) => renderBadge(u.link ? 'ok' : 'muted', u.link ? '已连接' : '空闲'),
-              },
+              { key: 'link', label: '链路', render: (u) => bdg(u.link ? 'ok' : 'muted', u.link ? '已连接' : '空闲') },
               {
                 key: 'speed_mbps',
                 label: '速率 / 上限',
                 mono: true,
                 render: (u) => {
-                  const cur = Number(u.speed_mbps || 0);
-                  const max = Number(u.max_speed_mbps || 0);
+                  const cur = Number(u.speed_mbps || 0), max = Number(u.max_speed_mbps || 0);
                   const fmtS = (v) => (v >= 1000 ? `${+(v / 1000).toFixed(1)}G` : v > 0 ? `${v}M` : '--');
                   return `${u.link ? fmtS(cur) : '--'} / ${fmtS(max)}`;
                 },
@@ -378,6 +326,48 @@ function openOnuDrawer(ctx, row) {
   ctx.store.openDrawer(title, content, { subtitle: `SN ${sn}`, wide: true });
 }
 
+function hasOltDiag(olt) {
+  return Boolean(olt && typeof olt === 'object' && Object.keys(olt).length > 0);
+}
+
+function readOltMetrics(data, olt, opt, ownership) {
+  return {
+    hwReady: olt ? Boolean(opt['硬件就绪'] ?? olt.hw_ready) : false,
+    calibrated: olt ? Boolean(opt['标定已加载'] ?? olt.calibrated) : false,
+    txDbm: opt['发射光功率dBm'] ?? olt?.olt_tx_dbm ?? null,
+    rxDbm: opt['接收光功率dBm'] ?? olt?.olt_rx_dbm ?? null,
+    biasMa: opt['偏置电流mA'] ?? olt?.olt_bias_ma ?? null,
+    tempC: opt['模块温度C'] ?? olt?.olt_temp_c ?? null,
+    vccV: opt['供电电压V'] ?? olt?.olt_vcc_v ?? null,
+    rogueAlarm: Boolean(olt?.rogue_alarm || opt['流氓光猫告警']),
+    bipErrors: olt?.bip_errors ?? null,
+    laser: resolveLaserState(data, olt, opt),
+    runState: resolveRunningState(olt, ownership),
+    activeStack: ownership.active_owner || ownership.owner || olt?.controller || olt?.stack || '未占用',
+  };
+}
+
+function buildOltDiagGrid(olt, opt, ownership, m, includeOptPower = false) {
+  return h(
+    'div',
+    { class: 'grid-2' },
+    kvList([
+      ['光模块型号', opt['光模块型号'] || '--', 1],
+      ['PON 制式 / 光口', olt?.['制式名称'] ? `${olt['制式名称']}${olt['光口号'] != null ? ` · 光口 ${olt['光口号']}` : ''}` : '--'],
+      includeOptPower ? ['光功率 (TX / RX)', `${fmtNum(m.txDbm, 2, ' dBm')} / ${fmtNum(m.rxDbm, 2, ' dBm')}`, 1] : null,
+      includeOptPower ? ['温压与偏流', `${fmtNum(m.tempC, 1, '°C')} · ${fmtNum(m.vccV, 2, 'V')} · ${fmtNum(m.biasMa, 1, 'mA')}`, 1] : null,
+      ['标定状态', olt ? (m.calibrated ? '已标定' : '未标定') : '--'],
+      ['BIP 误码累计', m.bipErrors != null ? Number(m.bipErrors).toLocaleString() : '--', 1],
+    ]),
+    kvList([
+      ['独占控制服务', `${m.activeStack}${ownership.holder_pid && ownership.holder_alive ? ` (PID ${ownership.holder_pid})` : ''}`, 1],
+      ['激光租约保护', olt?.laser_guard ? `${olt.laser_guard}${olt.laser_lease_ms ? ` (${olt.laser_lease_ms}ms)` : ''}` : '硬件看门狗护航', 1],
+      ['激光强制切断次数', olt?.laser_forced_off != null ? String(olt.laser_forced_off) : '--', 1],
+      ['承载业务模式', olt?.['业务模式'] || '--'],
+    ])
+  );
+}
+
 export async function renderFttrTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack' });
@@ -389,18 +379,7 @@ export async function renderFttrTab(ctx) {
     try {
       data = await ctx.api.get('/api/wireless/fttr');
     } catch (err) {
-      host.appendChild(
-        renderAlert(
-          'danger',
-          '无法读取 FTTR 状态',
-          h(
-            'div',
-            { class: 'spread', style: { gap: '10px', flexWrap: 'wrap', marginTop: '6px' } },
-            h('span', null, String(err?.message || err)),
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '重试')
-          )
-        )
-      );
+      host.appendChild(alrt('danger', '无法读取 FTTR 状态', h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap', marginTop: '6px' } }, h('span', null, String(err?.message || err)), mkBtn('重试', 'btn-sm', false, loadAndRender))));
       return;
     }
 
@@ -408,182 +387,79 @@ export async function renderFttrTab(ctx) {
     const ownership = data.ownership || {};
     const olt = data.olt_live || null;
     const opt = olt?.['光模块'] || {};
-    const isReplay = Boolean(
-      ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay'
-    );
+    const isReplay = Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
+    const m = readOltMetrics(data, olt, opt, ownership);
 
     if (!cap.supported) {
-      host.appendChild(
-        renderAlert(
-          'info',
-          '当前机型未启用或未配备 FTTR 下行光口',
-          cap.user_facing_note || '当前硬件能力检测显示不含可用下行 Mini-OLT 光模块，无需配置从光猫。'
-        )
-      );
+      host.appendChild(alrt('info', '当前机型未启用或未配备 FTTR 下行光口', cap.user_facing_note || '当前硬件能力检测显示不含可用下行 Mini-OLT 光模块，无需配置从光猫。'));
+      if (hasOltDiag(olt)) {
+        host.appendChild(
+          crd(
+            cardHead(
+              h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, h('h3', null, 'OLT 硬件只读诊断摘要'), bdg('muted', '只读诊断'), bdg(m.laser.tone, `${m.runState.label} · ${m.laser.label}`)),
+              mkBtn('刷新诊断', 'btn-sm', false, loadAndRender)
+            ),
+            h('div', { class: 'stack', style: { gap: '12px' } }, h('div', { class: 'hint' }, '底层光口只读诊断信息，不提供激光控制。'), buildOltDiagGrid(olt, opt, ownership, m, true))
+          )
+        );
+      }
       return;
     }
 
     const conflictStacks = collectConflictStacks(ownership);
     if (ownership.has_conflict) {
-      const resolveBtn = h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-sm btn-primary',
-          disabled: isReplay,
-          onClick: async () => {
-            resolveBtn.disabled = true;
-            resolveBtn.textContent = '清理冲突中…';
-            try {
-              const res = await ctx.api.post(
-                '/api/wireless/fttr/laser',
-                { action: 'resolve_conflict', confirm: true },
-                { timeoutMs: 60000 }
-              );
-              assertBackendOk(res, '解决控制器冲突失败');
-              if (res?.resolved === false) {
-                ctx.store.toast(
-                  res?.message || '仍有存活竞争进程占用光口锁，请检查冲突控制栈后重试',
-                  'warn',
-                  5000
-                );
-              } else {
-                ctx.store.toast('已清理残留锁并保留唯一 OLT 控制器', 'ok');
-              }
-              await loadAndRender();
-            } catch (err) {
-              ctx.store.toast(`解决冲突失败：${err?.message || err}`, 'danger');
-              resolveBtn.disabled = isReplay;
-              resolveBtn.textContent = '解决控制器冲突';
-            }
-          },
-        },
-        '解决控制器冲突'
-      );
+      const resolveBtn = mkBtn('解决控制器冲突', 'btn-sm btn-primary', isReplay, async () => {
+        resolveBtn.disabled = true;
+        resolveBtn.textContent = '清理冲突中…';
+        try {
+          const res = await ctx.api.post('/api/wireless/fttr/laser', { action: 'resolve_conflict', confirm: true }, { timeoutMs: 60000 });
+          assertBackendOk(res, '解决控制器冲突失败');
+          if (res?.resolved === false) ctx.store.toast(res?.message || '仍有存活竞争进程占用光口锁，请检查冲突控制栈后重试', 'warn', 5000);
+          else ctx.store.toast('已清理残留锁并保留唯一 OLT 控制器', 'ok');
+          await loadAndRender();
+        } catch (err) {
+          ctx.store.toast(`解决冲突失败：${err?.message || err}`, 'danger');
+          resolveBtn.disabled = isReplay;
+          resolveBtn.textContent = '解决控制器冲突';
+        }
+      });
 
-      const details = [];
-      if (conflictStacks.length) details.push(`竞争栈：${conflictStacks.join(' / ')}`);
-      if ((ownership.enabled_in_uci || []).length > 1) {
-        details.push(`UCI 同时启用：${ownership.enabled_in_uci.join('、')}`);
-      }
-      if ((ownership.legacy_locks_present || []).length) {
-        details.push(`锁目录：${ownership.legacy_locks_present.join('、')}`);
-      }
+      const details = [
+        conflictStacks.length ? `竞争栈：${conflictStacks.join(' / ')}` : '',
+        (ownership.enabled_in_uci || []).length > 1 ? `UCI 同时启用：${ownership.enabled_in_uci.join('、')}` : '',
+        (ownership.legacy_locks_present || []).length ? `锁目录：${ownership.legacy_locks_present.join('、')}` : '',
+      ].filter(Boolean);
 
       host.appendChild(
-        renderAlert(
+        alrt(
           'danger',
           '检测到 FTTR 光口控制器占用冲突',
           h(
             'div',
             { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', marginTop: '6px' } },
-            h(
-              'div',
-              { style: { flex: '1 1 240px', minWidth: 0 } },
-              `${details.length ? `${details.join('；')}。` : ''}点击右侧按钮将停止冲突控制器（zwrt-olt / zte-miniolt）、清理残留锁并保留 zte-fttrd 为唯一主控。`
-            ),
+            h('div', { style: { flex: '1 1 240px', minWidth: 0 } }, `${details.length ? `${details.join('；')}。` : ''}点击右侧按钮将停止冲突控制器（zwrt-olt / zte-miniolt）、清理残留锁并保留 zte-fttrd 为唯一主控。`),
             resolveBtn
           )
         )
       );
     }
 
-    const hwReady = olt ? Boolean(opt['硬件就绪'] ?? olt.hw_ready) : false;
-    const calibrated = olt ? Boolean(opt['标定已加载'] ?? olt.calibrated) : false;
-    const txDbm = opt['发射光功率dBm'] ?? olt?.olt_tx_dbm ?? null;
-    const rxDbm = opt['接收光功率dBm'] ?? olt?.olt_rx_dbm ?? null;
-    const biasMa = opt['偏置电流mA'] ?? olt?.olt_bias_ma ?? null;
-    const tempC = opt['模块温度C'] ?? olt?.olt_temp_c ?? null;
-    const vccV = opt['供电电压V'] ?? olt?.olt_vcc_v ?? null;
-    const rogueAlarm = Boolean(olt?.rogue_alarm || opt['流氓光猫告警']);
-    const bipErrors = olt?.bip_errors ?? null;
-
-    const laser = resolveLaserState(data, olt, opt);
-    const runState = resolveRunningState(olt, ownership);
+    const { hwReady, txDbm, rxDbm, biasMa, tempC, vccV, rogueAlarm, laser, runState } = m;
     const onus = extractOnuList(data, olt);
-    const onlineCnt =
-      olt?.['在线从光猫数'] ??
-      olt?.online_count ??
-      onus.filter((o) => o.online === true || /在线|已桥接|o5/i.test(String(o['状态'] || o.state || ''))).length;
+    const onlineCnt = olt?.['在线从光猫数'] ?? olt?.online_count ?? onus.filter((o) => o.online === true || /在线|已桥接|o5/i.test(String(o['状态'] || o.state || ''))).length;
     const totalCnt = olt?.['已登记从光猫总数'] ?? onus.length;
-    const activeStack =
-      ownership.active_owner || ownership.owner || olt?.controller || olt?.stack || '未占用';
 
-    // Layer 1: Unified Optical Hero Card (replaces redundant 5 KPI + 12 KV duplication)
+    const actBtn = (action, label, cls, dis) =>
+      mkBtn(label, cls, dis, () => openSafetyConfirmModal(ctx, { action, runState, laser, txDbm, rxDbm, onDone: loadAndRender }));
+
     const primaryAction = laser.isOn
-      ? h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm btn-danger',
-            disabled: isReplay,
-            onClick: () =>
-              openSafetyConfirmModal(ctx, {
-                action: 'laser_off',
-                runState,
-                laser,
-                txDbm,
-                rxDbm,
-                onDone: loadAndRender,
-              }),
-          },
-          '紧急关闭激光'
-        )
+      ? actBtn('laser_off', '紧急关闭激光', 'btn-sm btn-danger', isReplay)
       : runState.running
-        ? h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm btn-primary',
-              disabled: isReplay || Boolean(ownership.has_conflict),
-              onClick: () =>
-                openSafetyConfirmModal(ctx, {
-                  action: 'laser_on',
-                  runState,
-                  laser,
-                  txDbm,
-                  rxDbm,
-                  onDone: loadAndRender,
-                }),
-            },
-            '开启下行激光'
-          )
-        : h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm btn-primary',
-              disabled: isReplay || Boolean(ownership.has_conflict),
-              onClick: () =>
-                openSafetyConfirmModal(ctx, {
-                  action: 'start',
-                  runState,
-                  laser,
-                  txDbm,
-                  rxDbm,
-                  onDone: loadAndRender,
-                }),
-            },
-            '启动 OLT'
-          );
+        ? actBtn('laser_on', '开启下行激光', 'btn-sm btn-primary', isReplay || ownership.has_conflict)
+        : actBtn('start', '启动 OLT', 'btn-sm btn-primary', isReplay || ownership.has_conflict);
 
-    const heroHead = h(
-      'div',
-      { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      h(
-        'div',
-        { class: 'row', style: { gap: '8px' } },
-        h('h3', null, 'FTTR 光网络（下行 Mini-OLT）'),
-        renderBadge(
-          rogueAlarm ? 'danger' : runState.tone,
-          h(
-            'span',
-            { class: 'row', style: { gap: '6px' } },
-            dot(rogueAlarm ? 'danger' : runState.tone === 'ok' ? 'ok' : runState.tone === 'danger' ? 'danger' : ''),
-            rogueAlarm ? '流氓光猫告警' : `${runState.label} · ${laser.label}`
-          )
-        )
-      ),
+    const heroHead = cardHead(
+      h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, 'FTTR 光网络（下行 Mini-OLT）'), bdg(rogueAlarm ? 'danger' : runState.tone, h('span', { class: 'row', style: { gap: '6px' } }, dot(rogueAlarm ? 'danger' : runState.tone === 'ok' ? 'ok' : runState.tone === 'danger' ? 'danger' : ''), rogueAlarm ? '流氓光猫告警' : `${runState.label} · ${laser.label}`))),
       primaryAction
     );
 
@@ -596,101 +472,40 @@ export async function renderFttrTab(ctx) {
         buildOpticalGauge(rxDbm, txDbm),
         h(
           'div',
-          {
-            class: 'rf-band-col',
-            style: { flex: '1 1 240px', maxWidth: '340px' },
-          },
-          h(
-            'div',
-            { class: 'spread' },
-            h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '在线 / 已登记从光猫'),
-            h('strong', { class: 'mono', style: { fontSize: '14px' } }, `${onlineCnt} / ${totalCnt} 台`)
-          ),
-          h(
-            'div',
-            { class: 'spread' },
-            h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '光模块温压与偏流'),
-            h(
-              'span',
-              { class: 'mono', style: { fontSize: '12.5px' } },
-              `${fmtNum(tempC, 1, '°C')} · ${fmtNum(vccV, 2, 'V')} · ${fmtNum(biasMa, 1, 'mA')}`
-            )
-          ),
-          h(
-            'div',
-            { class: 'row', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '4px' } },
-            h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '刷新状态'),
-            runState.running
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-sm',
-                    disabled: isReplay,
-                    onClick: () =>
-                      openSafetyConfirmModal(ctx, {
-                        action: 'stop',
-                        runState,
-                        laser,
-                        txDbm,
-                        rxDbm,
-                        onDone: loadAndRender,
-                      }),
-                  },
-                  '停止 OLT 服务'
-                )
-              : null
-          )
+          { class: 'rf-band-col', style: { flex: '1 1 240px', maxWidth: '340px' } },
+          h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '在线 / 已登记从光猫'), h('strong', { class: 'mono', style: { fontSize: '14px' } }, `${onlineCnt} / ${totalCnt} 台`)),
+          h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '光模块温压与偏流'), h('span', { class: 'mono', style: { fontSize: '12.5px' } }, `${fmtNum(tempC, 1, '°C')} · ${fmtNum(vccV, 2, 'V')} · ${fmtNum(biasMa, 1, 'mA')}`)),
+          h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '4px' } }, mkBtn('刷新状态', 'btn-sm', false, loadAndRender), runState.running ? actBtn('stop', '停止 OLT 服务', 'btn-sm', isReplay) : null)
         )
       )
     );
 
-    host.appendChild(renderCard(heroHead, heroBody));
+    host.appendChild(crd(heroHead, heroBody));
 
     // Layer 2: Primary Sub-ONT Registry Table
-    const rescanBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-sm',
-        disabled: isReplay || !runState.running,
-        onClick: async () => {
-          rescanBtn.disabled = true;
-          rescanBtn.textContent = '扫描中…';
-          try {
-            const res = await ctx.api.post(
-              '/api/wireless/fttr/laser',
-              { action: 'rescan', confirm: true },
-              { timeoutMs: 60000 }
-            );
-            assertBackendOk(res, '触发从光猫发现失败');
-            ctx.store.toast('已下发从光猫重新发现扫描', 'ok');
-            await loadAndRender();
-          } catch (err) {
-            ctx.store.toast(`扫描失败：${err?.message || err}`, 'danger');
-            rescanBtn.disabled = isReplay || !runState.running;
-            rescanBtn.textContent = '重新发现从光猫';
-          }
-        },
-      },
-      '重新发现从光猫'
-    );
+    const rescanBtn = mkBtn('重新发现从光猫', 'btn-sm', isReplay || !runState.running, async () => {
+      rescanBtn.disabled = true;
+      rescanBtn.textContent = '扫描中…';
+      try {
+        const res = await ctx.api.post('/api/wireless/fttr/laser', { action: 'rescan', confirm: true }, { timeoutMs: 60000 });
+        assertBackendOk(res, '触发从光猫发现失败');
+        ctx.store.toast('已下发从光猫重新发现扫描', 'ok');
+        await loadAndRender();
+      } catch (err) {
+        ctx.store.toast(`扫描失败：${err?.message || err}`, 'danger');
+        rescanBtn.disabled = isReplay || !runState.running;
+        rescanBtn.textContent = '重新发现从光猫';
+      }
+    });
 
-    const onuHead = h(
-      'div',
-      { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      h(
-        'div',
-        { class: 'row', style: { gap: '8px' } },
-        h('h3', null, `从光猫列表 (${totalCnt})`),
-        renderBadge(onlineCnt > 0 ? 'ok' : 'muted', `${onlineCnt} 在线`)
-      ),
+    const onuHead = cardHead(
+      h('div', { class: 'row', style: { gap: '8px' } }, h('h3', null, `从光猫列表 (${totalCnt})`), bdg(onlineCnt > 0 ? 'ok' : 'muted', `${onlineCnt} 在线`)),
       rescanBtn
     );
 
     let onuBody;
     if (onus.length > 0) {
-      onuBody = renderDataTable(
+      onuBody = tbl(
         [
           {
             key: '序列号',
@@ -699,22 +514,15 @@ export async function renderFttrTab(ctx) {
               const sn = r['序列号'] || r.sn || r.serial || '--';
               const title = r.alias && r.alias !== sn ? r.alias : `#${r['编号'] ?? r.onu_id ?? '--'} · ${sn}`;
               const sub = [r.model, r.alias && r.alias !== sn ? sn : ''].filter(Boolean).join(' · ');
-              return h(
-                'div',
-                null,
-                h('div', { style: { fontWeight: 600 } }, title),
-                sub ? h('div', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, sub) : null
-              );
+              return h('div', null, h('div', { style: { fontWeight: 600 } }, title), sub ? h('div', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, sub) : null);
             },
           },
           {
             key: '状态',
             label: '状态',
             render: (r) => {
-              const st =
-                r['状态'] ||
-                (r.blocked ? '已阻断' : r.state || (r.online === true ? '在线' : r.online === false ? '离线' : '已登记'));
-              return renderBadge(onuStatusTone(st, r), st);
+              const st = onuStatus(r);
+              return bdg(onuStatusTone(st, r), st);
             },
           },
           {
@@ -726,12 +534,7 @@ export async function renderFttrTab(ctx) {
               const rx = r['接收光功率dBm'] ?? r.onu_rx_dbm;
               const tx = r['发射光功率dBm'] ?? r.onu_tx_dbm;
               const health = r['光链路健康'];
-              return h(
-                'div',
-                { class: 'row', style: { gap: '6px' } },
-                h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`),
-                health ? renderBadge(opticalHealthTone(health), health) : null
-              );
+              return h('div', { class: 'row', style: { gap: '6px' } }, h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`), health ? bdg(opticalHealthTone(health), health) : null);
             },
           },
           {
@@ -740,107 +543,32 @@ export async function renderFttrTab(ctx) {
             mono: true,
             render: (r) => {
               const parts = [];
-              if (Array.isArray(r.unis) && r.unis.length) {
-                const upUnis = r.unis.filter((u) => u.link).length;
-                parts.push(`${upUnis}/${r.unis.length} 网口`);
-              } else if (r['已桥接网口数'] != null) {
-                parts.push(`${r['已桥接网口数']} 网口`);
-              }
+              if (Array.isArray(r.unis) && r.unis.length) parts.push(`${r.unis.filter((u) => u.link).length}/${r.unis.length} 网口`);
+              else if (r['已桥接网口数'] != null) parts.push(`${r['已桥接网口数']} 网口`);
               if (r.uptime_s != null && Number(r.uptime_s) > 0) parts.push(fmtDuration(r.uptime_s));
-              else if (r.distance_m != null) parts.push(`${fmtNum(r.distance_m, 0, ' m')}`);
+              else if (r.distance_m != null) parts.push(fmtNum(r.distance_m, 0, ' m'));
               return parts.join(' · ') || '--';
             },
           },
-          {
-            key: 'actions',
-            label: '操作',
-            align: 'right',
-            render: (r) =>
-              h(
-                'button',
-                { type: 'button', class: 'btn btn-sm', onClick: () => openOnuDrawer(ctx, r) },
-                '详情'
-              ),
-          },
+          { key: 'actions', label: '操作', align: 'right', render: (r) => mkBtn('详情', 'btn-sm', false, () => openOnuDrawer(ctx, r)) },
         ],
         onus
       );
     } else if (totalCnt > 0) {
-      onuBody = renderAlert(
-        'info',
-        `已登记 ${totalCnt} 台从光猫（当前在线 ${onlineCnt} 台）`,
-        '实时快照未附带逐台明细列表，请点击「刷新状态」重试。'
-      );
+      onuBody = alrt('info', `已登记 ${totalCnt} 台从光猫（当前在线 ${onlineCnt} 台）`, '实时快照未附带逐台明细列表，请点击「刷新状态」重试。');
     } else {
-      onuBody = h(
-        'div',
-        { class: 'empty-box' },
-        runState.running
-          ? 'OLT 运行中，暂未发现从光猫上线；请检查下行分光器与房间尾纤连接，或点击「重新发现从光猫」。'
-          : 'FTTR OLT 当前未运行，点击上方「启动 OLT」后将自动发现接入的从光猫。'
-      );
+      onuBody = h('div', { class: 'empty-box' }, runState.running ? 'OLT 运行中，暂未发现从光猫上线；请检查下行分光器与房间尾纤连接，或点击「重新发现从光猫」。' : 'FTTR OLT 当前未运行，点击上方「启动 OLT」后将自动发现接入的从光猫。');
     }
 
-    host.appendChild(renderCard(onuHead, onuBody));
+    host.appendChild(crd(onuHead, onuBody));
 
     // Layer 3: Collapsed Hardware & Laser Guard Diagnostics
-    const kvStyle = { gridTemplateColumns: 'minmax(118px, 158px) minmax(0, 1fr)' };
     host.appendChild(
       h(
         'details',
         { class: 'details-card' },
-        h(
-          'summary',
-          null,
-          h(
-            'span',
-            { class: 'row', style: { gap: '8px' } },
-            h('span', null, '光模块与硬件诊断'),
-            renderBadge(hwReady ? 'ok' : 'muted', hwReady ? '硬件就绪' : '待检测')
-          )
-        ),
-        h(
-          'div',
-          { class: 'details-body' },
-          h(
-            'div',
-            { class: 'grid-2' },
-            h(
-              'dl',
-              { class: 'kv-list', style: kvStyle },
-              h('dt', null, '光模块型号'),
-              h('dd', { class: 'mono' }, opt['光模块型号'] || '--'),
-              h('dt', null, 'PON 制式 / 光口'),
-              h('dd', null, olt?.['制式名称'] ? `${olt['制式名称']}${olt['光口号'] != null ? ` · 光口 ${olt['光口号']}` : ''}` : '--'),
-              h('dt', null, '标定状态'),
-              h('dd', null, olt ? (calibrated ? '已标定' : '未标定') : '--'),
-              h('dt', null, 'BIP 误码累计'),
-              h('dd', { class: 'mono' }, bipErrors != null ? Number(bipErrors).toLocaleString() : '--')
-            ),
-            h(
-              'dl',
-              { class: 'kv-list', style: kvStyle },
-              h('dt', null, '独占控制服务'),
-              h(
-                'dd',
-                { class: 'mono' },
-                `${activeStack}${ownership.holder_pid && ownership.holder_alive ? ` (PID ${ownership.holder_pid})` : ''}`
-              ),
-              h('dt', null, '激光租约保护'),
-              h(
-                'dd',
-                { class: 'mono' },
-                olt?.laser_guard
-                  ? `${olt.laser_guard}${olt.laser_lease_ms ? ` (${olt.laser_lease_ms}ms)` : ''}`
-                  : '硬件看门狗护航'
-              ),
-              h('dt', null, '激光强制切断次数'),
-              h('dd', { class: 'mono' }, olt?.laser_forced_off != null ? String(olt.laser_forced_off) : '--'),
-              h('dt', null, '承载业务模式'),
-              h('dd', null, olt?.['业务模式'] || '--')
-            )
-          )
-        )
+        h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, '光模块与硬件诊断'), bdg(hwReady ? 'ok' : 'muted', hwReady ? '硬件就绪' : '待检测'))),
+        h('div', { class: 'details-body' }, buildOltDiagGrid(olt, opt, ownership, m, false))
       )
     );
   }

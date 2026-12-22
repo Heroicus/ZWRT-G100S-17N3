@@ -9,9 +9,13 @@
 //!     the ZCAM lookup key to VID 0 (`SDT 0x0c`), with FDB capacity 512 and 300s aging.
 //!     Therefore `vlan_aware_tx` MUST be truthfully reported as `false`.
 //! - `g100p-17n6` (VID 11):
-//!   * DTS defines `#define G100_NO_FTTR` and deletes `zte,sfp-mux-*` properties
-//!     (`zx279133-zte-g100p-17n6.dts:13,26-32`). Downstream FTTR and control paths are
-//!     NOT enabled in firmware and MUST be reported as `FttrSupportTier::Unsupported`.
+//!   * Complete factory NAND dump and live probe verified 100% downstream FTTR hardware
+//!     parity with `g100s-17n3` (ZX279201 GPIO6 reset, I2C-1 `i2c@14f04000` `@0x60` UX3326S,
+//!     and `mtd3` `bob_ux3326s.bin` calibration). FerroOS v4.2.2+ DTB inherits
+//!     `zte,companion-fttr` / `zte,companion-miniolt` and reports
+//!     `FttrSupportTier::ExperimentalUni56` (with the same PC 11316 VID 0 TX constraint);
+//!     booting an older DTB without `zte,companion-fttr`/`zte,companion-miniolt` still
+//!     safely reports `FttrSupportTier::Unsupported`.
 //! - Single OLT Controller Ownership Mutex:
 //!   * `zwrt-olt`, `zte-fttrd`, and `zte-miniolt` all drive the same `/dev/peripheral`
 //!     laser & ZX279201/UX3326S downstream hardware. Only ONE controller stack may own
@@ -184,25 +188,7 @@ impl FttrCapabilityMatrix {
         match board {
             FttrBoardId::G100s17n3 => Self::build_17n3(FttrBoardId::G100s17n3, 14, true),
             FttrBoardId::G100p17n3_256m => Self::build_17n3(FttrBoardId::G100p17n3_256m, 10, true),
-            FttrBoardId::G100p17n6 => Self {
-                board_id: FttrBoardId::G100p17n6,
-                board_vid: Some(11),
-                support_tier: FttrSupportTier::Unsupported,
-                dt_companion_fttr_present: false,
-                uni56_datapath_supported: false,
-                vlan_aware_tx: false,
-                tx_microcode_vid_fixed_zero: false,
-                tx_microcode_pc: None,
-                fdb_capacity: 0,
-                fdb_aging_secs: 0,
-                optical_i2c_bus: None,
-                companion_chip: None,
-                single_olt_owner_required: true,
-                scenarios: FttrScenarioMatrix::all_unsupported(),
-                user_facing_note:
-                    "当前板型的下行 FTTR 与相关控制路径尚未启用，当前固件不支持该能力。"
-                        .to_string(),
-            },
+            FttrBoardId::G100p17n6 => Self::build_17n3(FttrBoardId::G100p17n6, 11, true),
             FttrBoardId::Unknown(name) => Self {
                 board_id: FttrBoardId::Unknown(name),
                 board_vid: None,
@@ -350,8 +336,8 @@ impl FttrCapabilityMatrix {
 /// Probe live DTB + board compatible strings to produce the truthful FTTR capability matrix.
 ///
 /// Cross-checks BOTH board identity (`compatible`) AND the actual DTB property
-/// `soc/ethernet@19000000/zte,companion-fttr` so firmware never advertises FTTR when
-/// disabled in DTB (e.g. `G100_NO_FTTR` on `g100p-17n6`).
+/// `soc/ethernet@19000000/zte,companion-fttr` (or `zte,companion-miniolt`) so firmware
+/// never advertises FTTR when disabled in the running DTB (e.g. an older pre-v4.2.2 DTB).
 pub fn probe_fttr_capabilities_with(fs_ops: &dyn TopologyFs) -> FttrCapabilityMatrix {
     let compat_raw = fs_ops
         .read_bytes("/proc/device-tree/compatible")
@@ -370,14 +356,18 @@ pub fn probe_fttr_capabilities_with(fs_ops: &dyn TopologyFs) -> FttrCapabilityMa
     };
 
     let dt_fttr = fs_ops.exists("/proc/device-tree/soc/ethernet@19000000/zte,companion-fttr")
-        || fs_ops.exists("/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr");
+        || fs_ops.exists("/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr")
+        || fs_ops.exists("/proc/device-tree/soc/ethernet@19000000/zte,companion-miniolt")
+        || fs_ops.exists(
+            "/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-miniolt",
+        );
 
     match board_id {
         FttrBoardId::G100s17n3 => FttrCapabilityMatrix::build_17n3(FttrBoardId::G100s17n3, 14, dt_fttr),
         FttrBoardId::G100p17n3_256m => {
             FttrCapabilityMatrix::build_17n3(FttrBoardId::G100p17n3_256m, 10, dt_fttr)
         }
-        FttrBoardId::G100p17n6 => FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n6),
+        FttrBoardId::G100p17n6 => FttrCapabilityMatrix::build_17n3(FttrBoardId::G100p17n6, 11, dt_fttr),
         FttrBoardId::Unknown(other) => FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(other)),
     }
 }
@@ -471,7 +461,7 @@ impl OltOwnerRecord {
 /// Structured error returned when single-owner OLT mutex acquisition or handoff fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OltOwnershipError {
-    /// Board does not support FTTR/OLT control (e.g. `g100p-17n6`).
+    /// Board or running DTB does not support FTTR/OLT control.
     BoardUnsupported { board_id: String, reason: String },
     /// Another live OLT controller stack already owns `/dev/peripheral` laser & write control.
     OwnerConflict {
@@ -1120,7 +1110,7 @@ pub fn inspect_olt_ownership() -> OltOwnershipSnapshot {
 /// Acquire the exclusive single-owner OLT mutex protecting `/dev/peripheral` laser & write control.
 ///
 /// Enforces:
-/// 1. Board capability gate (blocks `g100p-17n6` and any board where FTTR is unsupported).
+/// 1. Board capability gate (blocks unknown boards and older DTBs lacking `zte,companion-fttr`).
 /// 2. Competing UCI config check (optional via `check_config_conflicts`): rejects activation if a
 ///    competing stack (`zwrt-olt` / `zte-fttrd` / `zte-miniolt`) is still enabled in UCI.
 /// 3. Legacy lock cross-check against `/var/lock/zte-fttr.lock` and `/var/lock/zwrt-olt.lock`.
@@ -1229,7 +1219,7 @@ pub fn acquire_olt_ownership_with_root(
 /// Produce a deterministic, laser-safe handoff plan between OLT controller stacks (GPT §2.4.3).
 ///
 /// Guarantees:
-/// - Rejects unsupported boards (`g100p-17n6`).
+/// - Rejects unsupported boards or older DTBs lacking `zte,companion-fttr`.
 /// - Explicitly quiesces laser (`tx_disable=1`) and verifies laser-off BEFORE releasing old owner.
 /// - Never auto-enables a competing stack if target stack fails (`auto_fallback_to_competitor_on_failure=false`).
 pub fn plan_olt_stack_handoff(
@@ -1369,23 +1359,63 @@ mod tests {
         assert!(cap_p.uni56_datapath_supported);
         assert!(!cap_p.vlan_aware_tx);
 
-        // 3. G100P-17N6 (G100_NO_FTTR -> no zte,companion-fttr): strictly Unsupported!
-        let r_17n6 = TempFttrRoot::new("g100p17n6");
-        r_17n6.write("proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
-        let cap_n6 = probe_fttr_capabilities_with(&r_17n6.fs());
-        assert_eq!(cap_n6.board_id, FttrBoardId::G100p17n6);
-        assert_eq!(cap_n6.board_vid, Some(11));
-        assert_eq!(cap_n6.support_tier, FttrSupportTier::Unsupported);
-        assert!(!cap_n6.is_supported());
-        assert!(!cap_n6.uni56_datapath_supported);
-        assert!(!cap_n6.vlan_aware_tx);
-        assert_eq!(cap_n6.optical_i2c_bus, None);
-        assert_eq!(cap_n6.companion_chip, None);
+        // 3a. G100P-17N6 WITH zte,companion-fttr (v4.2.2+ DTB): UNI56 Experimental, vlan_aware_tx=false!
+        let r_17n6_ok = TempFttrRoot::new("g100p17n6_dt");
+        r_17n6_ok.write("proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
+        r_17n6_ok.write("proc/device-tree/soc/ethernet@19000000/zte,companion-fttr", b"");
+        let cap_n6_ok = probe_fttr_capabilities_with(&r_17n6_ok.fs());
+        assert_eq!(cap_n6_ok.board_id, FttrBoardId::G100p17n6);
+        assert_eq!(cap_n6_ok.board_vid, Some(11));
+        assert_eq!(cap_n6_ok.support_tier, FttrSupportTier::ExperimentalUni56);
+        assert!(cap_n6_ok.is_supported());
+        assert!(cap_n6_ok.dt_companion_fttr_present);
+        assert!(cap_n6_ok.uni56_datapath_supported);
+        assert!(!cap_n6_ok.vlan_aware_tx);
+        assert!(cap_n6_ok.tx_microcode_vid_fixed_zero);
+        assert_eq!(cap_n6_ok.tx_microcode_pc, Some(11316));
+        assert_eq!(cap_n6_ok.optical_i2c_bus, Some(1));
+        assert_eq!(cap_n6_ok.companion_chip, Some("ZX279201"));
         assert_eq!(
-            cap_n6.scenarios.untagged_unicast_uni56,
+            cap_n6_ok.scenarios.untagged_unicast_uni56,
+            FttrScenarioStatus::Experimental
+        );
+        assert_eq!(
+            cap_n6_ok.scenarios.same_mac_multi_vlan_gem_isolation,
+            FttrScenarioStatus::UnsupportedVid0Limitation
+        );
+        let n6_json = cap_n6_ok.to_json();
+        assert!(n6_json.contains("\"supported\":true"));
+        assert!(n6_json.contains("\"support_tier\":\"experimental_uni56\""));
+
+        // 3b. G100P-17N6 WITH zte,companion-miniolt also resolves ExperimentalUni56!
+        let r_17n6_mini = TempFttrRoot::new("g100p17n6_miniolt");
+        r_17n6_mini.write("proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
+        r_17n6_mini.write(
+            "proc/device-tree/soc/ethernet@19000000/zte,companion-miniolt",
+            b"",
+        );
+        let cap_n6_mini = probe_fttr_capabilities_with(&r_17n6_mini.fs());
+        assert_eq!(cap_n6_mini.support_tier, FttrSupportTier::ExperimentalUni56);
+        assert!(cap_n6_mini.is_supported());
+
+        // 3c. G100P-17N6 WITHOUT zte,companion-fttr (older pre-v4.2.2 DTB): strictly Unsupported!
+        let r_17n6_old = TempFttrRoot::new("g100p17n6_nodt");
+        r_17n6_old.write("proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
+        let cap_n6_old = probe_fttr_capabilities_with(&r_17n6_old.fs());
+        assert_eq!(cap_n6_old.board_id, FttrBoardId::G100p17n6);
+        assert_eq!(cap_n6_old.board_vid, Some(11));
+        assert_eq!(cap_n6_old.support_tier, FttrSupportTier::Unsupported);
+        assert!(!cap_n6_old.is_supported());
+        assert!(!cap_n6_old.dt_companion_fttr_present);
+        assert!(!cap_n6_old.uni56_datapath_supported);
+        assert!(!cap_n6_old.vlan_aware_tx);
+        assert_eq!(cap_n6_old.optical_i2c_bus, None);
+        assert_eq!(cap_n6_old.companion_chip, None);
+        assert_eq!(
+            cap_n6_old.scenarios.untagged_unicast_uni56,
             FttrScenarioStatus::Unsupported
         );
-        assert!(cap_n6.user_facing_note.contains("当前固件不支持该能力"));
+        assert!(cap_n6_old.user_facing_note.contains("zte,companion-fttr"));
 
         // 4. Safety check: even on g100s-17n3, if DTB omits zte,companion-fttr -> Unsupported!
         let r_nodt = TempFttrRoot::new("g100s_nodt");
@@ -1396,16 +1426,23 @@ mod tests {
     }
 
     #[test]
-    fn p007_single_olt_owner_mutex_blocks_concurrent_zwrt_olt_vs_zte_fttrd_and_17n6() {
+    fn p007_single_olt_owner_mutex_blocks_concurrent_zwrt_olt_vs_zte_fttrd_and_unsupported_dtb() {
         let root = TempFttrRoot::new("mutex");
         let caps_17n3 = FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3);
         let caps_17n6 = FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n6);
+        assert_eq!(caps_17n6.support_tier, FttrSupportTier::ExperimentalUni56);
+        assert!(caps_17n6.is_supported());
+
+        // Older DTB without zte,companion-fttr on g100p-17n6 MUST stay unsupported
+        let old_n6_root = TempFttrRoot::new("mutex_old_n6");
+        old_n6_root.write("proc/device-tree/compatible", b"zte,g100p-17n6\0zte,zx279133\0");
+        let caps_17n6_old_dtb = probe_fttr_capabilities_with(&old_n6_root.fs());
         let my_pid = std::process::id();
 
-        // 1. G100P-17N6 MUST be rejected before touching any lockfile
+        // 1. Board booted with an older DTB lacking zte,companion-fttr MUST be rejected before touching any lockfile
         let n6_err = acquire_olt_ownership_with_root(
             Some(&root.0),
-            &caps_17n6,
+            &caps_17n6_old_dtb,
             OltControllerStack::ZteFttrd,
             my_pid,
             false,
@@ -1413,6 +1450,17 @@ mod tests {
         .unwrap_err();
         assert!(matches!(n6_err, OltOwnershipError::BoardUnsupported { .. }));
         assert!(n6_err.to_json().contains("FTTR_BOARD_UNSUPPORTED"));
+
+        // 1b. G100P-17N6 with v4.2.2+ DTB acquires and releases cleanly
+        let n6_guard = acquire_olt_ownership_with_root(
+            Some(&root.0),
+            &caps_17n6,
+            OltControllerStack::ZteFttrd,
+            my_pid,
+            true,
+        )
+        .expect("G100P-17N6 with v4.2.2+ FTTR capability must acquire OLT lock cleanly");
+        drop(n6_guard);
 
         // 2. zte-fttrd acquires exclusive ownership of /dev/peripheral
         let fttrd_guard = acquire_olt_ownership_with_root(
@@ -1551,7 +1599,8 @@ mod tests {
         assert!(!plan.auto_fallback_to_competitor_on_failure);
         assert!(plan.optical_safety_decoupled_from_web);
         assert!(plan.steps.iter().any(|s| s.contains("tx_disable=1")));
-        assert!(plan_olt_stack_handoff(None, OltControllerStack::ZwrtOlt, &caps_17n6).is_err());
+        assert!(plan_olt_stack_handoff(None, OltControllerStack::ZwrtOlt, &caps_17n6).is_ok());
+        assert!(plan_olt_stack_handoff(None, OltControllerStack::ZwrtOlt, &caps_17n6_old_dtb).is_err());
     }
 
     #[test]

@@ -272,7 +272,65 @@ int main(void)
 		free(reg);
 	}
 
+	/* 10. Issue #36 item #4: Foreign EasyMesh-R1 advertising SupportedService=Controller
+	 *     MUST NOT flap role="controller" or managed=true in zmesh.nodes.list / zmesh.status */
+	{
+		struct zmeshd_state *st_em = zmeshd_state_alloc();
+		uint8_t cmdu[512];
+		size_t clen = 0U;
+		struct zmesh_cmdu_writer cw;
+		const uint8_t local_al[6] = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+		const uint8_t peer_al[6]  = { 0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x11 };
+		const uint8_t svc_ctrl_only[2] = { 1U, ZMESH_MAP_SVC_CONTROLLER };
+		const uint8_t svc_dual[3]      = { 2U, ZMESH_MAP_SVC_CONTROLLER, ZMESH_MAP_SVC_AGENT };
+		char json_buf[8192];
+
+		assert(st_em != NULL);
+		zmeshd_ir_register_builtins(&st_em->ir);
+		memcpy(st_em->net.local_mac, local_al, 6U);
+		st_em->role = ZMESH_ROLE_CONTROLLER;
+
+		/* 10a. Peer sends TOPO_RESPONSE claiming SupportedService=[Controller] */
+		zmesh_cmdu_init(&cw, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 41U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&cw, ZMESH_TLV_AL_MAC, peer_al, 6U) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&cw, ZMESH_TLV_SUPPORTED_SERVICE,
+					  svc_ctrl_only, sizeof(svc_ctrl_only)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&cw, &clen) == ZMESH_OK);
+		assert(process_rx_cmdu(st_em, peer_al, local_al, ZMESH_ETH_P_1905,
+				       cmdu, clen, NULL) == ZMESH_OK);
+		assert(st_em->node_count == 1U);
+		assert(st_em->nodes[0].role == ZMESH_ROLE_AGENT);
+		assert(!st_em->nodes[0].encrypted_ready && !st_em->nodes[0].ssh_managed);
+
+		/* 10b. Peer sends dual-role SupportedService=[Controller, Agent] -> still agent */
+		zmesh_cmdu_init(&cw, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 42U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&cw, ZMESH_TLV_AL_MAC, peer_al, 6U) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&cw, ZMESH_TLV_SUPPORTED_SERVICE,
+					  svc_dual, sizeof(svc_dual)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&cw, &clen) == ZMESH_OK);
+		assert(process_rx_cmdu(st_em, peer_al, local_al, ZMESH_ETH_P_1905,
+				       cmdu, clen, NULL) == ZMESH_OK);
+		assert(st_em->nodes[0].role == ZMESH_ROLE_AGENT);
+
+		/* 10c. JSON-RPC nodes.list & status emit role=agent, managed=false, nodes_total=0, discovered_count=1 */
+		memset(json_buf, 0, sizeof(json_buf));
+		assert(format_nodes_json(st_em, json_buf, sizeof(json_buf)) > 0U);
+		assert(strstr(json_buf, "\"role\":\"agent\"") != NULL);
+		assert(strstr(json_buf, "\"role\":\"controller\"") == NULL);
+		assert(strstr(json_buf, "\"managed\":false") != NULL);
+
+		memset(json_buf, 0, sizeof(json_buf));
+		rpc_handle_status(st_em, json_buf, sizeof(json_buf));
+		assert(strstr(json_buf, "\"nodes_total\":0") != NULL);
+		assert(strstr(json_buf, "\"nodes_online\":0") != NULL);
+		assert(strstr(json_buf, "\"discovered_count\":1") != NULL);
+
+		zmeshd_state_free(st_em);
+	}
+
 	zmeshd_state_free(st);
-	printf("[PASS] WSC M2 enrollment gate (#388) + split-band (#386) + ubus_pass guard (#393) verified\n");
+	printf("[PASS] WSC M2 enrollment gate (#388) + split-band (#386) + ubus_pass guard (#393) + EasyMesh peer role isolation (#36) verified\n");
 	return 0;
 }

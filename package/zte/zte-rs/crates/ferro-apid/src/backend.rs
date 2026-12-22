@@ -3185,30 +3185,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let n6 = BoardCapabilities::g100p_17n6();
+        let unsupported = BoardCapabilities::unknown_board();
         let req_on = make_req(
             "POST",
             "/api/wireless/fttr/laser",
             "",
             r#"{"action":"start","confirm":true}"#,
         );
-        let r_n6 = handle_fttr_laser_req(&req_on, Some(&dir), &n6, "req-fttr-1");
-        assert_eq!(r_n6.status, 409);
-        assert!(String::from_utf8_lossy(&r_n6.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
+        let r_unsup = handle_fttr_laser_req(&req_on, Some(&dir), &unsupported, "req-fttr-1");
+        assert_eq!(r_unsup.status, 409);
+        assert!(String::from_utf8_lossy(&r_unsup.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
 
         let s17 = BoardCapabilities::g100s_17n3();
-        for act in ["start", "stop", "laser_on", "laser_off"] {
-            let req = make_req(
-                "POST",
-                "/api/wireless/fttr/laser",
-                "",
-                &format!(r#"{{"action":"{act}","confirm":true}}"#),
-            );
-            let resp = handle_fttr_laser_req(&req, Some(&dir), &s17, "req-fttr-2");
-            assert_eq!(resp.status, 200, "action {act} failed");
-            let body = String::from_utf8_lossy(&resp.body);
-            assert!(body.contains(&format!(r#""action":"{act}""#)));
-            assert!(body.contains(r#""executed":false"#)); // sysroot test mode never runs live cmds
+        let n6 = BoardCapabilities::g100p_17n6();
+        for board in [&n6, &s17] {
+            for act in ["start", "stop", "laser_on", "laser_off"] {
+                let req = make_req(
+                    "POST",
+                    "/api/wireless/fttr/laser",
+                    "",
+                    &format!(r#"{{"action":"{act}","confirm":true}}"#),
+                );
+                let resp = handle_fttr_laser_req(&req, Some(&dir), board, "req-fttr-2");
+                assert_eq!(resp.status, 200, "board {} action {act} failed", board.board_id);
+                let body = String::from_utf8_lossy(&resp.body);
+                assert!(body.contains(&format!(r#""action":"{act}""#)));
+                assert!(body.contains(r#""executed":false"#)); // sysroot test mode never runs live cmds
+            }
         }
 
         let bad_req = make_req(

@@ -1372,7 +1372,8 @@ mod tests {
         // Scoped lock acquired by enable-laser is released cleanly on return
         assert!(!lock_file.exists());
 
-        // 4. On `g100p-17n6`, enable-laser MUST be refused even with no competing lock!
+        // 4. On `g100p-17n6` booted with an older DTB WITHOUT `zte,companion-fttr`,
+        //    enable-laser MUST still be refused even with no competing lock!
         let dt_dir = sysroot.join("proc/device-tree");
         fs::create_dir_all(&dt_dir).unwrap();
         fs::write(dt_dir.join("compatible"), b"zte,g100p-17n6\0zte,zx279133\0").unwrap();
@@ -1380,6 +1381,17 @@ mod tests {
             cmd_enable_laser_with_root(&enable_ok_args, Some(&sysroot)),
             1
         );
+
+        // 5. On `g100p-17n6` booted with v4.2.2+ DTB WITH `zte,companion-fttr`,
+        //    enable-laser MUST succeed cleanly and release its scoped lock!
+        let eth_dir = dt_dir.join("soc/ethernet@19000000");
+        fs::create_dir_all(&eth_dir).unwrap();
+        fs::write(eth_dir.join("zte,companion-fttr"), b"").unwrap();
+        assert_eq!(
+            cmd_enable_laser_with_root(&enable_ok_args, Some(&sysroot)),
+            0
+        );
+        assert!(!lock_file.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

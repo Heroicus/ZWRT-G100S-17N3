@@ -873,13 +873,12 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         .filter(|s| s.stype == "wifi-iface")
         .collect();
     let mut mlo_configured = false;
+    let mut active_2g_aps = 0usize;
+    let mut active_5g_aps = 0usize;
     let mut any_ft_80211r = false;
     for iface in &wifi_ifaces {
         if iface.opt_bool("disabled", false) {
             continue;
-        }
-        if iface.opt_bool("ieee80211r", false) {
-            any_ft_80211r = true;
         }
         let has_mld = iface
             .opt("mld")
@@ -894,11 +893,37 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         if has_mld || has_mlo_flag || multi_dev {
             mlo_configured = true;
         }
+        if iface.opt("mode").unwrap_or("ap") != "ap" {
+            continue;
+        }
+        let dev = iface.opt("device").unwrap_or("");
+        let on_disabled_radio = !dev.is_empty()
+            && ((dev == cur.wifi_2g_radio && cur.wifi_2g_disabled)
+                || (dev == cur.wifi_5g_radio && cur.wifi_5g_disabled));
+        if on_disabled_radio {
+            continue;
+        }
+        if !cur.wifi_2g_radio.is_empty() && dev == cur.wifi_2g_radio {
+            active_2g_aps += 1;
+        } else if !cur.wifi_5g_radio.is_empty() && dev == cur.wifi_5g_radio {
+            active_5g_aps += 1;
+        }
+        if crate::domains_net::is_uci_11r_enabled(iface.opt("ieee80211r")) {
+            any_ft_80211r = true;
+        }
     }
     cur.wifi_mlo = mlo_configured;
-    if !mlo_configured && any_ft_80211r {
-        cur.wifi_mlo_supported = Some(false);
-        cur.wifi_mlo_reason = "原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string();
+    if !mlo_configured {
+        if active_2g_aps > 1 {
+            cur.wifi_mlo_supported = Some(false);
+            cur.wifi_mlo_reason = "2.4 GHz 有多个运行热点，无法安全合并".to_string();
+        } else if active_5g_aps > 1 {
+            cur.wifi_mlo_supported = Some(false);
+            cur.wifi_mlo_reason = "5 GHz 有多个运行热点，无法安全合并".to_string();
+        } else if any_ft_80211r {
+            cur.wifi_mlo_supported = Some(false);
+            cur.wifi_mlo_reason = "原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string();
+        }
     }
 
     // Pick primary SSID using strict primary AP selection (prefer active MLO -> primary 5G -> primary 2.4G).
@@ -1141,6 +1166,9 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
             let scope = extract_json_object_slice(w7, "mlo").unwrap_or(w7.as_str());
             if let Some(sup) = extract_json_bool(scope, "supported") {
                 cur.wifi_mlo_supported = Some(sup);
+                if sup {
+                    cur.wifi_mlo_reason.clear();
+                }
             }
             if let Some(reason) = extract_json_string(scope, "reason") {
                 if !reason.trim().is_empty() {
@@ -1455,11 +1483,16 @@ fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
                 _ => "",
             };
             let pts_val = if cur.woe_active == Some(true) { 7 } else { 5 };
+            let rec_txt = if mlo_reason.contains("多个运行热点") {
+                "当前频段存在多个运行热点，如需自动合并为 Wi-Fi 7 MLO 请先精简至 2.4G/5G 各一个主热点后再开启"
+            } else {
+                "如需开启 Wi-Fi 7 MLO，请先在「无线网络 → 无缝漫游」关闭 802.11r 等冲突配置后再手动开启"
+            };
             (
                 "warn",
                 pts_val,
                 format!("MLO 暂不可自动开启：{mlo_reason}{woe_txt}"),
-                "如需开启 Wi-Fi 7 MLO，请先在「无线网络 → 无缝漫游」关闭 802.11r 等冲突配置后再手动开启".to_string(),
+                rec_txt.to_string(),
                 false,
             )
         } else if cur.wifi_mlo
@@ -3131,6 +3164,7 @@ pub fn handle_setup_optimize(
             }
             WifiReloadPlan::None => {}
         }
+        crate::live_hw::invalidate_all_live_caches();
     }
 
     // ------------------------------------------------------------------------
@@ -4128,5 +4162,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&soc_dir);
         let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn issue36_setup_wizard_mlo_matches_engine_for_disabled_11r_and_multi_ap() {
+        let board = BoardCapabilities::g100s_17n3();
+        let dir = make_temp_dir("issue36_wizard_mlo");
+        setup_optimal_uci_sysroot(&dir);
+
+        // 1. Disabled default_radio0/1 with ieee80211r='1' MUST NOT trigger false MLO 11r conflict
+        //    when active zmesh_ap_radio0/1 pair has ieee80211r='0'.
+        write_file(
+            &dir,
+            "/etc/config/wireless",
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT40'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Legacy2G'\n\toption ieee80211r '1'\n\toption disabled '1'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Legacy5G'\n\toption ieee80211r '1'\n\toption disabled '1'\n\n\
+             config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '0'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '0'\n\toption disabled '0'\n",
+        );
+        let resp_ok = handle_setup_audit(Some(&dir), &board);
+        let body_ok = String::from_utf8(resp_ok.body).unwrap();
+        assert_ne!(
+            extract_json_bool(&body_ok, "wifi_mlo_supported"),
+            Some(false),
+            "disabled default_radio0/1 with 11r=1 must not mark MLO unsupported: {body_ok}"
+        );
+        assert_eq!(
+            extract_json_string(&body_ok, "wifi_mlo_reason").as_deref(),
+            Some(""),
+            "must not emit stale 11r reason: {body_ok}"
+        );
+
+        // 2. Sunny's 6-section config (zmesh_ap_radio0/1 with 11r='1' + zmesh_ext1_radio0/1 enabled)
+        //    MUST report multi-AP blocker matching engine.rs, NOT misleading 802.11r reason!
+        write_file(
+            &dir,
+            "/etc/config/wireless",
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT40'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Legacy2G'\n\toption ieee80211r '1'\n\toption disabled '1'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Legacy5G'\n\toption ieee80211r '1'\n\toption disabled '1'\n\n\
+             config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '1'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ext1_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroIoT'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '1'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ext1_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroIoT5G'\n\toption disabled '0'\n",
+        );
+        let resp_multi = handle_setup_audit(Some(&dir), &board);
+        let body_multi = String::from_utf8(resp_multi.body).unwrap();
+        assert_eq!(
+            extract_json_bool(&body_multi, "wifi_mlo_supported"),
+            Some(false),
+            "{body_multi}"
+        );
+        assert_eq!(
+            extract_json_string(&body_multi, "wifi_mlo_reason").as_deref(),
+            Some("2.4 GHz 有多个运行热点，无法安全合并"),
+            "{body_multi}"
+        );
+
+        // 3. Single active AP per band with ieee80211r='1' on zmesh_ap_radio0 reports 802.11r conflict.
+        write_file(
+            &dir,
+            "/etc/config/wireless",
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'EHT40'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption country 'CN'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '1'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption ieee80211r '0'\n\toption disabled '0'\n",
+        );
+        let resp_11r = handle_setup_audit(Some(&dir), &board);
+        let body_11r = String::from_utf8(resp_11r.body).unwrap();
+        assert_eq!(
+            extract_json_bool(&body_11r, "wifi_mlo_supported"),
+            Some(false),
+            "{body_11r}"
+        );
+        assert_eq!(
+            extract_json_string(&body_11r, "wifi_mlo_reason").as_deref(),
+            Some("原热点启用了 802.11r，当前 MLO 无法保留快速漫游"),
+            "{body_11r}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

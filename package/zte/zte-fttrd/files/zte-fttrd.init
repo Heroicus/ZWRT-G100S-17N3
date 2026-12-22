@@ -23,14 +23,48 @@ fttr_unlock() {
 	rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
-# FerroOS 4.0 P0-07: g100p-17n6 defines G100_NO_FTTR in DTS; never touch /dev/peripheral.
-fttr_board_unsupported() {
-	[ -r "$DT_COMPAT_FILE" ] || return 1
-	if tr '\000' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | grep -qi 'g100p-17n6'; then
-		logger -t zte-fttrd -p daemon.err "FTTR_BOARD_UNSUPPORTED: g100p-17n6 disables downstream FTTR (G100_NO_FTTR); refusing start"
-		return 0
+# FerroOS 4.2.2: gate downstream FTTR by runtime DTB properties (zte,companion-fttr /
+# zte,companion-miniolt) or fttr0 netdev instead of hardcoding board names, so G100P-17N6
+# with v4.2.2+ DTB starts cleanly while older DTBs without companion FTTR stay blocked.
+fttr_hw_present() {
+	local dt_base p
+	if [ -n "${DT_BASE_DIR:-}" ]; then
+		for p in \
+			"$DT_BASE_DIR/soc/ethernet@19000000/zte,companion-fttr" \
+			"$DT_BASE_DIR/soc/ethernet@19000000/zte,companion-miniolt" \
+			"$DT_BASE_DIR"/soc/*/zte,companion-fttr \
+			"$DT_BASE_DIR"/soc/*/zte,companion-miniolt
+		do
+			[ -e "$p" ] && return 0
+		done
+	else
+		for dt_base in /sys/firmware/devicetree/base /proc/device-tree; do
+			[ -d "$dt_base" ] || continue
+			for p in \
+				"$dt_base/soc/ethernet@19000000/zte,companion-fttr" \
+				"$dt_base/soc/ethernet@19000000/zte,companion-miniolt" \
+				"$dt_base"/soc/*/zte,companion-fttr \
+				"$dt_base"/soc/*/zte,companion-miniolt
+			do
+				[ -e "$p" ] && return 0
+			done
+		done
 	fi
+	[ -d "${FTTR_NET_DIR:-/sys/class/net/fttr0}" ] && return 0
 	return 1
+}
+
+fttr_board_unsupported() {
+	local board="unknown"
+	if fttr_hw_present; then
+		return 1
+	fi
+	if [ -r "$DT_COMPAT_FILE" ]; then
+		board="$(tr '\000' '\n' < "$DT_COMPAT_FILE" 2>/dev/null | head -n 1)"
+		[ -n "$board" ] || board="unknown"
+	fi
+	logger -t zte-fttrd -p daemon.err "FTTR_BOARD_UNSUPPORTED: running DTB ($board) lacks zte,companion-fttr/zte,companion-miniolt and fttr0; refusing start"
+	return 0
 }
 
 # FerroOS 4.0 P0-07 / Red-Team P1 #7: bidirectional single-OLT-owner mutex check.
@@ -122,13 +156,6 @@ fttr_oem_release() {
 	done
 }
 
-fttr_hw_present() {
-	[ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr ] && return 0
-	[ -e /proc/device-tree/soc/ethernet@19000000/zte,companion-fttr ] && return 0
-	[ -d /sys/class/net/fttr0 ] && return 0
-	return 1
-}
-
 fttr_miniolt_power_path() {
 	local p
 	for p in /sys/bus/spi/devices/*/miniolt_power; do
@@ -176,7 +203,7 @@ fttr_quiesce_hw() {
 start_service() {
 	local enabled
 
-	[ -d /proc/device-tree ] || return 0
+	[ -d /proc/device-tree ] || [ -d /sys/firmware/devicetree/base ] || return 0
 	fttr_board_unsupported && return 0
 	fttr_hw_present || return 0
 

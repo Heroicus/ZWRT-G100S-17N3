@@ -40,11 +40,23 @@ static zmesh_err_t easymesh_decode(const struct zmesh_rx_frame *rx,
 				memcpy(ev->node.al_mac, dev->val, 6U);
 		}
 		svc = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_SUPPORTED_SERVICE);
-		if (svc && svc->len >= 2U && svc->val[0] >= 1U &&
-		    svc->val[1] == ZMESH_MAP_SVC_CONTROLLER)
-			ev->node.role = ZMESH_ROLE_CONTROLLER;
-		else
+		if (svc && svc->len >= 2U && svc->val[0] >= 1U) {
+			bool has_ctrl = false, has_agent = false;
+			uint8_t nsvc = svc->val[0];
+			uint8_t k;
+			for (k = 0U; k < nsvc && (size_t)(1U + k) < svc->len; ++k) {
+				if (svc->val[1U + k] == ZMESH_MAP_SVC_CONTROLLER)
+					has_ctrl = true;
+				else if (svc->val[1U + k] == ZMESH_MAP_SVC_AGENT)
+					has_agent = true;
+			}
+			/* Dual-role Controller+Agent peers classify as agent; only pure-controller
+			 * peers report ZMESH_ROLE_CONTROLLER (still normalized by local controller). */
+			ev->node.role = (has_ctrl && !has_agent) ?
+					ZMESH_ROLE_CONTROLLER : ZMESH_ROLE_AGENT;
+		} else {
 			ev->node.role = ZMESH_ROLE_AGENT;
+		}
 
 		prof = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_MULTIAP_PROFILE);
 		if (prof && prof->len >= 1U)

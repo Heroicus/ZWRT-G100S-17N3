@@ -38,9 +38,20 @@ const sel = (opts, val, dis) => {
 const dot = (t) => h('span', { class: `status-dot${t ? ` is-${t}` : ''}` });
 
 const isCtrl = (n) => /^(controller|master)$/i.test(n?.role || '') || String(n?.backhaul_type || n?.backhaul || '').toLowerCase() === 'root';
-const isOn = (n) => (typeof n?.online === 'boolean' ? n.online : isCtrl(n));
+const isOn = (n) => (typeof n?.online === 'boolean' ? n.online : String(n?.backhaul_type || n?.backhaul || '').toLowerCase() === 'root');
 const nMac = (m) => String(m || '').trim().replace(/-/g, ':').toLowerCase();
 const macOf = (n) => String(n?.al_mac || n?.mac || n?.br_mac || '').trim();
+const utf8Len = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s)).length : String(s).length);
+const isLocalCtrl = (n, d) => {
+  if (!n || !d) return false;
+  const lm = nMac(d.al_mac), nm = nMac(macOf(n));
+  if (lm) {
+    if (nm && nm !== lm) return false;
+    if (nm === lm) return true;
+  }
+  const lid = String(d.local_node_id || '').trim();
+  return Boolean(lid && String(n.node_id || '').trim() === lid);
+};
 const cliOf = (n) => (n?.client_count != null && !Number.isNaN(+n.client_count) ? +n.client_count : Array.isArray(n?.clients) ? n.clients.length : null);
 const pLbl = (n) => { const id = String(n?.proto_id || n?.protocol || ''); return n?.protocol_label || P_MAP[id] || id || '--'; };
 const fmtSpd = (v) => { const n = +v || 0; return n >= 9500 ? '10G' : n >= 4500 ? '5G' : n >= 2300 ? '2.5G' : n >= 950 && n <= 1050 ? '1G' : n > 0 ? `${Math.round(n)}M` : ''; };
@@ -71,11 +82,11 @@ function cliLink(c) {
   return { wifi: 1, rssi: okR ? +r : -999, label: okR ? `${band} · ${Math.round(+r)} dBm` : spd > 0 ? `${band} · ${Math.round(spd)}M` : band, color: 'var(--blue)' };
 }
 
-function bhOf(n) {
+function bhOf(n, isRoot = false) {
   const raw = String(n?.backhaul_type || n?.backhaul || '').toLowerCase();
-  if (raw === 'root' || isCtrl(n)) return { k: 'root', tone: 'info', label: '主路由', color: 'var(--blue)', dash: null };
+  if (isRoot || raw === 'root') return { k: 'root', tone: 'info', label: '主路由', color: 'var(--blue)', dash: null };
   const spd = fmtSpd(n?.link_tx_mbps || n?.tx_mbps || n?.link_rx_mbps || n?.rx_mbps);
-  if (raw === 'fttr' || raw.includes('光') || String(n?.proto_id || '') === 'zte_oem') {
+  if (raw === 'fttr' || raw.includes('光')) {
     const rx = n?.onu_rx_dbm, ok = rx != null && Number.isFinite(+rx) && +rx > -39.5;
     return { k: 'fttr', tone: 'ok', label: `FTTR 光纤${spd ? ` · ${spd}` : ''}${ok ? ` · ${(+rx).toFixed(1)}dBm` : ''}`, color: 'var(--green-dot)', dash: null };
   }
@@ -115,8 +126,8 @@ function pairDlg(ctx, st, ro, reload) {
   const paint = () => {
     clearEl(list);
     for (const [n, t, d] of mode === 'wired'
-      ? [['1', '网线直连', '子节点 WAN/LAN 直连主路由 LAN 口。'], ['2', '开启 120s 发现窗', '按需拉起引擎并扫描周边可纳管子节点。'], ['3', '一键纳管入网', '已配对自动上拓扑，待纳管节点可一键全部纳管。']]
-      : [['1', '近距通电', '子节点置于主路由 2 米内通电待配。'], ['2', '开启配对窗口', '主路由开放 120s 配对门控并触发子节点配对按键。'], ['3', '移位回连', '同步主路由无线凭据后移至目标房间通电回连。']]
+      ? [['1', '网线直连', '子节点 WAN/LAN 直连主路由 LAN 口。'], ['2', '开启 120s 发现窗', '按需拉起引擎并扫描周边子节点。'], ['3', '一键纳管入网', '已配对自动上拓扑，待纳管可一键纳管。']]
+      : [['1', '近距通电', '子节点置于主路由 2 米内通电。'], ['2', '开启配对窗口', '开放 120s 配对窗并按子节点配对键。'], ['3', '移位回连', '同步无线凭据后移至目标房间回连。']]
     ) list.appendChild(cls('switch-row', cls('row', bdg('info', n), h('div', null, h('strong', null, t), cls('hint', d)))));
   };
   const setM = (m) => { mode = m; wB.className = `scenario-pill${m === 'wired' ? ' active' : ''}`; aB.className = `scenario-pill${m === 'wireless' ? ' active' : ''}`; paint(); };
@@ -162,21 +173,21 @@ function adoptDlg(ctx, item, cfg, ro, reload) {
   });
   ctx.store.openModal(
     item ? `纳管子节点 · ${item.name || item.model || item.ip || macOf(item)}` : '手动纳管设备',
-    cls('stack', alrt('info', '受控本机直连通道', '管理凭据经本机 Socket 直接提交给主控，不落命令行、不回显明文。'), cls('grid-2', fld('设备 IP / 主机', hostIn), fld('纳管协议', pSel), fld('AL MAC', macIn), fld('端口', portIn), fld('管理账号', uIn), fld('管理密码', pIn))),
+    cls('stack', alrt('info', '本机受控直连通道', '凭据经本机 Socket 直接提交，不落命令行、不回显明文。'), cls('grid-2', fld('设备 IP / 主机', hostIn), fld('纳管协议', pSel), fld('AL MAC', macIn), fld('端口', portIn), fld('管理账号', uIn), fld('管理密码', pIn))),
     cls('row', btn('取消', '', false, () => ctx.store.closeModal()), goB)
   );
 }
 
-function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload) {
-  const mac = macOf(node), vMac = MAC_RE.test(mac), ctrl = isCtrl(node), bh = bhOf(node);
+function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false) {
+  const mac = macOf(node), vMac = MAC_RE.test(mac), ctrl = Boolean(isRoot), bh = bhOf(node, ctrl);
   const name = node.name || node.model || node.ip || mac || 'Mesh 节点', curRm = String(node.room || '').trim();
   const cTotal = Math.max(Array.isArray(clis) ? clis.length : 0, cliOf(node) ?? 0);
   const closeR = async () => { ctx.store.closeDrawer(); await reload(); };
 
-  const roomIn = inp({ placeholder: '如 客厅 / 主卧 / 书房（留空取消分组）', maxlength: 64, disabled: ro || !vMac, value: curRm });
+  const roomIn = inp({ placeholder: '如 客厅 / 主卧（留空清除）', maxlength: 64, disabled: ro || !vMac, value: curRm });
   const saveRmB = btn('保存房间标签', 'btn-sm btn-primary', ro || !vMac, () => {
     const rm = roomIn.value.trim();
-    return mPost(ctx, { action: 'set_node_room', al_mac: mac, mac, room: rm }, rm ? `已将「${name}」归入「${rm}」` : `已清除「${name}」房间标签`, closeR, saveRmB, '保存中…', ro || !vMac);
+    return mPost(ctx, { action: 'set_node_room', al_mac: mac, mac, room: rm }, rm ? `已将「${name}」房间标签设为「${rm}」` : `已清除「${name}」房间标签`, closeR, saveRmB, '保存中…', ro || !vMac);
   });
 
   const acts = [];
@@ -195,7 +206,7 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload) {
   }
 
   const kvs = [
-    ['角色', ctrl ? '主路由 (Controller)' : disc ? '待纳管子节点' : '已纳管子节点 (Agent)'],
+    ['角色', ctrl ? '主路由 (Controller)' : disc ? '待纳管子节点' : isCtrl(node) ? '远端节点 (对端主控)' : '已纳管子节点 (Agent)'],
     ['厂商 / 型号', [node.vendor, node.model].filter(Boolean).join(' · ') || '--'],
     ['管理 IP', node.ip || '--', 1], ['AL MAC', mac || '--', 1],
     ['网口状态', node.port_count > 0 ? `${node.ports_up ?? 0} / ${node.port_count} 口在线` : '--', 1],
@@ -204,25 +215,37 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload) {
   ];
   ctx.store.openDrawer(name, cls(
     'stack',
-    cls('row', bdg(isOn(node) ? 'ok' : 'muted', isOn(node) ? '在线' : '离线'), bdg(bh.tone, bh.label), bdg('info', pLbl(node)), disc ? bdg('warn', '待纳管') : null),
-    vMac ? h('div', { class: 'rf-band-col' }, h('strong', { style: { fontSize: '13.5px' } }, '房间 / 区域标签'), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: ro || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
+    cls('row', bdg(ctrl || isOn(node) ? 'ok' : 'muted', ctrl || isOn(node) ? '在线' : '离线'), bdg(bh.tone, bh.label), bdg('info', pLbl(node)), disc ? bdg('warn', '待纳管') : null),
+    vMac ? h('div', { class: 'rf-band-col' }, spr(8, h('strong', { style: { fontSize: '13.5px' } }, '房间标签'), h('span', { class: 'hint' }, '节点分组标签')), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: ro || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
     h('dl', { class: 'kv-list', style: { gridTemplateColumns: 'minmax(96px,128px) minmax(0,1fr)' } }, ...kvs.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)])),
     acts.length ? h('div', { class: 'row', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } }, ...acts) : null
-  ), { subtitle: [curRm || '未分配房间', node.ip || mac].filter(Boolean).join(' · '), wide: true });
+  ), { subtitle: [curRm || '未设房间标签', node.ip || mac].filter(Boolean).join(' · '), wide: true });
 }
 
 function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const ov = ctx.store?.getState?.()?.overview || {};
-  const mdl = String(ov?.home?.device?.model || ctx.board?.model || '本机主路由').replace(/^ZTE\s+ZXEN\s+/i, '').trim();
-  const hIp = ctrlNode?.ip || d.controller_ip || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
-  const rn = { node_id: d.local_node_id || '__root__', al_mac: d.al_mac || '', name: mdl, model: mdl, ip: hIp, role: 'controller', online: true, clients: [], ...(ctrlNode || {}) };
-  if (!rn.ip) rn.ip = hIp;
-  if (!rn.model) rn.model = mdl;
+  const rawMdl = String(ov?.home?.device?.model || ctx.board?.model || '').replace(/^ZTE\s+ZXEN\s+/i, '').trim();
+  const safeCtrl = ctrlNode && isLocalCtrl(ctrlNode, d) ? ctrlNode : null;
+  const mdl = rawMdl || safeCtrl?.model || '本机主路由';
+  const hIp = safeCtrl?.ip || d.controller_ip || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
+  const lMac = nMac(d.al_mac);
+  const rn = {
+    ...(safeCtrl || {}),
+    node_id: d.local_node_id || safeCtrl?.node_id || '__root__',
+    al_mac: d.al_mac || safeCtrl?.al_mac || '',
+    name: rawMdl || safeCtrl?.name || mdl,
+    model: mdl,
+    ip: safeCtrl?.ip || hIp,
+    room: safeCtrl?.room || (lMac && d.node_rooms?.[lMac]) || '',
+    role: 'controller',
+    online: true,
+    clients: Array.isArray(safeCtrl?.clients) ? safeCtrl.clients : [],
+  };
 
   const gMap = new Map(clients.map((c) => [nMac(c?.mac), c]).filter(([m]) => m));
   const mIds = new Set(), byRef = new Map();
   const mk = (node, isD, i) => {
-    const e = { node, disc: isD, bh: bhOf(node), key: !i ? '__root__' : nMac(macOf(node)) || String(node.node_id || node.ip || i), p: null, ch: [], clis: [], _s: new Set() };
+    const e = { node, disc: isD, bh: bhOf(node, !i), key: !i ? '__root__' : nMac(macOf(node)) || String(node.node_id || node.ip || i), p: null, ch: [], clis: [], _s: new Set() };
     for (const k of [nMac(node?.al_mac), nMac(node?.mac), nMac(node?.br_mac), String(node?.node_id || '').trim().toLowerCase()]) if (k) { if (!byRef.has(k)) byRef.set(k, e); if (k.includes(':')) mIds.add(k); }
     if (node?.ip) mIds.add(String(node.ip).trim());
     return e;
@@ -324,12 +347,13 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       const rm = String(n.room || '').trim(), bn = n.name || n.model || n.ip || macOf(n) || (isR ? '本机主路由' : '子节点');
       const ttl = isR ? `[主路由] ${bn}` : `${!on ? '[离线] ' : ''}${rm ? `[${rm}] ` : ''}${bn}`;
       const [pTxt, pTw] = fitTxt(isR ? (d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 80, 10), pw = Math.max(44, pTw + 12);
-      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && d.ssid ? `SSID ${d.ssid}` : ''), 176 - pw, 10.5);
+      const rootSsid = d.smart_connect === false && d.ssid && d.ssid_5g && d.ssid_5g !== d.ssid ? `${d.ssid} / ${d.ssid_5g}` : d.ssid;
+      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 176 - pw, 10.5);
       const wN = clis.filter((x) => x._l.wifi).length, cN = Math.max(clis.length, cliOf(n) ?? 0);
       const foot = isR ? [kids.length ? `子节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : '主路由在线'].filter(Boolean).join(' · ')
         : disc ? '待纳管 · 点击纳管' : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
       const tx = it.x + 56, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
-      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload),
+      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR),
         sr(it.x, it.y, it.w, it.h, 12, BG, acc, isR ? 2.2 : 1.8, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
         ...ic(it.x + 11, it.cy - 18, 36, 10, tBg, tBd, tFg, UI_ICONS.router, 1, 0.14),
         on ? sc(it.x + it.w - 14, it.y + 15, 7.5, dc, 0.18) : null,
@@ -343,7 +367,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
-      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload)),
+      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root)),
         svgEl('title', {}, `${nm} (${c.ip || c.mac || '--'}) · ${lm.label}`),
         sr(it.x, it.y, it.w, it.h, 9, BG, c.blocked ? 'var(--red-dot)' : BD, 1.15, { class: 'mb' }),
         ...ic(it.x + 8, it.cy - 13, 26, 7, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
@@ -372,15 +396,15 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
 
 function nodeTbl(ctx, topo, arch, aCfg, ro, reload) {
   return tbl([
-    { label: '节点 / 房间', render: (e) => {
+    { label: '节点 / 房间标签', render: (e) => {
       const n = e.node, isR = e === topo.root;
-      return row(7, dot(e.disc ? 'warn' : isR ? 'info' : isOn(n) ? 'ok' : ''), h('div', null, h('strong', null, `${isR ? '[主路由] ' : ''}${n.name || n.model || n.ip || macOf(n) || '节点'}`), h('div', { class: 'hint' }, [n.room || (isR ? 'Controller' : '未分组'), n.model].filter(Boolean).join(' · '))));
+      return row(7, dot(e.disc ? 'warn' : isR ? 'info' : isOn(n) ? 'ok' : ''), h('div', null, h('strong', null, `${isR ? '[主路由] ' : ''}${n.name || n.model || n.ip || macOf(n) || '节点'}`), h('div', { class: 'hint' }, [n.room || (isR ? 'Controller' : '未设房间标签'), n.model].filter(Boolean).join(' · '))));
     } },
-    { label: '状态', render: (e) => bdg(e.disc ? 'warn' : isOn(e.node) ? 'ok' : 'muted', e.disc ? '待纳管' : isOn(e.node) ? '在线' : '离线') },
+    { label: '状态', render: (e) => bdg(e.disc ? 'warn' : e === topo.root || isOn(e.node) ? 'ok' : 'muted', e.disc ? '待纳管' : e === topo.root || isOn(e.node) ? '在线' : '离线') },
     { label: '回程 / 协议', render: (e) => row(6, bdg(e.bh.tone, e.bh.label), bdg('muted', pLbl(e.node))) },
     { label: 'IP / MAC', mono: true, render: (e) => h('div', null, h('div', null, e.node.ip || '--'), h('div', { class: 'hint' }, macOf(e.node) || '--')) },
     { label: '终端', mono: true, align: 'right', render: (e) => `${Math.max(e.clis.length, cliOf(e.node) ?? 0)} 台` },
-    { label: '操作', align: 'right', render: (e) => btn(e.disc ? '纳管' : '管理', 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload)) },
+    { label: '操作', align: 'right', render: (e) => btn(e.disc ? '纳管' : '管理', 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload, e === topo.root)) },
   ], [topo.root, ...topo.kids], '暂无 Mesh 节点');
 }
 
@@ -408,7 +432,7 @@ export async function renderMeshTab(ctx) {
     const arch = d.arch_mode || (d.engine === 'prplmesh' ? 'prplmesh' : 'zmesh_hybrid'), isPrpl = arch === 'prplmesh';
     const eng = isPrpl ? 'prplMesh EasyMesh' : 'ZMesh 混合模式';
     let rem = +(d.pair_remaining || 0);
-    const ctrlNode = nodes.find(isCtrl) || null, managed = nodes.filter((n) => n !== ctrlNode);
+    const ctrlNode = nodes.find((n) => isLocalCtrl(n, d)) || null, managed = nodes.filter((n) => n !== ctrlNode);
     const onN = d.nodes_online ?? nodes.filter(isOn).length, totN = d.nodes_total ?? nodes.length;
     const aCfg = { u: d.ubus_user || 'root', hasP: !!d.has_ubus_pass };
 
@@ -418,7 +442,7 @@ export async function renderMeshTab(ctx) {
           const rpc = r?.rpc_result || r || {}, okC = rpc.adopted ?? disc.length, fC = rpc.failed ?? 0;
           return fC > 0 ? `已纳管 ${okC} 台，${fC} 台失败（请点击节点单独配置凭据）` : `已一键纳管全部 ${okC} 台子节点`;
         }, load, adoptAllB, '正在批量纳管…', ro || isPrpl));
-      host.appendChild(alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, isPrpl ? '当前为 prplMesh 引擎，请通过配对窗或节点详情查看 EasyMesh 入网状态。' : '这些设备已连接局域网或光口，点击右侧按钮一键纳管并同步主路由 Wi-Fi 凭据；也可点击下方拓扑节点单独设置房间与凭据。'), !isPrpl ? adoptAllB : null)));
+      host.appendChild(alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, isPrpl ? 'prplMesh 引擎请通过配对窗或节点详情查看入网状态。' : '点击右侧一键纳管并同步主路由 Wi-Fi；也可点击拓扑节点单独配置房间标签与凭据。'), !isPrpl ? adoptAllB : null)));
     }
 
     const topo = buildTopo(ctx, ctrlNode, managed, disc, d, clients);
@@ -448,7 +472,7 @@ export async function renderMeshTab(ctx) {
     const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', ro, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', ro)) : null;
     host.appendChild(crd(topoHead, cls('stack', topoSlot,
       h('div', { class: 'spread', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
-        h('span', { class: 'hint' }, '点击任意节点卡片可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
+        h('span', { class: 'hint' }, '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
         row(8, syncB, !isPrpl ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
       )
     )));
@@ -456,20 +480,59 @@ export async function renderMeshTab(ctx) {
     const noPrpl = d.prplmesh_installed === false;
     const enC = chk(d.enabled, ro);
     enC.className = 'apple-switch';
+    const scC = chk(d.smart_connect !== false, ro);
+    scC.className = 'apple-switch';
     const archS = sel(ARCH.map(([v, l]) => [v, v === 'prplmesh' && noPrpl ? `${l}（未安装）` : l, v === 'prplmesh' && noPrpl]), arch, ro);
     const roleS = sel(ROLE, d.role === 'agent' ? 'agent' : 'controller', ro);
     const bhS = sel(BH, d.backhaul_mode || (d.backhaul === 'ethernet' ? 'wired' : d.backhaul) || 'auto', ro);
     const encS = sel(ENC, d.encryption || 'sae-mixed', ro);
     const rawSsid = String(d.ssid || '');
-    const ssidI = inp({ disabled: ro, placeholder: '留空沿用主路由当前 SSID', value: rawSsid === 'ZMesh' && !d.enabled ? '' : rawSsid });
-    const passI = pwIn(d.has_passphrase ? '已保存，留空保持不变' : '留空将保持主路由当前 Wi-Fi 密码不变', ro);
+    const ssidI = inp({ disabled: ro, maxlength: 32, placeholder: '留空沿用主路由 SSID', value: rawSsid === 'ZMesh' && !d.enabled ? '' : rawSsid });
+    const keepHint = '留空保持原密码不变，不改开放网络';
+    const passI = pwIn(d.has_passphrase ? '已保存，留空不改' : keepHint, ro);
+    const enc5S = sel(ENC, d.encryption_5g || d.encryption || 'sae-mixed', ro);
+    const ssid5I = inp({ disabled: ro, maxlength: 32, placeholder: '留空沿用主路由 5G SSID', value: String(d.ssid_5g || '') });
+    const pass5I = pwIn(d.has_passphrase_5g ? '已保存，留空不改' : keepHint, ro);
     const blC = chk(d.blind_plug_wan, ro), oemC = chk(d.oem_direct_pair, ro), wpsC = chk(d.wps_gate_1905, ro);
+    const ftAutoC = chk(d.fttr_auto_enroll !== false, ro), ftCascC = chk(d.fttr_cascade, ro);
     const uUsrI = inp({ disabled: ro, placeholder: 'root', value: d.ubus_user || 'root' });
     const uPasI = pwIn(d.has_ubus_pass ? '已存，留空不改' : 'OpenWrt / QWRT 纳管密码', ro);
     const clrU = chk(false, ro || !d.has_ubus_pass);
 
+    const b2Title = h('strong', { style: { fontSize: '13.5px' } });
+    const b2Bdg = bdg('info', '双频合一');
+    const bandBox = (t, b, sEl, eEl, pEl) => h('div', { class: 'rf-band-col' },
+      h('div', { class: 'rf-band-head' }, t, b),
+      fld('Wi-Fi 名称 (SSID)', sEl),
+      fld('加密方式', eEl),
+      fld('Wi-Fi 密码', pEl, keepHint)
+    );
+    const box2g = bandBox(b2Title, b2Bdg, ssidI, encS, passI);
+    const box5g = bandBox(h('strong', { style: { fontSize: '13.5px' } }, '5 GHz 同步网络'), bdg('info', '5 GHz'), ssid5I, enc5S, pass5I);
+    const wifiGrid = cls('rf-dual-grid', box2g, box5g);
+    const syncSc = () => {
+      const on = scC.checked;
+      b2Title.textContent = on ? '统一同步网络 (2.4G + 5G)' : '2.4 GHz 同步网络';
+      b2Bdg.textContent = on ? '双频合一' : '2.4 GHz';
+      b2Bdg.className = `badge ${on ? 'badge-info' : 'badge-ok'}`;
+      box5g.style.display = on ? 'none' : '';
+      wifiGrid.className = on ? 'stack' : 'rf-dual-grid';
+    };
+    syncSc();
+    scC.addEventListener('change', syncSc);
+
+    const r5 = d.roam_rssi_5g ?? d.roam_rssi_threshold, r2 = d.roam_rssi_2g;
+    const rProtos = [d.roam_11k !== false ? '11k' : '', d.roam_11v !== false ? '11v' : '', d.roam_11r ? '11r' : ''].filter(Boolean);
+    const rssiTxt = [r5 != null ? `5G ${r5} dBm` : '', r2 != null ? `2.4G ${r2} dBm` : '', rProtos.join('/')].filter(Boolean).join(' · ');
+    const roamRow = rssiTxt
+      ? h('div', { class: 'switch-row' },
+          h('div', null, h('div', { class: 'switch-title' }, '漫游协同阈值'), h('div', { class: 'hint mono' }, rssiTxt)),
+          ctx.store?.navigate ? btn('漫游设置', 'btn-sm', false, () => ctx.store.navigate('wireless/roaming')) : null)
+      : null;
+
     const zOnly = cls('stack',
       cls('grid-3', swRow('盲插 WAN 纳管', '直连自动转有线 AP', blC), swRow('原厂直连配对', 'FTTR / 中兴直连', oemC), swRow('1905 WPS 门控', '仅配对窗放行入网', wpsC)),
+      cls('grid-2', swRow('FTTR 自动纳管', '从光猫上线自动入网', ftAutoC), swRow('FTTR 级联扩展', '允许从光猫下挂子节点', ftCascC)),
       cls('grid-2', fld('OpenWrt / QWRT 纳管账号', uUsrI), fld('OpenWrt / QWRT 纳管密码', cls('stack', uPasI, d.has_ubus_pass ? h('label', { class: 'row hint' }, clrU, '清空已存纳管密码') : null))),
       protos.length ? row(6, h('span', { class: 'hint' }, '已加载协议：'), ...protos.map((p) => bdg(p.loaded !== false && p.enabled !== false ? 'info' : 'muted', `${p.label || p.name || P_MAP[p.id] || p.id}${p.rx_matched > 0 ? ` · ${p.rx_matched}` : ''}`))) : cls('hint', '协议模块在 Mesh 引擎运行后按需加载。')
     );
@@ -496,21 +559,31 @@ export async function renderMeshTab(ctx) {
       class: 'stack',
       onSubmit: (ev) => {
         ev.preventDefault();
-        if (noPrpl && enC.checked && archS.value === 'prplmesh') return ctx.store.toast('请先点击「一键安装 prplMesh 插件」后再切换至 EasyMesh 引擎', 'warn');
-        if (passI.value && passI.value.length < 8) return ctx.store.toast('同步 Wi-Fi 密码至少 8 位字符（留空则沿用主路由当前密码）', 'warn');
-        const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_mode: bhS.value, ssid: ssidI.value.trim(), encryption: encS.value };
+        if (noPrpl && enC.checked && archS.value === 'prplmesh') return ctx.store.toast('请先安装 prplMesh 插件', 'warn');
+        const s2 = ssidI.value.trim(), s5 = ssid5I.value.trim(), badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
+        if ((s2 && utf8Len(s2) > 32) || (!scC.checked && s5 && utf8Len(s5) > 32)) return ctx.store.toast('Wi-Fi 名称不能超过 32 字节', 'warn');
+        if (badPw(passI.value) || (!scC.checked && badPw(pass5I.value))) return ctx.store.toast('Wi-Fi 密码需为 8–63 字节（留空保持不变）', 'warn');
+        const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_mode: bhS.value, smart_connect: scC.checked, ssid: s2, encryption: encS.value };
         if (passI.value) body.passphrase = passI.value;
+        if (!scC.checked) {
+          body.ssid_5g = s5;
+          body.encryption_5g = enc5S.value;
+          if (pass5I.value) body.passphrase_5g = pass5I.value;
+        }
         if (archS.value !== 'prplmesh') {
-          Object.assign(body, { blind_plug_wan: blC.checked, oem_direct_pair: oemC.checked, wps_gate_1905: wpsC.checked, ubus_user: uUsrI.value.trim() || 'root' });
+          Object.assign(body, { blind_plug_wan: blC.checked, oem_direct_pair: oemC.checked, wps_gate_1905: wpsC.checked, fttr_auto_enroll: ftAutoC.checked, fttr_cascade: ftCascC.checked, ubus_user: uUsrI.value.trim() || 'root' });
           if (uPasI.value) body.ubus_pass = uPasI.value;
           else if (clrU.checked) body.clear_ubus_pass = true;
         }
         mPost(ctx, body, enC.checked ? 'Mesh 引擎配置已保存并应用' : 'Mesh 引擎已停用', load, saveB, '应用中…', ro);
       },
     },
-      instB ? h('div', { class: 'ota-box ota-box-hi spread', style: { gap: '12px' } }, h('div', { class: 'stack', style: { gap: '3px' } }, h('strong', { style: { color: 'var(--accent)' } }, 'prplMesh EasyMesh 插件未安装（按需下载）'), h('span', { class: 'hint' }, '固件内置 ZMesh 混合模式可直接启用；如需标准 EasyMesh 异品牌组网可点击右侧一键安装。')), instB) : null,
+      instB ? h('div', { class: 'ota-box ota-box-hi spread', style: { gap: '12px' } }, h('div', { class: 'stack', style: { gap: '3px' } }, h('strong', { style: { color: 'var(--accent)' } }, 'prplMesh EasyMesh 插件未安装（按需下载）'), h('span', { class: 'hint' }, '内置 ZMesh 可直接启用；需 EasyMesh 异品牌组网可一键安装。')), instB) : null,
       swRow('启用多协议 Mesh 组网', '按需拉起所选引擎，停用时不占内存', enC),
-      cls('grid-2', fld('组网引擎', archS), fld('节点角色', roleS), fld('回程策略', bhS), fld('同步加密方式', encS), fld('同步 Wi-Fi 名称', ssidI, '留空自动沿用主路由当前 Wi-Fi 名称'), fld('同步 Wi-Fi 密码', passI, '留空将保持主路由当前 Wi-Fi 密码不变，绝不会改为无密码')),
+      cls('grid-3', fld('组网引擎', archS), fld('节点角色', roleS), fld('回程策略', bhS)),
+      swRow('双频合一 (Smart Connect)', '关闭后可独立配置 2.4G / 5G 同步网络', scC),
+      wifiGrid,
+      roamRow,
       zOnly,
       cls('spread', h('span', { class: 'hint mono' }, d.al_mac ? `本机 AL ${d.al_mac}` : eng), saveB)
     );

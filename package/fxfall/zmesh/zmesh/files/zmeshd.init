@@ -50,8 +50,8 @@ generate_json_config() {
 	config_get mobility_domain global mobility_domain '5a4d'
 	config_get_bool ft_over_ds global ft_over_ds 0
 	config_get roam_rssi_2g global roam_rssi_2g '-78'
-	config_get roam_rssi_5g global roam_rssi_5g '-74'
-	config_get roam_rssi_threshold global roam_rssi_threshold '-74'
+	config_get roam_rssi_5g global roam_rssi_5g '-72'
+	config_get roam_rssi_threshold global roam_rssi_threshold '-72'
 	config_get roam_hysteresis global roam_hysteresis '8'
 	config_get roam_cooldown global roam_cooldown '45'
 	config_get_bool roam_auto_steer global roam_auto_steer 1

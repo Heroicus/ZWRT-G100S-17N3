@@ -149,14 +149,7 @@ impl BoardCapabilities {
         // Cross-check live `zte-npu-ctl` FTTR capability truth matrix + OLT ownership
         let live_fttr = probe_fttr_capabilities_with(&fs_ops);
         if live_fttr.board_id != FttrBoardId::Unknown("device-tree-unavailable".to_string()) {
-            // If DTB explicitly marks companion-fttr or board is 17N6, adopt live matrix;
-            // on minimal test sysroots lacking soc/ethernet@19000000/zte,companion-fttr,
-            // keep static board matrix for 17N3 while ALWAYS enforcing Unsupported on 17N6.
-            if matches!(live_fttr.board_id, FttrBoardId::G100p17n6)
-                || live_fttr.dt_companion_fttr_present
-            {
-                base.fttr_matrix = live_fttr;
-            }
+            base.fttr_matrix = live_fttr;
         }
         base.fttr_uni56 = match base.fttr_matrix.support_tier {
             FttrSupportTier::ExperimentalUni56 => SupportLevel::Experimental,
@@ -240,7 +233,7 @@ impl BoardCapabilities {
             usb_wan_d22: SupportLevel::Unsupported,
             usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
             usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
-            fttr_uni56: SupportLevel::Unsupported,
+            fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
             fttr_matrix: FttrCapabilityMatrix::for_board(FttrBoardId::G100p17n6),
@@ -877,6 +870,63 @@ mod tests {
         cache.invalidate();
         let (_s3, _h3) = cache.get_or_refresh();
         assert_eq!(cache.sample_count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g100p_17n6_fttr_capability_follows_runtime_dtb_companion_fttr() {
+        let dir = std::env::temp_dir().join(format!("fa4_snap_n6_fttr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/device-tree/soc/ethernet@19000000")).unwrap();
+        fs::write(
+            dir.join("proc/device-tree/compatible"),
+            b"zte,g100p-17n6\0zte,zx279133\0",
+        )
+        .unwrap();
+
+        // 1. Older DTB WITHOUT zte,companion-fttr / zte,companion-miniolt -> Unsupported
+        let caps_old = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(caps_old.board_id, "g100p-17n6");
+        assert_eq!(caps_old.board_vid, Some(11));
+        assert_eq!(caps_old.fttr_uni56, SupportLevel::Unsupported);
+        assert_eq!(caps_old.fttr_matrix.support_tier, FttrSupportTier::Unsupported);
+        assert!(!caps_old.fttr_matrix.is_supported());
+
+        // 2. FerroOS v4.2.2+ DTB WITH zte,companion-fttr -> ExperimentalUni56 / supported=true
+        fs::write(
+            dir.join("proc/device-tree/soc/ethernet@19000000/zte,companion-fttr"),
+            b"",
+        )
+        .unwrap();
+        let caps_new = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(caps_new.board_id, "g100p-17n6");
+        assert_eq!(caps_new.board_vid, Some(11));
+        assert_eq!(caps_new.fttr_uni56, SupportLevel::Experimental);
+        assert_eq!(
+            caps_new.fttr_matrix.support_tier,
+            FttrSupportTier::ExperimentalUni56
+        );
+        assert!(caps_new.fttr_matrix.is_supported());
+        assert!(!caps_new.fttr_vlan_aware_tx);
+        assert_eq!(caps_new.fttr_matrix.optical_i2c_bus, Some(1));
+        assert_eq!(caps_new.fttr_matrix.companion_chip, Some("ZX279201"));
+
+        // 3. DTB WITH zte,companion-miniolt only -> also ExperimentalUni56 / supported=true
+        fs::remove_file(dir.join("proc/device-tree/soc/ethernet@19000000/zte,companion-fttr"))
+            .unwrap();
+        fs::write(
+            dir.join("proc/device-tree/soc/ethernet@19000000/zte,companion-miniolt"),
+            b"",
+        )
+        .unwrap();
+        let caps_mini = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(caps_mini.fttr_uni56, SupportLevel::Experimental);
+        assert_eq!(
+            caps_mini.fttr_matrix.support_tier,
+            FttrSupportTier::ExperimentalUni56
+        );
+        assert!(caps_mini.fttr_matrix.is_supported());
 
         let _ = fs::remove_dir_all(&dir);
     }

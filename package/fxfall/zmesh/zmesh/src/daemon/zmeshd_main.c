@@ -347,8 +347,8 @@ static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 	rc->mobility_domain     = 0x5A4DU;
 	rc->ft_over_ds          = false;
 	rc->roam_rssi_2g        = -78;
-	rc->roam_rssi_5g        = -74;
-	rc->roam_rssi_threshold = -74;
+	rc->roam_rssi_5g        = -72;
+	rc->roam_rssi_threshold = -72;
 	rc->roam_hysteresis     = 8;
 	rc->roam_cooldown_sec   = 45U;
 	rc->roam_auto_steer     = true;
@@ -838,6 +838,9 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	idx = find_node_idx(st, in->al_mac);
 	if (idx >= 0) {
 		struct zmesh_node_ir *dst = &st->nodes[idx];
+		/* Remote peers in st->nodes[] must never masquerade as local controller */
+		zmesh_role_t eff_role = (st->role != ZMESH_ROLE_AGENT) ?
+					ZMESH_ROLE_AGENT : in->role;
 		if (in->name[0])
 			(void)snprintf(dst->name, sizeof(dst->name), "%s", in->name);
 		if (in->vendor[0])
@@ -873,7 +876,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 			(void)snprintf(dst->eth_layout, sizeof(dst->eth_layout), "%s", in->eth_layout);
 		if (in->tx_status[0])
 			(void)snprintf(dst->tx_status, sizeof(dst->tx_status), "%s", in->tx_status);
-		dst->role = in->role;
+		dst->role = eff_role;
 		dst->backhaul = in->backhaul;
 		if (in->hops > 0U)
 			dst->hops = in->hops;
@@ -955,6 +958,8 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	if (st->node_count >= ZMESH_MAX_NODES)
 		return -1;
 	st->nodes[st->node_count] = *in;
+	if (st->role != ZMESH_ROLE_AGENT)
+		st->nodes[st->node_count].role = ZMESH_ROLE_AGENT;
 	st->nodes[st->node_count].online = true;
 	st->nodes[st->node_count].rx_packets = 1U;
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
@@ -3379,9 +3384,10 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 		st->wsc_deny_ts[slot] = now;
 	}
 	if (should_log) {
-		fprintf(stderr,
+		fprintf(stdout,
 			"zmeshd: WSC M1 rejected (wps_gate_1905=1, pairing closed) src=%02x:%02x:%02x:%02x:%02x:%02x\n",
 			src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+		fflush(stdout);
 	}
 	if (reason_out)
 		*reason_out = "denied";
@@ -3427,7 +3433,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			       "%s", st->wsc_sess.peer_serial);
 	(void)upsert_node_idx(st, &st->rx_wnode, NULL);
 
-	fprintf(stderr,
+	fprintf(stdout,
 		"zmeshd: WSC M1 rx src=%02x:%02x:%02x:%02x:%02x:%02x ruid=%02x:%02x:%02x:%02x:%02x:%02x(%s) auth=0x%04x rf=0x%02x m1=%zu\n",
 		src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5],
 		ruid[0], ruid[1], ruid[2], ruid[3], ruid[4], ruid[5],
@@ -3435,6 +3441,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(unsigned)st->wsc_sess.peer_auth_flags,
 		(unsigned)st->wsc_sess.peer_rf_bands,
 		st->wsc_sess.m1_len);
+	fflush(stdout);
 
 	if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
 				    txbuf, sizeof(st->tx_frag_buf), &txlen) == ZMESH_OK) {
@@ -3454,8 +3461,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 					log_akm = st->intent.akm_mask_5g;
 			}
 		}
-		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
+		fprintf(stdout, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
 			txlen, log_ssid, (unsigned)log_akm);
+		fflush(stdout);
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		st->wsc_handshakes++;
 		if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
@@ -3727,7 +3735,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
 			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
-			     "\"ssh_managed\":%s,\"online\":%s,\"rx_packets\":%u,"
+			     "\"ssh_managed\":%s,\"managed\":%s,\"online\":%s,\"rx_packets\":%u,"
 			     "\"last_seen_ms\":%llu,"
 			     "\"capabilities\":{\"led\":%s,\"locate\":%s,\"reboot\":%s,"
 			     "\"radio_cfg\":%s,\"radio_override\":%s,\"upgrade\":%s,"
@@ -3736,7 +3744,8 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     (i > 0U) ? "," : "", mac, mac, ename,
 			     evend, emod, esn, esn, eproto,
 			     eprof, eip, efw,
-			     ehw, elay, zmesh_role_name(nd->role),
+			     ehw, elay,
+			     zmesh_role_name((st->role != ZMESH_ROLE_AGENT) ? ZMESH_ROLE_AGENT : nd->role),
 			     backhaul_name(nd->backhaul),
 			     (unsigned)(nd->hops ? nd->hops : 1U),
 			     (int)nd->link_rssi_dbm,
@@ -3746,6 +3755,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     nd->need_re_pair ? "true" : "false",
 			     etxst,
 			     nd->ssh_managed ? "true" : "false",
+			     (nd->encrypted_ready || nd->ssh_managed) ? "true" : "false",
 			     nd->online ? "true" : "false",
 			     (unsigned)nd->rx_packets,
 			     (unsigned long long)nd->last_seen_ms,
@@ -3935,7 +3945,7 @@ ZMESH_NOINLINE
 static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_sz)
 {
 	char al_mac_s[18], essid[72];
-	size_t i, online_cnt = 0U;
+	size_t i, managed_total = 0U, managed_online = 0U, discovered_cnt = 0U;
 	bool ext_avail = zmeshd_ir_has_capability(&st->ir, ZMESH_MOD_CAP_ZMESH_EXT);
 	uint64_t now_ms = zmesh_mono_ms();
 	uint64_t up_ms = now_ms - st->boot_ms;
@@ -3944,8 +3954,13 @@ static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_s
 
 	zmesh_format_mac(st->net.local_mac, al_mac_s);
 	for (i = 0U; i < st->node_count; ++i) {
-		if (st->nodes[i].online)
-			online_cnt++;
+		if (st->nodes[i].encrypted_ready || st->nodes[i].ssh_managed) {
+			managed_total++;
+			if (st->nodes[i].online)
+				managed_online++;
+		} else {
+			discovered_cnt++;
+		}
 	}
 	zmesh_json_escape(essid, sizeof(essid), st->intent.ssid);
 	(void)snprintf(resp, resp_sz,
@@ -3953,6 +3968,7 @@ static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_s
 		       "\"version\":\"%s\",\"role\":\"%s\",\"bridge\":\"%.31s\","
 		       "\"al_mac\":\"%s\",\"l2_active\":%s,\"udp_active\":%s,"
 		       "\"uptime_ms\":%llu,\"nodes_total\":%zu,\"nodes_online\":%zu,"
+		       "\"discovered_count\":%zu,"
 		       "\"modules_loaded\":%zu,\"profiles_loaded\":%zu,"
 		       "\"zmesh_ext_loaded\":%s,\"zmesh_agent_status\":\"wip\","
 		       "\"pair_mode\":\"%s\",\"pair_remaining\":%u,"
@@ -3967,7 +3983,8 @@ static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_s
 		       al_mac_s,
 		       st->net.l2_active ? "true" : "false",
 		       st->net.udp_active ? "true" : "false",
-		       (unsigned long long)up_ms, st->node_count, online_cnt,
+		       (unsigned long long)up_ms, managed_total, managed_online,
+		       discovered_cnt,
 		       st->ir.module_count, st->ir.profile_count,
 		       ext_avail ? "true" : "false",
 		       pair_rem > 0U ? "wps" : "idle", pair_rem,
@@ -4022,20 +4039,22 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 
 	if (json_get_str(req, "ssid", ssid, sizeof(ssid)) && ssid[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);
-	if (json_get_str(req, "passphrase", psk, sizeof(psk)))
-		(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", psk);
 	if (json_get_str(req, "encryption", enc, sizeof(enc)) && enc[0])
 		st->intent.akm_mask = parse_encryption_akm(enc);
+	if (json_get_str(req, "passphrase", psk, sizeof(psk)) &&
+	    (psk[0] || (st->intent.akm_mask & ZMESH_AKM_OPEN) != 0U))
+		(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%s", psk);
 	if (json_get_bool(req, "smart_connect", &sc)) {
 		st->roam_cfg.smart_connect = sc;
 		st->intent.split_band = !sc;
 	}
 	if (json_get_str(req, "ssid_5g", ssid5, sizeof(ssid5)))
 		(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "%s", ssid5);
-	if (json_get_str(req, "passphrase_5g", psk5, sizeof(psk5)))
-		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%s", psk5);
 	if (json_get_str(req, "encryption_5g", enc5, sizeof(enc5)))
 		st->intent.akm_mask_5g = enc5[0] ? parse_encryption_akm(enc5) : 0U;
+	if (json_get_str(req, "passphrase_5g", psk5, sizeof(psk5)) &&
+	    (psk5[0] || (st->intent.akm_mask_5g & ZMESH_AKM_OPEN) != 0U))
+		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%s", psk5);
 	zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
 	st->intent.tx_id++;
 	st->sync_count++;
@@ -4913,6 +4932,7 @@ int main(int argc, char **argv)
 	uint16_t extra_ets[16];
 	size_t extra_cnt;
 
+	(void)setvbuf(stdout, NULL, _IOLBF, 0);
 	st = zmeshd_state_alloc();
 	if (!st)
 		return 1;
@@ -5025,6 +5045,7 @@ int main(int argc, char **argv)
 #ifndef ZMESH_NO_WSC
 			enrolled_load(st);
 #endif
+			zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
 		}
 
 		idx_ipc = (int)nfds;

@@ -8336,10 +8336,14 @@ mod tests {
         let on_ok = handle_system_service_action("ddnsto", "on", Some(&sysroot), &board, "req-on");
         assert_eq!(on_ok.status, 200);
 
-        // `zte-fttrd` `on` on 17N6 rejected (409), allowed on 17N3
+        // `zte-fttrd` `on` rejected (409) on unsupported board, allowed (200) on 17N6 and 17N3
+        let board_unsup = BoardCapabilities::unknown_board();
+        let fttr_unsup =
+            handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board_unsup, "req-fu");
+        assert_eq!(fttr_unsup.status, 409);
         let fttr_17n6 =
             handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board_17n6, "req-f6");
-        assert_eq!(fttr_17n6.status, 409);
+        assert_eq!(fttr_17n6.status, 200);
         let fttr_17n3 =
             handle_system_service_action("zte-fttrd", "on", Some(&sysroot), &board, "req-f3");
         assert_eq!(fttr_17n3.status, 200);

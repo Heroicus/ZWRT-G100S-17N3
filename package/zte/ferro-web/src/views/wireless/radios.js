@@ -160,6 +160,33 @@ const bandBadge = (it, rm) => {
 };
 const secRef = (it) => it?.uci_section || it?.name || '';
 const isExtra = (it) => Boolean(it?.isolate || it?.network === 'guest');
+const isZmeshAp = (it) => /^zmesh_ap_/i.test(secRef(it));
+const isZmeshExt = (it) => /^zmesh_ext/i.test(secRef(it));
+const isDefaultRadio = (it) => /^default_radio/i.test(secRef(it));
+
+function pickActiveFirst(list) {
+  return (
+    list.find((s) => !s.disabled && s.ap_enabled === true && isZmeshAp(s)) ||
+    list.find((s) => !s.disabled && s.ap_enabled === true && !isDefaultRadio(s)) ||
+    list.find((s) => !s.disabled && s.ap_enabled === true) ||
+    list.find((s) => !s.disabled && isZmeshAp(s)) ||
+    list.find((s) => !s.disabled) ||
+    list[0] ||
+    null
+  );
+}
+
+function pickPrimarySsid(ssids, radioMap, band) {
+  return pickActiveFirst(ssids.filter((s) => !isExtra(s) && bandOf(s, radioMap) === band));
+}
+
+function pickPrimaryMlo(ssids, mloIfaces, mlo) {
+  return (
+    pickActiveFirst(mloIfaces.filter((s) => !isExtra(s))) ||
+    (mlo?.ssid ? pickActiveFirst(ssids.filter((s) => !isExtra(s) && s.ssid === mlo.ssid)) : null) ||
+    pickActiveFirst(ssids.filter((s) => !isExtra(s)))
+  );
+}
 const fmtLive = (r) => {
   if (!r) return '未检出射频';
   const ch = r.active_channel && r.active_channel !== 'auto' ? `信道 ${r.active_channel}` : r.channel && r.channel !== 'auto' ? `信道 ${r.channel}` : '待定信道';
@@ -183,13 +210,13 @@ function resolveMlo(mlo, mloIfaces, mloFlag) {
 
 function resolveMru(mruLive) {
   const m = mruLive?.mru || null;
-  if (!m) return { supported: true, on: false, tone: 'muted', badgeText: '未采集', reason: '未采集到 5G MRU 状态，切换将直接下发驱动。' };
+  if (!m) return { supported: true, on: false, tone: 'muted', badgeText: '未采集', reason: '未采集到 5G MRU 状态，切换将直接下发。' };
   const sup = m.supported !== false;
   const cfg = Boolean(m.configured);
-  if (!sup) return { supported: false, on: false, tone: 'muted', badgeText: '不可用', reason: m.reason || '请先在 5G 启用 Wi-Fi 7。' };
+  if (!sup) return { supported: false, on: false, tone: 'muted', badgeText: '不可用', reason: m.reason || '需先在 5G 启用 Wi-Fi 7。' };
   if (m.pending) return { supported: true, on: cfg, tone: 'warn', badgeText: '待生效', reason: m.reason || '无线重载后生效。' };
-  if (m.active === true) return { supported: true, on: true, tone: 'ok', badgeText: '已激活', reason: m.reason || '固件已开启 5G 自动打孔抗干扰。' };
-  if (m.active === false) return { supported: true, on: cfg, tone: cfg ? 'warn' : 'muted', badgeText: cfg ? '未激活' : '已关闭', reason: m.reason || '固件已关闭自动打孔。' };
+  if (m.active === true) return { supported: true, on: true, tone: 'ok', badgeText: '已激活', reason: m.reason || '5G 自动打孔抗干扰已开启。' };
+  if (m.active === false) return { supported: true, on: cfg, tone: cfg ? 'warn' : 'muted', badgeText: cfg ? '未激活' : '已关闭', reason: m.reason || '自动打孔已关闭。' };
   return { supported: true, on: cfg, tone: cfg ? 'warn' : 'muted', badgeText: cfg ? '待确认' : '默认', reason: m.reason || '沿用固件默认策略。' };
 }
 
@@ -316,6 +343,11 @@ function openExtraModal(ctx, { mode, item = null, radioMap, isReplay, onDone }) 
 }
 
 function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone) {
+  if (!item.disabled && isZmeshAp(item)) {
+    ctx.store.toast('Mesh 主用热点受保护，不可直接删除', 'warn');
+    return;
+  }
+  const isActiveExt = !item.disabled && isZmeshExt(item);
   const delB = h('button', { type: 'button', class: 'btn btn-danger' }, '确认删除');
   delB.addEventListener('click', async () => {
     delB.disabled = true;
@@ -337,12 +369,15 @@ function openDeleteModal(ctx, item, enabledCnt, radioMap, onDone) {
     }
   });
   ctx.store.openModal(
-    '删除无线网络',
+    isActiveExt ? '删除启用中的 Mesh 扩展网络' : '删除无线网络',
     h(
       'div',
       { class: 'stack', style: { gap: '12px' } },
       h('p', null, `确定删除无线网络「${item.ssid || item.name}」？当前已连设备将立即断开。`),
       row(8, h('span', { class: 'hint' }, '工作频段：'), bandBadge(item, radioMap)),
+      isActiveExt
+        ? renderAlert('warn', '启用中的 Mesh 扩展热点', `${secRef(item)} 由 Mesh 同步管理，删除后主路由及子节点将停止广播并断开已连设备。`)
+        : null,
       !item.disabled && enabledCnt <= 1 ? renderAlert('warn', '最后一个启用中的热点', '删除后将无可用 Wi-Fi，请确认有线网口可管理。') : null
     ),
     row(8, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), delB)
@@ -372,9 +407,9 @@ function openMloModal(ctx, { nextVal, has11r, mlo, onDone }) {
 
   const alert = nextVal
     ? has11r
-      ? renderAlert('warn', '检测到已开启 802.11r 快速漫游，与 Wi-Fi 7 MLO 冲突', '是否自动关闭 802.11r 并开启 MLO？切换后将合并为单一 WPA3-SAE 融合入口，约需 6–10 秒。')
-      : renderAlert('info', '即将开启 Wi-Fi 7 MLO 双频融合', '2.4G 与 5G 将合并为单一 Wi-Fi 7 MLO 入口（强制 WPA3-SAE），无线射频重启约需 6–10 秒。')
-    : renderAlert('warn', '即将关闭 Wi-Fi 7 MLO', '关闭后恢复为独立的 2.4G / 5G 热点，无线设备将短暂重连 6–10 秒。');
+      ? renderAlert('warn', '已开启 802.11r 快速漫游，与 MLO 冲突', '确认后将自动关闭 802.11r 并开启 MLO（WPA3-SAE，重启约 6–10 秒）。')
+      : renderAlert('info', '开启 Wi-Fi 7 MLO 双频融合', '2.4G 与 5G 将合并为单一 WPA3-SAE 融合入口，重启约 6–10 秒。')
+    : renderAlert('warn', '关闭 Wi-Fi 7 MLO', '关闭后恢复独立 2.4G / 5G 热点，设备将短暂重连 6–10 秒。');
 
   ctx.store.openModal(
     nextVal ? (has11r ? '自动关闭 802.11r 并开启 MLO' : '开启 Wi-Fi 7 MLO 双频融合') : '关闭 Wi-Fi 7 MLO 双频融合',
@@ -506,7 +541,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
     const mloIfaces = ssids.filter((s) => bandOf(s, radioMap) === 'mlo');
     const mloState = resolveMlo(mlo, mloIfaces, data.mlo_enabled);
     const mruState = resolveMru(data.mru_live || ssidsData.mru_live);
-    const has11r = /802\.11r|漫游|fast/i.test(mloState.reason) || Boolean(roamData.ieee80211r);
+    const has11r = Boolean(roamData.ieee80211r) || /802\.11r|快速漫游/i.test(mloState.reason);
     const chHooks = {};
 
     const buildMruRow = () => {
@@ -532,8 +567,12 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
     if (mloState.managed) {
       // STRICT SINGLE UNIFIED MLO ENTRY
-      const primaryMlo = mloIfaces.find((s) => !isExtra(s)) || ssids.find((s) => mlo.ssid && s.ssid === mlo.ssid && !isExtra(s)) || ssids.find((s) => !isExtra(s)) || null;
-      extraSsids = ssids.filter((s) => !(primaryMlo && (s === primaryMlo || (s.mld && primaryMlo.mld && s.mld === primaryMlo.mld))));
+      const primaryMlo = pickPrimaryMlo(ssids, mloIfaces, mlo);
+      extraSsids = ssids.filter((s) => {
+        if (primaryMlo && (s === primaryMlo || (s.mld && primaryMlo.mld && s.mld === primaryMlo.mld))) return false;
+        if (s.disabled && isDefaultRadio(s) && primaryMlo && !primaryMlo.disabled) return false;
+        return true;
+      });
 
       const initCountry = radio5g?.country || radio2g?.country || 'CN';
       const initHt2 = radio2g?.htmode || 'EHT40';
@@ -687,7 +726,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
           h(
             'div',
             { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
-            h('div', null, h('strong', null, '统一共享设置'), h('div', { class: 'hint' }, '所有共享/易冲突参数归口此唯一入口，统一提交生效。')),
+            h('div', null, h('strong', null, '统一共享设置'), h('div', { class: 'hint' }, '共享参数由此统一提交生效。')),
             h('label', { class: 'row', style: { gap: '8px', fontWeight: 600, fontSize: '13px', cursor: isReplay || ssidFailed ? 'not-allowed' : 'pointer' } }, '无线广播', bcSw)
           ),
           h(
@@ -728,7 +767,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
             h5
           )
         ),
-        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } }, h('span', { class: 'hint' }, '原子单次提交平滑重启双频（约 6–8 秒），彻底规避并发 ACS 冲突。'), saveBtn)
+        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } }, h('span', { class: 'hint' }, '原子提交平滑重启双频（约 6–8 秒），规避并发 ACS 冲突。'), saveBtn)
       );
 
       host.appendChild(
@@ -744,9 +783,14 @@ export async function renderRadiosTab(ctx, opts = {}) {
       );
     } else {
       // MLO OFF — CLEAN ENABLE BAR + INDEPENDENT 2.4G / 5G CARDS
-      const primary2g = ssids.find((s) => !isExtra(s) && bandOf(s, radioMap) === '2g') || null;
-      const primary5g = ssids.find((s) => !isExtra(s) && bandOf(s, radioMap) === '5g') || null;
-      extraSsids = ssids.filter((s) => s !== primary2g && s !== primary5g);
+      const primary2g = pickPrimarySsid(ssids, radioMap, '2g');
+      const primary5g = pickPrimarySsid(ssids, radioMap, '5g');
+      extraSsids = ssids.filter((s) => {
+        if (s === primary2g || s === primary5g) return false;
+        const band = bandOf(s, radioMap);
+        if (s.disabled && isDefaultRadio(s) && ((band === '2g' && primary2g && !primary2g.disabled) || (band === '5g' && primary5g && !primary5g.disabled))) return false;
+        return true;
+      });
 
       const enMloBtn = h(
         'button',
@@ -761,11 +805,11 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
       host.appendChild(
         renderCard(
-          h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, row(8, h('h3', null, 'Wi-Fi 7 双频融合 (MLO)'), renderBadge(has11r ? 'warn' : 'muted', has11r ? '需关闭 802.11r' : '独立分频模式')), enMloBtn),
+          h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } }, row(8, h('h3', null, 'Wi-Fi 7 双频融合 (MLO)'), renderBadge(has11r || !mloState.supported ? 'warn' : 'muted', has11r ? '需关闭 802.11r' : mloState.supported ? '独立分频模式' : '需调整条件')), enMloBtn),
           h(
             'div',
             { class: 'stack', style: { gap: '10px' } },
-            h('div', { class: 'hint' }, has11r ? '检测到已开启 802.11r 快速漫游（与 MLO 互斥），点击右上角确认后将自动关闭 802.11r 并开启 MLO。' : mloState.supported ? '开启后 2.4G 与 5G 自动融合为单一 Wi-Fi 7 MLO 入口，享受多链路低延迟加速。' : mloState.reason || '需同时启用同名同密码的 2.4G 与 5G EHT 主热点。'),
+            h('div', { class: 'hint' }, has11r ? '已开启 802.11r 快速漫游（与 MLO 互斥），点击右上角确认将自动关闭 802.11r 并开启 MLO。' : mloState.supported ? '开启后 2.4G 与 5G 合并为单一 Wi-Fi 7 MLO 入口。' : mloState.reason || '需同时启用同名同密码的 2.4G 与 5G EHT 主热点。'),
             h('details', { class: 'details-card' }, h('summary', null, row(8, h('span', null, '高级抗干扰选项'), renderBadge(mruState.tone, `MRU ${mruState.badgeText}`))), h('div', { class: 'details-body' }, buildMruRow()))
           )
         )
@@ -908,17 +952,19 @@ export async function renderRadiosTab(ctx, opts = {}) {
               key: 'actions',
               label: '操作',
               align: 'right',
-              render: (r) =>
-                h(
+              render: (r) => {
+                const lockedPrimary = !r.disabled && isZmeshAp(r);
+                return h(
                   'div',
                   { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
                   h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay, onClick: () => openExtraModal(ctx, { mode: 'edit', item: r, radioMap, isReplay, onDone: loadAndRender }) }, '编辑'),
-                  h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: isReplay, onClick: () => openDeleteModal(ctx, r, enabledCnt, radioMap, loadAndRender) }, '删除')
-                ),
+                  h('button', { type: 'button', class: 'btn btn-sm btn-danger', disabled: isReplay || lockedPrimary, title: lockedPrimary ? 'Mesh 主用热点受保护，不可直接删除' : undefined, onClick: () => openDeleteModal(ctx, r, enabledCnt, radioMap, loadAndRender) }, '删除')
+                );
+              },
             },
           ],
           extraSsids,
-          mloState.managed ? '暂无独立附加网络；老旧 WPA2 智能家居设备可点右上角创建独立 2.4 GHz 热点。' : '暂无访客或附加网络，点右上角快速创建。'
+          mloState.managed ? '暂无附加网络；老旧 WPA2 设备可点右上角创建独立 2.4G 热点。' : '暂无访客或附加网络，点右上角创建。'
         )
       )
     );
