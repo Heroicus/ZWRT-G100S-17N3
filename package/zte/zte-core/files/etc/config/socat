@@ -1,0 +1,14 @@
+# socat IPv6->IPv4 forwarding rules managed by ferro-apid
+# Managed by /api/services/socat; edit via the web UI (Services -> Port Forwarding).
+#
+# Simple mode (default) — listen on public IPv6 TCP port, forward to LAN IPv4:
+# config forward 'rdp251'
+#	option port '23389'
+#	option target '192.168.0.251:3389'
+#	option enabled '1'
+#
+# Advanced mode — raw socat address pair (two addresses separated by a space):
+# config forward 'web80'
+#	option mode 'advanced'
+#	option spec 'TCP6-LISTEN:8080,fork,reuseaddr,ipv6only=1 TCP4:192.168.0.80:80'
+#	option enabled '1'

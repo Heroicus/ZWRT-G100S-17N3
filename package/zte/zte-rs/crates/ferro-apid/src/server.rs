@@ -2429,6 +2429,12 @@ fn dispatch_rest(
         ("POST", "/api/services/storage") | ("POST", "/api/storage/tasks") => {
             crate::storage_ksmbd::handle_services_storage_post(req, sysroot, &board, req_id)
         }
+        ("GET", "/api/services/socat") => {
+            crate::socat::handle_services_socat_get(sysroot, &board)
+        }
+        ("POST", "/api/services/socat") => {
+            crate::socat::handle_services_socat_post(req, sysroot, &board, req_id)
+        }
         ("GET", "/api/services/filetransfer") => {
             crate::storage_ksmbd::handle_services_filetransfer_get(req, sysroot, &board, req_id)
         }

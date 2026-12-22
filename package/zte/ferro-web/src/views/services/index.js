@@ -9,9 +9,9 @@ import {
 } from '../../lib/ui-kit.js';
 import { renderPortalTab, renderPppoeServerTab } from '../security/gateway.js';
 
-const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools']);
+const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'socat', 'tools']);
 const S = '/api/services/';
-const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
+const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, sc: `${S}socat`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里', '223.5.5.5'], ['腾讯', '119.29.29.29'], ['114DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
 const DDNS_SVCS = ['cloudflare.com-v4', 'alidns.com', 'dnspod.cn', 'duckdns.org', 'no-ip.com', 'dynv6.com'];
 const LTO = { timeoutMs: 60000 }, STO = { timeoutMs: 30000 };
@@ -578,16 +578,18 @@ async function renderStorage(c, rel, vs) {
 
   function openShare(ex = null) {
     if (!gW(c)) return;
-    const ed = Boolean(ex), nI = inp(ex?.name || '', 'Media', { disabled: ed }), pI = inp(ex?.path || mntL[0]?.[0] || '/mnt/sda1', '/mnt/sda1'), uI = inp(ex?.users || '', '留空不限');
+    const ed = Boolean(ex), nI = inp(ex?.name || '', 'Media', { disabled: ed }), pI = inp(ex?.path || mntL[0]?.[0] || '/mnt/sda1', '/mnt/sda1'), uI = inp(ex?.users || '', '留空不限'), pwI = inp('', '留空表示不修改密码', { type: 'password', autocomplete: 'new-password' });
     const roC = chk(ex ? asB(ex.read_only) : false), gC = chk(ex ? asB(ex.guest_ok, true) : true), bC = chk(ex ? asB(ex.browseable, true) : true);
     const sv = mSave(c, ed ? '保存共享' : '添加共享', () => {
       const name = tr(nI.value), path = tr(pI.value);
       if (!name || /[\/\\\s]/.test(name) || (!ed && shares.some((s) => s.name === name)) || !path.startsWith('/') || path.includes('..')) { msg(c, '共享名或路径无效', 'warn'); return null; }
-      return { u: API.st, to: LTO, ok: `共享「${name}」已保存`, b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: gC.checked, browseable: bC.checked, users: tr(uI.value) } };
+      const pw = tr(pwI.value);
+      if (pw && /[\x00\r\n]/.test(pw)) { msg(c, '密码不能包含换行或空字符', 'warn'); return null; }
+      return { u: API.st, to: LTO, ok: `共享「${name}」已保存`, b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: gC.checked, browseable: bC.checked, users: tr(uI.value), password: pw } };
     }, rel);
     modal(c, ed ? `编辑共享 — ${ex.name}` : '添加 SMB 共享', st(
       pills(mntL.map(([mp, fs]) => [`${mp} (${fs})`, mp]), (mp) => { pI.value = mp; if (!ed && !tr(nI.value)) nI.value = mp.split('/').filter(Boolean).pop() || 'share'; }),
-      gr(fi('共享名', nI), fi('路径', pI), fi('允许用户', uI)), sw('只读', '禁止写入', roC), sw('访客免密', '关闭需凭据', gC), sw('网络可见', '网上邻居展示', bC)
+      gr(fi('共享名', nI), fi('路径', pI), fi('允许用户（多个用逗号分隔）', uI), fi('SMB 密码', pwI)), sw('只读', '禁止写入', roC), sw('访客免密', '关闭需凭据', gC), sw('网络可见', '网上邻居展示', bC)
     ), mf(c, sv));
   }
 
@@ -705,6 +707,135 @@ async function renderStorage(c, rel, vs) {
 // ============================================================================
 // 7. Network Tools & Web Terminal (ttyd)
 // ============================================================================
+async function renderSocat(c, paint) {
+  const dis = { disabled: isRep(c) };
+  const [sRes] = await getAll(c, API.sc);
+  if (!sRes) return errC('端口转发 (socat)', '无法读取转发配置', paint);
+  const d = sRes[1] || {};
+  const sc = d.socat || {}, rules = arr(d.forwards || []);
+  const installed = sc.installed !== false, running = asB(sc.running);
+
+  const isAdv = (r) => lo(r?.mode) === 'advanced';
+  const addrSummary = (r) => isAdv(r) ? tr(r.spec) : `${r.port || '?'} → ${r.target || '?'}`;
+  const specKV = (...rows) => el('dl', 'kv-list', ...rows.flatMap(([k, v]) => [h('dt', { class: 'mono' }, k), h('dd', null, v)]));
+  const EXAMPLES = [
+    ['IPv6→IPv4 RDP', 'TCP6-LISTEN:23389,fork,reuseaddr,ipv6only=1 TCP4:192.168.0.251:3389'],
+    ['双栈监听→内网', 'TCP-LISTEN:8080,fork,reuseaddr TCP4:192.168.0.80:80'],
+    ['限制来源网段', 'TCP6-LISTEN:23389,fork,reuseaddr,ipv6only=1,range=2409:8a1e::/64 TCP4:192.168.0.251:3389'],
+  ];
+
+  function openRule(ex = null) {
+    if (!gW(c)) return;
+    const ed = Boolean(ex);
+    let mode = ex ? (isAdv(ex) ? 'advanced' : 'simple') : 'simple';
+
+    const idI = inp(ex?.id || '', 'rdp251', { ...dis, ...(ed ? { disabled: true } : {}) });
+    const pI = inp(ex?.port || '', '23389', { type: 'number', min: '1', max: '65535', ...dis });
+    const tI = inp(ex?.target || '', '192.168.0.251:3389', { ...dis, placeholder: 'IPv4:端口' });
+    const taI = h('textarea', { class: 'input mono', rows: '4', spellcheck: 'false', placeholder: 'TCP6-LISTEN:23389,fork,reuseaddr,ipv6only=1 TCP4:192.168.0.251:3389', ...dis });
+    taI.value = ex?.spec || '';
+    const enC = chk(ex ? asB(ex.enabled, true) : true, dis);
+
+    const modeT = tabs([{ id: 'simple', label: '简易模式' }, { id: 'advanced', label: '进阶模式' }], mode, (id) => { mode = id; repaint(); });
+    const bodyH = h('div');
+
+    function specHelp() {
+      return det('参数说明与示例（展开查看）', st(
+        al('info', '基本格式', '两个地址用空格分隔：左边是监听端，右边是目标端；每个地址后可用逗号附加多个选项。不要写 socat 命令本身。'),
+        mt('监听端（地址 1）常用写法'),
+        specKV(
+          ['TCP6-LISTEN:端口', 'IPv6 TCP 监听（推荐）'],
+          ['TCP-LISTEN:端口', 'IPv4 + IPv6 双栈 TCP 监听'],
+          ['UDP6-LISTEN:端口', 'IPv6 UDP 监听'],
+          ['UDP-LISTEN:端口', '双栈 UDP 监听'],
+        ),
+        mt('目标端（地址 2）常用写法'),
+        specKV(
+          ['TCP4:IP:端口', '转发到内网 IPv4 主机（推荐）'],
+          ['TCP:主机:端口', '按域名/地址自动解析'],
+          ['UDP4:IP:端口', '转发到内网 IPv4 的 UDP 服务'],
+        ),
+        mt('常用附加选项（逗号追加在地址后）'),
+        specKV(
+          ['fork', '每连接派生进程，支持并发，务必开启'],
+          ['reuseaddr', '端口快速复用，重启不报地址占用'],
+          ['ipv6only=1', '仅监听 IPv6，避免与 IPv4 抢同端口'],
+          ['bind=地址', '绑定指定的监听地址'],
+          ['range=IP/掩码', '限制允许接入的客户端来源'],
+          ['connect-timeout=N', '连接目标的超时秒数'],
+          ['retry=N', '目标不可达时的重试次数'],
+        ),
+        mt('进阶示例（点击填入上方输入框）'),
+        pills(EXAMPLES, (v) => { taI.value = v; }, dis),
+      ));
+    }
+
+    function repaint() {
+      clearEl(bodyH);
+      if (mode === 'advanced') {
+        bodyH.appendChild(st(
+          fi('完整 socat 参数', taI, '格式：<地址1> <地址2>，中间空格分隔；不含 socat 命令本身'),
+          specHelp(),
+        ));
+      } else {
+        bodyH.appendChild(gr(fi('监听端口', pI), fi('目标 IPv4:端口', tI)));
+      }
+    }
+    repaint();
+
+    const sv = mSave(c, ed ? '保存规则' : '添加规则', () => {
+      const id = tr(idI.value);
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) { msg(c, '规则名仅允许字母数字、下划线、连字符', 'warn'); return null; }
+      const b = { action: ed ? 'edit' : 'add', id, mode, enabled: enC.checked };
+      if (mode === 'simple') {
+        const port = tr(pI.value), target = tr(tI.value);
+        if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) { msg(c, '监听端口须为 1-65535', 'warn'); return null; }
+        if (!/^(\d{1,3}\.){3}\d{1,3}:\d+$/.test(target)) { msg(c, '目标格式应为 IPv4:端口', 'warn'); return null; }
+        if (rules.some(r => r.id !== ex?.id && String(r.port) === port)) { msg(c, '监听端口重复', 'warn'); return null; }
+        b.port = port; b.target = target;
+      } else {
+        const spec = tr(taI.value), parts = spec.split(/\s+/).filter(Boolean);
+        if (!spec || spec.length > 512) { msg(c, '参数不能为空且不超过 512 字符', 'warn'); return null; }
+        if (!/^[A-Za-z0-9.,:=/\-\[\]]+$/.test(spec)) { msg(c, '参数含不支持的字符（仅允许地址与选项）', 'warn'); return null; }
+        if (parts.length !== 2) { msg(c, '需填写两个地址（监听端 + 目标端），用空格分隔', 'warn'); return null; }
+        if (!/^(TCP6?|UDP6?)-(LISTEN|RECVFROM):/i.test(parts[0])) { msg(c, '监听端须为 TCP6-LISTEN / TCP-LISTEN / UDP6-LISTEN 等', 'warn'); return null; }
+        if (!/^(TCP4?|UDP4?):/i.test(parts[1])) { msg(c, '目标端须为 TCP4: / TCP: / UDP4: / UDP: 地址', 'warn'); return null; }
+        b.spec = spec;
+      }
+      return { u: API.sc, to: LTO, ok: `转发规则「${id}」已保存`, b };
+    }, paint);
+    modal(c, ed ? `编辑转发 — ${ex.id}` : '添加端口转发规则', st(
+      al('info', 'IPv6 端口转发（socat）', '简易模式满足常见 IPv6→IPv4 转发；进阶模式直接编辑完整参数，支持 UDP、双栈、来源限制等复杂场景。'),
+      fi('规则名', idI, '仅字母数字/下划线/连字符，创建后不可修改'),
+      modeT,
+      bodyH,
+      sw('启用此规则', '关闭后不监听该端口', enC)
+    ), mf(c, sv));
+  }
+
+  return st(
+    card('socat 端口转发', bg(running ? 'ok' : 'muted', running ? '运行中' : '未运行'),
+      aBtn(c, '重启服务', busy(c, () => post(c, API.sc, { action: 'restart' }, { ok: 'socat 已重启', to: LTO, rel: paint }))),
+      st(
+        !installed ? al('warn', '未安装 socat', '请在软件商店安装 socat 后刷新本页。') : null,
+        al('info', '使用说明', '监听地址为 ::（所有 IPv6 地址）。请在「安全与代理 → 防火墙」放行对应 TCP/UDP 端口，并用带 AAAA 记录的域名访问。'),
+        tbl([
+          ['id', '规则名', 1],
+          ['mode', '模式', (r) => bg(isAdv(r) ? 'info' : 'muted', isAdv(r) ? '进阶' : '简易')],
+          ['addr', '监听 → 目标', (r) => mn(addrSummary(r))],
+          ['enabled', '状态', (r) => onBg(asB(r.enabled), '启用', '停用')],
+          ['_ops', '操作', 2, (r) => re(
+            aBtn(c, '编辑', () => openRule(r)),
+            aBtn(c, asB(r.enabled) ? '停用' : '启用', () => post(c, API.sc, { action: 'toggle', id: r.id, enabled: !asB(r.enabled) }, { ok: '状态已更新', to: LTO, rel: paint })),
+            delB(c, r.id, API.sc, { action: 'del', id: r.id }, paint, { to: LTO })
+          )],
+        ], rules, '尚未配置转发规则')
+      )
+    ),
+    re(aBtn(c, '+ 添加转发规则', () => openRule(null), { cls: PRI }))
+  );
+}
+
 async function renderTools(c, rel) {
   const [[tOk, info], [iOk, ifV], [dOk, dV]] = await getAll(c, API.tl, API.ifs, API.dhcp);
   if (!tOk) return errC('网络工具箱', info, rel);
@@ -820,7 +951,7 @@ export async function renderView(c, sub) {
     const g = ++pG;
     try {
       const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint) : act === 'lan' ? await renderLan(c, paint, vs)
-        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
+        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint) : act === 'storage' ? await renderStorage(c, paint, vs) : act === 'socat' ? await renderSocat(c, paint) : await renderTools(c, paint);
       if (g === pG) { clearEl(host); host.appendChild(n); }
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }
   }

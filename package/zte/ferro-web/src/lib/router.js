@@ -112,6 +112,7 @@ export const NAV_DOMAINS = [
       { id: 'dns', route: 'services/dns', title: 'DNS 设置' },
       { id: 'apps', route: 'services/apps', title: 'DDNS 与共享' },
       { id: 'storage', route: 'services/storage', title: 'USB 存储' },
+      { id: 'socat', route: 'services/socat', title: '端口转发 (socat)' },
       { id: 'tools', route: 'services/tools', title: '网络工具箱' },
       { id: 'terminal', route: 'services/terminal', title: '终端与文件' },
     ],
@@ -198,6 +199,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'services/access', title: '接入认证' },
     { route: 'services/ddns', title: 'DDNS 与 UPnP' },
     { route: 'services/storage', title: '存储与共享' },
+    { route: 'services/socat', title: '端口转发 (socat)' },
     { route: 'services/tools', title: '网络工具箱' },
   ],
   system: [
@@ -312,6 +314,7 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'services', domainTitle: '内网服务', route: 'services/access', title: '接入认证 (访客 Portal / PPPoE 服务器)', keywords: 'portal 访客 认证 门户 授权码 pppoe 拨号 服务器 账号' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/ddns', title: 'DDNS 动态域名与 UPnP 映射', keywords: 'ddns 动态域名 upnp natpmp 自动映射' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/storage', title: '存储与共享 (USB / SMB / 远程 CIFS)', keywords: '存储 共享 usb 磁盘 挂载 smb ksmbd samba cifs 文件' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/socat', title: 'IPv6 端口转发 (socat)', keywords: 'socat 端口转发 映射 ipv6 ipv4 rdp 远程桌面 转发' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/tools', title: '网络工具箱 (Ping / 路由追踪 / 终端)', keywords: 'ping traceroute nslookup 诊断 终端 ttyd' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/ota', title: '常规设置与固件在线升级 (OTA)', keywords: '常规 主机名 时区 固件 升级 ota 刷机' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/extensions', title: '软件商店与中文插件管理', keywords: '软件商店 软件包 插件 apk 安装 卸载 升级 tailscale zerotier frpc aria2' },
