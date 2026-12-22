@@ -27,6 +27,7 @@ endef
 
 define Package/zte-core/conffiles
 /etc/config/zte_ota
+/etc/config/socat
 endef
 
 define Package/zte-core/postinst
@@ -75,10 +76,12 @@ define Package/zte-core/install
 	printf '%s\n' "$(ZWRT_BUILD_ID)" > $(1)/etc/zwrt_build
 	$(INSTALL_BIN) ./files/etc/init.d/zte-ota-confirm $(1)/etc/init.d/zte-ota-confirm
 	$(INSTALL_BIN) ./files/etc/init.d/ferro-apid $(1)/etc/init.d/ferro-apid
+	$(INSTALL_BIN) ./files/etc/init.d/socat-fwd $(1)/etc/init.d/socat-fwd
 	if [ -f ./files/usr/share/zte-ota/keys/release-current.pub ]; then \
 		$(INSTALL_DATA) ./files/usr/share/zte-ota/keys/release-current.pub $(1)/usr/share/zte-ota/keys/; \
 	fi
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
+	$(INSTALL_CONF) ./files/etc/config/socat $(1)/etc/config/socat
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
 	$(INSTALL_BIN) ./files/etc/uci-defaults/96-ferro-apid $(1)/etc/uci-defaults/96-ferro-apid
 	$(INSTALL_BIN) ./files/etc/uci-defaults/98-zte-ota-mirror-migrate $(1)/etc/uci-defaults/98-zte-ota-mirror-migrate

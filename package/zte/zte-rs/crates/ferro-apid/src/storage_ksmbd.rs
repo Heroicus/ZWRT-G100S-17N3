@@ -1239,7 +1239,18 @@ fn render_storage_json(
         w.kv_bool("read_only", read_only);
         w.kv_bool("guest_ok", guest_ok);
         w.kv_bool("browseable", browseable);
-        w.kv_str("users", sec.get_option("users").unwrap_or(""));
+        let users_val = sec.get_option("users").unwrap_or("");
+        w.kv_str("users", users_val);
+        // Report account state without ever exposing the password hash/plaintext.
+        let db_raw = fs::read_to_string(resolve_path(sysroot, "/etc/ksmbd/ksmbdpwd.db")).unwrap_or_default();
+        let has_user = !users_val.is_empty()
+            && users_val
+                .split(',')
+                .map(|u| u.trim())
+                .filter(|u| !u.is_empty())
+                .all(|u| db_raw.lines().any(|l| l.split(':').next() == Some(u)));
+        w.kv_bool("has_user", has_user);
+        w.kv_bool("has_password", has_user);
         w.kv_str("comment", sec.get_option("comment").unwrap_or(""));
         w.end_obj();
     }
@@ -1595,6 +1606,19 @@ pub fn handle_services_storage_post(
                     request_id,
                 );
             }
+            let password = extract_json_string(&body, "password")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !password.is_empty()
+                && (password.len() < 4 || password.len() > 128 || has_control_chars(&password))
+            {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "password must be 4-128 chars without control characters",
+                    request_id,
+                );
+            }
 
             let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
@@ -1630,6 +1654,45 @@ pub fn handle_services_storage_post(
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
             }
 
+            // Materialize SMB users into ksmbd's credential DB when a password is supplied.
+            // The web UI previously only wrote the `users` ACL string into UCI and never
+            // created a real ksmbd account, so credential-based clients were always denied.
+            let mut users_created: Vec<String> = Vec::new();
+            let mut users_failed: Vec<String> = Vec::new();
+            if !password.is_empty() && !users.is_empty() {
+                let adduser_bin = resolve_path(sysroot, "/usr/sbin/ksmbd.adduser");
+                let adduser_bin = if adduser_bin.exists() {
+                    adduser_bin
+                } else {
+                    resolve_path(sysroot, "/usr/bin/ksmbd.adduser")
+                };
+                let mut seen = std::collections::HashSet::new();
+                for user in users.split(',').map(|u| u.trim()).filter(|u| !u.is_empty()) {
+                    // Reject anything that is not a plain unix account name.
+                    if user.len() > 32
+                        || user.starts_with('-')
+                        || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                        || !seen.insert(user.to_string())
+                    {
+                        users_failed.push(user.to_string());
+                        continue;
+                    }
+                    let result = if sysroot.is_none() {
+                        // -a adds or updates the account in /etc/ksmbd/ksmbdpwd.db.
+                        run_clean_status(
+                            adduser_bin.to_string_lossy().as_ref(),
+                            &["-a", "-p", &password, user],
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    match result {
+                        Ok(()) => users_created.push(user.to_string()),
+                        Err(_) => users_failed.push(user.to_string()),
+                    }
+                }
+            }
+
             let applied_live = if sysroot.is_none() {
                 if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
@@ -1642,6 +1705,13 @@ pub fn handle_services_storage_post(
                 false
             };
 
+            let msg = if !users_failed.is_empty() {
+                format!("共享目录「{name}」已保存，但以下用户写入失败：{}", users_failed.join(", "))
+            } else if !users_created.is_empty() {
+                format!("共享目录「{name}」已保存，SMB 用户已创建：{}", users_created.join(", "))
+            } else {
+                format!("共享目录「{name}」已保存")
+            };
             HttpResponse::json(
                 200,
                 render_storage_json(
@@ -1649,7 +1719,7 @@ pub fn handle_services_storage_post(
                     board,
                     Some("add_share"),
                     Some(applied_live),
-                    Some(&format!("共享目录「{name}」已保存")),
+                    Some(&msg),
                 ),
             )
         }

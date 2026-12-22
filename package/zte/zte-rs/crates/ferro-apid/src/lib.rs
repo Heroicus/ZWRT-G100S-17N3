@@ -31,6 +31,7 @@ pub mod server;
 pub mod setup_wizard;
 pub mod snapshot;
 pub mod sse;
+pub mod socat;
 pub mod storage_ksmbd;
 pub mod traffic_stats;
 pub mod wan_mode;
