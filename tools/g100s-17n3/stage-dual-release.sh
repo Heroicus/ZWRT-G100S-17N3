@@ -78,12 +78,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=G100SP-17N3-512M
-p=G100SP-17N3-256M
-n=G100SP-17N6-512M
+s=FerroOS-G100-17N3-4.3
+n=FerroOS-G100-17N6-4.3
 boards=()
 stage_image() {
-    local board=$1 image=$2-sysupgrade.bin
+    local board=$1 image=$2.bin
     grep -Fxq "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${board}=y" .config ||
         die "Missing device profile: $board"
     install -m 0644 "$target/ferroos-zte-zx279133-$board-squashfs-sysupgrade.bin" "$release/$image"
@@ -91,10 +90,9 @@ stage_image() {
     boards+=("$board")
 }
 stage_image zte_g100s-17n3 "$s"
-stage_image zte_g100p-17n3-256m "$p"
 stage_image zte_g100p-17n6 "$n"
-[[ $(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config) == ${#boards[@]} ]] ||
-    die "Unexpected device profile count"
+[[ $(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config) == 2 && ${#boards[@]} == 2 ]] ||
+    die "Unexpected device profile count (expected 2: zte_g100s-17n3 + zte_g100p-17n6)"
 
 # OpenWrt emits one shared manifest for this profile. Derive each board's
 # manifest from its actual squashfs, then require a matching build manifest.
@@ -115,7 +113,7 @@ expected_module = ["mt7996e", "zte_woe_en=1", "zte_mld5_direct=1", "zte_mld5_all
 manifests = [sorted(p.read_text().splitlines()) for p in target.glob("ferroos-zte-zx279133*.manifest")]
 for board in sys.argv[5:]:
     name = verify["RELEASE_STEMS"][board]
-    path = dest / (name + "-sysupgrade.bin")
+    path = dest / (name + ".bin")
     meta = json.loads((work / (board + ".json")).read_text())
     verify["check_metadata"](meta, board)
     with tarfile.open(path, "r:") as archive:
@@ -136,7 +134,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "4.2.2":
+    if read("etc/zwrt_version").strip() != "4.3":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -161,14 +159,13 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.2/packages.adb" not in defaults:
-        sys.exit(f"Missing v4.2.2 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.3/packages.adb" not in defaults:
+        sys.exit(f"Missing v4.3 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")
 PY
-G100_VARIANT=464m "$tools/build-rescue-itb.sh" "$release/$s-transit.itb"
-G100_VARIANT=256m "$tools/build-rescue-itb.sh" "$release/$p-transit.itb"
+G100_VARIANT=17n3 "$tools/build-rescue-itb.sh" "$release/$s-transit.itb"
 G100_VARIANT=17n6 "$tools/build-rescue-itb.sh" "$release/$n-transit.itb"
 
 export STAGING_DIR="$top/staging_dir"
@@ -310,9 +307,9 @@ grep -Eq "ldr[[:space:]]+x[0-9]+,[[:space:]]*\\[x0,[[:space:]]*#(${offset}|0x${o
 
 (
     cd "$release"
-    sha256sum "$s"* g100s-migrate-464m.sh > SHA256SUMS-464m.txt
-    sha256sum "$p"* g100p-migrate-256m.sh > SHA256SUMS-256m.txt
-    sha256sum "$n"* g100p-17n6-migrate.sh g100p_17n6_migrate.py > SHA256SUMS-17n6.txt
+    sha256sum "$s".bin "$s"-transit.itb "$s".manifest g100s-migrate-464m.sh > SHA256SUMS-464m.txt
+    sha256sum "$s".bin "$s"-transit.itb "$s".manifest g100p-migrate-256m.sh > SHA256SUMS-256m.txt
+    sha256sum "$n".bin "$n"-transit.itb "$n".manifest g100p-17n6-migrate.sh g100p_17n6_migrate.py > SHA256SUMS-17n6.txt
     sha256sum mtd_{erase,write}_strict g100s_mk_env.py tftp_recv.py \
         verify-dual-images.py ota_signing.py gen-ota-manifest.py > SHA256SUMS.tools.txt
 )
@@ -335,4 +332,4 @@ python3 -B "$tools/verify-dual-images.py" "$release" --kmods "$feed" --apk "$apk
 "$release/g100s-migrate-464m.sh" --check --dir "$release"
 "$release/g100p-migrate-256m.sh" --check --dir "$release"
 "$release/g100p-17n6-migrate.sh" --check --dir "$release"
-echo "Verified three-board release: $out"
+echo "Verified unified two-profile release: $out"

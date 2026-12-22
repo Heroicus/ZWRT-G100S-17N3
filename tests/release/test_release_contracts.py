@@ -18,23 +18,27 @@ VERIFY = runpy.run_path(str(TOOLS / 'verify-dual-images.py'))
 
 class Contract(unittest.TestCase):
     def test_three_board_release_contract(self):
-        expected = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n3-256m': '1.0', 'zte,g100p-17n6': '2.0'}
-        self.assertEqual(VERIFY['ota_signing']()['LAYOUTS'], expected)
-        self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected)
+        expected_ota = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n3-256m': '1.0', 'zte,g100p-17n6': '2.0'}
+        expected_compiled = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n6': '2.0'}
+        ota = VERIFY['ota_signing']()
+        self.assertEqual(ota['LAYOUTS'], expected_ota)
+        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '4.3')
+        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '4.3.0'), 'FerroOS-G100-17N3-4.3')
+        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '4.3.0'), 'FerroOS-G100-17N3-4.3.bin')
+        self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '4.3.1'), 'FerroOS-G100-17N6-4.3.1')
+        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '4.3.0'), 'FerroOS-G100-17N3-4.3-256M-ota-bridge.bin')
+        self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected_compiled)
         self.assertEqual(VERIFY['RELEASE_STEMS'], {
-            'zte_g100s-17n3': 'G100SP-17N3-512M',
-            'zte_g100p-17n3-256m': 'G100SP-17N3-256M',
-            'zte_g100p-17n6': 'G100SP-17N6-512M',
+            'zte_g100s-17n3': 'FerroOS-G100-17N3-4.3',
+            'zte_g100p-17n3-256m': 'FerroOS-G100-17N3-4.3-256M-ota-bridge',
+            'zte_g100p-17n6': 'FerroOS-G100-17N6-4.3',
         })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()
         rescue = (TOOLS / 'build-rescue-itb.sh').read_text()
-        workflow = (ROOT / '.github/workflows/build-istoreos-g100s.yml').read_text()
-        self.assertIn('=y$\' .config)" -eq 3', workflow)
-        for board, compat in expected.items():
+        for board, compat in expected_compiled.items():
             device = board.replace(',', '_')
             with self.subTest(board=board):
-                self.assertIn('TARGET_DEVICE_zte_zx279133_DEVICE_' + device, workflow)
                 self.assertIn(device, stage)
                 self.assertIn(VERIFY['RELEASE_STEMS'][device], stage)
                 self.assertIn('zx279133-' + board.replace(',', '-') + '-migrate.dtb', rescue)
@@ -44,9 +48,9 @@ class Contract(unittest.TestCase):
                     self.assertIn('DEVICE_COMPAT_VERSION := ' + compat, profile)
                     self.assertIn('KERNEL_SIZE := 15360k', profile)
                     self.assertIn('SUPPORTED_DEVICES += ' + board, profile)
-                    for foreign in expected.keys() - {board}:
+                    for foreign in expected_ota.keys() - {board}:
                         self.assertNotIn(foreign, profile)
-        for marker in ('G100_VARIANT=17n6', 'SHA256SUMS-17n6.txt', 'g100p_17n6_migrate.py',
+        for marker in ('G100_VARIANT=17n3', 'G100_VARIANT=17n6', 'SHA256SUMS-17n6.txt', 'g100p_17n6_migrate.py',
                        'g100p-17n6-migrate.sh" --check --dir'):
             self.assertIn(marker, stage)
 

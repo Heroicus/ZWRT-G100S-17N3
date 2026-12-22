@@ -96,7 +96,7 @@ jobs:
           cargo test -p zte-core-bin --locked --no-default-features --features production
           cargo test -p zte-core-bin --locked --all-features
 
-      - name: Configure all three boards in a single kernel build
+      - name: Configure both compiled profiles in a single kernel build
         run: |
           set -euo pipefail
           ./scripts/feeds update -a
@@ -118,12 +118,11 @@ jobs:
                         PACKAGE_kmod-npu-tun PACKAGE_kmod-mt7996e PACKAGE_wpad-openssl PACKAGE_usteer \
                         PACKAGE_zte-miniolt PACKAGE_luci-app-zte-roam \
                         TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3 \
-                        TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n3-256m \
                         TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100p-17n6; do
             grep -Fxq "CONFIG_$option=y" .config || { echo "::error::Missing CONFIG_$option"; exit 1; }
           done
           grep -Fxq "CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=\"$go_root\"" .config
-          test "$(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config)" -eq 3
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config)" -eq 2
           if grep -Eq '^CONFIG_(ALL_KMODS|BUILDBOT|TARGET_ALL_PROFILES|TARGET_PER_DEVICE_ROOTFS|PACKAGE_kmod-tun)=[ym]$' .config; then
             echo "::error::Incompatible release configuration"
             exit 1

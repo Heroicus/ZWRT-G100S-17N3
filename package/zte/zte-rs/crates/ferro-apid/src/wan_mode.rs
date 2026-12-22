@@ -642,6 +642,7 @@ fn apply_switch_to_bridge(
     bridge_dev.set_option("type", "bridge");
     bridge_dev.set_option("igmp_snooping", "0");
     bridge_dev.set_option("stp", "0");
+    let is_bare_pon = upstream_port == "pon";
     bridge_dev.set_list("ports", &[upstream_port, bridge_port.to_string()]);
     doc.sections.push(bridge_dev);
 
@@ -651,6 +652,9 @@ fn apply_switch_to_bridge(
     bridge_iface.set_option("auto", "1");
     bridge_iface.set_option("ferro_bridge_port", bridge_port);
     bridge_iface.set_option("ferro_bridge_vlan_mode", bridge_vlan_mode);
+    if is_bare_pon {
+        bridge_iface.set_option("l2br_untagged", "1");
+    }
     doc.sections.push(bridge_iface);
 
     Ok(())
@@ -922,18 +926,24 @@ pub fn handle_wan_mode_post(
         return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
     }
 
+    let new_state = inspect_wan_mode(&doc);
     let (applied_live, npu_flush) = if sysroot.is_none() {
         if let Err(e) = run_uci_commit_network() {
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        }
+        if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
+            let _ = crate::live_hw::enable_l2br_untagged_params(None);
         }
         let fl = flush_wan_npu_flows_live(board);
         schedule_live_network_reload();
         (true, fl)
     } else {
+        if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
+            let _ = crate::live_hw::enable_l2br_untagged_params(sysroot);
+        }
         (false, "skipped_sysroot".to_string())
     };
 
-    let new_state = inspect_wan_mode(&doc);
     let msg = if new_state.mode == "bridge" {
         format!(
             "已切换至光猫桥接模式（{} ↔ {}），原拨号配置已完整保留",

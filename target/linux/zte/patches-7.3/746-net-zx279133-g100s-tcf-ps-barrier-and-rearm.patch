@@ -65,7 +65,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		return ret;
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -7191,6 +7191,12 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7315,6 +7315,12 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
  		if (!eth->is_zx279132) {
  			u32 woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
  
@@ -78,7 +78,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			r41 = (0x300U << 22) | (woe_qid_133 << 13);
  		}
  	}
-@@ -7203,8 +7209,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7327,8 +7333,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
  		node[0] = r41;
  	}
  
@@ -109,7 +109,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  /*
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -487,7 +487,8 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
+@@ -488,7 +488,8 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
  			for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
  				if (!READ_ONCE(eth->wifi_slots[i].mld5_draining))
  					continue;
@@ -1626,7 +1626,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #include "zx279133-usb.h"
  #include "zx279133-qos.h"
  
-@@ -1428,6 +1430,8 @@ struct zx279133_eth {
+@@ -1441,6 +1443,8 @@ struct zx279133_eth {
  	u64 tx_sw_csum_packets;
  	atomic64_t rx_irq_count;
  	atomic64_t idm_local_irq_count;
@@ -1635,7 +1635,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	struct zx279133_rx_stats rx_stats[2];
  	atomic64_t rx_refill_retry_work_runs;
  	u16 rx_refill_deficit;
-@@ -1568,10 +1572,11 @@ struct zx279133_eth {
+@@ -1581,10 +1585,11 @@ struct zx279133_eth {
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;
@@ -1648,7 +1648,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	spinlock_t wifi_reorder_lock;
  	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	DECLARE_BITMAP(wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
-@@ -1608,6 +1613,7 @@ struct zx279133_eth {
+@@ -1621,6 +1626,7 @@ struct zx279133_eth {
  	struct delayed_work wifi_sta_work;
  #ifdef CONFIG_DEBUG_FS
  	struct dentry *wifi_debugfs;
@@ -1656,7 +1656,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #endif
  	int irqs[ZX279133_NUM_IRQS];
  };
-@@ -1942,6 +1948,8 @@ irqreturn_t zx279133_idm_wifi_irq(int irq, void *data);
+@@ -1956,6 +1962,8 @@ irqreturn_t zx279133_idm_wifi_irq(int irq, void *data);
  irqreturn_t zx279133_idm_rls_irq(int irq, void *data);
  bool zx279133_idm_rls_wanted(const struct zx279133_eth *eth);
  void zx279133_idm_sync_rls_irq(struct zx279133_eth *eth);

@@ -51,6 +51,7 @@
 	reserved-memory {
 		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
 		secmon_reserved: buffer@9ff70000 {
+			compatible = "zte,zx279133-secmon";
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
 		};
@@ -583,6 +584,7 @@ fttr_i2c: &i2c1 {
 
 		partitions {
 			compatible = "fixed-partitions";
+			zte,auto-expand-ubi;
 			#address-cells = <1>;
 			#size-cells = <1>;
 
@@ -638,6 +640,72 @@ fttr_i2c: &i2c1 {
 				reg = <0x02c00000 0x1d000000>;
 			};
 		};
+
+#if !defined(G100_FLASH_256M) && !defined(G100_IS_17N6)
+		/*
+		 * 256 MiB U-Boot base layout (mtd0..mtd8) for unified 17N3 image.
+		 * Selected automatically on 256 MiB SPI-NAND or when a 256M-UBoot
+		 * 17N3 board has been upgraded to 512 MiB+ flash (FIT @ 0x1700000).
+		 */
+		partitions-256m {
+			compatible = "fixed-partitions";
+			zte,auto-expand-ubi;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00280000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "u-boot-env";
+				reg = <0x00280000 0x00080000>;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			g100s_ubi_part_256m: partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d500000>;
+			};
+		};
+#endif /* !G100_FLASH_256M && !G100_IS_17N6 */
 	};
 };
 #endif /* G100_FLASH_256M */

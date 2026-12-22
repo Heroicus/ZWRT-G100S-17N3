@@ -1,16 +1,16 @@
-# FerroOS v4.2.2（铁核）· 中兴 G100 系列社区固件
+# FerroOS v4.3（铁核）· 中兴 G100 系列社区固件
 
-[![Release v4.2.2](https://img.shields.io/badge/release-v4.2.2-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
+[![Release v4.3](https://img.shields.io/badge/release-v4.3-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
 
 > [!IMPORTANT]
 > **独立非商业声明**：FerroOS（铁核）是完全免费、开源的独立第三方社区固件项目，与中兴通讯股份有限公司（ZTE）、中兴微电子（Sanechips）及任何电信运营商均无任何隶属、授权或合作关系。本项目仅供个人学习研究与自有设备自用，**严禁任何形式的商业预刷、打包售卖、收费下载或有偿代刷**；由此引发的一切法律责任与售后风险均由行为人自行承担。
 
 **FerroOS（铁核）** 是面向中兴 ZX279133 平台 G100 系列光猫的纯 Rust 驱动 Wi-Fi 7 & FTTR 全光路由社区固件（前身为 ZWRT G100 系列）。自 **`v4.0`** 起彻底告别 LuCI / iStoreOS / Lua，由纯 Rust 后台 **`ferro-apid`** 直接托管 Web 界面与原生硬件遥测，统一管理光纤接入、ZFP V4.0 硬件转发、Wi-Fi 7 MLO/MRU/WOE、下联 FTTR 光口、交互式 Mesh 拓扑、全局代理（硬件 IPsec / Mihomo 订阅）、爱快风格流控认证与 DDNSTO。
 
-> **发布状态：`v4.2.2` 正式版** · OTA 稳定频道序号 `422` · 内核 **`Linux 7.3.10 r28`**（**全系三板解锁开源下联 FTTR——正式补齐 `G100P-17N6` 下行 `UX3326S` / `fttr0` / `mini-olt` 完整链路**；全面解决 Issue #36 实机复测反馈的 8 项无线与 Mesh 问题：修复主 Wi-Fi 卡片绑定停用段、消除 EasyMesh 节点瞬时顶替主路由抖动、统一 MLO/802.11r 与分频 RSSI 门限口径、修复以太网回程误标 FTTR、新增 2.4G/5G 分频 Mesh 同步与 Smart Connect、升级 `zmesh r8` 降级正常 WSC 握手日志）。
+> **发布状态：`v4.3` 正式版** · OTA 稳定频道序号 `430` · 内核 **`Linux 7.3.10 r28`**（**正式统一为 `17N3` / `17N6` 双固件——内核与用户态全动态识别 `256M / 512M / 1G / 2G+` SPI-NAND 闪存与 `512M / 1G / 2G / 4G+` 扩容内存（无上限硬编码）**；桥接模式自动启用 NPU 无标签 L2 硬解（`l2br_epon_untagged` / `l2br_gpon_untagged`）并修复桥接态硬件加速回执与体检诊断；全量合入上游 `SQM-NPU v6.1`、PON OMCI 远端重启（#427）与 FTTR 热插拔/SDT 修复（#422/#424）；深度加固 Issue #36 Wi-Fi/Mesh/MLO 与 ZMesh 凭据安全）。
 > **技术交流 QQ 群：`828206147`**（仅限固件技术探讨、使用反馈与排障交流，谢绝商业广告与预刷倒卖）。禾扬 256M（`01,25`）仍仅开放内存识别与只读备份。
 
-**[下载 v4.2.2][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
+**[下载 v4.3][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
 
 ---
 
@@ -18,33 +18,34 @@
 
 1. **后台地址与默认密码（别再输 `password` 或点 `/cgi-bin/luci`！）**：
    - **Web 入口**：直接访问 **`http://<管理IP>/`**（自动跳转 `/ferro/`，旧版 `/cgi-bin/luci` 书签在 4.0 已移除，遇缓存异常请 `Ctrl+F5`）。
-   - **全新刷机默认 IP**：`G100S/P-17N3 512M` 为 **`192.168.100.1`**；`G100P-17N3 256M` 与 `G100P-17N6` 为 **`192.168.1.1`**（保留配置升级沿用你原设定的 LAN IP）。
+   - **全新刷机默认 IP**：`G100S/P-17N3` 为 **`192.168.100.1`**；`G100P-17N6` 为 **`192.168.1.1`**（保留配置升级沿用你原设定的 LAN IP）。
    - **默认密码**：全新刷机 / 恢复出厂后 **`root` 为空密码**，登录页留空直接登录，进后台自动弹窗设密码；保留配置升级沿用原系统 `root` 密码。
-2. **4.2.x 与 3.3.1 怎么选？**
-   - **`v4.2.2`（推荐主力版）**：纯 Rust 零 LuCI + **`Linux 7.3.10 r28`** + `zmesh r8` + 软件内核隧道流表卸载 + **全系三板（含 `G100P-17N6`）完整开源下联 FTTR 光口** + **交互式 Mesh 多级 SVG 拓扑与 2.4G/5G 分频同步** + **全局代理（硬件 IPsec 专线 / Mihomo 一键安装与 Clash 订阅导入）** + 全系三板 2.5G SFP / LAN1 光电复用网页切换 + 爱快风格流控/Portal/PPPoE 认证/审计 + 全中文分类软件中心与 Web 一键在线 OTA；
+2. **4.3 与 3.3.1 怎么选？**
+   - **`v4.3`（推荐主力版）**：纯 Rust 零 LuCI + **`Linux 7.3.10 r28`** + **17N3/17N6 双统一固件动态识别任意闪存（256M~2G+）与扩容内存（512M~4G+）** + **桥接模式自动 NPU 无标签 L2 硬解** + **SQM-NPU v6.1** + `zmesh r8` + 全系开源下联 FTTR 光口 + 交互式 Mesh 多级 SVG 拓扑与 2.4G/5G 分频同步 + 全局代理（硬件 IPsec 专线 / Mihomo 一键安装与 Clash 订阅导入） + 2.5G SFP / LAN1 光电复用网页切换 + 爱快风格流控/认证/审计 + 全中文软件中心与 Web 一键在线 OTA；
    - **[`v3.3.1`][v331]（LuCI / iStoreOS 传统版）**：若你强依赖 `luci-app-passwall`、`luci-app-daed` 等带 LuCI 网页界面的第三方插件，可继续使用保留在 Release 中的 `v3.3.1`（含完整 LuCI + eBPF/BTF 内核支持）。
 3. **遇到登录、光口拨号（`O2/O3/EPON_WAIT_LINK`）、获取不到 IP、装插件等问题**：请先查阅 **[常见问题与排障速查手册](docs/FAQ_TROUBLESHOOTING_ZH.md)**。
 
 ---
 
-## 选择固件
+## 选择固件（v4.3 起仅 2 个正式固件）
 
-**先分 17N3 / 17N6，再用 `cat /proc/mtd` 看闪存。** 原厂看 `whole flash`：`20000000` 为 512M，`10000000` 为 256M；已迁移看 `ubi`：`1d000000` 选 512M，`0d500000` 选 256M。原厂双系统、有 `rescue` 分区或布局不符的设备不要直接升级。
+**只需区分 `17N3` 还是 `17N6`，不再区分 256M / 512M / 1G / 2G 闪存或 512M / 1G / 2G / 4G 扩容内存！** 内核在启动时自动识别 SPI-NAND 闪存实际容量与擦除块大小（`128K / 256K / 512K` PEB），自动按硬件布局扩展 `ubi` 分区；同时动态识别物理内存容量并在 DRAM 顶端安全预留 EL3 `secmon` 窗口，自动缩放 `conntrack` 与 `zram`。原厂双系统或带有 `rescue` 分区的设备仍需先走首次迁移。
 
-**256M 还要核对闪存型号**：Winbond W25N02GV（`ef,aa,22`）继续使用下表流程。禾扬 HYF2GQ4UTACAE（`01,25,01,25`）仅限[只读备份和临时内存启动](docs/G100P_256M_PORT_ZH.md)，请勿写入过渡包、启动环境或正式固件。
+**256M 还要核对闪存型号**：Winbond W25N02GV（`ef,aa,22`）可直接刷入统一 `17N3` 固件。禾扬 HYF2GQ4UTACAE（`01,25,01,25`）仍受内核只读保护，仅限[只读备份和临时内存启动](docs/G100P_256M_PORT_ZH.md)，请勿写入过渡包、启动环境或正式固件。
 
-### 适用机型与布局
+### 正式固件（日常升级 / 刷机只看下表 2 个 `.bin`）
 
-| 版本 | 适用机型与布局 | 同布局升级 | 首次迁移 |
+| 正式固件 | 适用机型与动态硬件支持 | 日常升级 / 刷机 | 首次从原厂迁移（老用户勿下） |
 | --- | --- | --- | --- |
-| **G100S/P-17N3 512M 版本**<br>`zte,g100s-17n3` | G100S-17N3 及 512M 版 G100P-17N3<br>464M 可用单区 · compat 2.0 · 默认 IP `192.168.100.1` | [G100SP-17N3-512M-sysupgrade.bin][n3-512-bin] | [RAM 过渡包][n3-512-ram] · [指南](docs/INSTALL_GUIDE_ZH.md) |
-| **G100S/P-17N3 256M 版本**<br>`zte,g100p-17n3-256m` | 256M 闪存版 G100P-17N3<br>213M 可用单区 · compat 1.0 · 默认 IP `192.168.1.1` | [G100SP-17N3-256M-sysupgrade.bin][n3-256-bin] | [RAM 过渡包][n3-256-ram] · [指南](docs/G100P_256M_PORT_ZH.md) |
-| **G100S/P-17N6 512M 版本**<br>`zte,g100p-17n6` | G100P-17N6，`vid=11`，512M 闪存 / 464M 可用单区，compat 2.0，默认 IP `192.168.1.1`。GN28L96 支持 `xgpon` / `xgspon` / `10gepon_sym`。 | [G100SP-17N6-512M-sysupgrade.bin][n6-bin] | [RAM 过渡包][n6-ram] · [指南](docs/INSTALL_GUIDE_ZH.md#n6-transit) |
+| **FerroOS-G100-17N3-4.3.bin**<br>`zte,g100s-17n3` | **G100S-17N3 / G100P-17N3（256M / 512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>默认 IP `192.168.100.1` | [FerroOS-G100-17N3-4.3.bin][n3-bin] | [17N3 RAM 过渡包（仅首次迁移/救砖）][n3-ram] · [512M 指南](docs/INSTALL_GUIDE_ZH.md) · [256M 指南](docs/G100P_256M_PORT_ZH.md) |
+| **FerroOS-G100-17N6-4.3.bin**<br>`zte,g100p-17n6` | **G100P-17N6 / G100S-17N6（512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>`vid=11/13`，GN28L96 支持 `xgpon`/`xgspon`/`10gepon_sym`，默认 IP `192.168.1.1` | [FerroOS-G100-17N6-4.3.bin][n6-bin] | [17N6 RAM 过渡包（仅首次迁移/救砖）][n6-ram] · [17N6 指南](docs/INSTALL_GUIDE_ZH.md#n6-transit) |
+
+> **旧版 256M 设备升级提示**：已在 `v4.0.7–v4.2.2`（`zte,g100p-17n3-256m`）的 256M 设备在网页端直接点「一键在线升级」即可，OTA 清单会自动拉取一次性桥接过渡包 `FerroOS-G100-17N3-4.3-256M-ota-bridge.bin`（内核与根文件系统与 `FerroOS-G100-17N3-4.3.bin` 逐字节一致），重启后自动切入统一 `17N3` 架构；从 `v4.4` 起将彻底只保留 2 个 `.bin` 文件。
 
 ### 刷机与硬件红线
 
 - **17N6 与 17N3 即使闪存容量相同也绝对不能互刷**；
-- **过渡包 `*-transit.itb` 仅用于启动内存系统，严禁上传到日常网页升级页面**，日常升级请用同板型 `*-sysupgrade.bin` 或直接在线 OTA；
+- **`*-transit.itb` 仅用于从原厂系统首次迁移或救砖时引导内存系统，老用户日常升级切勿下载，严禁上传到网页升级页面**；日常升级请直接在线 OTA 或上传对应机型的 `FerroOS-G100-17N3-4.3.bin` / `FerroOS-G100-17N6-4.3.bin`；
 - 同一 ZX279133 主控不代表分区、网口和光模块相同，切勿将上表固件刷入其他型号光猫；
 - 本固件专注于光路由 / Wi-Fi 7 / 硬件转发与下联光口，**不支持也不计划适配模拟电话口（FXS / VoIP / RJ11）**。
 
@@ -52,7 +53,21 @@
 
 ## v4.x 系列更新日志
 
-### v4.2.2（当前最新 · `seq=422`）
+### v4.3（当前最新 · `seq=430`）
+- **统一双固件 + 动态闪存 / 内存无上限自动识别**：
+  - 全系收敛为 **`FerroOS-G100-17N3-4.3.bin`** 与 **`FerroOS-G100-17N6-4.3.bin`** 两款固件（移除冗余 `-sysupgrade` 后缀与 256M/512M 独立构建）；
+  - **动态 SPI-NAND 闪存扩展**（`192` 补丁）：内核探针自动识别 `256 MiB / 512 MiB / 1 GiB / 2 GiB+` 闪存及 `128K / 256K / 512K` PEB，坏块跳过扫描 FIT 魔数自动区分 256M/512M U-Boot 基址，按 64 位公式动态扩展 `ubi` 容量并保留末尾只读 `reserved` 与禾扬 `HYF2GQ4UTACAE`（`01:25:01:25`）只读保护；
+  - **动态 DDR 内存与 EL3 `secmon` 保护**（`211` 补丁）：适配 Linux `7.3.10` `reserved_mem_ops.node_fixup`，在 `paging_init()` 前动态识别 `512 MiB / 1 GiB / 2 GiB / 4 GiB+` 物理内存并精准 `nomap+reserve` 顶端 576 KiB EL3 安全监控窗口；用户态按实际 `MemTotal` 动态缩放 `nf_conntrack_max`、`zram` 与 OTA 内存护栏。
+- **光猫桥接模式 NPU 无标签 L2 硬解自动开启与诚实诊断**：
+  - 切换为无 VLAN 裸 `pon` 光猫桥接（`wan_mode`）、开机恢复（`ferro-apid` init，支持 `network.wan_bridge.l2br_untagged=0` 退出）及「一键满速优化」时自动开启 `l2br_epon_untagged=Y` 与 `l2br_gpon_untagged=Y`，立即激活 NPU D-13u 无标签硬件直通（解决 10G-EPON 裸桥接退回 CPU 软桥、750M 单核跑满的问题）；
+  - `offload_receipt` 与「一键满速优化」体检新增 `/sys/kernel/debug/zx279133-l2br` 解析：纯桥接命中硬件 L2 槽位时按 L2 硬件桥正常判绿，不再因无 NAT 流误报 `Degraded`；命中 `reject reason=pon_omci_unmapped` 时直接给出开启提示；`zte-pon-mgr status` 明确标注 `pon_ppu_armed` / `pon_bridges` 口径。
+- **上游 `fxfall/ZWRT` 核心特性合入**：
+  - **SQM-NPU v6.1**：补齐 `qos_v6` 硬件队列、`/proc/net/nf_sqm_learn` 交互流学习、SSCH 下行整形与 `balanced` 均衡模式 `strict_mask=0` 对齐；
+  - **PON OMCI 远端重启（#427）与 FTTR 增强（#422/#424）**：按会话快照严守 fail-closed 远端重启安全门禁，补齐 FTTR 热插拔事件与 `SDT 0x0c` 硬件路径加固。
+- **Issue #36 与 ZMesh 深度加固（6 轮独立对抗审计 0 P0 收口）**：
+  - 彻底修复 `ucode` `sync-local-wifi.uc` 锁环境 `fs.last_error` 污染与原子写回校验；严禁空/占位 SSID（`ZMesh`/`ZWRT`）同步覆写无线配置，补齐双频拆频 `passphrase_5g` 原子成对同步与清理；全面收敛 `ferro-apid`、`zmeshd` 与 `zte-ota` 升级凭据边界。
+
+### v4.2.2（`seq=422`）
 - **正式解锁 `G100P-17N6` 下联 FTTR 全链路（全系三板支持，默认关光）**：
   - 核对原厂 `G100P-17N6` 备份驱动与 `parameter tags` 5744B `bob_ux3326s.bin`（CRC32 一致）并经 N6 实机 `GPIO6` + `I2C-1 @0x60` 探针确认后，移除 `zx279133-zte-g100p-17n6.dts` 的 `G100_NO_FTTR` 宏及 `zte-npu-ctl` / `zwrt-olt` / `zte-miniolt` / `zwrt-txcfg` / `zte-fttrd` 6 处静态拦截，全系统一按运行态 DTB `zte,companion-fttr` 门控；FTTR 页面在不支持机型上亦保留只读 OLT 诊断摘要。
 - **全面修复 Issue #36 无线、MLO 与 Mesh 实机问题（`zmesh r8` + `ferro-apid` + `ferro-web`）**：
@@ -149,7 +164,12 @@
 
 ### 同布局升级
 
-已是单 UBI 分区布局的 `v2.2.x` / `v3.x` / `v4.x` 设备可直接在线 OTA 升级至 **`v4.2.2`**（`4.0.7+` 在首页更新弹窗或 **「系统设置 → 常规与固件」** 一键在线升级；`4.0.0–4.0.6` 可在该页「手动上传固件刷写」上传对应板型 `.bin` 或 SSH 执行 `zte-ota check --force && zte-ota download && zte-ota apply --keep-config`；`3.x` 在 LuCI 首页 OTA 或固件升级页上传 `.bin`）。升级前建议先导出配置备份，并核对同板型 `.bin` 的 [SHA-256][sums]。
+已是单 UBI 分区布局的 `v2.2.x` / `v3.x` / `v4.x` 设备均可升级至 **`v4.3`**：
+- **`v4.0.7+`（含 `v4.2.2`）**：直接在首页更新弹窗或 **「系统设置 → 常规与固件」** 点击 **「一键下载并升级」**（256M 旧设备将自动经一次性 OTA 桥接包平滑升入统一 `17N3` 架构）；
+- **`v4.0.0–v4.0.6`**：因早期版本 Web 页尚未内置一键在线升级按钮，请在「常规与固件 → 手动上传固件刷写」上传对应板型 `.bin`（旧 256M 设备选 `FerroOS-G100-17N3-4.3-256M-ota-bridge.bin`），或 SSH 执行 `zte-ota check --force && zte-ota download && zte-ota apply --keep-config`；
+- **`v3.x`（LuCI 版）**：在 LuCI 首页 OTA 或固件升级页上传对应 `.bin`。
+
+升级前建议先导出配置备份，并核对 [SHA-256][sums]。
 
 ---
 
@@ -173,24 +193,21 @@
 
 ## 软件源与构建
 
-- **内核模块与可选官方插件源**：[v4.2.2 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r28`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
-- **OTA**：[更新清单][ota]与[签名][ota-sig]沿用固定地址（同时提供 `ota.heroicus.cn` 镜像加速）。三种板型共用[构建流程](.github/workflows/build-istoreos-g100s.yml)，分别提供软件包清单：[17N3 512M][n3-512-pkgs] · [17N3 256M][n3-256-pkgs] · [17N6 512M][n6-pkgs]。
+- **内核模块与可选官方插件源**：[v4.3 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r28`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
+- **OTA**：[更新清单][ota]与[签名][ota-sig]沿用固定地址（同时提供 `ota.heroicus.cn` 镜像加速）。两款统一固件共用[构建流程](.github/workflows/build-istoreos-g100s.yml)，分别提供软件包清单：[17N3][n3-pkgs] · [17N6][n6-pkgs]。
 - **技术交流**：QQ 群 **`828206147`**（纯技术交流、配置分享与问题反馈，非商业社区）。
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.2.2
+[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v4.3
 [v331]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v3.3.1
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/SHA256SUMS.txt
-[n3-512-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M-sysupgrade.bin
-[n3-512-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M-transit.itb
-[n3-512-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-512M.manifest
-[n3-256-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M-sysupgrade.bin
-[n3-256-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M-transit.itb
-[n3-256-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N3-256M.manifest
-[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M-transit.itb
-[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M-sysupgrade.bin
-[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.2.2/G100SP-17N6-512M.manifest
-[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.2/packages.adb
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/SHA256SUMS.txt
+[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N3-4.3.bin
+[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N3-4.3-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N3-4.3.manifest
+[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N6-4.3-transit.itb
+[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N6-4.3.bin
+[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.3/FerroOS-G100-17N6-4.3.manifest
+[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.3/packages.adb
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

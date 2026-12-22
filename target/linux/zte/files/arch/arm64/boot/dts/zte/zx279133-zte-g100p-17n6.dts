@@ -4,6 +4,7 @@
  * MT7993 firmware request, not the G100S TCF DMA arena.
  */
 #define G100_NO_TCF
+#define G100_IS_17N6
 /*
  * Downstream FTTR hardware parity with G100S-17N3 is verified from both the
  * complete factory NAND dump of G100P-17N6 (vid=11) and live telemetry:

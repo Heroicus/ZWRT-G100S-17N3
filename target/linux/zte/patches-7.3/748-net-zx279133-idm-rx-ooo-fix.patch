@@ -289,7 +289,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
  				     &zx279133_wanid_fops);
  	ret = devm_add_action_or_reset(eth->dev,
-@@ -5295,6 +5395,42 @@ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
+@@ -5303,6 +5403,42 @@ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
  	return 0;
  }
  
@@ -332,7 +332,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  					const struct firmware *fw,
  					bool *esp_active)
-@@ -5307,6 +5443,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+@@ -5315,6 +5451,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  	const struct zx279133_rx_hash_program *programs = rx_hash_ipv6 ?
  		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
  	bool want_esp = rx_hash_ipv6 && rx_hash_esp;
@@ -340,7 +340,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  	unsigned int which, i;
  	int ret;
  
-@@ -5395,9 +5532,13 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+@@ -5403,9 +5540,13 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  
  				if (offset < i || offset >= i + 4)
  					continue;
@@ -357,7 +357,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  			}
  			ret = zx279133_ppu_hash_write(eth, p->start + i, block);
  			if (ret)
-@@ -8897,37 +9038,17 @@ static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
+@@ -9099,37 +9240,17 @@ static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
  	memzero_explicit(tmpl, sizeof(tmpl));
  }
  
@@ -399,7 +399,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  	for (which = 0; which < ARRAY_SIZE(zx279133_rx_hash_programs); which++) {
  		const struct zx279133_rx_hash_program *p = &programs[which];
  
-@@ -8956,15 +9077,78 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
+@@ -9158,15 +9279,78 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
  
  				if (off < i || off >= i + 4)
  					continue;
@@ -483,7 +483,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  	eth->rx_rss_map[1] = target_map[1];
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1534,6 +1534,9 @@ struct zx279133_eth {
+@@ -1547,6 +1547,9 @@ struct zx279133_eth {
  	bool se_frontend_prepared;
  	bool se_hash_prepared;
  	bool se_age_done;
@@ -493,7 +493,7 @@ Subject: [PATCH] net: zx279133: deterministic ordered WAN->CPU IDM RX on ZFP V4.
  	bool ppu_mcode_prepared;
  	bool ppu_prolog_active;
  	bool ppu_ddr4_chain_active;
-@@ -1847,6 +1850,9 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
+@@ -1860,6 +1863,9 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
  int zx279133_se_parser_sdt_write(struct zx279133_eth *eth,
  				 u32 sdt_no, const u32 *node);
  bool zx279133_np_esp_rss_enabled(void);

@@ -8,8 +8,10 @@ pub mod ipc;
 pub use ipc::main_zte_pondctl;
 
 use crate::ctx::{
-    load_uci_cfg_or_default, PondCtx, ZTE_POND_VERSION, ZTE_PON_SOCK_PATH,
+    load_uci_cfg_or_default, PondCtx, PonSessionSnapshot, ZTE_OLT_REBOOT_DELAY_MS,
+    ZTE_OLT_REBOOT_MAX, ZTE_OLT_REBOOT_WINDOW_MS, ZTE_POND_VERSION, ZTE_PON_SOCK_PATH,
 };
+use crate::fttr_event::FttrEvent;
 use crate::omci_flow::{build_datapath, resolve_flows, scan_subif_hash};
 use crate::omci_mib;
 use crate::os_ffi::{
@@ -47,6 +49,15 @@ static SIG_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 /// Peer ONU census merge cadence (upstream `ZTE_PEERS_SYNC_MS`).
 const ZTE_PEERS_SYNC_MS: u64 = 60_000;
+/// Atomic conditional SET_CONFIG flags (ABI-compatible with `include/uapi/linux/zte_pon.h`).
+const ZTE_PON_CFG_F_MATCH_STATE_SEQ: u32 = 1 << 6;
+const ZTE_PON_CFG_F_MATCH_MODE: u32 = 1 << 7;
+
+fn clear_olt_reboot_state(ctx: &mut PondCtx) {
+    ctx.olt_reboot_due_ms = 0;
+    ctx.olt_reboot_pending_tx = false;
+    ctx.olt_reboot_snapshot = None;
+}
 
 extern "C" fn on_signal(sig: c_int) {
     let byte: u8 = if sig == SIGHUP {
@@ -274,7 +285,8 @@ fn maybe_reregister_epon_mac(ctx: &mut PondCtx, now_ms: u64) {
     }
 
     let mut rcfg = zte_pon_config {
-        flags: ZTE_PON_CFG_F_REREGISTER,
+        flags: ZTE_PON_CFG_F_REREGISTER | ZTE_PON_CFG_F_MATCH_STATE_SEQ | ZTE_PON_CFG_F_MATCH_MODE,
+        pon_mode: info.pon_mode,
         ..zte_pon_config::default()
     };
     if ioctl_ptr(ctx.pon_fd, ZTE_PON_IOC_SET_CONFIG, &mut rcfg).is_ok() {
@@ -310,6 +322,8 @@ fn reset_on_pon_mode_change(ctx: &mut PondCtx, new_mode: u8) {
     }
 
     ctx.channel_available = false;
+    ctx.kernel_info_valid = false;
+    clear_olt_reboot_state(ctx);
     ctx.service_ready = false;
     ctx.flows.clear();
     ctx.active_alloc_id = 0;
@@ -520,17 +534,43 @@ fn run_carrier_watchdog(
     }
 }
 
+fn sync_fttr_event(ctx: &mut PondCtx) {
+    // OLT-G (ME 131) is GPON only; EPON never reports fttr_ready
+    let in_service =
+        ctx.channel_available && ctx.service_ready && !mode_is_epon(ctx.cfg.pon_mode);
+    let ev = ctx.rt.olt_equipment_id.clone();
+    let auth = ctx.rt.auth_status;
+    let netdev = ctx.rt.cfg.netdev.clone();
+    let mode = ctx.rt.cfg.mode_str.clone();
+    match ctx.fttr_evt.sync(in_service, &ev, auth, &netdev, &mode) {
+        FttrEvent::Ready => {
+            let olt_id = ctx.fttr_evt.olt_id.clone();
+            let auth_s = if ctx.fttr_evt.auth_ok {
+                "ok"
+            } else {
+                "failed"
+            };
+            ctx.log_event("fttr", format!("fttr_ready: OLT {olt_id}, auth {auth_s}"));
+        }
+        FttrEvent::Down => {
+            ctx.log_event("fttr", "fttr_down");
+        }
+        FttrEvent::None => {}
+    }
+}
+
 fn sync_kernel_state(
     ctx: &mut PondCtx,
     shm: &mut Option<ShmEngine>,
     carrier_wd: &mut CarrierWatchdog,
-) {
+) -> bool {
     if ctx.pon_fd < 0 {
-        return;
+        return false;
     }
     let mut info = zte_pon_info::default();
     if ioctl_ptr(ctx.pon_fd, ZTE_PON_IOC_GET_INFO, &mut info).is_err() {
-        return;
+        ctx.kernel_info_valid = false;
+        return false;
     }
 
     /* Update OMCI ANI-G optical alarm_loss state */
@@ -548,6 +588,7 @@ fn sync_kernel_state(
         ctx.log_event("state", format!("Synced live kernel PON mode -> {mstr}"));
         state_changed = true;
     }
+    ctx.kernel_info_valid = info.initialized != 0;
 
     let is_epon = mode_is_epon(info.pon_mode);
     if is_epon {
@@ -658,7 +699,7 @@ fn sync_kernel_state(
         if state_changed {
             shm_refresh(ctx, shm, monotonic_ms(), true);
         }
-        return;
+        return true;
     }
 
     let los_mode = if info.rx_los != 0 { 1 } else { 0 };
@@ -692,6 +733,7 @@ fn sync_kernel_state(
     } else {
         if ctx.channel_available || ctx.last_onu_state == 5 {
             ctx.channel_available = false;
+            clear_olt_reboot_state(ctx);
             ctx.service_ready = false;
             ctx.flows.clear();
             ctx.active_alloc_id = 0;
@@ -717,6 +759,146 @@ fn sync_kernel_state(
     if state_changed {
         shm_refresh(ctx, shm, monotonic_ms(), true);
     }
+    true
+}
+
+/// Commit an OMCI response PDU write and arm the OLT Reboot timer only after
+/// the entire PDU is accepted by `/dev/zte-pon`.
+fn commit_omci_response_tx<W>(
+    ctx: &mut PondCtx,
+    tx_len: usize,
+    now_ms: u64,
+    write_fn: W,
+) -> bool
+where
+    W: FnOnce() -> isize,
+{
+    let pending_reboot = ctx.olt_reboot_pending_tx;
+    ctx.olt_reboot_pending_tx = false;
+    if tx_len == 0 {
+        return false;
+    }
+    let wrote = write_fn();
+    let full_tx = wrote == tx_len as isize;
+    if full_tx {
+        ctx.tx_messages += 1;
+        if pending_reboot && ctx.olt_reboot_due_ms == 0 {
+            if ctx.kernel_info_valid {
+                ctx.olt_reboot_due_ms = now_ms.saturating_add(ZTE_OLT_REBOOT_DELAY_MS);
+                ctx.olt_reboot_snapshot = Some(PonSessionSnapshot {
+                    state_seq: ctx.last_state_seq,
+                    pon_mode: ctx.cfg.pon_mode,
+                    onu_id: ctx.last_onu_id,
+                });
+            } else {
+                ctx.log_event(
+                    "omci",
+                    "Reboot from the OLT not scheduled: missing valid initial PON session snapshot",
+                );
+            }
+        }
+    }
+    full_tx
+}
+
+/// Core OMCI ONU-G Reboot executor with fail-closed kernel state sync and rate-limiting.
+/// Injectable closures enable deterministic unit tests without `/dev/zte-pon`.
+fn execute_olt_reboot_with<F, R>(
+    ctx: &mut PondCtx,
+    now_ms: u64,
+    mut sync_state: F,
+    mut do_reregister: R,
+) -> bool
+where
+    F: FnMut(&mut PondCtx) -> bool,
+    R: FnMut(&mut PondCtx) -> Result<(), i32>,
+{
+    let expected = ctx.olt_reboot_snapshot;
+    clear_olt_reboot_state(ctx);
+    if ctx.pon_fd < 0 {
+        return false;
+    }
+    let Some(expected) = expected else {
+        ctx.log_event(
+            "omci",
+            "Reboot from the OLT aborted: missing valid PON session snapshot",
+        );
+        return false;
+    };
+    // Fail closed: REREGISTER would undo a "laser off" issued while waiting.
+    if !sync_state(ctx) {
+        return false;
+    }
+    if !ctx.channel_available || mode_is_epon(ctx.cfg.pon_mode) {
+        return false;
+    }
+    if !ctx.kernel_info_valid
+        || ctx.last_state_seq != expected.state_seq
+        || ctx.cfg.pon_mode != expected.pon_mode
+        || ctx.last_onu_id != expected.onu_id
+    {
+        ctx.log_event(
+            "omci",
+            format!(
+                "Reboot from the OLT aborted: session changed (valid={}, seq {}->{}, mode {}->{}, onu_id {}->{})",
+                ctx.kernel_info_valid,
+                expected.state_seq,
+                ctx.last_state_seq,
+                expected.pon_mode,
+                ctx.cfg.pon_mode,
+                expected.onu_id,
+                ctx.last_onu_id
+            ),
+        );
+        return false;
+    }
+    if !ctx.olt_reboot_guard.allow(now_ms) {
+        ctx.log_event(
+            "omci",
+            format!(
+                "Reboot from the OLT not carried out: {} already within {} min",
+                ZTE_OLT_REBOOT_MAX,
+                ZTE_OLT_REBOOT_WINDOW_MS / 60_000
+            ),
+        );
+        return false;
+    }
+    if let Err(errno) = do_reregister(ctx) {
+        ctx.log_event(
+            "omci",
+            format!("Reboot from the OLT: re-registration failed (errno={errno})"),
+        );
+        return false;
+    }
+    ctx.log_event("omci", "Reboot from the OLT: registering the PON link again");
+    // Leave the old session even if ranging finishes before the next poll tick.
+    let _ = sync_state(ctx);
+    true
+}
+
+fn run_olt_reboot(
+    ctx: &mut PondCtx,
+    shm: &mut Option<ShmEngine>,
+    carrier_wd: &mut CarrierWatchdog,
+    now_ms: u64,
+) {
+    let _ = execute_olt_reboot_with(
+        ctx,
+        now_ms,
+        |c| sync_kernel_state(c, shm, carrier_wd),
+        |c| {
+            let mut rcfg = zte_pon_config {
+                flags: ZTE_PON_CFG_F_REREGISTER
+                    | ZTE_PON_CFG_F_MATCH_STATE_SEQ
+                    | ZTE_PON_CFG_F_MATCH_MODE,
+                pon_mode: c.cfg.pon_mode,
+                ..zte_pon_config::default()
+            };
+            ioctl_ptr(c.pon_fd, ZTE_PON_IOC_SET_CONFIG, &mut rcfg)
+                .map(|_| ())
+                .map_err(|e| e.raw_os_error().unwrap_or(5))
+        },
+    );
 }
 
 fn drain_omci_channel(
@@ -761,6 +943,7 @@ fn drain_omci_channel(
             0x0a
         };
 
+        ctx.olt_reboot_pending_tx = false;
         if let Ok(tx_len) = omci_mib::handle_pdu(ctx, rx_slice, tx_buf) {
             if tx_len > 0 {
                 if ctx.esc_pending_msk_push {
@@ -783,9 +966,10 @@ fn drain_omci_channel(
                     ctx.esc_pending_msk_push = false;
                 }
 
-                if unsafe { write(ctx.pon_fd, tx_buf.as_ptr() as *const c_void, tx_len) } > 0 {
-                    ctx.tx_messages += 1;
-                }
+                let pon_fd = ctx.pon_fd;
+                commit_omci_response_tx(ctx, tx_len, monotonic_ms(), || unsafe {
+                    write(pon_fd, tx_buf.as_ptr() as *const c_void, tx_len)
+                });
 
                 while !ctx.test_results.is_empty() {
                     let tr_len = omci_mib::pop_test_result_pdu(ctx, tx_buf);
@@ -806,7 +990,11 @@ fn drain_omci_channel(
                         ctx.tx_messages += 1;
                     }
                 }
+            } else {
+                ctx.olt_reboot_pending_tx = false;
             }
+        } else {
+            ctx.olt_reboot_pending_tx = false;
         }
 
         push_auth_state_to_kernel(ctx, shm);
@@ -1006,6 +1194,12 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
     }
     ctx.next_sock_check_ms = monotonic_ms() + 2000;
     ctx.next_peers_sync_ms = monotonic_ms() + ZTE_PEERS_SYNC_MS;
+    // A state file left behind by an earlier instance cannot still be true.
+    let netdev = ctx.rt.cfg.netdev.clone();
+    let mode_s = ctx.rt.cfg.mode_str.clone();
+    if ctx.fttr_evt.start(&netdev, &mode_s) == FttrEvent::Down {
+        ctx.log_event("fttr", "fttr_down (left by a previous instance)");
+    }
 
     ctx.sync_rt_counts();
     let mut shm = match ShmEngine::init(&ctx.rt) {
@@ -1042,6 +1236,8 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         if ctx.cfg.enabled && ctx.pon_fd < 0 {
             if let Ok(fd) = open_path(dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0) {
                 ctx.pon_fd = fd;
+                ctx.kernel_info_valid = false;
+                clear_olt_reboot_state(&mut ctx);
                 sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
                 drain_omci_channel(&mut ctx, &mut shm, &mut rx_buf, &mut tx_buf);
                 shm_refresh(&mut ctx, &mut shm, monotonic_ms(), true);
@@ -1056,6 +1252,8 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
             epon_oam::oam_close_socket(&mut ctx.rt);
             ctx.next_oam_open_ms = 0;
             ctx.channel_available = false;
+            ctx.kernel_info_valid = false;
+            clear_olt_reboot_state(&mut ctx);
             ctx.service_ready = false;
             pon_leds_apply(&mut ctx, 0, 0);
             ctx.backend_state = String::from("disabled");
@@ -1078,6 +1276,16 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
             ctx.next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
             if !mode_is_epon(ctx.cfg.pon_mode) {
                 let _ = crate::peers::sync(ctx.pon_fd, false);
+            }
+        }
+        if ctx.olt_reboot_due_ms != 0 {
+            if now_ms >= ctx.olt_reboot_due_ms {
+                run_olt_reboot(&mut ctx, &mut shm, &mut carrier_wd, now_ms);
+            } else {
+                let rem = (ctx.olt_reboot_due_ms - now_ms).min(timeout_ms as u64) as i32;
+                if rem < timeout_ms {
+                    timeout_ms = rem.max(1);
+                }
             }
         }
         if ctx.datapath_dirty {
@@ -1212,6 +1420,8 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
                 }
                 ctx.pon_fd = -1;
                 ctx.channel_available = false;
+                ctx.kernel_info_valid = false;
+                clear_olt_reboot_state(&mut ctx);
             } else {
                 if (rev & POLLPRI) != 0 {
                     sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
@@ -1294,6 +1504,13 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         if mode_is_epon(ctx.cfg.pon_mode) {
             epon_oam::oam_periodic(&mut ctx.rt, monotonic_ms());
         }
+        sync_fttr_event(&mut ctx);
+    }
+
+    let netdev = ctx.rt.cfg.netdev.clone();
+    let mode_s = ctx.rt.cfg.mode_str.clone();
+    if ctx.fttr_evt.stop(&netdev, &mode_s) == FttrEvent::Down {
+        ctx.log_event("fttr", "fttr_down (daemon stop)");
     }
 
     for client in &mut ipc_clients {
@@ -1421,5 +1638,392 @@ mod tests {
         assert_eq!(wd.evaluate(7_000, false, no_carrier), CarrierAction::None);
         assert_eq!(wd.retries, 0);
         assert_eq!(wd.unhealthy_since_ms, 0);
+    }
+
+    #[test]
+    fn olt_reboot_fails_closed_and_clears_on_mode_change() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.pon_fd = 42;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.channel_available = true;
+        ctx.kernel_info_valid = true;
+        ctx.last_state_seq = 5;
+        ctx.last_onu_id = 2;
+        let base_snap = Some(PonSessionSnapshot {
+            state_seq: 5,
+            pon_mode: ZTE_PON_MODE_GPON,
+            onu_id: 2,
+        });
+        ctx.olt_reboot_due_ms = 99_999;
+        ctx.olt_reboot_snapshot = base_snap;
+
+        // 1. Fail-closed when GET_INFO (sync_state) fails -> must NOT re-register
+        let mut rereg_calls = 0usize;
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            100_000,
+            |_| false,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.olt_reboot_snapshot, None);
+        assert_eq!(rereg_calls, 0);
+
+        // 2. Skip if channel unavailable (e.g. laser off / O5 lost)
+        ctx.channel_available = false;
+        ctx.olt_reboot_due_ms = 100_500;
+        ctx.olt_reboot_snapshot = base_snap;
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            100_500,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+
+        // 3. Healthy GPON O5 with valid snapshot allows 3 re-registrations per 10 min, then rate-limits 4th
+        ctx.channel_available = true;
+        for i in 0..3u64 {
+            ctx.olt_reboot_due_ms = 200_000 + i * 1_000;
+            ctx.olt_reboot_snapshot = base_snap;
+            assert!(execute_olt_reboot_with(
+                &mut ctx,
+                200_000 + i * 1_000,
+                |_| true,
+                |_| {
+                    rereg_calls += 1;
+                    Ok(())
+                }
+            ));
+        }
+        assert_eq!(rereg_calls, 3);
+        ctx.olt_reboot_due_ms = 205_000;
+        ctx.olt_reboot_snapshot = base_snap;
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            205_000,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 3);
+
+        // 4. Mode change clears pending reboot timer and invalidates kernel session snapshot
+        ctx.olt_reboot_due_ms = 300_000;
+        ctx.olt_reboot_snapshot = base_snap;
+        ctx.pon_fd = -1;
+        reset_on_pon_mode_change(&mut ctx, zte_sys::uapi_pon::ZTE_PON_MODE_10GEPON_SYM);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.olt_reboot_snapshot, None);
+        assert!(!ctx.kernel_info_valid);
+
+        // 5. EPON mode never runs OMCI Reboot re-registration
+        ctx.pon_fd = 42;
+        ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_10GEPON_SYM;
+        ctx.channel_available = true;
+        ctx.kernel_info_valid = true;
+        ctx.olt_reboot_snapshot = Some(PonSessionSnapshot {
+            state_seq: ctx.last_state_seq,
+            pon_mode: ctx.cfg.pon_mode,
+            onu_id: ctx.last_onu_id,
+        });
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            900_000,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 3);
+
+        // 6. Session generation / mode / ONU-ID drift during 500ms delay aborts reboot
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.last_state_seq = 10;
+        ctx.last_onu_id = 7;
+        ctx.kernel_info_valid = true;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 1_000_000, || 44));
+        assert_eq!(ctx.olt_reboot_due_ms, 1_000_500);
+        assert_eq!(
+            ctx.olt_reboot_snapshot,
+            Some(PonSessionSnapshot {
+                state_seq: 10,
+                pon_mode: ZTE_PON_MODE_GPON,
+                onu_id: 7,
+            })
+        );
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            1_000_500,
+            |c| {
+                c.last_state_seq = 11;
+                true
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 3);
+        assert_eq!(ctx.olt_reboot_snapshot, None);
+
+        // Matching session generation permits re-registration
+        ctx.last_state_seq = 12;
+        ctx.last_onu_id = 9;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 2_000_000, || 44));
+        assert!(execute_olt_reboot_with(
+            &mut ctx,
+            2_000_500,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 4);
+    }
+
+    #[test]
+    fn olt_reboot_requires_valid_initial_snapshot_and_always_checks_fields() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.pon_fd = 42;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.channel_available = true;
+        // Simulate initial GET_INFO failure before drain_omci_channel():
+        // kernel_info_valid stays false and last_state_seq stays 0.
+        assert!(!ctx.kernel_info_valid);
+        assert_eq!(ctx.last_state_seq, 0);
+
+        let mut rereg_calls = 0usize;
+        // Even a complete OMCI Reboot response write must NOT arm deferred reregister.
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 10_000, || 44));
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.olt_reboot_snapshot, None);
+        assert_eq!(ctx.tx_messages, 1);
+
+        // Execution path also fails closed if snapshot is None (never runs bare reregister).
+        ctx.olt_reboot_due_ms = 10_500;
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            10_500,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+
+        // Even when a valid GET_INFO returned state_seq == 0, checks are NEVER skipped.
+        ctx.kernel_info_valid = true;
+        ctx.last_state_seq = 0;
+        ctx.last_onu_id = 4;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 20_000, || 44));
+        assert_eq!(
+            ctx.olt_reboot_snapshot,
+            Some(PonSessionSnapshot {
+                state_seq: 0,
+                pon_mode: ZTE_PON_MODE_GPON,
+                onu_id: 4,
+            })
+        );
+
+        // state_seq drift from 0 -> 1 must abort fail-closed.
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            20_500,
+            |c| {
+                c.last_state_seq = 1;
+                true
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+
+        // pon_mode drift must abort fail-closed (even with state_seq == 0).
+        ctx.last_state_seq = 0;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.last_onu_id = 4;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 30_000, || 44));
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            30_500,
+            |c| {
+                c.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_XGPON;
+                true
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+
+        // onu_id drift must abort fail-closed (even with state_seq == 0).
+        ctx.last_state_seq = 0;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.last_onu_id = 4;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 40_000, || 44));
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            40_500,
+            |c| {
+                c.last_onu_id = 5;
+                true
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+
+        // If sync_state marks kernel_info_valid = false (e.g. initialized == 0), abort fail-closed.
+        ctx.last_state_seq = 0;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.last_onu_id = 4;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 50_000, || 44));
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            50_500,
+            |c| {
+                c.kernel_info_valid = false;
+                true
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 0);
+
+        // Valid GET_INFO with matching state_seq == 0, mode, onu_id proceeds.
+        ctx.kernel_info_valid = true;
+        ctx.last_state_seq = 0;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.last_onu_id = 4;
+        ctx.olt_reboot_pending_tx = true;
+        assert!(commit_omci_response_tx(&mut ctx, 44, 60_000, || 44));
+        assert!(execute_olt_reboot_with(
+            &mut ctx,
+            60_500,
+            |_| true,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 1);
+    }
+
+    #[test]
+    fn olt_reboot_arms_timer_only_after_full_response_write() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.kernel_info_valid = true;
+        ctx.last_state_seq = 42;
+        ctx.last_onu_id = 3;
+        ctx.channel_available = true;
+        omci_mib::mib_reset(&mut ctx);
+
+        // Build baseline OMCI Reboot request for ME 256 (ONU-G), inst 0
+        let mut req = vec![0u8; 48];
+        req[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        req[2] = 0x40 | (omci_mib::specs::OMCI_ACT_REBOOT & 0x1f);
+        req[3] = 0x0a;
+        req[4..6].copy_from_slice(&256u16.to_be_bytes());
+        req[6..8].copy_from_slice(&0u16.to_be_bytes());
+        req[43] = 0x28;
+
+        let mut tx = vec![0u8; ZTE_PON_OMCI_MAX_PDU];
+        let tx_len = omci_mib::handle_pdu(&mut ctx, &req, &mut tx).expect("reboot handle_pdu");
+        assert_eq!(tx_len, 44);
+        assert!(ctx.olt_reboot_pending_tx, "pending intent must be set");
+        assert_eq!(
+            ctx.olt_reboot_due_ms, 0,
+            "timer must NOT be armed before response write succeeds"
+        );
+
+        // Failed write (-1) must NOT arm timer and must clear pending intent
+        assert!(!commit_omci_response_tx(&mut ctx, tx_len, 10_000, || -1));
+        assert!(!ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.tx_messages, 0);
+
+        // Short write (tx_len - 1) must NOT arm timer and must clear pending intent
+        let tx_len = omci_mib::handle_pdu(&mut ctx, &req, &mut tx).expect("reboot handle_pdu");
+        assert!(ctx.olt_reboot_pending_tx);
+        assert!(!commit_omci_response_tx(
+            &mut ctx,
+            tx_len,
+            10_000,
+            || (tx_len - 1) as isize
+        ));
+        assert!(!ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.tx_messages, 0);
+
+        // Zero write must NOT arm timer
+        let tx_len = omci_mib::handle_pdu(&mut ctx, &req, &mut tx).expect("reboot handle_pdu");
+        assert!(ctx.olt_reboot_pending_tx);
+        assert!(!commit_omci_response_tx(&mut ctx, tx_len, 10_000, || 0));
+        assert!(!ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+
+        // Full write arms timer and captures session snapshot
+        let tx_len = omci_mib::handle_pdu(&mut ctx, &req, &mut tx).expect("reboot handle_pdu");
+        assert!(ctx.olt_reboot_pending_tx);
+        assert!(commit_omci_response_tx(
+            &mut ctx,
+            tx_len,
+            10_000,
+            || tx_len as isize
+        ));
+        assert!(!ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 10_500);
+        assert_eq!(
+            ctx.olt_reboot_snapshot,
+            Some(PonSessionSnapshot {
+                state_seq: 42,
+                pon_mode: ZTE_PON_MODE_GPON,
+                onu_id: 3,
+            })
+        );
+        assert_eq!(ctx.tx_messages, 1);
+
+        // Non-target Reboot (ME 256, inst 1) must NOT set pending intent
+        req[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ctx.olt_reboot_due_ms = 0;
+        let _ = omci_mib::handle_pdu(&mut ctx, &req, &mut tx).expect("reboot inst 1");
+        assert!(!ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+
+        // Truncated/invalid PDU clears any stale pending intent
+        ctx.olt_reboot_pending_tx = true;
+        assert!(omci_mib::handle_pdu(&mut ctx, &[1, 2, 3], &mut tx).is_err());
+        assert!(!ctx.olt_reboot_pending_tx);
     }
 }

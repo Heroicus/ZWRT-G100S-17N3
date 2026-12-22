@@ -15,14 +15,12 @@ g100_field() {
 }
 
 g100_layout() {
-	local kbase ubase usize dt_board
+	local dt_board ksize koff usize uoff kerase uerase min_256m min_512m layout_ok=0
 	board="$(zte_board_name)"
 	[ "$board" != zte,zxen-g100s-17n3 ] || board=zte,g100s-17n3
 	case "$board" in
-		zte,g100p-17n3-256m)
-			compat=1.0; kbase=0x01700000; ubase=0x02700000; usize=0x0d500000 ;;
-		zte,g100s-17n3|zte,g100p-17n6)
-			compat=2.0; kbase=0x01c00000; ubase=0x02c00000; usize=0x1d000000 ;;
+		zte,g100p-17n3-256m) compat=1.0 ;;
+		zte,g100s-17n3|zte,g100p-17n6) compat=2.0 ;;
 		*) return 1 ;;
 	esac
 	if [ -r /proc/device-tree/compatible ]; then
@@ -32,15 +30,55 @@ g100_layout() {
 	fi
 	kmtd="$(find_mtd_index kernel)"
 	umtd="$(find_mtd_index ubi)"
-	if [ "$board" = zte,g100p-17n3-256m ]; then
-		# Reject strict read-only NAND during -T too, before any UBI work.
-		zte_mtd_is_writeable "$kmtd" && zte_mtd_is_writeable "$umtd" || return 1
+	[ -n "$kmtd" ] && [ -n "$umtd" ] && [ -z "$(find_mtd_index rescue)" ] || return 1
+	# Reject strict read-only NAND (e.g. HYF2GQ4UTACAE) during -T too, before any UBI work.
+	zte_mtd_is_writeable "$kmtd" && zte_mtd_is_writeable "$umtd" || return 1
+	ksize="$(cat "/sys/class/mtd/mtd$kmtd/size")" &&
+		koff="$(cat "/sys/class/mtd/mtd$kmtd/offset")" &&
+		kerase="$(cat "/sys/class/mtd/mtd$kmtd/erasesize")" &&
+		usize="$(cat "/sys/class/mtd/mtd$umtd/size")" &&
+		uoff="$(cat "/sys/class/mtd/mtd$umtd/offset")" &&
+		uerase="$(cat "/sys/class/mtd/mtd$umtd/erasesize")" || return 1
+	case "$ksize:$koff:$usize:$uoff:$kerase:$uerase" in
+		''|*[!0-9:]*) return 1 ;;
+	esac
+	[ "$ksize" = 16777216 ] && [ "$kerase" = "$uerase" ] || return 1
+	case "$uerase" in
+		131072|262144|524288) ;;
+		*) return 1 ;;
+	esac
+	[ "$((usize % uerase))" -eq 0 ] || return 1
+	if [ "$uerase" -eq 524288 ]; then
+		min_256m=$((0x0d100000))
+		min_512m=$((0x1cc00000))
+	else
+		min_256m=$((0x0d500000))
+		min_512m=$((0x1d000000))
 	fi
-	[ -n "$kmtd" ] && [ -n "$umtd" ] && [ -z "$(find_mtd_index rescue)" ] &&
-		[ "$(cat "/sys/class/mtd/mtd$kmtd/size")" = 16777216 ] &&
-		[ "$(cat "/sys/class/mtd/mtd$kmtd/offset")" = "$((kbase))" ] &&
-		[ "$(cat "/sys/class/mtd/mtd$umtd/size")" = "$((usize))" ] &&
-		[ "$(cat "/sys/class/mtd/mtd$umtd/offset")" = "$((ubase))" ]
+	case "$board" in
+		zte,g100s-17n3)
+			if [ "$koff" -eq "$((0x01700000))" ] && [ "$uoff" -eq "$((0x02700000))" ] &&
+			   [ "$usize" -ge "$min_256m" ]; then
+				layout_ok=1
+			elif [ "$koff" -eq "$((0x01c00000))" ] && [ "$uoff" -eq "$((0x02c00000))" ] &&
+			     [ "$usize" -ge "$min_512m" ]; then
+				layout_ok=1
+			fi
+			;;
+		zte,g100p-17n6)
+			if [ "$koff" -eq "$((0x01c00000))" ] && [ "$uoff" -eq "$((0x02c00000))" ] &&
+			   [ "$usize" -ge "$min_512m" ]; then
+				layout_ok=1
+			fi
+			;;
+		zte,g100p-17n3-256m)
+			if [ "$koff" -eq "$((0x01700000))" ] && [ "$uoff" -eq "$((0x02700000))" ] &&
+			   [ "$usize" -ge "$min_256m" ]; then
+				layout_ok=1
+			fi
+			;;
+	esac
+	[ "$layout_ok" = 1 ]
 }
 
 g100_archive() {
@@ -130,12 +168,19 @@ g100_validate() {
 }
 
 g100_bind_handoff() {
-	local plan=/tmp/zte-ota/handoff.json sha tx boot keep=false
+	local plan=/tmp/zte-ota/handoff.json sha tx boot keep=false plan_board plan_compat
 	[ "$img" = /tmp/zte-ota/firmware.bin ] && [ "$signed" = 1 ] &&
 		[ -f "$plan" ] && [ ! -L "$plan" ] && [ "$(wc -c <"$plan")" -le 4096 ] || return 1
 	[ -z "$UPGRADE_BACKUP" ] || keep=true
 	sha="$(g100_sha256 "$img")" && tx="$(g100_field "$plan" transaction_id)" &&
 		boot="$(cat /proc/sys/kernel/random/boot_id)" || return 1
+	if plan_board="$(g100_field "$plan" board)"; then
+		[ "$plan_board" != zte,zxen-g100s-17n3 ] || plan_board=zte,g100s-17n3
+		[ -n "$plan_board" ] && [ "$plan_board" = "$board" ] || return 1
+	fi
+	if plan_compat="$(g100_field "$plan" compat_version)"; then
+		[ -n "$plan_compat" ] && [ "$plan_compat" = "$compat" ] || return 1
+	fi
 	case "$tx$boot" in *[!0-9a-f-]*) return 1 ;; esac
 	[ "$tx" != "$boot" ] && [ "${#tx}" = 36 ] && [ "${#boot}" = 36 ] &&
 		printf '%s\n' "$tx" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' &&
@@ -146,8 +191,8 @@ g100_bind_handoff() {
 		[ "$(g100_field "$plan" release_sequence)" = "$sequence" ] &&
 		[ "$(g100_field "$plan" keep_config)" = "$keep" ] || return 1
 	# Re-encode validated scalars, do not splice raw JSON into a receipt.
-	printf '{"transaction_id":"%s","boot_id_before":"%s","target_version":"%s","target_build_id":"%s","release_sequence":%s,"image_sha256":"%s","keep_config":%s,"backup_verified":%s}\n' \
-		"$tx" "$boot" "$version" "$build" "$sequence" "$sha" "$keep" "$keep" >"$work/receipt"
+	printf '{"transaction_id":"%s","boot_id_before":"%s","target_version":"%s","target_build_id":"%s","release_sequence":%s,"image_sha256":"%s","keep_config":%s,"backup_verified":%s,"board":"%s","compat_version":"%s"}\n' \
+		"$tx" "$boot" "$version" "$build" "$sequence" "$sha" "$keep" "$keep" "$board" "$compat" >"$work/receipt"
 }
 
 g100_transaction() {

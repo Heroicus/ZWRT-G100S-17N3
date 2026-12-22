@@ -1381,7 +1381,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1423,6 +1423,8 @@
+@@ -1424,6 +1424,8 @@
  	struct mutex np_ind_lock;
  	/* Atomic leaf lock + per-bit nesting refcounts for NPPT+0xb8 & PPS+0x1c */
  	spinlock_t gate_lock;

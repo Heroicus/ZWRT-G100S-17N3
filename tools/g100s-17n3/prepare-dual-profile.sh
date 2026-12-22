@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 root, output, existing = map(Path, sys.argv[1:])
-devices = ("zte_g100s-17n3", "zte_g100p-17n3-256m", "zte_g100p-17n6")
+devices = ("zte_g100s-17n3", "zte_g100p-17n6")
 prefix = "zte_zx279133_DEVICE_"
 seeds = []
 for device in devices:

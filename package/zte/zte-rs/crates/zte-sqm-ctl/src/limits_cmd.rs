@@ -4,6 +4,9 @@
 use std::fs;
 use std::os::raw::c_void;
 
+use zte_sqm_engine::qos_v6::{
+    decode_sched_v6_ext, ZteNpuQosOpReqV6, ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
+};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{cstr_from_buf, ENOENT};
 use zte_sys::uapi_npu::{
@@ -33,7 +36,56 @@ use crate::parse::{
     resolve_mac_or_ip_pure, truncate_utf8, valid_ip_or_cidr, valid_ip_or_cidr_ex,
     valid_token_no_ctrl, LeaseEntry,
 };
-use crate::uci::{uci_run_batch, UciDoc};
+use crate::policy::{is_smart_profile, resolve_strict_mask_uci};
+use crate::uci::UciDoc;
+
+const UCI_BIN: &str = "/sbin/uci";
+const SQM_UCI_PKG: &str = "sqm-npu";
+
+enum UciTxOp {
+    Set(String),
+    Delete(String),
+    DelList(String),
+    AddList(String),
+}
+
+/// Run checked individual `/sbin/uci` commands instead of `uci batch` (OpenWrt's
+/// `uci batch` in `cli.c:563-585` swallows per-command errors and exits 0).
+/// On any failure after mutating staged state (or on commit failure), reverts `pkg`
+/// and returns `Err(rc)`.
+fn uci_run_checked_tx(io: &dyn CtlIo, pkg: &str, ops: &[UciTxOp]) -> Result<(), i32> {
+    let mut dirty = false;
+    for op in ops {
+        let (verb, arg) = match op {
+            UciTxOp::Set(a) => ("set", a.as_str()),
+            UciTxOp::Delete(a) => ("delete", a.as_str()),
+            UciTxOp::DelList(a) => ("del_list", a.as_str()),
+            UciTxOp::AddList(a) => ("add_list", a.as_str()),
+        };
+        if let Err(rc) = io.exec_capture(&[UCI_BIN, verb, arg]) {
+            if dirty {
+                let _ = io.exec_capture(&[UCI_BIN, "revert", pkg]);
+            }
+            return Err(rc);
+        }
+        dirty = true;
+    }
+    if dirty {
+        if let Err(rc) = io.exec_capture(&[UCI_BIN, "commit", pkg]) {
+            let _ = io.exec_capture(&[UCI_BIN, "revert", pkg]);
+            return Err(rc);
+        }
+    }
+    Ok(())
+}
+
+fn uci_section_exists(io: &dyn CtlIo, sec_id: &str) -> Result<bool, i32> {
+    match UciDoc::load(io, SQM_UCI_PATH) {
+        Ok(doc) => Ok(doc.find_named(None, Some(sec_id)).is_some()),
+        Err(ENOENT) => Ok(false),
+        Err(rc) => Err(rc),
+    }
+}
 
 fn lookup_hostname(mac: &[u8; 6], leases: &[LeaseEntry], doc: Option<&UciDoc>) -> String {
     for l in leases {
@@ -214,7 +266,7 @@ pub fn cmd_mac_clear(io: &dyn CtlIo, args: &[String]) -> i32 {
 
 pub fn cmd_set_weights(io: &dyn CtlIo, args: &[String]) -> i32 {
     if args.len() < 10 || args.len() > 11 {
-        io.write_stderr("Usage: sqm-npu-ctl set-weights W0..W7 [0|1]\n");
+        io.write_stderr("Usage: sqm-npu-ctl set-weights W0..W7 [0..255|0x00..0xff]\n");
         return 2;
     }
     let mut w = [0u32; 8];
@@ -230,67 +282,136 @@ pub fn cmd_set_weights(io: &dyn CtlIo, args: &[String]) -> i32 {
             }
         }
     }
-    let mut strict = false;
-    if args.len() == 11 {
-        match parse_u32_strict(&args[10], 0, 1) {
-            Some(sv) => strict = sv != 0,
-            None => {
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: invalid strict flag '{}'\n",
-                    args[10]
-                ));
+    let has_strict = args.len() == 11;
+    let mut strict_mask = 0u8;
+    let mut have_uci_strict = false;
+    if has_strict {
+        let raw = args[10].as_str();
+        let valid = !raw.is_empty()
+            && !raw.starts_with(['-', '+'])
+            && !raw.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+            && !raw.bytes().last().is_some_and(|b| b.is_ascii_whitespace());
+        let parsed = if !valid {
+            None
+        } else if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+            (!hex.is_empty())
+                .then(|| u64::from_str_radix(hex, 16).ok())
+                .flatten()
+        } else {
+            raw.parse::<u64>().ok()
+        };
+        match parsed {
+            Some(v) if v <= 255 => strict_mask = v as u8,
+            _ => {
+                io.write_stderr(&format!("sqm-npu-ctl: invalid strict mask '{raw}'\n"));
                 return 2;
+            }
+        }
+    } else {
+        match UciDoc::load(io, SQM_UCI_PATH) {
+            Ok(doc) => {
+                if let Some(wan) = doc.find_named(Some("wan"), Some("wan")) {
+                    if wan.get_opt("strict_mask").is_some() || wan.get_opt("strict_q0").is_some() {
+                        strict_mask = resolve_strict_mask_uci(Some(wan), is_smart_profile(Some(wan)));
+                        have_uci_strict = true;
+                    }
+                }
+            }
+            Err(ENOENT) => {}
+            Err(rc) => {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                    errno_desc(rc)
+                ));
+                return 1;
             }
         }
     }
 
-    if io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
-        let cmds = vec![
-            format!(
-                "set sqm-npu.wan.wan_weights='{} {} {} {} {} {} {} {}'",
-                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]
-            ),
-            format!(
-                "set sqm-npu.wan.strict_q0='{}'",
-                if strict { 1 } else { 0 }
-            ),
-            "commit sqm-npu".to_string(),
-        ];
-        let _ = uci_run_batch(io, &cmds);
+    if io.root_prefix().is_none() {
+        if !io.path_executable(UCI_BIN) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to save weights to UCI: {UCI_BIN} is not executable\n"
+            ));
+            return 1;
+        }
+        let mut ops = vec![UciTxOp::Set(format!(
+            "sqm-npu.wan.wan_weights={} {} {} {} {} {} {} {}",
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]
+        ))];
+        if has_strict {
+            ops.push(UciTxOp::Set(format!("sqm-npu.wan.strict_mask={strict_mask}")));
+            ops.push(UciTxOp::Set(format!(
+                "sqm-npu.wan.strict_q0={}",
+                if (strict_mask & 1) != 0 { 1 } else { 0 }
+            )));
+        }
+        if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to save weights to UCI: {}\n",
+                errno_desc(rc)
+            ));
+            return 1;
+        }
     }
 
     let mut qst = box_zeroed::<zte_npu_qos_status>();
     qst.version = ZTE_NPU_CTL_VERSION;
-    if io
-        .ctl_call(
-            ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
-            &mut *qst as *mut _ as *mut c_void,
-            false,
-        )
-        .is_ok()
-    {
-        let scnt = (qst.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
-        for sc in &qst.scheds[..scnt] {
-            let ifn = cstr_from_buf(&sc.ifname);
-            if ifn.is_empty() {
-                continue;
-            }
-            let mut op = zte_npu_qos_op_req {
-                version: ZTE_NPU_CTL_VERSION,
-                op: ZTE_NPU_QOS_OP_SET_SCHED,
-                ifname: sc.ifname,
-                strict_queue: if strict { 0 } else { 8 },
-                weights: w,
-                ..Default::default()
+    if let Err(rc) = io.ctl_call(
+        ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
+        &mut *qst as *mut _ as *mut c_void,
+        false,
+    ) {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: get qos status failed: {}\n",
+            errno_desc(rc)
+        ));
+        return 1;
+    }
+
+    let mut err = 0i32;
+    let scnt = (qst.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
+    for sc in &qst.scheds[..scnt] {
+        let ifn = cstr_from_buf(&sc.ifname);
+        if ifn.is_empty() {
+            continue;
+        }
+        let (sq, sm) = if has_strict || have_uci_strict {
+            let q = if strict_mask == 0 {
+                8
+            } else if strict_mask.is_power_of_two() {
+                strict_mask.trailing_zeros() as u8
+            } else {
+                0xff
             };
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
+            (q, strict_mask)
+        } else {
+            (sc.strict_queue, decode_sched_v6_ext(sc).strict_mask)
+        };
+        let mut op = ZteNpuQosOpReqV6 {
+            version: ZTE_NPU_CTL_VERSION,
+            op: ZTE_NPU_QOS_OP_SET_SCHED,
+            ifname: sc.ifname,
+            strict_queue: sq,
+            strict_mask: sm,
+            pipe_flags: ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
+            weights: w,
+            ..ZteNpuQosOpReqV6::default()
+        }
+        .into_base();
+        if let Err(rc) = io.ctl_call(
+            ZTE_NPU_CTL_IOC_QOS_OP,
+            &mut op as *mut _ as *mut c_void,
+            true,
+        ) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: set sched {ifn} failed: {}\n",
+                errno_desc(rc)
+            ));
+            err = 1;
         }
     }
-    0
+    err
 }
 
 pub fn cmd_flow_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
@@ -366,13 +487,12 @@ pub fn cmd_flow_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
 
 fn commit_host_limit(
     io: &dyn CtlIo,
-    mut cmds: Vec<String>,
+    ops: Vec<UciTxOp>,
     mac: Option<&[u8; 6]>,
     replacement: &str,
 ) -> i32 {
-    if !cmds.is_empty() && io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
-        cmds.push("commit sqm-npu".to_string());
-        if let Err(e) = uci_run_batch(io, &cmds) {
+    if !ops.is_empty() && io.root_prefix().is_none() && io.path_executable(UCI_BIN) {
+        if let Err(e) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
             io.write_stderr(&format!("sqm-npu-ctl: host-limit commit failed: {}\n", errno_desc(e)));
             return 1;
         }
@@ -393,8 +513,22 @@ fn uci_persist_host_limit(io: &dyn CtlIo, mac: &[u8; 6], ip: &str, up_k: u32, dn
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
     if up_k == 0 && dn_k == 0 {
-        let cmds = vec![format!("delete sqm-npu.{sec_id}")];
-        return commit_host_limit(io, cmds, Some(mac), "");
+        let ops = if io.root_prefix().is_none() && io.path_executable(UCI_BIN) {
+            match uci_section_exists(io, &sec_id) {
+                Ok(true) => vec![UciTxOp::Delete(format!("sqm-npu.{sec_id}"))],
+                Ok(false) => Vec::new(),
+                Err(e) => {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                        errno_desc(e)
+                    ));
+                    return 1;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        return commit_host_limit(io, ops, Some(mac), "");
     }
     let mac_s = format_mac_str(mac);
     let safe_ip = if !ip.is_empty() && valid_ip_or_cidr(ip, false) {
@@ -402,18 +536,18 @@ fn uci_persist_host_limit(io: &dyn CtlIo, mac: &[u8; 6], ip: &str, up_k: u32, dn
     } else {
         ""
     };
-    let cmds = vec![
-        format!("set sqm-npu.{sec_id}=host_limit"),
-        format!("set sqm-npu.{sec_id}.mac='{mac_s}'"),
-        format!("set sqm-npu.{sec_id}.ip='{safe_ip}'"),
-        format!("set sqm-npu.{sec_id}.up_kbps='{up_k}'"),
-        format!("set sqm-npu.{sec_id}.down_kbps='{dn_k}'"),
+    let ops = vec![
+        UciTxOp::Set(format!("sqm-npu.{sec_id}=host_limit")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.mac={mac_s}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.ip={safe_ip}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.up_kbps={up_k}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.down_kbps={dn_k}")),
     ];
     let entry = format!(
         "config host_limit '{sec_id}'\n\toption mac '{mac_s}'\n\toption ip '{safe_ip}'\n\
          \toption up_kbps '{up_k}'\n\toption down_kbps '{dn_k}'\n"
     );
-    commit_host_limit(io, cmds, Some(mac), &entry)
+    commit_host_limit(io, ops, Some(mac), &entry)
 }
 
 pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
@@ -434,7 +568,9 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
 
     if args[2] == "clear" {
         let mut resp = box_zeroed::<zte_npu_clients_resp>();
-        let mut batch_cmds: Vec<String> = Vec::new();
+        let mut del_ops: Vec<UciTxOp> = Vec::new();
+        let mut seen_secs: Vec<String> = Vec::new();
+        let uci_doc = UciDoc::load(io, SQM_UCI_PATH).ok();
         resp.version = ZTE_NPU_CTL_VERSION;
         if io
             .ctl_call(
@@ -455,25 +591,34 @@ pub fn cmd_host_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
                     &mut req as *mut _ as *mut c_void,
                     true,
                 );
-                if batch_cmds.len() < 96 {
-                    batch_cmds.push(format!(
-                        "delete sqm-npu.hl_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                        ce.mac[0], ce.mac[1], ce.mac[2], ce.mac[3], ce.mac[4], ce.mac[5]
-                    ));
+                let sec_id = format!(
+                    "hl_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    ce.mac[0], ce.mac[1], ce.mac[2], ce.mac[3], ce.mac[4], ce.mac[5]
+                );
+                if del_ops.len() < 96
+                    && uci_doc
+                        .as_ref()
+                        .is_some_and(|d| d.find_named(None, Some(&sec_id)).is_some())
+                {
+                    del_ops.push(UciTxOp::Delete(format!("sqm-npu.{sec_id}")));
+                    seen_secs.push(sec_id);
                 }
             }
         }
-        if let Ok(doc) = UciDoc::load(io, SQM_UCI_PATH) {
+        if let Some(ref doc) = uci_doc {
             for s in &doc.secs {
-                if batch_cmds.len() >= 96 {
+                if del_ops.len() >= 96 {
                     break;
                 }
-                if s.stype == "host_limit" && valid_token_no_ctrl(&s.name, 32) {
-                    batch_cmds.push(format!("delete sqm-npu.{}", s.name));
+                if s.stype == "host_limit"
+                    && valid_token_no_ctrl(&s.name, 32)
+                    && !seen_secs.iter().any(|k| k == &s.name)
+                {
+                    del_ops.push(UciTxOp::Delete(format!("sqm-npu.{}", s.name)));
                 }
             }
         }
-        return commit_host_limit(io, batch_cmds, None, "");
+        return commit_host_limit(io, del_ops, None, "");
     }
 
     if args[2] == "del" && args.len() >= 4 {
@@ -614,18 +759,39 @@ fn uci_persist_app_limit(
     up_k: u32,
     dn_k: u32,
     opt_name: Option<&str>,
-) {
-    if io.root_prefix().is_some() || !io.path_executable("/sbin/uci") {
-        return;
+) -> Result<(), i32> {
+    if io.root_prefix().is_some() {
+        return Ok(());
+    }
+    if !io.path_executable(UCI_BIN) {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: failed to save app-limit to UCI: {UCI_BIN} is not executable\n"
+        ));
+        return Err(zte_sys::libc_ffi::ENOENT);
     }
     let sec_id = make_app_limit_sec_id(has_mac, mac, app_id, cat_id);
     if up_k == 0 && dn_k == 0 {
-        let cmds = vec![
-            format!("delete sqm-npu.{sec_id}"),
-            "commit sqm-npu".to_string(),
-        ];
-        let _ = uci_run_batch(io, &cmds);
-        return;
+        match uci_section_exists(io, &sec_id) {
+            Ok(true) => {
+                let ops = vec![UciTxOp::Delete(format!("sqm-npu.{sec_id}"))];
+                if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: failed to delete app-limit in UCI: {}\n",
+                        errno_desc(rc)
+                    ));
+                    return Err(rc);
+                }
+            }
+            Ok(false) => {}
+            Err(rc) => {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                    errno_desc(rc)
+                ));
+                return Err(rc);
+            }
+        }
+        return Ok(());
     }
 
     let mac_s = if has_mac {
@@ -643,20 +809,26 @@ fn uci_persist_app_limit(
         .collect();
     let safe_nm = truncate_utf8(&safe_nm, 47);
 
-    let mut cmds = vec![
-        format!("set sqm-npu.{sec_id}=app_limit"),
-        format!("set sqm-npu.{sec_id}.enabled='1'"),
-        format!("set sqm-npu.{sec_id}.app_id='{app_id}'"),
-        format!("set sqm-npu.{sec_id}.cat_id='{cat_id}'"),
-        format!("set sqm-npu.{sec_id}.mac='{mac_s}'"),
-        format!("set sqm-npu.{sec_id}.up_kbps='{up_k}'"),
-        format!("set sqm-npu.{sec_id}.down_kbps='{dn_k}'"),
+    let mut ops = vec![
+        UciTxOp::Set(format!("sqm-npu.{sec_id}=app_limit")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.enabled=1")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.app_id={app_id}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.cat_id={cat_id}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.mac={mac_s}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.up_kbps={up_k}")),
+        UciTxOp::Set(format!("sqm-npu.{sec_id}.down_kbps={dn_k}")),
     ];
     if !safe_nm.is_empty() {
-        cmds.push(format!("set sqm-npu.{sec_id}.name='{safe_nm}'"));
+        ops.push(UciTxOp::Set(format!("sqm-npu.{sec_id}.name={safe_nm}")));
     }
-    cmds.push("commit sqm-npu".to_string());
-    let _ = uci_run_batch(io, &cmds);
+    if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
+        io.write_stderr(&format!(
+            "sqm-npu-ctl: failed to save app-limit to UCI: {}\n",
+            errno_desc(rc)
+        ));
+        return Err(rc);
+    }
+    Ok(())
 }
 
 pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
@@ -667,16 +839,16 @@ pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
     if args[2] == "list" {
         let app_cat = load_oaf_catalog_tmpfs(io);
         let mut snap = box_zeroed::<zte_npu_sqm_snap_req>();
-        let mut fcaps = vec_zeroed::<zte_npu_sqm_flow_cap_entry>(256);
+        let mut fcaps = vec_zeroed::<zte_npu_sqm_flow_cap_entry>(512);
         snap.version = ZTE_NPU_CTL_VERSION;
-        snap.max_flow_caps = 256;
+        snap.max_flow_caps = 512;
         snap.flow_caps_ptr = fcaps.as_mut_ptr() as u64;
         let _ = io.ctl_call(
             ZTE_NPU_CTL_IOC_SQM_SNAP,
             &mut *snap as *mut _ as *mut c_void,
             false,
         );
-        let out_fc = (snap.out_flow_caps as usize).min(256);
+        let out_fc = (snap.out_flow_caps as usize).min(512);
         let mut jw = JsonWriter::with_capacity(2048);
         append_app_limits_json(&mut jw, io, &app_cat, None, &fcaps[..out_fc]);
         let mut out = jw.into_string();
@@ -687,21 +859,32 @@ pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
 
     if args[2] == "clear" {
         let _ = io.sqm_cmd("flow-cap clear-l7\n");
-        if io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
-            let mut batch_cmds: Vec<String> = Vec::new();
+        if io.root_prefix().is_none() {
+            if !io.path_executable(UCI_BIN) {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: failed to clear app-limit UCI entries: {UCI_BIN} is not executable\n"
+                ));
+                return 1;
+            }
+            let mut del_ops: Vec<UciTxOp> = Vec::new();
             if let Ok(doc) = UciDoc::load(io, SQM_UCI_PATH) {
                 for s in &doc.secs {
-                    if batch_cmds.len() >= 128 {
+                    if del_ops.len() >= 128 {
                         break;
                     }
                     if s.stype == "app_limit" && valid_token_no_ctrl(&s.name, 38) {
-                        batch_cmds.push(format!("delete sqm-npu.{}", s.name));
+                        del_ops.push(UciTxOp::Delete(format!("sqm-npu.{}", s.name)));
                     }
                 }
             }
-            if !batch_cmds.is_empty() {
-                batch_cmds.push("commit sqm-npu".to_string());
-                let _ = uci_run_batch(io, &batch_cmds);
+            if !del_ops.is_empty() {
+                if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &del_ops) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: failed to clear app-limit UCI entries: {}\n",
+                        errno_desc(rc)
+                    ));
+                    return 1;
+                }
             }
         }
         return 0;
@@ -738,7 +921,9 @@ pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
         };
         let cmd = format!("flow-cap set group any {lip} any any any 0 0 0 {tag}\n");
         let _ = io.sqm_cmd(&cmd);
-        uci_persist_app_limit(io, has_mac, &mac, app_id, cat_id, 0, 0, None);
+        if uci_persist_app_limit(io, has_mac, &mac, app_id, cat_id, 0, 0, None).is_err() {
+            return 1;
+        }
         return 0;
     }
 
@@ -797,7 +982,7 @@ pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
             ));
             return 1;
         }
-        uci_persist_app_limit(
+        if uci_persist_app_limit(
             io,
             has_mac,
             &mac,
@@ -806,7 +991,11 @@ pub fn cmd_app_limit(io: &dyn CtlIo, args: &[String]) -> i32 {
             up_k,
             dn_k,
             args.get(7).map(|s| s.as_str()),
-        );
+        )
+        .is_err()
+        {
+            return 1;
+        }
         return 0;
     }
 
@@ -841,13 +1030,18 @@ pub fn cmd_whitelist_add(io: &dyn CtlIo, entry: &str) -> i32 {
     if io.sqm_cmd(&cmd).is_err() {
         return 1;
     }
-    if io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
-        let cmds = vec![
-            format!("del_list sqm-npu.wan.whitelist_ip='{entry}'"),
-            format!("add_list sqm-npu.wan.whitelist_ip='{entry}'"),
-            "commit sqm-npu".to_string(),
+    if io.root_prefix().is_none() && io.path_executable(UCI_BIN) {
+        let ops = vec![
+            UciTxOp::DelList(format!("sqm-npu.wan.whitelist_ip={entry}")),
+            UciTxOp::AddList(format!("sqm-npu.wan.whitelist_ip={entry}")),
         ];
-        let _ = uci_run_batch(io, &cmds);
+        if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to persist whitelist entry: {}\n",
+                errno_desc(rc)
+            ));
+            return 1;
+        }
     }
     0
 }
@@ -863,12 +1057,15 @@ pub fn cmd_whitelist_del(io: &dyn CtlIo, entry: &str) -> i32 {
     if io.sqm_cmd(&cmd).is_err() {
         return 1;
     }
-    if io.root_prefix().is_none() && io.path_executable("/sbin/uci") {
-        let cmds = vec![
-            format!("del_list sqm-npu.wan.whitelist_ip='{entry}'"),
-            "commit sqm-npu".to_string(),
-        ];
-        let _ = uci_run_batch(io, &cmds);
+    if io.root_prefix().is_none() && io.path_executable(UCI_BIN) {
+        let ops = vec![UciTxOp::DelList(format!("sqm-npu.wan.whitelist_ip={entry}"))];
+        if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: failed to delete whitelist entry: {}\n",
+                errno_desc(rc)
+            ));
+            return 1;
+        }
     }
     0
 }
@@ -878,5 +1075,238 @@ pub fn cmd_reset_stats(io: &dyn CtlIo) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod pass3_limits_tests {
+    use super::*;
+    use crate::io_adapter::LocalTime;
+    use std::ffi::c_ulong;
+    use std::sync::Mutex;
+
+    struct RecordingUciIo {
+        calls: Mutex<Vec<Vec<String>>>,
+        fail_match: Option<String>,
+        qst: zte_npu_qos_status,
+        config_root: Option<std::path::PathBuf>,
+        stderr: Mutex<String>,
+    }
+
+    impl CtlIo for RecordingUciIo {
+        fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+            if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                unsafe { *(arg as *mut zte_npu_qos_status) = self.qst };
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_QOS_OP
+                || req == zte_sys::uapi_npu::ZTE_NPU_CTL_IOC_SQM_CMD
+            {
+                return Ok(());
+            }
+            Err(5)
+        }
+        fn resolve_path(&self, abs_path: &str) -> std::path::PathBuf {
+            if let Some(ref root) = self.config_root {
+                return root.join(abs_path.trim_start_matches('/'));
+            }
+            std::path::PathBuf::from(abs_path)
+        }
+        fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+            panic!("set-weights must not use uci batch via exec_pipe_stdin");
+        }
+        fn exec_capture(&self, argv: &[&str]) -> Result<String, i32> {
+            let line: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let joined = line.join(" ");
+            self.calls.lock().unwrap().push(line);
+            if let Some(ref needle) = self.fail_match {
+                if joined.contains(needle) {
+                    return Err(5);
+                }
+            }
+            Ok(String::new())
+        }
+        fn exec_capture_env(&self, _argv: &[&str], _k: &str, _v: &str) -> Result<String, i32> {
+            Ok(String::new())
+        }
+        fn path_executable(&self, abs_path: &str) -> bool {
+            abs_path == UCI_BIN
+        }
+        fn root_prefix(&self) -> Option<&str> {
+            None
+        }
+        fn now_epoch(&self) -> i64 {
+            0
+        }
+        fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+            None
+        }
+        fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+            (0, LocalTime::default())
+        }
+        fn mono_ns(&self) -> u64 {
+            0
+        }
+        fn clock_synced(&self) -> bool {
+            false
+        }
+        fn write_stdout(&self, _s: &str) {}
+        fn write_stderr(&self, s: &str) {
+            self.stderr.lock().unwrap().push_str(s);
+        }
+    }
+
+    #[test]
+    fn set_weights_uses_checked_uci_commands_and_reverts_on_failure() {
+        let args: Vec<String> = [
+            "sqm-npu-ctl", "set-weights", "1", "2", "3", "4", "5", "6", "7", "8", "0x03",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        // Failure on second UCI set must revert sqm-npu and never commit.
+        let io_mid_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: Some("strict_mask".to_string()),
+            qst: zte_npu_qos_status::default(),
+            config_root: None,
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_set_weights(&io_mid_fail, &args), 1);
+        let calls = io_mid_fail.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0][1], "set");
+        assert!(calls[0][2].starts_with("sqm-npu.wan.wan_weights="));
+        assert_eq!(calls[1][1], "set");
+        assert_eq!(calls[1][2], "sqm-npu.wan.strict_mask=3");
+        assert_eq!(calls[2], vec![UCI_BIN, "revert", SQM_UCI_PKG]);
+        assert!(
+            !calls.iter().any(|c| c.get(1).map(String::as_str) == Some("commit")),
+            "commit must never run after partial set failure: {calls:?}"
+        );
+
+        // Failure on commit must revert sqm-npu and return error.
+        let io_commit_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: Some("commit sqm-npu".to_string()),
+            qst: zte_npu_qos_status::default(),
+            config_root: None,
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_set_weights(&io_commit_fail, &args), 1);
+        let calls2 = io_commit_fail.calls.lock().unwrap();
+        assert_eq!(calls2.len(), 5, "{calls2:?}");
+        assert_eq!(calls2[3], vec![UCI_BIN, "commit", SQM_UCI_PKG]);
+        assert_eq!(calls2[4], vec![UCI_BIN, "revert", SQM_UCI_PKG]);
+    }
+
+    #[test]
+    fn app_limit_set_and_del_propagate_uci_persistence_failures() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_pass4_applim_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        let sec_id = make_app_limit_sec_id(false, &[0; 6], 5101, 0);
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            format!("config app_limit '{sec_id}'\n\toption app_id '5101'\n"),
+        )
+        .unwrap();
+
+        let set_args: Vec<String> = [
+            "sqm-npu-ctl",
+            "app-limit",
+            "set",
+            "app:5101",
+            "any",
+            "1000",
+            "2000",
+            "WeChat",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let io_set_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: Some("commit sqm-npu".to_string()),
+            qst: zte_npu_qos_status::default(),
+            config_root: Some(dir.clone()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_app_limit(&io_set_fail, &set_args), 1);
+        assert!(io_set_fail
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("failed to save app-limit to UCI"));
+        assert_eq!(
+            io_set_fail.calls.lock().unwrap().last().unwrap(),
+            &vec![UCI_BIN.to_string(), "revert".to_string(), SQM_UCI_PKG.to_string()]
+        );
+
+        let del_args: Vec<String> = ["sqm-npu-ctl", "app-limit", "del", "app:5101", "any"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let io_del_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: Some(format!("delete sqm-npu.{sec_id}")),
+            qst: zte_npu_qos_status::default(),
+            config_root: Some(dir.clone()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_app_limit(&io_del_fail, &del_args), 1);
+        assert!(io_del_fail
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("failed to delete app-limit in UCI"));
+        assert_eq!(
+            *io_del_fail.calls.lock().unwrap(),
+            vec![vec![
+                UCI_BIN.to_string(),
+                "delete".to_string(),
+                format!("sqm-npu.{sec_id}"),
+            ]]
+        );
+
+        let io_del_commit_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: Some("commit sqm-npu".to_string()),
+            qst: zte_npu_qos_status::default(),
+            config_root: Some(dir.clone()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_app_limit(&io_del_commit_fail, &del_args), 1);
+        assert!(io_del_commit_fail
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("failed to delete app-limit in UCI"));
+        assert_eq!(
+            io_del_commit_fail.calls.lock().unwrap().last().unwrap(),
+            &vec![UCI_BIN.to_string(), "revert".to_string(), SQM_UCI_PKG.to_string()]
+        );
+
+        let unreadable_dir = dir.join("unreadable");
+        fs::create_dir_all(unreadable_dir.join("etc/config/sqm-npu")).unwrap();
+        let io_del_read_fail = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: None,
+            qst: zte_npu_qos_status::default(),
+            config_root: Some(unreadable_dir),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_app_limit(&io_del_read_fail, &del_args), 1);
+        assert!(io_del_read_fail
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("failed to read /etc/config/sqm-npu"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

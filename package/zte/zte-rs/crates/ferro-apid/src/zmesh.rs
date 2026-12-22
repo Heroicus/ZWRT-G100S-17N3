@@ -16,19 +16,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::monotonic_ms;
 use zwrt_txcfg::write_file_atomic;
 
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, extract_json_i64_flex, extract_json_u64_flex,
     find_json_array_body, is_live_openwrt_host, is_valid_uci_value, load_tsv_map, parse_uci_file,
     run_uci, run_uci_quiet, run_uci_set_kv, save_tsv_map, spawn_detached, split_json_array_objects,
-    write_board_header,
+    write_board_header, UciSection,
 };
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
@@ -181,30 +182,163 @@ fn current_mesh_arch_mode(sysroot: Option<&Path>) -> String {
     }
 }
 
-/// Read the main router's active Wi-Fi key (>= 8 bytes) from `/etc/config/wireless` so blank-password
-/// Mesh sync/save NEVER downgrades encrypted Wi-Fi to open (`none`).
-fn read_primary_wifi_passphrase(sysroot: Option<&Path>) -> Option<String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrimaryWifiCreds {
+    pub ssid: String,
+    pub encryption: String,
+    pub key: String,
+    pub ssid_5g: Option<String>,
+    pub encryption_5g: Option<String>,
+    pub key_5g: Option<String>,
+    pub smart_connect: bool,
+}
+
+pub(crate) fn is_placeholder_mesh_ssid(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("zmesh") || t.eq_ignore_ascii_case("zwrt")
+}
+
+fn pick_primary_ap_for_band<'a>(
+    w_uci: &'a [UciSection],
+    radio_names: &[&str],
+) -> Option<&'a UciSection> {
+    let mut best: Option<(&'a UciSection, u8)> = None;
+    for s in w_uci {
+        if s.stype != "wifi-iface"
+            || s.opt_bool("disabled", false)
+            || s.opt_bool("zmesh_suspended", false)
+            || s.opt_bool("isolate", false)
+            || s.opt("mode").unwrap_or("ap") != "ap"
+            || s.opt("network").unwrap_or("lan") != "lan"
+        {
+            continue;
+        }
+        if s.name == "zte_wifi7_mlo"
+            || s.opt_bool("mlo", false)
+            || s.lists.get("device").is_some_and(|l| l.len() > 1)
+        {
+            continue;
+        }
+        if s.name.starts_with("zmesh_guest_")
+            || s.name.starts_with("zmesh_iot_")
+            || s.name.starts_with("zmesh_extra_")
+            || s.name.starts_with("zmesh_ext")
+            || s.name.starts_with("zmesh_bh_")
+        {
+            continue;
+        }
+        let dev = s.opt("device").unwrap_or("");
+        if !radio_names.is_empty() && !radio_names.iter().any(|&r| r == dev) {
+            continue;
+        }
+        if is_placeholder_mesh_ssid(s.opt("ssid").unwrap_or("")) {
+            continue;
+        }
+        let has_key = s.opt("key").is_some_and(|k| k.len() >= 8);
+        let base_prio: u8 = if s.name.starts_with("zmesh_ap_") {
+            30
+        } else if s.name.starts_with("default_") {
+            20
+        } else {
+            10
+        };
+        let prio = base_prio + if has_key { 5 } else { 0 };
+        if best.is_none_or(|(_, bp)| prio > bp) {
+            best = Some((s, prio));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+/// Read the main router's complete active primary Wi-Fi credentials (SSID + encryption + key,
+/// plus split-band 5G credentials when applicable) from `/etc/config/wireless`.
+pub(crate) fn read_primary_wifi_credentials(sysroot: Option<&Path>) -> Option<PrimaryWifiCreds> {
     let w_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     // 1. Prefer enabled MLO primary AP (`zte_wifi7_mlo` or `mlo='1'`)
     if let Some(sec) = w_uci.iter().find(|s| {
         s.stype == "wifi-iface"
             && !s.opt_bool("disabled", false)
             && (s.name == "zte_wifi7_mlo" || s.opt_bool("mlo", false))
+            && !is_placeholder_mesh_ssid(s.opt("ssid").unwrap_or(""))
             && s.opt("key").is_some_and(|k| k.len() >= 8)
     }) {
-        return sec.opt("key").map(|k| k.to_string());
+        return Some(PrimaryWifiCreds {
+            ssid: sec.opt("ssid").unwrap_or("").trim().to_string(),
+            encryption: sec.opt("encryption").unwrap_or("sae-mixed").to_string(),
+            key: sec.opt("key").unwrap_or("").to_string(),
+            ssid_5g: None,
+            encryption_5g: None,
+            key_5g: None,
+            smart_connect: true,
+        });
     }
-    // 2. Fallback: first enabled LAN AP with a valid passphrase
-    w_uci
-        .iter()
-        .find(|s| {
-            s.stype == "wifi-iface"
-                && !s.opt_bool("disabled", false)
-                && s.opt("mode").unwrap_or("ap") == "ap"
-                && s.opt("network").unwrap_or("lan") == "lan"
-                && s.opt("key").is_some_and(|k| k.len() >= 8)
-        })
-        .and_then(|s| s.opt("key").map(|k| k.to_string()))
+
+    let mut radios_2g: Vec<&str> = Vec::new();
+    let mut radios_5g: Vec<&str> = Vec::new();
+    for r in &w_uci {
+        if r.stype != "wifi-device" {
+            continue;
+        }
+        let band = r.opt("band").unwrap_or("").to_ascii_lowercase();
+        if band == "5g" || band == "6g" || (band.is_empty() && r.name == "radio1") {
+            radios_5g.push(r.name.as_str());
+        } else {
+            radios_2g.push(r.name.as_str());
+        }
+    }
+    if radios_2g.is_empty() {
+        radios_2g.push("radio0");
+    }
+    if radios_5g.is_empty() {
+        radios_5g.push("radio1");
+    }
+
+    let ap2 = pick_primary_ap_for_band(&w_uci, &radios_2g);
+    let ap5 = pick_primary_ap_for_band(&w_uci, &radios_5g);
+    let main_ap = ap2
+        .filter(|s| s.opt("key").is_some_and(|k| k.len() >= 8))
+        .or_else(|| ap5.filter(|s| s.opt("key").is_some_and(|k| k.len() >= 8)))
+        .or(ap2)
+        .or(ap5)
+        .or_else(|| pick_primary_ap_for_band(&w_uci, &[]))?;
+    let main_key = main_ap.opt("key").filter(|k| k.len() >= 8)?.to_string();
+    let main_ssid = main_ap.opt("ssid").unwrap_or("").trim().to_string();
+    if is_placeholder_mesh_ssid(&main_ssid) {
+        return None;
+    }
+    let main_enc = main_ap.opt("encryption").unwrap_or("sae-mixed").to_string();
+
+    let (ssid_5g, encryption_5g, key_5g, smart_connect) = match (ap2, ap5) {
+        (Some(a2), Some(a5)) => {
+            let s2 = a2.opt("ssid").unwrap_or("").trim();
+            let s5 = a5.opt("ssid").unwrap_or("").trim();
+            let e5 = a5.opt("encryption").unwrap_or(&main_enc).to_string();
+            let k5 = a5.opt("key").filter(|k| k.len() >= 8).map(|k| k.to_string());
+            if !is_placeholder_mesh_ssid(s5) && s5 != s2 {
+                (Some(s5.to_string()), Some(e5), k5, false)
+            } else {
+                (None, None, None, true)
+            }
+        }
+        _ => (None, None, None, true),
+    };
+
+    Some(PrimaryWifiCreds {
+        ssid: main_ssid,
+        encryption: main_enc,
+        key: main_key,
+        ssid_5g,
+        encryption_5g,
+        key_5g,
+        smart_connect,
+    })
+}
+
+/// Read the main router's active Wi-Fi key (>= 8 bytes) from `/etc/config/wireless` so blank-password
+/// Mesh sync/save NEVER downgrades encrypted Wi-Fi to open (`none`).
+#[cfg(test)]
+fn read_primary_wifi_passphrase(sysroot: Option<&Path>) -> Option<String> {
+    read_primary_wifi_credentials(sysroot).map(|c| c.key)
 }
 
 /// Extract a balanced JSON object `{ ... }` value for a top-level or nested key.
@@ -466,6 +600,254 @@ fn fetch_zmesh_nodes_json(sysroot: Option<&Path>) -> Option<String> {
     read_fixture_json(sysroot, "tmp/zmesh_nodes.json")
 }
 
+/// Wireless client associated with a remote Mesh / FTTR sub-node reported by `zmeshd`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MeshRemoteWifiClient {
+    pub ip: String,
+    pub hostname: String,
+    pub band: String,
+    pub phy_mode: String,
+    pub signal_dbm: Option<i32>,
+    pub tx_mbps: Option<f64>,
+    pub rx_mbps: Option<f64>,
+    pub managed_node: bool,
+}
+
+const MAX_REMOTE_STA_AGE_MS: u64 = 120_000;
+const ZMESH_SKIP_LOCAL_SYNC_PATH: &str = "/var/run/zmesh/skip_local_sync";
+static ZMESH_SKIP_SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+struct SkipLocalSyncGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+    path: PathBuf,
+}
+
+impl<'a> SkipLocalSyncGuard<'a> {
+    fn acquire() -> Result<Self, String> {
+        Self::acquire_at(Path::new(ZMESH_SKIP_LOCAL_SYNC_PATH))
+    }
+
+    fn acquire_at(path: &Path) -> Result<Self, String> {
+        let lock = ZMESH_SKIP_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "create skip_local_sync dir failed ({}): {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| format!("open skip_local_sync marker failed ({}): {e}", path.display()))?;
+        if let Err(e) = file
+            .write_all(b"1\n")
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(format!(
+                "write skip_local_sync marker failed ({}): {e}",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(path);
+                return Err(format!(
+                    "chmod skip_local_sync marker failed ({}): {e}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(Self {
+            _lock: lock,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for SkipLocalSyncGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_stale_remote_client(cobj: &str) -> bool {
+    extract_json_u64(cobj, "age_ms").is_some_and(|age| age > MAX_REMOTE_STA_AGE_MS)
+}
+
+pub(crate) fn parse_mesh_remote_wifi_clients_json(
+    raw_nodes_result: &str,
+) -> BTreeMap<String, MeshRemoteWifiClient> {
+    let mut out: BTreeMap<String, MeshRemoteWifiClient> = BTreeMap::new();
+    let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
+        return out;
+    };
+    for obj in split_json_array_objects(arr_body) {
+        if extract_json_bool(obj, "online") == Some(false) {
+            continue;
+        }
+        let managed_node = extract_json_bool(obj, "managed").unwrap_or(true);
+        let Some(cb) = find_json_array_body(obj, "clients") else {
+            continue;
+        };
+        for cobj in split_json_array_objects(cb) {
+            if is_stale_remote_client(cobj) {
+                continue;
+            }
+            let Some(mac_raw) = extract_json_string(cobj, "mac") else {
+                continue;
+            };
+            let mac = mac_raw.trim().replace('-', ":").to_ascii_lowercase();
+            if !is_valid_mac_colon(&mac)
+                || mac == "00:00:00:00:00:00"
+                || mac == "ff:ff:ff:ff:ff:ff"
+            {
+                continue;
+            }
+            let conn_type = extract_json_string(cobj, "conn_type")
+                .or_else(|| extract_json_string(cobj, "access_type"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if conn_type.starts_with("wired")
+                || conn_type.starts_with("lan")
+                || conn_type.starts_with("eth")
+            {
+                continue;
+            }
+            let band = extract_json_string(cobj, "band").unwrap_or_default();
+            let phy_mode = extract_json_string(cobj, "phy_mode").unwrap_or_default();
+            let bssid = extract_json_string(cobj, "bssid").unwrap_or_default();
+            let signal_dbm = extract_json_i64_flex(cobj, "signal")
+                .or_else(|| extract_json_i64_flex(cobj, "signal_dbm"))
+                .or_else(|| extract_json_i64_flex(cobj, "rssi"))
+                .filter(|&v| (-120..0).contains(&v))
+                .map(|v| v as i32);
+            let is_wifi = conn_type.starts_with("wifi")
+                || conn_type.starts_with("wireless")
+                || signal_dbm.is_some()
+                || !band.trim().is_empty()
+                || (!bssid.trim().is_empty() && bssid.trim() != "00:00:00:00:00:00");
+            if !is_wifi {
+                continue;
+            }
+            let tx_mbps = extract_json_u64(cobj, "tx_mbps")
+                .or_else(|| extract_json_u64(cobj, "tx_rate_mbps"))
+                .filter(|&v| v > 0)
+                .map(|v| v as f64);
+            let rx_mbps = extract_json_u64(cobj, "rx_mbps")
+                .or_else(|| extract_json_u64(cobj, "rx_rate_mbps"))
+                .filter(|&v| v > 0)
+                .map(|v| v as f64);
+            let ip = extract_json_string(cobj, "ip").unwrap_or_default();
+            let hostname = extract_json_string(cobj, "hostname")
+                .filter(|h| h != "*")
+                .unwrap_or_default();
+
+            let cand = MeshRemoteWifiClient {
+                ip,
+                hostname,
+                band: band.trim().to_string(),
+                phy_mode: phy_mode.trim().to_string(),
+                signal_dbm,
+                tx_mbps,
+                rx_mbps,
+                managed_node,
+            };
+            match out.get_mut(&mac) {
+                Some(prev) => {
+                    let better_sig = match (prev.signal_dbm, cand.signal_dbm) {
+                        (None, Some(_)) => true,
+                        (Some(a), Some(b)) => b > a,
+                        _ => false,
+                    };
+                    if better_sig {
+                        *prev = cand;
+                    } else {
+                        if prev.ip.is_empty() && !cand.ip.is_empty() {
+                            prev.ip = cand.ip;
+                        }
+                        if prev.hostname.is_empty() && !cand.hostname.is_empty() {
+                            prev.hostname = cand.hostname;
+                        }
+                        if prev.band.is_empty() && !cand.band.is_empty() {
+                            prev.band = cand.band;
+                        }
+                        if prev.phy_mode.is_empty() && !cand.phy_mode.is_empty() {
+                            prev.phy_mode = cand.phy_mode;
+                        }
+                        if prev.tx_mbps.is_none() {
+                            prev.tx_mbps = cand.tx_mbps;
+                        }
+                        if prev.rx_mbps.is_none() {
+                            prev.rx_mbps = cand.rx_mbps;
+                        }
+                    }
+                }
+                None => {
+                    out.insert(mac, cand);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fast TTL-cached lookup of remote Wi-Fi clients associated with Mesh / FTTR sub-nodes
+/// so Overview and Clients never misclassify sub-node wireless devices behind `lan1`/`fttr0`
+/// as wired LAN devices.
+pub(crate) fn fetch_mesh_remote_wifi_clients(
+    sysroot: Option<&Path>,
+) -> BTreeMap<String, MeshRemoteWifiClient> {
+    if sysroot.is_some() {
+        let raw = zmesh_rpc_call(sysroot, "zmesh.nodes.list", None, 400)
+            .ok()
+            .or_else(|| read_fixture_json(sysroot, "tmp/zmesh_nodes.json"));
+        return raw
+            .as_deref()
+            .map(parse_mesh_remote_wifi_clients_json)
+            .unwrap_or_default();
+    }
+    static CACHE: OnceLock<Mutex<(u64, BTreeMap<String, MeshRemoteWifiClient>)>> = OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new((0, BTreeMap::new())));
+    let now = monotonic_ms();
+    {
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != 0 && now.saturating_sub(g.0) < 3000 {
+            return g.1.clone();
+        }
+    }
+    let fresh = if Path::new(ZMESH_SOCK_PATH).exists() {
+        zmesh_rpc_call(None, "zmesh.nodes.list", None, 400)
+            .ok()
+            .as_deref()
+            .map(parse_mesh_remote_wifi_clients_json)
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = monotonic_ms().max(1);
+    g.1 = fresh.clone();
+    fresh
+}
+
 fn fetch_zmesh_modules_json(sysroot: Option<&Path>) -> Option<String> {
     if let Ok(res) = zmesh_rpc_call(sysroot, "zmesh.modules.list", None, 2000) {
         return Some(res);
@@ -592,8 +974,13 @@ fn normalize_and_partition_nodes(
             (0, None)
         };
         let (client_count, raw_clients) = if let Some(cb) = find_json_array_body(obj, "clients") {
-            let items = split_json_array_objects(cb);
-            (items.len() as u64, Some(format!("[{cb}]")))
+            let fresh_items: Vec<&str> = split_json_array_objects(cb)
+                .into_iter()
+                .filter(|cobj| !is_stale_remote_client(cobj))
+                .collect();
+            let count = fresh_items.len() as u64;
+            let filtered = format!("[{}]", fresh_items.join(","));
+            (count, Some(filtered))
         } else {
             (extract_json_u64(obj, "clients").unwrap_or(0), None)
         };
@@ -751,6 +1138,29 @@ fn write_protocols_array(w: &mut JsonWriter, live_modules: Option<&str>, zmeshd_
     w.end_arr();
 }
 
+/// Shared per-field RSSI threshold resolver used by BOTH `/api/wireless/mesh` and `/api/wireless/roaming`.
+/// Precedence per field: `zte_roam.global` -> `zmesh.global` -> legacy `zte_mesh` -> `-72` / `-78`.
+pub(crate) fn resolve_unified_roam_rssi(
+    rsec: Option<&UciSection>,
+    zsec: Option<&UciSection>,
+    lsec: Option<&UciSection>,
+) -> (i64, i64) {
+    let r5 = rsec
+        .and_then(|rs| rs.opt("roam_rssi_5g").or_else(|| rs.opt("roam_rssi_threshold")))
+        .or_else(|| {
+            zsec.and_then(|s| s.opt("roam_rssi_5g").or_else(|| s.opt("roam_rssi_threshold")))
+        })
+        .or_else(|| lsec.and_then(|s| s.opt("rssi_steer_threshold")))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-72);
+    let r2 = rsec
+        .and_then(|rs| rs.opt("roam_rssi_2g"))
+        .or_else(|| zsec.and_then(|s| s.opt("roam_rssi_2g")))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-78);
+    (r5, r2)
+}
+
 /// `GET /api/wireless/mesh`: Full ZMesh + prplMesh live topology, discovery, protocol matrix & UCI state.
 pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let zmesh_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
@@ -879,31 +1289,7 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         .map(|s| s.opt_bool("roam_11r", false))
         .or_else(|| lsec.map(|s| s.opt_bool("ieee80211r", false)))
         .unwrap_or(false);
-    // Unify RSSI thresholds with `/api/wireless/roaming` (`zte_roam.global` is authoritative
-    // when present, falling back to `zmesh.global` / legacy `zte_mesh`, then `-72` / `-78`).
-    let (roam_rssi_5g, roam_rssi_2g) = if let Some(rs) = rsec {
-        let r5 = rs
-            .opt("roam_rssi_5g")
-            .or_else(|| rs.opt("roam_rssi_threshold"))
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(-72);
-        let r2 = rs
-            .opt("roam_rssi_2g")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(-78);
-        (r5, r2)
-    } else {
-        let r5 = zsec
-            .and_then(|s| s.opt("roam_rssi_5g").or_else(|| s.opt("roam_rssi_threshold")))
-            .or_else(|| lsec.and_then(|s| s.opt("rssi_steer_threshold")))
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(-72);
-        let r2 = zsec
-            .and_then(|s| s.opt("roam_rssi_2g"))
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(-78);
-        (r5, r2)
-    };
+    let (roam_rssi_5g, roam_rssi_2g) = resolve_unified_roam_rssi(rsec, zsec, lsec);
     let roam_rssi_threshold = roam_rssi_5g;
 
     let ssid = live_zstatus
@@ -1139,9 +1525,238 @@ fn chmod_0600_quiet(path: &Path) {
 
 struct SavedMeshSettings {
     enabled: Option<bool>,
+    prev_enabled: bool,
+    user_disabled: bool,
     arch_mode: String,
     role: String,
     role_changed: bool,
+}
+
+fn compute_user_disabled_update(
+    prev_enabled: bool,
+    prev_user_disabled: bool,
+    enabled_opt: Option<bool>,
+    req_user_disabled: Option<bool>,
+    role: &str,
+    role_changed: bool,
+) -> (Option<bool>, bool) {
+    if req_user_disabled == Some(true) {
+        (Some(true), true)
+    } else if enabled_opt == Some(true) || (role_changed && role == "agent") {
+        (Some(false), false)
+    } else if prev_enabled && enabled_opt == Some(false) && role == "agent" {
+        (Some(true), true)
+    } else {
+        (None, prev_user_disabled)
+    }
+}
+
+fn should_stop_zmesh_agent_when_disabled(saved: &SavedMeshSettings) -> bool {
+    if saved.role != "agent" {
+        return true;
+    }
+    saved.user_disabled || (saved.prev_enabled && saved.enabled == Some(false))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CoherentCredDecision {
+    KeepExistingAndApply {
+        ssid: Option<String>,
+        encryption: Option<String>,
+        passphrase: Option<String>,
+    },
+    ReplaceAllFromPrimary(PrimaryWifiCreds),
+    DropOrphanedSecretOnPlaceholder,
+}
+
+/// Validate and decide an atomic update for `(ssid, encryption, passphrase)`.
+/// Never allows placeholder `ZMesh`/`ZWRT` SSID to be combined with any real password,
+/// and never pairs a newly entered SSID with an orphaned secret from a placeholder entry.
+fn decide_coherent_mesh_cred_update(
+    existing_ssid: &str,
+    existing_psk: Option<&str>,
+    req_ssid: Option<&str>,
+    req_enc: Option<&str>,
+    req_psk: Option<&str>,
+    clear_passphrase: bool,
+    primary_creds: Option<&PrimaryWifiCreds>,
+) -> Result<CoherentCredDecision, String> {
+    let req_ssid_trimmed = req_ssid.map(str::trim);
+    if let Some(s) = req_ssid_trimmed {
+        if !s.is_empty() && (s.len() > 32 || !is_valid_uci_value(s)) {
+            return Err("ssid must be <= 32 bytes with no control characters".to_string());
+        }
+    }
+    let req_psk_nonempty = req_psk.filter(|p| !p.is_empty());
+    if let Some(p) = req_psk_nonempty {
+        if p.len() < 8 || p.len() > 63 || !is_valid_uci_value(p) {
+            return Err("Mesh 同步密码长度必须为 8 至 63 字节".to_string());
+        }
+    }
+
+    if clear_passphrase {
+        return match primary_creds {
+            Some(c) => Ok(CoherentCredDecision::ReplaceAllFromPrimary(c.clone())),
+            None => Err(
+                "无法清空 Mesh 同步密码：主路由未配置有效加密口令，避免降级为开放 Wi-Fi"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let existing_ssid_t = existing_ssid.trim();
+    let eff_ssid = req_ssid_trimmed.unwrap_or(existing_ssid_t);
+    let explicit_placeholder_ssid =
+        req_ssid_trimmed.is_some_and(|s| !s.is_empty() && is_placeholder_mesh_ssid(s));
+
+    if is_placeholder_mesh_ssid(eff_ssid) {
+        if req_psk_nonempty.is_some() || explicit_placeholder_ssid {
+            return Err(
+                "不能使用占位 SSID（ZMesh/ZWRT）保存或下发 Wi-Fi 凭据，请填写实际 SSID 或留空以从主路由完整继承"
+                    .to_string(),
+            );
+        }
+        return match primary_creds {
+            Some(c) => Ok(CoherentCredDecision::ReplaceAllFromPrimary(c.clone())),
+            None if existing_psk.is_some() => {
+                Ok(CoherentCredDecision::DropOrphanedSecretOnPlaceholder)
+            }
+            None => Ok(CoherentCredDecision::KeepExistingAndApply {
+                ssid: req_ssid_trimmed.map(str::to_string),
+                encryption: req_enc
+                    .filter(|e| matches!(*e, "sae-mixed" | "psk2" | "sae"))
+                    .map(str::to_string),
+                passphrase: None,
+            }),
+        };
+    }
+
+    if is_placeholder_mesh_ssid(existing_ssid_t) && req_psk_nonempty.is_none() {
+        return Err("从占位 SSID 切换为自定义 SSID 时必须同时填写 8 至 63 字节密码".to_string());
+    }
+    if req_psk_nonempty.is_none() && existing_psk.is_none() {
+        if req_ssid_trimmed.is_none() {
+            if let Some(c) = primary_creds {
+                return Ok(CoherentCredDecision::ReplaceAllFromPrimary(c.clone()));
+            }
+        }
+        return Err("首次配置自定义 Mesh SSID 时必须同时填写 8 至 63 字节密码".to_string());
+    }
+
+    Ok(CoherentCredDecision::KeepExistingAndApply {
+        ssid: req_ssid_trimmed.map(str::to_string),
+        encryption: req_enc
+            .filter(|e| matches!(*e, "sae-mixed" | "psk2" | "sae"))
+            .map(str::to_string),
+        passphrase: req_psk_nonempty.map(str::to_string),
+    })
+}
+
+fn uci_delete_optional(key: &str) -> Result<(), String> {
+    match run_uci(&["delete", key]) {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("Entry not found") || e.contains("Not found") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_primary_creds_to_zmesh_uci_with<S, D, R>(
+    creds: &PrimaryWifiCreds,
+    mut set_kv: S,
+    mut del_opt: D,
+    mut revert: R,
+) -> Result<(), String>
+where
+    S: FnMut(&str, &str) -> Result<(), String>,
+    D: FnMut(&str) -> Result<(), String>,
+    R: FnMut() -> Result<(), String>,
+{
+    if is_placeholder_mesh_ssid(&creds.ssid) {
+        return Err("拒绝写入占位主路由 SSID（ZMesh/ZWRT）到 zmesh UCI".to_string());
+    }
+    if let Some(ref s5) = creds.ssid_5g {
+        if is_placeholder_mesh_ssid(s5) {
+            return Err("拒绝写入占位 5G SSID（ZMesh/ZWRT）到 zmesh UCI".to_string());
+        }
+    }
+    let res = (|| -> Result<(), String> {
+        set_kv("zmesh.global", "zmesh")?;
+        set_kv("zmesh.global.ssid", &creds.ssid)?;
+        set_kv("zmesh.global.encryption", &creds.encryption)?;
+        set_kv("zmesh.global.passphrase", &creds.key)?;
+        del_opt("zmesh.global.key")?;
+        set_kv(
+            "zmesh.global.smart_connect",
+            if creds.smart_connect { "1" } else { "0" },
+        )?;
+        if !creds.smart_connect {
+            if let Some(ref s5) = creds.ssid_5g {
+                set_kv("zmesh.global.ssid_5g", s5)?;
+            } else {
+                del_opt("zmesh.global.ssid_5g")?;
+            }
+            if let Some(ref e5) = creds.encryption_5g {
+                set_kv("zmesh.global.encryption_5g", e5)?;
+            } else {
+                del_opt("zmesh.global.encryption_5g")?;
+            }
+            if let Some(ref k5) = creds.key_5g {
+                set_kv("zmesh.global.passphrase_5g", k5)?;
+            } else {
+                del_opt("zmesh.global.passphrase_5g")?;
+            }
+            del_opt("zmesh.global.key_5g")?;
+        } else {
+            del_opt("zmesh.global.ssid_5g")?;
+            del_opt("zmesh.global.encryption_5g")?;
+            del_opt("zmesh.global.passphrase_5g")?;
+            del_opt("zmesh.global.key_5g")?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = revert();
+    }
+    res
+}
+
+fn cleanup_placeholder_ssid5_uci_with<D>(
+    eff_smart_connect: bool,
+    existing_ssid5: Option<&str>,
+    req_ssid5: Option<&str>,
+    req_enc5: Option<&str>,
+    req_psk5: Option<&str>,
+    mut del_opt: D,
+) -> Result<bool, String>
+where
+    D: FnMut(&str) -> Result<(), String>,
+{
+    let is_ph = existing_ssid5.is_some_and(is_placeholder_mesh_ssid);
+    let is_nonempty_ph =
+        existing_ssid5.is_some_and(|s| !s.trim().is_empty() && is_placeholder_mesh_ssid(s));
+    if !eff_smart_connect && req_ssid5.is_none() && is_ph {
+        del_opt("zmesh.global.ssid_5g")?;
+        if is_nonempty_ph {
+            if req_enc5.is_none() {
+                del_opt("zmesh.global.encryption_5g")?;
+            }
+            if req_psk5.is_none() && req_enc5 != Some("none") {
+                del_opt("zmesh.global.passphrase_5g")?;
+                del_opt("zmesh.global.key_5g")?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn write_primary_creds_to_zmesh_uci(creds: &PrimaryWifiCreds) -> Result<(), String> {
+    write_primary_creds_to_zmesh_uci_with(
+        creds,
+        |k, v| run_uci_set_kv(k, v),
+        uci_delete_optional,
+        || run_uci(&["revert", "zmesh"]).map(|_| ()),
+    )
 }
 
 fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String> {
@@ -1151,16 +1766,23 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
         .find(|s| s.name == "global")
         .or_else(|| existing.first());
 
-    let _ = run_uci_set_kv("zmesh.global", "zmesh");
-
     let enabled_opt = extract_json_bool(body, "enabled");
-    if let Some(en) = enabled_opt {
-        let _ = run_uci_set_kv("zmesh.global.enabled", if en { "1" } else { "0" });
-    }
-
+    let req_user_disabled = extract_json_bool(body, "user_disabled");
+    let prev_enabled = existing_sec
+        .map(|s| s.opt_bool("enabled", false))
+        .unwrap_or(false);
+    let prev_user_disabled = existing_sec
+        .and_then(|s| s.opt("user_disabled"))
+        .map(|v| matches!(v, "1" | "true" | "yes" | "on"))
+        .unwrap_or_else(|| {
+            let zte = parse_uci_file(Path::new("/etc/config/zte_mesh"));
+            zte.iter()
+                .find(|s| s.name == "global")
+                .map(|s| s.opt_bool("user_disabled", false))
+                .unwrap_or(false)
+        });
     let arch_mode = if let Some(am) = extract_json_string(body, "arch_mode") {
         if matches!(am.as_str(), "zmesh_hybrid" | "prplmesh") {
-            let _ = run_uci_set_kv("zmesh.global.arch_mode", &am);
             am
         } else {
             return Err(format!("invalid arch_mode: {am}"));
@@ -1177,162 +1799,251 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
         .unwrap_or("controller")
         .to_string();
     let role = if let Some(r_raw) = extract_json_string(body, "role") {
-        let norm = match r_raw.as_str() {
-            "controller" | "auto" => "controller",
-            "agent" => "agent",
+        match r_raw.as_str() {
+            "controller" | "auto" => "controller".to_string(),
+            "agent" => "agent".to_string(),
             _ => return Err(format!("invalid role: {r_raw}")),
-        };
-        let _ = run_uci_set_kv("zmesh.global.role", norm);
-        norm.to_string()
+        }
     } else {
         prev_role.clone()
     };
     let role_changed = prev_role != role;
 
-    if let Some(bh_raw) = extract_json_string(body, "backhaul_mode")
+    let backhaul_norm = if let Some(bh_raw) = extract_json_string(body, "backhaul_mode")
         .or_else(|| extract_json_string(body, "backhaul"))
     {
-        let norm = match bh_raw.as_str() {
+        Some(match bh_raw.as_str() {
             "auto" => "auto",
             "wired" | "ethernet" => "wired",
             "wireless" => "wireless",
             _ => return Err(format!("invalid backhaul_mode: {bh_raw}")),
-        };
-        let _ = run_uci_set_kv("zmesh.global.backhaul_mode", norm);
-    }
+        })
+    } else {
+        None
+    };
 
-    for (json_k, uci_k) in [
-        ("blind_plug_wan", "zmesh.global.blind_plug_wan"),
-        ("oem_direct_pair", "zmesh.global.oem_direct_pair"),
-        ("wps_gate_1905", "zmesh.global.wps_gate_1905"),
-        ("fttr_auto_enroll", "zmesh.global.fttr_auto_enroll"),
-        ("fttr_cascade", "zmesh.global.fttr_cascade"),
-        ("smart_connect", "zmesh.global.smart_connect"),
-        ("roam_11k", "zmesh.global.roam_11k"),
-        ("roam_11v", "zmesh.global.roam_11v"),
-        ("roam_11r", "zmesh.global.roam_11r"),
-    ] {
-        if let Some(v) = extract_json_bool(body, json_k) {
-            let _ = run_uci_set_kv(uci_k, if v { "1" } else { "0" });
-        }
-    }
-    if let Some(m11r) = extract_json_string(body, "roam_11r_mode")
-        .or_else(|| extract_json_string(body, "roam_11r"))
-    {
-        if matches!(m11r.as_str(), "auto" | "1" | "0") {
-            let _ = run_uci_set_kv("zmesh.global.roam_11r", &m11r);
-        }
-    }
-
-    let rssi_5g_opt = extract_json_i64_flex(body, "roam_rssi_5g")
-        .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"));
-    let rssi_2g_opt = extract_json_i64_flex(body, "roam_rssi_2g");
-    if let Some(rssi) = rssi_5g_opt {
-        let clamped = rssi.clamp(-95, -40);
-        let val = clamped.to_string();
-        let _ = run_uci_set_kv("zmesh.global.roam_rssi_threshold", &val);
-        let _ = run_uci_set_kv("zmesh.global.roam_rssi_5g", &val);
-    }
-    if let Some(rssi2) = rssi_2g_opt {
-        let clamped = rssi2.clamp(-95, -40);
-        let _ = run_uci_set_kv("zmesh.global.roam_rssi_2g", &clamped.to_string());
-    }
-
-    if let Some(ssid) = extract_json_string(body, "ssid") {
-        let trimmed = ssid.trim();
-        if trimmed.is_empty() {
-            let _ = run_uci_quiet(&["delete", "zmesh.global.ssid"]);
-        } else if trimmed.len() <= 32 && is_valid_uci_value(trimmed) {
-            let _ = run_uci_set_kv("zmesh.global.ssid", trimmed);
-        }
-    }
-    if let Some(enc) = extract_json_string(body, "encryption") {
-        if matches!(enc.as_str(), "sae-mixed" | "psk2" | "sae") {
-            let _ = run_uci_set_kv("zmesh.global.encryption", &enc);
-        }
-    }
+    let existing_ssid = existing_sec
+        .and_then(|s| s.opt("ssid"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let existing_psk = existing_sec
         .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
         .filter(|k| k.len() >= 8)
         .map(|k| k.to_string());
-    if extract_json_bool(body, "clear_passphrase") == Some(true) {
-        // NEVER clear passphrase into empty string (sync-local-wifi.uc downgrades empty passphrase
-        // to open/none encryption!). Inherit primary router key instead, or reject safely.
-        if let Some(main_key) = read_primary_wifi_passphrase(None) {
-            let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
-        } else {
-            return Err("无法清空 Mesh 同步密码：主路由未配置有效加密口令，避免降级为开放 Wi-Fi".to_string());
-        }
-    } else if let Some(psk) = extract_json_string(body, "passphrase") {
-        if !psk.is_empty() {
-            if psk.len() < 8 || psk.len() > 63 || !is_valid_uci_value(&psk) {
-                return Err("Mesh 同步密码长度必须为 8 至 63 字节".to_string());
-            }
-            let _ = run_uci_set_kv("zmesh.global.passphrase", &psk);
-        } else if existing_psk.is_none() {
-            // Blank passphrase submitted with no existing Mesh key -> inherit primary router key
-            if let Some(main_key) = read_primary_wifi_passphrase(None) {
-                let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
-            }
-        }
-    } else if existing_psk.is_none() {
-        // Omitted passphrase with no existing Mesh key -> inherit primary router key
-        if let Some(main_key) = read_primary_wifi_passphrase(None) {
-            let _ = run_uci_set_kv("zmesh.global.passphrase", &main_key);
-        }
-    }
+    let req_ssid = extract_json_string(body, "ssid");
+    let req_enc = extract_json_string(body, "encryption");
+    let req_psk = extract_json_string(body, "passphrase");
+    let clear_psk = extract_json_bool(body, "clear_passphrase") == Some(true);
+    let primary_creds = read_primary_wifi_credentials(None);
+    let cred_decision = decide_coherent_mesh_cred_update(
+        &existing_ssid,
+        existing_psk.as_deref(),
+        req_ssid.as_deref(),
+        req_enc.as_deref(),
+        req_psk.as_deref(),
+        clear_psk,
+        primary_creds.as_ref(),
+    )?;
 
     if let Some(ssid5) = extract_json_string(body, "ssid_5g") {
         let trimmed = ssid5.trim();
-        if trimmed.is_empty() {
-            let _ = run_uci_quiet(&["delete", "zmesh.global.ssid_5g"]);
-        } else if trimmed.len() <= 32 && is_valid_uci_value(trimmed) {
-            let _ = run_uci_set_kv("zmesh.global.ssid_5g", trimmed);
+        if !trimmed.is_empty() && (trimmed.len() > 32 || !is_valid_uci_value(trimmed)) {
+            return Err("ssid_5g must be <= 32 bytes with no control characters".to_string());
+        }
+        if !trimmed.is_empty() && is_placeholder_mesh_ssid(trimmed) {
+            return Err(
+                "不能使用占位 5G SSID（ZMesh/ZWRT）保存或下发 Wi-Fi 凭据，请填写实际 SSID 或留空以自动继承"
+                    .to_string(),
+            );
         }
     }
+
     let enc5_opt = extract_json_string(body, "encryption_5g");
-    if let Some(ref enc5) = enc5_opt {
-        if enc5.is_empty() {
-            let _ = run_uci_quiet(&["delete", "zmesh.global.encryption_5g"]);
-        } else if matches!(enc5.as_str(), "none" | "sae-mixed" | "psk2" | "sae") {
-            let _ = run_uci_set_kv("zmesh.global.encryption_5g", enc5);
-            if enc5 == "none" {
-                let _ = run_uci_quiet(&["delete", "zmesh.global.passphrase_5g"]);
-                let _ = run_uci_quiet(&["delete", "zmesh.global.key_5g"]);
-            }
+    let req_psk5 = if enc5_opt.as_deref() != Some("none") {
+        extract_json_string(body, "passphrase_5g")
+    } else {
+        None
+    };
+    if let Some(ref psk5) = req_psk5 {
+        if !psk5.is_empty() && (psk5.len() < 8 || psk5.len() > 63 || !is_valid_uci_value(psk5)) {
+            return Err("5G 独立 Mesh 同步密码长度必须为 8 至 63 字节".to_string());
         }
     }
-    if enc5_opt.as_deref() != Some("none") {
-        if extract_json_bool(body, "clear_passphrase_5g") == Some(true) {
-            let _ = run_uci_quiet(&["delete", "zmesh.global.passphrase_5g"]);
-            let _ = run_uci_quiet(&["delete", "zmesh.global.key_5g"]);
-        } else if let Some(psk5) = extract_json_string(body, "passphrase_5g") {
-            if !psk5.is_empty() {
-                if psk5.len() < 8 || psk5.len() > 63 || !is_valid_uci_value(&psk5) {
-                    return Err("5G 独立 Mesh 同步密码长度必须为 8 至 63 字节".to_string());
+
+    let (write_user_disabled, eff_user_disabled) = compute_user_disabled_update(
+        prev_enabled,
+        prev_user_disabled,
+        enabled_opt,
+        req_user_disabled,
+        &role,
+        role_changed,
+    );
+
+    let rssi_5g_opt = extract_json_i64_flex(body, "roam_rssi_5g")
+        .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"));
+    let rssi_2g_opt = extract_json_i64_flex(body, "roam_rssi_2g");
+
+    let uci_res = (|| -> Result<(), String> {
+        run_uci_set_kv("zmesh.global", "zmesh")?;
+        if let Some(en) = enabled_opt {
+            run_uci_set_kv("zmesh.global.enabled", if en { "1" } else { "0" })?;
+        }
+        if extract_json_string(body, "arch_mode").is_some() {
+            run_uci_set_kv("zmesh.global.arch_mode", &arch_mode)?;
+        }
+        if extract_json_string(body, "role").is_some() {
+            run_uci_set_kv("zmesh.global.role", &role)?;
+        }
+        // P1-F: Only update user_disabled on explicit disable/enable or role transition to agent;
+        // preserve user_disabled=0 when already disabled standby agent saves unrelated parameters.
+        if let Some(ud) = write_user_disabled {
+            run_uci_set_kv("zmesh.global.user_disabled", if ud { "1" } else { "0" })?;
+        }
+        if let Some(norm) = backhaul_norm {
+            run_uci_set_kv("zmesh.global.backhaul_mode", norm)?;
+        }
+
+        for (json_k, uci_k) in [
+            ("blind_plug_wan", "zmesh.global.blind_plug_wan"),
+            ("oem_direct_pair", "zmesh.global.oem_direct_pair"),
+            ("wps_gate_1905", "zmesh.global.wps_gate_1905"),
+            ("fttr_auto_enroll", "zmesh.global.fttr_auto_enroll"),
+            ("fttr_cascade", "zmesh.global.fttr_cascade"),
+            ("smart_connect", "zmesh.global.smart_connect"),
+            ("roam_11k", "zmesh.global.roam_11k"),
+            ("roam_11v", "zmesh.global.roam_11v"),
+            ("roam_11r", "zmesh.global.roam_11r"),
+        ] {
+            if let Some(v) = extract_json_bool(body, json_k) {
+                run_uci_set_kv(uci_k, if v { "1" } else { "0" })?;
+            }
+        }
+        if let Some(m11r) = extract_json_string(body, "roam_11r_mode")
+            .or_else(|| extract_json_string(body, "roam_11r"))
+        {
+            if matches!(m11r.as_str(), "auto" | "1" | "0") {
+                run_uci_set_kv("zmesh.global.roam_11r", &m11r)?;
+            }
+        }
+
+        if let Some(rssi) = rssi_5g_opt {
+            let clamped = rssi.clamp(-95, -40);
+            let val = clamped.to_string();
+            run_uci_set_kv("zmesh.global.roam_rssi_threshold", &val)?;
+            run_uci_set_kv("zmesh.global.roam_rssi_5g", &val)?;
+        }
+        if let Some(rssi2) = rssi_2g_opt {
+            let clamped = rssi2.clamp(-95, -40);
+            run_uci_set_kv("zmesh.global.roam_rssi_2g", &clamped.to_string())?;
+        }
+
+        let replaced_from_primary =
+            matches!(cred_decision, CoherentCredDecision::ReplaceAllFromPrimary(_));
+        match cred_decision {
+            CoherentCredDecision::ReplaceAllFromPrimary(ref creds) => {
+                write_primary_creds_to_zmesh_uci(creds)?;
+            }
+            CoherentCredDecision::DropOrphanedSecretOnPlaceholder => {
+                uci_delete_optional("zmesh.global.passphrase")?;
+                uci_delete_optional("zmesh.global.key")?;
+            }
+            CoherentCredDecision::KeepExistingAndApply {
+                ref ssid,
+                ref encryption,
+                ref passphrase,
+            } => {
+                if let Some(s) = ssid {
+                    if !s.is_empty() {
+                        run_uci_set_kv("zmesh.global.ssid", s)?;
+                    }
                 }
-                let _ = run_uci_set_kv("zmesh.global.passphrase_5g", &psk5);
-                let _ = run_uci_quiet(&["delete", "zmesh.global.key_5g"]);
+                if let Some(e) = encryption {
+                    run_uci_set_kv("zmesh.global.encryption", e)?;
+                }
+                if let Some(p) = passphrase {
+                    run_uci_set_kv("zmesh.global.passphrase", p)?;
+                    uci_delete_optional("zmesh.global.key")?;
+                }
             }
-            // Blank passphrase_5g preserves existing zmesh.global.passphrase_5g (or falls back to 2.4G key)
         }
-    }
 
-    if let Some(u) = extract_json_string(body, "ubus_user") {
-        if !u.is_empty() && u.len() <= 32 && is_valid_uci_value(&u) {
-            let _ = run_uci_set_kv("zmesh.global.ubus_user", &u);
+        if !replaced_from_primary {
+            let eff_smart_connect = extract_json_bool(body, "smart_connect").unwrap_or_else(|| {
+                existing_sec
+                    .and_then(|s| s.opt("smart_connect"))
+                    .is_some_and(|v| v == "1")
+            });
+            let req_ssid5_opt = extract_json_string(body, "ssid_5g");
+            let existing_ssid5 = existing_sec.and_then(|s| s.opt("ssid_5g"));
+            if req_ssid5_opt.is_none() {
+                cleanup_placeholder_ssid5_uci_with(
+                    eff_smart_connect,
+                    existing_ssid5,
+                    None,
+                    enc5_opt.as_deref(),
+                    req_psk5.as_deref(),
+                    uci_delete_optional,
+                )?;
+            }
+            if let Some(ssid5) = req_ssid5_opt {
+                let trimmed = ssid5.trim();
+                if trimmed.is_empty() {
+                    uci_delete_optional("zmesh.global.ssid_5g")?;
+                } else if trimmed.len() <= 32 && is_valid_uci_value(trimmed) {
+                    run_uci_set_kv("zmesh.global.ssid_5g", trimmed)?;
+                }
+            }
+            if let Some(ref enc5) = enc5_opt {
+                if enc5.is_empty() {
+                    uci_delete_optional("zmesh.global.encryption_5g")?;
+                } else if matches!(enc5.as_str(), "none" | "sae-mixed" | "psk2" | "sae") {
+                    run_uci_set_kv("zmesh.global.encryption_5g", enc5)?;
+                    if enc5 == "none" {
+                        uci_delete_optional("zmesh.global.passphrase_5g")?;
+                        uci_delete_optional("zmesh.global.key_5g")?;
+                    }
+                }
+            }
+            if enc5_opt.as_deref() != Some("none") {
+                if extract_json_bool(body, "clear_passphrase_5g") == Some(true) {
+                    uci_delete_optional("zmesh.global.passphrase_5g")?;
+                    uci_delete_optional("zmesh.global.key_5g")?;
+                } else if let Some(ref psk5) = req_psk5 {
+                    if !psk5.is_empty() {
+                        run_uci_set_kv("zmesh.global.passphrase_5g", psk5)?;
+                        uci_delete_optional("zmesh.global.key_5g")?;
+                    }
+                }
+            }
         }
-    }
-    if extract_json_bool(body, "clear_ubus_pass") == Some(true) {
-        let _ = run_uci_set_kv("zmesh.global.ubus_pass", "");
-    } else if let Some(p) = extract_json_string(body, "ubus_pass") {
-        if !p.is_empty() && p.len() <= 64 && is_valid_uci_value(&p) {
-            let _ = run_uci_set_kv("zmesh.global.ubus_pass", &p);
-        }
-    }
 
-    run_uci(&["commit", "zmesh"])?;
+        if let Some(u) = extract_json_string(body, "ubus_user") {
+            if !u.is_empty() && u.len() <= 32 && is_valid_uci_value(&u) {
+                run_uci_set_kv("zmesh.global.ubus_user", &u)?;
+            }
+        }
+        if extract_json_bool(body, "clear_ubus_pass") == Some(true) {
+            run_uci_set_kv("zmesh.global.ubus_pass", "")?;
+        } else if let Some(p) = extract_json_string(body, "ubus_pass") {
+            if !p.is_empty() && p.len() <= 64 && is_valid_uci_value(&p) {
+                run_uci_set_kv("zmesh.global.ubus_pass", &p)?;
+            }
+        }
+
+        run_uci(&["commit", "zmesh"])?;
+        Ok(())
+    })();
+    if let Err(e) = uci_res {
+        let _ = run_uci(&["revert", "zmesh"]);
+        return Err(e);
+    }
     chmod_0600_quiet(Path::new("/etc/config/zmesh"));
+
+    if write_user_disabled == Some(false) && Path::new("/etc/config/zte_mesh").exists() {
+        let _ = run_uci_set_kv("zte_mesh.global.user_disabled", "0");
+        let _ = run_uci(&["commit", "zte_mesh"]);
+    }
 
     // Mirror 802.11k/v/r and RSSI settings to zte_roam when present so Roaming & Mesh stay 100% consistent
     let r11r_mode_opt = extract_json_string(body, "roam_11r_mode")
@@ -1375,6 +2086,8 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
 
     Ok(SavedMeshSettings {
         enabled: enabled_opt,
+        prev_enabled,
+        user_disabled: eff_user_disabled,
         arch_mode,
         role,
         role_changed,
@@ -1382,13 +2095,7 @@ fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String
 }
 
 fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
-    let eff_enabled = saved.enabled.unwrap_or_else(|| {
-        let uci = parse_uci_file(Path::new("/etc/config/zmesh"));
-        uci.iter()
-            .find(|s| s.name == "global")
-            .map(|s| s.opt_bool("enabled", false))
-            .unwrap_or(false)
-    });
+    let eff_enabled = saved.enabled.unwrap_or(saved.prev_enabled);
 
     if !eff_enabled {
         if Path::new("/etc/config/prplmesh").exists() {
@@ -1404,7 +2111,9 @@ fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["stop"], 5000);
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["disable"], 5000);
         }
-        if Path::new("/etc/init.d/zmesh-agent").exists() {
+        if should_stop_zmesh_agent_when_disabled(saved)
+            && Path::new("/etc/init.d/zmesh-agent").exists()
+        {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["stop"], 5000);
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["disable"], 5000);
         }
@@ -1442,7 +2151,7 @@ fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
                     "Multi-AP-Controller-and-Agent",
                 );
                 let _ = run_uci_set_kv("prplmesh.config.master", "1");
-                if !ssid.is_empty() && psk.len() >= 8 {
+                if !is_placeholder_mesh_ssid(ssid) && psk.len() >= 8 {
                     let _ = run_uci_set_kv("prplmesh.config.ssid", ssid);
                     let _ = run_uci_set_kv("prplmesh.config.key_passphrase", psk);
                     let _ = run_uci_set_kv("prplmesh.main_24_5", "bss_profile");
@@ -1524,30 +2233,21 @@ fn ensure_zmeshd_socket_ready_live(_body: &str) -> Result<(), String> {
     Err("zmeshd is not installed on this device".to_string())
 }
 
-/// Ensure `/etc/config/zmesh` holds a valid >= 8-byte passphrase (inheriting main router Wi-Fi key
-/// when blank) before invoking `sync-local-wifi`, so blank-password sync NEVER sets open/none Wi-Fi.
-fn ensure_zmesh_sync_passphrase_safe_live() -> bool {
-    let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
-    let zsec = z_uci
-        .iter()
-        .find(|s| s.name == "global")
-        .or_else(|| z_uci.first());
-    let has_valid_psk = zsec
-        .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
-        .is_some_and(|k| k.len() >= 8);
-    if has_valid_psk {
-        return true;
+/// Always read the main router's CURRENT active Wi-Fi credentials from `/etc/config/wireless`
+/// and commit them atomically to `/etc/config/zmesh` so pure `sync_all` pushes live main-router
+/// Wi-Fi rather than stale `zmesh.global` values or placeholder `ZMesh`/`ZWRT` defaults.
+fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCreds, String> {
+    let creds = read_primary_wifi_credentials(None).ok_or_else(|| {
+        "无法读取主路由当前有效加密 Wi-Fi 凭据，已取消纯同步以避免推送占位或过期配置"
+            .to_string()
+    })?;
+    write_primary_creds_to_zmesh_uci(&creds)?;
+    if let Err(e) = run_uci(&["commit", "zmesh"]) {
+        let _ = run_uci(&["revert", "zmesh"]);
+        return Err(e);
     }
-    if let Some(main_key) = read_primary_wifi_passphrase(None) {
-        let _ = run_uci_set_kv("zmesh.global", "zmesh");
-        if run_uci_set_kv("zmesh.global.passphrase", &main_key).is_ok()
-            && run_uci(&["commit", "zmesh"]).is_ok()
-        {
-            chmod_0600_quiet(Path::new("/etc/config/zmesh"));
-            return true;
-        }
-    }
-    false
+    chmod_0600_quiet(Path::new("/etc/config/zmesh"));
+    Ok(creds)
 }
 
 fn dispatch_zmesh_rpc_action(
@@ -1602,17 +2302,28 @@ fn dispatch_zmesh_rpc_action(
             zmesh_rpc_call(sysroot, "zmesh.pair", Some(r#"{"action":"stop"}"#), 3000)
         }
         "sync" | "sync_all" => {
-            if live_host {
-                ensure_zmeshd_socket_ready_live(body)?;
-            }
-            let ssid_opt = extract_json_string(body, "ssid")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let req_ssid_raw = extract_json_string(body, "ssid");
+            let ssid_opt = req_ssid_raw
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let enc_opt = extract_json_string(body, "encryption").filter(|s| !s.is_empty());
             let sc_opt = extract_json_bool(body, "smart_connect");
             let ssid5_opt = extract_json_string(body, "ssid_5g")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            if let Some(ref s5) = ssid5_opt {
+                if s5.len() > 32 || !is_valid_uci_value(s5) {
+                    return Err("ssid_5g must be <= 32 bytes with no control characters".to_string());
+                }
+                if is_placeholder_mesh_ssid(s5) {
+                    return Err(
+                        "不能使用占位 5G SSID（ZMesh/ZWRT）保存或下发 Wi-Fi 凭据，请填写实际 SSID 或留空以自动继承"
+                            .to_string(),
+                    );
+                }
+            }
             let enc5 = extract_json_string(body, "encryption_5g").filter(|s| !s.is_empty());
             let explicit_psk = extract_json_string(body, "passphrase").filter(|s| !s.is_empty());
             if let Some(ref psk) = explicit_psk {
@@ -1630,71 +2341,231 @@ fn dispatch_zmesh_rpc_action(
                     return Err("5G 独立 Mesh 同步密码长度必须为 8 至 63 字节".to_string());
                 }
             }
-            if live_host
-                && (ssid_opt.is_some()
-                    || enc_opt.is_some()
-                    || explicit_psk.is_some()
-                    || sc_opt.is_some()
-                    || ssid5_opt.is_some()
-                    || enc5.is_some()
-                    || explicit_psk5.is_some())
-            {
-                let _ = run_uci_set_kv("zmesh.global", "zmesh");
-                if let Some(ref ssid) = ssid_opt {
-                    if ssid.len() <= 32 && is_valid_uci_value(ssid) {
-                        let _ = run_uci_set_kv("zmesh.global.ssid", ssid);
-                    }
-                }
-                if let Some(ref enc) = enc_opt {
-                    if matches!(enc.as_str(), "sae-mixed" | "psk2" | "sae") {
-                        let _ = run_uci_set_kv("zmesh.global.encryption", enc);
-                    }
-                }
-                if let Some(ref psk) = explicit_psk {
-                    let _ = run_uci_set_kv("zmesh.global.passphrase", psk);
-                }
-                if let Some(sc) = sc_opt {
-                    let _ = run_uci_set_kv("zmesh.global.smart_connect", if sc { "1" } else { "0" });
-                }
-                if let Some(ref ssid5) = ssid5_opt {
-                    if ssid5.len() <= 32 && is_valid_uci_value(ssid5) {
-                        let _ = run_uci_set_kv("zmesh.global.ssid_5g", ssid5);
-                    }
-                }
-                if let Some(ref e5) = enc5 {
-                    if matches!(e5.as_str(), "none" | "sae-mixed" | "psk2" | "sae") {
-                        let _ = run_uci_set_kv("zmesh.global.encryption_5g", e5);
-                        if e5 == "none" {
-                            let _ = run_uci_quiet(&["delete", "zmesh.global.passphrase_5g"]);
-                            let _ = run_uci_quiet(&["delete", "zmesh.global.key_5g"]);
+            let has_explicit_cred_change = ssid_opt.is_some()
+                || enc_opt.is_some()
+                || explicit_psk.is_some()
+                || sc_opt.is_some()
+                || ssid5_opt.is_some()
+                || enc5.is_some()
+                || explicit_psk5.is_some();
+            // P0-B: Pure "sync main router Wi-Fi to nodes" (`action: 'sync_all'` with no new creds)
+            // MUST resolve live main-router Wi-Fi FIRST (before starting zmeshd) and run in explicit
+            // remote-only mode so zmeshd.init / zmeshd startup reconcile / rpc_handle_sync NEVER
+            // reverse-overwrite the local main router.
+            let should_sync_local =
+                extract_json_bool(body, "sync_local").unwrap_or(has_explicit_cred_change);
+            let remote_only = !should_sync_local;
+
+            let mut resolved_live_creds: Option<PrimaryWifiCreds> = None;
+            let mut cleaned_placeholder_5g = false;
+            if live_host {
+                if !has_explicit_cred_change {
+                    resolved_live_creds = Some(sync_from_primary_router_to_zmesh_live()?);
+                } else {
+                    let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
+                    let zsec = z_uci
+                        .iter()
+                        .find(|s| s.name == "global")
+                        .or_else(|| z_uci.first());
+                    let existing_ssid = zsec.and_then(|s| s.opt("ssid")).unwrap_or("").trim();
+                    let existing_ssid5 = zsec.and_then(|s| s.opt("ssid_5g"));
+                    let eff_smart_connect = sc_opt.unwrap_or_else(|| {
+                        zsec.map(|s| s.opt_bool("smart_connect", true))
+                            .unwrap_or(true)
+                    });
+                    let existing_psk = zsec
+                        .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
+                        .filter(|k| k.len() >= 8);
+                    let primary_creds = read_primary_wifi_credentials(None);
+                    let decision = decide_coherent_mesh_cred_update(
+                        existing_ssid,
+                        existing_psk,
+                        req_ssid_raw.as_deref(),
+                        enc_opt.as_deref(),
+                        explicit_psk.as_deref(),
+                        false,
+                        primary_creds.as_ref(),
+                    )?;
+                    let uci_res = (|| -> Result<(), String> {
+                        run_uci_set_kv("zmesh.global", "zmesh")?;
+                        let replaced_from_primary =
+                            matches!(decision, CoherentCredDecision::ReplaceAllFromPrimary(_));
+                        let clear_orphaned_5g = !eff_smart_connect
+                            && ssid5_opt.is_none()
+                            && existing_ssid5
+                                .is_some_and(|s| !s.trim().is_empty() && is_placeholder_mesh_ssid(s));
+                        match decision {
+                            CoherentCredDecision::ReplaceAllFromPrimary(ref creds) => {
+                                write_primary_creds_to_zmesh_uci(creds)?;
+                                resolved_live_creds = Some(creds.clone());
+                            }
+                            CoherentCredDecision::DropOrphanedSecretOnPlaceholder => {
+                                return Err(
+                                    "无法在占位 SSID（ZMesh/ZWRT）下执行同步，请先配置主路由 Wi-Fi 或填写实际 SSID 与密码"
+                                        .to_string(),
+                                );
+                            }
+                            CoherentCredDecision::KeepExistingAndApply {
+                                ref ssid,
+                                ref encryption,
+                                ref passphrase,
+                            } => {
+                                let eff_s = ssid
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(existing_ssid);
+                                if is_placeholder_mesh_ssid(eff_s) {
+                                    return Err(
+                                        "无法在占位 SSID（ZMesh/ZWRT）下执行同步，请先配置主路由 Wi-Fi 或填写实际 SSID 与密码"
+                                            .to_string(),
+                                    );
+                                }
+                                if let Some(s) = ssid {
+                                    if !s.is_empty() {
+                                        run_uci_set_kv("zmesh.global.ssid", s)?;
+                                    }
+                                }
+                                if let Some(e) = encryption {
+                                    run_uci_set_kv("zmesh.global.encryption", e)?;
+                                }
+                                if let Some(p) = passphrase {
+                                    run_uci_set_kv("zmesh.global.passphrase", p)?;
+                                    uci_delete_optional("zmesh.global.key")?;
+                                }
+                                let eff_e = encryption.as_deref().unwrap_or_else(|| {
+                                    zsec.and_then(|s| s.opt("encryption"))
+                                        .unwrap_or("sae-mixed")
+                                });
+                                let eff_k = passphrase
+                                    .as_deref()
+                                    .or(existing_psk)
+                                    .unwrap_or("");
+                                resolved_live_creds = Some(PrimaryWifiCreds {
+                                    ssid: eff_s.to_string(),
+                                    encryption: eff_e.to_string(),
+                                    key: eff_k.to_string(),
+                                    ssid_5g: ssid5_opt.clone().or_else(|| {
+                                        existing_ssid5
+                                            .filter(|s| !is_placeholder_mesh_ssid(s))
+                                            .map(|s| s.trim().to_string())
+                                    }),
+                                    encryption_5g: enc5.clone().or_else(|| {
+                                        if clear_orphaned_5g {
+                                            None
+                                        } else {
+                                            zsec.and_then(|s| s.opt("encryption_5g"))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .map(|s| s.to_string())
+                                        }
+                                    }),
+                                    key_5g: if enc5.as_deref() == Some("none") {
+                                        None
+                                    } else {
+                                        explicit_psk5.clone().or_else(|| {
+                                            if clear_orphaned_5g {
+                                                None
+                                            } else {
+                                                zsec.and_then(|s| {
+                                                    s.opt("passphrase_5g")
+                                                        .or_else(|| s.opt("key_5g"))
+                                                })
+                                                .filter(|k| k.len() >= 8)
+                                                .map(|k| k.to_string())
+                                            }
+                                        })
+                                    },
+                                    smart_connect: eff_smart_connect,
+                                });
+                            }
                         }
+                        if !replaced_from_primary {
+                            cleaned_placeholder_5g = cleanup_placeholder_ssid5_uci_with(
+                                eff_smart_connect,
+                                existing_ssid5,
+                                ssid5_opt.as_deref(),
+                                enc5.as_deref(),
+                                explicit_psk5.as_deref(),
+                                uci_delete_optional,
+                            )?;
+                        }
+                        if let Some(sc) = sc_opt {
+                            run_uci_set_kv("zmesh.global.smart_connect", if sc { "1" } else { "0" })?;
+                        }
+                        if let Some(ref ssid5) = ssid5_opt {
+                            if ssid5.len() <= 32 && is_valid_uci_value(ssid5) {
+                                run_uci_set_kv("zmesh.global.ssid_5g", ssid5)?;
+                            }
+                        }
+                        if let Some(ref e5) = enc5 {
+                            if matches!(e5.as_str(), "none" | "sae-mixed" | "psk2" | "sae") {
+                                run_uci_set_kv("zmesh.global.encryption_5g", e5)?;
+                                if e5 == "none" {
+                                    uci_delete_optional("zmesh.global.passphrase_5g")?;
+                                    uci_delete_optional("zmesh.global.key_5g")?;
+                                }
+                            }
+                        }
+                        if let Some(ref psk5) = explicit_psk5 {
+                            run_uci_set_kv("zmesh.global.passphrase_5g", psk5)?;
+                            uci_delete_optional("zmesh.global.key_5g")?;
+                        }
+                        run_uci(&["commit", "zmesh"])?;
+                        Ok(())
+                    })();
+                    if let Err(e) = uci_res {
+                        let _ = run_uci(&["revert", "zmesh"]);
+                        return Err(e);
                     }
+                    chmod_0600_quiet(Path::new("/etc/config/zmesh"));
                 }
-                if let Some(ref psk5) = explicit_psk5 {
-                    let _ = run_uci_set_kv("zmesh.global.passphrase_5g", psk5);
-                    let _ = run_uci_quiet(&["delete", "zmesh.global.key_5g"]);
-                }
-                let _ = run_uci(&["commit", "zmesh"]);
-                chmod_0600_quiet(Path::new("/etc/config/zmesh"));
             }
-            let mut pw = JsonWriter::with_capacity(192);
+
+            let _skip_guard = if live_host && remote_only {
+                Some(SkipLocalSyncGuard::acquire()?)
+            } else {
+                None
+            };
+            if live_host {
+                ensure_zmeshd_socket_ready_live(body)?;
+            }
+
+            let mut pw = JsonWriter::with_capacity(320);
             pw.begin_obj();
+            if remote_only {
+                pw.kv_bool("remote_only", true);
+                pw.kv_bool("sync_local", false);
+            }
             if let Some(ref ssid) = ssid_opt {
                 pw.kv_str("ssid", ssid);
+            } else if let Some(ref c) = resolved_live_creds {
+                pw.kv_str("ssid", &c.ssid);
             }
-            // IMPORTANT: Only send passphrase when explicitly non-empty so zmeshd preserves
-            // its 0600 zmeshd.json passphrase (or main router inherited key) when caller omits it.
+            // IMPORTANT: Only send passphrase when explicitly non-empty or resolved from live primary AP.
             if let Some(ref psk) = explicit_psk {
                 pw.kv_str("passphrase", psk);
+            } else if let Some(ref c) = resolved_live_creds {
+                if c.key.len() >= 8 {
+                    pw.kv_str("passphrase", &c.key);
+                }
             }
             if let Some(ref enc) = enc_opt {
                 pw.kv_str("encryption", enc);
+            } else if let Some(ref c) = resolved_live_creds {
+                pw.kv_str("encryption", &c.encryption);
             }
             if let Some(sc) = sc_opt {
                 pw.kv_bool("smart_connect", sc);
+            } else if let Some(ref c) = resolved_live_creds {
+                pw.kv_bool("smart_connect", c.smart_connect);
             }
             if let Some(ref ssid5) = ssid5_opt {
                 pw.kv_str("ssid_5g", ssid5);
+            } else if let Some(ref c) = resolved_live_creds {
+                if let Some(ref s5) = c.ssid_5g {
+                    pw.kv_str("ssid_5g", s5);
+                } else if c.smart_connect || cleaned_placeholder_5g {
+                    pw.kv_str("ssid_5g", "");
+                }
             }
             if let Some(ref e5) = enc5 {
                 pw.kv_str("encryption_5g", e5);
@@ -1702,21 +2573,29 @@ fn dispatch_zmesh_rpc_action(
                     // Explicit open 5G band: clear 5G passphrase so 2.4G key is never inherited/leaked
                     pw.kv_str("passphrase_5g", "");
                 }
+            } else if let Some(ref c) = resolved_live_creds {
+                if let Some(ref e5) = c.encryption_5g {
+                    pw.kv_str("encryption_5g", e5);
+                } else if c.smart_connect || cleaned_placeholder_5g {
+                    pw.kv_str("encryption_5g", "");
+                }
             }
             if let Some(ref psk5) = explicit_psk5 {
                 pw.kv_str("passphrase_5g", psk5);
+            } else if let Some(ref c) = resolved_live_creds {
+                if let Some(ref k5) = c.key_5g {
+                    pw.kv_str("passphrase_5g", k5);
+                }
             }
             pw.end_obj();
             let res = zmesh_rpc_call(sysroot, "zmesh.sync", Some(&pw.into_string()), 6000)?;
+            drop(_skip_guard);
             if live_host
-                && extract_json_bool(body, "sync_local") != Some(false)
+                && should_sync_local
+                && resolved_live_creds.is_some()
                 && Path::new("/usr/libexec/zmesh/sync-local-wifi").exists()
             {
-                // P0 guard: NEVER invoke sync-local-wifi unless zmesh has a valid >=8-char passphrase
-                // (inheriting current main router key if blank), preventing downgrade to open Wi-Fi!
-                if ensure_zmesh_sync_passphrase_safe_live() {
-                    spawn_detached("/usr/libexec/zmesh/sync-local-wifi", &[]);
-                }
+                spawn_detached("/usr/libexec/zmesh/sync-local-wifi", &[]);
             }
             Ok(res)
         }
@@ -2045,6 +2924,14 @@ pub fn handle_wireless_mesh_post(
                     request_id,
                 );
             }
+            if !trimmed.is_empty() && is_placeholder_mesh_ssid(trimmed) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "不能使用占位 SSID（ZMesh/ZWRT）保存或下发 Wi-Fi 凭据，请填写实际 SSID 或留空以从主路由完整继承",
+                    request_id,
+                );
+            }
         }
         if let Some(enc) = extract_json_string(body, "encryption") {
             if !enc.is_empty() && !matches!(enc.as_str(), "sae-mixed" | "psk2" | "sae") {
@@ -2073,6 +2960,14 @@ pub fn handle_wireless_mesh_post(
                     400,
                     "VALIDATION_ERROR",
                     "ssid_5g must be <= 32 bytes with no control characters",
+                    request_id,
+                );
+            }
+            if !trimmed.is_empty() && is_placeholder_mesh_ssid(trimmed) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "不能使用占位 5G SSID（ZMesh/ZWRT）保存或下发 Wi-Fi 凭据，请填写实际 SSID 或留空以自动继承",
                     request_id,
                 );
             }
@@ -2844,7 +3739,8 @@ mod tests {
 
         let board = BoardCapabilities::g100p_17n6();
 
-        // 1. Factory zte_roam (no explicit roam_rssi_5g/2g) + legacy zmesh (-74) -> MUST unify to -72 / -78
+        // 1. Factory zte_roam (no explicit roam_rssi_5g/2g) + zmesh (-74/-78) ->
+        //    MUST fall through to zmesh.global (-74 / -78) matching UCI & /api/wireless/roaming!
         fs::write(
             sys.join("etc/config/zmesh"),
             "config zmesh 'global'\n\
@@ -2872,9 +3768,9 @@ mod tests {
         let resp1 = handle_wireless_mesh_get(Some(&sys), &board);
         assert_eq!(resp1.status, 200);
         let b1 = String::from_utf8_lossy(&resp1.body);
-        assert!(b1.contains(r#""roam_rssi_5g":-72"#), "{b1}");
+        assert!(b1.contains(r#""roam_rssi_5g":-74"#), "{b1}");
         assert!(b1.contains(r#""roam_rssi_2g":-78"#), "{b1}");
-        assert!(b1.contains(r#""roam_rssi_threshold":-72"#), "{b1}");
+        assert!(b1.contains(r#""roam_rssi_threshold":-74"#), "{b1}");
         assert!(b1.contains(r#""smart_connect":false"#), "{b1}");
         assert!(b1.contains(r#""fttr_auto_enroll":true"#), "{b1}");
         assert!(b1.contains(r#""fttr_cascade":true"#), "{b1}");
@@ -2975,5 +3871,597 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v43_coherent_creds_stale_clients_and_remote_only_sync() {
+        let primary = PrimaryWifiCreds {
+            ssid: "MainHome".to_string(),
+            encryption: "sae-mixed".to_string(),
+            key: "MainSecret99".to_string(),
+            ssid_5g: Some("MainHome-5G".to_string()),
+            encryption_5g: Some("sae-mixed".to_string()),
+            key_5g: Some("Main5GSecret".to_string()),
+            smart_connect: false,
+        };
+
+        // 1. Placeholder SSID + explicit password MUST be rejected
+        assert!(decide_coherent_mesh_cred_update(
+            "ZMesh",
+            None,
+            Some("ZMesh"),
+            None,
+            Some("UserPass123"),
+            false,
+            Some(&primary),
+        )
+        .is_err());
+        assert!(decide_coherent_mesh_cred_update(
+            "ZWRT",
+            None,
+            None,
+            None,
+            Some("UserPass123"),
+            false,
+            Some(&primary),
+        )
+        .is_err());
+
+        // 2. Placeholder SSID with stale old password and no explicit SSID replaces ENTIRE tuple from primary
+        assert_eq!(
+            decide_coherent_mesh_cred_update(
+                "ZMesh",
+                Some("OldStaleKey99"),
+                None,
+                None,
+                None,
+                false,
+                Some(&primary),
+            )
+            .unwrap(),
+            CoherentCredDecision::ReplaceAllFromPrimary(primary.clone())
+        );
+
+        // 3. Switching from placeholder SSID to custom SSID without explicit passphrase MUST fail
+        assert!(decide_coherent_mesh_cred_update(
+            "ZMesh",
+            Some("OldStaleKey99"),
+            Some("CustomHome"),
+            None,
+            None,
+            false,
+            Some(&primary),
+        )
+        .is_err());
+
+        // 4. Placeholder SSID with stale password and NO primary router drops orphaned secret
+        assert_eq!(
+            decide_coherent_mesh_cred_update("ZMesh", Some("OldStaleKey99"), None, None, None, false, None)
+                .unwrap(),
+            CoherentCredDecision::DropOrphanedSecretOnPlaceholder
+        );
+
+        // 5. clear_passphrase replaces entire tuple from primary (or rejects when unavailable)
+        assert_eq!(
+            decide_coherent_mesh_cred_update(
+                "OldHome",
+                Some("OldKey1234"),
+                None,
+                None,
+                None,
+                true,
+                Some(&primary),
+            )
+            .unwrap(),
+            CoherentCredDecision::ReplaceAllFromPrimary(primary.clone())
+        );
+        assert!(decide_coherent_mesh_cred_update(
+            "OldHome",
+            Some("OldKey1234"),
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .is_err());
+
+        // 6. Custom non-placeholder SSID update with blank password preserves existing coherent key
+        assert_eq!(
+            decide_coherent_mesh_cred_update(
+                "OldHome",
+                Some("OldKey1234"),
+                Some("NewHome"),
+                Some("sae"),
+                Some(""),
+                false,
+                Some(&primary),
+            )
+            .unwrap(),
+            CoherentCredDecision::KeepExistingAndApply {
+                ssid: Some("NewHome".to_string()),
+                encryption: Some("sae".to_string()),
+                passphrase: None,
+            }
+        );
+
+        // 7. Topology normalization filters stale clients (age_ms > 120000) and updates client_count
+        let part = normalize_and_partition_nodes(
+            r#"{"nodes":[
+                {"node_id":"n1","al_mac":"11:22:33:44:55:66","role":"agent","online":true,"encrypted_ready":true,"clients":[
+                    {"mac":"aa:00:00:00:00:01","age_ms":120000,"signal":-55,"band":"5g"},
+                    {"mac":"aa:00:00:00:00:02","age_ms":120001,"signal":-42,"band":"5g"},
+                    {"mac":"aa:00:00:00:00:03","signal":-61,"band":"2g"}
+                ]}
+            ]}"#,
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(part.managed_json.len(), 1);
+        let njson = &part.managed_json[0];
+        assert!(njson.contains(r#""client_count":2"#), "{njson}");
+        assert!(njson.contains("aa:00:00:00:00:01"), "{njson}");
+        assert!(!njson.contains("aa:00:00:00:00:02"), "{njson}");
+        assert!(njson.contains("aa:00:00:00:00:03"), "{njson}");
+
+        // 8. POST rejects placeholder SSID + password and pure sync_all emits remote_only=true, sync_local=false
+        let dir = tmp_dir("v43_remote_only");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let r_bad = handle_wireless_mesh_post(
+            &make_req(r#"{"action":"save","ssid":"ZMesh","passphrase":"MySecretPassword1"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "v43-bad",
+        );
+        assert_eq!(r_bad.status, 400, "{}", String::from_utf8_lossy(&r_bad.body));
+
+        let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut rdr = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = rdr.read_line(&mut line);
+                cap_srv.lock().unwrap().push(line);
+                let _ = writeln!(
+                    conn,
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"ok":true,"tx_id":12,"dispatched":1}}}}"#
+                );
+                let _ = conn.flush();
+            }
+        });
+        let r_pure = handle_wireless_mesh_post(
+            &make_req(r#"{"action":"sync_all"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "v43-pure-sync",
+        );
+        assert_eq!(r_pure.status, 200, "{}", String::from_utf8_lossy(&r_pure.body));
+        srv.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains(r#""remote_only":true"#), "{}", reqs[0]);
+        assert!(reqs[0].contains(r#""sync_local":false"#), "{}", reqs[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass3_skip_guard_failure_and_cleanup() {
+        let dir = tmp_dir("p3_skip_guard");
+        // Parent is a regular file -> create_dir_all / open MUST fail
+        let blocker = dir.join("not_a_dir");
+        fs::write(&blocker, b"x").unwrap();
+        let bad_marker = blocker.join("skip_local_sync");
+        assert!(SkipLocalSyncGuard::acquire_at(&bad_marker).is_err());
+
+        // Valid path -> marker created with 1\n (0600 on Unix) and removed on drop
+        let good_marker = dir.join("run/skip_local_sync");
+        {
+            let _g = SkipLocalSyncGuard::acquire_at(&good_marker).expect("acquire must succeed");
+            assert_eq!(fs::read_to_string(&good_marker).unwrap(), "1\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&good_marker).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+        assert!(!good_marker.exists(), "marker must be deleted on drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass3_atomic_cred_tuple_rollback_on_partial_failure() {
+        let creds = PrimaryWifiCreds {
+            ssid: "RealHome".to_string(),
+            encryption: "sae-mixed".to_string(),
+            key: "SuperKey99".to_string(),
+            ssid_5g: Some("RealHome-5G".to_string()),
+            encryption_5g: Some("sae".to_string()),
+            key_5g: Some("Super5GKey".to_string()),
+            smart_connect: false,
+        };
+
+        // 1. Happy path writes full tuple and never reverts
+        let ops = std::cell::RefCell::new(Vec::new());
+        let mut reverted = false;
+        let ok = write_primary_creds_to_zmesh_uci_with(
+            &creds,
+            |k, v| {
+                ops.borrow_mut().push(format!("set {k}={v}"));
+                Ok(())
+            },
+            |k| {
+                ops.borrow_mut().push(format!("del {k}"));
+                Ok(())
+            },
+            || {
+                reverted = true;
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(!reverted);
+        let ops = ops.into_inner();
+        assert!(ops.iter().any(|o| o == "set zmesh.global.ssid=RealHome"));
+        assert!(ops.iter().any(|o| o == "set zmesh.global.passphrase=SuperKey99"));
+        assert!(ops.iter().any(|o| o == "set zmesh.global.ssid_5g=RealHome-5G"));
+        assert!(ops.iter().any(|o| o == "del zmesh.global.key"));
+        assert!(ops.iter().any(|o| o == "del zmesh.global.key_5g"));
+
+        // 2. Failure on any set_kv or del_opt MUST return Err AND invoke revert("zmesh")
+        for fail_key in [
+            "zmesh.global.ssid",
+            "zmesh.global.encryption",
+            "zmesh.global.passphrase",
+            "zmesh.global.key",
+            "zmesh.global.ssid_5g",
+            "zmesh.global.passphrase_5g",
+        ] {
+            let mut reverted_flag = false;
+            let res = write_primary_creds_to_zmesh_uci_with(
+                &creds,
+                |k, _v| {
+                    if k == fail_key {
+                        Err(format!("injected failure on {k}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |k| {
+                    if k == fail_key {
+                        Err(format!("injected del failure on {k}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    reverted_flag = true;
+                    Ok(())
+                },
+            );
+            assert!(res.is_err(), "expected error when {fail_key} fails");
+            assert!(reverted_flag, "expected revert when {fail_key} fails");
+        }
+
+        // 3. Placeholder 2.4G or 5G SSID rejected before any UCI write
+        let bad_2g = PrimaryWifiCreds {
+            ssid: " zmesh ".to_string(),
+            ..creds.clone()
+        };
+        let bad_5g = PrimaryWifiCreds {
+            ssid_5g: Some("zwrt".to_string()),
+            ..creds
+        };
+        for bad in [&bad_2g, &bad_5g] {
+            let touched = std::cell::Cell::new(false);
+            let res = write_primary_creds_to_zmesh_uci_with(
+                bad,
+                |_, _| {
+                    touched.set(true);
+                    Ok(())
+                },
+                |_| {
+                    touched.set(true);
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            assert!(res.is_err());
+            assert!(!touched.get());
+        }
+    }
+
+    #[test]
+    fn pass3_placeholder_ssid_checks_5g_case_insensitive_and_primary_inheritance() {
+        for ph in ["", "   ", "ZMesh", "zmesh", " ZMESH ", "ZWRT", "zwrt", "\tZwRt\n"] {
+            assert!(is_placeholder_mesh_ssid(ph), "expected placeholder: {ph:?}");
+        }
+        assert!(!is_placeholder_mesh_ssid("ZMesh-Home"));
+        assert!(!is_placeholder_mesh_ssid("RealHome"));
+
+        let dir = tmp_dir("p3_placeholder");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        // 1. MLO with placeholder SSID is skipped in favor of real AP
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\
+             config wifi-iface 'zte_wifi7_mlo'\n\toption mode 'ap'\n\toption mlo '1'\n\toption ssid 'zmesh'\n\toption key 'Secret12345'\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'RealHome'\n\toption encryption 'sae-mixed'\n\toption key 'RealSecret1'\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid ' ZWRT '\n\toption encryption 'sae-mixed'\n\toption key 'RealSecret2'\n",
+        )
+        .unwrap();
+        let creds = read_primary_wifi_credentials(Some(&sys)).expect("should inherit real 2.4G AP");
+        assert_eq!(creds.ssid, "RealHome");
+        assert!(creds.smart_connect, "placeholder 5G SSID must not be inherited");
+        assert_eq!(creds.ssid_5g, None);
+
+        // 2. All APs with placeholder SSIDs -> None
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'zmesh'\n\toption key 'Secret12345'\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'zwrt'\n\toption key 'Secret12345'\n",
+        )
+        .unwrap();
+        assert_eq!(read_primary_wifi_credentials(Some(&sys)), None);
+
+        // 3. decide_coherent_mesh_cred_update rejects case-insensitive / trimmed placeholder SSID
+        assert!(decide_coherent_mesh_cred_update(
+            "RealHome",
+            Some("OldSecret1"),
+            Some(" zmesh "),
+            None,
+            None,
+            false,
+            None,
+        )
+        .is_err());
+        assert!(decide_coherent_mesh_cred_update(
+            "RealHome",
+            Some("OldSecret1"),
+            Some("zwrt"),
+            None,
+            Some("NewSecret1"),
+            false,
+            None,
+        )
+        .is_err());
+
+        // 4. POST rejects case-insensitive placeholder ssid and ssid_5g on save and sync_all
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        for body in [
+            r#"{"action":"save","ssid":"zmesh","passphrase":"MySecretPassword1"}"#,
+            r#"{"action":"save","ssid":" zwrt "}"#,
+            r#"{"action":"save","ssid":"RealHome","ssid_5g":"ZMesh"}"#,
+            r#"{"action":"save","ssid":"RealHome","ssid_5g":" zwrt "}"#,
+            r#"{"action":"sync_all","ssid":"RealHome","ssid_5g":"zmesh"}"#,
+            r#"{"action":"sync_all","ssid":"ZWRT","passphrase":"MySecretPassword1"}"#,
+        ] {
+            let resp = handle_wireless_mesh_post(&make_req(body), Some(&sys), &tx, &board, "p3-ph");
+            assert_eq!(resp.status, 400, "{body} -> {}", String::from_utf8_lossy(&resp.body));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass3_p1f_standby_agent_save_does_not_stop_or_disable_agent() {
+        // 1. Already disabled standby agent (enabled=0, role=agent, user_disabled=0) saving other settings
+        let (wr1, ud1) = compute_user_disabled_update(false, false, None, None, "agent", false);
+        assert_eq!(wr1, None);
+        assert!(!ud1);
+        assert!(!should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: None,
+            prev_enabled: false,
+            user_disabled: ud1,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: false,
+        }));
+
+        // 2. Resubmitting unchanged enabled=false while already disabled standby agent
+        let (wr2, ud2) =
+            compute_user_disabled_update(false, false, Some(false), None, "agent", false);
+        assert_eq!(wr2, None);
+        assert!(!ud2);
+        assert!(!should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: Some(false),
+            prev_enabled: false,
+            user_disabled: ud2,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: false,
+        }));
+
+        // 3. Explicit 1 -> 0 transition on agent sets user_disabled=1 and stops/disables agent
+        let (wr3, ud3) =
+            compute_user_disabled_update(true, false, Some(false), None, "agent", false);
+        assert_eq!(wr3, Some(true));
+        assert!(ud3);
+        assert!(should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: Some(false),
+            prev_enabled: true,
+            user_disabled: ud3,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: false,
+        }));
+
+        // 4. Explicit user_disabled=true on standby agent sets user_disabled=1 and stops/disables agent
+        let (wr4, ud4) =
+            compute_user_disabled_update(false, false, Some(false), Some(true), "agent", false);
+        assert_eq!(wr4, Some(true));
+        assert!(ud4);
+        assert!(should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: Some(false),
+            prev_enabled: false,
+            user_disabled: ud4,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: false,
+        }));
+
+        // 5. Already explicitly disabled agent (user_disabled=1) stays stopped on unrelated save
+        let (wr5, ud5) = compute_user_disabled_update(false, true, None, None, "agent", false);
+        assert_eq!(wr5, None);
+        assert!(ud5);
+        assert!(should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: None,
+            prev_enabled: false,
+            user_disabled: ud5,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: false,
+        }));
+
+        // 6. Role switch controller -> agent while enabled=0 clears user_disabled and leaves agent allowed
+        let (wr6, ud6) = compute_user_disabled_update(false, true, None, None, "agent", true);
+        assert_eq!(wr6, Some(false));
+        assert!(!ud6);
+        assert!(!should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: None,
+            prev_enabled: false,
+            user_disabled: ud6,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "agent".to_string(),
+            role_changed: true,
+        }));
+
+        // 7. Re-enable clears user_disabled
+        let (wr7, ud7) =
+            compute_user_disabled_update(false, true, Some(true), None, "agent", false);
+        assert_eq!(wr7, Some(false));
+        assert!(!ud7);
+
+        // 8. Controller with enabled=0 still stops zmesh-agent
+        assert!(should_stop_zmesh_agent_when_disabled(&SavedMeshSettings {
+            enabled: Some(false),
+            prev_enabled: false,
+            user_disabled: false,
+            arch_mode: "zmesh_hybrid".to_string(),
+            role: "controller".to_string(),
+            role_changed: false,
+        }));
+    }
+
+    #[test]
+    fn pass4_p0b_split_band_cleans_existing_placeholder_ssid5_atomically() {
+        // 1. Split-band partial update with existing placeholder ssid_5g deletes full orphaned 5G tuple
+        let mut dels = Vec::new();
+        let cleaned = cleanup_placeholder_ssid5_uci_with(
+            false,
+            Some(" ZWRT "),
+            None,
+            None,
+            None,
+            |k| {
+                dels.push(k.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(cleaned);
+        assert_eq!(
+            dels,
+            vec![
+                "zmesh.global.ssid_5g",
+                "zmesh.global.encryption_5g",
+                "zmesh.global.passphrase_5g",
+                "zmesh.global.key_5g",
+            ]
+        );
+
+        // 2. Placeholder ssid_5g with explicit new encryption/passphrase only deletes ssid_5g
+        let mut dels_keep_new = Vec::new();
+        let cleaned2 = cleanup_placeholder_ssid5_uci_with(
+            false,
+            Some("ZMesh"),
+            None,
+            Some("sae"),
+            Some("New5GSecret9"),
+            |k| {
+                dels_keep_new.push(k.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(cleaned2);
+        assert_eq!(dels_keep_new, vec!["zmesh.global.ssid_5g"]);
+
+        // 3. Whitespace-only ssid_5g clears ssid_5g without wiping valid inherited 5G creds
+        let mut dels_ws = Vec::new();
+        let cleaned3 = cleanup_placeholder_ssid5_uci_with(
+            false,
+            Some("   "),
+            None,
+            None,
+            None,
+            |k| {
+                dels_ws.push(k.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(cleaned3);
+        assert_eq!(dels_ws, vec!["zmesh.global.ssid_5g"]);
+
+        // 4. Real ssid_5g, smart_connect=true, or explicit req_ssid5 leaves existing UCI untouched
+        for (sc, ex, rq) in [
+            (false, Some("RealHome-5G"), None),
+            (true, Some("ZWRT"), None),
+            (false, Some("ZWRT"), Some("NewHome-5G")),
+        ] {
+            let mut ops = Vec::new();
+            let c = cleanup_placeholder_ssid5_uci_with(sc, ex, rq, None, None, |k| {
+                ops.push(k.to_string());
+                Ok(())
+            })
+            .unwrap();
+            assert!(!c);
+            assert!(ops.is_empty());
+        }
+
+        // 5. Any delete failure propagates Err so the caller triggers `uci revert zmesh`
+        let err = cleanup_placeholder_ssid5_uci_with(
+            false,
+            Some("zmesh"),
+            None,
+            None,
+            None,
+            |k| {
+                if k == "zmesh.global.passphrase_5g" {
+                    Err("injected delete failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err.is_err());
     }
 }

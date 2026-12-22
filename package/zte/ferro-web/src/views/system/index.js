@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.2 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 4.3 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -84,7 +84,8 @@ const fMhz = (k) => (Number.isFinite(+k) && +k > 0 ? `${Math.round(+k / 1000)} M
 const fGov = (g) => { const k = String(g || '').trim().toLowerCase(); return GOV[k] || k || '未采集'; };
 const nearF = (a, t) => (!a.length || a.includes(t) ? t : a.reduce((b, f) => (Math.abs(f - t) < Math.abs(b - t) ? f : b), a[0]));
 const clock = () => new Date().toTimeString().slice(0, 8);
-const fVer = (r) => { const v = String(r || '').trim(); return !v || v.toLowerCase() === 'n/a' ? '待采集' : v; };
+const fmtVer = (r) => String(r || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
+const fVer = (r) => { const v = fmtVer(r); return !v || v.toLowerCase() === 'n/a' ? '待采集' : v; };
 const fTopo = (t) => (t === 'single_ubi_no_rescue' ? '单系统 UBI（无救援分区）' : t === 'single_ubi_with_rescue' ? '单系统 UBI（含救援分区）' : '标准 UBI');
 const fTx = (p) => dict({ idle: '已就绪', applied: '待确认', pending_confirm: '待确认', confirmed: '已确认', staging: '提交中', journaled: '提交中', rolled_back: '已回退' }, p, '已就绪');
 const fDis = (v) => dict({ none: '无中断', zero_disruption: '无中断', minimal: '极低影响', service_reload: '服务重载', wireless_reassoc: '无线重连', moderate: '中等影响', management_reconnect_expected: '管理口短暂重连', high: '较高影响', reboot: '需重启' }, v, v ? String(v) : '低影响');
@@ -742,7 +743,7 @@ async function otaTab(ctx, reload) {
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('ferro:ota-updated', { detail: st }));
       const hasE = Boolean(st.check_error || st.error);
       const ok = +(st.checked_at || 0) > 0;
-      ctx.store.toast(st.update_available ? `发现更新：${st.latest_version}` : hasE ? `检查异常：${st.check_error || st.error}` : ok ? `已是最新：${fVer(st.current_version)}` : '未获取到更新清单', st.update_available ? 'info' : hasE || !ok ? 'warn' : 'ok');
+      ctx.store.toast(st.update_available ? `发现更新：${fVer(st.latest_version)}` : hasE ? `检查异常：${st.check_error || st.error}` : ok ? `已是最新：${fVer(st.current_version)}` : '未获取到更新清单', st.update_available ? 'info' : hasE || !ok ? 'warn' : 'ok');
     } catch (e) {
       clr(bn); bn.appendChild(A('danger', '检查更新失败', errS(e))); bn.style.display = 'block';
       ctx.store.toast(`检查失败：${errS(e)}`, 'danger');

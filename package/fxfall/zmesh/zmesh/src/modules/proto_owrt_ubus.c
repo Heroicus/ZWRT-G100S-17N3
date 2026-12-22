@@ -1571,7 +1571,7 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				if (ssid[0])
 					(void)snprintf(r->ssid, sizeof(r->ssid), "%s", ssid);
 				if (eff_ifn[0] && !r->ifname[0])
-					(void)snprintf(r->ifname, sizeof(r->ifname), "%s", eff_ifn);
+					(void)snprintf(r->ifname, sizeof(r->ifname), "%.15s", eff_ifn);
 			}
 		}
 	}

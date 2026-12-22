@@ -161,6 +161,24 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
+is_placeholder_ssid() {
+	local s
+	s="$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr 'A-Z' 'a-z')"
+	case "$s" in
+		""|"zmesh"|"zwrt") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+should_auto_sync_local_wifi() {
+	local s="$1" s5="$2"
+	is_placeholder_ssid "$s" && return 1
+	if [ -n "$s5" ] && is_placeholder_ssid "$s5"; then
+		return 1
+	fi
+	return 0
+}
+
 restore_local_wifi_if_disabled() {
 	local en slave rl
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)"
@@ -187,6 +205,7 @@ start_service() {
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
 	config_get ssid global ssid 'ZMesh'
+	config_get ssid_5g global ssid_5g ''
 	config_get psk global passphrase ''
 	[ -z "$psk" ] && config_get psk global key ''
 	config_get enc global encryption 'sae-mixed'
@@ -199,11 +218,12 @@ start_service() {
 	seed_enroll_file
 	generate_json_config
 	if [ "$role" != "agent" ]; then
-		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
+		if should_auto_sync_local_wifi "$ssid" "$ssid_5g"; then
 			[ -x /etc/init.d/zmesh-agent ] && /etc/init.d/zmesh-agent stop >/dev/null 2>&1 || true
-		fi
-		if [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
-			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+			if [ "${ZMESH_SKIP_LOCAL_SYNC:-0}" != "1" ] && [ ! -f "$RUN_DIR/skip_local_sync" ] && \
+			   [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+				/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+			fi
 		fi
 	fi
 
@@ -243,8 +263,13 @@ reload_service() {
 	seed_enroll_file
 	generate_json_config
 	if [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
+		local rssid rssid_5g
+		config_get rssid global ssid 'ZMesh'
+		config_get rssid_5g global ssid_5g ''
 		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
-		if [ "$role" != "agent" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+		if [ "$role" != "agent" ] && [ "${ZMESH_SKIP_LOCAL_SYNC:-0}" != "1" ] && \
+		   [ ! -f "$RUN_DIR/skip_local_sync" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ] && \
+		   should_auto_sync_local_wifi "$rssid" "$rssid_5g"; then
 			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
 		fi
 		return 0

@@ -46,6 +46,7 @@ BOARD_ALIASES = {
 }
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
+TWO_PART_SEMVER_RE = re.compile(r"^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(-[0-9A-Za-z.-]+)?$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMPAT_RE = re.compile(r"^\d+\.\d+$")
 BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*,[a-z0-9][a-z0-9._-]*$")
@@ -73,7 +74,11 @@ def normalize_version(raw: str, label: str = "version") -> str:
     ver = raw.strip()
     if ver.startswith(("v", "V")):
         ver = ver[1:]
-    require(bool(SEMVER_RE.fullmatch(ver)), f"Invalid semver for {label}: {raw!r}")
+    if not SEMVER_RE.fullmatch(ver):
+        match = TWO_PART_SEMVER_RE.fullmatch(ver)
+        require(match is not None, f"Invalid semver for {label}: {raw!r}")
+        # Keep 3-part wire SemVer in manifest/descriptor so deployed v4.0.0-v4.2.2 routers parse it cleanly.
+        ver = f"{match.group(1)}.0{match.group(2) or ''}"
     return ver
 
 
@@ -307,10 +312,13 @@ def validate_channel(channel_name: str, channel: object) -> None:
             isinstance(filename, str) and bool(FILENAME_RE.fullmatch(filename)),
             f"Board {board_name!r} has invalid filename: {filename!r}",
         )
-        if filename.startswith("G100SP-") and not has_signed_metadata(channel):
-            stem = signing()["ASSET_STEMS"].get(board_name)
-            require(stem and filename == stem + "-sysupgrade.bin",
-                    f"Wrong release artifact for {board_name}")
+        if filename.startswith(("FerroOS-G100-", "G100SP-")) and not has_signed_metadata(channel):
+            ota_mod = signing()
+            stem = ota_mod["ASSET_STEMS"].get(board_name)
+            allowed = {stem + ".bin"} if stem else set()
+            if stem and "asset_stem" in ota_mod:
+                allowed.add(ota_mod["asset_stem"](board_name, channel["version"]) + ".bin")
+            require(filename in allowed, f"Wrong release artifact for {board_name}")
         size = info["size"]
         require(
             isinstance(size, int) and not isinstance(size, bool) and size > 0,
@@ -337,8 +345,15 @@ def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
     ota = signing()
     layouts = ota["LAYOUTS"]
     # A previously signed channel may be preserved by --merge-existing.
-    legacy = (entry["version"], entry.get("release_sequence")) in (("2.2.0", 220), ("2.2.1", 221))
-    if legacy:
+    legacy_22x = (entry["version"], entry.get("release_sequence")) in (("2.2.0", 220), ("2.2.1", 221))
+    seq = entry.get("release_sequence")
+    legacy_g100sp = type(seq) is int and 0 < seq < 430 and not legacy_22x
+    legacy_g100sp_names = {
+        "zte,g100s-17n3": "G100SP-17N3-512M-sysupgrade.bin",
+        "zte,g100p-17n3-256m": "G100SP-17N3-256M-sysupgrade.bin",
+        "zte,g100p-17n6": "G100SP-17N6-512M-sysupgrade.bin",
+    }
+    if legacy_22x:
         require(set(entry["boards"]) == {"zte,g100s-17n3", "zte,g100p-17n3-256m"},
                 "Both legacy production boards are required")
     else:
@@ -346,9 +361,18 @@ def validate_signed_channel_fields(channel_name: str, entry: dict) -> None:
     for board in entry["boards"]:
         image = entry["boards"][board]
         require(image["compat_version"] == layouts[board], f"Layout mismatch for {board}")
-        name = ("istoreos-zte-zx279133-" + board.replace(",", "_") + "-squashfs-sysupgrade.bin"
-                if legacy else ota["ASSET_STEMS"][board] + "-sysupgrade.bin")
-        require(image["filename"] == name and image["url"].endswith("/" + name),
+        if legacy_22x:
+            expected_names = {"istoreos-zte-zx279133-" + board.replace(",", "_") + "-squashfs-sysupgrade.bin"}
+        elif legacy_g100sp:
+            expected_names = {legacy_g100sp_names[board], ota["ASSET_STEMS"][board] + ".bin"}
+            if "asset_stem" in ota:
+                expected_names.add(ota["asset_stem"](board, entry["version"]) + ".bin")
+        else:
+            if "asset_stem" in ota:
+                expected_names = {ota["asset_stem"](board, entry["version"]) + ".bin"}
+            else:
+                expected_names = {ota["ASSET_STEMS"][board] + ".bin"}
+        require(image["filename"] in expected_names and image["url"].endswith("/" + image["filename"]),
                 f"Wrong signed artifact for {board}")
     require(
         isinstance(entry.get("build_id"), str)
@@ -452,8 +476,11 @@ def build_manifest(
     else:
         validate_timestamp(now_iso, "timestamp")
 
-    images = sorted(release_dir.glob("*-sysupgrade.bin"))
-    require(bool(images), f"No *-sysupgrade.bin files found in {release_dir}")
+    images = sorted(
+        p for p in release_dir.glob("*.bin")
+        if p.name.startswith("FerroOS-G100-") or p.name.endswith("-sysupgrade.bin")
+    )
+    require(bool(images), f"No firmware .bin files found in {release_dir}")
 
     sums_path = release_dir / "SHA256SUMS.txt"
     expected_sums = parse_sha256sums(sums_path) if sums_path.is_file() else None
@@ -588,11 +615,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--release-dir",
         type=Path,
-        help="Staged release directory containing *-sysupgrade.bin images.",
+        help="Staged release directory containing firmware .bin images.",
     )
     parser.add_argument(
         "--tag",
-        help="Release tag (e.g. v2.0.0); version strips any leading 'v'.",
+        help="Release tag (e.g. v4.3 or v4.2.2); version strips leading 'v' and normalizes X.Y to X.Y.0.",
     )
     parser.add_argument(
         "--channel",

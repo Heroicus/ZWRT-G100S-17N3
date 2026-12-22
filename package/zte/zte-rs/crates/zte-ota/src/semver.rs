@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Strict SemVer (`vX.Y.Z[-pre]`) parser/comparator and ZWRT firmware version detector.
+//! SemVer (`vX.Y[-pre]` / `vX.Y.Z[-pre]`) parser/comparator and ZWRT firmware version detector.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -10,7 +10,7 @@ use crate::board::resolve_sysroot;
 
 pub const FALLBACK_FIRMWARE_VERSION: &str = "2.0.0";
 
-/// Strict semantic version `X.Y.Z[-pre]` (optional leading `v` accepted on parse).
+/// Semantic version `X.Y[-pre]` or `X.Y.Z[-pre]` (optional leading `v` accepted on parse; missing patch defaults to `0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
@@ -20,7 +20,8 @@ pub struct SemVer {
 }
 
 impl SemVer {
-    /// Parse a strict `vX.Y.Z[-pre]` or `X.Y.Z[-pre]` version string.
+    /// Parse a `vX.Y[-pre]`, `X.Y[-pre]`, `vX.Y.Z[-pre]`, or `X.Y.Z[-pre]` version string.
+    /// Two-part single-dot versions normalize missing patch to `0` (e.g. `"4.3"` -> `4.3.0`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -67,16 +68,17 @@ impl SemVer {
         let minor_s = parts
             .next()
             .ok_or_else(|| format!("missing minor version in '{raw}'"))?;
-        let patch_s = parts
-            .next()
-            .ok_or_else(|| format!("missing patch version in '{raw}'"))?;
+        let patch_s = parts.next();
         if parts.next().is_some() {
             return Err(format!("too many numeric components in version '{raw}'"));
         }
 
         let major = parse_num_component(major_s, raw)?;
         let minor = parse_num_component(minor_s, raw)?;
-        let patch = parse_num_component(patch_s, raw)?;
+        let patch = match patch_s {
+            Some(p) => parse_num_component(p, raw)?,
+            None => 0,
+        };
 
         Ok(Self {
             major,
@@ -287,14 +289,38 @@ mod tests {
     }
 
     #[test]
+    fn semver_supports_single_dot_two_part_and_three_part_versions() {
+        let v_43 = SemVer::parse("4.3").unwrap();
+        let v_v43 = SemVer::parse("v4.3").unwrap();
+        let v_430 = SemVer::parse("4.3.0").unwrap();
+        let v_422 = SemVer::parse("4.2.2").unwrap();
+        let v_43_rc1 = SemVer::parse("4.3-rc1").unwrap();
+        let v_431 = SemVer::parse("4.3.1").unwrap();
+
+        assert_eq!(v_43, v_v43);
+        assert_eq!(v_43, v_430);
+        assert_eq!(v_43.to_string(), "4.3.0");
+        assert_eq!(v_43_rc1.to_string(), "4.3.0-rc1");
+        assert!(v_43 > v_422);
+        assert!(v_43_rc1 < v_43);
+        assert!(v_43 < v_431);
+        assert_eq!(extract_zwrt_version("FerroOS v4.3 (G100S)"), Some(v_430));
+    }
+
+    #[test]
     fn semver_rejects_malformed_inputs() {
         for bad in [
             "",
-            "2.0",
+            "2",
+            "4.",
+            "4.3.",
             "2.0.0.1",
             "02.0.0",
+            "04.3",
             "2.01.0",
+            "4.03",
             "2.0.0-",
+            "4.3-",
             "2.0.0-rc..1",
             "2.0.0-rc$1",
             "vv2.0.0",
@@ -327,7 +353,10 @@ mod tests {
         .unwrap();
         assert_eq!(detect_current_version(Some(&root)), "2.1.4");
 
-        // /etc/zwrt_version takes highest priority
+        // /etc/zwrt_version takes highest priority (2-part normalizes to 3-part wire SemVer)
+        fs::write(root.join("etc/zwrt_version"), "4.3\n").unwrap();
+        assert_eq!(detect_current_version(Some(&root)), "4.3.0");
+
         fs::write(root.join("etc/zwrt_version"), "v2.2.0\n").unwrap();
         assert_eq!(detect_current_version(Some(&root)), "2.2.0");
 

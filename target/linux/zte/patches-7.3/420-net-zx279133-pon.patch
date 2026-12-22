@@ -5,7 +5,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 
 --- /dev/null
 +++ b/include/uapi/linux/zte_pon.h
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,323 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_PON_H
 +#define _UAPI_LINUX_ZTE_PON_H
@@ -46,6 +46,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	ZTE_PON_CFG_F_REREGISTER	= (1U << 3),
 +	ZTE_PON_CFG_F_STOP_LASER	= (1U << 4),
 +	ZTE_PON_CFG_F_SET_TUNING	= (1U << 5),
++	ZTE_PON_CFG_F_MATCH_STATE_SEQ	= (1U << 6),
++	ZTE_PON_CFG_F_MATCH_MODE	= (1U << 7),
 +};
 +
 +enum zte_pon_ik_mode {
@@ -329,7 +331,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,9047 @@
+@@ -0,0 +1,9089 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -7453,7 +7455,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +}
 +
 +static int zx279133_pon_ioctl_set_config(struct zx279133_pon *pon,
-+					 const struct zte_pon_config *cfg)
++					 const struct zte_pon_config *cfg,
++					 const struct zx279133_pon_file_priv *priv)
 +{
 +	struct zx279133_eth *eth = pon->eth;
 +	char norm_sn[20] = {};
@@ -7465,7 +7468,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	bool did_hw_init = false, sync_cancel_work = false;
 +	int ret = 0;
 +
-+	if (cfg->flags & ZTE_PON_CFG_F_SET_MODE) {
++	if (cfg->flags & (ZTE_PON_CFG_F_SET_MODE | ZTE_PON_CFG_F_MATCH_MODE)) {
 +		if (!zx279133_pon_valid_mode(cfg->pon_mode))
 +			return -EINVAL;
 +	}
@@ -7515,6 +7518,48 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		goto unlock;
 +	}
 +
++	rereg = !!(cfg->flags & ZTE_PON_CFG_F_REREGISTER);
++	if (!(cfg->flags & ZTE_PON_CFG_F_STOP_LASER)) {
++		bool bare_rereg = rereg &&
++				  !(cfg->flags & (ZTE_PON_CFG_F_SET_MODE |
++						  ZTE_PON_CFG_F_SET_CRED |
++						  ZTE_PON_CFG_F_FORCE_REINIT));
++
++		if (bare_rereg &&
++		    (pon->disabled || !pon->pon_initialized ||
++		     !eth->hardware_prepared)) {
++			ret = -ENETDOWN;
++			goto unlock;
++		}
++		if ((cfg->flags & ZTE_PON_CFG_F_MATCH_MODE) &&
++		    pon->pon_mode != cfg->pon_mode) {
++			ret = -ESTALE;
++			goto unlock;
++		}
++		if (cfg->flags & ZTE_PON_CFG_F_MATCH_STATE_SEQ) {
++			if (!priv) {
++				ret = -EINVAL;
++				goto unlock;
++			}
++			if (pon->disabled || !pon->pon_initialized ||
++			    !eth->hardware_prepared) {
++				ret = -ENETDOWN;
++				goto unlock;
++			}
++			if (READ_ONCE(pon->state_seq) !=
++			    READ_ONCE(priv->seen_state_seq)) {
++				ret = -ESTALE;
++				goto unlock;
++			}
++			if (rereg && !zx279133_pon_mode_is_epon(pon->pon_mode) &&
++			    (!(readl(pon->topcrm_base + 0x48) & BIT(2)) ||
++			     zx279133_pon_hw_onu_state(pon) != 5)) {
++				ret = -ESTALE;
++				goto unlock;
++			}
++		}
++	}
++
 +	if (cfg->flags & ZTE_PON_CFG_F_SET_TUNING) {
 +		if (READ_ONCE(omci_tx_mode) != cfg->omci_tx_mode) {
 +			WRITE_ONCE(omci_tx_mode, cfg->omci_tx_mode);
@@ -7556,7 +7601,6 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	target_mode = (cfg->flags & ZTE_PON_CFG_F_SET_MODE) ?
 +		      cfg->pon_mode : pon->pon_mode;
 +	force = !!(cfg->flags & ZTE_PON_CFG_F_FORCE_REINIT);
-+	rereg = !!(cfg->flags & ZTE_PON_CFG_F_REREGISTER);
 +
 +	if (cfg->flags & ZTE_PON_CFG_F_SET_CRED) {
 +		cred_changed = strcmp(pon->pon_sn, norm_sn) ||
@@ -8085,7 +8129,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			ret = -EFAULT;
 +			break;
 +		}
-+		ret = zx279133_pon_ioctl_set_config(pon, &cfg);
++		ret = zx279133_pon_ioctl_set_config(pon, &cfg, priv);
 +		memzero_explicit(&cfg, sizeof(cfg));
 +		break;
 +	}
@@ -8994,7 +9038,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	    cfg.flags != ZTE_PON_CFG_F_STOP_LASER)
 +		ret = -EINVAL;
 +	if (!ret && cfg.flags)
-+		ret = zx279133_pon_ioctl_set_config(pon, &cfg);
++		ret = zx279133_pon_ioctl_set_config(pon, &cfg, NULL);
 +
 +	memzero_explicit(&cfg, sizeof(cfg));
 +	memzero_explicit(buf, sizeof(buf));

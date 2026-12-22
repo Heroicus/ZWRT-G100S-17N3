@@ -123,7 +123,7 @@ def check_release(directory, installing=False):
     verify = runpy.run_path(str(Path(__file__).with_name("verify-dual-images.py")))
     sums = "SHA256SUMS-17n6.txt"
     transit, _ = check_file(directory, PREFIX + "-transit.itb", sums)
-    image, digest = check_file(directory, PREFIX + "-sysupgrade.bin", sums)
+    image, digest = check_file(directory, PREFIX + ".bin", sums)
     require(transit.stat().st_size <= FIT_LIMIT, "中转镜像过大")
     rescue = verify["fit"](transit.read_bytes(), DEVICE, True)
     # Release staging also checks the unsigned candidate before signing.

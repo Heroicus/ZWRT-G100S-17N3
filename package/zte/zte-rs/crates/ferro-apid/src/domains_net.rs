@@ -1814,9 +1814,10 @@ fn collect_clients(
         }
     }
 
-    // 6. Join live Wi-Fi telemetry (iwinfo + hostapd MLD + zte.pon home) BEFORE metadata/DHCP merge
-    //    so pure Wi-Fi associated stations (static IP / IPv6-only / aged ARP) are ALWAYS included!
+    // 6. Join live Wi-Fi telemetry (local nl80211 / debugfs / WOE = true association;
+    //    brforward FDB-only = forwarding hint only, never forces online or blocks Mesh roaming).
     let wifi_map = crate::live_hw::fetch_wifi_clients_map(sysroot);
+    let mut local_wifi_macs: BTreeSet<String> = BTreeSet::new();
     if !wifi_map.is_empty() {
         any_source = true;
         for (mac, winfo) in wifi_map {
@@ -1828,19 +1829,34 @@ fn collect_clients(
             } else {
                 "br-lan".to_string()
             };
+            if winfo.is_wireless && !winfo.associated {
+                // Bridge FDB-only hint: never synthesize phantom online stations or block remote Mesh telemetry.
+                if let Some(e) = by_mac.get_mut(&norm_mac) {
+                    if e.online && e.access_type == "wired" {
+                        e.access_type = "wifi".to_string();
+                        if !winfo.ifname.is_empty()
+                            && (e.interface.is_empty() || e.interface == "br-lan")
+                        {
+                            e.interface = winfo.ifname;
+                        }
+                    }
+                }
+                continue;
+            }
             let default_access = if winfo.is_wireless { "wifi" } else { "wired" };
             let e = by_mac.entry(norm_mac.clone()).or_insert_with(|| {
                 new_client_entry(
-                    norm_mac,
+                    norm_mac.clone(),
                     String::new(),
                     String::new(),
                     default_if,
                     default_access,
-                    winfo.is_wireless,
+                    winfo.associated,
                     0,
                 )
             });
-            if winfo.is_wireless {
+            if winfo.is_wireless && winfo.associated {
+                local_wifi_macs.insert(norm_mac);
                 e.access_type = "wifi".to_string();
                 if !winfo.ifname.is_empty() {
                     e.interface = winfo.ifname;
@@ -1856,6 +1872,91 @@ fn collect_clients(
                 e.wifi_standard = winfo.wifi_standard;
             }
             e.mld_sta = winfo.mld_sta;
+        }
+    }
+
+    // 6a. Join remote Mesh / FTTR sub-node Wi-Fi stations reported by `zmeshd` (`zmesh.nodes.list`)
+    //     so wireless clients behind Mesh sub-routers / FTTR ONUs are classified as `wifi`, NEVER `wired`.
+    let mesh_wifi_map = crate::zmesh::fetch_mesh_remote_wifi_clients(sysroot);
+    if !mesh_wifi_map.is_empty() {
+        any_source = true;
+        for (mac, rinfo) in mesh_wifi_map {
+            let norm_mac = parse_mac_str(&mac)
+                .map(|mb| format_mac_str(&mb))
+                .unwrap_or(mac);
+            // P1-5 / P1-C: Unmanaged discovered neighbor nodes never synthesize phantom entries
+            // and never overwrite an existing local client's affiliation (`access_type`, `interface`,
+            // `online`, or radio telemetry) to `mesh-*`.
+            if !rinfo.managed_node {
+                if let Some(e) = by_mac.get_mut(&norm_mac) {
+                    if e.ip.is_empty() && !rinfo.ip.is_empty() {
+                        e.ip = rinfo.ip.clone();
+                    }
+                    if e.hostname.is_empty() && !rinfo.hostname.is_empty() {
+                        e.hostname = rinfo.hostname.clone();
+                    }
+                }
+                continue;
+            }
+            let mesh_if = if !rinfo.band.is_empty() {
+                format!("mesh-{}", rinfo.band.to_ascii_lowercase())
+            } else {
+                "mesh-wifi".to_string()
+            };
+            let e = by_mac.entry(norm_mac.clone()).or_insert_with(|| {
+                new_client_entry(
+                    norm_mac.clone(),
+                    rinfo.ip.clone(),
+                    rinfo.hostname.clone(),
+                    mesh_if.clone(),
+                    "wifi",
+                    true,
+                    0,
+                )
+            });
+            if e.ip.is_empty() && !rinfo.ip.is_empty() {
+                e.ip = rinfo.ip.clone();
+            }
+            if e.hostname.is_empty() && !rinfo.hostname.is_empty() {
+                e.hostname = rinfo.hostname.clone();
+            }
+            e.access_type = "wifi".to_string();
+            e.online = true;
+            if !local_wifi_macs.contains(&norm_mac) {
+                e.interface = mesh_if;
+                if rinfo.signal_dbm.is_some() {
+                    e.signal_dbm = rinfo.signal_dbm;
+                }
+                if rinfo.rx_mbps.is_some() {
+                    e.rx_rate_mbps = rinfo.rx_mbps;
+                }
+                if rinfo.tx_mbps.is_some() {
+                    e.tx_rate_mbps = rinfo.tx_mbps;
+                }
+                if e.wifi_standard.is_empty() {
+                    let pm = rinfo.phy_mode.to_ascii_lowercase();
+                    let bl = rinfo.band.to_ascii_lowercase();
+                    e.wifi_standard = if pm.contains("eht") || pm.contains("11be") || pm.contains("wi-fi 7") {
+                        "Wi-Fi 7".to_string()
+                    } else if pm.contains("he") || pm.contains("11ax") || pm.contains("wi-fi 6") {
+                        "Wi-Fi 6".to_string()
+                    } else if pm.contains("vht") || pm.contains("11ac") || pm.contains("wi-fi 5") {
+                        "Wi-Fi 5".to_string()
+                    } else if pm.contains("ht") || pm.contains("11n") || pm.contains("wi-fi 4") {
+                        "Wi-Fi 4".to_string()
+                    } else if !rinfo.phy_mode.is_empty() {
+                        rinfo.phy_mode.clone()
+                    } else if bl.contains('6') {
+                        "Mesh 6G".to_string()
+                    } else if bl.contains('5') {
+                        "Mesh 5G".to_string()
+                    } else if bl.contains('2') {
+                        "Mesh 2.4G".to_string()
+                    } else {
+                        "Mesh Wi-Fi".to_string()
+                    };
+                }
+            }
         }
     }
 
@@ -2996,6 +3097,61 @@ const QOS_QUEUE_LABELS: [&str; 8] = [
     "Q7 Background/P2P",
 ];
 
+fn parse_u8_strict_mask(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            None
+        } else {
+            u64::from_str_radix(hex, 16).ok()
+        }
+    } else if t.bytes().all(|b| b.is_ascii_digit()) {
+        t.parse::<u64>().ok()
+    } else {
+        None
+    };
+    parsed.filter(|&v| v <= 255).map(|v| v as u8)
+}
+
+fn resolve_effective_strict_mask(
+    global: Option<&UciSection>,
+    persisted: &BTreeMap<String, String>,
+    is_smart: bool,
+) -> u8 {
+    // Align with zte-sqm-ctl `resolve_strict_mask_uci`: legacy `balanced` mode disables
+    // strict-priority queue scheduling so effective strict_mask is always 0.
+    if !is_smart {
+        return 0;
+    }
+    let uci_strict_q0 = global.map(|g| g.opt_bool("strict_q0", false)).unwrap_or(false);
+    // Align with zte-sqm-ctl `resolve_strict_mask_uci`: default placeholder `strict_mask='0'`
+    // falls back to legacy `strict_q0` bit 0 so fresh `sqm-npu.config` (`strict_q0=1, strict_mask=0`)
+    // keeps Q0 strict priority active until explicitly cleared (`strict_q0=0, strict_mask=0`).
+    let uci_mask = match global.and_then(|g| g.opt("strict_mask")).and_then(parse_u8_strict_mask) {
+        Some(m) if m != 0 => m,
+        _ => if uci_strict_q0 { 1 } else { 0 },
+    };
+
+    if let Some(m) = persisted.get("strict_mask").and_then(|v| parse_u8_strict_mask(v)) {
+        if m != 0 {
+            return m;
+        }
+        if let Some(v) = persisted.get("strict_q0") {
+            let on = v == "true" || v == "1";
+            return if on { 1 } else { 0 };
+        }
+        return 0;
+    }
+    if let Some(v) = persisted.get("strict_q0") {
+        let on = v == "true" || v == "1";
+        return if on { uci_mask | 1 } else { uci_mask & !1 };
+    }
+    uci_mask
+}
+
 pub fn handle_traffic_qos_get(
     sysroot: Option<&Path>,
     tx_state_dir: &Path,
@@ -3024,7 +3180,8 @@ pub fn handle_traffic_qos_get(
         .cloned()
         .or_else(|| global.and_then(|g| g.opt("profile").map(|s| s.to_string())))
         .unwrap_or_else(|| "smart".to_string());
-    let profile = if raw_profile.eq_ignore_ascii_case("balanced") {
+    let is_smart = !raw_profile.eq_ignore_ascii_case("balanced");
+    let profile = if !is_smart {
         "smart".to_string()
     } else {
         raw_profile
@@ -3083,10 +3240,8 @@ pub fn handle_traffic_qos_get(
         "ZX279133 8-queue NPU QoS + TCP CC + AQL configuration",
     );
 
-    let strict_q0 = persisted
-        .get("strict_q0")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or_else(|| global.map(|g| g.opt_bool("strict_q0", true)).unwrap_or(true));
+    let strict_mask = resolve_effective_strict_mask(global, &persisted, is_smart);
+    let strict_q0 = (strict_mask & 1) != 0;
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
@@ -3095,6 +3250,7 @@ pub fn handle_traffic_qos_get(
     w.kv_u64("upload_bit_s", upload_bit_s);
     w.kv_u64("download_bit_s", download_bit_s);
     w.kv_bool("strict_q0", strict_q0);
+    w.kv_u64("strict_mask", strict_mask as u64);
     w.kv_bool("autorate", autorate);
     w.key_arr("autorate_reflectors");
     w.val_str("223.5.5.5");
@@ -3117,7 +3273,14 @@ pub fn handle_traffic_qos_get(
         w.begin_obj();
         w.kv_u64("id", i as u64);
         w.kv_str("name", QOS_QUEUE_LABELS[i]);
-        w.kv_str("mode", if i == 0 && strict_q0 { "strict_priority" } else { "wrr" });
+        w.kv_str(
+            "mode",
+            if (strict_mask & (1u8 << i)) != 0 {
+                "strict_priority"
+            } else {
+                "wrr"
+            },
+        );
         w.kv_u64("weight", *wt);
         w.end_obj();
     }
@@ -3174,6 +3337,18 @@ pub fn handle_traffic_qos_set(
         .or_else(|| extract_json_u64_flex(body, "download_kbps").map(|k| k.saturating_mul(1000)));
     let autorate_opt = extract_json_bool(body, "autorate");
     let strict_q0_opt = extract_json_bool(body, "strict_q0");
+    let strict_mask_opt = match extract_json_u64_flex(body, "strict_mask") {
+        Some(m) if m <= 255 => Some(m as u8),
+        Some(_) => {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "strict_mask must be 0..=255",
+                request_id,
+            );
+        }
+        None => None,
+    };
     let tcp_cc_opt = extract_json_string(body, "tcp_cc");
     let aql_opt = extract_json_string(body, "aql_mode");
 
@@ -3224,9 +3399,42 @@ pub fn handle_traffic_qos_set(
     if let Some(v) = autorate_opt {
         map.insert("autorate".to_string(), if v { "true" } else { "false" }.to_string());
     }
-    if let Some(v) = strict_q0_opt {
-        map.insert("strict_q0".to_string(), if v { "true" } else { "false" }.to_string());
-    }
+    let next_strict_mask_opt = if strict_mask_opt.is_some() || strict_q0_opt.is_some() {
+        let base_mask = if let Some(m) = strict_mask_opt {
+            m
+        } else {
+            let live_uci = is_live_openwrt_host(tx_state_dir)
+                .then(|| parse_uci_file(Path::new("/etc/config/sqm-npu")));
+            let live_global = live_uci.as_deref().and_then(|secs| {
+                secs.iter().find(|s| {
+                    s.name == "wan"
+                        || s.stype == "wan"
+                        || s.stype == "global"
+                        || s.stype == "sqm"
+                        || s.stype == "qos"
+                })
+            });
+            let effective_is_smart = profile_opt
+                .as_deref()
+                .or_else(|| map.get("profile").map(String::as_str))
+                .map(|p| !p.eq_ignore_ascii_case("balanced"))
+                .unwrap_or(true);
+            resolve_effective_strict_mask(live_global, &map, effective_is_smart)
+        };
+        let next_mask = match strict_q0_opt {
+            Some(true) => base_mask | 1,
+            Some(false) => base_mask & !1,
+            None => base_mask,
+        };
+        map.insert(
+            "strict_q0".to_string(),
+            if (next_mask & 1) != 0 { "true" } else { "false" }.to_string(),
+        );
+        map.insert("strict_mask".to_string(), next_mask.to_string());
+        Some(next_mask)
+    } else {
+        None
+    };
     if let Some(ref cc) = tcp_cc_opt {
         map.insert("tcp_cc".to_string(), cc.clone());
     }
@@ -3261,8 +3469,12 @@ pub fn handle_traffic_qos_set(
         if let Some(v) = autorate_opt {
             sets.push(("sqm-npu.wan.autorate", if v { "1" } else { "0" }.to_string()));
         }
-        if let Some(v) = strict_q0_opt {
-            sets.push(("sqm-npu.wan.strict_q0", if v { "1" } else { "0" }.to_string()));
+        if let Some(next_mask) = next_strict_mask_opt {
+            sets.push((
+                "sqm-npu.wan.strict_q0",
+                if (next_mask & 1) != 0 { "1" } else { "0" }.to_string(),
+            ));
+            sets.push(("sqm-npu.wan.strict_mask", next_mask.to_string()));
         }
         if let Some(ref aql) = canonical_aql_opt {
             sets.push(("sqm-npu.wan.aql_mode", aql.clone()));
@@ -8275,15 +8487,180 @@ fn resolve_radio_candidate_ifnames(
     cands
 }
 
+/// Decode OpenWrt 25.12 `wifi-scripts` `ssid2=` value from `hostapd-*.conf`:
+/// - quoted ASCII string (`ssid2="MySSID"`, unescaping `\"` and `\\`)
+/// - even-length hex bytes (`ssid2=e79498e894973447`, UTF-8 decoded)
+fn parse_hostapd_ssid2(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if v.len() % 2 == 0 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut bytes = Vec::with_capacity(v.len() / 2);
+        let raw_b = v.as_bytes();
+        for pair in raw_b.chunks_exact(2) {
+            let s = std::str::from_utf8(pair).ok()?;
+            bytes.push(u8::from_str_radix(s, 16).ok()?);
+        }
+        return String::from_utf8(bytes).ok();
+    }
+    None
+}
+
+fn parse_hostapd_runtime_ssid_conf(raw: &str, map: &mut BTreeMap<String, String>) {
+    let mut cur_ifn: Option<String> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("interface=").or_else(|| t.strip_prefix("bss=")) {
+            let name = v.trim();
+            cur_ifn = (!name.is_empty() && is_valid_netdev_name(name)).then(|| name.to_string());
+        } else if let Some(v) = t.strip_prefix("ssid2=") {
+            if let (Some(ref ifn), Some(decoded)) = (&cur_ifn, parse_hostapd_ssid2(v)) {
+                map.entry(ifn.clone()).or_insert(decoded);
+            }
+        } else if let Some(v) = t.strip_prefix("ssid=") {
+            if let Some(ref ifn) = cur_ifn {
+                map.entry(ifn.clone()).or_insert_with(|| v.to_string());
+            }
+        }
+    }
+}
+
+/// Discover runtime `ifname -> ssid` pairs from OpenWrt generated `hostapd-*.conf` files
+/// (zero-fork direct file scan supporting multi-BSS `interface=` + `bss=` and `ssid=` / `ssid2=` blocks).
+fn discover_hostapd_runtime_ssids(sysroot: Option<&Path>) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for dir in ["/var/run", "/tmp/run", "/run"] {
+        let p = resolve_in_sysroot(sysroot, dir);
+        let Ok(rd) = fs::read_dir(&p) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("hostapd") || !fname.ends_with(".conf") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(ent.path()) else {
+                continue;
+            };
+            parse_hostapd_runtime_ssid_conf(&raw, &mut map);
+        }
+    }
+    map
+}
+
+/// Strict per-SSID candidate resolver (P1-2): never borrows another AP's status across BSSes,
+/// keeps explicit `ifname` / MLO sections isolated, and matches runtime `hostapd-*.conf` SSIDs first.
+fn resolve_ssid_candidate_ifnames(
+    radio_name: &str,
+    band: Option<&str>,
+    radio_idx: usize,
+    ap_ord: usize,
+    iface: &UciSection,
+    runtime_ssids: &BTreeMap<String, String>,
+    claimed: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut cands = Vec::new();
+    let want_ssid = iface.opt("ssid").filter(|s| !s.is_empty());
+    let has_mismatch = |ifn: &str| -> bool {
+        match (want_ssid, runtime_ssids.get(ifn)) {
+            (Some(want), Some(live)) => live != want,
+            _ => false,
+        }
+    };
+    let is_mlo = iface.name == "zte_wifi7_mlo"
+        || iface.opt_bool("mlo", false)
+        || iface.opt("mld").is_some_and(|s| !s.is_empty())
+        || iface.lists.get("device").is_some_and(|l| l.len() > 1);
+    if is_mlo {
+        for cand in [
+            iface.opt("ifname").filter(|s| !s.is_empty()),
+            iface.opt("mld").filter(|s| !s.is_empty()),
+            Some("zte-mld0"),
+        ] {
+            if let Some(ifn) = cand {
+                if !claimed.contains(ifn) && !has_mismatch(ifn) {
+                    push_unique_ifname(&mut cands, ifn.to_string());
+                }
+            }
+        }
+        return cands;
+    }
+    if let Some(ifn) = iface.opt("ifname").filter(|s| !s.is_empty()) {
+        if !claimed.contains(ifn) && !has_mismatch(ifn) {
+            push_unique_ifname(&mut cands, ifn.to_string());
+        }
+        return cands;
+    }
+    let band_idx = radio_band_ordinal(radio_name, band, radio_idx);
+    let pfx_single = format!("phy0.{band_idx}-ap");
+    let pfx_multi = format!("phy{radio_idx}-ap");
+    let pfx_band = format!("phy{band_idx}-ap");
+    let pfx_full = format!("phy{radio_idx}.{band_idx}-ap");
+    if let Some(want_ssid) = want_ssid {
+        for (ifn, live_ssid) in runtime_ssids {
+            if claimed.contains(ifn) {
+                continue;
+            }
+            let band_match = ifn.starts_with(&pfx_single)
+                || ifn.starts_with(&pfx_multi)
+                || ifn.starts_with(&pfx_band)
+                || ifn.starts_with(&pfx_full);
+            if band_match && live_ssid == want_ssid {
+                push_unique_ifname(&mut cands, ifn.clone());
+                return cands;
+            }
+        }
+    }
+    for exact in [
+        format!("phy0.{band_idx}-ap{ap_ord}"),
+        format!("phy{radio_idx}-ap{ap_ord}"),
+        format!("phy{band_idx}-ap{ap_ord}"),
+        format!("phy{radio_idx}.{band_idx}-ap{ap_ord}"),
+    ] {
+        if !claimed.contains(&exact) && !has_mismatch(&exact) {
+            push_unique_ifname(&mut cands, exact);
+        }
+    }
+    if cands.is_empty() {
+        let fb = format!("phy0.{band_idx}-ap{ap_ord}");
+        if !claimed.contains(&fb) && !has_mismatch(&fb) {
+            push_unique_ifname(&mut cands, fb);
+        }
+    }
+    cands
+}
+
 fn probe_hostapd_candidates(
     sysroot: Option<&Path>,
     candidates: &[String],
     disabled: bool,
 ) -> (String, bool, &'static str) {
-    let default_name = candidates
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "phy0-ap0".to_string());
+    let default_name = candidates.first().cloned().unwrap_or_default();
     if disabled {
         return (default_name, false, "DISABLED");
     }
@@ -8629,7 +9006,7 @@ pub fn handle_wireless_ssids_get(
         crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     }
     let mru_json = fetch_mru_status_json(sysroot);
-    let discovered_aps = discover_wireless_ap_ifnames(sysroot);
+    let runtime_ssids = discover_hostapd_runtime_ssids(sysroot);
     let receipt = build_read_receipt(
         board,
         !uci.is_empty(),
@@ -8638,6 +9015,7 @@ pub fn handle_wireless_ssids_get(
     );
 
     let mut per_radio_ord: BTreeMap<String, usize> = BTreeMap::new();
+    let mut claimed_ifnames: BTreeSet<String> = BTreeSet::new();
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
@@ -8650,35 +9028,45 @@ pub fn handle_wireless_ssids_get(
             .or_else(|| iface.lists.get("device").map(|l| l.join(",")))
             .unwrap_or_else(|| "radio0".to_string());
         let primary_radio = device_str.split(',').next().unwrap_or("radio0");
-        let ap_ord = {
-            let entry = per_radio_ord.entry(primary_radio.to_string()).or_insert(0);
-            let cur = *entry;
-            *entry += 1;
-            cur
-        };
-        let radio_pos = radios
-            .iter()
-            .position(|r| r.name == primary_radio)
-            .unwrap_or(idx);
-        let radio_band = radios.get(radio_pos).and_then(|r| r.opt("band"));
-        let cands = resolve_radio_candidate_ifnames(
-            primary_radio,
-            radio_band,
-            radio_pos,
-            ap_ord,
-            Some(iface),
-            &discovered_aps,
-        );
-        let (ifname, mut ap_enabled, mut ready_state) =
-            probe_hostapd_candidates(sysroot, &cands, disabled);
-        if !disabled && !ap_enabled {
-            if let Some(lb) = live_bands.get(radio_pos) {
-                if lb.enabled && lb.ap_state == "ENABLED" {
-                    ap_enabled = true;
-                    ready_state = "AP-ENABLED";
-                }
+        let is_ap = iface.opt("mode").unwrap_or("ap") == "ap";
+        let is_mlo = iface.name == "zte_wifi7_mlo"
+            || iface.opt_bool("mlo", false)
+            || iface.opt("mld").is_some_and(|s| !s.is_empty())
+            || iface.lists.get("device").is_some_and(|l| l.len() > 1);
+        let (ifname, ap_enabled, ready_state) = if !is_ap {
+            let ifn = iface.opt("ifname").unwrap_or("").to_string();
+            let st = if disabled { "DISABLED" } else { "NON_AP" };
+            (ifn, false, st)
+        } else {
+            let ap_ord = if !disabled && !is_mlo {
+                let entry = per_radio_ord.entry(primary_radio.to_string()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            } else {
+                0
+            };
+            let radio_pos = radios
+                .iter()
+                .position(|r| r.name == primary_radio)
+                .unwrap_or(idx);
+            let radio_band = radios.get(radio_pos).and_then(|r| r.opt("band"));
+            let cands = resolve_ssid_candidate_ifnames(
+                primary_radio,
+                radio_band,
+                radio_pos,
+                ap_ord,
+                iface,
+                &runtime_ssids,
+                &claimed_ifnames,
+            );
+            let (ifn, ok, st) = probe_hostapd_candidates(sysroot, &cands, disabled);
+            if !disabled && !ifn.is_empty() {
+                claimed_ifnames.insert(ifn.clone());
             }
-        }
+            (ifn, ok, st)
+        };
+        let _ = &live_bands;
         let mld_str = iface
             .opt("mld")
             .map(|s| s.to_string())
@@ -8848,6 +9236,49 @@ struct SetMloApplyPlan {
     wireless_changed: bool,
 }
 
+/// P1-3: Unified 802.11r/FT cleanup for any `wifi-iface` section so disabling 11r
+/// removes every FT-only option AND any legacy `zmesh_orig_*` keys that block MLO preflight.
+fn append_disable_11r_cleanup_ops(
+    ops: &mut Vec<WirelessUciOp>,
+    uref: &str,
+    sec: &UciSection,
+) -> bool {
+    ops.push(WirelessUciOp::Set(
+        format!("wireless.{uref}.ieee80211r"),
+        "0".to_string(),
+    ));
+    for ft_opt in [
+        "mobility_domain",
+        "ft_over_ds",
+        "ft_psk_generate_local",
+        "r0kh",
+        "r1kh",
+        "pmk_r1_push",
+        "nasid",
+        "r1_key_holder",
+        "r0_key_lifetime",
+        "reassociation_deadline",
+        "ft_iface",
+    ] {
+        if sec.opt(ft_opt).is_some() || sec.lists.contains_key(ft_opt) {
+            ops.push(WirelessUciOp::DeleteQuiet(format!(
+                "wireless.{uref}.{ft_opt}"
+            )));
+        }
+    }
+    let orig_keys: BTreeSet<&str> = sec
+        .options
+        .keys()
+        .chain(sec.lists.keys())
+        .map(String::as_str)
+        .filter(|k| k.starts_with("zmesh_orig_"))
+        .collect();
+    for k in orig_keys {
+        ops.push(WirelessUciOp::DeleteQuiet(format!("wireless.{uref}.{k}")));
+    }
+    true
+}
+
 fn plan_set_mlo_uci_ops(
     en: bool,
     disable_11r: bool,
@@ -8893,14 +9324,12 @@ fn plan_set_mlo_uci_ops(
                         plan.wireless_changed = true;
                     }
                 }
-                // Issue #36-3: when disabling 802.11r for MLO, scrub EVERY wifi-iface section
-                // (default_radio*, zmesh_ap_*, zmesh_ext*, etc.) so no AP retains stale 11r='1'.
+                // Issue #36-3 / P1-3: when disabling 802.11r for MLO, scrub EVERY wifi-iface section
+                // (default_radio*, zmesh_ap_*, zmesh_ext*, etc.) including all FT-only options & legacy zmesh_orig_*.
                 if disable_11r && (is_ap || sec.opt("ieee80211r").is_some()) {
-                    plan.ops.push(WirelessUciOp::Set(
-                        format!("wireless.{uref}.ieee80211r"),
-                        "0".to_string(),
-                    ));
-                    plan.wireless_changed = true;
+                    if append_disable_11r_cleanup_ops(&mut plan.ops, &uref, sec) {
+                        plan.wireless_changed = true;
+                    }
                 }
             }
         }
@@ -9553,6 +9982,10 @@ fn plan_wireless_roaming_uci_ops(
             let clamped = rssi.clamp(-95, -40).to_string();
             plan.ops.push(WirelessUciOp::Set(
                 "zmesh.global.roam_rssi_threshold".to_string(),
+                clamped.clone(),
+            ));
+            plan.ops.push(WirelessUciOp::Set(
+                "zmesh.global.roam_rssi_5g".to_string(),
                 clamped,
             ));
         }
@@ -9598,7 +10031,7 @@ fn plan_wireless_roaming_uci_ops(
     }
 
     // Write valid OpenWrt hostapd options (`bss_transition`, NEVER illegal `ieee80211v`),
-    // purge stale `ieee80211v`, and scrub `ieee80211r` across ALL `wifi-iface` sections
+    // purge stale `ieee80211v`, and scrub `ieee80211r` + FT-only fields across ALL `wifi-iface` sections
     // (including `default_radio*`, `zmesh_ap_*`, `zmesh_ext*`, and any non-AP iface with 11r).
     for (idx, sec) in w_uci.iter().enumerate() {
         if sec.stype != "wifi-iface" {
@@ -9614,11 +10047,15 @@ fn plan_wireless_roaming_uci_ops(
                 plan.wireless_changed = true;
             }
             if let Some(v) = r_opt {
-                plan.ops.push(WirelessUciOp::Set(
-                    format!("wireless.{uref}.ieee80211r"),
-                    if v { "1" } else { "0" }.to_string(),
-                ));
-                plan.wireless_changed = true;
+                if v {
+                    plan.ops.push(WirelessUciOp::Set(
+                        format!("wireless.{uref}.ieee80211r"),
+                        "1".to_string(),
+                    ));
+                    plan.wireless_changed = true;
+                } else if append_disable_11r_cleanup_ops(&mut plan.ops, &uref, sec) {
+                    plan.wireless_changed = true;
+                }
             }
             if let Some(v) = k_opt {
                 plan.ops.push(WirelessUciOp::Set(
@@ -9635,11 +10072,9 @@ fn plan_wireless_roaming_uci_ops(
                 plan.wireless_changed = true;
             }
         } else if r_opt == Some(false) && sec.opt("ieee80211r").is_some() {
-            plan.ops.push(WirelessUciOp::Set(
-                format!("wireless.{uref}.ieee80211r"),
-                "0".to_string(),
-            ));
-            plan.wireless_changed = true;
+            if append_disable_11r_cleanup_ops(&mut plan.ops, &uref, sec) {
+                plan.wireless_changed = true;
+            }
         }
     }
     if plan.wireless_changed {
@@ -10065,6 +10500,17 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     crate::zmesh::handle_wireless_mesh_get(sysroot, board)
 }
 
+/// Canonical roaming RSSI resolver shared between `/api/wireless/roaming` and `/api/wireless/mesh`.
+/// `usteer` is never consulted for RSSI thresholds because `/api/wireless/mesh` and both POST
+/// endpoints persist/read strictly `zte_roam` -> `zmesh` -> `zte_mesh` -> `-72`/`-78`.
+fn resolve_canonical_roam_rssi(
+    zte_roam_sec: Option<&UciSection>,
+    zmesh_sec: Option<&UciSection>,
+    legacy_sec: Option<&UciSection>,
+) -> (i64, i64) {
+    crate::zmesh::resolve_unified_roam_rssi(zte_roam_sec, zmesh_sec, legacy_sec)
+}
+
 pub fn handle_wireless_roaming_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -10074,6 +10520,7 @@ pub fn handle_wireless_roaming_get(
     let effective_11r_sections = collect_active_11r_wifi_sections(&w_uci);
 
     let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_roam"));
+    let from_zte_roam = !uci.is_empty();
     let mut from_zmesh = false;
     if uci.is_empty() {
         uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/usteer"));
@@ -10082,15 +10529,13 @@ pub fn handle_wireless_roaming_get(
         uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
         from_zmesh = !uci.is_empty();
     }
-    let zmesh_fallback_uci = if from_zmesh {
-        Vec::new()
-    } else {
-        parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"))
-    };
-    let zmesh_sec = zmesh_fallback_uci
+    let zmesh_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"));
+    let legacy_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_mesh"));
+    let zmesh_sec = zmesh_uci
         .iter()
         .find(|s| s.name == "global")
-        .or_else(|| zmesh_fallback_uci.first());
+        .or_else(|| zmesh_uci.first());
+    let legacy_sec = legacy_uci.first();
 
     let sec = uci.iter().find(|s| s.name == "global").or_else(|| uci.first());
     let enabled = sec.map(|s| s.opt_bool("enabled", !from_zmesh)).unwrap_or(false);
@@ -10131,14 +10576,10 @@ pub fn handle_wireless_roaming_get(
         .and_then(|s| s.opt("profile"))
         .filter(|p| !p.is_empty())
         .unwrap_or("balanced");
-    let roam_rssi_5g = sec
-        .and_then(|s| s.opt("roam_rssi_5g").or_else(|| s.opt("roam_rssi_threshold")))
-        .or_else(|| zmesh_sec.and_then(|s| s.opt("roam_rssi_threshold")))
-        .unwrap_or("-72");
-    let roam_rssi_2g = sec
-        .and_then(|s| s.opt("roam_rssi_2g"))
-        .or_else(|| zmesh_sec.and_then(|s| s.opt("roam_rssi_2g")))
-        .unwrap_or("-78");
+    let zte_roam_sec = if from_zte_roam { sec } else { None };
+    let (r5_num, r2_num) = resolve_canonical_roam_rssi(zte_roam_sec, zmesh_sec, legacy_sec);
+    let roam_rssi_5g = r5_num.to_string();
+    let roam_rssi_2g = r2_num.to_string();
 
     let receipt = build_read_receipt(
         board,
@@ -10160,9 +10601,9 @@ pub fn handle_wireless_roaming_get(
     w.kv_bool("ieee80211k", ieee80211k);
     w.kv_bool("bss_transition", bss_transition);
     w.kv_bool("ieee80211v", bss_transition);
-    w.kv_str("roam_rssi_threshold", roam_rssi_5g);
-    w.kv_str("roam_rssi_5g", roam_rssi_5g);
-    w.kv_str("roam_rssi_2g", roam_rssi_2g);
+    w.kv_str("roam_rssi_threshold", &roam_rssi_5g);
+    w.kv_str("roam_rssi_5g", &roam_rssi_5g);
+    w.kv_str("roam_rssi_2g", &roam_rssi_2g);
     w.kv_bool("mlo_active", mlo_active);
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -12168,6 +12609,483 @@ config wifi-iface 'uplink_sta'\n\toption device 'radio1'\n\toption mode 'sta'\n\
                 "set_mlo missing commit for {pkg}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v423_mesh_remote_wifi_clients_classified_as_wifi_and_n6_ap_ord_skips_disabled() {
+        let dir = temp_dir("v423_mesh_wifi_ap_ord");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100p_17n6();
+
+        // 1. Sub-node Wi-Fi client behind br-lan/lan1 + sub-node wired client + offline node client
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1799000000 aa:bb:cc:dd:ee:01 192.168.5.108 PhoneMesh5G *\n\
+             1799000000 aa:bb:cc:dd:ee:02 192.168.5.109 WiredBehindNode *\n\
+             1799000000 aa:bb:cc:dd:ee:03 192.168.5.110 DirectLanPC *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.5.108    0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n\
+             192.168.5.109    0x1         0x2         aa:bb:cc:dd:ee:02     *        br-lan\n\
+             192.168.5.110    0x1         0x2         aa:bb:cc:dd:ee:03     *        br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("tmp/zmesh_nodes.json"),
+            r#"{"count":2,"nodes":[
+              {"node_id":"ax5400","al_mac":"11:22:33:44:55:66","name":"AX5400 Pro","online":true,
+               "clients":[
+                 {"mac":"aa:bb:cc:dd:ee:01","bssid":"11:22:33:44:55:67","ip":"192.168.5.108","conn_type":"wifi","band":"5g","phy_mode":"11ax","signal":-58,"tx_mbps":1201,"rx_mbps":866},
+                 {"mac":"aa:bb:cc:dd:ee:02","bssid":"00:00:00:00:00:00","ip":"192.168.5.109","conn_type":"wired","band":"","signal":0,"tx_mbps":1000,"rx_mbps":1000},
+                 {"mac":"aa:bb:cc:dd:ee:04","bssid":"11:22:33:44:55:68","ip":"192.168.5.122","hostname":"ESP_IoT","conn_type":"wifi","band":"2.4g","signal":-64,"tx_mbps":72,"rx_mbps":65}
+               ]},
+              {"node_id":"offline-node","al_mac":"22:33:44:55:66:77","name":"OfflineAP","online":false,
+               "clients":[
+                 {"mac":"aa:bb:cc:dd:ee:03","conn_type":"wifi","band":"5g","signal":-70}
+               ]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let hw_slots = Mutex::new(HwRateSlotManager::new());
+        let (clients, present) = collect_clients(Some(&sys), &tx, &hw_slots);
+        assert!(present);
+        let c_mesh_wifi = clients
+            .iter()
+            .find(|c| c.mac == "aa:bb:cc:dd:ee:01")
+            .expect("mesh wifi client present");
+        assert_eq!(c_mesh_wifi.access_type, "wifi");
+        assert_eq!(c_mesh_wifi.signal_dbm, Some(-58));
+        assert_eq!(c_mesh_wifi.wifi_standard, "Wi-Fi 6");
+        assert_eq!(c_mesh_wifi.interface, "mesh-5g");
+
+        let c_mesh_wired = clients
+            .iter()
+            .find(|c| c.mac == "aa:bb:cc:dd:ee:02")
+            .expect("mesh wired client present");
+        assert_eq!(c_mesh_wired.access_type, "wired");
+
+        let c_direct_lan = clients
+            .iter()
+            .find(|c| c.mac == "aa:bb:cc:dd:ee:03")
+            .expect("offline node must not reclassify direct lan client");
+        assert_eq!(c_direct_lan.access_type, "wired");
+
+        let c_pure_mesh = clients
+            .iter()
+            .find(|c| c.mac == "aa:bb:cc:dd:ee:04")
+            .expect("pure mesh wifi client without arp/lease included");
+        assert_eq!(c_pure_mesh.access_type, "wifi");
+        assert_eq!(c_pure_mesh.wifi_standard, "Mesh 2.4G");
+        assert_eq!(c_pure_mesh.signal_dbm, Some(-64));
+
+        // 2. N6 6-section wireless layout: disabled default_radio0/1 must NOT shift ap_ord of active zmesh_ap_radio0/1!
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption disabled '0'\n\n\
+             config wifi-device 'radio1'\n\toption band '5g'\n\toption disabled '0'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Main2G'\n\toption disabled '1'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'Main5G'\n\toption disabled '1'\n\n\
+             config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Main2G'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ext1_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Ext2G'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'Main5G'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ext1_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'Ext5G'\n\toption disabled '0'\n",
+        )
+        .unwrap();
+        let ssids_body = resp_body(&handle_wireless_ssids_get(Some(&sys), &board));
+        assert!(
+            ssids_body.contains(r#""uci_section":"zmesh_ap_radio0","device":"radio0","ifname":"phy0.0-ap0""#),
+            "zmesh_ap_radio0 must map to phy0.0-ap0, not shifted by disabled default_radio0: {ssids_body}"
+        );
+        assert!(
+            ssids_body.contains(r#""uci_section":"zmesh_ext1_radio0","device":"radio0","ifname":"phy0.0-ap1""#),
+            "zmesh_ext1_radio0 must map to phy0.0-ap1: {ssids_body}"
+        );
+        assert!(
+            ssids_body.contains(r#""uci_section":"zmesh_ap_radio1","device":"radio1","ifname":"phy0.1-ap0""#),
+            "zmesh_ap_radio1 must map to phy0.1-ap0: {ssids_body}"
+        );
+        assert!(
+            ssids_body.contains(r#""uci_section":"zmesh_ext1_radio1","device":"radio1","ifname":"phy0.1-ap1""#),
+            "zmesh_ext1_radio1 must map to phy0.1-ap1: {ssids_body}"
+        );
+
+        // 3. Issue #36 (4.2.2 retest #3): when zte_roam.global exists without explicit RSSI options,
+        //    both /api/wireless/mesh and /api/wireless/roaming must fall back to zmesh.global (-74/-78).
+        fs::write(
+            sys.join("etc/config/zte_roam"),
+            "config zte_roam 'global'\n\toption enabled '0'\n\toption ieee80211r '0'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-74'\n\toption roam_rssi_2g '-78'\n\toption roam_rssi_threshold '-74'\n",
+        )
+        .unwrap();
+        let mesh_body = resp_body(&handle_wireless_mesh_get(Some(&sys), &board));
+        let roam_body = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(
+            mesh_body.contains(r#""roam_rssi_5g":-74"#)
+                && mesh_body.contains(r#""roam_rssi_threshold":-74"#)
+                && mesh_body.contains(r#""roam_rssi_2g":-78"#),
+            "mesh API must fall back to zmesh.global RSSI when zte_roam omits it: {mesh_body}"
+        );
+        assert!(
+            roam_body.contains(r#""roam_rssi_5g":"-74""#)
+                && roam_body.contains(r#""roam_rssi_threshold":"-74""#)
+                && roam_body.contains(r#""roam_rssi_2g":"-78""#),
+            "roaming API must match mesh API RSSI fallback: {roam_body}"
+        );
+
+        // 4. P1-2: Failed ap1 must NOT borrow ap0's AP-ENABLED, runtime hostapd conf SSID matches exact ifname,
+        //    and STA sections are marked NON_AP instead of probed as AP.
+        fs::create_dir_all(sys.join("var/run")).unwrap();
+        fs::write(sys.join("var/run/hostapd-phy0.0-ap0.state"), "AP-ENABLED\n").unwrap();
+        fs::write(
+            sys.join("var/run/hostapd-phy0.conf"),
+            "interface=phy0.0-ap0\nssid=Ext2G\nbss=phy0.0-ap1\nssid=Main2G\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption band '2g'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Main2G'\n\toption ieee80211r '1'\n\toption mobility_domain '4f57'\n\toption ft_over_ds '0'\n\toption zmesh_orig_ssid 'Old'\n\toption disabled '0'\n\n\
+             config wifi-iface 'zmesh_ext1_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Ext2G'\n\toption disabled '0'\n\n\
+             config wifi-iface 'sta_uplink'\n\toption device 'radio0'\n\toption mode 'sta'\n\toption ssid 'Up'\n\toption disabled '0'\n",
+        )
+        .unwrap();
+        let ssids_p12 = resp_body(&handle_wireless_ssids_get(Some(&sys), &board));
+        assert!(
+            ssids_p12.contains(r#""uci_section":"zmesh_ap_radio0","device":"radio0","ifname":"phy0.0-ap1""#)
+                && ssids_p12.contains(r#""ifname":"phy0.0-ap1","ssid":"Main2G""#)
+                && ssids_p12.contains(r#""ap_enabled":false,"ready_state":"DEGRADED_NOT_ENABLED""#),
+            "Main2G on failed phy0.0-ap1 must NOT borrow phy0.0-ap0 AP-ENABLED: {ssids_p12}"
+        );
+        assert!(
+            ssids_p12.contains(r#""uci_section":"zmesh_ext1_radio0","device":"radio0","ifname":"phy0.0-ap0""#),
+            "Ext2G must match runtime hostapd conf phy0.0-ap0 by SSID: {ssids_p12}"
+        );
+        assert!(
+            ssids_p12.contains(r#""uci_section":"sta_uplink""#)
+                && ssids_p12.contains(r#""ready_state":"NON_AP""#),
+            "STA section must report NON_AP: {ssids_p12}"
+        );
+
+        // 5. P1-3 & P1-7: Disabling 11r via roaming scrubs ft_over_ds + mobility_domain + zmesh_orig_*
+        //    AND saving roam_rssi_5g writes BOTH zmesh.global.roam_rssi_threshold and zmesh.global.roam_rssi_5g!
+        let w_parsed = parse_uci_file(&sys.join("etc/config/wireless"));
+        let rplan = plan_wireless_roaming_uci_ops(
+            r#"{"ieee80211r":false,"roam_rssi_5g":-70,"roam_rssi_2g":-76}"#,
+            &w_parsed,
+            true,
+            false,
+        );
+        assert!(rplan.ops.iter().any(|op| matches!(op, WirelessUciOp::DeleteQuiet(k) if k == "wireless.zmesh_ap_radio0.ft_over_ds")));
+        assert!(rplan.ops.iter().any(|op| matches!(op, WirelessUciOp::DeleteQuiet(k) if k == "wireless.zmesh_ap_radio0.mobility_domain")));
+        assert!(rplan.ops.iter().any(|op| matches!(op, WirelessUciOp::DeleteQuiet(k) if k == "wireless.zmesh_ap_radio0.zmesh_orig_ssid")));
+        assert!(rplan.ops.iter().any(|op| matches!(op, WirelessUciOp::Set(k, v) if k == "zmesh.global.roam_rssi_5g" && v == "-70")));
+        assert!(rplan.ops.iter().any(|op| matches!(op, WirelessUciOp::Set(k, v) if k == "zmesh.global.roam_rssi_threshold" && v == "-70")));
+
+        // 6. P1-7: Legacy zte_mesh-only fallback matches between Mesh API and Roaming API
+        let _ = fs::remove_file(sys.join("etc/config/zmesh"));
+        fs::write(
+            sys.join("etc/config/zte_mesh"),
+            "config zte_mesh 'global'\n\toption rssi_steer_threshold '-74'\n",
+        )
+        .unwrap();
+        let mesh_leg = resp_body(&handle_wireless_mesh_get(Some(&sys), &board));
+        let roam_leg = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(
+            mesh_leg.contains(r#""roam_rssi_5g":-74"#) && roam_leg.contains(r#""roam_rssi_5g":"-74""#),
+            "legacy zte_mesh RSSI must match across mesh and roaming APIs: mesh={mesh_leg} roam={roam_leg}"
+        );
+
+        // 7. P1-A: hostapd ssid2="ASCII" (with backslash escapes) & ssid2=<hex> (UTF-8 甘蔗4G),
+        //    plus rejecting ordinal fallback when runtime SSID mismatches want_ssid.
+        let mut rt_ssids = BTreeMap::new();
+        parse_hostapd_runtime_ssid_conf(
+            "interface=phy0.0-ap0\nssid2=\"Ext\\\"\\\\2G\"\nbss=phy0.0-ap1\nssid2=e79498e894973447\n",
+            &mut rt_ssids,
+        );
+        assert_eq!(rt_ssids.get("phy0.0-ap0").map(String::as_str), Some("Ext\"\\2G"));
+        assert_eq!(rt_ssids.get("phy0.0-ap1").map(String::as_str), Some("甘蔗4G"));
+
+        let mut mismatch_rt = BTreeMap::new();
+        mismatch_rt.insert("phy0.0-ap0".to_string(), "Ext2G".to_string());
+        let mut primary_sec = UciSection {
+            stype: "wifi-iface".to_string(),
+            name: "zmesh_ap_radio0".to_string(),
+            ..Default::default()
+        };
+        primary_sec.options.insert("ssid".to_string(), "Main2G".to_string());
+        let cands_mm = resolve_ssid_candidate_ifnames(
+            "radio0",
+            Some("2g"),
+            0,
+            0,
+            &primary_sec,
+            &mismatch_rt,
+            &BTreeSet::new(),
+        );
+        assert!(
+            !cands_mm.iter().any(|c| c == "phy0.0-ap0"),
+            "failed primary SSID must never fall back to phy0.0-ap0 broadcasting Ext2G: {cands_mm:?}"
+        );
+
+        // 8. P1-B: FT-only cleanup includes r0_key_lifetime, reassociation_deadline, ft_iface,
+        //    and list-typed zmesh_orig_* keys.
+        let mut ft_sec = UciSection {
+            stype: "wifi-iface".to_string(),
+            name: "zmesh_ap_radio1".to_string(),
+            ..Default::default()
+        };
+        ft_sec.options.insert("r0_key_lifetime".to_string(), "10000".to_string());
+        ft_sec.options.insert("reassociation_deadline".to_string(), "20000".to_string());
+        ft_sec.options.insert("ft_iface".to_string(), "br-lan".to_string());
+        ft_sec.lists.insert("zmesh_orig_r0kh".to_string(), vec!["ff:ff:ff:ff:ff:ff,*,abc".to_string()]);
+        let mut ft_ops = Vec::new();
+        append_disable_11r_cleanup_ops(&mut ft_ops, "zmesh_ap_radio1", &ft_sec);
+        for key in [
+            "wireless.zmesh_ap_radio1.r0_key_lifetime",
+            "wireless.zmesh_ap_radio1.reassociation_deadline",
+            "wireless.zmesh_ap_radio1.ft_iface",
+            "wireless.zmesh_ap_radio1.zmesh_orig_r0kh",
+        ] {
+            assert!(
+                ft_ops.iter().any(|op| matches!(op, WirelessUciOp::DeleteQuiet(k) if k == key)),
+                "missing FT cleanup op for {key}: {ft_ops:?}"
+            );
+        }
+
+        // 9. P1-E: SQM GET exposes strict_mask and per-queue modes; POST validates & syncs strict_mask bit 0.
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption strict_q0 '1'\n\toption strict_mask '0'\n",
+        )
+        .unwrap();
+        let _ = fs::remove_file(tx.join("qos_state.tsv"));
+        let q_m0 = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(
+            q_m0.contains(r#""strict_mask":1"#) && q_m0.contains(r#""strict_q0":true"#),
+            "default placeholder strict_mask=0 with strict_q0=1 must resolve to mask 1 matching policy.rs: {q_m0}"
+        );
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption strict_q0 '0'\n\toption strict_mask '0'\n",
+        )
+        .unwrap();
+        let q_m0_off = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(
+            q_m0_off.contains(r#""strict_mask":0"#) && q_m0_off.contains(r#""strict_q0":false"#),
+            "strict_mask=0 with strict_q0=0 must resolve to mask 0: {q_m0_off}"
+        );
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption strict_q0 '0'\n\toption strict_mask '3'\n",
+        )
+        .unwrap();
+        let q_m3 = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(
+            q_m3.contains(r#""strict_mask":3"#)
+                && q_m3.contains(r#""strict_q0":true"#)
+                && q_m3.contains(r#""id":0,"name":"Q0 Strict Control/VoIP","mode":"strict_priority""#)
+                && q_m3.contains(r#""id":1,"name":"Q1 Realtime/Gaming","mode":"strict_priority""#)
+                && q_m3.contains(r#""id":2,"name":"Q2 Interactive/DNS","mode":"wrr""#),
+            "strict_mask=3 must render Q0 and Q1 strict_priority: {q_m3}"
+        );
+        let r_bad_mask = handle_traffic_qos_set(&make_req(r#"{"strict_mask":256}"#), &tx, &board, "q-bad");
+        assert_eq!(r_bad_mask.status, 400, "{}", resp_body(&r_bad_mask));
+        let r_set_sq0 = handle_traffic_qos_set(&make_req(r#"{"strict_q0":true}"#), &tx, &board, "q-sq0");
+        assert_eq!(r_set_sq0.status, 200, "{}", resp_body(&r_set_sq0));
+        let q_after_sq0 = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(
+            q_after_sq0.contains(r#""strict_mask":1"#) && q_after_sq0.contains(r#""strict_q0":true"#),
+            "strict_q0=true must set bit 0 of strict_mask: {q_after_sq0}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass3_p1a_p1c_p1e_p25_fixes() {
+        let dir = temp_dir("pass3_fixes");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100p_17n6();
+
+        // 1. P1-A: explicit `ifname` and MLO branches must enforce `has_mismatch()` and `claimed`.
+        let mut rt = BTreeMap::new();
+        rt.insert("wlan0-ap0".to_string(), "OtherSSID".to_string());
+        rt.insert("zte-mld0".to_string(), "WrongMLO".to_string());
+        rt.insert("mld-custom".to_string(), "WrongCustomMLO".to_string());
+        rt.insert("wlan-mlo0".to_string(), "RightMLO".to_string());
+
+        let mut explicit_mm = UciSection {
+            stype: "wifi-iface".to_string(),
+            name: "custom_ap".to_string(),
+            ..Default::default()
+        };
+        explicit_mm.options.insert("ifname".to_string(), "wlan0-ap0".to_string());
+        explicit_mm.options.insert("ssid".to_string(), "TargetSSID".to_string());
+        assert!(
+            resolve_ssid_candidate_ifnames("radio0", Some("2g"), 0, 0, &explicit_mm, &rt, &BTreeSet::new()).is_empty(),
+            "explicit ifname mismatching runtime SSID must be rejected"
+        );
+        explicit_mm.options.insert("ssid".to_string(), "OtherSSID".to_string());
+        assert_eq!(
+            resolve_ssid_candidate_ifnames("radio0", Some("2g"), 0, 0, &explicit_mm, &rt, &BTreeSet::new()),
+            vec!["wlan0-ap0".to_string()]
+        );
+        let mut claimed = BTreeSet::new();
+        claimed.insert("wlan0-ap0".to_string());
+        assert!(
+            resolve_ssid_candidate_ifnames("radio0", Some("2g"), 0, 0, &explicit_mm, &rt, &claimed).is_empty(),
+            "explicit ifname already claimed must be rejected"
+        );
+
+        let mut mlo_all_mm = UciSection {
+            stype: "wifi-iface".to_string(),
+            name: "zte_wifi7_mlo".to_string(),
+            ..Default::default()
+        };
+        mlo_all_mm.options.insert("mlo".to_string(), "1".to_string());
+        mlo_all_mm.options.insert("ifname".to_string(), "wlan0-ap0".to_string());
+        mlo_all_mm.options.insert("mld".to_string(), "mld-custom".to_string());
+        mlo_all_mm.options.insert("ssid".to_string(), "RightMLO".to_string());
+        assert!(
+            resolve_ssid_candidate_ifnames("radio0", Some("5g"), 1, 0, &mlo_all_mm, &rt, &BTreeSet::new()).is_empty(),
+            "MLO candidates mismatching runtime SSID must all be rejected"
+        );
+        mlo_all_mm.options.insert("ifname".to_string(), "wlan-mlo0".to_string());
+        assert_eq!(
+            resolve_ssid_candidate_ifnames("radio0", Some("5g"), 1, 0, &mlo_all_mm, &rt, &BTreeSet::new()),
+            vec!["wlan-mlo0".to_string()],
+            "MLO must keep matching candidate while excluding mismatched mld/zte-mld0"
+        );
+
+        // 2. P1-C: unmanaged Mesh node must NEVER overwrite local wired client to `mesh-*` or synthesize phantoms.
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1799000000 aa:bb:cc:dd:ee:10 192.168.5.50 WiredPC *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.5.50     0x1         0x2         aa:bb:cc:dd:ee:10     *        br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("tmp/zmesh_nodes.json"),
+            r#"{"count":1,"nodes":[
+              {"node_id":"foreign-ap","al_mac":"33:44:55:66:77:88","name":"NeighborAP","online":true,"managed":false,
+               "clients":[
+                 {"mac":"aa:bb:cc:dd:ee:10","ip":"192.168.5.50","conn_type":"wifi","band":"5g","phy_mode":"11ax","signal":-61,"tx_mbps":866,"rx_mbps":600},
+                 {"mac":"aa:bb:cc:dd:ee:11","ip":"192.168.5.99","hostname":"Phantom","conn_type":"wifi","band":"5g","signal":-70}
+               ]}
+            ]}"#,
+        )
+        .unwrap();
+        let hw_slots = Mutex::new(HwRateSlotManager::new());
+        let (clients, present) = collect_clients(Some(&sys), &tx, &hw_slots);
+        assert!(present);
+        let c_wired = clients.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:10").expect("wired client");
+        assert_eq!(c_wired.access_type, "wired", "unmanaged node must not flip wired to wifi");
+        assert_eq!(c_wired.interface, "br-lan", "unmanaged node must not overwrite interface to mesh-*");
+        assert!(c_wired.signal_dbm.is_none(), "unmanaged node must not inject radio telemetry");
+        assert!(
+            !clients.iter().any(|c| c.mac == "aa:bb:cc:dd:ee:11"),
+            "unmanaged node must not synthesize phantom entries"
+        );
+
+        // 3. P2-5: `/api/wireless/roaming` and `/api/wireless/mesh` return identical RSSI thresholds
+        //    both when `usteer` has explicit RSSI fields and when it does not.
+        let _ = fs::remove_file(sys.join("etc/config/zte_roam"));
+        let _ = fs::remove_file(sys.join("etc/config/zte_mesh"));
+        fs::write(
+            sys.join("etc/config/usteer"),
+            "config usteer 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-61'\n\toption roam_rssi_threshold '-61'\n\toption roam_rssi_2g '-68'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-74'\n\toption roam_rssi_threshold '-74'\n\toption roam_rssi_2g '-79'\n",
+        )
+        .unwrap();
+        let mesh_u1 = resp_body(&handle_wireless_mesh_get(Some(&sys), &board));
+        let roam_u1 = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(
+            mesh_u1.contains(r#""roam_rssi_5g":-74"#)
+                && mesh_u1.contains(r#""roam_rssi_threshold":-74"#)
+                && mesh_u1.contains(r#""roam_rssi_2g":-79"#),
+            "{mesh_u1}"
+        );
+        assert!(
+            roam_u1.contains(r#""roam_rssi_5g":"-74""#)
+                && roam_u1.contains(r#""roam_rssi_threshold":"-74""#)
+                && roam_u1.contains(r#""roam_rssi_2g":"-79""#),
+            "usteer explicit RSSI must not diverge roaming GET from mesh GET: {roam_u1}"
+        );
+        let _ = fs::remove_file(sys.join("etc/config/zmesh"));
+        let mesh_u2 = resp_body(&handle_wireless_mesh_get(Some(&sys), &board));
+        let roam_u2 = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(
+            mesh_u2.contains(r#""roam_rssi_5g":-72"#) && mesh_u2.contains(r#""roam_rssi_2g":-78"#),
+            "{mesh_u2}"
+        );
+        assert!(
+            roam_u2.contains(r#""roam_rssi_5g":"-72""#) && roam_u2.contains(r#""roam_rssi_2g":"-78""#),
+            "usteer explicit RSSI without zmesh must still match mesh GET defaults: {roam_u2}"
+        );
+        fs::write(
+            sys.join("etc/config/usteer"),
+            "config usteer 'global'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/zmesh"),
+            "config zmesh 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-73'\n\toption roam_rssi_2g '-77'\n",
+        )
+        .unwrap();
+        let mesh_u3 = resp_body(&handle_wireless_mesh_get(Some(&sys), &board));
+        let roam_u3 = resp_body(&handle_wireless_roaming_get(Some(&sys), &board));
+        assert!(
+            mesh_u3.contains(r#""roam_rssi_5g":-73"#) && mesh_u3.contains(r#""roam_rssi_2g":-77"#),
+            "{mesh_u3}"
+        );
+        assert!(
+            roam_u3.contains(r#""roam_rssi_5g":"-73""#) && roam_u3.contains(r#""roam_rssi_2g":"-77""#),
+            "{roam_u3}"
+        );
+
+        // 4. P1-E: legacy `balanced` mode resolves strict_mask=0 / strict_q0=false matching policy.rs.
+        let _ = fs::remove_file(tx.join("qos_state.tsv"));
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'balanced'\n\toption strict_q0 '1'\n\toption strict_mask '3'\n",
+        )
+        .unwrap();
+        let q_bal = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(
+            q_bal.contains(r#""strict_mask":0"#)
+                && q_bal.contains(r#""strict_q0":false"#)
+                && !q_bal.contains(r#""mode":"strict_priority""#),
+            "balanced mode must report strict_mask=0 and all queues wrr: {q_bal}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

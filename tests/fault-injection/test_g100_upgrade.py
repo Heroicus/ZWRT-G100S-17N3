@@ -193,6 +193,7 @@ class Upgrade(unittest.TestCase):
         shutil.copyfile(self.image, self.d / "tmp/local.bin")
         self.plan = dict(transaction_id=TX, boot_id_before=BOOT, target_version="2.0.1",
                          target_build_id="a"*40, release_sequence=201, keep_config=keep,
+                         board=self.board, compat_version=self.compat,
                          image_sha256=hashlib.sha256(self.image.read_bytes()).hexdigest())
         self.put("tmp/zte-ota/handoff.json", json.dumps(self.plan))
         if keep:
@@ -249,7 +250,7 @@ class Upgrade(unittest.TestCase):
             unsigned = self.d / "unsigned.bin"
             unsigned.write_bytes(fixtures["image"](board))
             ota = fixtures["OTA"]
-            asset = self.d / (ota["ASSET_STEMS"][board] + "-sysupgrade.bin")
+            asset = self.d / (ota["ASSET_STEMS"][board] + ".bin")
             ota["sign_image"](unsigned, asset, self.pub.read_bytes(), secret,
                               "pynacl", "2.3.0", "a" * 40, 230)
             asset.replace(self.image)  # The client always downloads to firmware.bin.
@@ -258,13 +259,44 @@ class Upgrade(unittest.TestCase):
             self.invoke(online=True, force=True, expected=74)
 
     def test_readonly_256m_never_passes_preflight(self):
-        self.make()
-        for n in (7, 8):
-            self.layout()
-            self.put(f"sys/class/mtd/mtd{n}/flags", "0x800")
-            self.invoke(online=True, force=True, expected=74)
-            self.invoke(expected=74)
+        for board in ("zte,g100p-17n3-256m", "zte,g100s-17n3"):
+            with self.subTest(board=board):
+                self.board = board
+                self.layout()
+                self.make()
+                for n in (7, 8):
+                    self.layout()
+                    self.put(f"sys/class/mtd/mtd{n}/flags", "0x800")
+                    self.invoke(online=True, force=True, expected=74)
+                    self.invoke(expected=74)
+                self.layout()
+                self.invoke(online=True)
+
+    @unittest.skipIf(SigningKey is None and not os.environ.get("CI"), "Release signer requires PyNaCl")
+    def test_repack_256m_ota_bridge_roundtrip(self):
+        fixtures = runpy.run_path(str(ROOT / "tests/ota/test_ota_signing.py"))
+        ota = fixtures["OTA"]
+        secret = self.d / "ephemeral-seed"
+        secret.write_bytes(bytes(self.key))
+        pub_bytes = fixtures["wire"](b"Ed" + os.urandom(8) + bytes(self.key.verify_key))
+        self.pub.write_bytes(pub_bytes)
+        raw_17n3 = self.d / "raw-17n3.bin"
+        raw_17n3.write_bytes(fixtures["image"]("zte,g100s-17n3"))
+        unified = self.d / "FerroOS-G100-17N3-4.3.bin"
+        bridge = self.d / "FerroOS-G100-17N3-4.3-256M-ota-bridge.bin"
+        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "4.3.0", "a" * 40, 430)
+        u_desc = ota["verify_image"](unified, pub_bytes)
+        b_desc = ota["repack_256m_ota_bridge"](
+            unified, bridge, pub_bytes, secret, "pynacl", "4.3.0", "a" * 40, 430
+        )
+        self.assertEqual(b_desc["board"], "zte,g100p-17n3-256m")
+        self.assertEqual(b_desc["compat_version"], "1.0")
+        for field in ("kernel_size", "kernel_sha256", "root_size", "root_sha256"):
+            self.assertEqual(b_desc[field], u_desc[field])
+        # Legacy 256M device accepts the bridge via online signature check.
+        self.board = "zte,g100p-17n3-256m"
         self.layout()
+        shutil.copyfile(bridge, self.image)
         self.invoke(online=True)
 
     def test_layout_and_rom_key(self):
@@ -315,25 +347,42 @@ class Upgrade(unittest.TestCase):
         self.invoke(force=True, expected=74)
         self.put("proc/device-tree/compatible", self.board + "\0zte,zx279133\0")
         cmd = 'platform_do_upgrade "$IMG"'
-        for path, value in (("mtd7/bad_blocks", "5"), ("mtd7/bad_blocks", ""),
-                            ("mtd8/erasesize", "131072"), ("mtd7/writesize", "2048")):
+        for path, value, rc in (("mtd7/bad_blocks", "5", 1), ("mtd7/bad_blocks", "", 1),
+                                ("mtd8/erasesize", "131072", 74), ("mtd7/writesize", "2048", 1)):
             self.layout()
             self.put("sys/class/mtd/" + path, value)
-            self.assertEqual(self.invoke(cmd, online=True, expected=1), [])
+            self.assertEqual(self.invoke(cmd, online=True, expected=rc), [])
             self.assertFalse(self.marker.exists())
         self.layout()
         self.put("sys/class/mtd/mtd7/bad_blocks", 4)
         self.assertEqual(self.invoke(cmd, online=True)[-1], "dump")
+        # Dynamic SPI-NAND geometries: 128K/2K (max_bad=8) and 512K/4K (max_bad=2)
+        for peb, page, max_bad in ((131072, 2048, 8), (524288, 4096, 2)):
+            self.layout()
+            for num in (7, 8):
+                self.put(f"sys/class/mtd/mtd{num}/erasesize", peb)
+                self.put(f"sys/class/mtd/mtd{num}/writesize", page)
+            self.put("sys/class/mtd/mtd7/bad_blocks", max_bad)
+            self.assertEqual(self.invoke(cmd, online=True)[-1], "dump")
+            self.put("sys/class/mtd/mtd7/bad_blocks", max_bad + 1)
+            self.assertEqual(self.invoke(cmd, online=True, expected=1), [])
+            self.assertFalse(self.marker.exists())
+        self.layout()
+        self.put("sys/class/mtd/mtd7/bad_blocks", 4)
         events = self.invoke(cmd, online=True, fault="kernel-corrupt", expected=1)
         self.assertEqual(events[-2:], ["firewall", "ssh"])
         self.assertEqual(self.marker.read_text(), "g100-writing-v1\n")
 
     def test_plan_mismatch_and_attach_fail_before_writes(self):
-        self.make()
-        self.plan["target_version"] = "2.0.2"
-        self.put("tmp/zte-ota/handoff.json", json.dumps(self.plan))
         cmd = 'platform_do_upgrade "$IMG"'
-        self.assertEqual(self.invoke(cmd, online=True, expected=74), [])
+        for key, value in (("target_version", "2.0.2"),
+                           ("board", "zte,g100s-17n3"),
+                           ("compat_version", "2.0")):
+            with self.subTest(key=key):
+                self.make()
+                tampered = dict(self.plan, **{key: value})
+                self.put("tmp/zte-ota/handoff.json", json.dumps(tampered))
+                self.assertEqual(self.invoke(cmd, online=True, expected=74), [])
         self.make()
         self.assertEqual(self.invoke(cmd, online=True, fault="attach", expected=1), ["attach"])
         self.assertFalse(self.marker.exists())
@@ -346,16 +395,33 @@ class Upgrade(unittest.TestCase):
             self.assertFalse(self.marker.exists())
 
     def test_success_with_receipt(self):
+        keep_cmd = 'rm() { case "$*" in *zwrt-flash*) [ "$1" != -rf ] || return 0;; esac; command rm "$@"; }; platform_do_upgrade "$IMG"'
         for keep in (True, False):
             self.make(keep=keep)
-            events = self.invoke('rm() { case "$*" in *zwrt-flash*) [ "$1" != -rf ] || return 0;; esac; command rm "$@"; }; platform_do_upgrade "$IMG"', online=True, keep=keep)
+            events = self.invoke(keep_cmd, online=True, keep=keep)
             self.assertNotIn("ssh", events)
             self.assertLess(events.index("root-write"), events.index("erase"))
             self.assertEqual(events[-1], "dump")
             self.assertFalse(self.marker.exists())
-            receipts = list(self.d.glob("tmp/zwrt-flash.*/data/.zwrt/upgrade-receipt.json"))
+            receipts = [json.loads(p.read_text()) for p in self.d.glob("tmp/zwrt-flash.*/data/.zwrt/upgrade-receipt.json")]
             self.assertTrue(receipts)
-            self.assertIn(dict(self.plan, backup_verified=keep), [json.loads(p.read_text()) for p in receipts])
+            expected = dict(self.plan, backup_verified=keep)
+            self.assertIn(expected, receipts)
+        # Older handoff.json without board/compat_version still emits validated board/compat into receipt,
+        # and zte,zxen-g100s-17n3 alias in handoff.json normalizes to zte,g100s-17n3.
+        self.board = "zte,g100s-17n3"
+        self.layout()
+        self.make(keep=False)
+        for plan_override in (
+            {k: v for k, v in self.plan.items() if k not in ("board", "compat_version")},
+            dict(self.plan, board="zte,zxen-g100s-17n3"),
+        ):
+            for old in self.d.glob("tmp/zwrt-flash.*"):
+                shutil.rmtree(old)
+            self.put("tmp/zte-ota/handoff.json", json.dumps(plan_override))
+            self.invoke(keep_cmd, online=True, keep=False)
+            receipts = [json.loads(p.read_text()) for p in self.d.glob("tmp/zwrt-flash.*/data/.zwrt/upgrade-receipt.json")]
+            self.assertEqual(receipts, [dict(self.plan, backup_verified=False)])
 
     def test_irreversible_failure_stops_in_ram(self):
         self.make(keep=True)

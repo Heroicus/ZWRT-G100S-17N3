@@ -5,29 +5,23 @@ set -euo pipefail
 
 TOPDIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
-# G100_VARIANT selects a board, not just its flash size:
-#   464m (default): G100S-17N3 512 MiB NAND, ubi @ 0x2c00000 size 0x1d000000
-#   256m          : G100P-17N3 256 MiB NAND, ubi @ 0x2700000 size 0xd500000
-#   17n6          : G100P-17N6 512 MiB NAND, no G100S TCF pool
-G100_VARIANT="${G100_VARIANT:-464m}"
+# G100_VARIANT selects a unified board profile:
+#   17n3 (default; alias 464m): unified G100S/P-17N3 (256M/512M/1G/2G+ auto-detected)
+#   17n6                      : G100P-17N6 (512M/1G/2G+ auto-detected, no G100S TCF pool)
+G100_VARIANT="${G100_VARIANT:-17n3}"
 case "$G100_VARIANT" in
-	464m)
+	17n3|464m)
 		MIG_DEVICE="zte_g100s-17n3-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100s-17n3-migrate.dtb"
-		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100s-17n3-transit-464m-initramfs.itb"
-		;;
-	256m)
-		MIG_DEVICE="zte_g100p-17n3-256m-migrate"
-		MIG_DTB_NAME="zx279133-zte-g100p-17n3-256m-migrate.dtb"
-		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100p-17n3-256m-transit-initramfs.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N3-4.3-transit.itb"
 		;;
 	17n6)
 		MIG_DEVICE="zte_g100p-17n6-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100p-17n6-migrate.dtb"
-		DEF_OUT_NAME="istoreos-zte-zx279133-zte_g100p-17n6-transit-initramfs.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N6-4.3-transit.itb"
 		;;
 	*)
-		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 464m, 256m or 17n6)" >&2
+		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 17n3, 464m or 17n6)" >&2
 		exit 1
 		;;
 esac

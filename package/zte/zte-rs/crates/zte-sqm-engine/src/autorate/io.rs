@@ -9,6 +9,10 @@ use super::algo::{
 };
 use crate::common::{epoch_to_local, resolve_sys_path, MSG_DONTWAIT};
 use crate::sqm_hist::{clock_synced, SQM_HIST_FLAG_PATH, SQM_HIST_NTP_MARKER};
+use crate::qos_v6::{
+    ZteNpuQosOpReqV6, ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET, ZTE_NPU_QOS_PIPE_F_ECN_MARK,
+    ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+};
 use std::fs;
 use std::os::raw::{c_int, c_void};
 use std::path::Path;
@@ -169,6 +173,27 @@ impl QosActuator for LinuxNpuCtl {
             ..zte_npu_qos_op_req::default()
         };
         libc_ffi::copy_str_to_buf(&mut req.ifname, ifname);
+        libc_ffi::ioctl_ptr(self.fd, ZTE_NPU_CTL_IOC_QOS_OP, &mut req).is_ok()
+    }
+
+    fn set_dl_pipe(&mut self, rate_kbps: u32, cir_kbps: u32, ecn_mark: bool) -> bool {
+        if self.fd < 0 {
+            return false;
+        }
+        let mut req = ZteNpuQosOpReqV6 {
+            version: ZTE_NPU_CTL_VERSION,
+            op: ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET,
+            queue: ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+            pipe_flags: if ecn_mark {
+                ZTE_NPU_QOS_PIPE_F_ECN_MARK
+            } else {
+                0
+            },
+            rate_kbps,
+            cir_kbps,
+            ..ZteNpuQosOpReqV6::default()
+        }
+        .into_base();
         libc_ffi::ioctl_ptr(self.fd, ZTE_NPU_CTL_IOC_QOS_OP, &mut req).is_ok()
     }
 

@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu-policy
-PKG_RELEASE:=29
+PKG_RELEASE:=30
 OAF_DB_COMPILER:=$(CURDIR)/scripts/compile-oaf-db.py
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src $(OAF_DB_COMPILER)
 PKG_LICENSE:=GPL-2.0-only

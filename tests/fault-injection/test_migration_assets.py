@@ -16,9 +16,9 @@ TOOLS = ROOT / "tools/g100s-17n3"
 THERMAL = runpy.run_path(str(ROOT / "tests/dataplane/test_thermal.py"))
 fwtool = runpy.run_path(str(ROOT / "tests/ota/test_ota_manifest.py"))["make_fwtool_image"]
 PROFILES = (
-    ("G100SP-17N3-512M", "zte_g100s-17n3", "2.0", "g100s-migrate-464m.sh"),
-    ("G100SP-17N3-256M", "zte_g100p-17n3-256m", "1.0", "g100p-migrate-256m.sh"),
-    ("G100SP-17N6-512M", "zte_g100p-17n6", "2.0", "g100p-17n6-migrate.sh"),
+    ("FerroOS-G100-17N3-4.3", "zte_g100s-17n3", "2.0", "g100s-migrate-464m.sh"),
+    ("FerroOS-G100-17N3-4.3", "zte_g100s-17n3", "2.0", "g100p-migrate-256m.sh"),
+    ("FerroOS-G100-17N6-4.3", "zte_g100p-17n6", "2.0", "g100p-17n6-migrate.sh"),
 )
 
 
@@ -71,7 +71,7 @@ class MigrationAssets(unittest.TestCase):
                 with self.subTest(script=script):
                     cmd = [TOOLS / script, "--check", "--dir", folder]
                     transit = folder / (stem + "-transit.itb")
-                    image = folder / (stem + "-sysupgrade.bin")
+                    image = folder / (stem + ".bin")
                     image.write_bytes(sysupgrade(device, compat, fit(include, device, False)))
                     sums = folder / ("SHA256SUMS-17n6.txt" if "17N6" in stem else "SHA256SUMS.txt")
                     transit.write_bytes(transits[i])
@@ -83,7 +83,8 @@ class MigrationAssets(unittest.TestCase):
                         rejected = subprocess.run(cmd, capture_output=True, text=True)
                         self.assertNotEqual(rejected.returncode, 0)
                         self.assertIn(image.name, rejected.stderr)
-                    transit.write_bytes(transits[i - 1])
+                    wrong_transit = next(t for (_, d, _, _), t in zip(PROFILES, transits) if d != device)
+                    transit.write_bytes(wrong_transit)
                     sums.write_text(checksums(transit, image))
                     wrong = subprocess.run(cmd, capture_output=True, text=True)
                     self.assertNotEqual(wrong.returncode, 0)

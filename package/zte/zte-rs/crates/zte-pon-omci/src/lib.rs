@@ -6,6 +6,7 @@
 
 pub mod calib_bin;
 pub mod ctx;
+pub mod fttr_event;
 pub mod omci_flow;
 pub mod omci_mib;
 pub mod olt_time;

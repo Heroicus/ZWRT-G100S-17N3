@@ -89,7 +89,7 @@ class TestGenOtaManifest(unittest.TestCase):
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
 
-        g100s_name = "G100SP-17N3-512M-sysupgrade.bin"
+        g100s_name = "FerroOS-G100-17N3-4.3.bin"
         g100s_dev = "zte,zxen-g100s-17n3" if g100s_alias else "zte,g100s-17n3"
         g100s_meta = {
             "metadata_version": "1.1",
@@ -109,7 +109,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100s_bytes = make_fwtool_image(b"G100S-SYSUPGRADE-" + payload_suffix, g100s_meta)
         (release_dir / g100s_name).write_bytes(g100s_bytes)
 
-        g100p_name = "G100SP-17N3-256M-sysupgrade.bin"
+        g100p_name = "FerroOS-G100-17N3-4.3-256M-ota-bridge.bin"
         g100p_meta = {
             "metadata_version": "1.1",
             "compat_version": "1.0",
@@ -125,7 +125,7 @@ class TestGenOtaManifest(unittest.TestCase):
         g100p_bytes = make_fwtool_image(b"G100P-SYSUPGRADE-" + payload_suffix, g100p_meta)
         (release_dir / g100p_name).write_bytes(g100p_bytes)
 
-        n6_name = "G100SP-17N6-512M-sysupgrade.bin"
+        n6_name = "FerroOS-G100-17N6-4.3.bin"
         n6_bytes = make_fwtool_image(b"N6-SYSUPGRADE-" + payload_suffix, {
             "metadata_version": "1.1",
             "compat_version": "2.0",
@@ -210,7 +210,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "G100SP-17N6-512M-sysupgrade.bin"
+        path = release / "FerroOS-G100-17N6-4.3.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
                         {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
@@ -249,6 +249,138 @@ class TestGenOtaManifest(unittest.TestCase):
         s["filename"] = n6["filename"]
         with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
             validate(data, signed=True)
+
+    def test_signed_legacy_v422_g100sp_validates_and_merges_with_v43(self):
+        gen = runpy.run_path(str(GEN_SCRIPT))
+        validate = gen["validate_manifest"]
+        legacy_names = {
+            "zte,g100s-17n3": "G100SP-17N3-512M-sysupgrade.bin",
+            "zte,g100p-17n3-256m": "G100SP-17N3-256M-sysupgrade.bin",
+            "zte,g100p-17n6": "G100SP-17N6-512M-sysupgrade.bin",
+        }
+        v422_boards = {
+            board: {
+                "filename": name,
+                "size": 1024,
+                "sha256": "1" * 64,
+                "compat_version": "1.0" if board == "zte,g100p-17n3-256m" else "2.0",
+                "url": f"https://example.org/v4.2.2/{name}",
+            }
+            for board, name in legacy_names.items()
+        }
+        v422_manifest = {
+            "schema": "zwrt-ota-manifest/v1",
+            "generated_at": "2026-01-01T00:00:00Z",
+            "channels": {
+                "stable": {
+                    "version": "4.2.2",
+                    "published_at": "2026-01-01T00:00:00Z",
+                    "notes": "Historical v4.2.2 release",
+                    "min_version": "1.0.0",
+                    "build_id": "1" * 40,
+                    "release_sequence": 422,
+                    "expires_at": 1900000000,
+                    "boards": v422_boards,
+                },
+                "beta": None,
+            },
+        }
+        validate(v422_manifest, signed=True)
+        prev_path = self.tmp / "v422-latest.json"
+        prev_path.write_text(json.dumps(v422_manifest), encoding="utf-8")
+        gen["load_manifest"](prev_path, signed=True)
+
+        # seq >= 430 strictly requires clean FerroOS-G100-* filenames matching entry version.
+        v43_bad = copy.deepcopy(v422_manifest)
+        v43_bad["channels"]["stable"].update(version="4.3.0", release_sequence=430)
+        with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
+            validate(v43_bad, signed=True)
+
+        release_v43, _ = self._stage_synthetic_release(subdir="release-v43", payload_suffix=b"v4.3.0")
+        v44_bad = gen["build_manifest"](release_v43, "v4.4.0", now_iso="2026-02-01T00:00:00Z")
+        v44_bad["channels"]["stable"].update(build_id="2" * 40, release_sequence=440, expires_at=1900000000)
+        with self.assertRaisesRegex(ValueError, "Wrong signed artifact"):
+            validate(v44_bad, signed=True)
+
+        # Merge historical v4.2.2 stable with a new signed v4.3 beta channel.
+        pub_path = self.tmp / "release.pub"
+        sig_path = self.tmp / "v422-latest.json.sig"
+        try:
+            from nacl.signing import SigningKey
+        except ImportError:
+            pub_path.write_bytes(b"placeholder")
+            sig_path.write_bytes(b"placeholder")
+            real_signing = gen["signing"]
+            stub_ota = dict(real_signing())
+            stub_ota["verify_bytes"] = lambda *args, **kwargs: None
+            stub_ota["verify_image"] = lambda path, _pub: {
+                **gen["inspect_sysupgrade_image"](path),
+                "version": "4.3.0",
+                "build_id": "2" * 40,
+                "release_sequence": 430,
+            }
+            orig_fn = gen["build_manifest"].__globals__["signing"]
+            gen["build_manifest"].__globals__["signing"] = lambda: stub_ota
+            try:
+                merged = gen["build_manifest"](
+                    release_v43,
+                    "v4.3",
+                    channel="beta",
+                    merge_existing=prev_path,
+                    now_iso="2026-02-01T00:00:00Z",
+                    signed=True,
+                    public=pub_path,
+                    build_id="2" * 40,
+                    sequence=430,
+                    expires_at=1900000000,
+                )
+            finally:
+                gen["build_manifest"].__globals__["signing"] = orig_fn
+        else:
+            fixtures = runpy.run_path(str(REPO_ROOT / "tests/ota/test_ota_signing.py"))
+            ota = fixtures["OTA"]
+            key = SigningKey.generate()
+            fp = os.urandom(8)
+            secret = self.tmp / "secret"
+            raw_key = bytes(key) + bytes(key.verify_key)
+            secret.write_bytes(
+                fixtures["wire"](
+                    b"EdBK" + bytes(4) + os.urandom(16) + hashlib.sha512(raw_key).digest()[:8] + fp + raw_key
+                )
+            )
+            pub_bytes = fixtures["wire"](b"Ed" + fp + bytes(key.verify_key))
+            pub_path.write_bytes(pub_bytes)
+            signed_dir = self.tmp / "signed-v43"
+            signed_dir.mkdir()
+            for board in ota["LAYOUTS"]:
+                raw_img = self.tmp / f"raw-{board}.bin"
+                raw_img.write_bytes(fixtures["image"](board))
+                out_img = signed_dir / ota["asset_filename"](board, "4.3.0")
+                ota["sign_image"](raw_img, out_img, pub_bytes, secret, "pynacl", "4.3.0", "2" * 40, 430)
+            sig_path.write_bytes(ota["sign_bytes"](prev_path.read_bytes(), secret, pub_bytes, "pynacl"))
+            merged_path = self.tmp / "merged-v43.json"
+            res = run_gen(
+                "--signed",
+                "--release-dir", str(signed_dir),
+                "--tag", "v4.3",
+                "--channel", "beta",
+                "--merge-existing", str(prev_path),
+                "--public", str(pub_path),
+                "--build-id", "2" * 40,
+                "--sequence", "430",
+                "--expires-at", "1900000000",
+                "--output", str(merged_path),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            merged = json.loads(merged_path.read_text(encoding="utf-8"))
+
+        validate(merged, signed=True)
+        self.assertEqual(merged["channels"]["stable"], v422_manifest["channels"]["stable"])
+        self.assertEqual(merged["channels"]["beta"]["version"], "4.3.0")
+        self.assertEqual(
+            merged["channels"]["beta"]["boards"]["zte,g100s-17n3"]["filename"],
+            "FerroOS-G100-17N3-4.3.bin",
+        )
 
     def test_chained_fwtool_signature_trailer(self):
         release_dir = self.tmp / "signed-rel"
@@ -354,7 +486,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "G100SP-17N3-512M" in line:
+            if "FerroOS-G100-17N3-4.3.bin" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -372,7 +504,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "G100SP-17N3-512M" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-4.3.bin" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -461,9 +593,9 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
         expected = {
-            "zte,g100s-17n3": ("G100SP-17N3-512M-sysupgrade.bin", "2.0"),
-            "zte,g100p-17n3-256m": ("G100SP-17N3-256M-sysupgrade.bin", "1.0"),
-            "zte,g100p-17n6": ("G100SP-17N6-512M-sysupgrade.bin", "2.0"),
+            "zte,g100s-17n3": ("FerroOS-G100-17N3-4.3.bin", "2.0"),
+            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-4.3-256M-ota-bridge.bin", "1.0"),
+            "zte,g100p-17n6": ("FerroOS-G100-17N6-4.3.bin", "2.0"),
         }
         self.assertEqual(boards.keys(), expected.keys())
         for board, (name, compat) in expected.items():

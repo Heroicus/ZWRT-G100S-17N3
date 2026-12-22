@@ -178,9 +178,9 @@ pub fn normalize_board(raw: &str) -> String {
 /// Human-friendly device label for status output.
 pub fn board_display_label(board: &str) -> &'static str {
     match board {
-        "zte,g100s-17n3" => "ZTE G100S-17N3",
-        "zte,g100p-17n3-256m" => "ZTE G100P-17N3 (256M)",
-        "zte,g100p-17n6" => "ZTE G100P-17N6 (512M)",
+        "zte,g100s-17n3" => "ZTE G100S/P-17N3",
+        "zte,g100p-17n3-256m" => "ZTE G100P-17N3 (256M Legacy)",
+        "zte,g100p-17n6" => "ZTE G100P-17N6",
         "zte,f7715tv3" => "ZTE F7715TV3 (256M)",
         _ => "Unknown ZTE Device",
     }
@@ -254,12 +254,14 @@ pub fn parse_proc_mtd(text: &str) -> Vec<MtdPartition> {
 
 /// Infer exact MTD flash layout `compat_version` and description for a normalized board.
 ///
-/// Strict hardware mapping:
-/// - `zte,g100p-17n6`: 16 MiB kernel, 464 MiB UBI, 256 KiB PEB, no rescue => "2.0"
+/// Strict dynamic hardware mapping:
+/// - `zte,g100p-17n6`: 16 MiB kernel, >=464 MiB (128K/256K PEB) or >=460 MiB (512K PEB) PEB-aligned UBI, matching PEB in 128K/256K/512K, no rescue => "2.0"
 /// - `zte,g100s-17n3`:
-///   - `kernel=0x01000000` + `ubi=0x1d000000` (no `rescue`) => `"2.0"` (464 MiB UBI)
+///   - `kernel=0x01000000` + `ubi >= 0x0d500000` (128K/256K PEB) or `>= 0x0d100000` (512K PEB), matching PEB in 128K/256K/512K, no `rescue` => `"2.0"` (256M/512M/1G/2G+ auto-detected)
 ///   - `kernel=0x01000000` + `rescue=0x01000000` + `ubi=0x1c000000` => `"3.0"` (448 MiB UBI + Rescue)
-/// - `zte,g100p-17n3-256m` or `zte,f7715tv3`:
+/// - `zte,g100p-17n3-256m`:
+///   - `kernel=0x01000000` + `ubi >= 0x0d500000` (128K/256K PEB) or `>= 0x0d100000` (512K PEB), matching PEB in 128K/256K/512K, no `rescue` => `"1.0"` (legacy 256M+)
+/// - `zte,f7715tv3`:
 ///   - `kernel=0x01000000` + `ubi=0x0d500000` (no `rescue`) => `"1.0"` (256 MiB Flash / 213 MiB UBI)
 pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<String>, String) {
     let kernel = parts.iter().find(|p| p.name == "kernel");
@@ -277,24 +279,62 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
         );
     }
 
+    let valid_g100_peb =
+        k.erasesize == u.erasesize && matches!(k.erasesize, 0x20000 | 0x40000 | 0x80000);
+    let min_256m_ubi = if u.erasesize == 0x80000 {
+        0x0d10_0000
+    } else {
+        0x0d50_0000
+    };
+    let min_512m_ubi = if u.erasesize == 0x80000 {
+        0x1cc0_0000
+    } else {
+        0x1d00_0000
+    };
+
     match board {
         "zte,g100p-17n6" => {
-            if rescue.is_none() && u.size == 0x1d00_0000
-                && k.erasesize == 0x40000 && u.erasesize == 0x40000
+            if rescue.is_none()
+                && valid_g100_peb
+                && u.size >= min_512m_ubi
+                && u.size % u.erasesize == 0
             {
-                (Some("2.0".to_string()), "464 MiB UBI layout (compat 2.0)".to_string())
+                (
+                    Some("2.0".to_string()),
+                    format!(
+                        "{} MiB UBI layout (auto-detected, compat 2.0)",
+                        u.size / (1024 * 1024)
+                    ),
+                )
             } else {
                 (None, "Unsupported G100P-17N6 flash layout".to_string())
             }
         }
         "zte,g100s-17n3" => {
-            if rescue.is_none() && u.size == 0x1d00_0000 {
+            let kernel_prefix: u64 = parts
+                .iter()
+                .take_while(|p| p.name != "kernel")
+                .map(|p| p.size)
+                .sum();
+            let valid_ubi_span = if kernel_prefix == 0x01c0_0000 {
+                u.size >= min_512m_ubi
+            } else {
+                u.size == min_256m_ubi || u.size >= min_512m_ubi
+            };
+            if rescue.is_none()
+                && valid_g100_peb
+                && valid_ubi_span
+                && u.size % u.erasesize == 0
+            {
                 (
                     Some("2.0".to_string()),
-                    "464 MiB UBI layout (compat 2.0)".to_string(),
+                    format!(
+                        "{} MiB UBI layout (auto-detected, compat 2.0)",
+                        u.size / (1024 * 1024)
+                    ),
                 )
             } else if let Some(r) = rescue {
-                if r.size == 0x0100_0000 && u.size == 0x1c00_0000 {
+                if valid_g100_peb && r.size == 0x0100_0000 && u.size == 0x1c00_0000 {
                     (
                         Some("3.0".to_string()),
                         "448 MiB UBI + 16 MiB Rescue layout (compat 3.0)".to_string(),
@@ -315,7 +355,27 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
                 )
             }
         }
-        "zte,g100p-17n3-256m" | "zte,f7715tv3" => {
+        "zte,g100p-17n3-256m" => {
+            if rescue.is_none()
+                && valid_g100_peb
+                && u.size >= min_256m_ubi
+                && u.size % u.erasesize == 0
+            {
+                (
+                    Some("1.0".to_string()),
+                    format!(
+                        "{} MiB UBI layout (legacy 256M+, compat 1.0)",
+                        u.size / (1024 * 1024)
+                    ),
+                )
+            } else {
+                (
+                    None,
+                    format!("Unsupported 256M UBI layout (ubi=0x{:08x})", u.size),
+                )
+            }
+        }
+        "zte,f7715tv3" => {
             if rescue.is_none() && u.size == 0x0d50_0000 {
                 (
                     Some("1.0".to_string()),
@@ -469,22 +529,85 @@ mod tests {
     }
 
     #[test]
-    fn n6_requires_exact_geometry_and_no_rescue() {
+    fn n6_requires_dynamic_valid_geometry_and_no_rescue() {
         let id = "zte,g100p-17n6";
         assert_eq!(normalize_board("ZTE_G100P-17N6"), id);
         assert_eq!(normalize_board("zte,zxen-g100p-17n6"), id);
-        assert!(board_display_label(id).contains("G100P-17N6"));
-        let mtd = "mtd6: 01000000 00040000 \"kernel\"\nmtd7: 1d000000 00040000 \"ubi\"\n";
+        assert_eq!(board_display_label(id), "ZTE G100P-17N6");
+        for (ubi_hex, peb_hex, expect_mib) in [
+            ("1cc00000", "00080000", "460 MiB"),
+            ("1d000000", "00040000", "464 MiB"),
+            ("3d000000", "00020000", "976 MiB"),
+            ("7cc00000", "00080000", "1996 MiB"),
+            ("7d000000", "00080000", "2000 MiB"),
+        ] {
+            let mtd = format!("mtd6: 01000000 {peb_hex} \"kernel\"\nmtd7: {ubi_hex} {peb_hex} \"ubi\"\n");
+            let (compat, desc) = infer_compat_version(id, &parse_proc_mtd(&mtd));
+            assert_eq!(compat.as_deref(), Some("2.0"), "{mtd}");
+            assert!(desc.contains(expect_mib), "{desc}");
+        }
+        let base = "mtd6: 01000000 00040000 \"kernel\"\nmtd7: 1d000000 00040000 \"ubi\"\n";
+        for bad in [
+            "mtd6: 01000000 00040000 \"kernel\"\nmtd7: 1d000000 00020000 \"ubi\"\n".to_string(),
+            "mtd6: 01000000 00040000 \"kernel\"\nmtd7: 1cc00000 00040000 \"ubi\"\n".to_string(),
+            "mtd6: 01000000 00080000 \"kernel\"\nmtd7: 1cb80000 00080000 \"ubi\"\n".to_string(),
+            base.replace("00040000", "00010000"),
+            base.replace("1d000000", "0d500000"),
+            base.replace("1d000000", "1d001000"),
+            format!("{base}mtd8: 01000000 00040000 \"rescue\"\n"),
+        ] {
+            assert_eq!(infer_compat_version(id, &parse_proc_mtd(&bad)).0, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn unified_17n3_accepts_256m_512m_1g_2g_and_legacy_label() {
+        let id = "zte,g100s-17n3";
+        assert_eq!(board_display_label(id), "ZTE G100S/P-17N3");
+        assert_eq!(board_display_label("zte,g100p-17n3-256m"), "ZTE G100P-17N3 (256M Legacy)");
+        for (ubi_hex, peb_hex, expect_mib) in [
+            ("0d100000", "00080000", "209 MiB"),
+            ("0d500000", "00020000", "213 MiB"),
+            ("1cc00000", "00080000", "460 MiB"),
+            ("1d000000", "00040000", "464 MiB"),
+            ("3d000000", "00040000", "976 MiB"),
+            ("7cc00000", "00080000", "1996 MiB"),
+            ("7d000000", "00080000", "2000 MiB"),
+        ] {
+            let mtd = format!("mtd4: 01000000 {peb_hex} \"kernel\"\nmtd5: {ubi_hex} {peb_hex} \"ubi\"\n");
+            let (compat, desc) = infer_compat_version(id, &parse_proc_mtd(&mtd));
+            assert_eq!(compat.as_deref(), Some("2.0"), "{mtd}");
+            assert!(desc.contains(expect_mib), "{desc}");
+        }
         assert_eq!(
-            infer_compat_version(id, &parse_proc_mtd(mtd)).0.as_deref(),
-            Some("2.0")
+            infer_compat_version(
+                "zte,g100p-17n3-256m",
+                &parse_proc_mtd("mtd4: 01000000 00080000 \"kernel\"\nmtd5: 0d100000 00080000 \"ubi\"\n")
+            )
+            .0
+            .as_deref(),
+            Some("1.0")
         );
         for bad in [
-            mtd.replace("00040000", "00020000"),
-            mtd.replace("1d000000", "0d500000"),
-            format!("{mtd}mtd8: 01000000 00040000 \"rescue\"\n"),
+            "mtd4: 01000000 00020000 \"kernel\"\nmtd5: 0d400000 00020000 \"ubi\"\n",
+            "mtd4: 01000000 00020000 \"kernel\"\nmtd5: 0d100000 00020000 \"ubi\"\n",
+            "mtd4: 01000000 00080000 \"kernel\"\nmtd5: 0d080000 00080000 \"ubi\"\n",
+            "mtd4: 01000000 00010000 \"kernel\"\nmtd5: 1d000000 00010000 \"ubi\"\n",
+            "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 1d000000 00020000 \"ubi\"\n",
+            "mtd4: 01000000 00020000 \"kernel\"\nmtd5: 1d001000 00020000 \"ubi\"\n",
         ] {
-            assert_eq!(infer_compat_version(id, &parse_proc_mtd(&bad)).0, None);
+            assert_eq!(infer_compat_version(id, &parse_proc_mtd(bad)).0, None, "{bad}");
+        }
+        for bad in [
+            "mtd4: 01000000 00010000 \"kernel\"\nmtd5: 0d500000 00010000 \"ubi\"\n",
+            "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 0d500000 00020000 \"ubi\"\n",
+            "mtd4: 01000000 00020000 \"kernel\"\nmtd5: 0d100000 00020000 \"ubi\"\n",
+        ] {
+            assert_eq!(
+                infer_compat_version("zte,g100p-17n3-256m", &parse_proc_mtd(bad)).0,
+                None,
+                "{bad}"
+            );
         }
     }
 
@@ -590,5 +713,13 @@ mod tests {
         let fail = evaluate_ram_guard(256 * 1024 * 1024, required - 1, image_size);
         assert!(!fail.enough_ram);
         assert!(fail.message.contains("48 MiB"));
+
+        for total_gib in [1u64, 2, 4] {
+            let total = total_gib * 1024 * 1024 * 1024;
+            let avail = total / 2;
+            let guard = evaluate_ram_guard(total, avail, image_size);
+            assert!(guard.enough_ram, "{total_gib}G RAM should pass guard");
+            assert_eq!(guard.mem_total_bytes, total);
+        }
     }
 }

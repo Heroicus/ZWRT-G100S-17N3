@@ -17,7 +17,7 @@
  *      effective_11r == 0: ieee80211r = '0', delete r0kh / r1kh / ft_psk_generate_local
  */
 import { cursor } from 'uci';
-import { readfile } from 'fs';
+import { readfile, open, mkdir, rename, unlink, stat, error as fs_error } from 'fs';
 
 const SHA256_K = [
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -154,70 +154,361 @@ const no_reload = ('--no-reload' in ARGV);
 const confdir = getenv('ZMESH_UCI_CONFDIR');
 const dry_run = (getenv('ZMESH_DRY_RUN') == '1');
 const uci = confdir ? cursor(confdir) : cursor();
+const orig_path = getenv('ZMESH_ORIG_JSON') ||
+	(confdir ? `${confdir}/zmesh_local_wifi_orig.json` : '/etc/zmesh/local_wifi_orig.json');
+
+function list_eq(a, b) {
+	const aa = (type(a) == 'array') ? a : (a == null ? [] : [ a ]);
+	const bb = (type(b) == 'array') ? b : (b == null ? [] : [ b ]);
+	if (length(aa) != length(bb))
+		return false;
+	for (let i = 0; i < length(aa); i++) {
+		if ('' + aa[i] !== '' + bb[i])
+			return false;
+	}
+	return true;
+}
+
+function val_eq(a, b) {
+	if (a === '__unset__' && b == null)
+		return true;
+	if (b === '__unset__' && a == null)
+		return true;
+	if (a == null || b == null)
+		return a === b;
+	if (type(a) == 'array' || type(b) == 'array')
+		return list_eq(a, b);
+	return ('' + a) === ('' + b);
+}
+
+function is_tracked_sec(sec) {
+	return !!sec && index(sec, 'zmesh_guest_') != 0 && index(sec, 'zmesh_iot_') != 0;
+}
+
+function load_orig_state() {
+	const empty = { version: 2, sections: {} };
+	fs_error();
+	const st = stat(orig_path);
+	if (st == null) {
+		const err = '' + (fs_error() || '');
+		if (err == 'No such file or directory')
+			return { ok: true, exists: false, state: empty };
+		return { ok: false, exists: false, error: `stat(${orig_path}) failed: ${err}` };
+	}
+	if (st.type != 'file')
+		return { ok: false, exists: true, error: `${orig_path} is not a regular file` };
+	fs_error();
+	const raw = readfile(orig_path);
+	if (raw == null)
+		return { ok: false, exists: true, error: `readfile(${orig_path}) failed: ${fs_error() || 'unknown'}` };
+	if (length(raw) == 0)
+		return { ok: false, exists: true, error: `${orig_path} is empty` };
+	let obj;
+	try {
+		obj = json(raw);
+	} catch (e) {
+		return { ok: false, exists: true, error: `invalid JSON in ${orig_path}: ${e}` };
+	}
+	if (type(obj) != 'object')
+		return { ok: false, exists: true, error: `unexpected JSON root type in ${orig_path}` };
+	const out = { version: 2, sections: {} };
+	if (('version' in obj) && type(obj.version) != 'object') {
+		if (obj.version !== 2 || type(obj.sections) != 'object')
+			return { ok: false, exists: true, error: `unsupported snapshot schema/version in ${orig_path}` };
+		for (let sn in keys(obj.sections)) {
+			const ent = obj.sections[sn];
+			if (type(ent) != 'object')
+				return { ok: false, exists: true, error: `invalid section entry '${sn}' in ${orig_path}` };
+			if (!exists(ent, 'orig') || type(ent.orig) != 'object')
+				return { ok: false, exists: true, error: `missing or invalid orig map for '${sn}' in ${orig_path}` };
+			if (!exists(ent, 'applied') || type(ent.applied) != 'object')
+				return { ok: false, exists: true, error: `missing or invalid applied map for '${sn}' in ${orig_path}` };
+			if (exists(ent, 'pending') && type(ent.pending) != 'object')
+				return { ok: false, exists: true, error: `invalid pending map for '${sn}' in ${orig_path}` };
+			out.sections[sn] = {
+				orig: ent.orig,
+				applied: ent.applied,
+				pending: exists(ent, 'pending') ? ent.pending : {}
+			};
+		}
+		return { ok: true, exists: true, state: out };
+	}
+	/* Legacy v1 flat snapshot: { "<sec>": { "<opt>": <val> } } */
+	for (let sn in keys(obj)) {
+		const ent = obj[sn];
+		if (type(ent) != 'object')
+			return { ok: false, exists: true, error: `invalid legacy v1 entry '${sn}' in ${orig_path}` };
+		out.sections[sn] = {
+			orig: ent,
+			applied: {},
+			pending: {}
+		};
+	}
+	return { ok: true, exists: true, state: out };
+}
+
+function build_persisted_state(state) {
+	const out = { version: 2, sections: {} };
+	for (let sn in keys(state.sections)) {
+		const ent = state.sections[sn];
+		const rec = {
+			orig: (type(ent.orig) == 'object') ? ent.orig : {},
+			applied: (type(ent.applied) == 'object') ? ent.applied : {}
+		};
+		if (type(ent.pending) == 'object' && length(keys(ent.pending)) > 0)
+			rec.pending = ent.pending;
+		out.sections[sn] = rec;
+	}
+	return out;
+}
+
+function save_orig_map(m) {
+	if (!confdir && index(orig_path, '/etc/zmesh/') == 0) {
+		const dst = stat('/etc/zmesh');
+		if (!dst) {
+			fs_error();
+			if (mkdir('/etc/zmesh', 0700) !== true) {
+				const dst2 = stat('/etc/zmesh');
+				if (!dst2 || dst2.type != 'directory')
+					return false;
+			}
+		} else if (dst.type != 'directory') {
+			return false;
+		}
+	}
+	const tmp = `${orig_path}.tmp`;
+	fs_error();
+	const fh = open(tmp, 'w', 0600);
+	if (!fh)
+		return false;
+	/* OpenWrt ucode fh.error() returns VM-global fs.last_error; drain any stale error before write/flush */
+	fs_error();
+	const payload = sprintf('%J\n', build_persisted_state(m));
+	const written = fh.write(payload);
+	const flushed = (type(fh.flush) == 'function') ? fh.flush() : false;
+	const fh_err = (type(fh.error) == 'function') ? fh.error() : fs_error();
+	const closed = fh.close();
+	if (written == null || written !== length(payload) || flushed !== true || fh_err || closed !== true) {
+		unlink(tmp);
+		return false;
+	}
+	/* OpenWrt ucode fs.close() ignores fclose() return value; verify readback byte-for-byte before rename */
+	const readback = readfile(tmp);
+	if (readback == null || readback !== payload) {
+		unlink(tmp);
+		return false;
+	}
+	if (rename(tmp, orig_path) !== true) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function ensure_sec_entry(state, sec) {
+	if (!state.sections[sec])
+		state.sections[sec] = { orig: {}, applied: {}, pending: {} };
+	if (type(state.sections[sec].pending) != 'object')
+		state.sections[sec].pending = {};
+	return state.sections[sec];
+}
+
+function has_cred_pair(m) {
+	return type(m) == 'object' && (exists(m, 'encryption') || exists(m, 'key'));
+}
+
+function cred_pair_matches(m, cur_enc_raw, cur_key_raw) {
+	return type(m) == 'object' &&
+	       exists(m, 'encryption') && exists(m, 'key') &&
+	       val_eq(cur_enc_raw, m.encryption) &&
+	       val_eq(cur_key_raw, m.key);
+}
 
 if (do_restore) {
 	let rchanged = false;
-	uci.load('wireless');
+	if (uci.load('wireless') !== true) {
+		warn('sync-local-wifi: uci.load(wireless) failed during restore\n');
+		exit(1);
+	}
+	const orig_res = load_orig_state();
+	if (!orig_res.ok) {
+		warn(`sync-local-wifi: failed to load snapshot during restore (${orig_res.error}); aborting without deleting snapshot\n`);
+		exit(1);
+	}
+	const orig_state = orig_res.state;
 	const del_secs = [];
-	const restore_jobs = [];
+	const sec_types = {};
+	const legacy_keys = [];
+	const applied_restores = [];
+
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		const sn = s['.name'] || '';
+		if (!sn)
+			return;
+		sec_types[sn] = 'wifi-iface';
 		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0) {
 			push(del_secs, sn);
 			return;
 		}
-		if (index(sn, 'zmesh_') == 0)
-			return;
 		for (let k in keys(s)) {
-			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
-				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
+			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11) {
+				const opt = substr(k, 11);
+				const ent = ensure_sec_entry(orig_state, sn);
+				if (!(opt in ent.orig))
+					ent.orig[opt] = s[k];
+				push(legacy_keys, { sec: sn, key: k });
+			}
 		}
 	});
 	uci.foreach('wireless', 'wifi-device', (s) => {
 		const sn = s['.name'] || '';
+		if (!sn)
+			return;
+		sec_types[sn] = 'wifi-device';
 		for (let k in keys(s)) {
-			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
-				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
+			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11) {
+				const opt = substr(k, 11);
+				const ent = ensure_sec_entry(orig_state, sn);
+				if (!(opt in ent.orig))
+					ent.orig[opt] = s[k];
+				push(legacy_keys, { sec: sn, key: k });
+			}
 		}
 	});
+
+	if (!orig_res.exists && length(legacy_keys) == 0 && length(del_secs) == 0)
+		exit(0);
+
 	for (let sn in del_secs) {
 		uci.delete('wireless', sn);
 		rchanged = true;
 	}
-	for (let j in restore_jobs) {
-		if (j.val == '__unset__')
-			uci.delete('wireless', j.sec, j.opt);
-		else
-			uci.set('wireless', j.sec, j.opt, j.val);
-		uci.delete('wireless', j.sec, j.orig_key);
+
+	/* Atomic per-section restore: recognize both committed applied and in-flight pending values as Mesh-owned */
+	for (let sn in keys(orig_state.sections)) {
+		const ent = orig_state.sections[sn];
+		const opts = (type(ent) == 'object' && type(ent.orig) == 'object') ? ent.orig : null;
+		const applied = (type(ent) == 'object' && type(ent.applied) == 'object') ? ent.applied : {};
+		const pending = (type(ent) == 'object' && type(ent.pending) == 'object') ? ent.pending : {};
+		if (!opts || !sec_types[sn])
+			continue;
+		const is_iface = (sec_types[sn] == 'wifi-iface');
+		const cur_key_raw = is_iface ? uci.get('wireless', sn, 'key') : null;
+		const cur_enc_raw = is_iface ? uci.get('wireless', sn, 'encryption') : null;
+		const cur_key = is_iface ? trim('' + (cur_key_raw || '')) : '';
+		const cur_enc = is_iface ? trim('' + (cur_enc_raw || '')) : '';
+		const has_app_pair = is_iface && has_cred_pair(applied);
+		const has_pnd_pair = is_iface && has_cred_pair(pending);
+		const has_tracked_pair = has_app_pair || has_pnd_pair;
+		const pair_is_mesh = (has_app_pair && cred_pair_matches(applied, cur_enc_raw, cur_key_raw)) ||
+		                     (has_pnd_pair && cred_pair_matches(pending, cur_enc_raw, cur_key_raw));
+		const user_edited_pair = has_tracked_pair && !pair_is_mesh;
+		const legacy_keep_user_sec = is_iface && !has_tracked_pair &&
+			(opts.key == '__unset__') && length(cur_key) >= 8 && cur_enc != '' && cur_enc != 'none';
+		const keep_pair = user_edited_pair || legacy_keep_user_sec;
+
+		for (let opt in keys(opts)) {
+			const val = opts[opt];
+			if (is_iface && (opt == 'key' || opt == 'encryption') && keep_pair)
+				continue;
+			const cur = uci.get('wireless', sn, opt);
+			if (!is_iface || (opt != 'key' && opt != 'encryption')) {
+				const in_applied = (opt in applied);
+				const in_pending = (opt in pending);
+				if ((in_applied || in_pending) &&
+				    !(in_applied && val_eq(cur, applied[opt])) &&
+				    !(in_pending && val_eq(cur, pending[opt])))
+					continue;
+			}
+			if (val == '__unset__') {
+				if (cur != null) {
+					uci.delete('wireless', sn, opt);
+					push(applied_restores, { sec: sn, opt, val: '__unset__' });
+					rchanged = true;
+				}
+			} else {
+				if (!val_eq(cur, val)) {
+					uci.set('wireless', sn, opt, val);
+					push(applied_restores, { sec: sn, opt, val });
+					rchanged = true;
+				}
+			}
+		}
+	}
+
+	for (let lk in legacy_keys) {
+		uci.delete('wireless', lk.sec, lk.key);
 		rchanged = true;
 	}
+
 	if (rchanged) {
-		uci.commit('wireless');
-		if (!dry_run && !no_reload)
-			system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
+		if (uci.commit('wireless') !== true) {
+			warn('sync-local-wifi: uci.commit(wireless) failed during restore\n');
+			exit(1);
+		}
+		if (uci.load('wireless') !== true) {
+			warn('sync-local-wifi: uci.load(wireless) failed during restore readback\n');
+			exit(1);
+		}
+		for (let sn in del_secs) {
+			if (uci.get('wireless', sn) != null) {
+				warn(`sync-local-wifi: restore verify failed (${sn} still exists)\n`);
+				exit(1);
+			}
+		}
+		for (let lk in legacy_keys) {
+			if (uci.get('wireless', lk.sec, lk.key) != null) {
+				warn(`sync-local-wifi: restore verify failed (${lk.sec}.${lk.key} still exists)\n`);
+				exit(1);
+			}
+		}
+		for (let ar in applied_restores) {
+			if (!val_eq(uci.get('wireless', ar.sec, ar.opt), ar.val)) {
+				warn(`sync-local-wifi: restore verify failed (${ar.sec}.${ar.opt})\n`);
+				exit(1);
+			}
+		}
 	}
+	if (orig_res.exists && unlink(orig_path) !== true) {
+		warn(`sync-local-wifi: failed to unlink snapshot ${orig_path} after restore\n`);
+		exit(1);
+	}
+	if (rchanged && !dry_run && !no_reload)
+		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
 	exit(0);
 }
 
-uci.load('zmesh');
+if (uci.load('zmesh') !== true) {
+	warn('sync-local-wifi: uci.load(zmesh) failed\n');
+	exit(1);
+}
 const g = uci.get_all('zmesh', 'global') || {};
 
 if (g.enabled != '1' || g.role == 'agent' || g.fttr_slave == '1')
 	exit(0);
 
+function is_placeholder_ssid(s) {
+	const t = lc(trim('' + (s ?? '')));
+	return t == '' || t == 'zmesh' || t == 'zwrt';
+}
+
 const ssid = trim('' + (g.ssid || ''));
 if (length(ssid) == 0)
 	exit(0);
 
+const raw_ssid_5g = '' + (g.ssid_5g ?? '');
+const ssid_5g_set = (length(raw_ssid_5g) > 0);
 const key = trim('' + (g.passphrase || g.key || ''));
 const enc_raw = trim('' + (g.encryption || 'sae-mixed'));
 
-/* Protect factory-default Wi-Fi until user configures ZMesh or forces sync */
-if (!force && ssid == 'ZMesh' && length(key) == 0 && g.onboard_state != 'configured')
+/* Protect factory-default / migrated-placeholder Wi-Fi even with --force or non-empty passphrase */
+if (is_placeholder_ssid(ssid) || (ssid_5g_set && is_placeholder_ssid(raw_ssid_5g)))
 	exit(0);
 
-uci.load('wireless');
+if (uci.load('wireless') !== true) {
+	warn('sync-local-wifi: uci.load(wireless) failed\n');
+	exit(1);
+}
 const radios = [];
 let seen_5g = false;
 uci.foreach('wireless', 'wifi-device', (s) => {
@@ -257,22 +548,122 @@ if (length(local_mac) >= 12) {
 }
 
 let changed = false;
+const orig_res = load_orig_state();
+if (!orig_res.ok) {
+	warn(`sync-local-wifi: failed to load snapshot (${orig_res.error}); aborting to preserve backup\n`);
+	exit(1);
+}
+const orig_state = orig_res.state;
+let orig_dirty = false;
+const staged_pending = {};
+const sec_type_map = {};
+
+/* Reconcile any previously left-over pending values that actually landed on disk before a post-commit save failure */
+for (let sn in keys(orig_state.sections)) {
+	const ent = orig_state.sections[sn];
+	if (type(ent.pending) != 'object' || length(keys(ent.pending)) == 0)
+		continue;
+	const stype = uci.get('wireless', sn);
+	if (!stype)
+		continue;
+	const is_iface = (stype == 'wifi-iface');
+	if (is_iface && has_cred_pair(ent.pending)) {
+		const ce = uci.get('wireless', sn, 'encryption');
+		const ck = uci.get('wireless', sn, 'key');
+		if (cred_pair_matches(ent.pending, ce, ck)) {
+			ent.applied.encryption = ent.pending.encryption;
+			ent.applied.key = ent.pending.key;
+			delete ent.pending.encryption;
+			delete ent.pending.key;
+			orig_dirty = true;
+		}
+	}
+	for (let opt in keys(ent.pending)) {
+		if (is_iface && (opt == 'encryption' || opt == 'key'))
+			continue;
+		if (val_eq(uci.get('wireless', sn, opt), ent.pending[opt])) {
+			ent.applied[opt] = ent.pending[opt];
+			delete ent.pending[opt];
+			orig_dirty = true;
+		}
+	}
+}
+
+/* Migrate & scrub legacy zmesh_orig_* keys across ALL wifi-device and wifi-iface sections */
+for (let stype in [ 'wifi-device', 'wifi-iface' ]) {
+	uci.foreach('wireless', stype, (s) => {
+		const sn = s['.name'] || '';
+		if (!sn)
+			return;
+		sec_type_map[sn] = stype;
+		for (let lk in keys(s)) {
+			if (index(lk, 'zmesh_orig_') == 0 && length(lk) > 11) {
+				const lopt = substr(lk, 11);
+				if (is_tracked_sec(sn)) {
+					const ent = ensure_sec_entry(orig_state, sn);
+					if (!(lopt in ent.orig)) {
+						ent.orig[lopt] = s[lk];
+						orig_dirty = true;
+					}
+				}
+				uci.delete('wireless', sn, lk);
+				changed = true;
+			}
+		}
+	});
+}
 
 function save_orig(sec, opt) {
-	if (!sec || index(sec, 'zmesh_') == 0 || index(opt, 'zmesh_orig_') == 0)
+	if (!is_tracked_sec(sec) || index(opt, 'zmesh_orig_') == 0)
 		return;
-	const okey = `zmesh_orig_${opt}`;
-	if (uci.get('wireless', sec, okey) != null)
+	const ent = ensure_sec_entry(orig_state, sec);
+	if (!(opt in ent.orig)) {
+		const cur = uci.get('wireless', sec, opt);
+		ent.orig[opt] = (cur == null) ? '__unset__' : cur;
+		orig_dirty = true;
+	}
+}
+
+function record_pending(sec, opt, val) {
+	if (!is_tracked_sec(sec) || index(opt, 'zmesh_orig_') == 0)
 		return;
-	const cur = uci.get('wireless', sec, opt);
-	uci.set('wireless', sec, okey, (cur == null) ? '__unset__' : cur);
+	const ent = ensure_sec_entry(orig_state, sec);
+	const norm = (val == null) ? '__unset__' : val;
+	if (!staged_pending[sec])
+		staged_pending[sec] = {};
+	staged_pending[sec][opt] = norm;
+	if (!(opt in ent.pending) || !val_eq(ent.pending[opt], norm)) {
+		ent.pending[opt] = norm;
+		orig_dirty = true;
+	}
+}
+
+function snapshot_pair_partner_pending(sec, opt) {
+	if (sec_type_map[sec] != 'wifi-iface')
+		return;
+	const partner = (opt == 'encryption') ? 'key' : ((opt == 'key') ? 'encryption' : null);
+	if (!partner)
+		return;
+	const ent = ensure_sec_entry(orig_state, sec);
+	const pcur = uci.get('wireless', sec, partner);
+	const norm = (pcur == null) ? '__unset__' : pcur;
+	if (!staged_pending[sec])
+		staged_pending[sec] = {};
+	staged_pending[sec][partner] = norm;
+	if (!(partner in ent.pending) || !val_eq(ent.pending[partner], norm)) {
+		ent.pending[partner] = norm;
+		orig_dirty = true;
+	}
 }
 
 function set_if_diff(sec, opt, val) {
 	const cur = uci.get('wireless', sec, opt);
-	if (('' + (cur ?? '')) !== ('' + val)) {
+	const s = '' + val;
+	if (('' + (cur ?? '')) !== s) {
 		save_orig(sec, opt);
-		uci.set('wireless', sec, opt, '' + val);
+		uci.set('wireless', sec, opt, s);
+		record_pending(sec, opt, s);
+		snapshot_pair_partner_pending(sec, opt);
 		changed = true;
 	}
 }
@@ -282,20 +673,10 @@ function del_if_set(sec, opt) {
 	if (cur != null) {
 		save_orig(sec, opt);
 		uci.delete('wireless', sec, opt);
+		record_pending(sec, opt, '__unset__');
+		snapshot_pair_partner_pending(sec, opt);
 		changed = true;
 	}
-}
-
-function list_eq(a, b) {
-	const aa = (type(a) == 'array') ? a : (a ? [ a ] : []);
-	const bb = (type(b) == 'array') ? b : (b ? [ b ] : []);
-	if (length(aa) != length(bb))
-		return false;
-	for (let i = 0; i < length(aa); i++) {
-		if ('' + aa[i] !== '' + bb[i])
-			return false;
-	}
-	return true;
 }
 
 function set_list_if_diff(sec, opt, arr) {
@@ -303,6 +684,7 @@ function set_list_if_diff(sec, opt, arr) {
 	if (!list_eq(cur, arr)) {
 		save_orig(sec, opt);
 		uci.set('wireless', sec, opt, arr);
+		record_pending(sec, opt, arr);
 		changed = true;
 	}
 }
@@ -403,19 +785,32 @@ for (let r in radios) {
 			set_if_diff(dev, 'disabled', dis == '1' ? '1' : '0');
 	}
 
-	/* Find primary LAN AP wifi-iface for this radio */
+	/* Find active primary LAN AP wifi-iface for this radio (never mutate disabled/suspended or MLO/ext APs) */
 	let primary = null;
+	let primary_prio = -1;
 	for (let s in all_ifaces) {
-		if (s.device != dev || s.mode != 'ap')
+		if (type(s.device) == 'array' || s.device != dev || s.mode != 'ap')
 			continue;
 		const sn = s['.name'] || '';
+		if (sn == 'zte_wifi7_mlo' || s.mlo == '1')
+			continue;
+		if (s.disabled == '1' || s.zmesh_suspended == '1' || s.isolate == '1')
+			continue;
 		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0 ||
-		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_bh_') == 0)
+		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_ext') == 0 ||
+		    index(sn, 'zmesh_bh_') == 0)
 			continue;
 		if (s.network && s.network != 'lan')
 			continue;
-		if (!primary || sn == `default_${dev}`)
+		let prio = 1;
+		if (sn == `zmesh_ap_${dev}` || index(sn, 'zmesh_ap_') == 0)
+			prio = 3;
+		else if (sn == `default_${dev}`)
+			prio = 2;
+		if (prio > primary_prio) {
 			primary = s;
+			primary_prio = prio;
+		}
 	}
 
 	if (primary) {
@@ -439,15 +834,34 @@ for (let r in radios) {
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)
 			t_ssid = ov_ssid;
+
+		/* Legacy zmesh_orig_* keys were already migrated and scrubbed across all sections above */
+
+		/* Never overwrite working encrypted AP credentials (ssid/encryption/key) when zmesh passphrase is blank */
+		const cur_ssid = trim('' + (primary.ssid || ''));
+		const cur_enc = trim('' + (primary.encryption || ''));
+		const cur_key = trim('' + (primary.key || ''));
+		const incomplete_creds = (!force && t_enc != 'none' && length(t_key) < 8 && length(cur_key) >= 8);
+		if (incomplete_creds) {
+			if (length(cur_ssid) > 0)
+				t_ssid = cur_ssid;
+			if (cur_enc != '' && cur_enc != 'none')
+				t_enc = cur_enc;
+			t_key = cur_key;
+		}
 		const sec_cfg = normalize_sec(t_enc, t_key, band);
 
-		set_if_diff(psec, 'ssid', t_ssid);
-		set_if_diff(psec, 'encryption', sec_cfg.enc);
-		if (sec_cfg.enc == 'none')
-			del_if_set(psec, 'key');
-		else
-			set_if_diff(psec, 'key', sec_cfg.key);
-		set_if_diff(psec, 'hidden', hidden);
+		if (!incomplete_creds) {
+			set_if_diff(psec, 'ssid', t_ssid);
+			set_if_diff(psec, 'encryption', sec_cfg.enc);
+			if (sec_cfg.enc == 'none') {
+				if (t_enc == 'none' || length(cur_key) < 8)
+					del_if_set(psec, 'key');
+			} else {
+				set_if_diff(psec, 'key', sec_cfg.key);
+			}
+			set_if_diff(psec, 'hidden', hidden);
+		}
 		set_if_diff(psec, 'ieee80211k', r11k);
 		set_if_diff(psec, 'bss_transition', r11v);
 		set_if_diff(psec, 'wnm_sleep_mode', r11v);
@@ -469,9 +883,17 @@ for (let r in radios) {
 			}
 		} else {
 			set_if_diff(psec, 'ieee80211r', '0');
+			del_if_set(psec, 'mobility_domain');
+			del_if_set(psec, 'ft_over_ds');
 			del_if_set(psec, 'ft_psk_generate_local');
 			del_if_set(psec, 'r0kh');
 			del_if_set(psec, 'r1kh');
+			del_if_set(psec, 'pmk_r1_push');
+			del_if_set(psec, 'nasid');
+			del_if_set(psec, 'r1_key_holder');
+			del_if_set(psec, 'r0_key_lifetime');
+			del_if_set(psec, 'reassociation_deadline');
+			del_if_set(psec, 'ft_iface');
 		}
 
 		if ((acl_mode == 'allow' || acl_mode == 'deny') && length(acl_list) > 0) {
@@ -537,8 +959,47 @@ for (let s in all_ifaces) {
 	}
 }
 
+if (orig_dirty && !save_orig_map(orig_state)) {
+	warn('sync-local-wifi: failed to save original Wi-Fi snapshot, aborting wireless commit\n');
+	exit(1);
+}
+
 if (changed) {
-	uci.commit('wireless');
+	if (uci.commit('wireless') !== true) {
+		warn('sync-local-wifi: uci.commit(wireless) failed\n');
+		exit(1);
+	}
+	if (length(keys(staged_pending)) > 0) {
+		for (let sn in keys(staged_pending)) {
+			const ent = ensure_sec_entry(orig_state, sn);
+			const stg = staged_pending[sn];
+			const is_iface = (sec_type_map[sn] == 'wifi-iface');
+			for (let opt in keys(stg))
+				ent.applied[opt] = stg[opt];
+			if (is_iface && (exists(stg, 'encryption') || exists(stg, 'key'))) {
+				if (!exists(stg, 'encryption')) {
+					const ce = uci.get('wireless', sn, 'encryption');
+					ent.applied.encryption = (ce == null) ? '__unset__' : ce;
+				}
+				if (!exists(stg, 'key')) {
+					const ck = uci.get('wireless', sn, 'key');
+					ent.applied.key = (ck == null) ? '__unset__' : ck;
+				}
+			}
+			for (let opt in keys(ent.pending)) {
+				if (!exists(stg, opt) && !(is_iface && (opt == 'encryption' || opt == 'key'))) {
+					if (val_eq(uci.get('wireless', sn, opt), ent.pending[opt]))
+						ent.applied[opt] = ent.pending[opt];
+				}
+				delete ent.pending[opt];
+			}
+			ent.pending = {};
+		}
+		if (!save_orig_map(orig_state)) {
+			warn('sync-local-wifi: failed to promote pending snapshot after commit\n');
+			exit(1);
+		}
+	}
 	if (!dry_run && !no_reload)
 		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
 }

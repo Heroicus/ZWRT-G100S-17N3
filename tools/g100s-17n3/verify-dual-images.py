@@ -22,8 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.2.2"
-SEQUENCE = 422
+VERSION = "4.3"
+WIRE_VERSION = "4.3.0"
+SEQUENCE = 430
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -80,12 +81,13 @@ WORLD_FILES = (
     "www/ferro/styles/app.css",
 )
 WORLD_DIR_PREFIXES = ("usr/share/", "www/", "etc/hotplug.d/", "lib/preinit/")
-# Device, fwtool compatibility, env offset, kernel offset, UBI size
+# Compiled OpenWrt profiles (2 unified boards ONLY); 256M OTA bridge is zero-compile repacked from 17N3.
 BOARDS = {
     "zte_g100s-17n3": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
-    "zte_g100p-17n3-256m": ("1.0", 0x280000, 0x1700000, 0xd500000),
     "zte_g100p-17n6": ("2.0", 0x300000, 0x1c00000, 0x1d000000),
 }
+BRIDGE_BOARD = "zte_g100p-17n3-256m"
+BRIDGE_COMPAT = "1.0"
 
 
 def require(ok, message):
@@ -134,14 +136,15 @@ def check_signed_channel(path, directory, key, build):
     stable = manifest["channels"]["stable"]
     require(stable and stable["expires_at"] > int(time.time()) and
             (stable["version"], stable["release_sequence"], stable["build_id"]) ==
-            (VERSION, SEQUENCE, build), "Stale OTA release")
-    require(set(stable["boards"]) == {b.replace("_", ",") for b in BOARDS}, "Wrong OTA board set")
-    for board in BOARDS:
-        name = RELEASE_STEMS[board] + "-sysupgrade.bin"
+            (WIRE_VERSION, SEQUENCE, build), "Stale OTA release")
+    expected_boards = {b.replace("_", ",") for b in BOARDS} | {BRIDGE_BOARD.replace("_", ",")}
+    require(set(stable["boards"]) == expected_boards, "Wrong OTA board set")
+    for board, compat in [(b, BOARDS[b][0]) for b in BOARDS] + [(BRIDGE_BOARD, BRIDGE_COMPAT)]:
+        name = RELEASE_STEMS[board] + ".bin"
         file = directory / name
         row = stable["boards"][board.replace("_", ",")]
         require((row["filename"], row["size"], row["sha256"], row["compat_version"]) ==
-                (name, file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest(), BOARDS[board][0]),
+                (name, file.stat().st_size, hashlib.sha256(file.read_bytes()).hexdigest(), compat),
                 f"OTA artifact mismatch: {board}")
 
 
@@ -200,19 +203,54 @@ def tree(data):
     raise ValueError("No FDT end token")
 
 
+def _partition_nodes(nodes, suffix):
+    matches = [p for p in nodes if p.endswith("/flash@0/" + suffix)]
+    require(len(matches) == 1, f"Expected exactly one /flash@0/{suffix} node, got {matches}")
+    base = matches[0]
+    props = nodes[base]
+    require(b"fixed-partitions" in props.get("compatible", b"").split(b"\0"),
+            f"{base} missing fixed-partitions compatible")
+    require("zte,auto-expand-ubi" in props,
+            f"{base} missing zte,auto-expand-ubi property")
+    depth = base.count("/") + 1
+    children = {
+        v["label"].rstrip(b"\0").decode("ascii"): v
+        for p, v in nodes.items()
+        if p.startswith(base + "/") and p.count("/") == depth and "label" in v
+    }
+    return base, children
+
+
 def check_layout(nodes, board, transit):
     _, env, kernel, size = BOARDS[board]
     compat = board.replace("_", ",").encode()
     require(nodes[""]["compatible"] == compat + b"\0zte,zx279133\0", "DTB board mismatch")
+    secmon = nodes.get("/reserved-memory/buffer@9ff70000")
+    require(secmon is not None and b"zte,zx279133-secmon" in secmon.get("compatible", b"").split(b"\0"),
+            f"{board} missing zte,zx279133-secmon on /reserved-memory/buffer@9ff70000")
+
+    base512, ch512 = _partition_nodes(nodes, "partitions")
     for label, reg in {"u-boot-env": (env, 0x80000), "kernel": (kernel, 0x1000000),
                        "ubi": (kernel + 0x1000000, size)}.items():
-        matches = [v for v in nodes.values() if v.get("label") == label.encode()+b"\0"]
-        require(len(matches) == 1 and matches[0]["reg"] == struct.pack(">II", *reg),
-                f"{board} partition mismatch: {label}")
-    attached = [v.get("label") for v in nodes.values()
-                if b"linux,ubi" in v.get("compatible", b"").split(b"\0")]
-    require(attached == ([] if transit else [b"ubi\0"]), "Unexpected UBI auto-attach")
-    if board == "zte_g100p-17n6":
+        node = ch512.get(label)
+        require(node is not None and node.get("reg") == struct.pack(">II", *reg),
+                f"{board} partitions mismatch: {label}")
+
+    expected_attached = []
+    if board == "zte_g100s-17n3":
+        base256, ch256 = _partition_nodes(nodes, "partitions-256m")
+        for label, reg in {"u-boot-env": (0x280000, 0x80000), "kernel": (0x1700000, 0x1000000),
+                           "ubi": (0x2700000, 0xd500000)}.items():
+            node = ch256.get(label)
+            require(node is not None and node.get("reg") == struct.pack(">II", *reg),
+                    f"{board} partitions-256m mismatch: {label}")
+        if not transit:
+            expected_attached = sorted([base512, base256])
+    elif board == "zte_g100p-17n6":
+        require(not any(p.endswith("/partitions-256m") for p in nodes),
+                "Unexpected partitions-256m node on N6")
+        if not transit:
+            expected_attached = [base512]
         tail = [v for v in nodes.values() if v.get("label") == b"reserved\0"]
         if transit:
             require(len(tail) == 1 and tail[0].get("read-only") == b"" and
@@ -220,6 +258,14 @@ def check_layout(nodes, board, transit):
                     "N6 transit must expose the read-only NAND tail")
         else:
             require(not tail, "Unexpected N6 reserved NAND tail")
+
+    attached = sorted(
+        p.rsplit("/", 1)[0]
+        for p, v in nodes.items()
+        if b"linux,ubi" in v.get("compatible", b"").split(b"\0")
+    )
+    require(attached == expected_attached,
+            f"Unexpected UBI auto-attach on {board} (transit={transit}): {attached} != {expected_attached}")
 
 
 def check_datapath(nodes):
@@ -544,8 +590,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.2.2/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.2.2 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.3/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.3 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -583,7 +629,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.2.2)")
+            "Missing or unexpected etc/zwrt_version (expected 4.3)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,
@@ -777,14 +823,14 @@ def check_board_gates(board, read, files):
 
 def check_board(directory, board, public=None, expected_build=None, signed=False):
     base = RELEASE_STEMS[board]
-    sysfile = directory / (base + "-sysupgrade.bin")
+    sysfile = directory / (base + ".bin")
     packages = manifest(directory / (base + ".manifest"))
     revision, key, read, system_kernel = sysupgrade(sysfile, board)
     build = check_ota_payload(read, public, expected_build)
     if signed:
         desc = ota_signing()["verify_image"](sysfile, public)
         require((desc["board"], desc["version"], desc["build_id"], desc["release_sequence"]) ==
-                (board.replace("_", ","), VERSION, build, SEQUENCE), "Descriptor does not match ROM")
+                (board.replace("_", ","), WIRE_VERSION, build, SEQUENCE), "Descriptor does not match ROM")
     check_companion(read, packages)
     transit = directory / (base + "-transit.itb")
     transit_key, files, rescue_kernel = transit_info(transit.read_bytes(), board)
@@ -891,6 +937,24 @@ def check_feed(directory, apk, key, packages):
     print(f"Verified {len(signed)} individual APK signatures")
 
 
+def check_bridge_256m(directory, unified_desc, public):
+    name = RELEASE_STEMS[BRIDGE_BOARD] + ".bin"
+    bridge = directory / name
+    require(bridge.is_file() and not bridge.is_symlink(), f"Missing 256M OTA bridge: {bridge}")
+    bdesc = ota_signing()["verify_image"](bridge, public)
+    require(
+        (bdesc["board"], bdesc["compat_version"], bdesc["version"],
+         bdesc["build_id"], bdesc["release_sequence"]) ==
+        (BRIDGE_BOARD.replace("_", ","), BRIDGE_COMPAT, unified_desc["version"],
+         unified_desc["build_id"], unified_desc["release_sequence"]),
+        "256M OTA bridge metadata does not match unified 17N3 release",
+    )
+    for field in ("kernel_size", "kernel_sha256", "root_size", "root_sha256"):
+        require(bdesc[field] == unified_desc[field],
+                f"256M OTA bridge {field} differs from unified 17N3")
+    return bdesc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path, nargs="?")
@@ -912,7 +976,9 @@ def main():
         return
     require(args.release is not None, "A release directory is required")
     required = {RELEASE_STEMS[board] + suffix for board in BOARDS
-                for suffix in ("-sysupgrade.bin", ".manifest", "-transit.itb")}
+                for suffix in (".bin", ".manifest", "-transit.itb")}
+    if signed:
+        required.add(RELEASE_STEMS[BRIDGE_BOARD] + ".bin")
     checksums(args.release, required)
     first = None
     for board in BOARDS:
@@ -921,6 +987,11 @@ def main():
         first = result
         print(f"{board}: sysupgrade, LAN1 modules and boot order, transit, manifest OK")
     _, key, packages, _, build = first
+    if signed:
+        unified_file = args.release / (RELEASE_STEMS["zte_g100s-17n3"] + ".bin")
+        unified_desc = ota_signing()["verify_image"](unified_file, public)
+        check_bridge_256m(args.release, unified_desc, public)
+        print(f"{BRIDGE_BOARD}: zero-compile 256M OTA bridge signature & payload parity OK")
     if args.ota_manifest:
         check_signed_channel(args.ota_manifest, args.release, public, build)
         print("Signed OTA manifest, images and ROM identity OK")

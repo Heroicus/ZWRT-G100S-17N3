@@ -1,22 +1,28 @@
 #!/bin/sh
 grep -qE 'zte,(g100s-17n3|g100p-17n3-256m|g100p-17n6)' /proc/device-tree/compatible 2>/dev/null || exit 0
 
-# Record 448 MiB UBI + 16 MiB rescue compat_version=3.0
+# Record flash compat_version dynamically (supports 256M/512M/1G/2G+ single-UBI layouts)
 if grep -q '^mtd[0-9]\+: 1c000000 .* "ubi"$' /proc/mtd 2>/dev/null && \
    grep -q '^mtd[0-9]\+: 01000000 .* "rescue"$' /proc/mtd 2>/dev/null; then
 	uci -q set system.@system[0].compat_version='3.0'
 	uci -q commit system
-elif grep -q '^mtd[0-9]\+: 1d000000 .* "ubi"$' /proc/mtd 2>/dev/null; then
-	uci -q set system.@system[0].compat_version='2.0'
-	uci -q commit system
-elif grep -q '^mtd[0-9]\+: 0d500000 .* "ubi"$' /proc/mtd 2>/dev/null; then
-	# G100P-17N3 256 MiB NAND single-system layout (16 MiB kernel + 213 MiB ubi)
+elif grep -qE 'zte,g100p-17n3-256m' /proc/device-tree/compatible 2>/dev/null; then
+	# Legacy G100P-17N3 256 MiB NAND single-system identity (compat 1.0)
 	uci -q set system.@system[0].compat_version='1.0'
+	uci -q commit system
+elif grep -qE '^mtd[0-9]+: [0-9a-fA-F]+ .* "ubi"$' /proc/mtd 2>/dev/null; then
+	# Unified zte,g100s-17n3 / zte,g100p-17n6 on any flash capacity (256M/512M/1G/2G+)
+	uci -q set system.@system[0].compat_version='2.0'
 	uci -q commit system
 fi
 
 # Use non-CMA memory, not NAND capacity. Compute on first boot after an
 # install/upgrade; sysctl loads this before the user's /etc/sysctl.conf.
+g100_non_cma_ram_kib() {
+	awk '/^MemTotal:/ { total=$2 } /^CmaTotal:/ { cma=$2 }
+		END { if (total > cma) print total - cma }' /proc/meminfo
+}
+
 g100_conntrack_defaults() {
 	local out=/etc/sysctl.d/96-g100-conntrack.conf
 	local src=/etc/sysctl.d/95-g100s-opt.conf mem limit buckets
@@ -24,10 +30,13 @@ g100_conntrack_defaults() {
 	[ ! -L "$out" ] || return 0
 	[ ! -e "$out" ] || grep -Fqx "$marker" "$out" || return 0
 	[ -f "$src" ] && grep -qx 'net.netfilter.nf_conntrack_max=32768' "$src" || return 0
-	mem=$(awk '/^MemTotal:/ { total=$2 } /^CmaTotal:/ { cma=$2 }
-		END { if (total > cma) print total - cma }' /proc/meminfo)
+	mem=$(g100_non_cma_ram_kib)
 	case "$mem" in ''|*[!0-9]*) return 0 ;; esac
-	if [ "$mem" -ge 409600 ]; then
+	if [ "$mem" -ge 1536000 ]; then
+		limit=524288; buckets=131072
+	elif [ "$mem" -ge 768000 ]; then
+		limit=262144; buckets=65536
+	elif [ "$mem" -ge 409600 ]; then
 		limit=131072; buckets=32768
 	elif [ "$mem" -ge 204800 ]; then
 		limit=81920; buckets=32768
@@ -39,13 +48,25 @@ g100_conntrack_defaults() {
 }
 g100_conntrack_defaults
 
-# Configure 192 MiB zstd ZRAM for 512 MiB RAM headroom (Docker/ksmbd/Wi-Fi 7)
+# Configure zstd ZRAM dynamically from non-CMA RAM (192M / 256M / 512M)
 # without re-enabling the service if the user disabled it in System -> Startup.
 if [ -x /etc/init.d/zram ]; then
+	_zram_mb=192
+	_non_cma_mem="$(g100_non_cma_ram_kib)"
+	case "$_non_cma_mem" in
+		''|*[!0-9]*) ;;
+		*)
+			if [ "$_non_cma_mem" -ge 1536000 ]; then
+				_zram_mb=512
+			elif [ "$_non_cma_mem" -ge 768000 ]; then
+				_zram_mb=256
+			fi
+			;;
+	esac
 	[ -z "$(uci -q get system.@system[0].zram_enabled)" ] && \
 		uci -q set system.@system[0].zram_enabled='1'
 	[ -z "$(uci -q get system.@system[0].zram_size_mb)" ] && \
-		uci -q set system.@system[0].zram_size_mb='192'
+		uci -q set system.@system[0].zram_size_mb="$_zram_mb"
 	[ -z "$(uci -q get system.@system[0].zram_comp_algo)" ] && \
 		uci -q set system.@system[0].zram_comp_algo='zstd'
 	uci -q commit system
@@ -360,22 +381,22 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.2.2/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v4.3/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.
 if grep -q "^DISTRIB_REVISION='local-" /etc/openwrt_release; then
 	if [ -f "$feed" ] && [ ! -L "$feed" ]; then
-		sed -i -E 's|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|# local kernel: &|' "$feed"
+		sed -i -E 's|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+([.][0-9]+)?/packages[.]adb$|# local kernel: &|' "$feed"
 	fi
 elif [ -d /etc/apk/repositories.d ] && [ ! -e "$feed" ]; then
 	printf '%s\n' '# G100S / G100P signed kernel modules' "$url" > "$feed"
 elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
-     grep -qE '^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
-	sed -i -E "s|^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
+     grep -qE '^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+([.][0-9]+)?/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^# local kernel: https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+([.][0-9]+)?/packages[.]adb$|$url|" "$feed"
 elif [ -f "$feed" ] && [ ! -L "$feed" ] &&
-     grep -qE '^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$' "$feed"; then
-	sed -i -E "s|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+[.][0-9]+/packages[.]adb$|$url|" "$feed"
+     grep -qE '^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+([.][0-9]+)?/packages[.]adb$' "$feed"; then
+	sed -i -E "s|^https://heroicus[.]github[.]io/ZWRT-G100S-17N3/kmods/v[0-9]+[.][0-9]+([.][0-9]+)?/packages[.]adb$|$url|" "$feed"
 fi
 
 # Migrate only the exact legacy two-line mt7996e IRQ stanza out of /etc/rc.local;

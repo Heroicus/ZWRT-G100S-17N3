@@ -76,9 +76,15 @@ function cliLink(c) {
     const p = /^lan\d/i.test(f) ? f.toUpperCase() : c?.port_label || 'LAN', s = fmtSpd(spd);
     return { wifi: 0, rssi: -999, label: s ? `${p} · ${s}` : p, color: 'var(--green-dot)' };
   }
-  const b = `${c?.band || ''} ${f} ${c?.wifi_standard || ''}`.toLowerCase();
-  const band = c?.mld_sta || c?.access === 'MLO' || /mlo|zte-mld/.test(b) ? 'MLO'
-    : /6g|phy2|radio2|\b6\b/.test(b) ? '6G' : /5g|phy1|radio1|wlan1|rax|ra1|\b5\b/.test(b) ? '5G' : /2\.?4|2g|phy0|radio0|wlan0|ra0/.test(b) ? '2.4G' : 'Wi-Fi';
+  const rawBand = String(c?.band || '').toLowerCase();
+  const ifaceLo = f.toLowerCase();
+  const isMloSta = c?.mld_sta === true || (c?.mld_sta !== false && (c?.access === 'MLO' || /\bmlo\b/.test(rawBand)));
+  const bf = `${rawBand} ${ifaceLo}`;
+  const band = isMloSta ? 'MLO'
+    : /6g|6\s*ghz|phy\d+\.2|phy2|radio2|mesh-6g/.test(bf) ? '6G'
+    : /5g|5\s*ghz|phy\d+\.1|phy1|radio1|wlan1|rax|ra1|mesh-5g/.test(bf) ? '5G'
+    : /2\.?4|2g|phy\d+\.0|phy0|radio0|wlan0|ra0|mesh-2/.test(bf) ? '2.4G'
+    : 'Wi-Fi';
   return { wifi: 1, rssi: okR ? +r : -999, label: okR ? `${band} · ${Math.round(+r)} dBm` : spd > 0 ? `${band} · ${Math.round(spd)}M` : band, color: 'var(--blue)' };
 }
 
@@ -261,6 +267,11 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const sortR = (a) => { a.sort((x, y) => (x.disc - y.disc) || (isOn(y.node) - isOn(x.node)) || String(x.node.room || x.node.name || '').localeCompare(String(y.node.room || y.node.name || ''))); a.forEach((x) => sortR(x.ch)); };
   sortR(root.ch);
 
+  const isLocalAssoc = (g) => {
+    if (!g || g.online === false) return false;
+    const iface = String(g.interface || g.ifname || '').trim().toLowerCase();
+    return Boolean(iface && !iface.startsWith('mesh-'));
+  };
   const claimed = new Set();
   const addC = (e, raw) => {
     const g = gMap.get(nMac(raw?.mac)), c = g ? { ...g } : {};
@@ -273,8 +284,21 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
     e.clis.push({ ...c, _l: cliLink(c) });
     if (e !== root && m) claimed.add(m);
   };
-  for (const e of [...kids, root]) for (const rc of Array.isArray(e.node.clients) ? e.node.clients : []) if (e !== root || !claimed.has(nMac(rc?.mac))) addC(e, rc);
-  for (const gc of clients) if (gc?.online !== false && !claimed.has(nMac(gc?.mac))) addC(byRef.get(pRef(gc)) || root, gc);
+  for (const e of [...kids, root]) {
+    if (e !== root && !isOn(e.node)) continue;
+    const isUnmanaged = e !== root && (e.disc === true || e.node?.managed === false);
+    for (const rc of Array.isArray(e.node.clients) ? e.node.clients : []) {
+      const m = nMac(rc?.mac);
+      if (e !== root && rc?.age_ms != null && +rc.age_ms > 120000) continue;
+      if (isUnmanaged && m && isLocalAssoc(gMap.get(m))) continue;
+      if (e !== root || !claimed.has(m)) addC(e, rc);
+    }
+  }
+  for (const gc of clients) {
+    if (gc?.online === false || claimed.has(nMac(gc?.mac))) continue;
+    const dst = byRef.get(pRef(gc));
+    addC(dst && (dst === root || isOn(dst.node)) ? dst : root, gc);
+  }
   for (const e of [root, ...kids]) e.clis.sort((x, y) => (y._l.wifi - x._l.wifi) || (x._l.wifi ? y._l.rssi - x._l.rssi : 0) || cliNm(x).localeCompare(cliNm(y)));
   return { root, kids };
 }

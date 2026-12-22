@@ -1,0 +1,142 @@
+Subject: [PATCH] soc: zte: dynamic DDR RAM and EL3 secmon protection for ZX279133
+
+Protect the EL3 Secure Monitor / PSCI region on ZX279133 boards across
+arbitrary DRAM sizes (512 MiB / 1 GiB / 2 GiB / 4 GiB+ with no upper cap):
+
+- Parse U-Boot's patch=<hexaddr> kernel parameter early (before
+  paging_init()) and mark [base, +576 KiB) nomap and reserved whenever it
+  lies inside DRAM.
+- Register RESERVEDMEM_OF_DECLARE("zte,zx279133-secmon") with a Linux 7.3
+  struct reserved_mem_ops table (.node_fixup + .node_init) so DRAM bounds
+  are inspected during early_init_fdt_scan_reserved_mem() before dynamic
+  reserved-memory allocations and before paging_init(), even when
+  CONFIG_CMDLINE_FORCE=y drops bootargs. Protect the DT reserved region,
+  any distinct patch= address, and [dram_end - size, dram_end) when DRAM
+  extends past the DT reservation.
+
+--- a/drivers/soc/zte/Makefile
++++ b/drivers/soc/zte/Makefile
+@@ -2,3 +2,4 @@
+ 
+ obj-$(CONFIG_ZTE_ZX279133_BOOTINFO) += zx279133-bootinfo.o
+ obj-$(CONFIG_ZTE_ZX279133_ROOTFS) += zx279133-rootfs.o
++obj-$(CONFIG_OF_RESERVED_MEM) += zx279133-secmon.o
+--- /dev/null
++++ b/drivers/soc/zte/zx279133-secmon.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/limits.h>
++#include <linux/memblock.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/printk.h>
++#include <linux/sizes.h>
++
++#define ZX279133_SECMON_SIZE	0x90000ULL
++
++static phys_addr_t zx_cmdline_patch_base __initdata;
++static bool zx_cmdline_patch_protected __initdata;
++
++static bool __init zx279133_protect_secmon(phys_addr_t base, phys_addr_t size)
++{
++	int nomap_ret, res_ret;
++
++	if (!size || base > PHYS_ADDR_MAX - size)
++		return false;
++	if (!memblock_is_region_memory(base, size))
++		return false;
++
++	nomap_ret = memblock_mark_nomap(base, size);
++	if (nomap_ret)
++		pr_warn("zx279133-secmon: nomap failed for [%pa +%pa]: %d\n",
++			&base, &size, nomap_ret);
++
++	res_ret = memblock_reserve(base, size);
++	if (res_ret)
++		pr_warn("zx279133-secmon: reserve failed for [%pa +%pa]: %d\n",
++			&base, &size, res_ret);
++
++	return !nomap_ret && !res_ret;
++}
++
++static int __init zx279133_early_patch_param(char *arg)
++{
++	unsigned long long raw;
++	phys_addr_t base;
++
++	if (!arg || !*arg)
++		return 0;
++
++	if (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X'))
++		arg += 2;
++
++	if (kstrtoull(arg, 16, &raw) || !raw || !IS_ALIGNED(raw, SZ_4K))
++		return 0;
++
++	base = (phys_addr_t)raw;
++	if ((unsigned long long)base != raw)
++		return 0;
++
++	zx_cmdline_patch_base = base;
++	zx_cmdline_patch_protected =
++		zx279133_protect_secmon(base, ZX279133_SECMON_SIZE);
++	return 0;
++}
++early_param("patch", zx279133_early_patch_param);
++
++static int __init zx279133_secmon_node_fixup(unsigned long fdt_node,
++					     phys_addr_t base,
++					     phys_addr_t size)
++{
++	phys_addr_t dram_start, dram_end, top_base = 0;
++	u64 dram_mib;
++
++	(void)fdt_node;
++
++	if (size < SZ_4K || size > SZ_16M || base > PHYS_ADDR_MAX - size)
++		return -EINVAL;
++
++	dram_start = memblock_start_of_DRAM();
++	dram_end = memblock_end_of_DRAM();
++	if (dram_end <= dram_start)
++		return -EINVAL;
++
++	dram_mib = (u64)(dram_end - dram_start) >> 20;
++
++	zx279133_protect_secmon(base, size);
++
++	if (zx_cmdline_patch_base && zx_cmdline_patch_base != base &&
++	    (!zx_cmdline_patch_protected || size != ZX279133_SECMON_SIZE))
++		zx_cmdline_patch_protected =
++			zx279133_protect_secmon(zx_cmdline_patch_base, size);
++
++	if (dram_end > base + size && dram_end - dram_start >= size) {
++		top_base = dram_end - size;
++		if (top_base >= dram_start && top_base != zx_cmdline_patch_base)
++			zx279133_protect_secmon(top_base, size);
++	}
++
++	pr_info("zx279133-secmon: detected %llu MiB DRAM [%pa..%pa], EL3 reserved at %pa (top=%pa)\n",
++		(unsigned long long)dram_mib, &dram_start, &dram_end,
++		&base, &top_base);
++
++	return 0;
++}
++
++static int __init zx279133_secmon_node_init(unsigned long fdt_node,
++					    struct reserved_mem *rmem)
++{
++	(void)fdt_node;
++	(void)rmem;
++	return 0;
++}
++
++static struct reserved_mem_ops zx279133_secmon_ops = {
++	.node_fixup = zx279133_secmon_node_fixup,
++	.node_init  = zx279133_secmon_node_init,
++};
++
++RESERVEDMEM_OF_DECLARE(zx279133_secmon, "zte,zx279133-secmon",
++		       &zx279133_secmon_ops);

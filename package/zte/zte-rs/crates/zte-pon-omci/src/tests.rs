@@ -1269,3 +1269,316 @@ fn mib_reset_clears_stale_olt_identity() {
     assert!(ctx.olt_version.is_empty());
     assert_eq!(ctx.mib_data_sync, 0);
 }
+
+#[test]
+fn test_omci_reboot_schedules_deadline_and_rate_limits() {
+    use crate::ctx::{OltRebootGuard, ZTE_OLT_REBOOT_MAX, ZTE_OLT_REBOOT_WINDOW_MS};
+
+    let mut ctx = new_test_ctx();
+
+    // Baseline (0x0a) and extended (0x0b) ONU-G (ME 256, inst 0) Reboot only mark pending TX;
+    // pond arms olt_reboot_due_ms (+500ms) only after the full response PDU write succeeds.
+    for &dev in &[0x0au8, 0x0bu8] {
+        ctx.olt_reboot_due_ms = 0;
+        ctx.olt_reboot_pending_tx = false;
+        let resp = send_omci(&mut ctx, 0x0013, OMCI_ACT_REBOOT, dev, 256, 0, &[0]);
+        assert!(resp.len() > 8);
+        assert_eq!(resp[2], 0x20 | OMCI_ACT_REBOOT);
+        assert_eq!(resp[3], dev);
+        assert_eq!(resp[if dev == 0x0a { 8 } else { 10 }], OMCI_RES_SUCCESS);
+        assert!(ctx.olt_reboot_pending_tx);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+    }
+
+    // Repeated Reboot while a deadline is already pending must NOT re-arm or push it out
+    ctx.olt_reboot_due_ms = 12_345;
+    let _ = send_omci(&mut ctx, 0x0014, OMCI_ACT_REBOOT, 0x0a, 256, 0, &[0]);
+    assert!(!ctx.olt_reboot_pending_tx);
+    assert_eq!(ctx.olt_reboot_due_ms, 12_345);
+
+    // Non-ONU-G or non-zero instance must NOT schedule a link reboot
+    ctx.olt_reboot_due_ms = 0;
+    let _ = send_omci(&mut ctx, 0x0015, OMCI_ACT_REBOOT, 0x0a, 7, 0, &[0]);
+    let _ = send_omci(&mut ctx, 0x0016, OMCI_ACT_REBOOT, 0x0a, 256, 1, &[0]);
+    assert!(!ctx.olt_reboot_pending_tx);
+    assert_eq!(ctx.olt_reboot_due_ms, 0);
+
+    // Rate limiter: max 3 per 10-minute window, then resets at window boundary
+    let mut g = OltRebootGuard::default();
+    let t = 5_000u64;
+    for i in 0..ZTE_OLT_REBOOT_MAX {
+        assert!(g.allow(t + i as u64 * 1_000));
+    }
+    assert!(!g.allow(t + 4_000));
+    assert!(!g.allow(t + ZTE_OLT_REBOOT_WINDOW_MS - 1));
+    assert!(g.allow(t + ZTE_OLT_REBOOT_WINDOW_MS));
+    assert_eq!(g.count, 1);
+    // Clock moving backwards must not wrap and bypass the window
+    assert!(g.allow(t + ZTE_OLT_REBOOT_WINDOW_MS + 10));
+    assert!(g.allow(t + ZTE_OLT_REBOOT_WINDOW_MS + 20));
+    assert!(!g.allow(t));
+}
+
+#[test]
+fn test_fttr_event_state_file_sanitize_and_hotplug_isolation() {
+    use crate::fttr_event::{sanitize_token, FttrEvent, FttrEventConfig, FttrEventState};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let base = temp_test_path("fttr_event");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let state_path = base.join("zte-pon-fttr.state");
+    let hotplug_call = base.join("hotplug-call");
+    let hotplug_dir = base.join("hotplug.d");
+    let log_path = base.join("hotplug.log");
+    fs::create_dir_all(&hotplug_dir).unwrap();
+
+    let fd_check = if cfg!(target_os = "macos") {
+        "/dev/fd/77"
+    } else {
+        "/proc/$$/fd/77"
+    };
+    let script = format!(
+        "#!/bin/sh\n\
+         leak=no\n\
+         [ -e \"{fd_check}\" ] && leak=yes\n\
+         printf 'RUN %s\\nACTION=%s\\nIFNAME=%s\\nPON_MODE=%s\\nOLT_EQUIPMENT_ID=%s\\nAUTH_STATUS=%s\\nLEAK=%s\\nEND\\n' \\\n\
+           \"$1\" \"$ACTION\" \"$IFNAME\" \"$PON_MODE\" \"$OLT_EQUIPMENT_ID\" \"$AUTH_STATUS\" \"$leak\" \\\n\
+           >> \"$(dirname \"$0\")/hotplug.log\"\n"
+    );
+    fs::write(&hotplug_call, script).unwrap();
+    fs::set_permissions(&hotplug_call, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = FttrEventConfig {
+        state_path: &state_path,
+        hotplug_call: &hotplug_call,
+        hotplug_dir: &hotplug_dir,
+    };
+
+    let wait_runs = |want: usize| {
+        for _ in 0..150 {
+            let n = fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .matches("END\n")
+                .count();
+            if n >= want {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(20));
+        let content = fs::read_to_string(&log_path).unwrap_or_default();
+        assert_eq!(content.matches("END\n").count(), want, "log:\n{content}");
+        content
+    };
+
+    // Sanitizer unit checks
+    assert_eq!(sanitize_token("ZWRT-FTTR';rm -rf /;'$(x)", 20), "ZWRT-FTTRrm-rfx");
+    assert_eq!(
+        sanitize_token("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 20),
+        "ABCDEFGHIJKLMNOPQRST"
+    );
+    assert_eq!(sanitize_token("", 20), "");
+    assert_eq!(sanitize_token("a.b_c:d-e f\n", 3), "a.b");
+
+    // Duplicate a dummy fd onto 77 without CLOEXEC to verify grandchild closes inherited fds
+    extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+    let null_file = fs::File::open("/dev/null").unwrap();
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(unsafe { dup2(null_file.as_raw_fd(), 77) }, 77);
+
+    let mut st = FttrEventState::default();
+    let mut runs = 0usize;
+
+    // Start without state file -> None
+    assert_eq!(st.start_with_cfg("pon", "gpon", cfg), FttrEvent::None);
+    assert!(!state_path.exists());
+
+    // Not in service or empty/hostile OLT-G id -> None
+    assert_eq!(st.sync_with_cfg(false, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::None);
+    assert_eq!(st.sync_with_cfg(true, "", -1, "pon", "gpon", cfg), FttrEvent::None);
+    assert_eq!(st.sync_with_cfg(true, " '\"", -1, "pon", "gpon", cfg), FttrEvent::None);
+    assert!(!state_path.exists());
+
+    // Ready behind OLT with unreported auth (-1) -> AUTH_STATUS=1, mode 0644, no leaked fd 77
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", -1, "pon", "gpon", cfg), FttrEvent::Ready);
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_ready\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-FTTR\nAUTH_STATUS=1\n"
+    );
+    assert_eq!(fs::metadata(&state_path).unwrap().permissions().mode() & 0o777, 0o644);
+    runs += 1;
+    let log = wait_runs(runs);
+    let last = log.rsplit("RUN ").next().unwrap();
+    assert!(last.starts_with("zte-pon\nACTION=fttr_ready\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-FTTR\nAUTH_STATUS=1\n"));
+    assert!(last.contains("LEAK=no\n"), "fd 77 leaked into hotplug grandchild: {last}");
+
+    // Unchanged & -1 -> 1 (same auth_ok=true) emit nothing
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", -1, "pon", "gpon", cfg), FttrEvent::None);
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::None);
+    let _ = wait_runs(runs);
+
+    // Auth failure (2) -> AUTH_STATUS=0; 0 stays false; 1 recovers
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 2, "pon", "gpon", cfg), FttrEvent::Ready);
+    assert!(fs::read_to_string(&state_path).unwrap().contains("AUTH_STATUS=0\n"));
+    runs += 1;
+    let _ = wait_runs(runs);
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 0, "pon", "gpon", cfg), FttrEvent::None);
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::Ready);
+    runs += 1;
+    let _ = wait_runs(runs);
+
+    // Hostile tokens truncated and sanitized
+    assert_eq!(
+        st.sync_with_cfg(true, "C600';reboot;'ABCDEFGHIJKLMNOP", 1, "pon;x", "x\ny", cfg),
+        FttrEvent::Ready
+    );
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_ready\nIFNAME=ponx\nPON_MODE=xy\nOLT_EQUIPMENT_ID=C600rebootABCDEFGHIJ\nAUTH_STATUS=1\n"
+    );
+    runs += 1;
+    let _ = wait_runs(runs);
+
+    // Link lost names the old OLT with AUTH_STATUS=0 and defaults empty ifname/mode
+    assert_eq!(st.sync_with_cfg(false, "C600rebootABCDEFGHIJ", 1, "", "", cfg), FttrEvent::Down);
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_down\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=C600rebootABCDEFGHIJ\nAUTH_STATUS=0\n"
+    );
+    runs += 1;
+    let _ = wait_runs(runs);
+    assert_eq!(st.sync_with_cfg(false, "", -1, "pon", "gpon", cfg), FttrEvent::None);
+
+    // Stop emits down only after ready; MIB reset clears id while in service -> down
+    assert_eq!(st.stop_with_cfg("pon", "gpon", cfg), FttrEvent::None);
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::Ready);
+    assert_eq!(st.sync_with_cfg(true, "", -1, "pon", "gpon", cfg), FttrEvent::Down);
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::Ready);
+    assert_eq!(st.stop_with_cfg("pon", "gpon", cfg), FttrEvent::Down);
+    runs += 4;
+    let _ = wait_runs(runs);
+
+    // Crash restart with stale fttr_ready -> turns into fttr_down once
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::Ready);
+    runs += 1;
+    let _ = wait_runs(runs);
+    assert_eq!(st.start_with_cfg("pon", "gpon", cfg), FttrEvent::Down);
+    assert!(!st.ready && st.olt_id.is_empty());
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_down\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-FTTR\nAUTH_STATUS=0\n"
+    );
+    runs += 1;
+    let _ = wait_runs(runs);
+    assert_eq!(st.start_with_cfg("pon", "gpon", cfg), FttrEvent::None);
+    let _ = wait_runs(runs);
+
+    // Non-executable hotplug-call and missing hotplug.d dir still update state file without forking
+    fs::set_permissions(&hotplug_call, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(st.sync_with_cfg(true, "ZWRT-FTTR", 1, "pon", "gpon", cfg), FttrEvent::Ready);
+    let _ = wait_runs(runs);
+    fs::set_permissions(&hotplug_call, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::remove_dir(&hotplug_dir).unwrap();
+    assert_eq!(st.sync_with_cfg(false, "", -1, "pon", "gpon", cfg), FttrEvent::Down);
+    assert!(fs::read_to_string(&state_path).unwrap().contains("ACTION=fttr_down\n"));
+    let _ = wait_runs(runs);
+
+    // State-file write failure sets dirty flag and retries on next unchanged sync tick
+    let bad_state_dir = base.join("state_as_dir");
+    fs::create_dir(&bad_state_dir).unwrap();
+    let bad_cfg = FttrEventConfig {
+        state_path: &bad_state_dir,
+        hotplug_call: &hotplug_call,
+        hotplug_dir: &hotplug_dir,
+    };
+    assert_eq!(
+        st.sync_with_cfg(true, "ZWRT-RETRY", 1, "pon", "gpon", bad_cfg),
+        FttrEvent::Ready
+    );
+    assert!(st.state_file_dirty, "failed state write must set dirty flag");
+    assert_eq!(
+        st.sync_with_cfg(true, "ZWRT-RETRY", 1, "pon", "gpon", cfg),
+        FttrEvent::None
+    );
+    assert!(!st.state_file_dirty, "retry must clear dirty flag once written");
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_ready\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-RETRY\nAUTH_STATUS=1\n"
+    );
+
+    // Failed fttr_down write preserves old OLT ID until retry succeeds
+    assert_eq!(
+        st.sync_with_cfg(false, "", -1, "pon", "gpon", bad_cfg),
+        FttrEvent::Down
+    );
+    assert!(st.state_file_dirty);
+    assert_eq!(st.olt_id, "ZWRT-RETRY");
+    assert_eq!(
+        st.sync_with_cfg(false, "", -1, "pon", "gpon", cfg),
+        FttrEvent::None
+    );
+    assert!(!st.state_file_dirty);
+    assert!(st.olt_id.is_empty());
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "ACTION=fttr_down\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-RETRY\nAUTH_STATUS=0\n"
+    );
+
+    // Failed start_with_cfg fttr_down write marks dirty and preserves prev_olt_id for retry
+    fs::write(
+        &state_path,
+        "ACTION=fttr_ready\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-CRASH\nAUTH_STATUS=1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        st.start_with_cfg("pon", "gpon", FttrEventConfig {
+            state_path: &state_path,
+            hotplug_call: &hotplug_call,
+            hotplug_dir: &hotplug_dir,
+        }),
+        FttrEvent::Down
+    );
+    assert!(!st.state_file_dirty);
+    assert!(st.olt_id.is_empty());
+
+    let ro_dir = base.join("ro_dir");
+    fs::create_dir(&ro_dir).unwrap();
+    let ro_state = ro_dir.join("zte-pon-fttr.state");
+    fs::write(
+        &ro_state,
+        "ACTION=fttr_ready\nIFNAME=pon\nPON_MODE=gpon\nOLT_EQUIPMENT_ID=ZWRT-RO\nAUTH_STATUS=1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_cfg = FttrEventConfig {
+        state_path: &ro_state,
+        hotplug_call: &hotplug_call,
+        hotplug_dir: &hotplug_dir,
+    };
+    let start_ev = st.start_with_cfg("pon", "gpon", ro_cfg);
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(start_ev, FttrEvent::Down);
+    if st.state_file_dirty {
+        // Non-root skips write into 0555 dir -> dirty preserved and retried
+        assert_eq!(st.olt_id, "ZWRT-RO");
+        assert_eq!(st.sync_with_cfg(false, "", -1, "pon", "gpon", ro_cfg), FttrEvent::None);
+        assert!(!st.state_file_dirty);
+        assert!(st.olt_id.is_empty());
+        assert!(fs::read_to_string(&ro_state).unwrap().contains("ACTION=fttr_down\n"));
+        assert!(fs::read_to_string(&ro_state).unwrap().contains("OLT_EQUIPMENT_ID=ZWRT-RO\n"));
+    }
+
+    // Verify fd close limit does not truncate at 1024
+    crate::fttr_event::test_check_max_close_fd();
+
+    unsafe {
+        let _ = close(77);
+    }
+    let _ = fs::remove_dir_all(&base);
+}

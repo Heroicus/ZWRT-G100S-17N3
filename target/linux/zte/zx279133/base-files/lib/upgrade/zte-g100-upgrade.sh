@@ -94,7 +94,7 @@ EOF
 }
 
 g100_preflight() {
-	local cmd backup_size=0 free leb vol count root name part bad
+	local cmd backup_size=0 free leb vol count root name bad kerase kwrite uerase uwrite max_bad
 	# Never delete the current root or a still-mounted data volume.
 	awk '
 		$2 == "/" && $3 ~ /^(rootfs|tmpfs|ramfs)$/ { in_ram=1 }
@@ -110,12 +110,17 @@ g100_preflight() {
 	# N6 boots a fixed 15 MiB NAND read: all of it must fit, not just the
 	# payload. Check before removing either live UBI volume.
 	if [ "$board" = zte,g100p-17n6 ]; then
-		for part in "$kmtd" "$umtd"; do
-			[ "$(cat "/sys/class/mtd/mtd$part/erasesize")" = 262144 ] &&
-				[ "$(cat "/sys/class/mtd/mtd$part/writesize")" = 4096 ] || return 1
-		done
+		kerase="$(cat "/sys/class/mtd/mtd$kmtd/erasesize")" &&
+			kwrite="$(cat "/sys/class/mtd/mtd$kmtd/writesize")" &&
+			uerase="$(cat "/sys/class/mtd/mtd$umtd/erasesize")" &&
+			uwrite="$(cat "/sys/class/mtd/mtd$umtd/writesize")" || return 1
+		[ "$kerase" = "$uerase" ] && [ "$kwrite" = "$uwrite" ] || return 1
+		case "$kerase" in 131072|262144|524288) ;; *) return 1 ;; esac
+		case "$kwrite" in 2048|4096) ;; *) return 1 ;; esac
 		bad="$(cat "/sys/class/mtd/mtd$kmtd/bad_blocks")" || return 1
-		case "$bad" in 0|1|2|3|4) ;; *) return 1 ;; esac
+		case "$bad" in ''|*[!0-9]*) return 1 ;; esac
+		max_bad=$(( (16777216 - 15728640) / kerase ))
+		[ "$bad" -le "$max_bad" ] || return 1
 	fi
 	if [ -n "$UPGRADE_BACKUP" ]; then
 		[ "$UPGRADE_BACKUP" = /tmp/sysupgrade.tgz ] && [ -s "$UPGRADE_BACKUP" ] &&

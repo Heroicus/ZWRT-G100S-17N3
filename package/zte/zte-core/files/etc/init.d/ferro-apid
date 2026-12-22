@@ -36,6 +36,19 @@ start_service() {
 			;;
 	esac
 
+	# Auto-enable NPU untagged optical L2 bridge offload (D-13u) when bare `pon` is bridged
+	# (unless explicitly disabled via `uci set network.wan_bridge.l2br_untagged=0`).
+	local l2br_ut
+	l2br_ut="$(uci -q get network.wan_bridge.l2br_untagged 2>/dev/null || true)"
+	if [ "$l2br_ut" != "0" ]; then
+		if [ "$l2br_ut" = "1" ] || uci -q show network 2>/dev/null | grep -Eq "^network\.[^.]+\.ports=.*(^|[[:space:]'])pon([[:space:]']|$)"; then
+			[ -w /sys/module/npu_pon/parameters/l2br_epon_untagged ] && \
+				printf 'Y\n' > /sys/module/npu_pon/parameters/l2br_epon_untagged 2>/dev/null || true
+			[ -w /sys/module/npu_pon/parameters/l2br_gpon_untagged ] && \
+				printf 'Y\n' > /sys/module/npu_pon/parameters/l2br_gpon_untagged 2>/dev/null || true
+		fi
+	fi
+
 	local redirect_https
 	redirect_https="$(uci -q get uhttpd.main.redirect_https 2>/dev/null || echo 0)"
 

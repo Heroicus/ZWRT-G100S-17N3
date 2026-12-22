@@ -49,7 +49,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
  #include <linux/interrupt.h>
  #include <linux/mdio.h>
  #include <linux/netdevice.h>
-@@ -1588,8 +1589,11 @@
+@@ -1601,8 +1602,11 @@
  	spinlock_t wifi_reorder_lock;
  	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	DECLARE_BITMAP(wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);

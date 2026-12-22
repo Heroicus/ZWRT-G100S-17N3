@@ -2244,6 +2244,47 @@ mod tests {
     }
 
     #[test]
+    fn single_dot_43_rom_matches_three_part_wire_semver_on_check_and_boot_confirm() {
+        let fx = TestFixture::new("v43-wire", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "4.3");
+        let root = Some(fx.root.as_path());
+        let ops = MockOtaOps::new(601);
+        let plan = sample_manifest("4.3.0", "zte,g100s-17n3", "2.0", 512, &"a".repeat(64),
+                                   "https://example.org/fw.bin")
+            .replace("\"release_sequence\": 202", "\"release_sequence\": 430");
+        let mut signed = OtaManifest::parse(&plan, false).unwrap().stable.unwrap();
+        for etc in ["rom/etc", "etc"] {
+            fs::write(fx.root.join(etc).join("zwrt_version"), "4.3\n").unwrap();
+            fs::write(fx.root.join(etc).join("zwrt_build"), &signed.build_id).unwrap();
+            fs::write(fx.root.join(etc).join("zwrt_sequence"), "430\n").unwrap();
+        }
+        // Same-sequence re-check against 3-part manifest "4.3.0" succeeds for ROM "4.3".
+        transaction::check_release(root, &signed, 601).unwrap();
+        // Divergent version at the same sequence must still fail.
+        signed.version = "4.3.1".to_string();
+        assert!(transaction::check_release(root, &signed, 601).is_err());
+        signed.version = "4.3.0".to_string();
+
+        // Simulate upgrade from v4.2.2 -> v4.3 where receipt stores wire version "4.3.0"
+        // while the booted ROM reports single-dot "4.3".
+        let (id, _) = transaction::handoff(root, &signed, &"a".repeat(64), true).unwrap();
+        let handoff = fx.root.join("tmp/zte-ota/handoff.json");
+        let raw = fs::read_to_string(&handoff).unwrap();
+        fs::remove_file(handoff).unwrap();
+        fs::create_dir_all(fx.root.join("overlay/.zwrt")).unwrap();
+        let receipt = fx.root.join("overlay/.zwrt/upgrade-receipt.json");
+        fs::write(&receipt, format!("{},\"backup_verified\":true}}", raw.trim_end_matches('}'))).unwrap();
+        fs::write(fx.root.join("proc/mounts"), "overlay / overlay rw 0 0\nubi0:rootfs_data /overlay ubifs rw 0 0\n").unwrap();
+        fs::write(fx.root.join("tmp/zwrt-config-restored"), "ok").unwrap();
+        fs::write(fx.root.join("proc/sys/kernel/random/boot_id"), "cccccccc-cccc-cccc-cccc-cccccccccccc").unwrap();
+
+        transaction::boot_confirm(root, &ops).unwrap();
+        let state = OtaState::load(root);
+        assert_eq!(state.phase, Phase::Confirmed);
+        assert_eq!(state.transaction_id, Some(id));
+        assert!(!receipt.exists());
+    }
+
+    #[test]
     fn passive_check_respects_disabled_config_while_force_overrides() {
         let fx = TestFixture::new("disabled-check", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
         let root = Some(fx.root.as_path());

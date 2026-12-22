@@ -17,11 +17,29 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 ---
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -514,12 +514,13 @@
+@@ -308,6 +308,8 @@
+ 	bool sqm_hw_probe;
+ 	bool sqm_web_probe;
+ 	bool sqm_ack_demote;
++	u8 sqm_hw_demoted;
++	unsigned long sqm_demote_ts;
+ #endif
+ };
+ 
+@@ -513,13 +515,21 @@
+ 
  int nf_flow_table_offload_init(void);
  void nf_flow_table_offload_exit(void);
- 
+-
 -static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
++#ifdef CONFIG_NF_FLOW_TABLE_SQM
++unsigned int nf_flow_quic_extract_sni(const struct sk_buff *skb,
++				      unsigned int payload_off,
++				      unsigned int avail,
++				      char *host_out, unsigned int host_sz);
++bool nf_flow_sqm_hw_poll_fast(const struct flow_offload *flow);
++#endif
++
 +static inline __be16 __nf_flow_pppoe_proto_off(const struct sk_buff *skb,
 +					       u32 offset)
  {
@@ -34,7 +52,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	switch (proto) {
  	case htons(PPP_IP):
  		return htons(ETH_P_IP);
-@@ -530,14 +531,25 @@
+@@ -530,14 +540,25 @@
  	return 0;
  }
  
@@ -638,3 +656,12 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				strscpy(failure.reason,
  					extack._msg ?: nf_flow_hw_error_message(err),
  					sizeof(failure.reason));
+@@ -1908,6 +1924,8 @@
+ #ifdef CONFIG_NF_FLOW_TABLE_SQM
+ 		if (READ_ONCE(flow->sqm_hw_probe))
+ 			interval = min_t(u64, interval, HZ);
++		else if (nf_flow_sqm_hw_poll_fast(flow))
++			interval = min_t(u64, interval, 3ULL * HZ);
+ #endif
+ 		if (!next) {
+ 			/* Fresh rules already have an installation timestamp. Avoid

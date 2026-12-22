@@ -9,6 +9,10 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::raw::c_void;
 use std::str::FromStr;
 
+use zte_sqm_engine::qos_v6::{
+    decode_sched_v6_ext, decode_shaper_ecn_mark, ZTE_NPU_QOS_QUEUE_PORT,
+    ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{cstr_from_buf, IPPROTO_TCP, IPPROTO_UDP};
 use zte_sys::uapi_npu::{
@@ -43,7 +47,10 @@ use crate::parse::{
     parse_weights_str, valid_ifname, ArpEntry, LeaseEntry, RuleHit, AF_INET6_U8, COUNTER_KEYS,
     DEFAULT_WEIGHTS,
 };
-use crate::policy::{collect_uci_app_limits, collect_uci_mac_policies_all_with_leases};
+use crate::policy::{
+    collect_uci_app_limits, collect_uci_mac_policies_all_with_leases, is_smart_profile,
+    resolve_strict_mask_uci,
+};
 use crate::topology::collect_wan_phys_ports;
 use crate::uci::UciDoc;
 
@@ -625,6 +632,117 @@ pub fn status_json_linux() -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod pass3_json_views_tests {
+    use super::*;
+    use crate::io_adapter::LocalTime;
+    use std::ffi::c_ulong;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct StubIo {
+        root: String,
+        qst: Option<zte_npu_qos_status>,
+    }
+
+    impl CtlIo for StubIo {
+        fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+            if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                if let Some(qst) = self.qst {
+                    unsafe { *(arg as *mut zte_npu_qos_status) = qst };
+                    return Ok(());
+                }
+            }
+            Err(zte_sys::libc_ffi::ENOENT)
+        }
+        fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+            Ok(())
+        }
+        fn exec_capture(&self, _argv: &[&str]) -> Result<String, i32> {
+            Ok(String::new())
+        }
+        fn exec_capture_env(&self, _argv: &[&str], _k: &str, _v: &str) -> Result<String, i32> {
+            Ok(String::new())
+        }
+        fn path_executable(&self, _abs_path: &str) -> bool {
+            false
+        }
+        fn root_prefix(&self) -> Option<&str> {
+            Some(&self.root)
+        }
+        fn now_epoch(&self) -> i64 {
+            0
+        }
+        fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+            None
+        }
+        fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+            (0, LocalTime::default())
+        }
+        fn mono_ns(&self) -> u64 {
+            0
+        }
+        fn clock_synced(&self) -> bool {
+            false
+        }
+        fn write_stdout(&self, _s: &str) {}
+        fn write_stderr(&self, _s: &str) {}
+    }
+
+    #[test]
+    fn status_json_balanced_mode_reports_zero_strict_mask() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_pass3_jv_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'balanced'\n\toption strict_q0 '1'\n\toption strict_mask '3'\n",
+        )
+        .unwrap();
+        let io = StubIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: None,
+        };
+        let out = build_status_json(&io);
+        assert!(out.contains(r#""profile":"balanced""#), "{out}");
+        assert!(out.contains(r#""strict_mask":0"#), "{out}");
+        assert!(out.contains(r#""strict_q0":false"#), "{out}");
+
+        // Live hardware strict_mask=3 must NOT override balanced effective policy.
+        let mut qst = zte_npu_qos_status::default();
+        qst.sched_count = 1;
+        zte_sys::libc_ffi::copy_str_to_buf(&mut qst.scheds[0].ifname, "pon");
+        qst.scheds[0].strict_queue = 0xff;
+        qst.scheds[0].reserved =
+            zte_sqm_engine::qos_v6::encode_sched_v6_reserved(0x03, false, 0);
+        let io_hw = StubIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Some(qst),
+        };
+        let out_hw = build_status_json(&io_hw);
+        assert!(out_hw.contains(r#""profile":"balanced""#), "{out_hw}");
+        assert!(out_hw.contains(r#""strict_mask":0"#), "{out_hw}");
+        assert!(out_hw.contains(r#""strict_q0":false"#), "{out_hw}");
+        assert!(out_hw.contains(r#""hw_strict_mask":3"#), "{out_hw}");
+
+        // Legacy hardware strict_queue=0 must also keep balanced config.strict_mask=0.
+        qst.scheds[0].strict_queue = 0;
+        qst.scheds[0].reserved = 0;
+        let io_legacy = StubIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Some(qst),
+        };
+        let out_legacy = build_status_json(&io_legacy);
+        assert!(out_legacy.contains(r#""strict_mask":0"#), "{out_legacy}");
+        assert!(out_legacy.contains(r#""strict_q0":false"#), "{out_legacy}");
+        assert!(out_legacy.contains(r#""hw_strict_mask":1"#), "{out_legacy}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// Non-Linux stub (macOS/host tests without live ZX279133 ioctl device return `None`).
 #[cfg(not(target_os = "linux"))]
 pub fn status_json_linux() -> Option<String> {
@@ -638,9 +756,70 @@ pub fn cmd_status_json(io: &dyn CtlIo) -> i32 {
     0
 }
 
+struct ProcSqmV6Ext {
+    ok: bool,
+    quic_sni: u64,
+    pcq_kbps: [u64; 4],
+}
+
+/// Read v6.1 extended counters (`dpi_quic_sni` + PCQ CIR/PIR) from `/proc/net/nf_sqm_learn`.
+fn read_proc_sqm_v6_ext(io: &dyn CtlIo) -> ProcSqmV6Ext {
+    let mut out = ProcSqmV6Ext {
+        ok: false,
+        quic_sni: 0,
+        pcq_kbps: [0u64; 4],
+    };
+    let Ok(text) = fs::read_to_string(io.resolve_path("/proc/net/nf_sqm_learn")) else {
+        return out;
+    };
+    let mut seen = 0u8;
+    for line in text.lines().take(4) {
+        for tok in line.split_ascii_whitespace() {
+            let Some((k, v)) = tok.split_once('=') else {
+                continue;
+            };
+            match k {
+                "dpi_quic_sni" => {
+                    if let Ok(n) = v.parse() {
+                        out.quic_sni = n;
+                        seen |= 1 << 0;
+                    }
+                }
+                "pcq_up_cir_kbps" => {
+                    if let Ok(n) = v.parse() {
+                        out.pcq_kbps[0] = n;
+                        seen |= 1 << 1;
+                    }
+                }
+                "pcq_up_pir_kbps" => {
+                    if let Ok(n) = v.parse() {
+                        out.pcq_kbps[1] = n;
+                        seen |= 1 << 2;
+                    }
+                }
+                "pcq_down_cir_kbps" => {
+                    if let Ok(n) = v.parse() {
+                        out.pcq_kbps[2] = n;
+                        seen |= 1 << 3;
+                    }
+                }
+                "pcq_down_pir_kbps" => {
+                    if let Ok(n) = v.parse() {
+                        out.pcq_kbps[3] = n;
+                        seen |= 1 << 4;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.ok = seen == 0x1f;
+    out
+}
+
 fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     const WL_CAP: usize = 128;
-    const FCAP_CAP: usize = 256;
+    const FCAP_CAP: usize = 512;
     const CLI_CAP: usize = 128;
     const PORT_CAP: usize = 256;
 
@@ -691,13 +870,40 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
 
     let app_cat = load_oaf_catalog_tmpfs(io);
 
+    let v6_ext = read_proc_sqm_v6_ext(io);
+    let quic_sni_cnt = v6_ext.quic_sni;
+    let pcq_kbps = v6_ext.pcq_kbps;
     let mut weights = DEFAULT_WEIGHTS;
+    let mut cfg_profile = "smart".to_string();
+    let mut is_smart = true;
     let mut strict_q0 = false;
+    let mut strict_mask = 0u8;
+    let mut hw_strict_mask: Option<u8> = None;
+    let mut hw_secsch_en = false;
+    let mut hw_secsch_sp = 0u16;
+    let mut dl_pipe_mode = "plcr";
+    let mut ecn_ce_mark = true;
+    let mut ecn_cir_pct = 85u32;
+    let mut pon_secsch_en = false;
     if let Ok(uci_doc) = UciDoc::load(io, SQM_UCI_PATH) {
         if let Some(wan_sec) = uci_doc.find_named(Some("wan"), Some("wan")) {
             let (w, _) = parse_weights_str(wan_sec.get_opt("wan_weights"));
             weights = w;
-            strict_q0 = wan_sec.get_bool("strict_q0", false);
+            let p_raw = wan_sec.get("profile", "smart").trim();
+            cfg_profile = if p_raw.is_empty() {
+                "smart".to_string()
+            } else {
+                p_raw.to_ascii_lowercase()
+            };
+            is_smart = is_smart_profile(Some(wan_sec));
+            strict_mask = resolve_strict_mask_uci(Some(wan_sec), is_smart);
+            strict_q0 = (strict_mask & 1) != 0;
+            ecn_ce_mark = wan_sec.get_bool("ecn_ce_mark", true);
+            ecn_cir_pct = wan_sec.get_u32("ecn_cir_pct", 85).clamp(50, 100);
+            pon_secsch_en = wan_sec.get_bool("pon_secsch_enable", false);
+            if wan_sec.get("dl_pipe_mode", "plcr") == "ssch" {
+                dl_pipe_mode = "ssch";
+            }
         }
     }
 
@@ -710,7 +916,7 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
         let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
         for sh in &qst.shapers[..scnt] {
             let ifn = cstr_from_buf(&sh.ifname);
-            if sh.queue >= 8 && !ifn.starts_with("lan") && !ifn.is_empty() {
+            if sh.queue == ZTE_NPU_QOS_QUEUE_PORT && !ifn.starts_with("lan") && !ifn.is_empty() {
                 wan_phys = ifn.to_string();
                 break;
             }
@@ -746,7 +952,24 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
                 weights[q] = sc.weights[q];
             }
         }
-        strict_q0 = sc.strict_queue == 0;
+        let ext = decode_sched_v6_ext(sc);
+        let raw_hw_mask = if ext.strict_mask != 0 {
+            ext.strict_mask
+        } else if sc.strict_queue == 0 {
+            1
+        } else {
+            0
+        };
+        hw_strict_mask = Some(raw_hw_mask);
+        if is_smart {
+            strict_mask = raw_hw_mask;
+            strict_q0 = (strict_mask & 1) != 0;
+        } else {
+            strict_mask = 0;
+            strict_q0 = false;
+        }
+        hw_secsch_en = ext.secsch_en;
+        hw_secsch_sp = ext.secsch_sp_mask;
     }
 
     let custom_lines = fs::read_to_string(io.resolve_path(ZTE_CUSTOM_OAF_DEFAULT_PATH))
@@ -775,6 +998,7 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     jw.kv_bool("available", avail);
     jw.kv_bool("qos_available", qos_ok);
     jw.kv_bool("classifier_available", snap_ok);
+    jw.kv_bool("sqm_learn_proc_ok", v6_ext.ok);
     jw.kv_str(
         "experimental_sqm",
         if qos_ok && (qst.flags & ZTE_NPU_QOS_F_SQM_ENABLED) != 0 {
@@ -833,13 +1057,29 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     jw.kv_u64("cap_buckets_max", cap_max as u64);
     jw.kv_u64("seddr_mb", if snap.seddr_mb != 0 { snap.seddr_mb } else { qst.seddr_mb } as u64);
     jw.kv_u64("port_hw_hits", snap.port_hw_hits);
+    jw.kv_str("profile", &cfg_profile);
     jw.kv_bool("strict_q0", strict_q0);
+    jw.kv_u64("strict_mask", strict_mask as u64);
+    if let Some(hm) = hw_strict_mask {
+        jw.kv_u64("hw_strict_mask", hm as u64);
+    }
+    jw.kv_str("dl_pipe_mode", dl_pipe_mode);
+    jw.kv_bool("ecn_ce_mark", ecn_ce_mark);
+    jw.kv_u64("ecn_cir_pct", ecn_cir_pct as u64);
+    jw.kv_bool("pon_secsch_enable", pon_secsch_en);
+    jw.kv_bool("hw_secsch_active", hw_secsch_en);
+    jw.kv_u64("hw_secsch_sp_mask", hw_secsch_sp as u64);
+    jw.kv_u64("pcq_up_cir_kbps", pcq_kbps[0]);
+    jw.kv_u64("pcq_up_pir_kbps", pcq_kbps[1]);
+    jw.kv_u64("pcq_down_cir_kbps", pcq_kbps[2]);
+    jw.kv_u64("pcq_down_pir_kbps", pcq_kbps[3]);
     jw.end_obj();
 
     jw.key_obj("counters");
     for (i, &k) in COUNTER_KEYS.iter().enumerate() {
         jw.kv_u64(k, snap.counters[i]);
     }
+    jw.kv_u64("dpi_quic_sni", quic_sni_cnt);
     jw.end_obj();
 
     jw.key_obj("autorate");
@@ -876,11 +1116,14 @@ fn build_status_json_inner(io: &dyn CtlIo, include_nft_rules: bool) -> String {
     for sh in &qst.shapers[..scnt] {
         jw.begin_obj();
         jw.kv_str("iface", cstr_from_buf(&sh.ifname));
-        if sh.queue >= 8 {
+        if sh.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE {
+            jw.kv_str("queue", "wan_dl_pipe");
+        } else if sh.queue >= 8 {
             jw.kv_str("queue", "port");
         } else {
             jw.kv_u64("queue", sh.queue as u64);
         }
+        jw.kv_bool("ecn_mark", decode_shaper_ecn_mark(sh));
         jw.kv_bool("applied", sh.applied != 0);
         jw.kv_bool("uncertain", sh.uncertain != 0);
         jw.kv_u64("rate_kbps", sh.rate_kbps as u64);
@@ -1041,10 +1284,10 @@ pub fn cmd_mac_snap_json(io: &dyn CtlIo, args: &[String]) -> i32 {
     let mut rules = vec_zeroed::<zte_npu_sqm_mac_rule_rec>(ZTE_NPU_SQM_MAX_MPOL_BATCH);
     let mut audits = vec_zeroed::<zte_npu_sqm_audit_rec>(ZTE_NPU_SQM_MAX_AUDIT_BATCH);
     let mut fsnap = box_zeroed::<zte_npu_sqm_snap_req>();
-    let mut fcaps = vec_zeroed::<zte_npu_sqm_flow_cap_entry>(256);
+    let mut fcaps = vec_zeroed::<zte_npu_sqm_flow_cap_entry>(512);
 
     fsnap.version = ZTE_NPU_CTL_VERSION;
-    fsnap.max_flow_caps = 256;
+    fsnap.max_flow_caps = 512;
     fsnap.flow_caps_ptr = fcaps.as_mut_ptr() as u64;
     let _ = io.ctl_call(
         ZTE_NPU_CTL_IOC_SQM_SNAP,
@@ -1279,7 +1522,7 @@ pub fn cmd_mac_snap_json(io: &dyn CtlIo, args: &[String]) -> i32 {
     }
     jw.end_arr();
 
-    let out_fc = (fsnap.out_flow_caps as usize).min(256);
+    let out_fc = (fsnap.out_flow_caps as usize).min(512);
     jw.key("app_limits");
     append_app_limits_json(&mut jw, io, &app_cat, doc.as_ref(), &fcaps[..out_fc]);
 
@@ -1377,7 +1620,7 @@ fn parse_ip_bytes(is_v6: bool, s: &str) -> [u8; 16] {
 }
 
 pub fn cmd_connections_json(io: &dyn CtlIo) -> i32 {
-    const FCAP_CAP: usize = 256;
+    const FCAP_CAP: usize = 512;
     let mut frec = vec_zeroed::<zte_npu_flow_record>(ZTE_NPU_CTL_MAX_FLOWS_BATCH);
     let mut snap = box_zeroed::<zte_npu_sqm_snap_req>();
     let mut fcaps = vec_zeroed::<zte_npu_sqm_flow_cap_entry>(FCAP_CAP);

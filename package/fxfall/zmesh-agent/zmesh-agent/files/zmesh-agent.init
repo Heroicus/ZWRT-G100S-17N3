@@ -31,20 +31,28 @@ start_service() {
 	# Crash-safe recovery if power was cut mid-adoption before 2PC confirm
 	recover_pending_net_adopt
 
-	# On-demand activation (FerroOS): stay stopped (0 RAM) when zmesh is disabled;
-	# start when adopted as FTTR slave (fttr_slave='1', preserving 4239dd45a0),
-	# or explicitly enabled as agent (or agent_enabled='1'),
-	# and yield whenever prplmesh is active or agent_disabled='1'.
-	local enabled role fttr_slave agent_enabled agent_disabled bridge backend fttr_opt udp_port
+	# On-demand activation aligned with zmesh_fttr_adopt.c:
+	# - yield whenever prplmesh is active or agent_disabled/user_disabled='1';
+	# - keep role=controller + enabled='0' stopped (0 RAM);
+	# - allow unadopted role=agent (onboard_state != 'adopted', user_disabled != '1')
+	#   to keep waiting for its controller when enabled='0', as well as adopted
+	#   FTTR slaves (fttr_slave='1'), agent_enabled='1', or enabled='1'+role='agent'.
+	local enabled role fttr_slave agent_enabled agent_disabled user_disabled onboard_state bridge backend fttr_opt udp_port
 	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
 	agent_disabled=$(uci -q get zmesh.global.agent_disabled 2>/dev/null)
 	[ -n "$agent_disabled" ] || agent_disabled=$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null)
 	[ "$agent_disabled" = "1" ] && return 0
+	user_disabled=$(uci -q get zmesh.global.user_disabled 2>/dev/null)
+	[ -n "$user_disabled" ] || user_disabled=$(uci -q get zte_mesh.global.user_disabled 2>/dev/null)
+	[ "$user_disabled" = "1" ] && return 0
 	enabled=$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)
 	role=$(uci -q get zmesh.global.role 2>/dev/null || echo controller)
 	fttr_slave=$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)
 	agent_enabled=$(uci -q get zmesh.global.agent_enabled 2>/dev/null || echo 0)
-	[ "$fttr_slave" = "1" ] || [ "$agent_enabled" = "1" ] || { [ "$enabled" = "1" ] && [ "$role" = "agent" ]; } || return 0
+	onboard_state=$(uci -q get zmesh.global.onboard_state 2>/dev/null)
+	[ "$fttr_slave" = "1" ] || [ "$agent_enabled" = "1" ] || \
+		{ [ "$enabled" = "1" ] && [ "$role" = "agent" ]; } || \
+		{ [ "$role" = "agent" ] && [ "$onboard_state" != "adopted" ]; } || return 0
 
 	bridge=$(uci -q get zmesh.global.bridge 2>/dev/null)
 	[ -n "$bridge" ] || bridge="br-lan"

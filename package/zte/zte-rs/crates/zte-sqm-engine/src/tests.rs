@@ -221,6 +221,7 @@ fn test_oaf_dict_normalization_edge_cases() {
 struct MockQosActuator {
     ready: bool,
     shapers: Vec<(String, u8, u32)>,
+    dl_pipes: Vec<(u32, u32, bool)>,
     sqm_cmds: Vec<String>,
 }
 
@@ -231,6 +232,11 @@ impl QosActuator for MockQosActuator {
 
     fn set_shaper(&mut self, ifname: &str, queue: u8, rate_kbps: u32) -> bool {
         self.shapers.push((ifname.to_string(), queue, rate_kbps));
+        true
+    }
+
+    fn set_dl_pipe(&mut self, rate_kbps: u32, cir_kbps: u32, ecn_mark: bool) -> bool {
+        self.dl_pipes.push((rate_kbps, cir_kbps, ecn_mark));
         true
     }
 
@@ -1632,4 +1638,167 @@ fn invalid_crc_rejected_before_even_selecting_an_i2c_page() {
         assert!(program_gn28l96_bin(&mut chip, &vec![0; len], 0, true).is_err());
         assert!(chip.write_log.is_empty());
     }
+}
+
+#[test]
+fn test_qos_v6_abi_roundtrip_and_dl_pipe_cir() {
+    use crate::qos_v6::*;
+    use zte_sys::uapi_npu::{zte_npu_qos_op_req, zte_npu_qos_sched_entry, zte_npu_qos_shaper_entry};
+
+    assert_eq!(std::mem::size_of::<ZteNpuQosOpReqV6>(), 80);
+    assert_eq!(
+        std::mem::size_of::<ZteNpuQosOpReqV6>(),
+        std::mem::size_of::<zte_npu_qos_op_req>()
+    );
+    assert_eq!(ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET, 6);
+    assert_eq!(ZTE_NPU_QOS_OP_SECSCH_SET, 7);
+    assert_eq!(ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE, 9);
+
+    let req = ZteNpuQosOpReqV6 {
+        version: 2,
+        op: ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET,
+        ifname: [0; 16],
+        queue: ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+        strict_queue: 0xff,
+        strict_mask: 0x05,
+        pipe_flags: ZTE_NPU_QOS_PIPE_F_ECN_MARK | ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
+        rate_kbps: 500_000,
+        cap_raw: 0x1234_5678,
+        flags_mask: 0x3f,
+        flags_val: 0x23,
+        cir_kbps: 425_000,
+        weights: [1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    assert_eq!(ZteNpuQosOpReqV6::from_base(req.into_base()), req);
+
+    let mut sh = zte_npu_qos_shaper_entry::default();
+    assert!(!decode_shaper_ecn_mark(&sh));
+    sh.reserved[0] = 1;
+    assert!(decode_shaper_ecn_mark(&sh));
+
+    let mut sc = zte_npu_qos_sched_entry::default();
+    sc.reserved = encode_sched_v6_reserved(0x03, true, 0x0007);
+    let ext = decode_sched_v6_ext(&sc);
+    assert_eq!(ext.strict_mask, 0x03);
+    assert!(ext.secsch_en);
+    assert_eq!(ext.secsch_sp_mask, 0x0007);
+
+    assert_eq!(calc_dl_pipe_cir_kbps(0, true, 85), 0);
+    assert_eq!(calc_dl_pipe_cir_kbps(500_000, true, 85), 425_000);
+    assert_eq!(calc_dl_pipe_cir_kbps(500_000, false, 85), 500_000);
+    assert_eq!(calc_dl_pipe_cir_kbps(500_000, true, 10), 250_000); // clamped to 50%
+    assert_eq!(calc_dl_pipe_cir_kbps(500_000, true, 120), 500_000); // clamped to 100%
+    assert_eq!(calc_dl_pipe_cir_kbps(80, true, 50), 64); // 64 kbps floor
+    assert_eq!(calc_dl_pipe_cir_kbps(40, true, 50), 40); // capped at target when target < 64
+}
+
+#[test]
+fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
+    let uci = UciPackage::parse(
+        "config wan 'wan'\n\
+         \toption wan_ifname 'pon'\n\
+         \toption lan_ifname 'lan1'\n\
+         \toption upload '100000'\n\
+         \toption download '500000'\n\
+         \toption dl_pipe_mode 'plcr'\n\
+         \toption ecn_ce_mark '1'\n\
+         \toption ecn_cir_pct '40'\n",
+    );
+    let cfg = AutorateConfig::from_uci(&uci).unwrap();
+    assert!(cfg.dl_use_plcr);
+    assert!(cfg.ecn_ce_mark);
+    assert_eq!(cfg.ecn_cir_pct, 50); // clamped 50..=100
+    assert_eq!(cfg.q0_pct, 25); // default matches policy.rs
+
+    let uci_q0 = UciPackage::parse(
+        "config wan 'wan'\n\
+         \toption upload '100000'\n\
+         \toption download '500000'\n\
+         \toption q0_cap_percent '30'\n\
+         \toption wan_q_caps_pct '42 50 0 0 0 0 80 60'\n",
+    );
+    assert_eq!(AutorateConfig::from_uci(&uci_q0).unwrap().q0_pct, 42);
+
+    let uci_q0_zero = UciPackage::parse(
+        "config wan 'wan'\n\
+         \toption upload '100000'\n\
+         \toption download '500000'\n\
+         \toption q0_cap_percent '25'\n\
+         \toption wan_q_caps_pct '0, 40'\n",
+    );
+    assert_eq!(AutorateConfig::from_uci(&uci_q0_zero).unwrap().q0_pct, 0);
+
+    let uci_q0_bad = UciPackage::parse(
+        "config wan 'wan'\n\
+         \toption upload '100000'\n\
+         \toption download '500000'\n\
+         \toption q0_cap_percent '30'\n\
+         \toption wan_q_caps_pct '150 40'\n",
+    );
+    assert_eq!(AutorateConfig::from_uci(&uci_q0_bad).unwrap().q0_pct, 30);
+
+    let uci_ssch = UciPackage::parse(
+        "config wan 'wan'\n\
+         \toption upload '100000'\n\
+         \toption download '500000'\n\
+         \toption dl_pipe_mode 'ssch'\n\
+         \toption ecn_ce_mark '0'\n\
+         \toption ecn_cir_pct '110'\n",
+    );
+    let cfg_ssch = AutorateConfig::from_uci(&uci_ssch).unwrap();
+    assert!(!cfg_ssch.dl_use_plcr);
+    assert!(!cfg_ssch.ecn_ce_mark);
+    assert_eq!(cfg_ssch.ecn_cir_pct, 100);
+
+    let mut act = MockQosActuator {
+        ready: true,
+        ..MockQosActuator::default()
+    };
+    // Hysteresis suppresses tiny change
+    assert_eq!(
+        write_npu_dl_pipe_rate(&mut act, 500_500, 500_000, 500_000, 200_000, 550_000, true, 85),
+        0
+    );
+    assert!(act.dl_pipes.is_empty());
+    // Oversized target clamps to 10 Gbps and computes 85% CIR
+    assert_eq!(
+        write_npu_dl_pipe_rate(&mut act, 12_000_000, 500_000, 500_000, 200_000, 10_000_000, true, 85),
+        1
+    );
+    assert_eq!(act.dl_pipes[0], (10_000_000, 8_500_000, true));
+
+    // Loaded congestion cut + idle recovery route DL adjustments to PLCR 4095, NOT LAN shapers
+    let cfg_plcr = AutorateConfig::build(
+        "pon",
+        "lan1",
+        100_000,
+        500_000,
+        "223.5.5.5",
+        5,
+        12,
+        35,
+        105,
+        0,
+        65,
+        85,
+        0,
+    )
+    .with_dl_pipe(true, true, 80);
+    let mut ctrl = AutorateController::new(&cfg_plcr, None, 1_000_000_000, 0, 0);
+    ctrl.update_idle_baseline(0, 10_000, cfg_plcr.dec_ms);
+    act.dl_pipes.clear();
+    act.shapers.clear();
+    let _ = ctrl.step_loaded(
+        &cfg_plcr, &mut act, &["pon"], &["lan1"], 10_000_000_000, 0, 85, 10, 85, 0, 0, 40_000, true,
+    );
+    let (z, _, _) = ctrl.step_loaded(
+        &cfg_plcr, &mut act, &["pon"], &["lan1"], 11_000_000_000, 0, 85, 10, 85, 0, 0, 40_000, true,
+    );
+    assert_eq!(z, "alarm_dl");
+    assert_eq!(ctrl.cur_down, 425_000);
+    assert!(act.shapers.is_empty(), "PLCR mode must not program legacy LAN SSCH shapers");
+    assert_eq!(act.dl_pipes, vec![(425_000, 340_000, true)]);
+
+    ctrl.idle_recover_step(&cfg_plcr, &mut act, &["pon"], &[]);
+    assert!(ctrl.cur_down > 425_000 && act.dl_pipes.len() == 2);
 }

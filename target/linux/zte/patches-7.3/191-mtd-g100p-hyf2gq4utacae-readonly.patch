@@ -127,7 +127,7 @@ Subject: [PATCH] mtd: spi-nand: scope read-only HYF2GQ4UTACAE to the 256 MiB G10
  
  	ret = spinand_select_target(spinand, pos->target);
  	if (ret)
-@@ -1446,6 +1467,27 @@
+@@ -1446,6 +1467,28 @@
  	unsigned int i;
  	int ret;
  
@@ -137,7 +137,8 @@ Subject: [PATCH] mtd: spi-nand: scope read-only HYF2GQ4UTACAE to the 256 MiB G10
 +	 * An ambiguous 01 25 must not fall through to the writable driver.
 +	 */
 +	if (id[0] == 0x01 && id[1] == 0x25 &&
-+	    of_machine_is_compatible("zte,g100p-17n3-256m")) {
++	    (of_machine_is_compatible("zte,g100p-17n3-256m") ||
++	     of_machine_is_compatible("zte,g100s-17n3"))) {
 +		const struct spinand_manufacturer *ut =
 +			&hyf2gq4ut_spinand_manufacturer;
 +

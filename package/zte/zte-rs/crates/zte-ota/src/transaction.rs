@@ -725,12 +725,15 @@ pub fn check_release(
         .parse::<u64>()
         .map_err(|_| "当前固件序号无效".to_string())?;
     let version = line(root, "/rom/etc/zwrt_version")?;
+    let parsed_version = SemVer::parse(&version)
+        .map_err(|_| "更新版本过旧或与当前安装记录冲突".to_string())?;
+    let parsed_release = SemVer::parse(&release.version)
+        .map_err(|_| "更新版本过旧或与当前安装记录冲突".to_string())?;
     if installed == 0
-        || SemVer::parse(&version).is_err()
         || version != line(root, "/etc/zwrt_version")?
         || release.release_sequence < installed
         || (release.release_sequence == installed
-            && (release.version != version || release.build_id != line(root, "/rom/etc/zwrt_build")?))
+            && (parsed_release != parsed_version || release.build_id != line(root, "/rom/etc/zwrt_build")?))
     {
         return Err("更新版本过旧或与当前安装记录冲突".into());
     }
@@ -852,6 +855,9 @@ fn verify_boot_invariants(
     let keep = receipt
         .get_bool("keep_config")
         .ok_or("缺少配置恢复记录")?;
+    let Ok(parsed_target) = SemVer::parse(target) else {
+        return Err("未能确认本次升级的启动记录".into());
+    };
     if !uuid(&boot)
         || boot == before
         || receipt
@@ -863,12 +869,12 @@ fn verify_boot_invariants(
             .is_some_and(is_valid_sha256_hex)
         || build.len() != 40
         || !build.bytes().all(|b| b.is_ascii_hexdigit())
-        || SemVer::parse(target).is_err()
     {
         return Err("未能确认本次升级的启动记录".into());
     }
     for prefix in ["/rom/etc", "/etc"] {
-        if target != line(root, &format!("{prefix}/zwrt_version"))?
+        let installed_ver = line(root, &format!("{prefix}/zwrt_version"))?;
+        if SemVer::parse(&installed_ver).ok().as_ref() != Some(&parsed_target)
             || build != line(root, &format!("{prefix}/zwrt_build"))?
             || seq.to_string() != line(root, &format!("{prefix}/zwrt_sequence"))?
         {
@@ -884,19 +890,30 @@ fn verify_boot_invariants(
     if device.flash_topology == FlashTopology::Unsupported {
         return Err("启动后检测到不受支持的存储拓扑".into());
     }
-    if let Some(expected_board) = receipt.get_str("board").filter(|s| !s.trim().is_empty()) {
-        if normalize_board(expected_board) != device.board {
+    let expected_board_norm = receipt
+        .get_str("board")
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_board);
+    let expected_compat_opt = receipt
+        .get_str("compat_version")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Allow one-way transition from legacy 256M bridge receipt (1.0) onto unified 17N3 (2.0).
+    let is_unified_17n3_upgrade = expected_board_norm.as_deref() == Some("zte,g100p-17n3-256m")
+        && matches!(expected_compat_opt, None | Some("1.0"))
+        && device.board == "zte,g100s-17n3"
+        && live_compat == "2.0";
+
+    if let Some(ref expected_board) = expected_board_norm {
+        if *expected_board != device.board && !is_unified_17n3_upgrade {
             return Err(format!(
                 "板型不变量冲突：收据记录 '{}'，当前启动板型 '{}'",
                 expected_board, device.board
             ));
         }
     }
-    if let Some(expected_compat) = receipt
-        .get_str("compat_version")
-        .filter(|s| !s.trim().is_empty())
-    {
-        if expected_compat.trim() != live_compat {
+    if let Some(expected_compat) = expected_compat_opt {
+        if expected_compat != live_compat && !is_unified_17n3_upgrade {
             return Err(format!(
                 "compat_version 不变量冲突：期望 '{}'，当前 '{}'",
                 expected_compat, live_compat
@@ -1236,4 +1253,95 @@ pub fn launch_flash(id: &str, ops: &dyn OtaOps) -> Result<String, String> {
         return Err(reason);
     }
     Ok(state.to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_boot_fixture(tag: &str, live_board: &str, mtd: &str, receipt_board: &str, receipt_compat: Option<&str>) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "zte-ota-tx-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["proc/device-tree", "proc/sys/kernel/random", "rom/etc", "etc", "overlay/.zwrt", "var/run/zte-ota"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("proc/device-tree/compatible"), format!("{live_board}\0zte,zx279133\0")).unwrap();
+        fs::write(root.join("proc/mtd"), mtd).unwrap();
+        fs::write(root.join("proc/meminfo"), "MemTotal: 475136 kB\nMemAvailable: 300000 kB\n").unwrap();
+        fs::write(root.join("proc/mounts"), "ubi0:rootfs_data /overlay ubifs rw 0 0\noverlayfs:/overlay / overlay rw 0 0\n").unwrap();
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), "cccccccc-cccc-cccc-cccc-cccccccccccc\n").unwrap();
+        for prefix in ["rom/etc", "etc"] {
+            fs::write(root.join(prefix).join("zwrt_version"), "4.3.0\n").unwrap();
+            fs::write(root.join(prefix).join("zwrt_build"), format!("{}\n", "b".repeat(40))).unwrap();
+            fs::write(root.join(prefix).join("zwrt_sequence"), "430\n").unwrap();
+        }
+        let compat_field = receipt_compat
+            .map(|c| format!(r#","compat_version":"{c}""#))
+            .unwrap_or_default();
+        let receipt = format!(
+            r#"{{"transaction_id":"dddddddd-dddd-dddd-dddd-dddddddddddd","boot_id_before":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","target_version":"4.3.0","target_build_id":"{}","release_sequence":430,"image_sha256":"{}","keep_config":false,"backup_verified":false,"board":"{receipt_board}"{compat_field}}}"#,
+            "b".repeat(40),
+            "c".repeat(64)
+        );
+        fs::write(root.join("overlay/.zwrt/upgrade-receipt.json"), receipt).unwrap();
+        root
+    }
+
+    #[test]
+    fn verify_boot_invariants_allows_one_way_256m_to_unified_17n3_and_blocks_cross_board() {
+        let mtd_256m = "mtd4: 01000000 00020000 \"kernel\"\nmtd5: 0d500000 00020000 \"ubi\"\n";
+        let mtd_512m = "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 1d000000 00040000 \"ubi\"\n";
+
+        for expected_compat in [Some("1.0"), None] {
+            let root = make_boot_fixture("bridge-ok", "zte,g100s-17n3", mtd_256m, "zte,g100p-17n3-256m", expected_compat);
+            let receipt = parse_json(&read(Some(&root), RECEIPT, 4096).unwrap()).unwrap();
+            let (_, dev) = verify_boot_invariants(Some(&root), &receipt).expect("256m->unified 17n3 should pass");
+            assert_eq!(dev.board, "zte,g100s-17n3");
+            assert_eq!(dev.compat_version.as_deref(), Some("2.0"));
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Tampered compat=2.0 on a 256m receipt must be rejected.
+        let tampered = make_boot_fixture("bridge-bad-compat", "zte,g100s-17n3", mtd_256m, "zte,g100p-17n3-256m", Some("2.0"));
+        let r_bad = parse_json(&read(Some(&tampered), RECEIPT, 4096).unwrap()).unwrap();
+        assert!(verify_boot_invariants(Some(&tampered), &r_bad).is_err());
+        let _ = fs::remove_dir_all(&tampered);
+
+        // Cross-board transitions (256m->17n6, 17n3->17n6, 17n6->17n3, 17n3->256m) must stay blocked.
+        for (tag, live, mtd, rec_board, rec_compat) in [
+            ("256m-to-n6", "zte,g100p-17n6", mtd_512m, "zte,g100p-17n3-256m", Some("1.0")),
+            ("17n3-to-n6", "zte,g100p-17n6", mtd_512m, "zte,g100s-17n3", Some("2.0")),
+            ("n6-to-17n3", "zte,g100s-17n3", mtd_512m, "zte,g100p-17n6", Some("2.0")),
+            ("17n3-to-256m", "zte,g100p-17n3-256m", mtd_256m, "zte,g100s-17n3", Some("2.0")),
+        ] {
+            let root = make_boot_fixture(tag, live, mtd, rec_board, rec_compat);
+            let receipt = parse_json(&read(Some(&root), RECEIPT, 4096).unwrap()).unwrap();
+            assert!(verify_boot_invariants(Some(&root), &receipt).is_err(), "{tag} must fail");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn verify_boot_invariants_handles_legacy_receipt_without_board_or_compat() {
+        let mtd_512m = "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 1d000000 00040000 \"ubi\"\n";
+        let root = make_boot_fixture("legacy-no-board", "zte,g100s-17n3", mtd_512m, "zte,g100s-17n3", None);
+        let legacy_receipt = format!(
+            r#"{{"transaction_id":"dddddddd-dddd-dddd-dddd-dddddddddddd","boot_id_before":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","target_version":"4.3.0","target_build_id":"{}","release_sequence":430,"image_sha256":"{}","keep_config":false,"backup_verified":false}}"#,
+            "b".repeat(40),
+            "c".repeat(64)
+        );
+        fs::write(root.join("overlay/.zwrt/upgrade-receipt.json"), legacy_receipt).unwrap();
+        let receipt = parse_json(&read(Some(&root), RECEIPT, 4096).unwrap()).unwrap();
+        let (_, dev) = verify_boot_invariants(Some(&root), &receipt).expect("legacy receipt should pass");
+        assert_eq!(dev.board, "zte,g100s-17n3");
+        assert_eq!(dev.compat_version.as_deref(), Some("2.0"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

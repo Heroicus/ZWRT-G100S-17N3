@@ -24,7 +24,7 @@ the GEM, and gate delivery with fttr_gem_list when non-empty.
 ---
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -592,6 +592,46 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+@@ -637,6 +637,46 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  	return gem;
  }
  
@@ -91,7 +91,7 @@ the GEM, and gate delivery with fttr_gem_list when non-empty.
  						rcu_read_unlock();
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -2061,6 +2061,7 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
+@@ -2075,6 +2075,7 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
  void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
  void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);
  bool zx279133_fttr_gem_allowed(struct zx279133_eth *eth, u16 gemport);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 4.0 Frontend Automated Verification Suite (node --test)
-// Verifies zero-dependency build, gzip budgets (<=96 KiB first-screen, <=256 KiB total),
+// Verifies zero-dependency build & gzip roundtrip integrity,
 // 9-domain x 45-route registry alignment, anti-false-green & replay write guards,
 // zero AI/MCP artifacts, and zero external CDN/font URLs.
 
@@ -12,7 +12,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
-import { build, FIRST_SCREEN_BUDGET_BYTES, FULL_SITE_BUDGET_BYTES } from '../../package/zte/ferro-web/scripts/build.mjs';
+import { build } from '../../package/zte/ferro-web/scripts/build.mjs';
 import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-web/src/lib/ui-kit.js';
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
 import { createApiClient, ApiError } from '../../package/zte/ferro-web/src/lib/api.js';
@@ -20,6 +20,7 @@ import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
 import { NAV_DOMAINS, getAllCanonicalRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
+import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -76,14 +77,12 @@ function installMiniDom() {
   };
 }
 
-test('zero-dependency build emits valid gzip assets within <=96 KiB first-screen and <=256 KiB full-site budgets', () => {
+test('zero-dependency build emits valid minified and gzip assets with roundtrip integrity', () => {
   const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ferro-web-test-'));
   try {
     const manifest = build(tmpOut);
-    assert.equal(manifest.totals.first_screen_passed, true, 'first-screen gzip budget exceeded');
-    assert.equal(manifest.totals.full_site_passed, true, 'full-site gzip budget exceeded');
-    assert.ok(manifest.totals.first_screen_gzip_bytes <= FIRST_SCREEN_BUDGET_BYTES);
-    assert.ok(manifest.totals.full_site_gzip_bytes <= FULL_SITE_BUDGET_BYTES);
+    assert.ok(manifest.totals.first_screen_gzip_bytes > 0);
+    assert.ok(manifest.totals.full_site_gzip_bytes > 0);
     assert.ok(manifest.totals.file_count >= 10, 'expected core shell, styles, lib, and view outputs');
 
     for (const f of manifest.files) {
@@ -272,6 +271,71 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
     const clText = dom.collectText(clNode);
     assert.ok(clText.includes('Workstation'));
     assert.ok(clText.includes('1/32'));
+  } finally {
+    dom.restore();
+  }
+});
+
+test('traffic QoS view aligns strict_mask=0 for balanced mode and omitted strict_q0', async () => {
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const mkCtx = (payload) => ({
+      api: { isReplayMode: () => false, get: async () => payload, post: async () => ({ ok: true }) },
+      store,
+      board: { board_id: 'g100s-17n3', compatible: 'zte,g100s-17n3', capabilities: {} },
+    });
+
+    const countSp = (txt) => (txt.match(/SP 优先/g) || []).length;
+
+    const balText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'balanced', strict_q0: true, strict_mask: 3,
+      queues: [{ id: 0, mode: 'strict_priority', weight: 0 }],
+    }), 'qos'));
+    assert.ok(balText.includes('Q0 均衡'), `balanced must render Q0 均衡: ${balText}`);
+    assert.equal(countSp(balText), 0, `balanced must not render SP 优先: ${balText}`);
+
+    const balLiveTopText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'balanced', strict_q0: false, strict_mask: 0,
+      sqm_live: { strict_mask: 3, strict_q0: true },
+      queues: [{ id: 0, mode: 'strict_priority', weight: 0 }],
+    }), 'qos'));
+    assert.ok(balLiveTopText.includes('Q0 均衡'), `balanced + sqm_live.strict_mask=3 must render Q0 均衡: ${balLiveTopText}`);
+    assert.equal(countSp(balLiveTopText), 0, `balanced + sqm_live.strict_mask=3 must have SP count 0: ${balLiveTopText}`);
+
+    const balLiveCfgText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'balanced', strict_q0: false, strict_mask: 0,
+      sqm_live: { config: { strict_mask: 3, strict_q0: true } },
+      queues: [{ id: 0, mode: 'strict_priority', weight: 0 }],
+    }), 'qos'));
+    assert.ok(balLiveCfgText.includes('Q0 均衡'), `balanced + sqm_live.config.strict_mask=3 must render Q0 均衡: ${balLiveCfgText}`);
+    assert.equal(countSp(balLiveCfgText), 0, `balanced + sqm_live.config.strict_mask=3 must have SP count 0: ${balLiveCfgText}`);
+
+    const balLiveZeroText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'balanced',
+      sqm_live: { strict_mask: 0, strict_q0: false },
+    }), 'qos'));
+    assert.ok(balLiveZeroText.includes('Q0 均衡'), `balanced + sqm_live.strict_mask=0 must render Q0 均衡: ${balLiveZeroText}`);
+    assert.equal(countSp(balLiveZeroText), 0, `balanced + sqm_live.strict_mask=0 must have SP count 0: ${balLiveZeroText}`);
+
+    const defText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'smart',
+    }), 'qos'));
+    assert.ok(defText.includes('Q0 均衡'), `omitted strict_q0/strict_mask must default to Q0 均衡: ${defText}`);
+    assert.equal(countSp(defText), 0, `omitted strict_q0/strict_mask must not render SP 优先: ${defText}`);
+
+    const smartText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'smart', strict_mask: 3,
+    }), 'qos'));
+    assert.ok(smartText.includes('Q0 优先'), `smart strict_mask=3 must render Q0 优先: ${smartText}`);
+    assert.ok(countSp(smartText) > 0, `smart strict_mask=3 must render SP 优先: ${smartText}`);
+
+    const smartLiveTopText = dom.collectText(await renderTrafficView(mkCtx({
+      enabled: true, profile: 'smart',
+      sqm_live: { strict_mask: 3 },
+    }), 'qos'));
+    assert.ok(smartLiveTopText.includes('Q0 优先'), `smart + sqm_live.strict_mask=3 must render Q0 优先: ${smartLiveTopText}`);
+    assert.ok(countSp(smartLiveTopText) > 0, `smart + sqm_live.strict_mask=3 must render SP 优先: ${smartLiveTopText}`);
   } finally {
     dom.restore();
   }

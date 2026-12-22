@@ -45,6 +45,9 @@ const _: [(); 104] = [(); std::mem::size_of::<ZteSeddrSqmTelemetry>()];
 pub trait QosActuator {
     fn is_ready(&self) -> bool;
     fn set_shaper(&mut self, ifname: &str, queue: u8, rate_kbps: u32) -> bool;
+    fn set_dl_pipe(&mut self, _rate_kbps: u32, _cir_kbps: u32, _ecn_mark: bool) -> bool {
+        false
+    }
     fn send_sqm_cmd(&mut self, cmd: &str) -> bool;
 }
 
@@ -184,6 +187,34 @@ pub fn write_npu_qos_rate(
     if any_ok { 1 } else { -1 }
 }
 
+/// Write WAN-DL PLCR 4095 trTCM pipe rate (with L4S ECT(1) yellow CE marking) with hysteresis.
+/// Returns `1` if hardware was updated, `0` if suppressed by hysteresis, `-1` on error/unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn write_npu_dl_pipe_rate(
+    act: &mut dyn QosActuator,
+    target_kbps: u32,
+    current_kbps: u32,
+    base_kbps: u32,
+    min_kbps: u32,
+    max_kbps: u32,
+    ecn_ce_mark: bool,
+    ecn_cir_pct: u32,
+) -> i32 {
+    if target_kbps == 0 || !act.is_ready() {
+        return -1;
+    }
+    let target = clamp_target_rate(target_kbps);
+    if !should_apply_rate(target, current_kbps, base_kbps, min_kbps, max_kbps) {
+        return 0;
+    }
+    let cir_kbps = crate::qos_v6::calc_dl_pipe_cir_kbps(target, ecn_ce_mark, ecn_cir_pct);
+    if act.set_dl_pipe(target, cir_kbps, ecn_ce_mark) {
+        1
+    } else {
+        -1
+    }
+}
+
 /// Compute downstream BT/bulk PLCR cap update (15% diff & 15s throttle, 64 kbps floor).
 #[allow(clippy::too_many_arguments)]
 pub fn sync_plcr_caps(
@@ -319,6 +350,9 @@ pub struct AutorateConfig {
     pub ds_bt_pct: u32,
     pub ds_bulk_pct: u32,
     pub q0_pct: u32,
+    pub dl_use_plcr: bool,
+    pub ecn_ce_mark: bool,
+    pub ecn_cir_pct: u32,
 }
 
 impl AutorateConfig {
@@ -380,7 +414,23 @@ impl AutorateConfig {
             ds_bt_pct,
             ds_bulk_pct,
             q0_pct,
+            dl_use_plcr: false,
+            ecn_ce_mark: true,
+            ecn_cir_pct: 85,
         }
+    }
+
+    /// Configure v6.1 WAN-DL PLCR 4095 trTCM pipe and L4S ECN CE marking parameters.
+    pub fn with_dl_pipe(
+        mut self,
+        dl_use_plcr: bool,
+        ecn_ce_mark: bool,
+        ecn_cir_pct: u32,
+    ) -> Self {
+        self.dl_use_plcr = dl_use_plcr;
+        self.ecn_ce_mark = ecn_ce_mark;
+        self.ecn_cir_pct = ecn_cir_pct.clamp(50, 100);
+        self
     }
 
     /// Load autorate config directly from `/etc/config/sqm-npu` UCI `wan` section.
@@ -415,12 +465,21 @@ impl AutorateConfig {
         };
         let ds_bt_pct = parse_uci_u32(wan.get("ds_bt_percent"), 65);
         let ds_bulk_pct = parse_uci_u32(wan.get("ds_bulk_percent"), 85);
-        let q0_pct = parse_uci_u32(wan.get("q0_cap_percent"), 0);
+        let q0_pct = resolve_q0_cap_pct_uci(wan.get("q0_cap_percent"), wan.get("wan_q_caps_pct"));
+        let dl_use_plcr = wan.get("dl_pipe_mode").unwrap_or("plcr") != "ssch";
+        let ecn_ce_mark = match wan.get("ecn_ce_mark") {
+            Some("0") | Some("false") | Some("no") | Some("off") => false,
+            _ => true,
+        };
+        let ecn_cir_pct = parse_uci_u32(wan.get("ecn_cir_pct"), 85);
 
-        Some(Self::build(
-            wan_if, lan_if, base_up, base_down, refl, inc_ms, dec_ms, min_pct, max_pct, ds_mode,
-            ds_bt_pct, ds_bulk_pct, q0_pct,
-        ))
+        Some(
+            Self::build(
+                wan_if, lan_if, base_up, base_down, refl, inc_ms, dec_ms, min_pct, max_pct,
+                ds_mode, ds_bt_pct, ds_bulk_pct, q0_pct,
+            )
+            .with_dl_pipe(dl_use_plcr, ecn_ce_mark, ecn_cir_pct),
+        )
     }
 
     pub fn load_uci_file(root_override: Option<&Path>) -> Option<Self> {
@@ -428,6 +487,25 @@ impl AutorateConfig {
         let text = std::fs::read_to_string(p).ok()?;
         Self::from_uci(&UciPackage::parse(&text))
     }
+}
+
+fn resolve_q0_cap_pct_uci(q0_cap_opt: Option<&str>, wan_q_caps_opt: Option<&str>) -> u32 {
+    let mut q0_pct = parse_uci_u32(q0_cap_opt, 25).min(100);
+    if let Some(raw) = wan_q_caps_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(first) = raw
+            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+            .find(|t| !t.is_empty())
+        {
+            if first.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(pv) = first.parse::<u32>() {
+                    if pv <= 100 {
+                        q0_pct = pv;
+                    }
+                }
+            }
+        }
+    }
+    q0_pct
 }
 
 /// Core autorate loop state — fixed-size struct, zero heap allocations per tick.
@@ -602,16 +680,29 @@ impl AutorateController {
             } else {
                 cfg.base_down
             };
-            let wr = write_npu_qos_rate(
-                act,
-                lan_ifs,
-                next_down,
-                self.applied_down,
-                cfg.base_down,
-                cfg.min_down,
-                cfg.max_down,
-                0,
-            );
+            let wr = if cfg.dl_use_plcr {
+                write_npu_dl_pipe_rate(
+                    act,
+                    next_down,
+                    self.applied_down,
+                    cfg.base_down,
+                    cfg.min_down,
+                    cfg.max_down,
+                    cfg.ecn_ce_mark,
+                    cfg.ecn_cir_pct,
+                )
+            } else {
+                write_npu_qos_rate(
+                    act,
+                    lan_ifs,
+                    next_down,
+                    self.applied_down,
+                    cfg.base_down,
+                    cfg.min_down,
+                    cfg.max_down,
+                    0,
+                )
+            };
             if wr >= 0 {
                 self.cur_down = next_down;
                 if wr > 0 {
@@ -762,16 +853,29 @@ impl AutorateController {
                 if dl_busy {
                     let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
                     let next_down = next_down.max(cfg.min_down);
-                    let wr = write_npu_qos_rate(
-                        act,
-                        lan_ifs,
-                        next_down,
-                        self.applied_down,
-                        cfg.base_down,
-                        cfg.min_down,
-                        cfg.max_down,
-                        0,
-                    );
+                    let wr = if cfg.dl_use_plcr {
+                        write_npu_dl_pipe_rate(
+                            act,
+                            next_down,
+                            self.applied_down,
+                            cfg.base_down,
+                            cfg.min_down,
+                            cfg.max_down,
+                            cfg.ecn_ce_mark,
+                            cfg.ecn_cir_pct,
+                        )
+                    } else {
+                        write_npu_qos_rate(
+                            act,
+                            lan_ifs,
+                            next_down,
+                            self.applied_down,
+                            cfg.base_down,
+                            cfg.min_down,
+                            cfg.max_down,
+                            0,
+                        )
+                    };
                     if wr >= 0 {
                         self.cur_down = next_down;
                         if wr > 0 {
@@ -844,16 +948,29 @@ impl AutorateController {
                     if next_down > cap_down {
                         next_down = cap_down;
                     }
-                    let wr = write_npu_qos_rate(
-                        act,
-                        lan_ifs,
-                        next_down,
-                        self.applied_down,
-                        cfg.base_down,
-                        cfg.min_down,
-                        cfg.max_down,
-                        0,
-                    );
+                    let wr = if cfg.dl_use_plcr {
+                        write_npu_dl_pipe_rate(
+                            act,
+                            next_down,
+                            self.applied_down,
+                            cfg.base_down,
+                            cfg.min_down,
+                            cfg.max_down,
+                            cfg.ecn_ce_mark,
+                            cfg.ecn_cir_pct,
+                        )
+                    } else {
+                        write_npu_qos_rate(
+                            act,
+                            lan_ifs,
+                            next_down,
+                            self.applied_down,
+                            cfg.base_down,
+                            cfg.min_down,
+                            cfg.max_down,
+                            0,
+                        )
+                    };
                     if wr >= 0 {
                         self.cur_down = next_down;
                         if wr > 0 {

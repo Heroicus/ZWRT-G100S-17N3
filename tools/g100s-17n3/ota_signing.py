@@ -22,14 +22,47 @@ LAYOUTS = {
     "zte,g100p-17n3-256m": "1.0",
     "zte,g100p-17n6": "2.0",
 }
-# Public basenames only. The signed descriptor, fwtool and tar use board IDs.
-ASSET_STEMS = {
-    "zte,g100s-17n3": "G100SP-17N3-512M",
-    "zte,g100p-17n3-256m": "G100SP-17N3-256M",
-    "zte,g100p-17n6": "G100SP-17N6-512M",
+DEFAULT_RELEASE_VERSION = "4.3"
+ASSET_BASES = {
+    "zte,g100s-17n3": ("FerroOS-G100-17N3", ""),
+    "zte,g100p-17n6": ("FerroOS-G100-17N6", ""),
+    "zte,g100p-17n3-256m": ("FerroOS-G100-17N3", "-256M-ota-bridge"),
 }
+
+
+def format_release_version(version):
+    norm = normalize_version(version)
+    match = re.fullmatch(r"(\d+\.\d+)\.0(-[0-9A-Za-z.-]+)?", norm)
+    if match:
+        return f"{match.group(1)}{match.group(2) or ''}"
+    return norm
+
+
+def asset_stem(board, version=None):
+    prefix, suffix = ASSET_BASES[board]
+    ver = DEFAULT_RELEASE_VERSION if version is None else format_release_version(version)
+    return f"{prefix}-{ver}{suffix}"
+
+
+def asset_filename(board, version=None):
+    return asset_stem(board, version) + ".bin"
+
+
+# Public basenames only. The signed descriptor, fwtool and tar use board IDs.
+ASSET_STEMS = {board: asset_stem(board) for board in ASSET_BASES}
 ID = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?")
+TWO_PART_VERSION = re.compile(r"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(-[0-9A-Za-z.-]+)?")
+
+
+def normalize_version(version):
+    require(isinstance(version, str), "Invalid version")
+    if VERSION.fullmatch(version):
+        return version
+    match = TWO_PART_VERSION.fullmatch(version)
+    if match:
+        return f"{match.group(1)}.0{match.group(2) or ''}"
+    raise ValueError("Invalid version")
 
 
 def require(ok, message):
@@ -235,7 +268,7 @@ def verify_image(image: Path, public: bytes) -> dict:
 
 def sign_image(image, output, public, secret, backend, version, build_id, sequence, replace_fwtool=False):
     board, stem, entries, metadata = _parts(image, signed=False, replace_fwtool=replace_fwtool)
-    desc = _descriptor(board, entries, version, build_id, sequence)
+    desc = _descriptor(board, entries, normalize_version(version), build_id, sequence)
     raw = (json.dumps(desc, sort_keys=True, separators=(",", ":")) + "\n").encode()
     entries["ZWRT.release"] = raw
     entries["ZWRT.release.sig"] = sign_bytes(raw, secret, public, backend)
@@ -253,3 +286,71 @@ def sign_image(image, output, public, secret, backend, version, build_id, sequen
     stream.write(struct.pack(">4I", 0x46577830, crc, 0x01000000, len(metadata) + 16))
     output.write_bytes(stream.getvalue())
     require(verify_image(output, public) == desc, "Signed image roundtrip failed")
+
+
+def repack_256m_ota_bridge(
+    unified_17n3_image: Path,
+    output: Path,
+    public: bytes,
+    secret: Path,
+    backend: str,
+    version: str,
+    build_id: str,
+    sequence: int,
+) -> dict:
+    """Repack an already-built unified 17N3 image as a compat=1.0 OTA bridge for legacy 256M users."""
+    unified_path = Path(unified_17n3_image)
+    try:
+        src_board, _, src_entries, src_meta_raw = _parts(unified_path, signed=True)
+    except ValueError as signed_err:
+        try:
+            src_board, _, src_entries, src_meta_raw = _parts(
+                unified_path, signed=False, replace_fwtool=True
+            )
+        except ValueError:
+            raise signed_err from None
+    else:
+        verify_image(unified_path, public)
+    require(src_board == "zte,g100s-17n3", f"Expected unified zte,g100s-17n3 image, got {src_board}")
+
+    bridge_board = "zte,g100p-17n3-256m"
+    bridge_stem = "sysupgrade-zte_g100p-17n3-256m"
+    bridge_entries = {
+        "CONTROL": b"BOARD=zte_g100p-17n3-256m\n",
+        "kernel": src_entries["kernel"],
+        "root": src_entries["root"],
+    }
+    src_meta = json.loads(src_meta_raw[8:].decode(), object_pairs_hook=unique)
+    version_meta = dict(src_meta.get("version", {})) if isinstance(src_meta.get("version"), dict) else {}
+    version_meta["board"] = "zte_g100p-17n3-256m"
+    version_meta["target"] = "zte/zx279133"
+    bridge_meta = {
+        "metadata_version": src_meta.get("metadata_version", "1.1"),
+        "compat_version": "1.0",
+        "compat_message": "256 MiB NAND unified 17N3 OTA bridge",
+        "supported_devices": [bridge_board],
+        "version": version_meta,
+    }
+    metadata = bytes(8) + (json.dumps(bridge_meta, sort_keys=True, separators=(", ", ": ")) + "\n").encode()
+    desc = _descriptor(bridge_board, bridge_entries, normalize_version(version), build_id, sequence)
+    raw = (json.dumps(desc, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    bridge_entries["ZWRT.release"] = raw
+    bridge_entries["ZWRT.release.sig"] = sign_bytes(raw, secret, public, backend)
+
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:", format=tarfile.USTAR_FORMAT) as archive:
+        directory = tarfile.TarInfo(bridge_stem)
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(directory)
+        for name, data in bridge_entries.items():
+            info = tarfile.TarInfo(bridge_stem + "/" + name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    stream.write(metadata)
+    crc = zlib.crc32(stream.getbuffer()) ^ 0xffffffff
+    stream.write(struct.pack(">4I", 0x46577830, crc, 0x01000000, len(metadata) + 16))
+    output_path = Path(output)
+    output_path.write_bytes(stream.getvalue())
+    verified = verify_image(output_path, public)
+    require(verified == desc, "256M OTA bridge roundtrip failed")
+    return verified

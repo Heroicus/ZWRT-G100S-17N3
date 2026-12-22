@@ -8,7 +8,12 @@ use std::os::raw::c_void;
 use std::path::Path;
 
 use zte_sqm_engine::oaf_db::custom::build_staged_sqm_cmds_with_root;
-use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EINVAL, EIO, ENOENT};
+use zte_sqm_engine::qos_v6::{
+    calc_dl_pipe_cir_kbps, decode_sched_v6_ext, decode_shaper_ecn_mark, ZteNpuQosOpReqV6,
+    ZTE_NPU_QOS_OP_SECSCH_SET, ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET, ZTE_NPU_QOS_PIPE_F_ECN_MARK,
+    ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK, ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+};
+use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EINVAL, EIO, ENOENT, EOPNOTSUPP};
 use zte_sys::uapi_npu::{
     zte_npu_client_req, zte_npu_clients_resp, zte_npu_qos_op_req, zte_npu_qos_status,
     zte_npu_sqm_snap_req, ZTE_NPU_CTL_IOC_GET_CLIENTS, ZTE_NPU_CTL_IOC_GET_QOS_STATUS,
@@ -32,11 +37,12 @@ use crate::limits_cmd::cmd_hist_flush;
 use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
-    append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content,
+    append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content_v6,
     build_mac_guard_sig, build_nft_table, collect_uci_mac_policies_with_leases,
     compute_apply_params, compute_blocked_neigh_sig, dedup_effective_mac_policies,
-    doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, find_client_limit_entry,
-    find_static_host_limit, EffMacPol,
+    doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, encode_pon_secsch_op,
+    find_client_limit_entry, find_static_host_limit, parse_pon_wrr_weights_uci,
+    parse_q_caps_pct_uci, parse_u8_mask_str, resolve_strict_mask_uci, EffMacPol,
 };
 use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
@@ -124,7 +130,20 @@ fn replace_oaf_rules(io: &dyn CtlIo, cmds: &str, has_rules: bool) -> Result<(), 
     Ok(())
 }
 
-fn verify_applied_state(io: &dyn CtlIo, expect_smart: bool, expect_split: bool) -> bool {
+struct ExpectedDlShaper<'a> {
+    dl_use_plcr: bool,
+    download_kbps: u32,
+    cir_kbps: u32,
+    ecn_ce_mark: bool,
+    lan_ports: &'a [String],
+}
+
+fn verify_applied_state(
+    io: &dyn CtlIo,
+    expect_smart: bool,
+    expect_split: bool,
+    expect_dl: &ExpectedDlShaper<'_>,
+) -> bool {
     let qst = match read_qos_status(io) {
         Ok(q) => q,
         Err(e) => {
@@ -163,6 +182,96 @@ fn verify_applied_state(io: &dyn CtlIo, expect_smart: bool, expect_split: bool) 
             cls_enabled, expect_smart, snap.domain_rules, snap.sig_rules, expect_split
         ));
         return false;
+    }
+
+    let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+    let shapers = &qst.shapers[..scnt];
+    let dl_pipe = shapers
+        .iter()
+        .find(|sh| sh.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE);
+
+    if expect_dl.download_kbps == 0 {
+        if let Some(sh) = dl_pipe {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: apply DL shaper readback mismatch (unexpected wan_dl_pipe rate={} kbps)\n",
+                sh.rate_kbps
+            ));
+            return false;
+        }
+        for lp in expect_dl.lan_ports {
+            if shapers
+                .iter()
+                .any(|sh| sh.queue == 8 && cstr_from_buf(&sh.ifname) == lp.as_str())
+            {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: apply DL shaper readback mismatch (stale lan shaper on {lp})\n"
+                ));
+                return false;
+            }
+        }
+    } else if expect_dl.dl_use_plcr {
+        let Some(sh) = dl_pipe else {
+            io.write_stderr(
+                "sqm-npu-ctl: apply DL shaper readback mismatch (missing wan_dl_pipe)\n",
+            );
+            return false;
+        };
+        let ecn_actual = decode_shaper_ecn_mark(sh);
+        if sh.applied == 0
+            || sh.uncertain != 0
+            || sh.rate_kbps != expect_dl.download_kbps
+            || sh.nominal_kbps != expect_dl.cir_kbps
+            || ecn_actual != expect_dl.ecn_ce_mark
+        {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: apply wan_dl_pipe readback mismatch (applied={}, uncertain={}, rate={}, expect_rate={}, cir={}, expect_cir={}, ecn={}, expect_ecn={})\n",
+                sh.applied, sh.uncertain, sh.rate_kbps, expect_dl.download_kbps,
+                sh.nominal_kbps, expect_dl.cir_kbps, ecn_actual, expect_dl.ecn_ce_mark
+            ));
+            return false;
+        }
+        for lp in expect_dl.lan_ports {
+            if shapers
+                .iter()
+                .any(|s| s.queue == 8 && cstr_from_buf(&s.ifname) == lp.as_str())
+            {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: apply DL shaper readback mismatch (stale lan shaper on {lp} while PLCR active)\n"
+                ));
+                return false;
+            }
+        }
+    } else {
+        if dl_pipe.is_some() {
+            io.write_stderr(
+                "sqm-npu-ctl: apply DL shaper readback mismatch (stale wan_dl_pipe active in SSCH mode)\n",
+            );
+            return false;
+        }
+        if expect_dl.lan_ports.is_empty() {
+            io.write_stderr(
+                "sqm-npu-ctl: apply DL shaper readback mismatch (no LAN ports available in SSCH mode)\n",
+            );
+            return false;
+        }
+        for lp in expect_dl.lan_ports {
+            let Some(sh) = shapers
+                .iter()
+                .find(|s| s.queue == 8 && cstr_from_buf(&s.ifname) == lp.as_str())
+            else {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: apply DL shaper readback mismatch (missing lan shaper on {lp})\n"
+                ));
+                return false;
+            };
+            if sh.applied == 0 || sh.uncertain != 0 || sh.rate_kbps != expect_dl.download_kbps {
+                io.write_stderr(&format!(
+                    "sqm-npu-ctl: apply lan shaper {lp} readback mismatch (applied={}, uncertain={}, rate={}, expect_rate={})\n",
+                    sh.applied, sh.uncertain, sh.rate_kbps, expect_dl.download_kbps
+                ));
+                return false;
+            }
+        }
     }
     true
 }
@@ -204,7 +313,103 @@ fn verify_stopped_state(io: &dyn CtlIo) -> bool {
     true
 }
 
+#[inline]
+fn is_eopnotsupp(err: i32) -> bool {
+    err == EOPNOTSUPP || (cfg!(target_os = "macos") && err == 102)
+}
+
+fn qos_has_wan_dl_pipe(qst: &zte_npu_qos_status) -> bool {
+    let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+    qst.shapers[..scnt]
+        .iter()
+        .any(|sh| sh.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE)
+}
+
+fn qos_secsch_ifnames(qst: &zte_npu_qos_status) -> Vec<String> {
+    let sccnt = (qst.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
+    qst.scheds[..sccnt]
+        .iter()
+        .filter(|sc| decode_sched_v6_ext(sc).secsch_en)
+        .map(|sc| {
+            let ifn = cstr_from_buf(&sc.ifname);
+            if ifn.is_empty() {
+                "pon".to_string()
+            } else {
+                ifn.to_string()
+            }
+        })
+        .collect()
+}
+
+fn clear_wan_dl_pipe(io: &dyn CtlIo) -> Result<(), i32> {
+    let mut op = ZteNpuQosOpReqV6 {
+        version: ZTE_NPU_CTL_VERSION,
+        op: ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET,
+        queue: ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+        ..ZteNpuQosOpReqV6::default()
+    }
+    .into_base();
+    match io.ctl_call(
+        ZTE_NPU_CTL_IOC_QOS_OP,
+        &mut op as *mut _ as *mut c_void,
+        true,
+    ) {
+        Ok(()) => Ok(()),
+        Err(rc) if rc == ENOENT => Ok(()),
+        Err(rc) => Err(rc),
+    }
+}
+
+fn reset_pon_secsch(io: &dyn CtlIo, ifn: &str) -> Result<(), i32> {
+    let target = if !ifn.is_empty() { ifn } else { "pon" };
+    let mut op = ZteNpuQosOpReqV6 {
+        version: ZTE_NPU_CTL_VERSION,
+        op: ZTE_NPU_QOS_OP_SECSCH_SET,
+        cap_raw: 0x0000_00ff,
+        strict_mask: 0,
+        weights: [0x100, 0x100, 0x100, 0x100, 0, 0, 0, 0],
+        ..ZteNpuQosOpReqV6::default()
+    };
+    copy_str_to_buf(&mut op.ifname, target);
+    let mut base = op.into_base();
+    match io.ctl_call(
+        ZTE_NPU_CTL_IOC_QOS_OP,
+        &mut base as *mut _ as *mut c_void,
+        true,
+    ) {
+        Ok(()) => Ok(()),
+        Err(rc) if rc == ENOENT => Ok(()),
+        Err(rc) => Err(rc),
+    }
+}
+
 fn clear_staged_qos_ports(io: &dyn CtlIo, wan_phys: &str, lan_ports: &[String]) {
+    match read_qos_status(io) {
+        Ok(qst) => {
+            if qos_has_wan_dl_pipe(&qst) {
+                if let Err(rc) = clear_wan_dl_pipe(io) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: rollback clear wan_dl_pipe failed: {}\n",
+                        errno_desc(rc)
+                    ));
+                }
+            }
+            for ifn in qos_secsch_ifnames(&qst) {
+                if let Err(rc) = reset_pon_secsch(io, &ifn) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: rollback reset pon secsch failed: {}\n",
+                        errno_desc(rc)
+                    ));
+                }
+            }
+        }
+        Err(rc) => {
+            io.write_stderr(&format!(
+                "sqm-npu-ctl: rollback read qos status failed: {}\n",
+                errno_desc(rc)
+            ));
+        }
+    }
     if !wan_phys.is_empty() {
         let mut rop = zte_npu_qos_op_req {
             version: ZTE_NPU_CTL_VERSION,
@@ -218,12 +423,14 @@ fn clear_staged_qos_ports(io: &dyn CtlIo, wan_phys: &str, lan_ports: &[String]) 
             &mut rop as *mut _ as *mut c_void,
             true,
         );
-        rop.queue = 0;
-        let _ = io.ctl_call(
-            ZTE_NPU_CTL_IOC_QOS_OP,
-            &mut rop as *mut _ as *mut c_void,
-            true,
-        );
+        for q in 0..8u8 {
+            rop.queue = q;
+            let _ = io.ctl_call(
+                ZTE_NPU_CTL_IOC_QOS_OP,
+                &mut rop as *mut _ as *mut c_void,
+                true,
+            );
+        }
         rop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
         let _ = io.ctl_call(
             ZTE_NPU_CTL_IOC_QOS_OP,
@@ -794,8 +1001,30 @@ fn cmd_stop_policy_locked(io: &dyn CtlIo) -> i32 {
 
     match read_qos_status(io) {
         Ok(qst) => {
+            if qos_has_wan_dl_pipe(&qst) {
+                if let Err(e) = clear_wan_dl_pipe(io) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: clear wan_dl_pipe failed: {}\n",
+                        errno_desc(e)
+                    ));
+                    err = 1;
+                }
+            }
+            for ifn in qos_secsch_ifnames(&qst) {
+                if let Err(e) = reset_pon_secsch(io, &ifn) {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: reset pon secsch {} failed: {}\n",
+                        ifn,
+                        errno_desc(e)
+                    ));
+                    err = 1;
+                }
+            }
             let scnt = (qst.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
             for sh in &qst.shapers[..scnt] {
+                if sh.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE {
+                    continue;
+                }
                 let mut op = zte_npu_qos_op_req {
                     version: ZTE_NPU_CTL_VERSION,
                     op: ZTE_NPU_QOS_OP_CLEAR_SHAPER,
@@ -947,7 +1176,10 @@ fn apply_enabled_policy_once(
     };
 
     let params = compute_apply_params(wan);
-    let strict_q0 = params.is_smart && wan.get_bool("strict_q0", false);
+    let strict_mask = resolve_strict_mask_uci(Some(wan), params.is_smart);
+    let mut dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
+    let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
+    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 85).clamp(50, 100);
     let (weights, _) = parse_weights_str(wan.get_opt("wan_weights"));
     let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
 
@@ -1062,6 +1294,7 @@ fn apply_enabled_policy_once(
     );
 
     if !wan_phys.is_empty() {
+        let q_caps_pct = parse_q_caps_pct_uci(Some(wan));
         let mut op = zte_npu_qos_op_req {
             version: ZTE_NPU_CTL_VERSION,
             queue: 8,
@@ -1085,57 +1318,103 @@ fn apply_enabled_policy_once(
                 ));
                 err = 1;
             }
-            let q0_pct = wan.get_u32("q0_cap_percent", 25).min(100);
-            let q0_kbps = ((params.upload as u64 * q0_pct as u64) / 100) as u32;
-            if err == 0 && params.is_smart && q0_kbps >= 64 {
-                op.queue = 0;
-                op.rate_kbps = q0_kbps;
+            for q in 0..8usize {
+                if err != 0 {
+                    break;
+                }
+                let q_kbps = ((params.upload as u64 * q_caps_pct[q] as u64) / 100) as u32;
+                if params.is_smart && q_caps_pct[q] > 0 && q_kbps >= 64 {
+                    op.op = ZTE_NPU_QOS_OP_SET_SHAPER;
+                    op.queue = q as u8;
+                    op.rate_kbps = q_kbps;
+                    if let Err(rc) = io.ctl_call(
+                        ZTE_NPU_CTL_IOC_QOS_OP,
+                        &mut op as *mut _ as *mut c_void,
+                        true,
+                    ) {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: wan q{} cap {} ({} kbps) failed: {}\n",
+                            q,
+                            wan_phys,
+                            q_kbps,
+                            errno_desc(rc)
+                        ));
+                        err = 1;
+                    }
+                } else {
+                    op.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
+                    op.queue = q as u8;
+                    op.rate_kbps = 0;
+                    if let Err(rc) = io.ctl_call(
+                        ZTE_NPU_CTL_IOC_QOS_OP,
+                        &mut op as *mut _ as *mut c_void,
+                        true,
+                    ) {
+                        if rc != ENOENT {
+                            io.write_stderr(&format!(
+                                "sqm-npu-ctl: clear wan q{} shaper {} failed: {}\n",
+                                q,
+                                wan_phys,
+                                errno_desc(rc)
+                            ));
+                            err = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            op.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
+            if let Err(rc) = io.ctl_call(
+                ZTE_NPU_CTL_IOC_QOS_OP,
+                &mut op as *mut _ as *mut c_void,
+                true,
+            ) {
+                if rc != ENOENT {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: clear wan shaper {} failed: {}\n",
+                        wan_phys,
+                        errno_desc(rc)
+                    ));
+                    err = 1;
+                }
+            }
+            for q in 0..8u8 {
+                if err != 0 {
+                    break;
+                }
+                op.queue = q;
                 if let Err(rc) = io.ctl_call(
                     ZTE_NPU_CTL_IOC_QOS_OP,
                     &mut op as *mut _ as *mut c_void,
                     true,
                 ) {
-                    io.write_stderr(&format!(
-                        "sqm-npu-ctl: wan q0 cap {} ({} kbps) failed: {}\n",
-                        wan_phys,
-                        q0_kbps,
-                        errno_desc(rc)
-                    ));
-                    err = 1;
+                    if rc != ENOENT {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: clear wan q{} shaper {} failed: {}\n",
+                            q,
+                            wan_phys,
+                            errno_desc(rc)
+                        ));
+                        err = 1;
+                        break;
+                    }
                 }
-            } else if err == 0 {
-                op.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
-                op.queue = 0;
-                let _ = io.ctl_call(
-                    ZTE_NPU_CTL_IOC_QOS_OP,
-                    &mut op as *mut _ as *mut c_void,
-                    true,
-                );
             }
-        } else {
-            op.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
-            op.queue = 0;
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
         }
 
         if err == 0 {
-            let mut sop = zte_npu_qos_op_req {
+            let mut sop_v6 = ZteNpuQosOpReqV6 {
                 version: ZTE_NPU_CTL_VERSION,
                 op: ZTE_NPU_QOS_OP_SET_SCHED,
-                strict_queue: if strict_q0 { 0 } else { 8 },
+                strict_queue: if (strict_mask & 1) != 0 { 0 } else { 8 },
+                strict_mask,
+                pipe_flags: ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
                 weights: if params.is_smart { weights } else { [4096; 8] },
-                ..Default::default()
+                ..ZteNpuQosOpReqV6::default()
             };
-            copy_str_to_buf(&mut sop.ifname, &wan_phys);
+            copy_str_to_buf(&mut sop_v6.ifname, &wan_phys);
+            let mut sop = sop_v6.into_base();
             if let Err(rc) = io.ctl_call(
                 ZTE_NPU_CTL_IOC_QOS_OP,
                 &mut sop as *mut _ as *mut c_void,
@@ -1149,53 +1428,77 @@ fn apply_enabled_policy_once(
                 err = 1;
             }
         }
+
+        if err == 0 {
+            if params.is_smart && wan.get_bool("pon_secsch_enable", false) {
+                let sp_m = parse_u8_mask_str(wan.get_opt("pon_sp_qmask"), 0x03);
+                let q_w = parse_pon_wrr_weights_uci(wan.get_opt("pon_wrr_weights"), sp_m);
+                let mut sec_op = ZteNpuQosOpReqV6 {
+                    version: ZTE_NPU_CTL_VERSION,
+                    op: ZTE_NPU_QOS_OP_SECSCH_SET,
+                    ..ZteNpuQosOpReqV6::default()
+                };
+                copy_str_to_buf(&mut sec_op.ifname, &wan_phys);
+                encode_pon_secsch_op(sp_m, &q_w, &mut sec_op);
+                let mut base = sec_op.into_base();
+                // Ignore -EOPNOTSUPP gracefully when WAN is Ethernet/USB
+                if let Err(rc) = io.ctl_call(
+                    ZTE_NPU_CTL_IOC_QOS_OP,
+                    &mut base as *mut _ as *mut c_void,
+                    true,
+                ) {
+                    if !is_eopnotsupp(rc) {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: pon secsch {} failed: {}\n",
+                            wan_phys,
+                            errno_desc(rc)
+                        ));
+                        err = 1;
+                    }
+                }
+            } else {
+                match read_qos_status(io) {
+                    Ok(qst) => {
+                        for ifn in qos_secsch_ifnames(&qst) {
+                            if let Err(rc) = reset_pon_secsch(io, &ifn) {
+                                io.write_stderr(&format!(
+                                    "sqm-npu-ctl: reset pon secsch {} failed: {}\n",
+                                    ifn,
+                                    errno_desc(rc)
+                                ));
+                                err = 1;
+                                break;
+                            }
+                        }
+                    }
+                    Err(rc) => {
+                        io.write_stderr(&format!(
+                            "sqm-npu-ctl: read qos status before reset pon secsch failed: {}\n",
+                            errno_desc(rc)
+                        ));
+                        err = 1;
+                    }
+                }
+            }
+        }
     }
 
-    // 2. Stage LAN downstream shapers & Q0..Q7 schedulers
+    // 2. Stage LAN Q0..Q7 schedulers (WAN-DL PLCR 4095 / legacy LAN SSCH applied after SQM enable)
     for lp in &lan_ports {
         if err != 0 {
             break;
         }
-        let mut op = zte_npu_qos_op_req {
-            version: ZTE_NPU_CTL_VERSION,
-            queue: 8,
-            ..Default::default()
-        };
-        copy_str_to_buf(&mut op.ifname, lp);
-        if params.download > 0 {
-            op.op = ZTE_NPU_QOS_OP_SET_SHAPER;
-            op.rate_kbps = params.download;
-            if let Err(rc) = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            ) {
-                io.write_stderr(&format!(
-                    "sqm-npu-ctl: lan shaper {} ({} kbps) failed: {}\n",
-                    lp,
-                    params.download,
-                    errno_desc(rc)
-                ));
-                err = 1;
-                break;
-            }
-        } else {
-            op.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
-            let _ = io.ctl_call(
-                ZTE_NPU_CTL_IOC_QOS_OP,
-                &mut op as *mut _ as *mut c_void,
-                true,
-            );
-        }
-
-        let mut sop = zte_npu_qos_op_req {
+        let mut sop_v6 = ZteNpuQosOpReqV6 {
             version: ZTE_NPU_CTL_VERSION,
             op: ZTE_NPU_QOS_OP_SET_SCHED,
-            strict_queue: if strict_q0 { 0 } else { 8 },
+            strict_queue: if (strict_mask & 1) != 0 { 0 } else { 8 },
+            strict_mask,
+            pipe_flags: ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
             weights: if params.is_smart { weights } else { [4096; 8] },
-            ..Default::default()
+            ..ZteNpuQosOpReqV6::default()
         };
-        copy_str_to_buf(&mut sop.ifname, lp);
+        copy_str_to_buf(&mut sop_v6.ifname, lp);
+        let mut sop = sop_v6.into_base();
         if let Err(rc) = io.ctl_call(
             ZTE_NPU_CTL_IOC_QOS_OP,
             &mut sop as *mut _ as *mut c_void,
@@ -1298,8 +1601,125 @@ fn apply_enabled_policy_once(
                     errno_desc(rc)
                 ));
                 err = 1;
-            } else if !verify_applied_state(io, params.is_smart, want_split) {
-                err = 1;
+            } else {
+                // 5b. Configure WAN-DL L4S PLCR 4095 pipe (or legacy LAN SSCH fallback) after SQM_ENABLED
+                let mut dl_cir_kbps = 0u32;
+                if dl_use_plcr && params.download > 0 {
+                    let cir_k = calc_dl_pipe_cir_kbps(params.download, ecn_ce_mark, ecn_cir_pct);
+                    dl_cir_kbps = cir_k;
+                    let mut pop = ZteNpuQosOpReqV6 {
+                        version: ZTE_NPU_CTL_VERSION,
+                        op: ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET,
+                        queue: ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+                        pipe_flags: if ecn_ce_mark {
+                            ZTE_NPU_QOS_PIPE_F_ECN_MARK
+                        } else {
+                            0
+                        },
+                        rate_kbps: params.download,
+                        cir_kbps: cir_k,
+                        ..ZteNpuQosOpReqV6::default()
+                    }
+                    .into_base();
+                    if let Err(rc) = io.ctl_call(
+                        ZTE_NPU_CTL_IOC_QOS_OP,
+                        &mut pop as *mut _ as *mut c_void,
+                        true,
+                    ) {
+                        if rc == EINVAL || is_eopnotsupp(rc) {
+                            // Graceful fallback to legacy LAN SSCH on older kernels
+                            dl_use_plcr = false;
+                            dl_cir_kbps = 0;
+                        } else {
+                            io.write_stderr(&format!(
+                                "sqm-npu-ctl: wan_dl_pipe ({}/{} kbps) failed: {}\n",
+                                cir_k,
+                                params.download,
+                                errno_desc(rc)
+                            ));
+                            err = 1;
+                        }
+                    }
+                } else {
+                    match read_qos_status(io) {
+                        Ok(qst) => {
+                            if qos_has_wan_dl_pipe(&qst) {
+                                if let Err(rc) = clear_wan_dl_pipe(io) {
+                                    io.write_stderr(&format!(
+                                        "sqm-npu-ctl: clear wan_dl_pipe failed: {}\n",
+                                        errno_desc(rc)
+                                    ));
+                                    err = 1;
+                                }
+                            }
+                        }
+                        Err(rc) => {
+                            io.write_stderr(&format!(
+                                "sqm-npu-ctl: read qos status before clear wan_dl_pipe failed: {}\n",
+                                errno_desc(rc)
+                            ));
+                            err = 1;
+                        }
+                    }
+                }
+
+                for lp in &lan_ports {
+                    if err != 0 {
+                        break;
+                    }
+                    let mut lop = zte_npu_qos_op_req {
+                        version: ZTE_NPU_CTL_VERSION,
+                        queue: 8,
+                        ..Default::default()
+                    };
+                    copy_str_to_buf(&mut lop.ifname, lp);
+                    if !dl_use_plcr && params.download > 0 {
+                        lop.op = ZTE_NPU_QOS_OP_SET_SHAPER;
+                        lop.rate_kbps = params.download;
+                        if let Err(rc) = io.ctl_call(
+                            ZTE_NPU_CTL_IOC_QOS_OP,
+                            &mut lop as *mut _ as *mut c_void,
+                            true,
+                        ) {
+                            io.write_stderr(&format!(
+                                "sqm-npu-ctl: lan shaper {} ({} kbps) failed: {}\n",
+                                lp,
+                                params.download,
+                                errno_desc(rc)
+                            ));
+                            err = 1;
+                            break;
+                        }
+                    } else {
+                        lop.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
+                        if let Err(rc) = io.ctl_call(
+                            ZTE_NPU_CTL_IOC_QOS_OP,
+                            &mut lop as *mut _ as *mut c_void,
+                            true,
+                        ) {
+                            if rc != ENOENT {
+                                io.write_stderr(&format!(
+                                    "sqm-npu-ctl: clear lan shaper {} failed: {}\n",
+                                    lp,
+                                    errno_desc(rc)
+                                ));
+                                err = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let expect_dl = ExpectedDlShaper {
+                    dl_use_plcr,
+                    download_kbps: params.download,
+                    cir_kbps: dl_cir_kbps,
+                    ecn_ce_mark,
+                    lan_ports: &lan_ports,
+                };
+                if err == 0 && !verify_applied_state(io, params.is_smart, want_split, &expect_dl) {
+                    err = 1;
+                }
             }
         }
     }
@@ -1348,7 +1768,15 @@ fn apply_enabled_policy_once(
         let _ = fs::remove_file(&hf_path);
     }
 
-    let autorate_args = build_autorate_args_content(wan, &params, &wan_phys, &lan_ports);
+    let autorate_args = build_autorate_args_content_v6(
+        wan,
+        &params,
+        &wan_phys,
+        &lan_ports,
+        dl_use_plcr,
+        ecn_ce_mark,
+        ecn_cir_pct,
+    );
 
     ApplyOutcome {
         ok: true,
@@ -1491,4 +1919,449 @@ fn cmd_apply_policy_locked(io: &dyn CtlIo) -> i32 {
     }
 
     0
+}
+
+#[cfg(test)]
+mod pass3_actions_tests {
+    use super::*;
+    use crate::io_adapter::LocalTime;
+    use std::ffi::c_ulong;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct DlReadbackIo {
+        root: String,
+        qst: Mutex<zte_npu_qos_status>,
+        snap: Mutex<zte_npu_sqm_snap_req>,
+        fail_clear_lan_errno: Option<i32>,
+        fail_clear_pipe_errno: Option<i32>,
+        fail_reset_secsch_errno: Option<i32>,
+        fail_set_pipe_errno: Option<i32>,
+        apply_muts: bool,
+        stderr: Mutex<String>,
+    }
+
+    impl CtlIo for DlReadbackIo {
+        fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+            if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                unsafe { *(arg as *mut zte_npu_qos_status) = *self.qst.lock().unwrap() };
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_SQM_SNAP {
+                unsafe { *(arg as *mut zte_npu_sqm_snap_req) = *self.snap.lock().unwrap() };
+                return Ok(());
+            }
+            if req == ZTE_NPU_CTL_IOC_QOS_OP {
+                let op = unsafe { *(arg as *const zte_npu_qos_op_req) };
+                if op.op == ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET {
+                    if op.rate_kbps == 0 {
+                        if let Some(err) = self.fail_clear_pipe_errno {
+                            return Err(err);
+                        }
+                        if self.apply_muts {
+                            let mut q = self.qst.lock().unwrap();
+                            let cnt = (q.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+                            let mut out = [zte_sys::uapi_npu::zte_npu_qos_shaper_entry::default();
+                                ZTE_NPU_QOS_MAX_SHAPERS];
+                            let mut n = 0;
+                            for sh in &q.shapers[..cnt] {
+                                if sh.queue != ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE {
+                                    out[n] = *sh;
+                                    n += 1;
+                                }
+                            }
+                            q.shapers = out;
+                            q.shaper_count = n as u32;
+                        }
+                    } else if let Some(err) = self.fail_set_pipe_errno {
+                        return Err(err);
+                    }
+                }
+                if op.op == ZTE_NPU_QOS_OP_SECSCH_SET {
+                    if let Some(err) = self.fail_reset_secsch_errno {
+                        return Err(err);
+                    }
+                }
+                if op.op == ZTE_NPU_QOS_OP_CLEAR_SHAPER && op.queue == 8 {
+                    if let Some(err) = self.fail_clear_lan_errno {
+                        return Err(err);
+                    }
+                }
+                if self.apply_muts && op.op == ZTE_NPU_QOS_OP_SET_FLAGS {
+                    let mut q = self.qst.lock().unwrap();
+                    q.flags = (q.flags & !op.flags_mask) | (op.flags_val & op.flags_mask);
+                }
+                if self.apply_muts && op.op == ZTE_NPU_QOS_OP_CLEAR_SHAPER {
+                    let target = cstr_from_buf(&op.ifname);
+                    let mut q = self.qst.lock().unwrap();
+                    let cnt = (q.shaper_count as usize).min(ZTE_NPU_QOS_MAX_SHAPERS);
+                    let mut out = [zte_sys::uapi_npu::zte_npu_qos_shaper_entry::default();
+                        ZTE_NPU_QOS_MAX_SHAPERS];
+                    let mut n = 0;
+                    for sh in &q.shapers[..cnt] {
+                        if !(sh.queue == op.queue && cstr_from_buf(&sh.ifname) == target) {
+                            out[n] = *sh;
+                            n += 1;
+                        }
+                    }
+                    q.shapers = out;
+                    q.shaper_count = n as u32;
+                }
+                if self.apply_muts && op.op == ZTE_NPU_QOS_OP_CLEAR_SCHED {
+                    let target = cstr_from_buf(&op.ifname);
+                    let mut q = self.qst.lock().unwrap();
+                    let cnt = (q.sched_count as usize).min(ZTE_NPU_QOS_MAX_SCHEDS);
+                    let mut out = [zte_sys::uapi_npu::zte_npu_qos_sched_entry::default();
+                        ZTE_NPU_QOS_MAX_SCHEDS];
+                    let mut n = 0;
+                    for sc in &q.scheds[..cnt] {
+                        if cstr_from_buf(&sc.ifname) != target {
+                            out[n] = *sc;
+                            n += 1;
+                        }
+                    }
+                    q.scheds = out;
+                    q.sched_count = n as u32;
+                }
+                return Ok(());
+            }
+            if self.apply_muts && req == zte_sys::uapi_npu::ZTE_NPU_CTL_IOC_SQM_CMD {
+                self.snap.lock().unwrap().enabled = 0;
+                return Ok(());
+            }
+            Ok(())
+        }
+        fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+            Ok(())
+        }
+        fn exec_capture(&self, _argv: &[&str]) -> Result<String, i32> {
+            Ok(String::new())
+        }
+        fn exec_capture_env(&self, _argv: &[&str], _k: &str, _v: &str) -> Result<String, i32> {
+            Ok(String::new())
+        }
+        fn path_executable(&self, _abs_path: &str) -> bool {
+            false
+        }
+        fn root_prefix(&self) -> Option<&str> {
+            Some(&self.root)
+        }
+        fn now_epoch(&self) -> i64 {
+            0
+        }
+        fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+            None
+        }
+        fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+            (0, LocalTime::default())
+        }
+        fn mono_ns(&self) -> u64 {
+            0
+        }
+        fn clock_synced(&self) -> bool {
+            false
+        }
+        fn write_stdout(&self, _s: &str) {}
+        fn write_stderr(&self, s: &str) {
+            self.stderr.lock().unwrap().push_str(s);
+        }
+    }
+
+    #[test]
+    fn verify_applied_state_checks_dl_shaper_and_clear_failures() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_pass3_act_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        let lan_ports = vec!["lan1".to_string()];
+
+        let mut base_qst = zte_npu_qos_status::default();
+        base_qst.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED;
+        let mut base_snap = zte_npu_sqm_snap_req::default();
+        base_snap.enabled = 1;
+
+        let io = DlReadbackIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(base_qst),
+            snap: Mutex::new(base_snap),
+            fail_clear_lan_errno: None,
+            fail_clear_pipe_errno: Some(EIO),
+            fail_reset_secsch_errno: Some(EIO),
+            fail_set_pipe_errno: None,
+            apply_muts: false,
+            stderr: Mutex::new(String::new()),
+        };
+
+        let expect_plcr = ExpectedDlShaper {
+            dl_use_plcr: true,
+            download_kbps: 500_000,
+            cir_kbps: 425_000,
+            ecn_ce_mark: true,
+            lan_ports: &lan_ports,
+        };
+        assert!(!verify_applied_state(&io, true, false, &expect_plcr));
+
+        {
+            let mut q = io.qst.lock().unwrap();
+            q.shaper_count = 1;
+            copy_str_to_buf(&mut q.shapers[0].ifname, "wan_dl");
+            q.shapers[0].queue = ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
+            q.shapers[0].applied = 1;
+            q.shapers[0].rate_kbps = 500_000;
+            q.shapers[0].nominal_kbps = 425_000;
+            q.shapers[0].reserved[0] = 1;
+        }
+        assert!(verify_applied_state(&io, true, false, &expect_plcr));
+
+        // Wrong ECN / CIR / stale LAN shaper must fail readback.
+        io.qst.lock().unwrap().shapers[0].nominal_kbps = 400_000;
+        assert!(!verify_applied_state(&io, true, false, &expect_plcr));
+        io.qst.lock().unwrap().shapers[0].nominal_kbps = 425_000;
+        io.qst.lock().unwrap().shapers[0].reserved[0] = 0;
+        assert!(!verify_applied_state(&io, true, false, &expect_plcr));
+        {
+            let mut q = io.qst.lock().unwrap();
+            q.shapers[0].reserved[0] = 1;
+            q.shaper_count = 2;
+            copy_str_to_buf(&mut q.shapers[1].ifname, "lan1");
+            q.shapers[1].queue = 8;
+            q.shapers[1].applied = 1;
+            q.shapers[1].rate_kbps = 500_000;
+        }
+        assert!(!verify_applied_state(&io, true, false, &expect_plcr));
+
+        // Legacy SSCH mode requires LAN q8 shaper and no wan_dl_pipe.
+        let expect_ssch = ExpectedDlShaper {
+            dl_use_plcr: false,
+            download_kbps: 500_000,
+            cir_kbps: 0,
+            ecn_ce_mark: false,
+            lan_ports: &lan_ports,
+        };
+        assert!(!verify_applied_state(&io, true, false, &expect_ssch));
+        {
+            let mut q = io.qst.lock().unwrap();
+            q.shaper_count = 1;
+            copy_str_to_buf(&mut q.shapers[0].ifname, "lan1");
+            q.shapers[0].queue = 8;
+            q.shapers[0].applied = 1;
+            q.shapers[0].rate_kbps = 500_000;
+        }
+        assert!(verify_applied_state(&io, true, false, &expect_ssch));
+        io.qst.lock().unwrap().shapers[0].rate_kbps = 250_000;
+        assert!(!verify_applied_state(&io, true, false, &expect_ssch));
+
+        // Legacy SSCH mode with empty lan_ports must fail readback when download > 0.
+        let empty_lan: Vec<String> = Vec::new();
+        let expect_ssch_empty = ExpectedDlShaper {
+            dl_use_plcr: false,
+            download_kbps: 500_000,
+            cir_kbps: 0,
+            ecn_ce_mark: false,
+            lan_ports: &empty_lan,
+        };
+        {
+            let mut q = io.qst.lock().unwrap();
+            q.shaper_count = 0;
+        }
+        assert!(!verify_applied_state(&io, true, false, &expect_ssch_empty));
+
+        // clear_wan_dl_pipe and reset_pon_secsch must only exempt ENOENT.
+        assert_eq!(clear_wan_dl_pipe(&io), Err(EIO));
+        assert_eq!(reset_pon_secsch(&io, "pon"), Err(EIO));
+
+        for err_code in [EINVAL, EOPNOTSUPP, EIO] {
+            let io_err = DlReadbackIo {
+                root: dir.to_string_lossy().into_owned(),
+                qst: Mutex::new(base_qst),
+                snap: Mutex::new(base_snap),
+                fail_clear_lan_errno: None,
+                fail_clear_pipe_errno: Some(err_code),
+                fail_reset_secsch_errno: Some(err_code),
+                fail_set_pipe_errno: None,
+                apply_muts: false,
+                stderr: Mutex::new(String::new()),
+            };
+            assert_eq!(clear_wan_dl_pipe(&io_err), Err(err_code));
+            assert_eq!(reset_pon_secsch(&io_err, "pon"), Err(err_code));
+        }
+
+        let io_enoent = DlReadbackIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(base_qst),
+            snap: Mutex::new(base_snap),
+            fail_clear_lan_errno: None,
+            fail_clear_pipe_errno: Some(ENOENT),
+            fail_reset_secsch_errno: Some(ENOENT),
+            fail_set_pipe_errno: None,
+            apply_muts: false,
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(clear_wan_dl_pipe(&io_enoent), Ok(()));
+        assert_eq!(reset_pon_secsch(&io_enoent, "pon"), Ok(()));
+
+        // apply_enabled_policy_once must fail in SSCH mode (and PLCR->SSCH fallback) with no LAN ports.
+        let io_empty_lan = DlReadbackIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(base_qst),
+            snap: Mutex::new(base_snap),
+            fail_clear_lan_errno: None,
+            fail_clear_pipe_errno: None,
+            fail_reset_secsch_errno: None,
+            fail_set_pipe_errno: Some(EOPNOTSUPP),
+            apply_muts: false,
+            stderr: Mutex::new(String::new()),
+        };
+        let doc_ssch = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption dl_pipe_mode 'ssch'\n\toption upload '100000'\n\toption download '500000'\n\toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        let outcome_ssch = apply_enabled_policy_once(&io_empty_lan, &doc_ssch, true);
+        assert!(!outcome_ssch.ok);
+        assert!(io_empty_lan
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("no LAN ports available in SSCH mode"));
+
+        let doc_plcr = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption dl_pipe_mode 'plcr'\n\toption upload '100000'\n\toption download '500000'\n\toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        io_empty_lan.stderr.lock().unwrap().clear();
+        let outcome_fb = apply_enabled_policy_once(&io_empty_lan, &doc_plcr, true);
+        assert!(!outcome_fb.ok);
+        assert!(io_empty_lan
+            .stderr
+            .lock()
+            .unwrap()
+            .contains("no LAN ports available in SSCH mode"));
+
+        // apply_enabled_policy_once must fail when clearing active wan_dl_pipe or resetting active secsch returns EINVAL/EOPNOTSUPP.
+        let mut q_with_pipe = base_qst;
+        q_with_pipe.shaper_count = 1;
+        copy_str_to_buf(&mut q_with_pipe.shapers[0].ifname, "wan_dl");
+        q_with_pipe.shapers[0].queue = ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
+        for err_code in [EINVAL, EOPNOTSUPP] {
+            let io_pipe_err = DlReadbackIo {
+                root: dir.to_string_lossy().into_owned(),
+                qst: Mutex::new(q_with_pipe),
+                snap: Mutex::new(base_snap),
+                fail_clear_lan_errno: None,
+                fail_clear_pipe_errno: Some(err_code),
+                fail_reset_secsch_errno: None,
+                fail_set_pipe_errno: None,
+                apply_muts: false,
+                stderr: Mutex::new(String::new()),
+            };
+            let out = apply_enabled_policy_once(&io_pipe_err, &doc_ssch, true);
+            assert!(!out.ok);
+            assert!(io_pipe_err
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("clear wan_dl_pipe failed"));
+        }
+
+        let mut q_with_secsch = base_qst;
+        q_with_secsch.sched_count = 1;
+        copy_str_to_buf(&mut q_with_secsch.scheds[0].ifname, "pon");
+        q_with_secsch.scheds[0].reserved =
+            zte_sqm_engine::qos_v6::encode_sched_v6_reserved(0x03, true, 0x0003);
+        for err_code in [EINVAL, EOPNOTSUPP] {
+            let io_sec_err = DlReadbackIo {
+                root: dir.to_string_lossy().into_owned(),
+                qst: Mutex::new(q_with_secsch),
+                snap: Mutex::new(base_snap),
+                fail_clear_lan_errno: None,
+                fail_clear_pipe_errno: None,
+                fail_reset_secsch_errno: Some(err_code),
+                fail_set_pipe_errno: None,
+                apply_muts: false,
+                stderr: Mutex::new(String::new()),
+            };
+            let out = apply_enabled_policy_once(&io_sec_err, &doc_plcr, true);
+            assert!(!out.ok);
+            assert!(io_sec_err
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("reset pon secsch"));
+        }
+
+        // cmd_stop_policy_locked: succeeds on legacy kernel without wan_dl_pipe/secsch even if clear/reset return EOPNOTSUPP,
+        // but fails when an active wan_dl_pipe or secsch returns EINVAL/EOPNOTSUPP.
+        let io_stop_legacy = DlReadbackIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(base_qst),
+            snap: Mutex::new(base_snap),
+            fail_clear_lan_errno: None,
+            fail_clear_pipe_errno: Some(EOPNOTSUPP),
+            fail_reset_secsch_errno: Some(EOPNOTSUPP),
+            fail_set_pipe_errno: None,
+            apply_muts: true,
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_stop_policy_locked(&io_stop_legacy), 0);
+
+        for err_code in [EINVAL, EOPNOTSUPP] {
+            let io_stop_pipe_fail = DlReadbackIo {
+                root: dir.to_string_lossy().into_owned(),
+                qst: Mutex::new(q_with_pipe),
+                snap: Mutex::new(base_snap),
+                fail_clear_lan_errno: None,
+                fail_clear_pipe_errno: Some(err_code),
+                fail_reset_secsch_errno: None,
+                fail_set_pipe_errno: None,
+                apply_muts: true,
+                stderr: Mutex::new(String::new()),
+            };
+            assert_eq!(cmd_stop_policy_locked(&io_stop_pipe_fail), 1);
+            assert!(io_stop_pipe_fail
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("clear wan_dl_pipe failed"));
+
+            let io_stop_sec_fail = DlReadbackIo {
+                root: dir.to_string_lossy().into_owned(),
+                qst: Mutex::new(q_with_secsch),
+                snap: Mutex::new(base_snap),
+                fail_clear_lan_errno: None,
+                fail_clear_pipe_errno: None,
+                fail_reset_secsch_errno: Some(err_code),
+                fail_set_pipe_errno: None,
+                apply_muts: true,
+                stderr: Mutex::new(String::new()),
+            };
+            assert_eq!(cmd_stop_policy_locked(&io_stop_sec_fail), 1);
+            assert!(io_stop_sec_fail
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("reset pon secsch"));
+        }
+
+        // apply_enabled_policy_once must fail when clearing stale LAN shaper fails with EIO.
+        let io_clr = DlReadbackIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(base_qst),
+            snap: Mutex::new(base_snap),
+            fail_clear_lan_errno: Some(EIO),
+            fail_clear_pipe_errno: None,
+            fail_reset_secsch_errno: None,
+            fail_set_pipe_errno: None,
+            apply_muts: false,
+            stderr: Mutex::new(String::new()),
+        };
+        fs::create_dir_all(dir.join("sys/class/net/lan1/brport")).unwrap();
+        let doc = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption upload '100000'\n\toption download '500000'\n\toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        let outcome = apply_enabled_policy_once(&io_clr, &doc, true);
+        assert!(!outcome.ok);
+        assert!(io_clr.stderr.lock().unwrap().contains("clear lan shaper"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

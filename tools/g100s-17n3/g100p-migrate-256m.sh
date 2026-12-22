@@ -42,10 +42,10 @@ ALLOW_NO_SUMS=0
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-DEVICE="zte_g100p-17n3-256m"
-BOARD_COMPAT="zte,g100p-17n3-256m"
-MIGRATE_NAME="G100SP-17N3-256M-transit.itb"
-SYSUPGRADE_NAME="G100SP-17N3-256M-sysupgrade.bin"
+DEVICE="zte_g100s-17n3"
+BOARD_COMPAT="zte,g100s-17n3"
+MIGRATE_NAME="FerroOS-G100-17N3-4.3-transit.itb"
+SYSUPGRADE_NAME="FerroOS-G100-17N3-4.3.bin"
 SUMS_NAME="SHA256SUMS.txt"
 
 MAX_MIGRATE_BYTES=15728640
@@ -664,7 +664,7 @@ STAGE 2 LAUNCHED. Wait for a new wired DHCP lease and use its gateway.
   ssh root@192.168.1.1 and check:
     cat /proc/mtd                 -> mtd8: 0d500000 ... "ubi"
     df -h /overlay                -> ~170 MiB
-    uci get system.@system[0].compat_version   -> 1.0
+    uci get system.@system[0].compat_version   -> 2.0
 ====================================================================
 EOF
 }

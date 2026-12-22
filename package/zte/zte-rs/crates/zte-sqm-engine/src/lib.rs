@@ -8,6 +8,7 @@ mod common;
 pub mod autorate;
 pub mod oaf_db;
 pub mod pon_calibrate;
+pub mod qos_v6;
 pub mod sqm_hist;
 
 pub use autorate::main_sqm_npu_autorate;

@@ -169,18 +169,43 @@ function fmtReason(action, q, note) {
   return n || (action === 'block' ? '手动阻断应用流量' : '手动纠偏放行');
 }
 
+function resolveStrictInfo(data) {
+  const live = data?.sqm_live || {};
+  const liveCfg = live.config || {};
+  const profile = String(data?.profile || liveCfg.profile || '').trim().toLowerCase();
+  if (profile === 'balanced') {
+    return { hasMask: true, effectiveMask: 0 };
+  }
+  const hasLiveCfgMask = liveCfg.strict_mask != null && liveCfg.strict_mask !== '';
+  const hasLiveMask = live.strict_mask != null && live.strict_mask !== '';
+  const hasDataMask = data?.strict_mask != null && data?.strict_mask !== '';
+  const raw = hasLiveCfgMask
+    ? liveCfg.strict_mask
+    : (hasLiveMask ? live.strict_mask : (hasDataMask ? data.strict_mask : null));
+  const parsed = raw !== null ? Number(raw) : NaN;
+  const hasMask = raw !== null && Number.isFinite(parsed);
+  const rawMask = hasMask ? (Math.trunc(parsed) & 0xff) : 0;
+  const strictQ0 = liveCfg.strict_q0 != null
+    ? Boolean(liveCfg.strict_q0)
+    : (live.strict_q0 != null
+      ? Boolean(live.strict_q0)
+      : (data?.strict_q0 === true || data?.strict_q0 === 1 || data?.strict_q0 === '1'));
+  const effectiveMask = rawMask !== 0 ? rawMask : (strictQ0 ? 1 : 0);
+  return { hasMask, effectiveMask };
+}
+
 function buildQueues(data) {
   const live = data?.sqm_live || {};
   const lqArr = Array.isArray(live.queues) ? live.queues : [];
   const cqArr = Array.isArray(data?.queues) ? data.queues : [];
   const ww = Array.isArray(data?.wan_weights) ? data.wan_weights : [];
-  const strictQ0 = data?.strict_q0 !== false;
+  const { hasMask, effectiveMask } = resolveStrictInfo(data);
   const qosAvail = live.qos_available !== false && live.available !== false && lqArr.length > 0;
   const queues = QUEUE_META.map((m) => {
     const cq = cqArr.find((q) => Number(q.id) === m.id) || {};
     const lq = lqArr.find((q) => Number(q.id) === m.id) || {};
     const cfgWeight = ww[m.id] != null ? Number(ww[m.id]) : (cq.weight != null ? Number(cq.weight) : m.defaultWeight);
-    const isSp = m.id === 0 ? strictQ0 : cq.mode === 'strict_priority';
+    const isSp = ((effectiveMask & (1 << m.id)) !== 0) || (!hasMask && cq.mode === 'strict_priority');
     return {
       ...m, isSp, cfgWeight,
       weight: lq.weight != null ? Number(lq.weight) : cfgWeight,
@@ -244,7 +269,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
     upMbps, downMbps,
     tcp_cc: clean(data?.tcp_cc) || 'bbr',
     aql_mode: normAql(data?.aql_mode),
-    strict_q0: data?.strict_q0 !== false,
+    strict_q0: (resolveStrictInfo(data).effectiveMask & 1) !== 0,
     ecn: normEcn(data?.ecn ?? liveCfg.ecn),
   };
   let scId = init.scenario;

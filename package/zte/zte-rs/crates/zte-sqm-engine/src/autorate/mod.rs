@@ -8,7 +8,8 @@ pub mod io;
 pub use algo::{
     build_icmp_echo_packet, calc_q0_kbps, calc_rate_bounds, clamp_target_rate, format_state_json,
     format_state_kv_stack, icmp_checksum_be, match_icmp_echo_reply, parse_reflector_list,
-    parse_state_kv, should_apply_rate, sync_plcr_caps, write_npu_qos_rate, AutorateConfig,
+    parse_state_kv, should_apply_rate, sync_plcr_caps, write_npu_dl_pipe_rate, write_npu_qos_rate,
+    AutorateConfig,
     AutorateController, AutorateStateSnapshot, CounterDelta, QosActuator, ReflectorAddr,
     ZteSeddrSqmTelemetry, DEFAULT_REFLECTORS, MAX_PORTS, MAX_REFLECTORS, NPU_QOS_MAX_RATE_KBPS,
     ZTE_SEDDR_TELEMETRY_MAGIC, ZTE_SEDDR_TELEMETRY_VERSION,
@@ -46,7 +47,7 @@ fn sleep_ms_interruptible(ms: u32) {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  sqm-npu-autorate --policy-guard\n  sqm-npu-autorate --status-json\n  sqm-npu-autorate --from-uci\n  sqm-npu-autorate <wan_ifs> <lan_ifs> <base_up_kbps> <base_down_kbps> [reflectors] [inc_ms] [dec_ms] [min_pct] [max_pct] [ds_mode] [ds_bt_pct] [ds_bulk_pct] [q0_pct]"
+        "Usage:\n  sqm-npu-autorate --policy-guard\n  sqm-npu-autorate --status-json\n  sqm-npu-autorate --from-uci\n  sqm-npu-autorate <wan_ifs> <lan_ifs> <base_up_kbps> <base_down_kbps> [reflectors] [inc_ms] [dec_ms] [min_pct] [max_pct] [ds_mode] [ds_bt_pct] [ds_bulk_pct] [q0_pct] [dl_use_plcr] [ecn_ce_mark] [ecn_cir_pct]"
     );
 }
 
@@ -116,11 +117,15 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
         let ds_bt_pct = parse_u32_arg(args, 11, 65);
         let ds_bulk_pct = parse_u32_arg(args, 12, 85);
         let q0_pct = parse_u32_arg(args, 13, 0);
+        let dl_use_plcr = parse_u32_arg(args, 14, 0) != 0;
+        let ecn_ce_mark = parse_u32_arg(args, 15, 1) != 0;
+        let ecn_cir_pct = parse_u32_arg(args, 16, 85);
 
         AutorateConfig::build(
             wan_arg, lan_arg, base_up, base_down, refl_arg, inc_ms, dec_ms, min_pct, max_pct,
             ds_mode, ds_bt_pct, ds_bulk_pct, q0_pct,
         )
+        .with_dl_pipe(dl_use_plcr, ecn_ce_mark, ecn_cir_pct)
     };
 
     if (cfg.base_up == 0 && cfg.base_down == 0) || cfg.refl_cnt == 0 {

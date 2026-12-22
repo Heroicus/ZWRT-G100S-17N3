@@ -1,6 +1,7 @@
 #!/bin/sh
 # Resolve u-boot-env MTD by exact label and verify expected SPI-NAND geometry
-#   G100S-17N3 / G100P-17N6 (512 MiB NAND): env part 0x80000, PEB 0x40000 -> 2 env sectors
+#   2G+ SPI-NAND (512 KiB PEB): env part 0x80000, PEB 0x80000 -> 1 env sector
+#   G100S-17N3 / G100P-17N6 (512 MiB/1 GiB NAND): env part 0x80000, PEB 0x40000 -> 2 env sectors
 #   G100P-17N3 (256 MiB NAND): env part 0x80000, PEB 0x20000 -> 1 env sector
 #     (stock U-Boot V2.0.5P1N1 keeps a single 128 KiB env at abs 0x280000)
 set -e
@@ -12,6 +13,7 @@ dev="${1%:}"
 size="$2"
 erasesz="$3"
 case "$size:$erasesz" in
+	00080000:00080000) sect='0x80000 1' ;;
 	00080000:00040000) sect='0x40000 2' ;;
 	00080000:00020000) sect='0x20000 1' ;;
 	*)

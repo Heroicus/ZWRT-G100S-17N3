@@ -17,6 +17,7 @@ const SETUP_DONE_KEY = 'ferro_setup_done';
 const OTA_SNOOZE_KEY = 'ferro_ota_snooze';
 const OTA_IGNORE_KEY = 'ferro_ota_ignore';
 const OTA_SNOOZE_MS = 6 * 3600 * 1000;
+const fmtVer = (v) => String(v || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
 
 function readSetupDone() {
   try {
@@ -208,8 +209,8 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
 
   function openOtaUpdateModal(o) {
     if (!otaEligible(o)) return;
-    const ver = String(o.latest_version).replace(/^v/i, '');
-    const cur = o.current_version ? `v${String(o.current_version).replace(/^v/i, '')}` : '当前';
+    const ver = fmtVer(o.latest_version);
+    const cur = o.current_version ? `v${fmtVer(o.current_version)}` : '当前';
     const sz = Number(o.download_size) > 0 ? ` · ${(Number(o.download_size) / 1048576).toFixed(1)} MB` : '';
     const set = (k, v) => { try { localStorage.setItem(k, String(v)); } catch (_) {} };
     store.openModal(
@@ -231,7 +232,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     if (!otaEligible(otaInfo)) return;
     const st = store.getState();
     if (st.modal?.open || (st.route?.domain === 'system' && st.route?.subRoute === 'ota')) return;
-    const ver = String(otaInfo.latest_version).replace(/^v/i, '');
+    const ver = fmtVer(otaInfo.latest_version);
     if (otaSuppressed(ver)) return;
     otaPromptShown = true;
     Promise.resolve().then(() => {
@@ -441,7 +442,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.2';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.3';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -470,7 +471,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.2')
+      h('span', { class: 'sb-ver' }, '4.3')
     );
 
     const groups = [
@@ -548,7 +549,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.2');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.3');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -672,10 +673,10 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
             {
               type: 'button',
               class: 'btn btn-sm wizard-pill',
-              title: `发现系统新版本 v${String(otaInfo.latest_version).replace(/^v/i, '')}，点击前往升级`,
+              title: `发现系统新版本 v${fmtVer(otaInfo.latest_version)}，点击前往升级`,
               onClick: () => { store.setMobileNav(false); openOtaUpdateModal(otaInfo); },
             },
-            `新版 v${String(otaInfo.latest_version).replace(/^v/i, '')}`
+            `新版 v${fmtVer(otaInfo.latest_version)}`
           )
         : null,
       showSetupPill && !(compactTopbar && passwordEmpty)

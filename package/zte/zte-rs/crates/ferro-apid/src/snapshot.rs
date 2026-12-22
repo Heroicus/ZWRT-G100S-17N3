@@ -431,6 +431,7 @@ pub struct TruthSnapshot {
     pub sw_offload_pct: Option<f64>,
     /// Always `None` (`Unknown`) until hardware byte conservation contract is verified.
     pub byte_offload_pct: Option<f64>,
+    pub l2br: crate::live_hw::L2brDebugfsState,
     pub evidence_state: EvidenceLevel,
     pub offload_receipt: Receipt5D,
 }
@@ -450,6 +451,7 @@ impl TruthSnapshot {
         let (mem_total_kb, mem_avail_kb) = read_meminfo(sysroot);
         let zram_used_kb = read_zram_used_kb(sysroot);
         let (zcam_ready, zcam_used, zcam_capacity) = read_offload_summary(sysroot);
+        let l2br = crate::live_hw::read_l2br_debugfs_state(sysroot);
 
         let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
         let conntrack = match fs::File::open(&ct_path) {
@@ -466,8 +468,62 @@ impl TruthSnapshot {
             (None, None)
         };
 
-        // Strict `hw=0` anti-fake-green-light receipt evaluation (receipts.yaml INV-01 & INV-02)
-        let (evidence_state, offload_receipt) = if !conntrack.complete {
+        // Strict `hw=0` anti-fake-green-light receipt evaluation (receipts.yaml INV-01 & INV-02),
+        // extended to recognize optical L2 hardware bridge mode (`zx279133-l2br`) where bridged
+        // traffic bypasses L3 NAT conntrack entirely.
+        let (evidence_state, offload_receipt) = if l2br.present
+            && !l2br.reject_pon_omci_unmapped.is_empty()
+        {
+            (
+                EvidenceLevel::Direct,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: HwProgrammed::False,
+                    evidence_verified: EvidenceLevel::Direct,
+                    rollback_ready: true,
+                    stage: ExecutionStage::Observed,
+                    health: HealthStatus::Degraded,
+                    evidence: EvidenceLevel::Direct,
+                    freshness: Freshness::Fresh,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: format!(
+                        "L2 optical bridge {} rejected (pon_omci_unmapped); enable l2br_epon_untagged/l2br_gpon_untagged for NPU hardware bridge offload",
+                        l2br.reject_pon_omci_unmapped.join(",")
+                    ),
+                },
+            )
+        } else if l2br.present
+            && l2br.ppu_armed
+            && l2br.pon_active_count > 0
+            && (!conntrack.complete || conntrack.total == 0 || conntrack.hw_offload == 0)
+        {
+            (
+                EvidenceLevel::Direct,
+                Receipt5D {
+                    config_saved: true,
+                    runtime_applied: true,
+                    hw_programmed: HwProgrammed::True,
+                    evidence_verified: EvidenceLevel::Direct,
+                    rollback_ready: true,
+                    stage: ExecutionStage::Observed,
+                    health: HealthStatus::Healthy,
+                    evidence: EvidenceLevel::Direct,
+                    freshness: Freshness::Fresh,
+                    support: board.board_maturity,
+                    sampled_mono_ms: sampled_at_ms,
+                    ttl_ms,
+                    summary: format!(
+                        "L2 optical bridge hardware offload active (pon_bridges={}, d13u={}, fdb_hw={})",
+                        l2br.pon_active_count,
+                        if l2br.d13u_armed { 1 } else { 0 },
+                        l2br.fdb_hw
+                    ),
+                },
+            )
+        } else if !conntrack.complete {
             (
                 EvidenceLevel::Unknown,
                 Receipt5D {
@@ -588,6 +644,7 @@ impl TruthSnapshot {
             hw_offload_pct,
             sw_offload_pct,
             byte_offload_pct: None,
+            l2br,
             evidence_state,
             offload_receipt,
         }
@@ -676,6 +733,16 @@ impl TruthSnapshot {
             None => w.kv_null("byte_offload_pct"),
         }
         w.kv_str("byte_offload_evidence", EvidenceLevel::Unknown.as_str());
+        if self.l2br.present {
+            w.kv_bool("l2br_ppu_armed", self.l2br.ppu_armed);
+            w.kv_bool("l2br_d13u_armed", self.l2br.d13u_armed);
+            w.kv_u64("l2br_pon_bridges", self.l2br.pon_active_count as u64);
+            w.kv_u64("l2br_fdb_hw", self.l2br.fdb_hw as u64);
+            w.kv_u64(
+                "l2br_unmapped_rejects",
+                self.l2br.reject_pon_omci_unmapped.len() as u64,
+            );
+        }
         w.end_obj();
 
         w.key("offload_receipt");
@@ -927,6 +994,82 @@ mod tests {
             FttrSupportTier::ExperimentalUni56
         );
         assert!(caps_mini.fttr_matrix.is_supported());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optical_l2br_receipt_handles_pon_omci_unmapped_and_active_untagged_bridge() {
+        let dir = std::env::temp_dir().join(format!("fa4_snap_l2br_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("sys/kernel/debug")).unwrap();
+        fs::create_dir_all(dir.join("sys/module/npu_pon/parameters")).unwrap();
+        // Local management connection only (hw_offload=0) as seen in pure bridge mode.
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.10.2 dst=192.168.10.1 sport=51234 dport=80 packets=10 bytes=1024\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/module/npu_pon/parameters/l2br_epon_untagged"),
+            "N\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/module/npu_pon/parameters/l2br_gpon_untagged"),
+            "N\n",
+        )
+        .unwrap();
+
+        // 1. Before enabling l2br_epon_untagged: br-wan-bridge rejected with pon_omci_unmapped
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-l2br"),
+            "ppu_armed=1 active_count=1 pon_active_count=0 fdb_cache=4 fdb_hw=4\n\
+             slot[0] mode=local br=br-lan ports=lan2,lan3,lan4,lan5\n\
+             reject[0] dev=br-wan-bridge detail=0 reason=pon_omci_unmapped\n",
+        )
+        .unwrap();
+        let s_rej = TruthSnapshot::collect(Some(&dir), 1, 5000, 1024);
+        assert_eq!(s_rej.offload_receipt.health, HealthStatus::Degraded);
+        assert_eq!(s_rej.offload_receipt.hw_programmed, HwProgrammed::False);
+        assert!(s_rej.offload_receipt.summary.contains("pon_omci_unmapped"));
+        assert!(s_rej.offload_receipt.summary.contains("br-wan-bridge"));
+
+        // 2. Enable untagged params via helper
+        assert_eq!(
+            crate::live_hw::enable_l2br_untagged_params(Some(&dir)),
+            (true, true)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("sys/module/npu_pon/parameters/l2br_epon_untagged"))
+                .unwrap(),
+            "Y\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("sys/module/npu_pon/parameters/l2br_gpon_untagged"))
+                .unwrap(),
+            "Y\n"
+        );
+
+        // 3. After driver arms D-13u untagged PON bridge: offload_receipt must report Healthy!
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-l2br"),
+            "ppu_armed=1 active_count=1\n\
+             slot[0] mode=pon-untagged br=br-wan-bridge pon=pon ports=lan1 fdb_hw=12\n\
+             d13u_armed=1\n",
+        )
+        .unwrap();
+        let s_ok = TruthSnapshot::collect(Some(&dir), 2, 5000, 1024);
+        assert_eq!(s_ok.offload_receipt.health, HealthStatus::Healthy);
+        assert_eq!(s_ok.offload_receipt.hw_programmed, HwProgrammed::True);
+        assert!(s_ok.offload_receipt.summary.contains("pon_bridges=1"));
+        assert!(s_ok.offload_receipt.summary.contains("d13u=1"));
+        assert!(s_ok.offload_receipt.summary.contains("fdb_hw=12"));
+        let js = s_ok.to_json(0, s_ok.sampled_at_ms);
+        assert!(js.contains("\"l2br_pon_bridges\":1"));
+        assert!(js.contains("\"l2br_d13u_armed\":true"));
+        assert!(js.contains("\"l2br_unmapped_rejects\":0"));
 
         let _ = fs::remove_dir_all(&dir);
     }

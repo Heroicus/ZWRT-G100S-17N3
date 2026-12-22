@@ -84,6 +84,11 @@ struct AuditCurrent {
     synflood_protect: bool,
     npu_ready: Option<bool>,
     woe_active: Option<bool>,
+    wan_mode_bridge: bool,
+    bridge_upstream_bare_pon: bool,
+    l2br_pon_active: u32,
+    l2br_fdb_hw: u32,
+    l2br_pon_omci_unmapped: Vec<String>,
     packet_steering: u64,
     steering_flows: u64,
     cpu_governor: String,
@@ -849,6 +854,38 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         cur.synflood_protect = opt_bool_strict(defs, "synflood_protect").unwrap_or(false);
     }
 
+    // 3b. Optical bridge mode + NPU L2BR debugfs status (detects `pon_omci_unmapped` soft-bridge fallback)
+    let wan_bridge_iface = net_uci.iter().find(|s| {
+        s.stype == "interface" && s.name == "wan_bridge" && !s.opt_bool("disabled", false)
+    });
+    let wan_bridge_dev = net_uci.iter().find(|s| {
+        s.stype == "device"
+            && (s.name == "wan_bridge_dev" || s.opt("name") == Some("br-wan-bridge"))
+    });
+    let has_bare_pon_port = |s: &UciSection| -> bool {
+        s.lists
+            .get("ports")
+            .map(|v| v.iter().any(|p| p.trim() == "pon"))
+            .unwrap_or(false)
+            || s.opt("ports")
+                .map(|v| v.split_ascii_whitespace().any(|p| p == "pon"))
+                .unwrap_or(false)
+    };
+    let any_bare_pon_bridge = net_uci.iter().any(|s| {
+        s.stype == "device" && s.opt("type") == Some("bridge") && has_bare_pon_port(s)
+    });
+    cur.wan_mode_bridge = wan_bridge_iface.is_some()
+        || wan_bridge_dev.is_some()
+        || any_bare_pon_bridge;
+    cur.bridge_upstream_bare_pon = any_bare_pon_bridge
+        || wan_bridge_dev.map(has_bare_pon_port).unwrap_or(false);
+    let l2br = crate::live_hw::read_l2br_debugfs_state(sysroot);
+    if l2br.present {
+        cur.l2br_pon_active = l2br.pon_active_count;
+        cur.l2br_fdb_hw = l2br.fdb_hw;
+        cur.l2br_pon_omci_unmapped = l2br.reject_pon_omci_unmapped;
+    }
+
     // 4. Wireless (5G/2.4G radios, SSID, MLO)
     let (r5_opt, r2_opt) = detect_radios(&wifi_uci);
     if let Some(r5) = r5_opt {
@@ -1245,9 +1282,27 @@ fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
 fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
     let mut checks: Vec<AuditCheck> = Vec::with_capacity(7);
 
-    // 1. Hardware NAT Offload + NPU Ready (25 pts)
+    // 1. Hardware NAT / Optical L2 Bridge Offload + NPU Ready (25 pts)
     {
-        let (status, pts, cur_desc) = if !cur.has_firewall_uci {
+        let (status, pts, cur_desc) = if !cur.l2br_pon_omci_unmapped.is_empty() {
+            (
+                "critical",
+                10,
+                format!(
+                    "光猫桥接 {} 被 NPU 硬件 L2 桥拒绝 (pon_omci_unmapped)，当前走 CPU 软桥接；开启 l2br_epon_untagged / l2br_gpon_untagged 即可启用硬件直通",
+                    cur.l2br_pon_omci_unmapped.join(",")
+                ),
+            )
+        } else if cur.wan_mode_bridge && cur.l2br_pon_active > 0 {
+            (
+                "optimal",
+                25,
+                format!(
+                    "光猫桥接 NPU L2 硬件转发已激活（pon_bridges={}，fdb_hw={}）",
+                    cur.l2br_pon_active, cur.l2br_fdb_hw
+                ),
+            )
+        } else if !cur.has_firewall_uci {
             ("critical", 0, "未读取到防火墙配置 (/etc/config/firewall)".to_string())
         } else if cur.npu_ready == Some(false) {
             ("critical", 0, "NPU 硬件引擎未就绪 (ready=false)".to_string())
@@ -2571,6 +2626,16 @@ pub fn handle_setup_optimize(
                 };
                 uci_set_live(&format!("{gref}.packet_steering"), "0", false)?;
                 uci_delete_quiet_live(&format!("{gref}.steering_flows"));
+                if before_cur.bridge_upstream_bare_pon || !before_cur.l2br_pon_omci_unmapped.is_empty()
+                {
+                    let _ = crate::live_hw::enable_l2br_untagged_params(None);
+                    if net_uci
+                        .iter()
+                        .any(|s| s.stype == "interface" && s.name == "wan_bridge")
+                    {
+                        let _ = uci_set_live("network.wan_bridge.l2br_untagged", "1", false);
+                    }
+                }
                 uci_commit_live("network")?;
                 if net_dirty {
                     need_network_reload = true;

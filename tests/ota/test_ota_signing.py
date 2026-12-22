@@ -82,7 +82,7 @@ class SignedRelease(unittest.TestCase):
         for board in OTA["LAYOUTS"]:
             source = self.tmp / "raw"
             source.write_bytes(image(board))
-            signed = self.release / (OTA["ASSET_STEMS"][board] + "-sysupgrade.bin")
+            signed = self.release / (OTA["ASSET_STEMS"][board] + ".bin")
             self.cli(SIGN, "image", source, signed, "--version", "3.3.1", *self.build, *self.args)
             desc = OTA["verify_image"](signed, self.pub.read_bytes())
             self.assertEqual(desc["board"], board)
@@ -155,14 +155,14 @@ class SignedRelease(unittest.TestCase):
 
     def test_signed_channel_rejects_missing_or_swapped_n6(self):
         self.stage()
-        n6 = self.release / "G100SP-17N6-512M-sysupgrade.bin"
+        n6 = self.release / "FerroOS-G100-17N6-4.3.bin"
         missing = self.tmp / n6.name
         n6.rename(missing)
         args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v3.3.1",
                 "--public", self.pub, "--output", self.tmp / "latest.json",
                 "--expires-at", int(time.time()) + 3600, *self.build]
         self.assertIn("three production boards", self.cli(*args, success=False).stderr)
-        s = self.release / "G100SP-17N3-512M-sysupgrade.bin"
+        s = self.release / "FerroOS-G100-17N3-4.3.bin"
         s.rename(n6)
         missing.rename(s)
         self.assertIn("Wrong signed artifact", self.cli(*args, success=False).stderr)

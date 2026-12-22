@@ -25,6 +25,33 @@ pub const ZTE_MAX_UPLOAD_RECS: usize = 1024;
 pub const ZTE_MAX_AVC_QUEUE: usize = 16;
 pub const ZTE_MAX_TEST_RES_QUEUE: usize = 4;
 
+/// Delay allowing the OMCI Reboot response to leave before re-registering the PON link.
+pub const ZTE_OLT_REBOOT_DELAY_MS: u64 = 500;
+/// Rate limit: at most 3 OLT-requested PON re-registrations per 10-minute window.
+pub const ZTE_OLT_REBOOT_MAX: u32 = 3;
+pub const ZTE_OLT_REBOOT_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OltRebootGuard {
+    pub since_ms: u64,
+    pub count: u32,
+}
+
+impl OltRebootGuard {
+    /// Returns `true` when this Reboot may take the link down; counts the allowed ones.
+    pub fn allow(&mut self, now_ms: u64) -> bool {
+        if self.count == 0 || now_ms.saturating_sub(self.since_ms) >= ZTE_OLT_REBOOT_WINDOW_MS {
+            self.since_ms = now_ms;
+            self.count = 0;
+        }
+        if self.count >= ZTE_OLT_REBOOT_MAX {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
 pub fn scrub_factory_secrets(fac: &mut FactoryInfo) {
     unsafe {
         secure_zero(fac.loid_passwd.as_bytes_mut());
@@ -186,6 +213,13 @@ pub struct BinCalibRes {
     pub a2_60: [u8; 10],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PonSessionSnapshot {
+    pub state_seq: u32,
+    pub pon_mode: u8,
+    pub onu_id: u16,
+}
+
 /// Full `zte-pond` OMCI + EPON-OAM + IPC daemon context.
 /// Embeds `zte_pon_core::types::PonRuntimeState` via `Deref`/`DerefMut` so
 /// `epon_oam` and `pon_shm` operate on shared state with zero duplication.
@@ -244,6 +278,15 @@ pub struct PondCtx {
     pub next_led_poll_ms: u64,
     /* Peer ONU census periodic merge (peers.rs) */
     pub next_peers_sync_ms: u64,
+    /* Last FTTR link event reported (fttr_event.rs) */
+    pub fttr_evt: crate::fttr_event::FttrEventState,
+    /* Whether `last_state_seq` / `cfg.pon_mode` / `last_onu_id` reflect a valid initialized GET_INFO */
+    pub kernel_info_valid: bool,
+    /* OMCI Reboot of ONU-G (ME 256, inst 0), answered but not carried out yet */
+    pub olt_reboot_due_ms: u64,
+    pub olt_reboot_pending_tx: bool,
+    pub olt_reboot_snapshot: Option<PonSessionSnapshot>,
+    pub olt_reboot_guard: OltRebootGuard,
 
     pub log_to_stderr: bool,
 }
@@ -301,6 +344,12 @@ impl PondCtx {
             led_los_mode: -1,
             next_led_poll_ms: 0,
             next_peers_sync_ms: 0,
+            fttr_evt: crate::fttr_event::FttrEventState::default(),
+            kernel_info_valid: false,
+            olt_reboot_due_ms: 0,
+            olt_reboot_pending_tx: false,
+            olt_reboot_snapshot: None,
+            olt_reboot_guard: OltRebootGuard::default(),
             log_to_stderr: true,
         })
     }

@@ -18,15 +18,9 @@ NPU hardware datapath:
    h3+60..61 (desc->metadata[0][31:16]) for UNI56 CPU-punted frames, and
    read desc->metadata[0] >> 16 in zx279133-idm.c.
 
-3. SDT 0x0c is configured with tf=0x45 (Width-1 = 4 words = 16 bytes,
-   as_rsp=1 -> r56..r57, age=0). Writing 8-word Width-2 rows placed the
-   valid header byte at offset 31 and left offset 15 zero, causing 100%
-   SDT 0x0c misses in ZFP_FTTR_TX (PC 11318) and forcing every hardware-
-   bridged/forwarded frame to fttr0 onto broadcast GEM 0x0ffe (breaking
-   L2 fttr0 <-> lan1 when the slave ONU only has unicast GEM configured).
-   Switch ZX279133_FTTR_ZCAM_WORDS to 4U and pack r56 into bytes[3..6],
-   gemport into bytes[1..2] (r57[31:16], read via ST a=230 at PC 11322),
-   and UNI 56 into bytes[0][7:2].
+3. Assert ZX279133_FTTR_ZCAM_WORDS == 4U at compile time (739 already packs
+   SDT 0x0c tf=0x45 Width-1 rows into 4 words with gemport in bytes[1..2]
+   and UNI 56 in bytes[0][7:2]).
 
 4. Keep pure-L2 clients behind fttr0 alive in fttr_fdb_ht across the
    300s aging window via zx279133_fttr_touch_mac() (from L2BR sync and
@@ -37,7 +31,7 @@ NPU hardware datapath:
 ---
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1294,6 +1294,7 @@
+@@ -1303,6 +1303,7 @@
  	u64 zfp_x2g5_orig_588[4];
  	u64 zfp_x2g5_orig_344[4];
  	u64 zfp_x2g5_orig_920[4];
@@ -45,7 +39,7 @@ NPU hardware datapath:
  	struct net_device __rcu *miniolt_ndev;
  	struct net_device __rcu *companion_lan_ndev;
  	int companion_lan_speed;
-@@ -2054,6 +2055,8 @@
+@@ -2068,6 +2069,8 @@
  	return zx279133_fttr_rx_isolate_drop(eth, fndev, skb, vid);
  }
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
@@ -87,7 +81,7 @@ NPU hardware datapath:
  
  				ret = zx279133_smmu0_write(eth, base << 7,
  							   tag_map,
-@@ -8311,6 +8312,9 @@
+@@ -8513,6 +8514,9 @@
  #define ZX279133_PPU_PC344_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_A_PC, 344U)
  #define ZX279133_PPU_PC921_ORIG		0x0298967800055607ULL
  #define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
@@ -97,7 +91,7 @@ NPU hardware datapath:
  
  /*
   * zfp-x2g5 + zfp-mesh Zone E2 blocks (0 golden slots):
-@@ -8376,13 +8380,18 @@
+@@ -8578,13 +8582,18 @@
  };
  
  static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
@@ -121,7 +115,7 @@ NPU hardware datapath:
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  };
-@@ -8429,7 +8438,7 @@
+@@ -8631,7 +8640,7 @@
  	0x050081c7c0008520ULL, /* 11319: copy r2[0] <- r56[31], clr=1 (1=MISS) */
  	0x0300000038100189ULL, /* 11320: st_pkt16 [h1+12] <- 0x0702 (RAW guard) */
  	ZX279133_PPU_BR_INSN(ZFP_FTTR_TX_PC + 9U, ZFP_FTTR_TX_PC + 6U, 0x1000U),
@@ -130,7 +124,7 @@ NPU hardware datapath:
  	0x050421c580000522ULL, /* 11323: copy r16[18:16] <- r56[24:22] (Q4) */
  	0x0508000800000520ULL, /* 11324: ret */
  	0x030000007ff001c9ULL, /* 11325: st_pkt16 [h1+14] <- 0x0ffe (MISS BC/MC) */
-@@ -8480,8 +8489,9 @@
+@@ -8682,8 +8691,9 @@
  	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_CORE_PC,
  					  ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS) ||
  	    (eth->companion_fttr &&
@@ -142,7 +136,7 @@ NPU hardware datapath:
  		return -ESTALE;
  
  	if (eth->companion_fttr) {
-@@ -8525,7 +8535,17 @@
+@@ -8727,7 +8737,17 @@
  			get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
  		eth->zfp_x2g5_orig_920[i] =
  			get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
@@ -160,7 +154,7 @@ NPU hardware datapath:
  	memcpy(blk, eth->zfp_x2g5_orig_588, sizeof(blk));
  	blk[2] = ZX279133_PPU_PC590_D19_HOOK;
  	ret = zx279133_ppu_hash_write(eth, 588, blk);
-@@ -10320,6 +10340,10 @@
+@@ -10522,6 +10542,10 @@
  		if (eth->zfp_x2g5_orig_920[1] == ZX279133_PPU_PC921_ORIG)
  			(void)zx279133_ppu_hash_write(eth, 920,
  						      eth->zfp_x2g5_orig_920);
@@ -173,70 +167,15 @@ NPU hardware datapath:
  			eth, ZFP_X2G5_CORE_PC,
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -31,7 +31,8 @@
- 
- #include "zx279133.h"
- 
--#define ZX279133_FTTR_ZCAM_WORDS	8U
-+#define ZX279133_FTTR_ZCAM_WORDS	4U
+@@ -36,6 +36,7 @@
+  * 4 words, as_rsp=1, no age), so its rows are 16 bytes, not 32.
+  */
+ #define ZX279133_FTTR_ZCAM_WORDS	4U
 +static_assert(ZX279133_FTTR_ZCAM_WORDS == 4U);
  #define ZX279133_FTTR_FDB_MAX		512U
  #define ZX279133_FTTR_FDB_AGE		(300 * HZ)
- #define ZX279133_FTTR_CB_MAGIC_MASK	0xfffff000U
-@@ -200,10 +201,10 @@
- 					  const u8 *mac, u16 vid, u16 gemport)
- {
- 	struct zte_nppt *np = eth->flow_offload;
--	u8 key[8], rsp[16] = {}, hash_key[16] = {};
--	u8 *header;
-+	u8 key[8], hash_key[16] = {};
-+	u8 *bytes, *header;
- 	u32 actual[16];
--	u32 r56, r57;
-+	u32 r56;
- 	unsigned int i;
- 	int ret;
- 
-@@ -221,18 +222,18 @@
- 	memcpy(hash_key, key, sizeof(key));
- 
- 	/*
--	 * 16-byte SDT 0x0c (tf=0x45, as_rsp=1) response -> PPU r56..r59:
-+	 * 4-word (16-byte) Width-1 SDT 0x0c (tf=0x45, as_rsp=1, age=0) row:
- 	 *  - SE hardware sets r56[31]=1 on ZCAM MISS (OEM PC 2727..2729 & 2815);
- 	 *    a valid ZCAM HIT response MUST keep r56[31]=0.
--	 *  - r56 (rsp[12..15] LE): qid[24:22] | hw_port[21:16] | 0x0702[15:0]
--	 *  - r57 (rsp[8..11]  LE): gemport[15:0]
-+	 *  - bytes[15]     header: BIT(7) | (1 << 5) | miniolt_hash_table_id
-+	 *  - bytes[7..14]  8-byte key: mac[5..0], vid_lo, vid_hi
-+	 *  - bytes[3..6]   r56 LE: qid[24:22] | hw_port[21:16] | 0x0702[15:0]
-+	 *  - bytes[1..2]   r57[31:16] LE: gemport[11:0] (read via ST a=230 at PC 11322)
-+	 *  - bytes[0]      r57[15:8]: (UNI 56 << 2)
- 	 */
- 	r56 = (((u32)(ZX279133_FTTR_SSCH_QID & 0x7U)) << 22) |
- 	      (((u32)(eth->primary_hw_port & 0x3fU)) << 16) |
- 	      (u32)ZX279133_ZX201_FTTR_TPID;
--	r57 = (u32)gemport;
--	put_unaligned_le32(r57, rsp + 8);
--	put_unaligned_le32(r56, rsp + 12);
- 
- 	ret = zte_nppt_zcam_alloc(np, hash_key, eth->miniolt_hash_table_id,
- 				  &row->block, &row->cell, &row->addr);
-@@ -247,8 +248,11 @@
- 	}
- 
- 	memset(row->installed, 0, sizeof(row->installed));
--	header = (u8 *)(row->installed + ZX279133_FTTR_ZCAM_WORDS) - 1;
--	memcpy(header - sizeof(key) - sizeof(rsp), rsp, sizeof(rsp));
-+	bytes = (u8 *)row->installed;
-+	header = bytes + ZX279133_FTTR_ZCAM_WORDS * sizeof(u32) - 1U;
-+	bytes[0] = (u8)((ZX279133_ZX201_FTTR_UNI_PORT & 0x3fU) << 2);
-+	put_unaligned_le16(gemport & 0x0fffU, &bytes[1]);
-+	put_unaligned_le32(r56, &bytes[3]);
- 	memcpy(header - sizeof(key), key, sizeof(key));
- 	*header = BIT(7) | ((ZX279133_FTTR_ZCAM_WORDS / 4U) << 5) |
- 		  (eth->miniolt_hash_table_id & 0x1fU);
-@@ -575,6 +579,7 @@
+ /* A row that could not be programmed is tried again by a learn after this */
+@@ -620,6 +621,7 @@
  	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
  		if (e->vid == vid && ether_addr_equal(e->addr, da)) {
  			gem = READ_ONCE(e->gemport);
@@ -244,7 +183,7 @@ NPU hardware datapath:
  			rcu_read_unlock();
  			return gem;
  		}
-@@ -584,12 +589,36 @@
+@@ -629,12 +631,36 @@
  		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
  			if (e->vid == 0 && ether_addr_equal(e->addr, da)) {
  				gem = READ_ONCE(e->gemport);
@@ -281,7 +220,7 @@ NPU hardware datapath:
  }
  
  /*
-@@ -758,7 +787,6 @@
+@@ -803,7 +829,6 @@
  	return ret;
  }
  
@@ -289,7 +228,7 @@ NPU hardware datapath:
  static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  				      const struct net_device *fndev)
  {
-@@ -778,6 +806,104 @@
+@@ -823,6 +848,104 @@
  	return false;
  }
  
@@ -394,7 +333,7 @@ NPU hardware datapath:
  /*
   * Atomic/BH-safe eviction invoked when the Linux bridge learns a MAC on any
   * non-fttr0 port (wired LAN, Wi-Fi, USB eth, etc.). Prevents a 300s roaming
-@@ -1099,6 +1225,7 @@
+@@ -1144,6 +1267,7 @@
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	unsigned int queue, slot;
  
@@ -428,7 +367,7 @@ NPU hardware datapath:
  
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -3365,6 +3365,14 @@
+@@ -3393,6 +3393,14 @@
  		mutex_unlock(&eth->datapath_lock);
  	}
  	mutex_unlock(&np->access);
@@ -443,7 +382,7 @@ NPU hardware datapath:
  }
  
  void zx279133_nppt_hosts_age_poll(struct zte_nppt *np)
-@@ -3377,8 +3385,12 @@
+@@ -3405,8 +3413,12 @@
  	eth = np->eth;
  	if (eth) {
  		mutex_lock(&eth->datapath_lock);

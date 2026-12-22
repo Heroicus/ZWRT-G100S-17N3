@@ -620,7 +620,7 @@ static void print_l2br_human(const struct zte_pon_l2br_status *l2,
 
 	if (header)
 		printf("=== ZTE ZX279133 D-13 v2 Optical L2 Bridge Offload ===\n");
-	printf("L2 Bridge Offload  : ppu_armed=%u active_bridges=%u fdb_hw=%u/%u wan_port=%u pon_pkts(rx=%u,tx=%u)\n",
+	printf("Optical L2 Bridge  : pon_ppu_armed=%u pon_bridges=%u fdb_hw=%u/%u wan_port=%u pon_pkts(rx=%u,tx=%u)\n",
 	       (unsigned int)l2->ppu_armed,
 	       (unsigned int)l2->active_count,
 	       (unsigned int)l2->fdb_hw_programmed,

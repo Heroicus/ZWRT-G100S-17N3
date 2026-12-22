@@ -194,7 +194,8 @@ function buildPorts(ctx, ov, fttr) {
 
   const hasSfp = npu.sfp_combo === true, sfpOn = hasSfp && Boolean(npu.sfp_active), sfpIn = hasSfp && Boolean(npu.sfp_present);
   const sfpMode = String(npu.sfp_mode || 'eth');
-  const hasFttr = String(ov?.board_id || ctx?.board?.board_id || '').toLowerCase() !== 'g100p-17n6' && (fttr?.capabilities?.supported === true || Boolean(fttr?.olt_live));
+  const hasFttr = fttr?.capabilities?.supported === true
+    || (fttr?.capabilities?.supported !== false && Boolean(fttr?.olt_live));
   const io = (r, on) => (on ? { rx_bps: r.rx_bps, tx_bps: r.tx_bps, rx_bytes: r.rx_bytes, tx_bytes: r.tx_bytes } : { rx_bps: 0, tx_bps: 0, rx_bytes: 0, tx_bytes: 0 });
   const out = [];
 
@@ -608,7 +609,7 @@ function createPortsCtrl(ctx, getOv) {
 
 function createAppsCtrl(ctx) {
   const bdg = renderBadge('muted', '空闲');
-  const host = h('div', { style: 'flex:1;display:flex;flex-direction:column;justify-content:center' });
+  const host = el('div');
   const card = renderCard(cardHead('活跃应用', bdg, ghostNav(ctx, 'traffic/apps', '应用管控 →')), host);
   let key = '', refs = [];
 
@@ -623,7 +624,7 @@ function createAppsCtrl(ctx) {
     const nk = `a:${list.map((a) => `${a.appId}:${a.name}`).join('|')}`;
     if (nk !== key) {
       key = nk; refs = []; clearEl(host);
-      const grid = h('div', { class: 'apps-wall', style: 'grid-template-columns:repeat(3,minmax(0,1fr));gap:10px' });
+      const grid = el('div', 'apps-wall apps-wall-live');
       for (const a of list) {
         let cur = a;
         const dev = el('span', 'app-dev'), rate = h('span', { class: 'mono', style: 'font-size:11px;color:var(--sub)' });
@@ -924,7 +925,7 @@ export async function renderView(ctx, subRoute) {
   }
 
   patch(ov); radar.update(rSt); lastCl = cl; clients.update(cl);
-  wrap.appendChild(el('div', 'home-grid', hero.el, traffic.el, silicon.el, el('div', 'topo-card grid-2', ports.el, apps.el), radar.el, clients.el));
+  wrap.appendChild(el('div', 'home-grid', hero.el, traffic.el, silicon.el, ports.el, apps.el, radar.el, clients.el));
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     fetchRadar(false);

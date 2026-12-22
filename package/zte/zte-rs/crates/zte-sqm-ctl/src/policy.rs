@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+use zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6;
 use zte_sys::uapi_npu::{ZTE_NPU_SQM_MAX_MPOL_BATCH, ZTE_NPU_SQM_RULE_APPS_MAX};
 
 use crate::parse::{
@@ -948,11 +949,15 @@ pub struct ApplyParams {
     pub sens: u32,
 }
 
+pub fn is_smart_profile(wan: Option<&UciSec>) -> bool {
+    wan.map(|w| !w.get("profile", "smart").eq_ignore_ascii_case("balanced"))
+        .unwrap_or(true)
+}
+
 pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
     let upload = wan.get_u32("upload", 0);
     let download = wan.get_u32("download", 0);
-    let profile = wan.get("profile", "smart");
-    let is_smart = !profile.eq_ignore_ascii_case("balanced");
+    let is_smart = is_smart_profile(Some(wan));
 
     let sens_s = wan.get("sensitivity", "medium");
     let sens = if sens_s.eq_ignore_ascii_case("high") {
@@ -1008,6 +1013,158 @@ pub fn compute_apply_params(wan: &UciSec) -> ApplyParams {
     }
 }
 
+pub fn parse_u8_mask_str(s: Option<&str>, fallback: u8) -> u8 {
+    let Some(raw) = s else {
+        return fallback;
+    };
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
+        return fallback;
+    }
+    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if hex.is_empty() {
+            None
+        } else {
+            u64::from_str_radix(hex, 16).ok()
+        }
+    } else {
+        t.parse::<u64>().ok()
+    };
+    match parsed {
+        Some(v) if v <= 255 => v as u8,
+        _ => fallback,
+    }
+}
+
+pub fn resolve_strict_mask_uci(wan: Option<&UciSec>, is_smart: bool) -> u8 {
+    if !is_smart {
+        return 0;
+    }
+    let Some(w) = wan else {
+        return 0;
+    };
+    let strict_mask = w
+        .get_opt("strict_mask")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sm| parse_u8_mask_str(Some(sm), 0))
+        .unwrap_or(0);
+    if strict_mask != 0 {
+        strict_mask
+    } else if w.get_bool("strict_q0", false) {
+        0x01
+    } else {
+        0
+    }
+}
+
+pub fn parse_q_caps_pct_uci(wan: Option<&UciSec>) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    let Some(w) = wan else {
+        return out;
+    };
+    out[0] = w.get_u32("q0_cap_percent", 25).min(100);
+    let raw = w.get("wan_q_caps_pct", "");
+    if !raw.is_empty() {
+        for (idx, tok) in raw
+            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .enumerate()
+        {
+            if let Some(pv) = crate::parse::parse_u32_strict(tok, 0, 100) {
+                out[idx] = pv;
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_pon_wrr_weights_uci(s: Option<&str>, sp_mask: u8) -> [u32; 8] {
+    const DEF_W: [u32; 8] = [64, 64, 64, 32, 16, 16, 8, 4];
+    let mut out = [0u32; 8];
+    for q in 0..8 {
+        out[q] = if (sp_mask & (1u8 << q)) != 0 {
+            0
+        } else {
+            DEF_W[q]
+        };
+    }
+    if let Some(raw) = s {
+        for (idx, tok) in raw
+            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .enumerate()
+        {
+            if let Some(wv) = crate::parse::parse_u32_strict(tok, 0, 127) {
+                out[idx] = wv;
+            }
+        }
+    }
+    // FG-SQM6-25: enforce disjoint SP/WRR covering all 8 T-CONT queues
+    for q in 0..8 {
+        if (sp_mask & (1u8 << q)) != 0 {
+            out[q] = 0;
+        } else if out[q] == 0 {
+            out[q] = 1;
+        } else if out[q] > 127 {
+            out[q] = 127;
+        }
+    }
+    out
+}
+
+/// Encode an 8-queue SP/WRR split across the 4 hardware stage-2 SECSCH groups (0x28340).
+/// Every Q0..Q7 bit appears in exactly one group byte of `op.cap_raw` so TX never stalls.
+pub fn encode_pon_secsch_op(sp_qmask: u8, q_w: &[u32; 8], op: &mut ZteNpuQosOpReqV6) {
+    let mut m = [0u32; 4];
+    op.weights[0] = 0x100;
+    op.weights[1] = 0x100;
+    op.weights[2] = 0x100;
+    op.weights[3] = 0x100;
+
+    if sp_qmask == 0xff {
+        op.cap_raw = 0x0000_00ff;
+        op.strict_mask = 0x01;
+        return;
+    }
+    if sp_qmask == 0x00 {
+        op.cap_raw = 0xc030_0c03;
+        op.strict_mask = 0x00;
+        for s in 0..4 {
+            let wsum = q_w[s * 2].saturating_add(q_w[s * 2 + 1]);
+            op.weights[s] = if wsum != 0 { wsum } else { 1 };
+        }
+        return;
+    }
+
+    // Mount SP queues on stage-2 secsch 0 and partition WRR queues across secsch 1..3
+    m[0] = sp_qmask as u32;
+    op.strict_mask = 0x01;
+
+    let mut wrr_q = [0usize; 8];
+    let mut k = 0usize;
+    for q in 0..8usize {
+        if (sp_qmask & (1u8 << q)) == 0 {
+            wrr_q[k] = q;
+            k += 1;
+        }
+    }
+    let n_grp = k.min(3);
+    for g in 0..n_grp {
+        let start = (g * k) / n_grp;
+        let end = ((g + 1) * k) / n_grp;
+        let mut wsum = 0u32;
+        for &q in &wrr_q[start..end] {
+            m[1 + g] |= 1u32 << q;
+            wsum = wsum.saturating_add(q_w[q]);
+        }
+        op.weights[1 + g] = if wsum != 0 { wsum } else { 1 };
+    }
+    op.cap_raw = m[0] | (m[1] << 8) | (m[2] << 16) | (m[3] << 24);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_apply_kcmd_prefix(
     doc: &UciDoc,
@@ -1027,6 +1184,10 @@ pub fn build_apply_kcmd_prefix(
     };
 
     let enabled_clause = if stage_enabled_zero { " enabled=0" } else { "" };
+    let pcq_up_cir = wan.get_u32("pcq_up_cir_kbps", 0);
+    let pcq_up_pir = wan.get_u32("pcq_up_pir_kbps", 0);
+    let pcq_dn_cir = wan.get_u32("pcq_down_cir_kbps", 0);
+    let pcq_dn_pir = wan.get_u32("pcq_down_pir_kbps", 0);
     let _ = write!(
         kcmd,
         "config wan_dev={}{} sensitivity={} obs_pkts={} \
@@ -1034,7 +1195,9 @@ pub fn build_apply_kcmd_prefix(
          ds_bt_mode={} ds_bt_rate_kbps={} ds_bulk_rate_kbps={} \
          elephant_mb={} port_ttl={} p2p_ttl={} trust_dscp={} \
          wash_dscp_up={} wash_dscp_down={} udp_game_max_pps={} \
-         ack_demote_ratio={}\nwhitelist clear\nmac-policy clear\n",
+         ack_demote_ratio={} \
+         pcq_up_cir_kbps={} pcq_up_pir_kbps={} \
+         pcq_down_cir_kbps={} pcq_down_pir_kbps={}\nwhitelist clear\nmac-policy clear\n",
         safe_wan_l3,
         enabled_clause,
         params.sens,
@@ -1053,6 +1216,10 @@ pub fn build_apply_kcmd_prefix(
         if wan.get_bool("wash_dscp_down", false) { 1 } else { 0 },
         wan.get_u32("udp_game_max_pps", 450),
         wan.get_u32("ack_demote_ratio", 20),
+        pcq_up_cir,
+        pcq_up_pir,
+        pcq_dn_cir,
+        pcq_dn_pir,
     );
 
     for o in &wan.opts {
@@ -1089,6 +1256,29 @@ pub fn build_autorate_args_content(
     params: &ApplyParams,
     wan_phys: &str,
     lan_ports: &[String],
+) -> Option<String> {
+    let dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
+    let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
+    let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 85).clamp(50, 100);
+    build_autorate_args_content_v6(
+        wan,
+        params,
+        wan_phys,
+        lan_ports,
+        dl_use_plcr,
+        ecn_ce_mark,
+        ecn_cir_pct,
+    )
+}
+
+pub fn build_autorate_args_content_v6(
+    wan: &UciSec,
+    params: &ApplyParams,
+    wan_phys: &str,
+    lan_ports: &[String],
+    dl_use_plcr: bool,
+    ecn_ce_mark: bool,
+    ecn_cir_pct: u32,
 ) -> Option<String> {
     if !params.is_smart || !wan.get_bool("autorate", false) || (params.upload == 0 && params.download == 0) {
         return None;
@@ -1146,10 +1336,11 @@ pub fn build_autorate_args_content(
     } else {
         "none"
     };
-    let ar_q0_pct = wan.get_u32("q0_cap_percent", 25).min(100);
+    let ar_q0_pct = parse_q_caps_pct_uci(Some(wan))[0];
+    let ecn_pct = ecn_cir_pct.clamp(50, 100);
 
     Some(format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         safe_wan_phys,
         safe_lan_csv,
         params.upload,
@@ -1162,7 +1353,10 @@ pub fn build_autorate_args_content(
         params.ds_mode,
         params.ds_bt_pct,
         params.ds_bulk_pct,
-        ar_q0_pct
+        ar_q0_pct,
+        if dl_use_plcr { 1 } else { 0 },
+        if ecn_ce_mark { 1 } else { 0 },
+        ecn_pct
     ))
 }
 
@@ -1245,5 +1439,27 @@ pub fn audit_sqm_nft_ct_mark_isolation(nft_text: &str) -> Result<SqmCtMarkAudit,
         })
     } else {
         Err(errs)
+    }
+}
+
+#[cfg(test)]
+mod pass3_policy_tests {
+    use super::*;
+
+    #[test]
+    fn balanced_profile_resolves_zero_strict_mask() {
+        let doc = UciDoc::parse(
+            "config wan 'wan'\n\toption profile 'balanced'\n\toption strict_q0 '1'\n\toption strict_mask '0x03'\n",
+        );
+        let wan = doc.find_named(Some("wan"), Some("wan"));
+        assert!(!is_smart_profile(wan));
+        assert_eq!(resolve_strict_mask_uci(wan, is_smart_profile(wan)), 0);
+
+        let doc_smart = UciDoc::parse(
+            "config wan 'wan'\n\toption profile 'smart'\n\toption strict_q0 '1'\n\toption strict_mask '0'\n",
+        );
+        let wan_s = doc_smart.find_named(Some("wan"), Some("wan"));
+        assert!(is_smart_profile(wan_s));
+        assert_eq!(resolve_strict_mask_uci(wan_s, is_smart_profile(wan_s)), 1);
     }
 }

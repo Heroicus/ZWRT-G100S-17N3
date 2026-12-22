@@ -299,7 +299,7 @@ pub fn format_l2br_human(l2: &zte_pon_l2br_status, header: bool) -> String {
     }
     let _ = writeln!(
         out,
-        "L2 Bridge Offload  : ppu_armed={} active_bridges={} fdb_hw={}/{} wan_port={} pon_pkts(rx={},tx={})",
+        "Optical L2 Bridge  : pon_ppu_armed={} pon_bridges={} fdb_hw={}/{} wan_port={} pon_pkts(rx={},tx={})",
         l2.ppu_armed,
         l2.active_count,
         l2.fdb_hw_programmed,

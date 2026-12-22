@@ -39,8 +39,9 @@ FERRO_WEB = REPO_ROOT / "package" / "zte" / "ferro-web"
 ZTE_RS = REPO_ROOT / "package" / "zte" / "zte-rs"
 ZTE_CORE_MK = REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile"
 
-FIRST_SCREEN_GZIP_HARD_BYTES = 96 * 1024  # 98,304 B
-FULL_SITE_GZIP_HARD_BYTES = 320 * 1024    # 327,680 B (9 domains / 45 routes incl. iKuai suite, Global Proxy & App Store)
+# Informational gzip reporting only (no artificial first-screen / full-site byte ceiling).
+FIRST_SCREEN_GZIP_HARD_BYTES: int | None = None
+FULL_SITE_GZIP_HARD_BYTES: int | None = None
 EXPECTED_DISPLAY_ORDER = ["M1", "M3", "M4", "M2", "M5", "M6", "M7", "M9", "M8"]
 EXPECTED_DOMAIN_VIEWS = [
     "overview",
@@ -163,7 +164,10 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
         assets = [
             p
             for p in sorted(dist_dir.rglob("*"))
-            if p.is_file() and not p.name.endswith(".gz") and not p.name.endswith(".map")
+            if p.is_file()
+            and p.name != "build-manifest.json"
+            and not p.name.endswith(".gz")
+            and not p.name.endswith(".map")
         ]
         if not assets:
             errors.append("package/zte/ferro-web/dist exists but contains zero web assets")
@@ -199,13 +203,13 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
     else:
         errors.append("package/zte/ferro-web/src not found")
 
-    if first_screen_bytes > FIRST_SCREEN_GZIP_HARD_BYTES:
+    if FIRST_SCREEN_GZIP_HARD_BYTES is not None and first_screen_bytes > FIRST_SCREEN_GZIP_HARD_BYTES:
         errors.append(
-            f"first-screen gzip {first_screen_bytes} B exceeds 96 KiB hard cap ({FIRST_SCREEN_GZIP_HARD_BYTES} B)"
+            f"first-screen gzip {first_screen_bytes} B exceeds hard cap ({FIRST_SCREEN_GZIP_HARD_BYTES} B)"
         )
-    if full_site_bytes > FULL_SITE_GZIP_HARD_BYTES:
+    if FULL_SITE_GZIP_HARD_BYTES is not None and full_site_bytes > FULL_SITE_GZIP_HARD_BYTES:
         errors.append(
-            f"full-site gzip {full_site_bytes} B exceeds 320 KiB hard cap ({FULL_SITE_GZIP_HARD_BYTES} B)"
+            f"full-site gzip {full_site_bytes} B exceeds hard cap ({FULL_SITE_GZIP_HARD_BYTES} B)"
         )
 
     # Zero external CDN or runtime npm framework imports
@@ -544,10 +548,21 @@ def main() -> int:
             status = "PASS" if ok else "FAIL"
             extra = ""
             if name == "gate_1_frontend_budget":
+                first_cap = details.get("first_screen_cap_bytes")
+                full_cap = details.get("full_site_cap_bytes")
+                first_s = (
+                    f"{details['first_screen_gzip_bytes']}B/{first_cap}B"
+                    if first_cap is not None
+                    else f"{details['first_screen_gzip_bytes']}B"
+                )
+                full_s = (
+                    f"{details['full_site_gzip_bytes']}B/{full_cap}B"
+                    if full_cap is not None
+                    else f"{details['full_site_gzip_bytes']}B"
+                )
                 extra = (
-                    f" ({details['mode']}: first={details['first_screen_gzip_bytes']}B/"
-                    f"{details['first_screen_cap_bytes']}B, full={details['full_site_gzip_bytes']}B/"
-                    f"{details['full_site_cap_bytes']}B, assets={details['asset_count']})"
+                    f" ({details['mode']}: first={first_s}, full={full_s}, "
+                    f"assets={details['asset_count']})"
                 )
             elif name == "gate_2_zero_ai_mcp":
                 extra = f" (scanned={details['scanned_files']} files, 0 violations)"

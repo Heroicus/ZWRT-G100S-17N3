@@ -13,7 +13,7 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
 ---
 --- a/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.891079778 +0800
 +++ b/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.916079849 +0800
-@@ -1625,7 +1625,12 @@
+@@ -1638,7 +1638,12 @@
  	struct delayed_work wifi_sta_work;
  #ifdef CONFIG_DEBUG_FS
  	struct dentry *wifi_debugfs;
@@ -198,7 +198,7 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  			"zx279133_tcf", 0400, NULL, eth, &zx279133_tcf_debugfs_fops);
 --- a/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.897079795 +0800
 +++ b/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.918079855 +0800
-@@ -7568,18 +7568,18 @@
+@@ -7692,18 +7692,18 @@
  
  static inline u32 zx279133_reorder_win_code(u16 win_size)
  {
@@ -224,7 +224,7 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  		return 5U;
  	default:
  		return 3U;
-@@ -7807,6 +7807,80 @@
+@@ -7931,6 +7931,80 @@
  	return ret;
  }
  

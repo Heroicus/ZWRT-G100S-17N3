@@ -349,9 +349,15 @@ struct MockState {
     fail_sqm_cmd_on_chunk: Option<usize>,
     fail_qos_flags: bool,
     fail_qos_flags_nonzero: bool,
+    fail_wan_dl_pipe_errno: Option<i32>,
+    fail_secsch_errno: Option<i32>,
+    fail_set_sched_errno: Option<i32>,
+    track_qos_clear: bool,
     ignore_qos_flags: bool,
+    ignore_qos_clear: bool,
     fail_nft_remaining: usize,
     procd_checks: usize,
+    ctl_trace: Vec<(c_ulong, u32, u8)>,
 }
 
 struct MockCtlIo {
@@ -396,6 +402,7 @@ impl CtlIo for MockCtlIo {
     fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
         let mut st = self.state.lock().unwrap();
         if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+            st.ctl_trace.push((req, 0, 0));
             if let Some(q) = st.qos_status {
                 unsafe { *(arg as *mut zte_npu_qos_status) = q };
                 return Ok(());
@@ -404,6 +411,118 @@ impl CtlIo for MockCtlIo {
         }
         if req == ZTE_NPU_CTL_IOC_QOS_OP {
             let op = unsafe { *(arg as *const zte_npu_qos_op_req) };
+            st.ctl_trace.push((req, op.op, op.queue));
+            if op.op == ZTE_NPU_QOS_OP_SET_SCHED {
+                if let Some(err) = st.fail_set_sched_errno {
+                    st.qos_ops.push(op);
+                    return Err(err);
+                }
+            }
+            if op.op == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET {
+                if let Some(err) = st.fail_wan_dl_pipe_errno {
+                    st.qos_ops.push(op);
+                    return Err(err);
+                }
+                let ignore_qos_clear = st.ignore_qos_clear;
+                if let Some(ref mut qst) = st.qos_status {
+                    let dl_q = zte_sqm_engine::qos_v6::ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
+                    if op.rate_kbps == 0 {
+                        if !ignore_qos_clear {
+                            let mut out = [zte_npu_qos_shaper_entry::default(); 64];
+                            let mut n = 0usize;
+                            let cnt = (qst.shaper_count as usize).min(64);
+                            for sh in &qst.shapers[..cnt] {
+                                if sh.queue != dl_q {
+                                    out[n] = *sh;
+                                    n += 1;
+                                }
+                            }
+                            qst.shapers = out;
+                            qst.shaper_count = n as u32;
+                        }
+                    } else {
+                        let v6 = zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6::from_base(op);
+                        let mut entry = zte_npu_qos_shaper_entry::default();
+                        copy_str_to_buf(&mut entry.ifname, "wan_dl");
+                        entry.port = 0xff;
+                        entry.queue = dl_q;
+                        entry.applied = 1;
+                        entry.reserved[0] = u8::from(
+                            (v6.pipe_flags & zte_sqm_engine::qos_v6::ZTE_NPU_QOS_PIPE_F_ECN_MARK)
+                                != 0,
+                        );
+                        entry.rate_kbps = v6.rate_kbps;
+                        entry.nominal_kbps = v6.cir_kbps;
+                        let cnt = (qst.shaper_count as usize).min(64);
+                        if let Some(slot) = qst.shapers[..cnt].iter_mut().find(|s| s.queue == dl_q)
+                        {
+                            *slot = entry;
+                        } else if cnt < 64 {
+                            qst.shapers[cnt] = entry;
+                            qst.shaper_count = (cnt + 1) as u32;
+                        }
+                    }
+                }
+            }
+            if op.op == ZTE_NPU_QOS_OP_SET_SHAPER {
+                if let Some(ref mut qst) = st.qos_status {
+                    let target = cstr_from_buf(&op.ifname).to_string();
+                    let mut entry = zte_npu_qos_shaper_entry::default();
+                    copy_str_to_buf(&mut entry.ifname, &target);
+                    entry.queue = op.queue;
+                    entry.applied = 1;
+                    entry.rate_kbps = op.rate_kbps;
+                    entry.nominal_kbps = op.rate_kbps;
+                    let cnt = (qst.shaper_count as usize).min(64);
+                    if let Some(slot) = qst.shapers[..cnt]
+                        .iter_mut()
+                        .find(|s| s.queue == op.queue && cstr_from_buf(&s.ifname) == target)
+                    {
+                        *slot = entry;
+                    } else if cnt < 64 {
+                        qst.shapers[cnt] = entry;
+                        qst.shaper_count = (cnt + 1) as u32;
+                    }
+                }
+            }
+            if op.op == zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SHAPER && !st.ignore_qos_clear {
+                if let Some(ref mut qst) = st.qos_status {
+                    let target = cstr_from_buf(&op.ifname);
+                    let mut out = [zte_npu_qos_shaper_entry::default(); 64];
+                    let mut n = 0usize;
+                    let cnt = (qst.shaper_count as usize).min(64);
+                    for sh in &qst.shapers[..cnt] {
+                        if !(sh.queue == op.queue && cstr_from_buf(&sh.ifname) == target) {
+                            out[n] = *sh;
+                            n += 1;
+                        }
+                    }
+                    qst.shapers = out;
+                    qst.shaper_count = n as u32;
+                }
+            }
+            if op.op == zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SCHED && st.track_qos_clear {
+                if let Some(ref mut qst) = st.qos_status {
+                    let target = cstr_from_buf(&op.ifname);
+                    let mut out = [zte_npu_qos_sched_entry::default(); 8];
+                    let mut n = 0usize;
+                    let cnt = (qst.sched_count as usize).min(8);
+                    for sc in &qst.scheds[..cnt] {
+                        if cstr_from_buf(&sc.ifname) != target {
+                            out[n] = *sc;
+                            n += 1;
+                        }
+                    }
+                    qst.scheds = out;
+                    qst.sched_count = n as u32;
+                }
+            }
+            if op.op == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_OP_SECSCH_SET {
+                if let Some(err) = st.fail_secsch_errno {
+                    st.qos_ops.push(op);
+                    return Err(err);
+                }
+            }
             if op.op == ZTE_NPU_QOS_OP_SET_FLAGS
                 && (st.fail_qos_flags || (st.fail_qos_flags_nonzero && op.flags_val != 0))
             {
@@ -1457,9 +1576,16 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
     {
         let st = io.state.lock().unwrap();
         assert_eq!(st.wan_syncs, 1);
-        // Verify shaper + sched + flags applied
+        // Verify shaper (UL port + v6.1 WAN-DL PLCR 4095 pipe) + sched + flags applied
         assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.rate_kbps == 50000));
-        assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.rate_kbps == 500000));
+        assert!(st.qos_ops.iter().any(|o| {
+            let v6 = zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6::from_base(*o);
+            v6.op == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET
+                && v6.queue == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
+                && v6.rate_kbps == 500000
+                && v6.cir_kbps == 425000
+                && v6.pipe_flags == zte_sqm_engine::qos_v6::ZTE_NPU_QOS_PIPE_F_ECN_MARK
+        }));
         assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SCHED));
         assert!(st.qos_ops.iter().any(|o| {
             o.op == ZTE_NPU_QOS_OP_SET_FLAGS
@@ -1486,15 +1612,18 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
                 && c.download_bps == 125_000));
     }
 
-    // Verify autorate args (13 lines) & runtime flags written
+    // Verify autorate args (16 lines in v6.1) & runtime flags written
     let ar_args = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args")).unwrap();
     let ar_lines: Vec<&str> = ar_args.lines().collect();
-    assert_eq!(ar_lines.len(), 13);
+    assert_eq!(ar_lines.len(), 16);
     assert_eq!(ar_lines[0], "pon");
     assert_eq!(ar_lines[1], "lan1");
     assert_eq!(ar_lines[2], "50000");
     assert_eq!(ar_lines[3], "500000");
     assert_eq!(ar_lines[4], "223.5.5.5 119.29.29.29 114.114.114.114");
+    assert_eq!(ar_lines[13], "1"); // dl_use_plcr
+    assert_eq!(ar_lines[14], "1"); // ecn_ce_mark
+    assert_eq!(ar_lines[15], "85"); // ecn_cir_pct
     assert!(tmp.path("/var/run/sqm-npu-mac-guard.enable").exists());
     assert!(tmp.path(SQM_HIST_FLAG_PATH).exists());
 
@@ -2246,6 +2375,7 @@ fn test_failed_fallback_does_not_claim_disabled() {
             st.sqm_snap = Some(zte_npu_sqm_snap_req::default());
             st.fail_nft_remaining = 1;
             st.fail_qos_flags = fail_flags;
+            st.ignore_qos_clear = !fail_flags;
         }
         assert_ne!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0);
         let errors = io.take_stderr();
@@ -2978,4 +3108,629 @@ fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() 
     let errs = audit_sqm_nft_ct_mark_isolation(bad_nft).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("must never write packet-level meta mark")));
     assert!(errs.iter().any(|e| e.contains("non-Patch-317 ct mark")));
+}
+
+#[test]
+fn test_sqm_v6_policy_secsch_encoding_and_uci_helpers() {
+    use crate::policy::{
+        encode_pon_secsch_op, parse_pon_wrr_weights_uci, parse_q_caps_pct_uci, parse_u8_mask_str,
+        resolve_strict_mask_uci,
+    };
+    use zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6;
+
+    assert_eq!(parse_u8_mask_str(Some("0x03"), 0), 3);
+    assert_eq!(parse_u8_mask_str(Some(" 255 "), 0), 255);
+    assert_eq!(parse_u8_mask_str(Some("256"), 7), 7);
+    assert_eq!(parse_u8_mask_str(Some("-1"), 9), 9);
+    assert_eq!(parse_u8_mask_str(Some("0x"), 5), 5);
+
+    let d_smart = UciDoc::parse(
+        "config wan 'wan'\n\toption strict_q0 '1'\n\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '20 40 0 0 0 0 80 150'\n",
+    );
+    let w = d_smart.find_named(Some("wan"), Some("wan"));
+    assert_eq!(resolve_strict_mask_uci(w, true), 0x01);
+    assert_eq!(resolve_strict_mask_uci(w, false), 0x00);
+    // Out-of-range 150 is ignored, q0 overridden by first token 20
+    assert_eq!(parse_q_caps_pct_uci(w), [20, 40, 0, 0, 0, 0, 80, 0]);
+
+    let d_mask = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0x07'\n\toption strict_q0 '0'\n");
+    assert_eq!(
+        resolve_strict_mask_uci(d_mask.find_named(Some("wan"), Some("wan")), true),
+        0x07
+    );
+    let d_zero = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0'\n\toption strict_q0 '1'\n");
+    assert_eq!(
+        resolve_strict_mask_uci(d_zero.find_named(Some("wan"), Some("wan")), true),
+        0x01
+    );
+    let d_zero_hex = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0x00'\n\toption strict_q0 '1'\n");
+    assert_eq!(
+        resolve_strict_mask_uci(d_zero_hex.find_named(Some("wan"), Some("wan")), true),
+        0x01
+    );
+    let d_off = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0'\n\toption strict_q0 '0'\n");
+    assert_eq!(
+        resolve_strict_mask_uci(d_off.find_named(Some("wan"), Some("wan")), true),
+        0x00
+    );
+    let d_q1_only = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0x02'\n\toption strict_q0 '1'\n");
+    assert_eq!(
+        resolve_strict_mask_uci(d_q1_only.find_named(Some("wan"), Some("wan")), true),
+        0x02
+    );
+
+    // FG-SQM6-25: disjoint SP/WRR weights covering Q0..Q7
+    let pw = parse_pon_wrr_weights_uci(Some("99 88 0 120 10 20 30 40"), 0x03);
+    assert_eq!(pw, [0, 0, 1, 120, 10, 20, 30, 40]);
+
+    // Verify all-SP, all-WRR, and mixed 1..7 WRR partitions cover every queue Q0..Q7 exactly once
+    for &sp_mask in &[0xffu8, 0x00, 0x7f, 0x3f, 0x1f, 0x03, 0x01] {
+        let q_w = parse_pon_wrr_weights_uci(None, sp_mask);
+        let mut op = ZteNpuQosOpReqV6::default();
+        encode_pon_secsch_op(sp_mask, &q_w, &mut op);
+        let b0 = op.cap_raw & 0xff;
+        let b1 = (op.cap_raw >> 8) & 0xff;
+        let b2 = (op.cap_raw >> 16) & 0xff;
+        let b3 = (op.cap_raw >> 24) & 0xff;
+        assert_eq!(b0 | b1 | b2 | b3, 0xff, "sp_mask=0x{sp_mask:02x} missing queue bit");
+        assert_eq!(b0 & b1, 0);
+        assert_eq!(b0 & b2, 0);
+        assert_eq!(b0 & b3, 0);
+        assert_eq!(b1 & b2, 0);
+        assert_eq!(b1 & b3, 0);
+        assert_eq!(b2 & b3, 0);
+        if sp_mask == 0xff {
+            assert_eq!(op.cap_raw, 0x0000_00ff);
+            assert_eq!(op.strict_mask, 0x01);
+        } else if sp_mask == 0x00 {
+            assert_eq!(op.cap_raw, 0xc030_0c03);
+            assert_eq!(op.strict_mask, 0x00);
+        } else {
+            assert_eq!(b0, sp_mask as u32);
+            assert_eq!(op.strict_mask, 0x01);
+        }
+    }
+}
+
+#[test]
+fn test_sqm_v6_apply_dl_pipe_order_fallback_secsch_and_stop() {
+    use zte_sys::uapi_npu::ZTE_NPU_QOS_OP_CLEAR_SHAPER;
+    use zte_sqm_engine::qos_v6::{
+        ZteNpuQosOpReqV6, ZTE_NPU_QOS_OP_SECSCH_SET, ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET,
+        ZTE_NPU_QOS_PIPE_F_ECN_MARK, ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK,
+        ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
+    };
+
+    let tmp = TempRoot::new("sqm_v6_apply");
+    let pon_drv = tmp.path("/sys/class/net/pon/device");
+    let lan_drv = tmp.path("/sys/class/net/lan1/device");
+    fs::create_dir_all(&pon_drv).unwrap();
+    fs::create_dir_all(&lan_drv).unwrap();
+    symlink("../../../zx279133-pon", pon_drv.join("driver")).unwrap();
+    symlink("../../../zx279133-eth", lan_drv.join("driver")).unwrap();
+    tmp.write(
+        "/etc/config/firewall",
+        b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    tmp.write(
+        "/etc/config/network",
+        b"config interface 'wan'\n\toption device 'pon'\n\toption proto 'dhcp'\n\
+          config device\n\toption name 'br-lan'\n\tlist ports 'lan1'\n",
+    );
+    tmp.write(
+        ZTE_OAF_DB_DEFAULT_PATH,
+        &build_zoaf_v2(&[
+            zoaf_v2_cat_rec(5, 5101, "微信"),
+            zoaf_v2_dom_rec(2, 5, 5101, "weixin.qq.com"),
+        ]),
+    );
+    tmp.write(
+        "/etc/config/sqm-npu",
+        b"config wan 'wan'\n\
+          \toption enabled '1'\n\
+          \toption profile 'smart'\n\
+          \toption upload '100000'\n\
+          \toption download '500000'\n\
+          \toption strict_mask '0x03'\n\
+          \toption wan_q_caps_pct '25 40 0 0 0 0 80 50'\n\
+          \toption dl_pipe_mode 'plcr'\n\
+          \toption ecn_ce_mark '1'\n\
+          \toption ecn_cir_pct '80'\n\
+          \toption pon_secsch_enable '1'\n\
+          \toption pon_sp_qmask '0x03'\n\
+          \toption pcq_up_cir_kbps '1000'\n\
+          \toption pcq_up_pir_kbps '5000'\n\
+          \toption pcq_down_cir_kbps '2000'\n\
+          \toption pcq_down_pir_kbps '10000'\n\
+          \toption autorate '1'\n\
+          \toption enable_oaf_sigs '1'\n\
+          \toption enable_custom_oaf '0'\n",
+    );
+
+    let io = MockCtlIo::new(&tmp.dir);
+    {
+        let mut st = io.state.lock().unwrap();
+        st.qos_status = Some(zte_npu_qos_status::default());
+        st.sqm_snap = Some(zte_npu_sqm_snap_req::default());
+        st.clients_resp = Some(zte_npu_clients_resp::default());
+    }
+
+    // 1. PLCR 4095 apply: WAN_DL_PIPE_SET runs AFTER SET_FLAGS(SQM_ENABLED), LAN q8 cleared, SECSCH set,
+    //    and final GET_QOS_STATUS readback happens AFTER DL shaper switching completes.
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0);
+    {
+        let st = io.state.lock().unwrap();
+        let pipe_trace = st
+            .ctl_trace
+            .iter()
+            .rposition(|&(req, op, q)| {
+                req == ZTE_NPU_CTL_IOC_QOS_OP
+                    && op == ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET
+                    && q == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
+            })
+            .expect("WAN_DL_PIPE_SET in trace");
+        let lan_clear_trace = st
+            .ctl_trace
+            .iter()
+            .rposition(|&(req, op, q)| {
+                req == ZTE_NPU_CTL_IOC_QOS_OP && op == ZTE_NPU_QOS_OP_CLEAR_SHAPER && q == 8
+            })
+            .expect("LAN q8 CLEAR_SHAPER in trace");
+        let last_status_trace = st
+            .ctl_trace
+            .iter()
+            .rposition(|&(req, _, _)| req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS)
+            .expect("GET_QOS_STATUS readback in trace");
+        assert!(
+            last_status_trace > pipe_trace && last_status_trace > lan_clear_trace,
+            "GET_QOS_STATUS readback must run after DL shaper switching"
+        );
+        let flags_pos = st
+            .qos_ops
+            .iter()
+            .position(|o| o.op == ZTE_NPU_QOS_OP_SET_FLAGS && (o.flags_val & ZTE_NPU_QOS_F_SQM_ENABLED) != 0)
+            .expect("SET_FLAGS(SQM_ENABLED)");
+        let pipe_pos = st
+            .qos_ops
+            .iter()
+            .position(|o| o.op == ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET)
+            .expect("WAN_DL_PIPE_SET");
+        assert!(pipe_pos > flags_pos, "WAN_DL_PIPE_SET must be issued after SET_FLAGS(SQM_ENABLED)");
+        let pipe_v6 = ZteNpuQosOpReqV6::from_base(st.qos_ops[pipe_pos]);
+        assert_eq!(pipe_v6.queue, ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE);
+        assert_eq!(pipe_v6.rate_kbps, 500_000);
+        assert_eq!(pipe_v6.cir_kbps, 400_000);
+        assert_eq!(pipe_v6.pipe_flags, ZTE_NPU_QOS_PIPE_F_ECN_MARK);
+
+        let secsch_op = st
+            .qos_ops
+            .iter()
+            .find(|o| o.op == ZTE_NPU_QOS_OP_SECSCH_SET)
+            .expect("SECSCH_SET");
+        let secsch_v6 = ZteNpuQosOpReqV6::from_base(*secsch_op);
+        assert_eq!(secsch_v6.strict_mask, 0x01);
+        assert_eq!(secsch_v6.cap_raw & 0xff, 0x03);
+
+        let sched_op = st
+            .qos_ops
+            .iter()
+            .find(|o| o.op == ZTE_NPU_QOS_OP_SET_SCHED && cstr_from_buf(&o.ifname) == "pon")
+            .expect("WAN SET_SCHED");
+        let sched_v6 = ZteNpuQosOpReqV6::from_base(*sched_op);
+        assert_eq!(sched_v6.strict_mask, 0x03);
+        assert_eq!(sched_v6.pipe_flags, ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK);
+
+        // LAN q8 shaper cleared (never set) in PLCR mode
+        assert!(st.qos_ops.iter().any(|o| {
+            o.op == ZTE_NPU_QOS_OP_CLEAR_SHAPER && o.queue == 8 && cstr_from_buf(&o.ifname) == "lan1"
+        }));
+        assert!(!st.qos_ops.iter().any(|o| {
+            o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.queue == 8 && cstr_from_buf(&o.ifname) == "lan1"
+        }));
+
+        // Per-queue caps Q0=25%, Q1=40%, Q6=80%, Q7=50% programmed on WAN
+        assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.queue == 1 && o.rate_kbps == 40_000));
+        assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.queue == 6 && o.rate_kbps == 80_000));
+        assert!(st.qos_ops.iter().any(|o| o.op == ZTE_NPU_QOS_OP_SET_SHAPER && o.queue == 7 && o.rate_kbps == 50_000));
+
+        // PCQ CIR/PIR emitted in kcmd
+        let kcmds = st.sqm_cmds.concat();
+        assert!(kcmds.contains("pcq_up_cir_kbps=1000 pcq_up_pir_kbps=5000 pcq_down_cir_kbps=2000 pcq_down_pir_kbps=10000"));
+    }
+    let ar1: Vec<String> = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(ar1.len(), 16);
+    assert_eq!(&ar1[13..16], &["1", "1", "80"]);
+
+    // 2. Fallback: EINVAL on WAN_DL_PIPE_SET & EOPNOTSUPP on SECSCH_SET -> legacy LAN SSCH succeeds
+    //    before final GET_QOS_STATUS readback.
+    {
+        let mut st = io.state.lock().unwrap();
+        st.qos_ops.clear();
+        st.ctl_trace.clear();
+        st.fail_wan_dl_pipe_errno = Some(22); // EINVAL
+        st.fail_secsch_errno = Some(95); // EOPNOTSUPP
+        // Simulate older kernel without an active WAN-DL PLCR pipe entry.
+        if let Some(ref mut qst) = st.qos_status {
+            qst.shaper_count = 0;
+            qst.shapers = [zte_npu_qos_shaper_entry::default(); 64];
+        }
+    }
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0);
+    {
+        let st = io.state.lock().unwrap();
+        let lan_set_trace = st
+            .ctl_trace
+            .iter()
+            .rposition(|&(req, op, q)| {
+                req == ZTE_NPU_CTL_IOC_QOS_OP && op == ZTE_NPU_QOS_OP_SET_SHAPER && q == 8
+            })
+            .expect("fallback LAN q8 SET_SHAPER in trace");
+        let last_status_trace = st
+            .ctl_trace
+            .iter()
+            .rposition(|&(req, _, _)| req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS)
+            .expect("GET_QOS_STATUS readback in trace");
+        assert!(
+            last_status_trace > lan_set_trace,
+            "GET_QOS_STATUS readback must run after fallback LAN shaper switching"
+        );
+        assert!(st.qos_ops.iter().any(|o| {
+            o.op == ZTE_NPU_QOS_OP_SET_SHAPER
+                && o.queue == 8
+                && cstr_from_buf(&o.ifname) == "lan1"
+                && o.rate_kbps == 500_000
+        }));
+    }
+    let ar2: Vec<String> = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(ar2[13], "0");
+
+    // 3. set-weights accepts hex strict_mask and sets strict_queue=0xff for multi-bit mask
+    {
+        let mut st = io.state.lock().unwrap();
+        st.fail_wan_dl_pipe_errno = None;
+        st.fail_secsch_errno = None;
+        st.qos_ops.clear();
+        let mut qst = st.qos_status.unwrap();
+        qst.sched_count = 1;
+        copy_str_to_buf(&mut qst.scheds[0].ifname, "pon");
+        st.qos_status = Some(qst);
+    }
+    assert_eq!(
+        run_sqm_npu_ctl(
+            &io,
+            &sv(&[
+                "sqm-npu-ctl", "set-weights", "1", "2", "3", "4", "5", "6", "7", "8", "0x03"
+            ])
+        ),
+        0
+    );
+    {
+        let st = io.state.lock().unwrap();
+        let op = ZteNpuQosOpReqV6::from_base(st.qos_ops[0]);
+        assert_eq!(op.strict_queue, 0xff);
+        assert_eq!(op.strict_mask, 0x03);
+        assert_eq!(op.pipe_flags, ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK);
+    }
+    assert_eq!(
+        run_sqm_npu_ctl(
+            &io,
+            &sv(&[
+                "sqm-npu-ctl", "set-weights", "1", "2", "3", "4", "5", "6", "7", "8", "256"
+            ])
+        ),
+        2
+    );
+
+    // 4. stop clears wan_dl_pipe, resets pon_secsch quietly, and skips CLEAR_SHAPER on queue 9
+    {
+        let mut st = io.state.lock().unwrap();
+        st.qos_ops.clear();
+        st.track_qos_clear = true;
+        let mut qst = st.qos_status.unwrap();
+        qst.shaper_count = 1;
+        copy_str_to_buf(&mut qst.shapers[0].ifname, "wan_dl");
+        qst.shapers[0].queue = ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
+        qst.sched_count = 1;
+        copy_str_to_buf(&mut qst.scheds[0].ifname, "pon");
+        qst.scheds[0].reserved =
+            zte_sqm_engine::qos_v6::encode_sched_v6_reserved(0x03, true, 0x0003);
+        st.qos_status = Some(qst);
+    }
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "stop"])), 0);
+    {
+        let st = io.state.lock().unwrap();
+        assert!(st.qos_ops.iter().any(|o| {
+            let v6 = ZteNpuQosOpReqV6::from_base(*o);
+            v6.op == ZTE_NPU_QOS_OP_WAN_DL_PIPE_SET && v6.rate_kbps == 0 && v6.cir_kbps == 0
+        }));
+        assert!(st.qos_ops.iter().any(|o| {
+            let v6 = ZteNpuQosOpReqV6::from_base(*o);
+            v6.op == ZTE_NPU_QOS_OP_SECSCH_SET && v6.cap_raw == 0x0000_00ff && v6.strict_mask == 0
+        }));
+        assert!(!st.qos_ops.iter().any(|o| {
+            o.op == ZTE_NPU_QOS_OP_CLEAR_SHAPER && o.queue == ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE
+        }));
+    }
+}
+
+#[test]
+fn test_sqm_v6_status_json_ext_fields_and_wan_dl_pipe() {
+    use zte_sqm_engine::qos_v6::{encode_sched_v6_reserved, ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE};
+
+    let tmp = TempRoot::new("sqm_v6_status");
+    tmp.write(
+        "/etc/config/sqm-npu",
+        b"config wan 'wan'\n\
+          \toption enabled '1'\n\
+          \toption dl_pipe_mode 'plcr'\n\
+          \toption ecn_ce_mark '1'\n\
+          \toption ecn_cir_pct '80'\n\
+          \toption pon_secsch_enable '1'\n",
+    );
+    tmp.write(
+        "/proc/net/nf_sqm_learn",
+        b"version=5 enabled=1 sensitivity=1 obs_pkts=12 pcq_up_cir_kbps=111 pcq_up_pir_kbps=222 pcq_down_cir_kbps=333 pcq_down_pir_kbps=444\n\
+          counters dpi_bt_handshake=0 hw_port_hints=0 dpi_quic_sni=77\n\
+          queue id=0 flows=0 pkts=0 bytes=0\n",
+    );
+
+    let io = MockCtlIo::new(&tmp.dir);
+    {
+        let mut st = io.state.lock().unwrap();
+        let mut qst = zte_npu_qos_status::default();
+        qst.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_QUEUE_SPLIT;
+        qst.shaper_count = 1;
+        copy_str_to_buf(&mut qst.shapers[0].ifname, "wan_dl");
+        qst.shapers[0].queue = ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE;
+        qst.shapers[0].applied = 1;
+        qst.shapers[0].rate_kbps = 500_000;
+        qst.shapers[0].reserved[0] = 1; // ecn_mark
+        qst.sched_count = 1;
+        copy_str_to_buf(&mut qst.scheds[0].ifname, "pon");
+        qst.scheds[0].strict_queue = 0xff;
+        qst.scheds[0].reserved = encode_sched_v6_reserved(0x03, true, 0x0003);
+        st.qos_status = Some(qst);
+        st.sqm_snap = Some(zte_npu_sqm_snap_req::default());
+        for i in 1..=300u32 {
+            let mut fc = zte_npu_sqm_flow_cap_entry::default();
+            fc.id = i;
+            fc.flows = 1;
+            st.snap_fcaps.push(fc);
+        }
+    }
+
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "status"])), 0);
+    let sj = JParser::parse(&io.take_stdout()).unwrap();
+    assert_eq!(sj.get("sqm_learn_proc_ok").as_bool(), true);
+    let cfg = sj.get("config");
+    assert_eq!(cfg.get("wan_phys").as_str(), "");
+    assert_eq!(cfg.get("strict_q0").as_bool(), true);
+    assert_eq!(cfg.get("strict_mask").as_f64() as u8, 3);
+    assert_eq!(cfg.get("dl_pipe_mode").as_str(), "plcr");
+    assert_eq!(cfg.get("ecn_ce_mark").as_bool(), true);
+    assert_eq!(cfg.get("ecn_cir_pct").as_f64() as u32, 80);
+    assert_eq!(cfg.get("pon_secsch_enable").as_bool(), true);
+    assert_eq!(cfg.get("hw_secsch_active").as_bool(), true);
+    assert_eq!(cfg.get("hw_secsch_sp_mask").as_f64() as u16, 3);
+    assert_eq!(cfg.get("pcq_up_cir_kbps").as_f64() as u64, 111);
+    assert_eq!(cfg.get("pcq_up_pir_kbps").as_f64() as u64, 222);
+    assert_eq!(cfg.get("pcq_down_cir_kbps").as_f64() as u64, 333);
+    assert_eq!(cfg.get("pcq_down_pir_kbps").as_f64() as u64, 444);
+    assert_eq!(sj.get("counters").get("dpi_quic_sni").as_f64() as u64, 77);
+    assert_eq!(sj.get("shapers").as_arr()[0].get("queue").as_str(), "wan_dl_pipe");
+    assert_eq!(sj.get("shapers").as_arr()[0].get("ecn_mark").as_bool(), true);
+    assert_eq!(sj.get("flow_caps").as_arr().len(), 300);
+
+    // Real zero counters in /proc/net/nf_sqm_learn report sqm_learn_proc_ok=true.
+    tmp.write(
+        "/proc/net/nf_sqm_learn",
+        b"version=5 enabled=1 pcq_up_cir_kbps=0 pcq_up_pir_kbps=0 pcq_down_cir_kbps=0 pcq_down_pir_kbps=0\n\
+          counters dpi_bt_handshake=0 dpi_quic_sni=0\n",
+    );
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "status"])), 0);
+    let sj_zero = JParser::parse(&io.take_stdout()).unwrap();
+    assert_eq!(sj_zero.get("sqm_learn_proc_ok").as_bool(), true);
+    assert_eq!(sj_zero.get("counters").get("dpi_quic_sni").as_f64() as u64, 0);
+    assert_eq!(sj_zero.get("config").get("pcq_up_cir_kbps").as_f64() as u64, 0);
+
+    // Legacy /proc/net/nf_sqm_learn missing v6.1 fields reports sqm_learn_proc_ok=false.
+    tmp.write(
+        "/proc/net/nf_sqm_learn",
+        b"version=5 enabled=1 sensitivity=1\ncounters dpi_bt_handshake=0\n",
+    );
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "status"])), 0);
+    let sj_legacy = JParser::parse(&io.take_stdout()).unwrap();
+    assert_eq!(sj_legacy.get("sqm_learn_proc_ok").as_bool(), false);
+
+    // Missing /proc/net/nf_sqm_learn reports sqm_learn_proc_ok=false while keeping zeroed numeric fields.
+    fs::remove_file(tmp.path("/proc/net/nf_sqm_learn")).unwrap();
+    {
+        // Queue 9 ("wan_dl") must be skipped in favor of physical queue 8 ("eth1").
+        let mut st = io.state.lock().unwrap();
+        let mut qst = st.qos_status.unwrap();
+        qst.shaper_count = 2;
+        copy_str_to_buf(&mut qst.shapers[1].ifname, "eth1");
+        qst.shapers[1].queue = 8;
+        st.qos_status = Some(qst);
+    }
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "status"])), 0);
+    let sj_miss = JParser::parse(&io.take_stdout()).unwrap();
+    assert_eq!(sj_miss.get("sqm_learn_proc_ok").as_bool(), false);
+    assert_eq!(sj_miss.get("counters").get("dpi_quic_sni").as_f64() as u64, 0);
+    assert_eq!(sj_miss.get("config").get("pcq_up_cir_kbps").as_f64() as u64, 0);
+    assert_eq!(sj_miss.get("config").get("wan_phys").as_str(), "eth1");
+}
+
+#[test]
+fn test_sqm_v6_autorate_q0_cap_and_set_weights_errors() {
+    use crate::policy::{build_autorate_args_content_v6, compute_apply_params};
+
+    // Autorate args must inherit resolved wan_q_caps_pct[0], falling back to q0_cap_percent (default 25).
+    let base_uci = "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption upload '100000'\n\toption download '500000'\n\toption autorate '1'\n";
+    let d_def = UciDoc::parse(base_uci);
+    let w_def = d_def.find_named(Some("wan"), Some("wan")).unwrap();
+    let ar_def: Vec<String> = build_autorate_args_content_v6(
+        w_def,
+        &compute_apply_params(w_def),
+        "pon",
+        &["lan1".to_string()],
+        true,
+        true,
+        85,
+    )
+    .unwrap()
+    .lines()
+    .map(String::from)
+    .collect();
+    assert_eq!(ar_def[12], "25");
+
+    let d_custom = UciDoc::parse(&format!(
+        "{base_uci}\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '42 50 0 0 0 0 80 60'\n"
+    ));
+    let w_custom = d_custom.find_named(Some("wan"), Some("wan")).unwrap();
+    let ar_custom: Vec<String> = build_autorate_args_content_v6(
+        w_custom,
+        &compute_apply_params(w_custom),
+        "pon",
+        &["lan1".to_string()],
+        true,
+        true,
+        85,
+    )
+    .unwrap()
+    .lines()
+    .map(String::from)
+    .collect();
+    assert_eq!(ar_custom[12], "42");
+
+    let d_bad_tok = UciDoc::parse(&format!(
+        "{base_uci}\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '150 50'\n"
+    ));
+    let w_bad = d_bad_tok.find_named(Some("wan"), Some("wan")).unwrap();
+    let ar_bad: Vec<String> = build_autorate_args_content_v6(
+        w_bad,
+        &compute_apply_params(w_bad),
+        "pon",
+        &["lan1".to_string()],
+        true,
+        true,
+        85,
+    )
+    .unwrap()
+    .lines()
+    .map(String::from)
+    .collect();
+    assert_eq!(ar_bad[12], "30");
+
+    // set-weights must propagate GET_QOS_STATUS, SET_SCHED, UCI load, and UCI save failures.
+    let tmp = TempRoot::new("sqm_set_weights_err");
+    let io = MockCtlIo::new(&tmp.dir);
+    let args = sv(&["sqm-npu-ctl", "set-weights", "1", "2", "3", "4", "5", "6", "7", "8", "0x01"]);
+    assert_eq!(run_sqm_npu_ctl(&io, &args), 1);
+    assert!(io.take_stderr().contains("get qos status failed"));
+
+    {
+        let mut st = io.state.lock().unwrap();
+        let mut qst = zte_npu_qos_status::default();
+        qst.sched_count = 1;
+        copy_str_to_buf(&mut qst.scheds[0].ifname, "pon");
+        st.qos_status = Some(qst);
+        st.fail_set_sched_errno = Some(5);
+    }
+    assert_eq!(run_sqm_npu_ctl(&io, &args), 1);
+    assert!(io.take_stderr().contains("set sched pon failed"));
+
+    // Non-ENOENT UCI read failure when strict mask omitted.
+    fs::create_dir_all(tmp.path("/etc/config/sqm-npu")).unwrap();
+    let args_no_strict = sv(&["sqm-npu-ctl", "set-weights", "1", "2", "3", "4", "5", "6", "7", "8"]);
+    assert_eq!(run_sqm_npu_ctl(&io, &args_no_strict), 1);
+    assert!(io.take_stderr().contains("failed to read /etc/config/sqm-npu"));
+    fs::remove_dir(tmp.path("/etc/config/sqm-npu")).unwrap();
+
+    // UCI save failure when root_prefix is None and /sbin/uci is executable.
+    struct UciFailIo<'a> {
+        inner: &'a MockCtlIo,
+        fail_needle: &'a str,
+        uci_calls: Mutex<Vec<Vec<String>>>,
+    }
+    impl CtlIo for UciFailIo<'_> {
+        fn ctl_call(&self, req: c_ulong, arg: *mut c_void, writable: bool) -> Result<(), i32> {
+            self.inner.ctl_call(req, arg, writable)
+        }
+        fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+            panic!("set-weights must not use uci batch via exec_pipe_stdin");
+        }
+        fn exec_capture(&self, argv: &[&str]) -> Result<String, i32> {
+            if argv.first() == Some(&"/sbin/uci") {
+                let cmd: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+                let joined = cmd.join(" ");
+                self.uci_calls.lock().unwrap().push(cmd);
+                if joined.contains(self.fail_needle) {
+                    return Err(5);
+                }
+                return Ok(String::new());
+            }
+            self.inner.exec_capture(argv)
+        }
+        fn exec_capture_env(&self, argv: &[&str], k: &str, v: &str) -> Result<String, i32> {
+            self.inner.exec_capture_env(argv, k, v)
+        }
+        fn path_executable(&self, abs_path: &str) -> bool {
+            abs_path == "/sbin/uci"
+        }
+        fn root_prefix(&self) -> Option<&str> {
+            None
+        }
+        fn now_epoch(&self) -> i64 {
+            self.inner.now_epoch()
+        }
+        fn local_tm(&self, epoch: i64) -> Option<LocalTime> {
+            self.inner.local_tm(epoch)
+        }
+        fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+            self.inner.tz_offset_minutes()
+        }
+        fn mono_ns(&self) -> u64 {
+            self.inner.mono_ns()
+        }
+        fn clock_synced(&self) -> bool {
+            self.inner.clock_synced()
+        }
+        fn write_stdout(&self, s: &str) {
+            self.inner.write_stdout(s);
+        }
+        fn write_stderr(&self, s: &str) {
+            self.inner.write_stderr(s);
+        }
+        fn sqm_cmd(&self, cmd: &str) -> Result<(), i32> {
+            self.inner.sqm_cmd(cmd)
+        }
+    }
+    {
+        let mut st = io.state.lock().unwrap();
+        st.fail_set_sched_errno = None;
+        st.qos_ops.clear();
+    }
+    let uci_fail_io = UciFailIo {
+        inner: &io,
+        fail_needle: "strict_mask",
+        uci_calls: Mutex::new(Vec::new()),
+    };
+    assert_eq!(run_sqm_npu_ctl(&uci_fail_io, &args), 1);
+    assert!(io.take_stderr().contains("failed to save weights to UCI"));
+    assert!(io.state.lock().unwrap().qos_ops.is_empty());
+    {
+        let calls = uci_fail_io.uci_calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[2], vec!["/sbin/uci", "revert", "sqm-npu"]);
+        assert!(!calls.iter().any(|c| c.get(1).map(String::as_str) == Some("commit")));
+    }
 }

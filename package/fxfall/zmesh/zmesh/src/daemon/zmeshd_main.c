@@ -2316,11 +2316,55 @@ static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 		       "%s", st->ft_block_reason);
 }
 
+static bool zmesh_is_placeholder_ssid(const char *s)
+{
+	const char *p, *end;
+	size_t len;
+
+	if (!s)
+		return true;
+	p = s;
+	while (*p != '\0' && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+			      *p == '\f' || *p == '\v'))
+		p++;
+	end = p + strlen(p);
+	while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' ||
+			   end[-1] == '\n' || end[-1] == '\f' || end[-1] == '\v'))
+		end--;
+	len = (size_t)(end - p);
+	if (len == 0U)
+		return true;
+	if (len == 5U && strncasecmp(p, "zmesh", 5U) == 0)
+		return true;
+	if (len == 4U && strncasecmp(p, "zwrt", 4U) == 0)
+		return true;
+	return false;
+}
+
+static bool zmesh_has_placeholder_local_sync_ssid(const struct zmeshd_state *st)
+{
+	if (!st)
+		return true;
+	if (zmesh_is_placeholder_ssid(st->intent.ssid))
+		return true;
+	if (st->intent.ssid_5g[0] != '\0' && zmesh_is_placeholder_ssid(st->intent.ssid_5g))
+		return true;
+	return false;
+}
+
 static void spawn_local_wifi_sync_nonblocking(const struct zmeshd_state *st)
 {
 	pid_t pid;
+	const char *skip_env;
 
 	if (!st || !st->allow_local_wifi_exec)
+		return;
+	skip_env = getenv("ZMESH_SKIP_LOCAL_SYNC");
+	if (skip_env && strcmp(skip_env, "1") == 0)
+		return;
+	if (access("/var/run/zmesh/skip_local_sync", F_OK) == 0)
+		return;
+	if (zmesh_has_placeholder_local_sync_ssid(st))
 		return;
 	if (access("/usr/libexec/zmesh/sync-local-wifi", X_OK) != 0)
 		return;
@@ -2335,7 +2379,9 @@ static void spawn_local_wifi_sync_nonblocking(const struct zmeshd_state *st)
 }
 
 ZMESH_NOINLINE
-static void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms)
+static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
+					 uint64_t now_ms,
+					 bool allow_local_sync)
 {
 	bool enc_allows_ft, has_hetero = false, want_11r = false, flipped = false;
 	char blocker[48] = "none";
@@ -2417,7 +2463,8 @@ static void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms)
 	if (flipped) {
 		st->nr_sync_pending = true;
 		st->nr_dirty_since_ms = now_ms;
-		spawn_local_wifi_sync_nonblocking(st);
+		if (allow_local_sync && !zmesh_has_placeholder_local_sync_ssid(st))
+			spawn_local_wifi_sync_nonblocking(st);
 	}
 
 	build_host_api(st, &hapi);
@@ -2444,6 +2491,12 @@ static void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms)
 			st->node_ft_mdid[i]   = mdid;
 		}
 	}
+}
+
+ZMESH_NOINLINE
+static void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms)
+{
+	zmeshd_reconcile_ft_state_ex(st, now_ms, true);
 }
 
 /* ---- M4: Unicast 7-Protocol Steering Dispatch & Multi-Factor Arbitrator ---- */
@@ -3313,7 +3366,10 @@ static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 		if (fgets(buf, sizeof(buf), pfp)) {
 			pno = strtoul(buf, NULL, 0);
 			if (pno == (unsigned long)found_port) {
-				(void)snprintf(port_out, port_sz, "%s", de->d_name);
+				size_t nl = strnlen(de->d_name, port_sz - 1U);
+
+				memcpy(port_out, de->d_name, nl);
+				port_out[nl] = '\0';
 				fclose(pfp);
 				closedir(dir);
 				return true;
@@ -3652,7 +3708,8 @@ static const char *backhaul_name(zmesh_backhaul_tier_t b)
 
 ZMESH_NOINLINE
 static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
-				     uint8_t cnt, char *out, size_t out_sz,
+				     uint8_t cnt, uint64_t now_ms,
+				     char *out, size_t out_sz,
 				     size_t *pos_io)
 {
 	size_t pos = *pos_io;
@@ -3660,6 +3717,8 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 
 	for (c = 0U; c < cnt && c < ZMESH_MAX_REMOTE_CLIENTS; ++c) {
 		const struct zmesh_client_ir *ci = &clients[c].info;
+		uint64_t seen_ms = clients[c].last_seen_ms;
+		uint64_t age_ms = (seen_ms > 0U && now_ms >= seen_ms) ? (now_ms - seen_ms) : 0U;
 		char smac[18], sbss[18], cip[64], chost[128], ctype[24];
 		char cband[24], cvap[32], cport[32], cphy[32];
 		int n;
@@ -3679,12 +3738,15 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 			     "\"hostname\":\"%s\",\"conn_type\":\"%s\",\"band\":\"%s\","
 			     "\"vap_role\":\"%s\",\"port_label\":\"%s\",\"phy_mode\":\"%s\","
 			     "\"signal\":%d,\"tx_mbps\":%u,\"rx_mbps\":%u,"
-			     "\"online_sec\":%u,\"roam_count\":%u}",
+			     "\"online_sec\":%u,\"roam_count\":%u,"
+			     "\"last_seen_ms\":%llu,\"age_ms\":%llu}",
 			     (c > 0U) ? "," : "", smac, sbss, cip,
 			     chost, ctype, cband, cvap, cport, cphy,
 			     (int)ci->signal_dbm, (unsigned)ci->tx_mbps,
 			     (unsigned)ci->rx_mbps, (unsigned)ci->online_sec,
-			     (unsigned)ci->roam_count);
+			     (unsigned)ci->roam_count,
+			     (unsigned long long)seen_ms,
+			     (unsigned long long)age_ms);
 		if (n < 0 || (size_t)n >= out_sz - pos - 8U)
 			return false;
 		pos += (size_t)n;
@@ -3698,6 +3760,8 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 {
 	size_t pos = 0U, i;
 	int n;
+
+	uint64_t now_ms = zmesh_mono_ms();
 
 	if (!st || !out || out_sz < 16U)
 		return 0U;
@@ -3852,7 +3916,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		pos += (size_t)n;
 
 		if (!append_node_clients_json(st->node_clients[i], st->node_client_cnt[i],
-					      out, out_sz, &pos)) {
+					      now_ms, out, out_sz, &pos)) {
 			pos = node_start;
 			out[pos] = '\0';
 			break;
@@ -4032,10 +4096,14 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 {
 	char ssid[33] = "", psk[65] = "", enc[32] = "";
 	char ssid5[33] = "", psk5[65] = "", enc5[32] = "";
-	bool sc = true;
+	bool sc = true, remote_only = false, sync_local = true, allow_local;
 	struct zmesh_mod_host_api host;
 	struct zmesh_action_ir sync_act;
 	size_t i, sent = 0U;
+
+	(void)json_get_bool(req, "remote_only", &remote_only);
+	(void)json_get_bool(req, "sync_local", &sync_local);
+	allow_local = (!remote_only && sync_local);
 
 	if (json_get_str(req, "ssid", ssid, sizeof(ssid)) && ssid[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);
@@ -4055,7 +4123,7 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	if (json_get_str(req, "passphrase_5g", psk5, sizeof(psk5)) &&
 	    (psk5[0] || (st->intent.akm_mask_5g & ZMESH_AKM_OPEN) != 0U))
 		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%s", psk5);
-	zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
+	zmeshd_reconcile_ft_state_ex(st, zmesh_mono_ms(), allow_local);
 	st->intent.tx_id++;
 	st->sync_count++;
 

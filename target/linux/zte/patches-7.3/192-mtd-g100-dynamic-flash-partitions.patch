@@ -1,0 +1,379 @@
+Subject: [PATCH] mtd: spi-nand: dynamic flash partition tables and UBI auto-expansion
+
+Support unified G100 firmware images across 256 MiB / 512 MiB / 1 GiB /
+2 GiB+ SPI-NAND chips with no upper capacity cap:
+
+- Allow __mtd_device_parse_register() to register explicit partitions in
+  partitions-only mode when nr_parts > 0, while keeping -EOPNOTSUPP for
+  CONFIG_MTD_PARTITIONED_MASTER, -ENODATA when nr_parts == 0, and never
+  registering the whole MTD master.
+- Export mtd_device_register_fixed_partitions_only() using an empty parser
+  list so no default parser runs.
+- In spinand_probe(), opt in strictly when DT has child "partitions-256m"
+  or "partitions" carries "zte,auto-expand-ubi". Select the 256 MiB or
+  512 MiB U-Boot base layout (including FIT magic 0xd00dfeed fallback at
+  0x1700000 vs 0x1c00000 on 17N3 boards with upgraded flash), dynamically
+  expand "ubi" to fill the chip minus max(4 MiB, 16 * erasesize), and
+  relocate a trailing read-only "reserved" partition if present.
+
+--- a/drivers/mtd/mtdcore.c
++++ b/drivers/mtd/mtdcore.c
+@@ -1160,11 +1160,11 @@
+ 
+ 	if (ret > 0) {
+ 		ret = 0;
++	} else if (nr_parts > 0) {
++		ret = add_mtd_partitions(mtd, parts, nr_parts);
+ 	} else if (partitions_only) {
+ 		if (!ret)
+ 			ret = -ENODATA;
+-	} else if (nr_parts) {
+-		ret = add_mtd_partitions(mtd, parts, nr_parts);
+ 	} else if (!device_is_registered(&mtd->dev)) {
+ 		ret = add_mtd_device(mtd);
+ 	} else {
+@@ -1250,6 +1250,32 @@
+ 					   true);
+ }
+ EXPORT_SYMBOL_GPL(mtd_device_parse_register_partitions_only);
++
++/**
++ * mtd_device_register_fixed_partitions_only - register explicit partitions only
++ * @mtd: the MTD device whose partitions must be registered
++ * @parts: explicit partitions to register
++ * @nr_parts: number of partitions; must be positive
++ *
++ * Register pre-parsed fixed partitions without running partition parsers and
++ * without ever exposing the whole MTD master.  Incompatible with
++ * %MTD_PARTITIONED_MASTER.
++ *
++ * Return: zero on success or a negative error code on failure.
++ */
++int mtd_device_register_fixed_partitions_only(struct mtd_info *mtd,
++					      const struct mtd_partition *parts,
++					      int nr_parts)
++{
++	static const char * const no_parsers[] = { NULL };
++
++	if (!parts || nr_parts <= 0)
++		return -ENODATA;
++
++	return __mtd_device_parse_register(mtd, no_parsers, NULL, parts,
++					   nr_parts, true);
++}
++EXPORT_SYMBOL_GPL(mtd_device_register_fixed_partitions_only);
+ 
+ /**
+  * mtd_device_unregister - unregister an existing MTD device.
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -15,7 +15,10 @@
+ #include <linux/module.h>
++#include <linux/math.h>
++#include <linux/mtd/partitions.h>
+ #include <linux/mtd/spinand.h>
+ #include <linux/of.h>
+ #include <linux/property.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/spi/spi.h>
+@@ -2228,10 +2231,242 @@
+ 
++static bool spinand_has_fit_magic_at(struct mtd_info *mtd, u64 base_off)
++{
++	u64 step = mtd->erasesize;
++	u64 limit, off;
++
++	if (!step || base_off >= mtd->size || (base_off & (step - 1)))
++		return false;
++
++	limit = (mtd->size - base_off > SZ_1M) ? base_off + SZ_1M : mtd->size;
++
++	for (off = base_off; off < limit; ) {
++		u8 buf[4];
++		size_t retlen = 0;
++		int ret;
++
++		if ((loff_t)off < 0 || limit - off < sizeof(buf) ||
++		    mtd->size - off < sizeof(buf))
++			return false;
++
++		ret = mtd_block_isbad(mtd, (loff_t)off);
++		if (ret > 0) {
++			if (limit - off <= step)
++				break;
++			off += step;
++			continue;
++		}
++		if (ret < 0)
++			return false;
++
++		ret = mtd_read(mtd, (loff_t)off, sizeof(buf), &retlen, buf);
++		if ((ret && ret != -EUCLEAN) || retlen != sizeof(buf))
++			return false;
++
++		return buf[0] == 0xd0 && buf[1] == 0x0d &&
++		       buf[2] == 0xfe && buf[3] == 0xed;
++	}
++
++	return false;
++}
++
++static int spinand_register_dynamic_partitions(struct device *dev,
++					       struct mtd_info *mtd,
++					       struct device_node *part_512m,
++					       struct device_node *part_256m)
++{
++	struct device_node *chosen = NULL;
++	struct device_node *pp;
++	struct mtd_partition *parts;
++	u32 addr_cells = 1, size_cells = 1;
++	u64 ubi_offset = 0, ubi_size = 0;
++	int nr_parts, i = 0, j, ubi_idx = -1, ret;
++
++	if (mtd->size < SZ_256M || !mtd->erasesize ||
++	    (mtd->erasesize & (mtd->erasesize - 1))) {
++		dev_err(dev, "unsupported SPI-NAND geometry: size=%llu peb=%u\n",
++			(unsigned long long)mtd->size, mtd->erasesize);
++		return -EINVAL;
++	}
++
++	if (mtd->size == SZ_256M) {
++		chosen = part_256m;
++	} else if (mtd->size >= SZ_512M) {
++		chosen = part_512m;
++		if (part_256m &&
++		    !spinand_has_fit_magic_at(mtd, 0x01c00000) &&
++		    spinand_has_fit_magic_at(mtd, 0x01700000))
++			chosen = part_256m;
++	} else {
++		dev_err(dev, "unsupported SPI-NAND size: %llu bytes\n",
++			(unsigned long long)mtd->size);
++		return -EINVAL;
++	}
++
++	if (!chosen || !of_device_is_compatible(chosen, "fixed-partitions")) {
++		dev_err(dev, "no compatible fixed-partitions table for %llu MiB flash\n",
++			(unsigned long long)(mtd->size >> 20));
++		return -EINVAL;
++	}
++
++	of_property_read_u32(chosen, "#address-cells", &addr_cells);
++	of_property_read_u32(chosen, "#size-cells", &size_cells);
++	if (!addr_cells || addr_cells > 2 || !size_cells || size_cells > 2)
++		return -EINVAL;
++
++	nr_parts = of_get_available_child_count(chosen);
++	if (nr_parts <= 0)
++		return -EINVAL;
++
++	parts = devm_kcalloc(dev, nr_parts, sizeof(*parts), GFP_KERNEL);
++	if (!parts)
++		return -ENOMEM;
++
++	for_each_available_child_of_node(chosen, pp) {
++		const __be32 *reg;
++		const char *label = NULL;
++		int len;
++
++		if (i >= nr_parts) {
++			of_node_put(pp);
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		reg = of_get_property(pp, "reg", &len);
++		if (!reg || len != (int)((addr_cells + size_cells) * sizeof(__be32))) {
++			of_node_put(pp);
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		parts[i].offset = of_read_number(reg, addr_cells);
++		parts[i].size = of_read_number(reg + addr_cells, size_cells);
++
++		if (of_property_read_string(pp, "label", &label) || !label)
++			label = pp->name;
++		parts[i].name = devm_kstrdup(dev, label, GFP_KERNEL);
++		if (!parts[i].name) {
++			of_node_put(pp);
++			ret = -ENOMEM;
++			goto out_put_nodes;
++		}
++
++		if (of_property_read_bool(pp, "read-only"))
++			parts[i].mask_flags |= MTD_WRITEABLE;
++
++		if (!strcmp(parts[i].name, "ubi")) {
++			if (ubi_idx >= 0) {
++				of_node_put(pp);
++				ret = -EINVAL;
++				goto out_put_nodes;
++			}
++			ubi_idx = i;
++		}
++
++		parts[i].of_node = of_node_get(pp);
++		i++;
++	}
++
++	nr_parts = i;
++	if (nr_parts <= 0)
++		return -EINVAL;
++
++	if (of_property_read_bool(chosen, "zte,auto-expand-ubi")) {
++		u64 tail_margin, extra_tail, base_size, min_ubi_size;
++		u64 old_ubi_end, dyn_ubi_size;
++
++		if (ubi_idx < 0 || !parts[ubi_idx].size) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		base_size = parts[ubi_idx].size;
++		ubi_offset = parts[ubi_idx].offset;
++		if ((ubi_offset & (u64)(mtd->erasesize - 1)) ||
++		    ubi_offset > mtd->size ||
++		    base_size > mtd->size - ubi_offset) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		tail_margin = max_t(u64, SZ_4M, (u64)mtd->erasesize * 16ULL);
++		if (mtd->size - ubi_offset <= tail_margin) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		old_ubi_end = ubi_offset + base_size;
++		dyn_ubi_size = round_down(mtd->size - ubi_offset - tail_margin,
++					  (u64)mtd->erasesize);
++		extra_tail = (tail_margin > SZ_4M) ? (tail_margin - SZ_4M) : 0ULL;
++		min_ubi_size = (base_size > extra_tail) ?
++			       (base_size - extra_tail) : base_size;
++		if (min_ubi_size < SZ_64M || dyn_ubi_size < min_ubi_size) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		if (ubi_idx == nr_parts - 2) {
++			struct mtd_partition *tail = &parts[nr_parts - 1];
++
++			if (!tail->name || strcmp(tail->name, "reserved") ||
++			    !(tail->mask_flags & MTD_WRITEABLE) ||
++			    tail->offset != old_ubi_end) {
++				ret = -EINVAL;
++				goto out_put_nodes;
++			}
++			tail->offset = ubi_offset + dyn_ubi_size;
++			tail->size = mtd->size - tail->offset;
++		} else if (ubi_idx != nr_parts - 1) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++
++		parts[ubi_idx].size = dyn_ubi_size;
++	}
++
++	for (i = 0; i < nr_parts; i++) {
++		if (!parts[i].size || parts[i].offset > mtd->size ||
++		    parts[i].size > mtd->size - parts[i].offset) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++		if (i > 0 &&
++		    parts[i].offset < parts[i - 1].offset + parts[i - 1].size) {
++			ret = -EINVAL;
++			goto out_put_nodes;
++		}
++	}
++
++	if (ubi_idx >= 0) {
++		ubi_offset = parts[ubi_idx].offset;
++		ubi_size = parts[ubi_idx].size;
++	}
++
++	dev_info(dev,
++		 "dynamic SPI-NAND layout: %llu MiB (peb=%u KiB, table=%s, ubi=%llu MiB @ 0x%llx)\n",
++		 (unsigned long long)(mtd->size >> 20),
++		 mtd->erasesize >> 10,
++		 chosen->name,
++		 (unsigned long long)(ubi_size >> 20),
++		 (unsigned long long)ubi_offset);
++
++	ret = mtd_device_register_fixed_partitions_only(mtd, parts, nr_parts);
++
++out_put_nodes:
++	for (j = 0; j < nr_parts; j++)
++		of_node_put(parts[j].of_node);
++	return ret;
++}
++
+ static int spinand_probe(struct spi_mem *mem)
+ {
+ 	static const char * const ofpart_types[] = { "ofpart", NULL };
+ 	struct spinand_device *spinand;
+ 	struct device_node *partitions;
++	struct device_node *partitions_256m;
+ 	struct mtd_info *mtd;
+ 	bool fixed_partitions = false;
++	bool dynamic_partitions;
+ 	bool partitions_only;
+ 	int ret;
+@@ -2259,18 +2494,32 @@
+ 	if (partitions_only) {
+ 		partitions = of_get_child_by_name(mem->spi->dev.of_node,
+ 						  "partitions");
+-		if (partitions)
+-			fixed_partitions = of_device_is_compatible(partitions,
+-								   "fixed-partitions");
++		partitions_256m = of_get_child_by_name(mem->spi->dev.of_node,
++						       "partitions-256m");
++		dynamic_partitions = partitions_256m ||
++			(partitions &&
++			 of_property_read_bool(partitions, "zte,auto-expand-ubi"));
++		if (dynamic_partitions) {
++			ret = spinand_register_dynamic_partitions(&mem->spi->dev,
++								  mtd, partitions,
++								  partitions_256m);
++		} else {
++			if (partitions)
++				fixed_partitions = of_device_is_compatible(partitions,
++									   "fixed-partitions");
++			if (!fixed_partitions) {
++				of_node_put(partitions_256m);
++				of_node_put(partitions);
++				dev_err(&mem->spi->dev,
++					"partitions-only mode requires fixed partitions\n");
++				ret = -EINVAL;
++				goto err_spinand_cleanup;
++			}
++
++			ret = mtd_device_parse_register_partitions_only(mtd, ofpart_types, NULL);
++		}
++		of_node_put(partitions_256m);
+ 		of_node_put(partitions);
+-		if (!fixed_partitions) {
+-			dev_err(&mem->spi->dev,
+-				"partitions-only mode requires fixed partitions\n");
+-			ret = -EINVAL;
+-			goto err_spinand_cleanup;
+-		}
+-
+-		ret = mtd_device_parse_register_partitions_only(mtd, ofpart_types, NULL);
+ 	} else {
+ 		ret = mtd_device_register(mtd, NULL, 0);
+ 	}
+--- a/include/linux/mtd/mtd.h
++++ b/include/linux/mtd/mtd.h
+@@ -687,6 +687,9 @@
+ int mtd_device_parse_register_partitions_only(struct mtd_info *mtd,
+ 					      const char * const *part_probe_types,
+ 					      struct mtd_part_parser_data *parser_data);
++int mtd_device_register_fixed_partitions_only(struct mtd_info *mtd,
++					      const struct mtd_partition *parts,
++					      int nr_parts);
+ #define mtd_device_register(master, parts, nr_parts)	\
+ 	mtd_device_parse_register(master, NULL, NULL, parts, nr_parts)
+ extern int mtd_device_unregister(struct mtd_info *master);

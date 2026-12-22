@@ -1141,6 +1141,7 @@ fn resp_result_only(
 /// Process an incoming OMCI PDU (baseline `0x0a` or extended `0x0b`).
 /// Returns `Ok(tx_len)` on success (`0` if no response is required) or `Err(-errno)`.
 pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, i32> {
+    ctx.olt_reboot_pending_tx = false;
     ctx.rx_messages += 1;
 
     if rx.len() < 10 {
@@ -2103,11 +2104,10 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
         }
 
         OMCI_ACT_REBOOT => {
-            ctx.log_event(
-                "omci",
-                format!("Reboot ack class={class_id} eid=0x{entity_id:04x} tci=0x{tci:04x}"),
-            );
-            Ok(resp_result_only(
+            // Huawei OLTs send ONU-G (ME 256, inst 0) Reboot right after O5 when the previous
+            // session ended uncleanly. Answer immediately; pond arms the 500ms timer only
+            // after the full response PDU is written to /dev/zte-pon.
+            let resp_len = resp_result_only(
                 ctx,
                 tci,
                 action,
@@ -2116,7 +2116,15 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 entity_id,
                 OMCI_RES_SUCCESS,
                 tx,
-            ))
+            );
+            if resp_len > 0 && class_id == 256 && entity_id == 0 && ctx.olt_reboot_due_ms == 0 {
+                ctx.olt_reboot_pending_tx = true;
+            }
+            ctx.log_event(
+                "omci",
+                format!("Reboot ack class={class_id} eid=0x{entity_id:04x} tci=0x{tci:04x}"),
+            );
+            Ok(resp_len)
         }
 
         _ => {

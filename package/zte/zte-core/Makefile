@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=4.2.2
+PKG_VERSION:=4.3
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 

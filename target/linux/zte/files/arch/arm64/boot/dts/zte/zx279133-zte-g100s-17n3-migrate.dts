@@ -11,3 +11,7 @@
 &g100s_ubi_part {
 	/delete-property/ compatible;
 };
+
+&g100s_ubi_part_256m {
+	/delete-property/ compatible;
+};
