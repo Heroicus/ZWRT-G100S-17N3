@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-23T11:44:16Z",
+  "generated_at": "2026-12-23T12:21:25Z",
   "channels": {
     "stable": {
-      "version": "4.6.2",
-      "published_at": "2026-12-23T11:44:16Z",
-      "notes": "FerroOS v4.6.2（seq=462，Linux 7.3.10 r31）：\n- 移除 zwrt-txcfg 双轨中间层与 10 个已退役旧 crate（净删 5.8 万行），全面直连 OpenWrt 原生 UCI 与 .tar.gz 备份/恢复，根治备份页配置脱节；\n- Wi-Fi 7 MLO 体验与吞吐优化：修复 MLO 终端信号强度缺失（ACK_SIGNAL 回退），放行静态声明 EMLSR 能力终端进入硬件 WOE，内核补丁 760（IDM 锁合并、23 个 MLD vport、就地更新免全表 reset、惰性读 CPU_DMAD_RD），冷启动等待 MLD 入桥再重载 fw4，按硬件能力启用 EHT Beamforming；\n- ZMesh 拓扑发现与 WDS 4addr 桥接修复（zmesh r14 / hostapd r12 / wifi-scripts r6），统一概览与终端列表统计口径；\n- FTTR 停服务与仅关激光语义分离（zte-fttrd r20）；17N6 专用用户态 JFFS2 preinit 校准提取，消除启动 ENOENT 与内核 JFFS2 CRC 告警。",
+      "version": "4.6.3",
+      "published_at": "2026-12-23T12:21:25Z",
+      "notes": "FerroOS v4.6.3（seq=463，Linux 7.3.10 r31）：\n- T0 热修（firewall4 r5）：修复 fw4.uc 过滤 ZeroTier zt* TUN 接口的正则误杀 Wi-Fi 7 MLO 接口 zte-mld0 导致 MLO 流量绕过 NPU 硬件流表的问题，恢复 zte-mld0 自动纳入 flowtable ft 硬件卸载；\n- 消除首次打开 Web 后台双核 CPU 瞬时打满：ferro-apid 缓存升级为真 Singleflight 并缓存 npu_status 的 nft/iw/hostapd_cli 探针，前端合并首屏重复请求并错峰触发次级探测；\n- 修复保留配置升级自装软件源插件丢失：sysupgrade 排除旧清单/.done 覆盖并直接对比 /lib/apk/db/installed 与 /etc/apk/world，restore-user-packages 增强多节点探测、失败重试与日志落盘。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-4.6.2-256M-ota-bridge.bin",
+          "filename": "FerroOS-G100-17N3-4.6.3-256M-ota-bridge.bin",
           "size": 31775041,
-          "sha256": "fd4712c45d3758ea0f8f2cd8601c1eaca59c42d9d2745a51c6876bfb82cff0d7",
+          "sha256": "355b12d6517f590293376e2026192226d7a7d48ac888d529da6df175d10924e9",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N3-4.6.2-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.3/FerroOS-G100-17N3-4.6.3-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-4.6.2.bin",
+          "filename": "FerroOS-G100-17N6-4.6.3.bin",
           "size": 31775345,
-          "sha256": "6841b5a3a0570731449c4093b186f9ce95e7e2a7cc7c1bef05140d56c7f52ccc",
+          "sha256": "fb2ebcf4bf0b3181229fc69542a53ccf8d3dbd3f57302187920e1fa0fada11f0",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N6-4.6.2.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.3/FerroOS-G100-17N6-4.6.3.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-4.6.2.bin",
+          "filename": "FerroOS-G100-17N3-4.6.3.bin",
           "size": 31775387,
-          "sha256": "a23f13812ca83093006e5c1d08909425228a964e2d1883e4918f4d8154c69be8",
+          "sha256": "b81be8985f674b80e56cbed090dfcb8dcc42a4a9cfadc166fe4600123484be95",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N3-4.6.2.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.3/FerroOS-G100-17N3-4.6.3.bin"
         }
       },
-      "build_id": "6e2c7d1ee48acab6c0b4cac8c084fd7d42734280",
-      "release_sequence": 462,
-      "expires_at": 1829562256
+      "build_id": "2a76447853397cc8265e2e127c10e70f167fbf0a",
+      "release_sequence": 463,
+      "expires_at": 1829564485
     },
     "beta": null
   }
