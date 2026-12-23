@@ -185,15 +185,15 @@ pub(super) fn cached_string(
     fetcher: fn() -> Option<String>,
 ) -> Option<String> {
     let mtx = cell.get_or_init(|| Mutex::new(TtlCache::new()));
+    // True per-cache singleflight: hold this cache's dedicated mutex across a cold
+    // refresh so concurrent first-load REST + SSE callers share one probe instead of
+    // running 3x parallel collectors on a dual-core A53.
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
     let now = monotonic_ms();
-    {
-        let g = mtx.lock().unwrap();
-        if g.value.is_some() && now.saturating_sub(g.fetched_ms) < ttl_ms {
-            return g.value.clone();
-        }
+    if g.value.is_some() && now.saturating_sub(g.fetched_ms) < ttl_ms {
+        return g.value.clone();
     }
     let fresh = fetcher();
-    let mut g = mtx.lock().unwrap();
     let now2 = monotonic_ms();
     if fresh.is_some() {
         g.fetched_ms = now2;
@@ -216,7 +216,7 @@ pub(super) fn is_valid_json_obj(s: &str) -> bool {
 /// Tuned hardware collector cache TTLs (zero-fork in-process collectors with immediate write-path
 /// invalidation so dual-core A53 routers keep low CPU even under concurrent SSE + REST).
 pub const TTL_PON_HOME_MS: u64 = 4_000;
-pub const TTL_NPU_STATUS_MS: u64 = 5_000;
+pub const TTL_NPU_STATUS_MS: u64 = 10_000;
 pub const TTL_WIFI7_STATUS_MS: u64 = 15_000;
 pub const TTL_LOWLAT_STATUS_MS: u64 = 10_000;
 pub const TTL_SQM_STATUS_MS: u64 = 5_000;
@@ -400,7 +400,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         assert_eq!(TTL_PON_HOME_MS, 4_000);
-        assert_eq!(TTL_NPU_STATUS_MS, 5_000);
+        assert_eq!(TTL_NPU_STATUS_MS, 10_000);
         assert_eq!(TTL_WIFI7_STATUS_MS, 15_000);
         assert_eq!(TTL_LOWLAT_STATUS_MS, 10_000);
         assert_eq!(TTL_SQM_STATUS_MS, 5_000);
@@ -408,14 +408,18 @@ mod tests {
         static TEST_CELL: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         fn mock_fetch() -> Option<String> {
+            std::thread::sleep(Duration::from_millis(25));
             let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
             Some(format!("{{\"seq\":{n}}}"))
         }
 
-        let v1 = cached_string(&TEST_CELL, 60_000, mock_fetch).unwrap();
-        let v2 = cached_string(&TEST_CELL, 60_000, mock_fetch).unwrap();
-        assert_eq!(v1, "{\"seq\":1}");
-        assert_eq!(v2, "{\"seq\":1}");
+        // Concurrent cold-cache callers must coalesce into a single fetch (true singleflight).
+        let handles: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| cached_string(&TEST_CELL, 60_000, mock_fetch).unwrap()))
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), "{\"seq\":1}");
+        }
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
         clear_string_cache(&TEST_CELL);

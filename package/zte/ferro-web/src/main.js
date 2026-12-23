@@ -27,14 +27,22 @@ async function bootstrap() {
     },
   });
 
+  let inflightOverview = null;
+
   async function refreshOverview() {
-    try {
-      const ov = await api.get('/api/overview');
-      store.setState({ overview: ov });
-      return ov;
-    } catch (_) {
-      return null;
-    }
+    if (inflightOverview) return inflightOverview;
+    inflightOverview = (async () => {
+      try {
+        const ov = await api.get('/api/overview');
+        store.setState({ overview: ov });
+        return ov;
+      } catch (_) {
+        return null;
+      } finally {
+        inflightOverview = null;
+      }
+    })();
+    return inflightOverview;
   }
 
   async function refreshTxStatus() {
@@ -48,15 +56,15 @@ async function bootstrap() {
   }
 
   async function loadAuthenticatedBootstrap() {
-    const [capRes, ovRes, txRes, bbRes] = await Promise.allSettled([
+    const [capRes, ovVal, txRes, bbRes] = await Promise.allSettled([
       api.get('/api/capabilities'),
-      api.get('/api/overview'),
+      refreshOverview(),
       api.get('/api/tx/status'),
       api.get('/api/blackbox/frames?limit=180'),
     ]);
     store.setState({
       capabilities: capRes.status === 'fulfilled' ? capRes.value : store.getState().capabilities,
-      overview: ovRes.status === 'fulfilled' ? ovRes.value : store.getState().overview,
+      overview: ovVal.status === 'fulfilled' && ovVal.value ? ovVal.value : store.getState().overview,
       txStatus: txRes.status === 'fulfilled' ? txRes.value : store.getState().txStatus,
       blackboxFrames: bbRes.status === 'fulfilled' && Array.isArray(bbRes.value?.frames) ? bbRes.value.frames : store.getState().blackboxFrames,
     });

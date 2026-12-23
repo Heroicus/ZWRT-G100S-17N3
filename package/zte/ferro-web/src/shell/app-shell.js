@@ -285,6 +285,21 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     });
   }
 
+  let otaProbeTimer = null;
+  function scheduleOtaProbe() {
+    if (otaProbed || otaProbeTimer || shellDestroyed) return;
+    if (typeof window === 'undefined') {
+      probeOtaStatus();
+      return;
+    }
+    otaProbeTimer = setTimeout(() => {
+      otaProbeTimer = null;
+      if (!shellDestroyed && shellMounted && store.getState().auth.authenticated) {
+        probeOtaStatus();
+      }
+    }, 2500);
+  }
+
   async function probeOtaStatus() {
     if (otaProbed) return;
     otaProbed = true;
@@ -1197,7 +1212,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     if (wasUnmounted || changed.includes('auth')) {
       probeSetupStatus();
       probePasswordStatus();
-      probeOtaStatus();
+      scheduleOtaProbe();
     }
   });
 
@@ -1209,7 +1224,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     renderActiveView(true);
     probeSetupStatus();
     probePasswordStatus();
-    probeOtaStatus();
+    scheduleOtaProbe();
   } else if (store.getState().auth.checked) {
     renderLoginScreen();
   }
@@ -1218,6 +1233,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     refreshView: () => renderActiveView(true),
     destroy: () => {
       shellDestroyed = true;
+      if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
       unsub();
       if (viewHost) for (const ch of viewHost.children || []) ch?._cleanup?.();
       clearTxTimer();

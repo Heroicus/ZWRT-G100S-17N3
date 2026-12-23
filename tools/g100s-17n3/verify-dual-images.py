@@ -617,7 +617,7 @@ def check_ui_helpers(listing, read):
             b"zx279133-pon" in lowlat_init,
             "Missing low-latency CPU0 pinning, PON IRQ, or AQL tuning in g100s-lowlat")
     fw4_hotplug = read("etc/hotplug.d/net/99-zte-wifi-fw4")
-        require(b"!match(devname, /^zte-/)" in read("usr/share/ucode/fw4.uc"),
+    require(b"!match(devname, /^zte-/)" in read("usr/share/ucode/fw4.uc"),
             "firewall4 fw4.uc must not exclude zte-mld* Wi-Fi 7 interfaces as zt* TUN devices")
     require(b"zte-mld[0-9]*" in fw4_hotplug and b"zx279133-pon" in fw4_hotplug and
             b"g100s-lowlat" in fw4_hotplug,

@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::monotonic_ms;
 
 use crate::common::{
     collapse_whitespace, command_exists, is_writable_regular_file, list_dir_prefixed,
@@ -214,7 +216,79 @@ fn find_unique_woe_tx() -> Option<PathBuf> {
     None
 }
 
-fn collect_radio_rows() -> [Option<RadioRow>; 2] {
+const NFT_PROBE_CACHE_TTL_MS: u64 = 30_000;
+const RADIO_ROWS_CACHE_TTL_MS: u64 = 15_000;
+
+struct CachedNftProbe {
+    fetched_ms: u64,
+    valid: bool,
+    fullcone_active: Option<bool>,
+    flowtable_hw: Option<bool>,
+}
+
+struct CachedRadioRows {
+    fetched_ms: u64,
+    valid: bool,
+    rows: [Option<RadioRow>; 2],
+}
+
+static NFT_PROBE_CACHE: OnceLock<Mutex<CachedNftProbe>> = OnceLock::new();
+static RADIO_ROWS_CACHE: OnceLock<Mutex<CachedRadioRows>> = OnceLock::new();
+
+fn invalidate_nft_probe_cache() {
+    if let Some(mtx) = NFT_PROBE_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.valid = false;
+        g.fetched_ms = 0;
+    }
+}
+
+fn probe_nft_runtime_uncached() -> (Option<bool>, Option<bool>) {
+    if !command_exists("nft") {
+        return (None, None);
+    }
+    let fc = run_cmd_stdout("nft", &["list", "chain", "inet", "fw4", "srcnat_wan"])
+        .map(|out| has_ws_adjacent(&out, "masquerade", "fullcone"));
+    let ft = if let Some(out) = run_cmd_stdout("nft", &["list", "flowtable", "inet", "fw4", "ft"]) {
+        Some(has_ws_adjacent(&out, "flags", "offload"))
+    } else if let Some(out) = run_cmd_stdout("nft", &["list", "flowtables", "inet"]) {
+        if !nft_flowtables_has_ft(&out) {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (fc, ft)
+}
+
+fn probe_nft_runtime_cached() -> (Option<bool>, Option<bool>) {
+    if std::env::var_os("ZTE_SYSROOT").is_some() {
+        return probe_nft_runtime_uncached();
+    }
+    let mtx = NFT_PROBE_CACHE.get_or_init(|| {
+        Mutex::new(CachedNftProbe {
+            fetched_ms: 0,
+            valid: false,
+            fullcone_active: None,
+            flowtable_hw: None,
+        })
+    });
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let now = monotonic_ms();
+    if g.valid && now.saturating_sub(g.fetched_ms) < NFT_PROBE_CACHE_TTL_MS {
+        return (g.fullcone_active, g.flowtable_hw);
+    }
+    let (fc, ft) = probe_nft_runtime_uncached();
+    g.fullcone_active = fc;
+    g.flowtable_hw = ft;
+    g.fetched_ms = monotonic_ms();
+    g.valid = true;
+    (fc, ft)
+}
+
+fn collect_radio_rows_uncached() -> [Option<RadioRow>; 2] {
     if !command_exists("iw") {
         return [None, None];
     }
@@ -256,6 +330,29 @@ fn collect_radio_rows() -> [Option<RadioRow>; 2] {
         });
     }
     out
+}
+
+fn collect_radio_rows() -> [Option<RadioRow>; 2] {
+    if std::env::var_os("ZTE_SYSROOT").is_some() {
+        return collect_radio_rows_uncached();
+    }
+    let mtx = RADIO_ROWS_CACHE.get_or_init(|| {
+        Mutex::new(CachedRadioRows {
+            fetched_ms: 0,
+            valid: false,
+            rows: [None, None],
+        })
+    });
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let now = monotonic_ms();
+    if g.valid && now.saturating_sub(g.fetched_ms) < RADIO_ROWS_CACHE_TTL_MS {
+        return g.rows.clone();
+    }
+    let fresh = collect_radio_rows_uncached();
+    g.rows = fresh.clone();
+    g.fetched_ms = monotonic_ms();
+    g.valid = true;
+    fresh
 }
 
 pub fn collect_wifi_telemetry() -> WifiTelemetry {
@@ -427,26 +524,8 @@ pub fn collect_status() -> StatusSnapshot {
         }
     };
 
-    // 2. nft runtime probes (skip spawning if nft missing in PATH)
-    let (fullcone_active, flowtable_hw) = if command_exists("nft") {
-        let fc = run_cmd_stdout("nft", &["list", "chain", "inet", "fw4", "srcnat_wan"])
-            .map(|out| has_ws_adjacent(&out, "masquerade", "fullcone"));
-        let ft = if let Some(out) = run_cmd_stdout("nft", &["list", "flowtable", "inet", "fw4", "ft"])
-        {
-            Some(has_ws_adjacent(&out, "flags", "offload"))
-        } else if let Some(out) = run_cmd_stdout("nft", &["list", "flowtables", "inet"]) {
-            if !nft_flowtables_has_ft(&out) {
-                Some(false)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (fc, ft)
-    } else {
-        (None, None)
-    };
+    // 2. nft runtime probes (cached 30s in-process; invalidated on offload/fullcone writes)
+    let (fullcone_active, flowtable_hw) = probe_nft_runtime_cached();
 
     // 3. Direct sysfs/debugfs/procfs reads (zero forks)
     let eth = parse_eth_telemetry(
@@ -612,6 +691,7 @@ pub fn cmd_set_offload(val: &str) -> i32 {
     }
     let fw_bin = resolve_path(FW_INIT);
     let fw_rc = run_cmd_status_code(&fw_bin.to_string_lossy(), &["reload"]);
+    invalidate_nft_probe_cache();
     if fw_rc != 0 {
         return fw_rc;
     }
@@ -654,6 +734,7 @@ pub fn cmd_set_fullcone(raw: &str) -> i32 {
     }
     let fw_bin = resolve_path(FW_INIT);
     let fw_rc = run_cmd_status_code(&fw_bin.to_string_lossy(), &["reload"]);
+    invalidate_nft_probe_cache();
     if fw_rc != 0 {
         return fw_rc;
     }

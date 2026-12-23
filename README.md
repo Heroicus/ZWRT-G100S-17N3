@@ -57,6 +57,12 @@
 - **T0 热修：修复 `firewall4` 误杀 `zte-mld0` 导致 Wi-Fi 7 MLO 无法进入 NPU 硬件流表卸载（`firewall4 r5`）**：
   - 修复 `fw4.uc` 的 `is_tun_tap_device()` / `is_tunnel_device()` 中 `/^(tun|tap|zt)/` 正则（原用于过滤 ZeroTier `zt*` TUN 接口）错误匹配 `zte-mld0` 并将其踢出 `flowtable ft` 的严重问题；
   - 豁免 `^zte-`（同时保留内核 `/sys/class/net/<dev>/tun_flags` 真实 TUN 检测），实机验证 `zte-mld0` 自动纳入 `flowtable ft`，MLO 无线流即时进入 NPU 硬件流表与 WOE 卸载（`hw_flows`、`conntrack_hw` 恢复正常增长，稳态 CPU 95% idle）。
+- **消除首次打开 Web 后台时的双核 CPU 瞬时打满**：
+  - `ferro-apid` 的 `cached_string()` 升级为按缓存槽位真 Singleflight（并发首屏 REST + SSE 共享一次采集，消除 3× 惊群），`npu_status` 内置 `nft`（30s，修改开关时立刻失效）与 `iw`/`hostapd_cli`（15s）进程内缓存；
+  - `ferro-web` 合并首屏重复 `/api/overview` 请求并错峰发起 FTTR、客户端补拉、4 路延迟雷达 `ping` 与 OTA 在线探测，大幅降低双核 Cortex-A53 首屏峰值开销。
+- **修复保留配置升级后用户自装软件源插件丢失（`sysupgrade` + `restore-user-packages`）**：
+  - `sysupgrade` 在备份阶段强制排除旧的 `installed_packages.txt` 与 `restore-user-packages.done`/`.failed`（防止旧清单覆盖新清单或旧 `.done` 导致跳过恢复），改为直接对比 `/lib/apk/db/installed` 与 `/rom/lib/apk/db/installed` 并同步记录 `/etc/apk/world` 顶层用户包（`user_world_packages.txt`）；
+  - `restore-user-packages` 跳过已进 ROM 的包、增强多节点连通性探测与 `apk update`/`apk add` 失败重试及日志落盘，并将 `procd` 重试收敛为有限次数防离线 `.apk` 无限循环重试。
 
 ### v4.6.2（`seq=462`）
 - **控制面大幅减负：彻底移除 `zwrt-txcfg` 双轨中间层与 10 个已退役旧 crate（净删 5.8 万行）**：

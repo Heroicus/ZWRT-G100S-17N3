@@ -40,7 +40,9 @@ class UserPackageRestoreContract(unittest.TestCase):
         self.assertIn("will retry, .done not written", RESTORE)
         self.assertIn("exit 2", RESTORE)
         self.assertIn('rm -f "$DONE"', RESTORE)
-        self.assertIn("procd_set_param respawn 3600 30 0", INIT)
+        self.assertIn("procd_set_param respawn 3600 60 5", INIT)
+        self.assertIn("user_world_packages.txt", SYSUPGRADE)
+        self.assertIn("restore-user-packages\\.done", SYSUPGRADE)
 
 
 if __name__ == "__main__":

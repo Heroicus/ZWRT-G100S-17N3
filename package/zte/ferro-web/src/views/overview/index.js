@@ -901,7 +901,9 @@ export async function renderView(ctx, subRoute) {
   let ov = ctx.store.getState().overview || null, err = '';
   if (!(ov && (ov.home || ov.npu)) || typeof window === 'undefined') {
     try {
-      const d = await ctx.api.get('/api/overview');
+      const d = (typeof window !== 'undefined' && typeof ctx.store.refreshOverview === 'function')
+        ? await ctx.store.refreshOverview()
+        : await ctx.api.get('/api/overview');
       if (d && typeof d === 'object') {
         const cur = +(ctx.store.getState().overview?.sample_seq || 0), nxt = +(d.sample_seq || 0);
         if (!cur || !nxt || nxt >= cur) { ov = d; ctx.store.setState({ overview: d }); }
@@ -954,17 +956,25 @@ export async function renderView(ctx, subRoute) {
   wrap.appendChild(el('div', 'home-grid', hero.el, traffic.el, silicon.el, ports.el, apps.el, radar.el, clients.el));
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-    fetchRadar(false);
-    if (!Array.isArray(initCl)) {
+    // Stagger secondary non-blocking probes so initial dashboard load never stacks
+    // radar pings + FTTR ubus + duplicate clients fetches on dual-core A53 routers.
+    setTimeout(() => {
+      if (!alive()) return;
+      ctx.api.get('/api/wireless/fttr').then((r) => {
+        if (alive() && r && typeof r === 'object') { fttr = cachedFttr = r; ports.update(curOv, fttr); }
+      }).catch(() => {});
+    }, 350);
+    setTimeout(() => {
+      if (!alive() || Array.isArray(ctx.store.getState().clients)) return;
       ctx.api.get('/api/clients/list').then((r) => {
         if (!alive() || !Array.isArray(r?.clients)) return;
         cl = r.clients; ctx.store.setState({ clients: r.clients });
         if (lastCl !== cl) { lastCl = cl; clients.update(cl); hero.update(curOv, cl); }
       }).catch((e) => { if (alive()) clients.update(cl, String(e?.message || e || '加载失败')); });
-    }
-    ctx.api.get('/api/wireless/fttr').then((r) => {
-      if (alive() && r && typeof r === 'object') { fttr = cachedFttr = r; ports.update(curOv, fttr); }
-    }).catch(() => {});
+    }, 700);
+    setTimeout(() => {
+      if (alive()) fetchRadar(false);
+    }, 1200);
     subscribeLive(ctx, wrap, 'overview', (st, ch) => {
       if (ch.includes('overview') && st.overview && st.overview !== curOv) { clearEl(errH); patch(st.overview); }
       if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) { cl = lastCl = st.clients; clients.update(cl); hero.update(curOv, cl); }
