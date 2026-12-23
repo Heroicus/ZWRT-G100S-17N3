@@ -99,6 +99,7 @@ export async function renderRoamingTab(ctx) {
           ? Boolean(data.ieee80211v)
           : true;
     const rInit = mloActive ? false : Boolean(data.ieee80211r);
+    const roam11rModeInit = String(data.roam_11r_mode || '').trim().toLowerCase();
 
     // Only surface optional daemon flags when backend actually returns them (no silent-revert controls)
     const hasFdb = Object.prototype.hasOwnProperty.call(data, 'fdb_evict_enabled');
@@ -208,14 +209,20 @@ export async function renderRoamingTab(ctx) {
 
           const body = {
             enabled: enChk.checked,
-            profile: selectedProfile === 'custom' ? 'balanced' : selectedProfile,
+            profile: selectedProfile === 'custom' ? (data.profile || 'balanced') : selectedProfile,
             ieee80211k: kChk.checked,
             bss_transition: vChk.checked,
-            ieee80211r: mloActive ? false : rChk.checked,
             roam_rssi_5g: Math.round(n5),
             roam_rssi_2g: Math.round(n2),
             roam_rssi_threshold: String(Math.round(n5)),
           };
+          if (mloActive) {
+            body.ieee80211r = false;
+          } else if (roam11rModeInit === 'auto' && rChk.checked === rInit) {
+            body.roam_11r_mode = 'auto';
+          } else {
+            body.ieee80211r = rChk.checked;
+          }
           if (fdbChk) body.fdb_evict_enabled = fdbChk.checked;
           if (autoDisChk) body.auto_disassoc_imminent = autoDisChk.checked;
           if (localChk) body.local_mode = localChk.checked;

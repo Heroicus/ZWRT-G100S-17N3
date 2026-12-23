@@ -103,13 +103,15 @@ function ch2gOpts(country) {
   });
 }
 
-// Fixed-only 5G channels constrained by width (ZERO 'auto', NO 149+160MHz, NO 165+>=40MHz!)
-function ch5gOpts(htmode) {
+// Fixed-only 5G channels constrained by width & country (ZERO 'auto', NO 149+160MHz, NO 165+>=40MHz, NO 149+ in JP!)
+function ch5gOpts(htmode, country = 'CN') {
   const w = widthOf(htmode);
-  const nums = w >= 160 ? CH_5G_160 : w <= 20 ? CH_5G_20 : CH_5G_80_40;
+  const cc = String(country || 'CN').toUpperCase();
+  const base = w >= 160 ? CH_5G_160 : w <= 20 ? CH_5G_20 : CH_5G_80_40;
+  const nums = cc === 'JP' ? base.filter((n) => n < 149) : base;
   return nums.map((n) => {
     const dfs = n >= 52 && n <= 64;
-    const rec = w >= 160 ? n === 36 : n === 36 || n === 149;
+    const rec = w >= 160 || cc === 'JP' ? n === 36 : n === 36 || n === 149;
     return [String(n), `信道 ${n} (${5000 + n * 5} MHz${dfs ? ' · DFS' : rec ? ' · 推荐' : ''})`];
   });
 }
@@ -125,9 +127,10 @@ function fix2gCh(raw, country) {
   return { value: fb, adjusted: true, reason: `${country} 地区不支持 2.4G 信道 ${s}，已调整为信道 ${fb}。` };
 }
 
-function fix5gCh(raw, htmode) {
+function fix5gCh(raw, htmode, country = 'CN') {
   const w = widthOf(htmode);
-  const opts = ch5gOpts(htmode);
+  const cc = String(country || 'CN').toUpperCase();
+  const opts = ch5gOpts(htmode, cc);
   const s = String(raw || '').trim();
   if (opts.some(([v]) => v === s)) {
     const n = Number(s);
@@ -139,13 +142,15 @@ function fix5gCh(raw, htmode) {
           : '';
     return { value: s, adjusted: false, reason };
   }
-  const fb = w >= 160 ? '36' : '149';
+  const fb = w >= 160 || cc === 'JP' ? '36' : '149';
   const reason =
     !s || s === 'auto' || s === '0'
       ? `单芯多频禁止自动信道 (Auto)，已预选固定信道 ${fb}。`
-      : w >= 160
-        ? `160 MHz 不支持信道 ${s}，已自动调整至信道 36（含 60 秒 DFS 检测）。`
-        : `${w} MHz 不支持信道 ${s}，已调整至固定信道 ${fb}。`;
+      : cc === 'JP' && Number(s) >= 149
+        ? `JP 地区不支持 5G 信道 ${s}，已调整为信道 ${fb}。`
+        : w >= 160
+          ? `160 MHz 不支持信道 ${s}，已自动调整至信道 36（含 60 秒 DFS 检测）。`
+          : `${w} MHz 不支持信道 ${s}，已调整至固定信道 ${fb}。`;
   return { value: fb, adjusted: true, reason };
 }
 
@@ -747,7 +752,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
   wrap.appendChild(host);
 
   const MLO_POLL_DEFAULT_MS = 40_000;
-  const MLO_POLL_MAX_MS = 60_000;
+  const MLO_POLL_MAX_MS = 260_000;
   const MLO_POLL_INTERVAL_MS = 2000;
   let pollTimer = null;
   let refreshTimer = null;
@@ -959,7 +964,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       const initHt2 = MLO_HTMODE_2G.some(([v]) => v === radio2g?.htmode) ? radio2g.htmode : 'EHT40';
       const initHt5 = MLO_HTMODE_5G.some(([v]) => v === radio5g?.htmode) ? radio5g.htmode : 'EHT160';
       const s2 = fix2gCh(radio2g?.channel, initCountry);
-      const s5 = fix5gCh(radio5g?.channel, initHt5);
+      const s5 = fix5gCh(radio5g?.channel, initHt5, initCountry);
 
       const mloSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: true, disabled: isReplay || mloState.pending || !mloState.canDisable, 'aria-label': 'MLO 总开关' });
       mloSw.addEventListener('change', () => {
@@ -993,7 +998,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       const pwr2 = buildTxPower(radio2g?.txpower ?? 'auto', isReplay || !radio2g || mloTargetMissing);
       const h2 = h('div', { class: 'hint', style: { color: s2.adjusted ? 'var(--amber)' : 'var(--muted)' } }, s2.reason);
 
-      const ch5Sel = buildSel(ch5gOpts(initHt5), s5.value, isReplay || !radio5g || mloTargetMissing);
+      const ch5Sel = buildSel(ch5gOpts(initHt5, initCountry), s5.value, isReplay || !radio5g || mloTargetMissing);
       const ht5Sel = buildSel(MLO_HTMODE_5G, initHt5, isReplay || !radio5g || mloTargetMissing);
       const pwr5 = buildTxPower(radio5g?.txpower ?? 'auto', isReplay || !radio5g || mloTargetMissing);
       const h5 = h('div', { class: 'hint', style: { color: s5.adjusted || s5.reason ? 'var(--amber)' : 'var(--muted)' } }, s5.reason);
@@ -1005,12 +1010,12 @@ export async function renderRadiosTab(ctx, opts = {}) {
         h2.style.color = r.adjusted ? 'var(--amber)' : 'var(--muted)';
       };
       const sync5 = () => {
-        const r = fix5gCh(ch5Sel.value, ht5Sel.value);
-        setOpts(ch5Sel, ch5gOpts(ht5Sel.value), r.value);
+        const r = fix5gCh(ch5Sel.value, ht5Sel.value, ctrySel.value);
+        setOpts(ch5Sel, ch5gOpts(ht5Sel.value, ctrySel.value), r.value);
         h5.textContent = r.reason;
         h5.style.color = r.adjusted || r.reason ? 'var(--amber)' : 'var(--muted)';
       };
-      ctrySel.addEventListener('change', sync2);
+      ctrySel.addEventListener('change', () => { sync2(); sync5(); });
       ht5Sel.addEventListener('change', sync5);
       ch5Sel.addEventListener('change', sync5);
 
@@ -1022,8 +1027,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
         ctx.store.toast(`2.4 GHz 已填入推荐信道 ${r.value}`, 'info');
       };
       chHooks['5g'] = (ch) => {
-        const r = fix5gCh(ch, ht5Sel.value);
-        setOpts(ch5Sel, ch5gOpts(ht5Sel.value), r.value);
+        const r = fix5gCh(ch, ht5Sel.value, ctrySel.value);
+        setOpts(ch5Sel, ch5gOpts(ht5Sel.value, ctrySel.value), r.value);
         h5.textContent = `已采用推荐固定信道 ${r.value}，请保存生效。`;
         h5.style.color = 'var(--blue)';
         ctx.store.toast(`5 GHz 已填入推荐信道 ${r.value}`, 'info');
@@ -1052,7 +1057,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
             const country = ctrySel.value || 'CN';
             const ch2 = fix2gCh(ch2Sel.value, country).value;
-            const ch5 = fix5gCh(ch5Sel.value, ht5Sel.value).value;
+            const ch5 = fix5gCh(ch5Sel.value, ht5Sel.value, country).value;
             const radiosPatch = [];
             if (radio2g || radioMap.r2g) {
               if (!MLO_HTMODE_2G.some(([v]) => v === ht2Sel.value)) {
@@ -1250,7 +1255,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
         const title = is5g ? '5 GHz Wi-Fi' : '2.4 GHz Wi-Fi';
         const initC = radio?.country || radio5g?.country || radio2g?.country || 'CN';
         const initHt = radio?.htmode || (is5g ? 'EHT160' : 'EHT40');
-        const san = is5g ? fix5gCh(radio?.channel, initHt) : fix2gCh(radio?.channel, initC);
+        const san = is5g ? fix5gCh(radio?.channel, initHt, initC) : fix2gCh(radio?.channel, initC);
 
         const enSw = h('input', { type: 'checkbox', class: 'apple-switch', checked: radio ? !radio.disabled : false, disabled: isReplay || !radio });
         const ssidIn = h('input', { class: 'input', type: 'text', maxlength: 32, disabled: isReplay || !radio || ssidFailed, placeholder: `${title} 名称`, value: pSsid?.ssid || '' });
@@ -1262,22 +1267,22 @@ export async function renderRadiosTab(ctx, opts = {}) {
         syncP();
 
         const ctrySel = buildSel(COUNTRY_OPTIONS, initC, isReplay || !radio, (v) => `${v} · 自定义地区`);
-        const chSel = buildSel(is5g ? ch5gOpts(initHt) : ch2gOpts(initC), san.value, isReplay || !radio);
+        const chSel = buildSel(is5g ? ch5gOpts(initHt, initC) : ch2gOpts(initC), san.value, isReplay || !radio);
         const htSel = buildSel(is5g ? HTMODE_5G : HTMODE_2G, initHt, isReplay || !radio);
         const pwr = buildTxPower(radio?.txpower ?? 'auto', isReplay || !radio);
         const hEl = h('div', { class: 'hint', style: { color: san.adjusted || san.reason ? 'var(--amber)' : 'var(--muted)' } }, san.reason);
 
         const syncCh = () => {
-          const r = is5g ? fix5gCh(chSel.value, htSel.value) : fix2gCh(chSel.value, ctrySel.value);
-          setOpts(chSel, is5g ? ch5gOpts(htSel.value) : ch2gOpts(ctrySel.value), r.value);
+          const r = is5g ? fix5gCh(chSel.value, htSel.value, ctrySel.value) : fix2gCh(chSel.value, ctrySel.value);
+          setOpts(chSel, is5g ? ch5gOpts(htSel.value, ctrySel.value) : ch2gOpts(ctrySel.value), r.value);
           hEl.textContent = r.reason;
           hEl.style.color = r.adjusted || r.reason ? 'var(--amber)' : 'var(--muted)';
         };
-        (is5g ? [htSel, chSel] : [ctrySel]).forEach((el) => el.addEventListener('change', syncCh));
+        (is5g ? [htSel, chSel, ctrySel] : [ctrySel]).forEach((el) => el.addEventListener('change', syncCh));
 
         chHooks[bandKey] = (ch) => {
-          const r = is5g ? fix5gCh(ch, htSel.value) : fix2gCh(ch, ctrySel.value);
-          setOpts(chSel, is5g ? ch5gOpts(htSel.value) : ch2gOpts(ctrySel.value), r.value);
+          const r = is5g ? fix5gCh(ch, htSel.value, ctrySel.value) : fix2gCh(ch, ctrySel.value);
+          setOpts(chSel, is5g ? ch5gOpts(htSel.value, ctrySel.value) : ch2gOpts(ctrySel.value), r.value);
           hEl.textContent = `已采用推荐信道 ${r.value}，请保存生效。`;
           hEl.style.color = 'var(--blue)';
           ctx.store.toast(`${title} 已填入推荐信道 ${r.value}`, 'info');
@@ -1302,9 +1307,10 @@ export async function renderRadiosTab(ctx, opts = {}) {
                 if (!open && !pSsid?.has_key && !key) return ctx.store.toast(`${title} 开启加密必须设密码`, 'warn');
                 if (!open && key && (utf8Len(key) < 8 || utf8Len(key) > 63)) return ctx.store.toast('密码需在 8–63 字节之间', 'warn');
               }
-              const safeCh = is5g ? fix5gCh(chSel.value, htSel.value).value : fix2gCh(chSel.value, ctrySel.value).value;
+              const safeCh = is5g ? fix5gCh(chSel.value, htSel.value, ctrySel.value).value : fix2gCh(chSel.value, ctrySel.value).value;
               saveB.disabled = true;
               saveB.textContent = '保存中…';
+              let ssidSaved = false;
               try {
                 if (!ssidFailed && ssid) {
                   const sp = {
@@ -1319,6 +1325,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
                     network: pSsid?.network || 'lan',
                     disabled: !enSw.checked,
                     enabled: enSw.checked,
+                    skip_reload: true,
                   };
                   if (pSsid) {
                     sp.section = secRef(pSsid);
@@ -1329,13 +1336,28 @@ export async function renderRadiosTab(ctx, opts = {}) {
                   if (!open && key) sp.key = key;
                   const sr = await ctx.api.post('/api/wireless/ssids', sp, { timeoutMs: 60000 });
                   if (sr?.ok === false) throw new Error(sr?.message || sr?.error || '热点保存失败');
+                  ssidSaved = true;
                 }
-                const rr = await ctx.api.post('/api/wireless/radios', { name: radio.name, device: radio.name, band: radio.band || bandKey, disabled: !enSw.checked, enabled: enSw.checked, channel: safeCh, htmode: htSel.value, txpower: pv.value, country: ctrySel.value || 'CN' }, { timeoutMs: 60000 });
+                const radioPayload = { name: radio.name, device: radio.name, band: radio.band || bandKey, disabled: !enSw.checked, enabled: enSw.checked, channel: safeCh, htmode: htSel.value, txpower: pv.value, country: ctrySel.value || 'CN' };
+                let rr;
+                try {
+                  rr = await ctx.api.post('/api/wireless/radios', radioPayload, { timeoutMs: 60000 });
+                } catch (re) {
+                  if (re?.status === 409 || re?.code === 'WIFI_BUSY') {
+                    await new Promise((r) => setTimeout(r, 600));
+                    rr = await ctx.api.post('/api/wireless/radios', radioPayload, { timeoutMs: 60000 });
+                  } else {
+                    throw re;
+                  }
+                }
                 if (rr?.ok === false) throw new Error(rr?.message || rr?.error || '射频保存失败');
                 ctx.store.toast(`${title} 已保存，正在刷新状态…`, 'ok', 4000);
                 transientErr = '';
                 scheduleSimpleRefresh(1500);
               } catch (e) {
+                if (ssidSaved) {
+                  ctx.api.post('/api/wireless/radios', { action: 'reload' }, { timeoutMs: 10000 }).catch(() => {});
+                }
                 ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
                 saveB.disabled = isReplay || !radio;
                 saveB.textContent = `保存 ${is5g ? '5G' : '2.4G'} 设置`;

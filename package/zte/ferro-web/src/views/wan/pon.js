@@ -107,10 +107,12 @@ function renderGauge(rx) {
 }
 
 function openDiagDrawer(ctx, pon, onHero) {
-  const ddm = pon.optical_ddm || {}, omci = pon.omci || {}, dp = pon.datapath || {}, sd = pon.serdes || {};
+  const ddm = pon.optical_ddm || {}, omci = pon.omci || {}, dp = pon.datapath || {}, sd = pon.serdes || {}, l2br = pon.l2br || {};
   const flows = Array.isArray(dp.candidates) ? dp.candidates : [];
   const los = pon.los ?? sd.los ?? omci.rx_los ?? null;
   const auth = resolveAuth(pon), laser = tri(pon.tx_laser, '激光开启', '激光关闭', 'ok', 'warn'), srv = tri(dp.service_ready, '业务就绪', '未就绪', 'ok', 'warn');
+  const unmapped = Array.isArray(l2br.pon_omci_unmapped) ? l2br.pon_omci_unmapped : [];
+  const l2Flag = (v) => (v === true ? '开' : v === false ? '关' : '--');
   const olt = [omci.olt_vendor_id || pon.vendor_id || '--', [omci.olt_equipment_id, omci.olt_version].filter(Boolean).join(' / ')].filter(Boolean).join(' · ');
   const lock = (t, s, st) => h('div', { class: 'soft-panel stack', style: { gap: '6px', padding: '12px' } },
     h('span', { class: 'hint', style: { fontWeight: '600' } }, t), h('div', null, renderBadge(st.tone, st.label)), h('span', { class: 'hint' }, s));
@@ -144,7 +146,12 @@ function openDiagDrawer(ctx, pon, onHero) {
         h('dt', null, '光模块与激光'), h('dd', null, `${pon.bosa_model || '内置 BOSA'} · `, renderBadge(laser.tone, laser.label)),
         h('dt', null, '光口 MAC / 包数'), h('dd', { class: 'mono' }, `${pon.pon_mac || '--'} · 收 ${fmtCnt(pon.pon_rx_pkts)} / 发 ${fmtCnt(pon.pon_tx_pkts)}`),
         h('dt', null, '业务通道'), h('dd', null, renderBadge(srv.tone, srv.label), h('span', { class: 'mono hint', style: { marginLeft: '8px' } }, `${flows.length} 流 · ${(omci.vlan_ids || []).length} VLAN`)),
+        h('dt', null, 'L2BR 硬件直通'), h('dd', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+          renderBadge(l2br.ppu_armed ? 'ok' : 'muted', l2br.ppu_armed ? 'PPU 已武装' : 'PPU 未武装'),
+          renderBadge(l2br.d13u_armed ? 'ok' : 'muted', l2br.d13u_armed ? 'D13U 已武装' : 'D13U 未武装'),
+          h('span', { class: 'mono hint' }, `EPON无标=${l2Flag(l2br.epon_untagged)} · GPON无标=${l2Flag(l2br.gpon_untagged)}`)),
         h('dt', null, 'DDM 读数'), h('dd', { class: 'mono' }, `RX ${ddm.rx_dbm != null ? `${Number(ddm.rx_dbm).toFixed(2)} dBm` : '--'} · TX ${ddm.tx_dbm != null ? `${Number(ddm.tx_dbm).toFixed(2)} dBm` : '--'} · ${ddm.temp_c != null ? `${Number(ddm.temp_c).toFixed(1)} °C` : '--'} · ${ddm.voltage_v != null ? `${Number(ddm.voltage_v).toFixed(2)} V` : '--'} · ${ddm.bias_ma != null ? `${Number(ddm.bias_ma).toFixed(1)} mA` : '--'}`))),
+    unmapped.length ? renderAlert('warn', 'NPU L2BR 未映射端口', `以下端口未被 OMCI 映射：${unmapped.join(', ')}`) : null,
     flows.length
       ? h('div', { class: 'stack', style: { gap: '8px' } },
           h('strong', { style: { fontSize: '13.5px' } }, `OLT 业务硬件流表 (${flows.length})`),
@@ -206,6 +213,9 @@ export async function renderPonTab(ctx) {
 
     if (pon.apply_state === 'failed') heroHost.appendChild(renderAlert('danger', '上次光猫配置应用失败', '请核对认证参数或查看高级诊断事件日志。'));
     else if (pon.apply_state === 'pending') heroHost.appendChild(renderAlert('warn', '光猫配置应用中', '光口重新注册需数秒，请稍候刷新。'));
+    if (Array.isArray(pon?.l2br?.pon_omci_unmapped) && pon.l2br.pon_omci_unmapped.length) {
+      heroHost.appendChild(renderAlert('warn', '光猫桥接 L2BR 未映射', `以下接口当前走 CPU 软桥接：${pon.l2br.pon_omci_unmapped.join(', ')}`));
+    }
 
     const refB = renderButton('刷新光路', 'btn-sm btn-primary', async () => {
       refB.disabled = true; refB.textContent = '刷新中…';
@@ -340,7 +350,10 @@ export async function renderPonTab(ctx) {
       if (loidIn.value.trim() && utf8Len(loidIn.value.trim()) > 24) return 'LOID 最多 24 字节';
       if (loidPass.input.value && utf8Len(loidPass.input.value) > 12) return 'LOID 密码最多 12 字节';
       const rg = regId.input.value.trim();
-      if (rg && utf8Len(rg) > 36 && !(/^[0-9A-Fa-f]{2,72}$/.test(rg) && rg.length % 2 === 0)) return 'Registration ID 最多 36 字节或偶数位 72 位 Hex';
+      const rgValid = !rg || (/^0[xX]/.test(rg)
+        ? /^0[xX](?:[0-9A-Fa-f]{2}){1,36}$/.test(rg)
+        : (utf8Len(rg) <= 36 || /^[0-9A-Fa-f]{72}$/.test(rg)));
+      if (!rgValid) return 'Registration ID 须为 ≤36 字节、72 位 Hex 或 0x 开头偶数位 Hex（≤74 位）';
       if (vendorIn.value.trim() && vendorIn.value.trim().length !== 4) return 'Vendor ID 须为 4 位字符';
       if (equipIn.value.trim().length > 20) return 'Equipment ID 最多 20 字符';
       if (hwIn.value.trim().length > 14 || swAIn.value.trim().length > 14 || swBIn.value.trim().length > 14) return '版本号最多 14 字符';

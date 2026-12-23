@@ -122,6 +122,8 @@ struct owrt_peer {
 	bool               uci_wireless_done;
 	bool               pending_sync;
 	bool               sync_uci_fresh;
+	bool               del_compat_2g;
+	bool               del_compat_5g;
 	bool               ft_state_known;
 	bool               ft_enabled;
 	uint16_t           ft_mdid;
@@ -1091,6 +1093,10 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				eff_akm = host->akm_mask_5g;
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
+		if (step == OWRT_STEP_UCI_SET_2G)
+			p->del_compat_2g = (strcmp(enc, "sae-compat") != 0);
+		else
+			p->del_compat_5g = (strcmp(enc, "sae-compat") != 0);
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		zmesh_json_escape(essid, sizeof(essid), eff_ssid);
 		zmesh_json_escape(ekey, sizeof(ekey), eff_pass);
@@ -1143,8 +1149,9 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		const char *eff_pass = host->passphrase;
 		uint8_t eff_akm = host->akm_mask;
 		const char *enc;
-		bool keep_psk_gen;
-		char esec[64];
+		bool need_del_ft, keep_psk_gen;
+		char esec[64], opts[192];
+		size_t opos = 0U;
 
 		if (step == OWRT_STEP_UCI_DEL_FT_5G && host->split_band) {
 			if (host->passphrase_5g[0] || (host->akm_mask_5g & ZMESH_AKM_OPEN) != 0U)
@@ -1153,17 +1160,41 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				eff_akm = host->akm_mask_5g;
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
+		need_del_ft = p->ft_state_known && !p->ft_enabled;
 		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
 			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0 &&
 			       strcmp(enc, "sae-compat") != 0;
+		opts[0] = '\0';
+		if (need_del_ft) {
+			int w = snprintf(opts + opos, sizeof(opts) - opos, "\"r0kh\",\"r1kh\"");
+			if (w > 0 && opos + (size_t)w < sizeof(opts))
+				opos += (size_t)w;
+			if (!keep_psk_gen) {
+				w = snprintf(opts + opos, sizeof(opts) - opos,
+					     "%s\"ft_psk_generate_local\"", opos ? "," : "");
+				if (w > 0 && opos + (size_t)w < sizeof(opts))
+					opos += (size_t)w;
+			}
+		}
+		if (strcmp(enc, "sae-compat") != 0) {
+			int w = snprintf(opts + opos, sizeof(opts) - opos,
+					 "%s\"gcmp256\",\"sae_ext_key\"", opos ? "," : "");
+			if (w > 0 && opos + (size_t)w < sizeof(opts))
+				opos += (size_t)w;
+			if (strcmp(enc, "sae") != 0) {
+				w = snprintf(opts + opos, sizeof(opts) - opos,
+					     "%s\"ieee80211w\"", opos ? "," : "");
+				if (w > 0 && opos + (size_t)w < sizeof(opts))
+					opos += (size_t)w;
+			}
+		}
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
 				"\"params\":[\"%s\",\"uci\",\"delete\","
 				"{\"config\":\"wireless\",\"section\":\"%s\","
-				"\"options\":[\"r0kh\",\"r1kh\"%s]}]}",
-				(unsigned)id, sid, esec,
-				keep_psk_gen ? "" : ",\"ft_psk_generate_local\"");
+				"\"options\":[%s]}]}",
+				(unsigned)id, sid, esec, opts);
 		break;
 	}
 	case OWRT_STEP_UCI_APPLY:
@@ -2245,7 +2276,7 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 				return OWRT_STEP_UCI_SET_5G;
 			}
 			if (finished == OWRT_STEP_UCI_SET_2G) {
-				if (need_del_ft)
+				if (need_del_ft || p->del_compat_2g)
 					return OWRT_STEP_UCI_DEL_FT_2G;
 				if (p->uci_sec_5g[0])
 					return OWRT_STEP_UCI_SET_5G;
@@ -2257,7 +2288,7 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 				return OWRT_STEP_UCI_APPLY;
 			}
 			if (finished == OWRT_STEP_UCI_SET_5G) {
-				if (need_del_ft)
+				if (need_del_ft || p->del_compat_5g)
 					return OWRT_STEP_UCI_DEL_FT_5G;
 				return OWRT_STEP_UCI_APPLY;
 			}

@@ -77,11 +77,11 @@ mod tests {
         assert_eq!(n6.flash.compat_version, "2.0");
         assert_eq!(n6.optical.upstream_bosa_chip, "GN28L96");
         assert_eq!(n6.optical.upstream_i2c_bus, 0);
-        assert_eq!(n6.optical.fttr_i2c_bus, None);
-        assert_eq!(n6.optical.fttr_bosa_chip, None);
-        assert_eq!(n6.optical.fttr_i2c_addr, None);
-        assert_eq!(n6.optical.fttr_cal_file, None);
-        assert!(!n6.has_fttr_miniolt());
+        assert_eq!(n6.optical.fttr_i2c_bus, Some(1));
+        assert_eq!(n6.optical.fttr_bosa_chip, Some("UX3326S"));
+        assert_eq!(n6.optical.fttr_i2c_addr, Some(0x60));
+        assert_eq!(n6.optical.fttr_cal_file, Some("/bob_ux3326s.bin"));
+        assert!(n6.has_fttr_miniolt());
         assert_eq!(n6.wifi.chipset, "MT7993");
         assert_eq!(n6.wifi.caldata_source, "jffs2:mtd:wlan:/caldata");
         assert_eq!(n6.wifi.eeprom_file, "mediatek/mt7996/g100s-17n3-eeprom.bin");

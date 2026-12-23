@@ -511,6 +511,7 @@ impl ApidHandle {
         if let Some(h) = self.sampler_thread.take() {
             let _ = h.join();
         }
+        crate::traffic_stats::flush_on_shutdown(self.shared.snapshots.sysroot());
         let _ = fs::remove_file(&self.socket_path);
     }
 }
@@ -677,6 +678,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         crate::mwan_isp::restore_on_boot(None);
         crate::ikuai_ctrl::restore_on_boot(None);
         crate::gateway_opt::restore_on_boot(None);
+        crate::app_store::restore_on_boot(None);
     }
 
     let (lock, cvar) = &shared.stop_signal;
@@ -691,6 +693,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
 
         let active_viewers = shared.sse.active_clients();
         let sysroot = shared.snapshots.sysroot();
+        let _ = zwrt_txcfg::check_expired(&shared.tx_state_dir);
         crate::live_hw::sample_wan_throughput_tick(sysroot);
         crate::traffic_stats::sample_tick(sysroot);
         crate::ikuai_ctrl::schedule_tick(sysroot);
@@ -714,6 +717,15 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                     hw_offload: snap.conntrack.hw_offload as u32,
                     sw_offload: snap.conntrack.sw_offload as u32,
                 });
+            } else if let Ok(s) = fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count") {
+                if let Ok(total) = s.trim().parse::<u32>() {
+                    raw.conntrack = Some(zwrt_flight::ConntrackObservation {
+                        complete: true,
+                        total,
+                        hw_offload: 0,
+                        sw_offload: 0,
+                    });
+                }
             }
         }
         let frame = {
@@ -1526,9 +1538,11 @@ fn handle_connection(mut stream: ConnStream, shared: &Arc<SharedState>) {
     // hits any foreign Host (not router LAN IP / hostname / localhost / 127.0.0.1),
     // return 302 Found -> http://<lan_ip>/portal so phone/laptop CNA popup triggers cleanly.
     if stream.is_direct_tcp() && !req.is_forwarded_https() {
-        if let Some(loc) =
-            crate::gateway_opt::portal_captive_redirect_target(&req, shared.snapshots.sysroot())
-        {
+        if let Some(loc) = crate::gateway_opt::portal_captive_redirect_target_with_peer(
+            &req,
+            client_peer_ip.as_deref(),
+            shared.snapshots.sysroot(),
+        ) {
             let resp = HttpResponse::redirect(302, &loc)
                 .with_header("Cache-Control", "no-store, no-cache");
             let _ = if req.method == "HEAD" {
@@ -1772,7 +1786,12 @@ fn dispatch_rest(
         let body_str = std::str::from_utf8(&req.body).unwrap_or("");
         let user = extract_json_string(body_str, "username").unwrap_or_default();
         let pass = extract_json_string(body_str, "password").unwrap_or_default();
-        return match shared.auth.login(&user, &pass, now_sec) {
+        return match shared.auth.login_with_ip(
+            &user,
+            &pass,
+            client_peer_ip.unwrap_or("unknown"),
+            now_sec,
+        ) {
             Ok(session) => {
                 let cookie = shared.auth.format_set_cookie(&session, forwarded_https);
                 let mut w = JsonWriter::with_capacity(256);
@@ -1785,13 +1804,20 @@ fn dispatch_rest(
                 w.end_obj();
                 HttpResponse::json(200, w.into_string()).with_header("Set-Cookie", cookie)
             }
-            Err(err) => HttpResponse::error_json_reason(
-                err.status_code(),
-                err.code_str(),
-                "invalid username or password",
-                req_id,
-                err.reason_str(),
-            ),
+            Err(err) => {
+                let msg = if matches!(err, crate::auth::AuthError::TooManyRequests) {
+                    "too many failed login attempts, try again later"
+                } else {
+                    "invalid username or password"
+                };
+                HttpResponse::error_json_reason(
+                    err.status_code(),
+                    err.code_str(),
+                    msg,
+                    req_id,
+                    err.reason_str(),
+                )
+            }
         };
     }
 
@@ -1849,7 +1875,11 @@ fn dispatch_rest(
                 req.header("sec-fetch-site"),
                 allow_proxy_host,
                 req.header(CSRF_HEADER_NAME),
-                req.header("x-ferro-view-mode"),
+                if req.path == "/api/auth/logout" {
+                    None
+                } else {
+                    req.header("x-ferro-view-mode")
+                },
             ) {
                 return HttpResponse::error_json_reason(
                     err.status_code(),
@@ -1908,12 +1938,21 @@ fn dispatch_rest(
                 "invalid_current_password",
             );
         }
-        return match shared.auth.set_password(&new_password) {
-            Ok(()) => {
-                let mut w = JsonWriter::with_capacity(96);
+        return match shared.auth.set_password_keeping_session(
+            &new_password,
+            session_opt.as_ref().map(|s| s.session_id.as_str()),
+        ) {
+            Ok(revoked_ids) => {
+                let mut disconnected_sse = 0usize;
+                for sid in &revoked_ids {
+                    disconnected_sse += shared.sse.disconnect_session(sid);
+                }
+                let mut w = JsonWriter::with_capacity(128);
                 w.begin_obj();
                 w.kv_bool("ok", true);
                 w.kv_bool("password_empty", shared.auth.is_password_empty());
+                w.kv_u64("revoked_sessions", revoked_ids.len() as u64);
+                w.kv_u64("disconnected_sse", disconnected_sse as u64);
                 w.end_obj();
                 HttpResponse::json(200, w.into_string())
             }
@@ -2504,11 +2543,11 @@ fn dispatch_rest(
         }
         ("GET", "/api/system/processes") => handle_system_processes(sysroot, &board),
         ("POST", "/api/system/processes") => {
-            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+            HttpResponse::error_json(405, "METHOD_NOT_ALLOWED", "use GET for /api/system/processes", req_id)
         }
         ("GET", "/api/system/logs") => handle_system_logs(sysroot, false, &board),
         ("POST", "/api/system/logs") => {
-            handle_services_tools_run(req, &shared.tx_state_dir, &board, req_id)
+            HttpResponse::error_json(405, "METHOD_NOT_ALLOWED", "use GET for /api/system/logs", req_id)
         }
         ("GET", "/api/system/dmesg") => handle_system_logs(sysroot, true, &board),
         ("GET", "/api/system/packages")
@@ -3281,7 +3320,7 @@ mod tests {
         .unwrap();
         fs::write(
             sys.join("etc/ferro/portal.json"),
-            r#"{"enabled":true,"auth_mode":"click","iface":"br-lan","subnet":"192.168.10.0/24","session_timeout_min":240,"title":"Guest Wi-Fi","welcome":"Welcome","redirect_url":"","password_hash":"","whitelist_macs":[],"whitelist_ips":[]}"#,
+            r#"{"enabled":true,"auth_mode":"click","iface":"br-lan","subnet":"127.0.0.0/8","session_timeout_min":240,"title":"Guest Wi-Fi","welcome":"Welcome","redirect_url":"","password_hash":"","whitelist_macs":[],"whitelist_ips":[]}"#,
         )
         .unwrap();
 

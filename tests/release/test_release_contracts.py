@@ -22,16 +22,16 @@ class Contract(unittest.TestCase):
         expected_compiled = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n6': '2.0'}
         ota = VERIFY['ota_signing']()
         self.assertEqual(ota['LAYOUTS'], expected_ota)
-        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '4.5')
-        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '4.5.0'), 'FerroOS-G100-17N3-4.5')
-        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '4.5.0'), 'FerroOS-G100-17N3-4.5.bin')
-        self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '4.5.1'), 'FerroOS-G100-17N6-4.5.1')
-        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '4.5.0'), 'FerroOS-G100-17N3-4.5-256M-ota-bridge.bin')
+        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '4.6')
+        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '4.6.0'), 'FerroOS-G100-17N3-4.6')
+        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '4.6.0'), 'FerroOS-G100-17N3-4.6.bin')
+        self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '4.6.1'), 'FerroOS-G100-17N6-4.6.1')
+        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '4.6.0'), 'FerroOS-G100-17N3-4.6-256M-ota-bridge.bin')
         self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected_compiled)
         self.assertEqual(VERIFY['RELEASE_STEMS'], {
-            'zte_g100s-17n3': 'FerroOS-G100-17N3-4.5',
-            'zte_g100p-17n3-256m': 'FerroOS-G100-17N3-4.5-256M-ota-bridge',
-            'zte_g100p-17n6': 'FerroOS-G100-17N6-4.5',
+            'zte_g100s-17n3': 'FerroOS-G100-17N3-4.6',
+            'zte_g100p-17n3-256m': 'FerroOS-G100-17N3-4.6-256M-ota-bridge',
+            'zte_g100p-17n6': 'FerroOS-G100-17N6-4.6',
         })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()

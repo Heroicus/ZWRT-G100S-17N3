@@ -17,7 +17,10 @@ use super::cache::{
     cached_string, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64, parse_mac_hex,
     read_i32_file, read_line_trimmed, read_u64_file, CACHE_PON_HOME, TTL_PON_HOME_MS,
 };
-use super::network::{latest_wan_rate_kbps, netdev_is_up, read_home_wan, read_sfp_combo_state};
+use super::network::{
+    is_optical_bridge_active, latest_wan_rate_kbps, netdev_is_up, read_home_wan,
+    read_sfp_combo_state,
+};
 use super::pon::{read_pon_shm_and_touch, read_pon_shm_readonly};
 use super::system::{
     parse_zram_mm_stat, read_device_compat_and_model, read_memory_info, read_os_desc,
@@ -480,20 +483,9 @@ fn build_pon_home_json_in_process() -> Option<String> {
 
     // 8. Wi-Fi
     {
-        let mut woe_en = false;
-        let mut mode = String::new();
-        let mut stas = 0u64;
-        if let Some(line) = read_line_trimmed("/sys/kernel/debug/zx279133_wifi") {
-            for tok in line.split_ascii_whitespace() {
-                if let Some(v) = tok.strip_prefix("woe_enabled=") {
-                    woe_en = v == "1";
-                } else if let Some(v) = tok.strip_prefix("mode=") {
-                    mode = v.to_string();
-                } else if let Some(v) = tok.strip_prefix("stas=") {
-                    stas = v.parse::<u64>().unwrap_or(0);
-                }
-            }
-        }
+        let (woe_en, mode, stas) = read_line_trimmed("/sys/kernel/debug/zx279133_wifi")
+            .map(|line| parse_wifi_debug_line(&line))
+            .unwrap_or((false, String::new(), 0));
         let mut bands = 0u8;
         let mut unknown_band_up = false;
         if let Ok(rd) = fs::read_dir("/sys/class/net") {
@@ -555,20 +547,19 @@ fn build_pon_home_json_in_process() -> Option<String> {
             st.starts_with("O5") || st.starts_with("o5") || st == "EPON_LINK_UP"
         });
         let wan_up = up && has_default;
-        let internet_up = if wan_known { wan_up } else { pon_online };
-        let reason = if internet_up {
-            "ok"
-        } else if pon_online {
-            "wan_down"
-        } else {
-            "pon_offline"
-        };
+        let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
+        let br_wb_up = Path::new("/sys/class/net/br-wan-bridge").exists()
+            && netdev_is_up("br-wan-bridge", false);
+        let bridge_mode = is_optical_bridge_active(&net_uci, br_wb_up);
+        let (internet_up, reason) =
+            compute_internet_verdict(wan_known, wan_up, pon_online, bridge_mode, br_wb_up);
         w.key_obj("internet");
         w.kv_bool("up", internet_up);
         w.kv_str("reason", reason);
         w.kv_bool("wan_known", wan_known);
         w.kv_bool("wan_up", wan_up);
         w.kv_bool("pon_online", pon_online);
+        w.kv_bool("bridge_mode", bridge_mode);
         w.end_obj();
     }
 
@@ -815,5 +806,72 @@ pub fn enrich_blackbox_raw_o1(raw: &mut zwrt_flight::RawBlackboxInput) {
             };
             raw.soc_temp_c_x10 = Some(tenths.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
         }
+    }
+}
+
+fn parse_wifi_debug_line(line: &str) -> (bool, String, u64) {
+    let mut woe_en = false;
+    let mut mode = String::new();
+    let mut stas = 0u64;
+    for tok in line.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("woe_enabled=") {
+            woe_en = v == "1";
+        } else if let Some(v) = tok.strip_prefix("mode=") {
+            mode = v.to_string();
+        } else if let Some(v) = tok.strip_prefix("stas=") {
+            stas = v.split('(').next().unwrap_or(v).parse::<u64>().unwrap_or(0);
+        }
+    }
+    (woe_en, mode, stas)
+}
+
+fn compute_internet_verdict(
+    wan_known: bool,
+    wan_up: bool,
+    pon_online: bool,
+    bridge_mode: bool,
+    br_wb_up: bool,
+) -> (bool, &'static str) {
+    if bridge_mode {
+        if !pon_online {
+            (false, "pon_offline")
+        } else if br_wb_up {
+            (true, "bridge")
+        } else {
+            (false, "bridge_down")
+        }
+    } else if wan_known {
+        if wan_up {
+            (true, "ok")
+        } else if pon_online {
+            (false, "wan_down")
+        } else {
+            (false, "pon_offline")
+        }
+    } else if pon_online {
+        (true, "ok")
+    } else {
+        (false, "pon_offline")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wifi_stas_before_paren_and_bridge_verdict() {
+        let (woe, mode, stas) =
+            parse_wifi_debug_line("soc=zx279133 mode=woe-hw-d16 woe_enabled=1 stas=7(zcam=7,mul=5)");
+        assert!(woe);
+        assert_eq!(mode, "woe-hw-d16");
+        assert_eq!(stas, 7);
+        assert_eq!(compute_internet_verdict(false, false, true, true, true), (true, "bridge"));
+        assert_eq!(compute_internet_verdict(true, false, true, true, true), (true, "bridge"));
+        assert_eq!(compute_internet_verdict(true, false, true, true, false), (false, "bridge_down"));
+        assert_eq!(compute_internet_verdict(true, false, false, true, true), (false, "pon_offline"));
+        assert_eq!(compute_internet_verdict(true, false, false, true, false), (false, "pon_offline"));
+        assert_eq!(compute_internet_verdict(true, false, true, false, false), (false, "wan_down"));
+        assert_eq!(compute_internet_verdict(true, true, true, false, false), (true, "ok"));
     }
 }

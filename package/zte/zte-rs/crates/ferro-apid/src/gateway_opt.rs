@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,6 +29,7 @@ use zte_sys::libc_ffi::{kill as libc_kill, realtime_sec, SIGTERM};
 
 use crate::crypto::{hash_password_salted, random_hex_token, verify_password_salted};
 use crate::http::{HttpRequest, HttpResponse};
+use crate::infra::uci::{UciDoc, UciDocSection};
 use crate::snapshot::BoardCapabilities;
 
 const PORTAL_CFG_PATH: &str = "/etc/ferro/portal.json";
@@ -37,14 +38,23 @@ const PPPOE_OPTIONS_PATH: &str = "/etc/ppp/pppoe-server-options";
 const CHAP_SECRETS_PATH: &str = "/etc/ppp/chap-secrets";
 const CHAP_BEGIN_MARKER: &str = "# BEGIN FERRO-PPPOE-SERVER";
 const CHAP_END_MARKER: &str = "# END FERRO-PPPOE-SERVER";
+const FIREWALL_CFG_PATH: &str = "/etc/config/firewall";
+const PPPOE_FW_ZONE: &str = "ferro_pppoe_zone";
+const PPPOE_FW_ZONE_NAME: &str = "ferro_pppoe";
+const PPPOE_FW_FWD_WAN: &str = "ferro_pppoe_fwd_wan";
+const PPPOE_FW_FWD_LAN: &str = "ferro_pppoe_fwd_lan";
 
 const MAX_VOUCHERS: usize = 512;
 const MAX_WHITELIST_MACS: usize = 256;
 const MAX_PORTAL_SESSIONS: usize = 1024;
 const MAX_PPPOE_ACCOUNTS: usize = 512;
 const MAX_SESSION_TTL_MIN: u32 = 43_200; // 30 days
+const PORTAL_AUTH_RATE_WINDOW_SEC: u64 = 60;
+const PORTAL_AUTH_RATE_MAX_ATTEMPTS: u32 = 10;
+const PORTAL_AUTH_RATE_MAX_ENTRIES: usize = 256;
 
 static PORTAL_LOCK: Mutex<()> = Mutex::new(());
+static PORTAL_AUTH_RATE: Mutex<Vec<(String, u64, u32)>> = Mutex::new(Vec::new());
 static PPPOE_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
@@ -495,6 +505,58 @@ fn is_valid_ipv4_cidr(s: &str) -> bool {
         return false;
     }
     matches!(pfx_s.parse::<u8>(), Ok(0..=32))
+}
+
+fn ipv4_in_cidr(ip_s: &str, cidr: &str) -> bool {
+    let Ok(ip) = ip_s.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let Some((net_s, pfx_s)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(pfx)) = (net_s.parse::<Ipv4Addr>(), pfx_s.parse::<u8>()) else {
+        return false;
+    };
+    if pfx > 32 {
+        return false;
+    }
+    let mask = if pfx == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - pfx)
+    };
+    (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
+fn is_native_ipv6_peer(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.to_ascii_lowercase().starts_with("::ffff:") {
+        return false;
+    }
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        s
+    };
+    host.parse::<Ipv6Addr>().is_ok()
+}
+
+fn check_portal_auth_rate_limit(key: &str, now_sec: u64) -> bool {
+    let mut table = PORTAL_AUTH_RATE.lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|(_, ts, _)| now_sec.saturating_sub(*ts) < PORTAL_AUTH_RATE_WINDOW_SEC);
+    if let Some((_, ts, count)) = table.iter_mut().find(|(k, _, _)| k == key) {
+        if *count >= PORTAL_AUTH_RATE_MAX_ATTEMPTS {
+            return false;
+        }
+        *ts = now_sec;
+        *count = count.saturating_add(1);
+        return true;
+    }
+    if table.len() >= PORTAL_AUTH_RATE_MAX_ENTRIES {
+        table.remove(0);
+    }
+    table.push((key.to_string(), now_sec, 1));
+    true
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {
@@ -980,9 +1042,15 @@ pub fn render_portal_nft(cfg: &PortalConfig, router_lan_ip: &str, now_sec: u64) 
         "        iifname \"{iface}\" oifname != \"{iface}\" ether saddr @portal_allow accept\n\
          \x20       iifname \"{iface}\" ip saddr {subnet} oifname != \"{iface}\" udp dport {{ 53, 67, 68 }} accept\n\
          \x20       iifname \"{iface}\" ip saddr {subnet} oifname != \"{iface}\" tcp dport {{ 53, 80 }} accept\n\
-         \x20       iifname \"{iface}\" ip saddr {subnet} oifname != \"{iface}\" drop\n\
-         \x20       iifname \"{iface}\" meta nfproto ipv6 ether saddr != @portal_allow oifname != \"{iface}\" drop\n"
+         \x20       iifname \"{iface}\" ip saddr {subnet} oifname != \"{iface}\" drop\n"
     ));
+    if iface == "br-lan" {
+        out.push_str("        # IPv6 drop skipped on shared br-lan to prevent isolating admin/out-of-subnet IPv6; bind portal to a dedicated guest interface (e.g. br-guest) for IPv6 isolation\n");
+    } else {
+        out.push_str(&format!(
+            "        iifname \"{iface}\" meta nfproto ipv6 ether saddr != @portal_allow oifname != \"{iface}\" drop\n"
+        ));
+    }
     out.push_str("    }\n");
     out.push_str("}\n");
     out
@@ -1116,7 +1184,7 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
         if cfg.enabled {
             if let Some(bin) = detect_pppoe_server_bin(None) {
                 let _ = sync_pppoe_runtime_files(None, &cfg);
-                let _ = start_pppoe_server_live(&bin, &cfg);
+                let _ = start_pppoe_server_live(None, &bin, &cfg);
             }
         }
     }
@@ -1179,6 +1247,45 @@ fn strip_host_port(raw_host: &str) -> String {
     }
 }
 
+fn collect_local_router_ipv4s(cfg: &PortalConfig, sysroot: Option<&Path>) -> BTreeSet<String> {
+    let mut ips = BTreeSet::new();
+    ips.insert(resolve_router_lan_ip(cfg, sysroot));
+    if sysroot.is_none() {
+        if let Some(out) = run_capture_clean("ip", &["-4", "-o", "addr", "show"]) {
+            for line in out.lines() {
+                let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+                for w in toks.windows(2) {
+                    if w[0] == "inet" {
+                        let ip_s = w[1].split('/').next().unwrap_or("");
+                        if is_valid_ipv4(ip_s) {
+                            ips.insert(ip_s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let net_path = resolve_path(sysroot, "/etc/config/network");
+    let net_secs = crate::domains_net::parse_uci_file(&net_path);
+    for sec in net_secs.iter().filter(|s| s.stype == "interface") {
+        if let Some(raw_ip) = sec.opt("ipaddr") {
+            let ip_s = raw_ip.split('/').next().unwrap_or("").trim();
+            if is_valid_ipv4(ip_s) {
+                ips.insert(ip_s.to_string());
+            }
+        }
+        if let Some(list) = sec.lists.get("ipaddr") {
+            for raw_ip in list {
+                let ip_s = raw_ip.split('/').next().unwrap_or("").trim();
+                if is_valid_ipv4(ip_s) {
+                    ips.insert(ip_s.to_string());
+                }
+            }
+        }
+    }
+    ips
+}
+
 /// If Captive Portal is enabled and a plain HTTP request arrives with a foreign `Host`
 /// header (not router LAN IP / hostname / localhost / 127.0.0.1) for a path other than
 /// `/portal` or `/api/portal/auth`, returns `Some("http://<lan_ip>/portal")` so phone/laptop
@@ -1187,11 +1294,34 @@ pub fn portal_captive_redirect_target(
     req: &HttpRequest,
     sysroot: Option<&Path>,
 ) -> Option<String> {
+    portal_captive_redirect_target_with_peer(req, None, sysroot)
+}
+
+/// Peer-aware variant of [`portal_captive_redirect_target`] that additionally skips:
+/// - any `/api/*` endpoint
+/// - native IPv6 admin requests (by peer IP or literal IPv6 `Host`)
+/// - clients whose IPv4 `peer_ip` lies outside `cfg.subnet`
+/// - clients whose MAC is whitelisted or has a live portal session
+/// - requests targeting any local router interface IPv4 address
+pub fn portal_captive_redirect_target_with_peer(
+    req: &HttpRequest,
+    peer_ip: Option<&str>,
+    sysroot: Option<&Path>,
+) -> Option<String> {
     if req.method != "GET" && req.method != "HEAD" {
         return None;
     }
-    if req.path == "/portal" || req.path == "/portal/" || req.path == "/api/portal/auth" {
+    if req.path == "/portal"
+        || req.path == "/portal/"
+        || req.path == "/api"
+        || req.path.starts_with("/api/")
+    {
         return None;
+    }
+    if let Some(peer) = peer_ip {
+        if is_native_ipv6_peer(peer) {
+            return None;
+        }
     }
     let cfg_path = resolve_path(sysroot, PORTAL_CFG_PATH);
     if !cfg_path.exists() {
@@ -1206,16 +1336,41 @@ pub fn portal_captive_redirect_target(
     }
     let raw_host = req.header("host")?;
     let host = strip_host_port(raw_host);
-    if host.is_empty() {
+    if host.is_empty() || host.parse::<Ipv6Addr>().is_ok() {
         return None;
     }
     if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
         return None;
     }
-    let lan_ip = resolve_router_lan_ip(&cfg, sysroot);
-    if host == lan_ip {
+    if let Some(peer_v4) = peer_ip.and_then(normalize_peer_ipv4) {
+        if !ipv4_in_cidr(&peer_v4, &cfg.subnet) {
+            return None;
+        }
+        let now = realtime_sec();
+        let arp_text =
+            fs::read_to_string(resolve_path(sysroot, "/proc/net/arp")).unwrap_or_default();
+        if let Some(mac) = parse_arp_mac_for_ip(&arp_text, &peer_v4) {
+            if cfg.whitelist_macs.iter().any(|m| m == &mac)
+                || cfg
+                    .active_sessions
+                    .iter()
+                    .any(|s| s.mac == mac && s.expires_at > now)
+            {
+                return None;
+            }
+        } else if cfg
+            .active_sessions
+            .iter()
+            .any(|s| s.ip == peer_v4 && s.expires_at > now)
+        {
+            return None;
+        }
+    }
+    let local_ips = collect_local_router_ipv4s(&cfg, sysroot);
+    if local_ips.contains(&host) {
         return None;
     }
+    let lan_ip = resolve_router_lan_ip(&cfg, sysroot);
     let sys_path = resolve_path(sysroot, "/etc/config/system");
     let sys_secs = crate::domains_net::parse_uci_file(&sys_path);
     if let Some(hn) = sys_secs
@@ -1446,7 +1601,11 @@ pub fn handle_portal_admin_post_with_peer(
                 }
             }
             if cfg.enabled {
-                "访客认证门户配置已保存并应用生效".to_string()
+                if cfg.interface == "br-lan" {
+                    "访客认证门户配置已保存并应用生效（提示：绑定共享 br-lan 时已跳过 IPv6 拦截以避免误断管理流量；如需完整 IPv6 隔离请绑定独立访客接口如 br-guest）".to_string()
+                } else {
+                    "访客认证门户配置已保存并应用生效".to_string()
+                }
             } else {
                 "访客认证门户配置已保存并关闭拦截规则".to_string()
             }
@@ -1808,6 +1967,19 @@ pub fn handle_portal_public_auth(
         );
     };
 
+    let rate_key = match sysroot {
+        Some(root) => format!("{}:{client_ip}", root.display()),
+        None => client_ip.clone(),
+    };
+    if !check_portal_auth_rate_limit(&rate_key, now) {
+        return HttpResponse::error_json(
+            429,
+            "RATE_LIMITED",
+            "认证尝试过于频繁，请 60 秒后重试",
+            &req_id,
+        );
+    }
+
     let arp_text = fs::read_to_string(resolve_path(sysroot, "/proc/net/arp")).unwrap_or_default();
     let Some(mac) = parse_arp_mac_for_ip(&arp_text, &client_ip) else {
         return HttpResponse::error_json(
@@ -1818,6 +1990,7 @@ pub fn handle_portal_public_auth(
         );
     };
 
+    let mut voucher_idx: Option<usize> = None;
     let ttl_min: u32 = match cfg.auth_mode.as_str() {
         "click_accept" => {
             if root.get("accept").and_then(|v| v.as_bool_flex()) == Some(false) {
@@ -1857,10 +2030,11 @@ pub fn handle_portal_public_auth(
                     &req_id,
                 );
             }
-            let Some(v) = cfg
+            let Some((idx, v)) = cfg
                 .vouchers
-                .iter_mut()
-                .find(|v| v.enabled && v.code.eq_ignore_ascii_case(code))
+                .iter()
+                .enumerate()
+                .find(|(_, v)| v.enabled && v.code.eq_ignore_ascii_case(code))
             else {
                 return HttpResponse::error_json(
                     401,
@@ -1877,7 +2051,7 @@ pub fn handle_portal_public_auth(
                     &req_id,
                 );
             }
-            v.used_count = v.used_count.saturating_add(1);
+            voucher_idx = Some(idx);
             v.ttl_min.max(1)
         }
         _ => cfg.session_ttl_min,
@@ -1885,33 +2059,49 @@ pub fn handle_portal_public_auth(
 
     let ttl_sec = (ttl_min as u64).saturating_mul(60).max(60);
     let expires_at = now.saturating_add(ttl_sec);
-    cfg.active_sessions.retain(|s| s.mac != mac);
-    if cfg.active_sessions.len() >= MAX_PORTAL_SESSIONS {
-        cfg.active_sessions.remove(0);
-    }
-    cfg.active_sessions.push(PortalSession {
+    let new_sess = PortalSession {
         mac: mac.clone(),
         ip: client_ip.clone(),
         auth_type: cfg.auth_mode.clone(),
         granted_at: now,
         expires_at,
-    });
+    };
+
+    // Enforce firewall rule BEFORE deducting voucher usage or persisting/returning 200.
+    if sysroot.is_none() {
+        let elem = format!("{{ {mac} timeout {ttl_sec}s }}");
+        if let Err(elem_err) = run_clean_status(
+            "nft",
+            &["add", "element", "inet", "ferro_portal", "portal_allow", &elem],
+        ) {
+            let mut staged = cfg.clone();
+            staged.active_sessions.retain(|s| s.mac != mac);
+            if staged.active_sessions.len() >= MAX_PORTAL_SESSIONS {
+                staged.active_sessions.remove(0);
+            }
+            staged.active_sessions.push(new_sess.clone());
+            if let Err(tbl_err) = apply_portal_nft(&staged, None) {
+                return HttpResponse::error_json(
+                    500,
+                    "NFT_APPLY_ERROR",
+                    &format!("门户放行规则下发失败：{elem_err}; {tbl_err}"),
+                    &req_id,
+                );
+            }
+        }
+    }
+
+    if let Some(idx) = voucher_idx {
+        cfg.vouchers[idx].used_count = cfg.vouchers[idx].used_count.saturating_add(1);
+    }
+    cfg.active_sessions.retain(|s| s.mac != mac);
+    if cfg.active_sessions.len() >= MAX_PORTAL_SESSIONS {
+        cfg.active_sessions.remove(0);
+    }
+    cfg.active_sessions.push(new_sess);
 
     if let Err(e) = save_portal_config(sysroot, &cfg) {
         return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, &req_id);
-    }
-
-    if sysroot.is_none() {
-        let elem = format!("{{ {mac} timeout {ttl_sec}s }}");
-        if run_clean_status(
-            "nft",
-            &["add", "element", "inet", "ferro_portal", "portal_allow", &elem],
-        )
-        .is_err()
-        {
-            // Fallback: re-apply full table if set/table wasn't loaded yet.
-            let _ = apply_portal_nft(&cfg, None);
-        }
     }
 
     let mut w = JsonWriter::with_capacity(256);
@@ -2274,8 +2464,102 @@ fn parse_proc_environ_kv(bytes: &[u8], key: &str) -> Option<String> {
     None
 }
 
+fn collect_wan_ppp_exclusions(sysroot: Option<&Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
+    let mut ifaces = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+
+    // 1. Inspect UCI /etc/config/network for WAN/IPTV/PPPoE client devices.
+    let net_path = resolve_path(sysroot, "/etc/config/network");
+    if let Ok(raw) = fs::read_to_string(&net_path) {
+        let doc = UciDoc::parse(&raw);
+        for sec in &doc.sections {
+            if sec.stype != "interface" {
+                continue;
+            }
+            let sname = sec.name.as_deref().unwrap_or("");
+            let proto = sec.get_option("proto").unwrap_or("");
+            if proto == "pppoe" || sname.starts_with("wan") || sname.starts_with("iptv") {
+                if !sname.is_empty() {
+                    ifaces.insert(format!("pppoe-{sname}"));
+                    ifaces.insert(format!("ppp-{sname}"));
+                }
+                for key in ["device", "ifname"] {
+                    if let Some(v) = sec.get_option(key) {
+                        if v.starts_with("ppp") {
+                            ifaces.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. On live router, query ubus network.interface dump for active WAN `l3_device`.
+    if sysroot.is_none() {
+        if let Some(dump) = run_capture_clean("ubus", &["call", "network.interface", "dump"]) {
+            let mut cur_is_wan = false;
+            for line in dump.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("\"interface\":") {
+                    let v = rest.trim().trim_end_matches(',').trim_matches('"');
+                    cur_is_wan = v.starts_with("wan") || v.starts_with("iptv");
+                } else if let Some(rest) = t.strip_prefix("\"proto\":") {
+                    let v = rest.trim().trim_end_matches(',').trim_matches('"');
+                    if v == "pppoe" {
+                        cur_is_wan = true;
+                    }
+                } else if cur_is_wan {
+                    if let Some(rest) = t.strip_prefix("\"l3_device\":") {
+                        let v = rest.trim().trim_end_matches(',').trim_matches('"');
+                        if v.starts_with("ppp") {
+                            ifaces.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Collect PIDs/names from `/var/run/ppp-wan*.pid` and `/run/ppp-wan*.pid`.
+    for run_dir in ["/var/run", "/run"] {
+        let dir_path = resolve_path(sysroot, run_dir);
+        if let Ok(rd) = fs::read_dir(&dir_path) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name();
+                let Some(name_str) = fname.to_str() else {
+                    continue;
+                };
+                if !name_str.ends_with(".pid") {
+                    continue;
+                }
+                let stem = name_str.trim_end_matches(".pid");
+                if stem.starts_with("ppp-wan")
+                    || stem.starts_with("ppp-iptv")
+                    || stem.starts_with("pppoe-")
+                {
+                    ifaces.insert(stem.to_string());
+                    if let Some(rest) = stem.strip_prefix("ppp-") {
+                        ifaces.insert(format!("ppp{rest}"));
+                        ifaces.insert(format!("pppoe-{rest}"));
+                    }
+                    if let Ok(raw) = fs::read_to_string(entry.path()) {
+                        if let Ok(pid) = raw.lines().next().unwrap_or("").trim().parse::<u32>() {
+                            if pid > 1 {
+                                pids.insert(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (ifaces, pids)
+}
+
 fn scan_pppoe_sessions(sysroot: Option<&Path>) -> Vec<PppoeSessionInfo> {
     let proc_root = resolve_path(sysroot, "/proc");
+    let (wan_ppp_ifaces, wan_ppp_pids) = collect_wan_ppp_exclusions(sysroot);
     let mut pid_to_iface: Vec<(u32, String)> = Vec::new();
 
     // 1. Inspect `/var/run/ppp*.pid` and `/run/ppp*.pid`.
@@ -2290,7 +2574,11 @@ fn scan_pppoe_sessions(sysroot: Option<&Path>) -> Vec<PppoeSessionInfo> {
                 if !name_str.starts_with("ppp") || !name_str.ends_with(".pid") {
                     continue;
                 }
-                if name_str.contains("pppoe-wan") {
+                if name_str.starts_with("pppoe-")
+                    || name_str.contains("pppoe-")
+                    || name_str.starts_with("ppp-wan")
+                    || name_str.starts_with("ppp-iptv")
+                {
                     continue;
                 }
                 let Ok(raw) = fs::read_to_string(entry.path()) else {
@@ -2355,17 +2643,34 @@ fn scan_pppoe_sessions(sysroot: Option<&Path>) -> Vec<PppoeSessionInfo> {
             let mut user = parse_proc_environ_kv(&env_bytes, "PEERNAME").unwrap_or_default();
             let mut ip = parse_proc_environ_kv(&env_bytes, "IPREMOTE").unwrap_or_default();
 
+            let mut cmd_ifname = String::new();
+            let mut cmd_linkname = String::new();
             for w in args.windows(2) {
-                if w[0] == "ifname" && iface.is_empty() {
-                    iface = w[1].clone();
+                if w[0] == "ifname" {
+                    cmd_ifname = w[1].clone();
+                    if iface.is_empty() {
+                        iface = w[1].clone();
+                    }
+                } else if w[0] == "linkname" {
+                    cmd_linkname = w[1].clone();
                 } else if (w[0] == "user" || w[0] == "remotename") && user.is_empty() {
                     user = w[1].clone();
                 }
             }
-            if iface.is_empty() {
-                if let Some(env_if) = parse_proc_environ_kv(&env_bytes, "IFNAME") {
-                    iface = env_if;
-                }
+            let env_ifname = parse_proc_environ_kv(&env_bytes, "IFNAME").unwrap_or_default();
+            if iface.is_empty() && !env_ifname.is_empty() {
+                iface = env_ifname.clone();
+            }
+            // Exclude any multi-WAN PPPoE client interface (pppoe-wan, pppoe-wan2, pppoe-iptv, etc.).
+            let is_wan_pppoe_client = cmd_ifname.starts_with("pppoe-")
+                || env_ifname.starts_with("pppoe-")
+                || iface.starts_with("pppoe-")
+                || cmd_linkname.starts_with("pppoe-")
+                || (!args.iter().any(|a| a.contains("pppoe-server-options"))
+                    && !cmd_linkname.is_empty()
+                    && (cmd_linkname.starts_with("wan") || cmd_linkname.starts_with("iptv")));
+            if is_wan_pppoe_client {
+                continue;
             }
             if ip.is_empty() && !iface.is_empty() && sysroot.is_none() {
                 if let Some(addr_out) =
@@ -2411,7 +2716,10 @@ fn scan_pppoe_sessions(sysroot: Option<&Path>) -> Vec<PppoeSessionInfo> {
             let Some(ifname) = fname.to_str() else {
                 continue;
             };
-            if !ifname.starts_with("ppp") || ifname.starts_with("pppoe-") {
+            if !ifname.starts_with("ppp")
+                || ifname.starts_with("pppoe-")
+                || wan_ppp_ifaces.contains(ifname)
+            {
                 continue;
             }
             if sessions.iter().any(|s| s.iface == ifname) {
@@ -2422,7 +2730,7 @@ fn scan_pppoe_sessions(sysroot: Option<&Path>) -> Vec<PppoeSessionInfo> {
                 .find(|(_, i)| i == ifname)
                 .map(|(p, _)| *p)
                 .unwrap_or(0);
-            if pid != 0 && seen_pids.contains(&pid) {
+            if pid != 0 && (seen_pids.contains(&pid) || wan_ppp_pids.contains(&pid)) {
                 continue;
             }
             sessions.push(PppoeSessionInfo {
@@ -2466,14 +2774,107 @@ table inet ferro_pppoe_nat {{\n\
     )
 }
 
-fn apply_pppoe_nat_nft(cfg: &PppoeServerConfig, enable: bool) {
-    if !enable {
-        let _ = run_clean_status("nft", &["delete", "table", "inet", "ferro_pppoe_nat"]);
-        return;
+fn has_pppd_pppoe_plugin(sysroot: Option<&Path>) -> bool {
+    let pppd_lib = resolve_path(sysroot, "/usr/lib/pppd");
+    let Ok(rd) = fs::read_dir(&pppd_lib) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if ent.path().join("pppoe.so").exists() {
+            return true;
+        }
     }
-    let _ = run_clean_status("sysctl", &["-w", "net.ipv4.ip_forward=1"]);
+    false
+}
+
+fn pppoe_server_args(cfg: &PppoeServerConfig, use_kernel_pppoe: bool) -> Vec<String> {
+    let mut args = vec![
+        "-I".to_string(),
+        cfg.interface.clone(),
+        "-L".to_string(),
+        cfg.local_ip.clone(),
+        "-R".to_string(),
+        cfg.pool_start.clone(),
+        "-N".to_string(),
+        cfg.pool_count.to_string(),
+        "-O".to_string(),
+        PPPOE_OPTIONS_PATH.to_string(),
+    ];
+    if use_kernel_pppoe {
+        args.push("-k".to_string());
+    }
+    args
+}
+
+fn sync_pppoe_firewall(sysroot: Option<&Path>, enable: bool) -> Result<(), String> {
+    let fw_path = resolve_path(sysroot, FIREWALL_CFG_PATH);
+    if !fw_path.exists() && !enable {
+        return Ok(());
+    }
+    let existing = if fw_path.exists() {
+        fs::read_to_string(&fw_path)
+            .map_err(|e| format!("failed to read {}: {e}", fw_path.display()))?
+    } else if sysroot.is_none() {
+        return Err(format!("refusing to overwrite missing {}", fw_path.display()));
+    } else {
+        String::new()
+    };
+    let mut doc = UciDoc::parse(&existing);
+    doc.sections.retain(|s| {
+        !matches!(
+            s.name.as_deref(),
+            Some(PPPOE_FW_ZONE | PPPOE_FW_FWD_WAN | PPPOE_FW_FWD_LAN)
+        )
+    });
+    if enable {
+        let mut zone = UciDocSection::new_named("zone", PPPOE_FW_ZONE);
+        zone.set_option("name", PPPOE_FW_ZONE_NAME);
+        zone.set_list("device", &["ppp+".to_string()]);
+        zone.set_option("input", "ACCEPT");
+        zone.set_option("output", "ACCEPT");
+        zone.set_option("forward", "ACCEPT");
+        zone.set_option("masq", "0");
+        doc.sections.push(zone);
+
+        let mut fwd_wan = UciDocSection::new_named("forwarding", PPPOE_FW_FWD_WAN);
+        fwd_wan.set_option("src", PPPOE_FW_ZONE_NAME);
+        fwd_wan.set_option("dest", "wan");
+        doc.sections.push(fwd_wan);
+
+        let mut fwd_lan = UciDocSection::new_named("forwarding", PPPOE_FW_FWD_LAN);
+        fwd_lan.set_option("src", PPPOE_FW_ZONE_NAME);
+        fwd_lan.set_option("dest", "lan");
+        doc.sections.push(fwd_lan);
+    }
+    let rendered = doc.render();
+    if rendered != existing {
+        write_atomic_0600(&fw_path, &rendered)?;
+    }
+    if sysroot.is_none() {
+        if Path::new("/etc/init.d/firewall").exists() {
+            run_clean_status("/etc/init.d/firewall", &["reload"])?;
+        } else if Path::new("/sbin/fw4").exists() {
+            run_clean_status("/sbin/fw4", &["reload"])?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_pppoe_nat_nft(cfg: &PppoeServerConfig, enable: bool) -> Result<(), String> {
+    if !enable {
+        if let Err(e) = run_clean_status("nft", &["delete", "table", "inet", "ferro_pppoe_nat"]) {
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("no such file") || lower.contains("does not exist") {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        return Ok(());
+    }
+    run_clean_status("sysctl", &["-w", "net.ipv4.ip_forward=1"])?;
     let script = render_pppoe_nat_nft(cfg);
-    let _ = run_nft_stdin(&script);
+    run_nft_stdin(&script)?;
+    Ok(())
 }
 
 fn kick_pppoe_sessions_for_user(user: &str, sysroot: Option<&Path>) -> usize {
@@ -2506,7 +2907,7 @@ fn kick_pppoe_sessions_for_user(user: &str, sysroot: Option<&Path>) -> usize {
     kicked
 }
 
-fn stop_pppoe_server_live() {
+fn stop_pppoe_server_live(sysroot: Option<&Path>) -> Result<(), String> {
     let pids = scan_proc_for_pppoe_server(Path::new("/proc"));
     for pid in &pids {
         if *pid > 1 {
@@ -2523,35 +2924,41 @@ fn stop_pppoe_server_live() {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     }
-    apply_pppoe_nat_nft(&PppoeServerConfig::default(), false);
+    let nft_res = apply_pppoe_nat_nft(&PppoeServerConfig::default(), false);
+    let fw_res = sync_pppoe_firewall(sysroot, false);
+    nft_res.and(fw_res)
 }
 
-fn start_pppoe_server_live(bin: &str, cfg: &PppoeServerConfig) -> Result<(), String> {
-    stop_pppoe_server_live();
-    apply_pppoe_nat_nft(cfg, true);
-    let count_s = cfg.pool_count.to_string();
+fn start_pppoe_server_live(
+    sysroot: Option<&Path>,
+    bin: &str,
+    cfg: &PppoeServerConfig,
+) -> Result<(), String> {
+    let _ = stop_pppoe_server_live(sysroot);
+    apply_pppoe_nat_nft(cfg, true)?;
+    if let Err(e) = sync_pppoe_firewall(sysroot, true) {
+        let _ = apply_pppoe_nat_nft(cfg, false);
+        return Err(e);
+    }
+    let args = pppoe_server_args(cfg, has_pppd_pppoe_plugin(sysroot));
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let out = Command::new(bin)
-        .args([
-            "-I",
-            &cfg.interface,
-            "-L",
-            &cfg.local_ip,
-            "-R",
-            &cfg.pool_start,
-            "-N",
-            &count_s,
-            "-O",
-            PPPOE_OPTIONS_PATH,
-        ])
+        .args(&arg_refs)
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("failed launching {bin}: {e}"))?;
+        .map_err(|e| {
+            let _ = apply_pppoe_nat_nft(cfg, false);
+            let _ = sync_pppoe_firewall(sysroot, false);
+            format!("failed launching {bin}: {e}")
+        })?;
     if out.status.success() {
         Ok(())
     } else {
+        let _ = apply_pppoe_nat_nft(cfg, false);
+        let _ = sync_pppoe_firewall(sysroot, false);
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(format!("pppoe-server failed: {}", stderr.trim()))
     }
@@ -2802,13 +3209,15 @@ pub fn handle_pppoe_server_post(
                             req_id,
                         );
                     };
-                    if let Err(e) = start_pppoe_server_live(bin, &cfg) {
+                    if let Err(e) = start_pppoe_server_live(sysroot, bin, &cfg) {
                         return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
                     }
-                } else {
-                    stop_pppoe_server_live();
+                } else if let Err(e) = stop_pppoe_server_live(sysroot) {
+                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
                 }
                 applied_live = true;
+            } else if let Err(e) = sync_pppoe_firewall(sysroot, cfg.enabled) {
+                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
             }
             if cfg.enabled {
                 "PPPoE 拨号服务器配置已保存并启动".to_string()
@@ -2834,11 +3243,13 @@ pub fn handle_pppoe_server_post(
             }
             if sysroot.is_none() {
                 if let Some(ref bin) = bin_opt {
-                    if let Err(e) = start_pppoe_server_live(bin, &cfg) {
+                    if let Err(e) = start_pppoe_server_live(sysroot, bin, &cfg) {
                         return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
                     }
                     applied_live = true;
                 }
+            } else if let Err(e) = sync_pppoe_firewall(sysroot, true) {
+                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
             }
             "PPPoE 拨号服务器已启动".to_string()
         }
@@ -2848,8 +3259,12 @@ pub fn handle_pppoe_server_post(
                 return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
             }
             if sysroot.is_none() {
-                stop_pppoe_server_live();
+                if let Err(e) = stop_pppoe_server_live(sysroot) {
+                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
+                }
                 applied_live = true;
+            } else if let Err(e) = sync_pppoe_firewall(sysroot, false) {
+                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
             }
             "PPPoE 拨号服务器已停止".to_string()
         }
@@ -3482,16 +3897,25 @@ mod tests {
         let ok_body = String::from_utf8_lossy(&ok_en.body);
         assert!(ok_body.contains("aa:bb:cc:dd:ee:99"), "{ok_body}");
 
-        // 3. `render_portal_nft` scopes by `cfg.subnet` and blocks unauthenticated IPv6 too.
+        // 3. `render_portal_nft` scopes by `cfg.subnet`, omits blanket IPv6 drop on shared `br-lan`,
+        // and enforces IPv6 drop on dedicated guest interfaces (`br-guest`).
         let cfg = load_portal_config(Some(&dir));
         let nft = render_portal_nft(&cfg, "192.168.10.1", 0);
         assert!(nft.contains("ip saddr 192.168.10.0/24"), "{nft}");
         assert!(
-            nft.contains("meta nfproto ipv6 ether saddr != @portal_allow oifname != \"br-lan\" drop"),
-            "{nft}"
+            !nft.contains("meta nfproto ipv6 ether saddr != @portal_allow oifname != \"br-lan\" drop"),
+            "shared br-lan must not drop all IPv6: {nft}"
+        );
+        let mut guest_cfg = cfg.clone();
+        guest_cfg.interface = "br-guest".to_string();
+        guest_cfg.subnet = "192.168.20.0/24".to_string();
+        let guest_nft = render_portal_nft(&guest_cfg, "192.168.20.1", 0);
+        assert!(
+            guest_nft.contains("iifname \"br-guest\" meta nfproto ipv6 ether saddr != @portal_allow oifname != \"br-guest\" drop"),
+            "{guest_nft}"
         );
 
-        // 4. Captive Portal CNA redirect helper: foreign Host -> 302 target, router/local -> None.
+        // 4. Captive Portal CNA redirect helper: foreign Host -> 302 target, router/local/API/IPv6/out-of-subnet/whitelisted -> None.
         let make_get = |path: &str, host: &str| {
             let mut headers = BTreeMap::new();
             headers.insert("host".to_string(), host.to_string());
@@ -3509,6 +3933,46 @@ mod tests {
             Some("http://192.168.10.1/portal".to_string())
         );
         assert_eq!(
+            portal_captive_redirect_target_with_peer(
+                &make_get("/hotspot-detect.html", "captive.apple.com"),
+                Some("192.168.100.50"),
+                Some(&dir),
+            ),
+            None
+        );
+        assert_eq!(
+            portal_captive_redirect_target_with_peer(
+                &make_get("/hotspot-detect.html", "captive.apple.com"),
+                Some("192.168.10.99"),
+                Some(&dir),
+            ),
+            None
+        );
+        assert_eq!(
+            portal_captive_redirect_target_with_peer(
+                &make_get("/api/system/status", "captive.apple.com"),
+                Some("192.168.10.55"),
+                Some(&dir),
+            ),
+            None
+        );
+        assert_eq!(
+            portal_captive_redirect_target_with_peer(
+                &make_get("/hotspot-detect.html", "captive.apple.com"),
+                Some("fe80::1234"),
+                Some(&dir),
+            ),
+            None
+        );
+        assert_eq!(
+            portal_captive_redirect_target_with_peer(
+                &make_get("/hotspot-detect.html", "[fd00::1]"),
+                Some("192.168.10.55"),
+                Some(&dir),
+            ),
+            None
+        );
+        assert_eq!(
             portal_captive_redirect_target(&make_get("/portal", "captive.apple.com"), Some(&dir)),
             None
         );
@@ -3522,6 +3986,16 @@ mod tests {
         );
         assert_eq!(
             portal_captive_redirect_target(&make_get("/ferro/", "127.0.0.1:8080"), Some(&dir)),
+            None
+        );
+        // Multiple router interface IPs are also exempt from redirect.
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\nconfig interface 'guest'\n\toption ipaddr '192.168.20.1'\n\toption netmask '255.255.255.0'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            portal_captive_redirect_target(&make_get("/ferro/", "192.168.20.1"), Some(&dir)),
             None
         );
 
@@ -3587,6 +4061,65 @@ mod tests {
         );
         assert_eq!(del.status, 200);
         assert_eq!(scan_pppoe_sessions(Some(&dir)).len(), 0);
+
+        // 7. Firewall zone wiring on start/stop, `-k` flag detection, and multi-WAN pppoe-* exclusion.
+        fs::write(
+            dir.join("etc/config/firewall"),
+            "config zone\n\toption name 'lan'\n\toption input 'ACCEPT'\nconfig zone\n\toption name 'wan'\n\toption input 'REJECT'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("usr/lib/pppd/2.5.1")).unwrap();
+        fs::write(dir.join("usr/lib/pppd/2.5.1/pppoe.so"), b"stub").unwrap();
+        assert!(has_pppd_pppoe_plugin(Some(&dir)));
+        assert!(pppoe_server_args(&pppoe_cfg, true).iter().any(|a| a == "-k"));
+        assert!(!pppoe_server_args(&pppoe_cfg, false).iter().any(|a| a == "-k"));
+        assert_eq!(
+            handle_pppoe_server_post(
+                &make_req("/api/security/pppoe-server", r#"{"action":"start"}"#),
+                Some(&dir),
+                &board,
+                "v420-fw1",
+            )
+            .status,
+            200
+        );
+        let fw_on = fs::read_to_string(dir.join("etc/config/firewall")).unwrap();
+        assert!(fw_on.contains(PPPOE_FW_ZONE), "{fw_on}");
+        assert!(fw_on.contains("ppp+"), "{fw_on}");
+        assert!(fw_on.contains(PPPOE_FW_FWD_WAN), "{fw_on}");
+        assert!(fw_on.contains(PPPOE_FW_FWD_LAN), "{fw_on}");
+        assert_eq!(
+            handle_pppoe_server_post(
+                &make_req("/api/security/pppoe-server", r#"{"action":"stop"}"#),
+                Some(&dir),
+                &board,
+                "v420-fw2",
+            )
+            .status,
+            200
+        );
+        let fw_off = fs::read_to_string(dir.join("etc/config/firewall")).unwrap();
+        assert!(!fw_off.contains(PPPOE_FW_ZONE), "{fw_off}");
+        assert!(!fw_off.contains(PPPOE_FW_FWD_WAN), "{fw_off}");
+
+        // Multi-WAN pppoe-wan2 / pppoe-iptv must NEVER show up as PPPoE Server sessions.
+        fs::create_dir_all(dir.join("proc/7100")).unwrap();
+        fs::write(dir.join("proc/7100/comm"), "pppd\n").unwrap();
+        fs::write(
+            dir.join("proc/7100/cmdline"),
+            b"/usr/sbin/pppd\0ifname\0pppoe-wan2\0linkname\0wan2\0",
+        )
+        .unwrap();
+        fs::write(dir.join("var/run/pppoe-wan2.pid"), "7100\n").unwrap();
+        fs::create_dir_all(dir.join("proc/7101")).unwrap();
+        fs::write(dir.join("proc/7101/comm"), "pppd\n").unwrap();
+        fs::write(
+            dir.join("proc/7101/cmdline"),
+            b"/usr/sbin/pppd\0ifname\0pppoe-iptv\0linkname\0iptv\0",
+        )
+        .unwrap();
+        fs::write(dir.join("var/run/pppoe-iptv.pid"), "7101\n").unwrap();
+        assert!(scan_pppoe_sessions(Some(&dir)).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

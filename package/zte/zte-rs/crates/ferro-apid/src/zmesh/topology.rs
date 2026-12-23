@@ -251,6 +251,15 @@ pub(super) fn normalize_and_partition_nodes(
     rooms: &BTreeMap<String, String>,
     local_al_mac: Option<&str>,
 ) -> PartitionedNodes {
+    normalize_and_partition_nodes_for_role(raw_nodes_result, rooms, local_al_mac, "controller")
+}
+
+pub(super) fn normalize_and_partition_nodes_for_role(
+    raw_nodes_result: &str,
+    rooms: &BTreeMap<String, String>,
+    local_al_mac: Option<&str>,
+    local_role: &str,
+) -> PartitionedNodes {
     let mut managed_json = Vec::new();
     let mut discovered_json = Vec::new();
     let mut discovered_targets = Vec::new();
@@ -259,6 +268,7 @@ pub(super) fn normalize_and_partition_nodes(
     let local_al_norm = local_al_mac
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "00:00:00:00:00:00");
+    let local_is_agent = local_role.eq_ignore_ascii_case("agent");
 
     let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
         return PartitionedNodes {
@@ -292,8 +302,9 @@ pub(super) fn normalize_and_partition_nodes(
         let is_local_node = local_al_norm
             .as_deref()
             .is_some_and(|loc| !al_mac_norm.is_empty() && al_mac_norm == loc);
-        // Any remote peer (node_al_mac != local_al_mac) MUST NEVER be emitted as role="controller"
-        let role = if raw_role.eq_ignore_ascii_case("controller") && !is_local_node {
+        // When local node is controller, any remote peer MUST NOT hijack role="controller".
+        // When local node is agent, preserve the upstream controller's role="controller".
+        let role = if raw_role.eq_ignore_ascii_case("controller") && !is_local_node && !local_is_agent {
             "agent".to_string()
         } else {
             raw_role
@@ -305,11 +316,18 @@ pub(super) fn normalize_and_partition_nodes(
         let link_rssi_dbm = extract_json_i64_flex(obj, "link_rssi_dbm").unwrap_or(0);
         let link_tx_mbps = extract_json_u64(obj, "link_tx_mbps").unwrap_or(0);
         let link_rx_mbps = extract_json_u64(obj, "link_rx_mbps").unwrap_or(0);
-        let light_state = extract_json_string(obj, "light_state").unwrap_or_default();
+        let light_state_num = extract_json_i64_flex(obj, "light_state");
+        let light_state_str = if light_state_num.is_none() {
+            extract_json_string(obj, "light_state").unwrap_or_default()
+        } else {
+            String::new()
+        };
         let encrypted_ready = extract_json_bool(obj, "encrypted_ready").unwrap_or(false);
         let need_re_pair = extract_json_bool(obj, "need_re_pair").unwrap_or(false);
         let tx_status = extract_json_string(obj, "tx_status").unwrap_or_default();
         let ssh_managed = extract_json_bool(obj, "ssh_managed").unwrap_or(false);
+        let wsc_m2_sent = extract_json_bool(obj, "wsc_m2_sent").unwrap_or(false);
+        let enrolled = extract_json_bool(obj, "enrolled").unwrap_or(false);
         let online = extract_json_bool(obj, "online").unwrap_or(false);
         let rx_packets = extract_json_u64(obj, "rx_packets").unwrap_or(0);
         let last_seen_ms = extract_json_u64(obj, "last_seen_ms").unwrap_or(0);
@@ -350,6 +368,8 @@ pub(super) fn normalize_and_partition_nodes(
         } else {
             encrypted_ready
                 || ssh_managed
+                || wsc_m2_sent
+                || enrolled
                 || (is_local_node && role.eq_ignore_ascii_case("controller"))
         };
 
@@ -386,8 +406,13 @@ pub(super) fn normalize_and_partition_nodes(
         w.kv_u64("tx_mbps", link_tx_mbps);
         w.kv_u64("link_rx_mbps", link_rx_mbps);
         w.kv_u64("rx_mbps", link_rx_mbps);
-        w.kv_str("light_state", &light_state);
+        match light_state_num {
+            Some(v) => w.kv_i64("light_state", v),
+            None => w.kv_str("light_state", &light_state_str),
+        }
         w.kv_bool("encrypted_ready", encrypted_ready);
+        w.kv_bool("wsc_m2_sent", wsc_m2_sent);
+        w.kv_bool("enrolled", enrolled);
         w.kv_bool("need_re_pair", need_re_pair);
         w.kv_str("tx_status", &tx_status);
         w.kv_bool("ssh_managed", ssh_managed);
@@ -497,7 +522,9 @@ fn write_protocols_array(w: &mut JsonWriter, live_modules: Option<&str>, zmeshd_
 }
 
 /// Shared per-field RSSI threshold resolver used by BOTH `/api/wireless/mesh` and `/api/wireless/roaming`.
-/// Precedence per field: `zte_roam.global` -> `zmesh.global` -> legacy `zte_mesh` -> `-72` / `-78`.
+/// `roam_rssi_5g` precedence: `zte_roam.global` -> `zmesh.global` -> legacy `zte_mesh` -> `-72`.
+/// `roam_rssi_2g` is strictly `zmesh.global`'s weak-signal floor (fallback `-78`);
+/// `zte_roam.global.roam_rssi_2g` holds `usteer`'s 2.4G→5G upgrade ceiling (`-55/-60/-58`).
 pub(crate) fn resolve_unified_roam_rssi(
     rsec: Option<&UciSection>,
     zsec: Option<&UciSection>,
@@ -511,9 +538,8 @@ pub(crate) fn resolve_unified_roam_rssi(
         .or_else(|| lsec.and_then(|s| s.opt("rssi_steer_threshold")))
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(-72);
-    let r2 = rsec
-        .and_then(|rs| rs.opt("roam_rssi_2g"))
-        .or_else(|| zsec.and_then(|s| s.opt("roam_rssi_2g")))
+    let r2 = zsec
+        .and_then(|s| s.opt("roam_rssi_2g"))
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(-78);
     (r5, r2)
@@ -700,7 +726,7 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     let node_rooms = load_mesh_rooms(sysroot);
     let partitioned = live_znodes
         .as_deref()
-        .map(|raw| normalize_and_partition_nodes(raw, &node_rooms, local_al_mac.as_deref()));
+        .map(|raw| normalize_and_partition_nodes_for_role(raw, &node_rooms, local_al_mac.as_deref(), &role));
     let legacy_nodes_info = if partitioned.is_none() {
         legacy_live
             .as_deref()
@@ -787,7 +813,11 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     w.kv_str("ssid", &ssid);
     w.kv_str("encryption", encryption);
     w.kv_bool("has_passphrase", has_passphrase);
+    let ssid_5g_suffix = zsec
+        .and_then(|s| s.opt("essid_suffix").or_else(|| s.opt("ssid_5g_suffix")))
+        .unwrap_or("-5G");
     w.kv_str("ssid_5g", ssid_5g);
+    w.kv_str("ssid_5g_suffix", ssid_5g_suffix);
     w.kv_str("encryption_5g", encryption_5g);
     w.kv_bool("has_passphrase_5g", has_passphrase_5g);
     w.kv_str("ubus_user", ubus_user);

@@ -35,6 +35,14 @@ const DEFAULT_ROUTE_MODE: &str = "split";
 
 static IPSEC_GW_LOCK: Mutex<()> = Mutex::new(());
 
+/// Execute `f` while holding `IPSEC_GW_LOCK`.
+/// Callers that also touch transparent-proxy offload must preserve strict lock order:
+/// `IPSEC_GW_LOCK -> PROXY_CTL_LOCK`.
+pub(crate) fn with_ipsec_gw_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = IPSEC_GW_LOCK.lock().unwrap();
+    f()
+}
+
 fn first_ipsec_gw(doc: &UciDoc) -> Option<&UciSection> {
     doc.sections
         .iter()
@@ -582,16 +590,45 @@ pub fn handle_security_ipsec_gw_post(
                             request_id,
                         );
                     }
-                    // Strict lock order: IPSEC_GW_LOCK -> PROXY_CTL_LOCK.
-                    let res = crate::app_store::with_proxy_ctl_lock(|| {
-                        if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-update", &[]) {
-                            return Err(HttpResponse::error_json(
+                    // Run slow geoip/dns update with bounded timeout OUTSIDE PROXY_CTL_LOCK
+                    // so proxy control stays responsive during downloads/reloads.
+                    match crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/ipsec-gw-update",
+                        &[],
+                        120_000,
+                    ) {
+                        Ok((0, _, _)) => {}
+                        Ok((code, stdout, stderr)) => {
+                            let detail = if !stderr.trim().is_empty() {
+                                stderr.trim()
+                            } else if !stdout.trim().is_empty() {
+                                stdout.trim()
+                            } else {
+                                ""
+                            };
+                            let msg = if detail.is_empty() {
+                                format!("/usr/sbin/ipsec-gw-update exited with status {code}")
+                            } else {
+                                format!("/usr/sbin/ipsec-gw-update exited with status {code}: {detail}")
+                            };
+                            return HttpResponse::error_json(
                                 500,
                                 "RULE_UPDATE_ERROR",
-                                &e,
+                                &msg,
                                 request_id,
-                            ));
+                            );
                         }
+                        Err(e) => {
+                            return HttpResponse::error_json(
+                                500,
+                                "RULE_UPDATE_ERROR",
+                                &format!("failed executing /usr/sbin/ipsec-gw-update: {e}"),
+                                request_id,
+                            );
+                        }
+                    }
+                    // Strict lock order: IPSEC_GW_LOCK -> PROXY_CTL_LOCK.
+                    let res = crate::app_store::with_proxy_ctl_lock(|| {
                         if let Err(e) = crate::app_store::refresh_proxy_npu_cn_ranges_locked() {
                             return Err(HttpResponse::error_json(
                                 500,
@@ -949,7 +986,16 @@ pub fn handle_security_ipsec_gw_post(
 
     let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
     let mut doc = UciDoc::parse(&raw);
-    let prev_route_mode = read_ipsec_gw_config(&doc).route_mode;
+    let prev_cfg = read_ipsec_gw_config(&doc);
+    let prev_route_mode = prev_cfg.route_mode;
+    let prev_cn_dns = prev_cfg.cn_dns;
+    let cn_dns_changed = cn_dns
+        .as_deref()
+        .map(|d| {
+            let eff = if d.is_empty() { DEFAULT_CN_DNS } else { d };
+            eff != prev_cn_dns
+        })
+        .unwrap_or(false);
     {
         let sec = ensure_ipsec_gw_mut(&mut doc);
         if let Some(b) = enabled_upd {
@@ -995,6 +1041,15 @@ pub fn handle_security_ipsec_gw_post(
         return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
     }
 
+    if clear_psk
+        && list_custom_swanctl_files(&resolve_in_sysroot(sysroot, "/etc/swanctl/conf.d")).is_empty()
+    {
+        let _ = fs::remove_file(resolve_in_sysroot(
+            sysroot,
+            &format!("/etc/swanctl/conf.d/{MANAGED_SWANCTL_CONF}"),
+        ));
+    }
+
     let mode_changed = route_mode_upd
         .as_deref()
         .map(|m| m != prev_route_mode)
@@ -1003,10 +1058,13 @@ pub fn handle_security_ipsec_gw_post(
         if let Err(e) = run_clean_status("uci", &["commit", "ipsec_gw"]) {
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
-        if mode_changed
-            && resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists()
-            && ctl_path.exists()
-        {
+        let enabled_live = resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists();
+        if enabled_live && cn_dns_changed && update_path.exists() {
+            if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-update", &["--dns-only"]) {
+                return HttpResponse::error_json(500, "RULE_UPDATE_ERROR", &e, request_id);
+            }
+        }
+        if mode_changed && enabled_live && ctl_path.exists() {
             if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["reload-nft"]) {
                 return HttpResponse::error_json(500, "NFT_RELOAD_ERROR", &e, request_id);
             }
@@ -1292,6 +1350,40 @@ table inet ipsec_gw {
         assert!(s2.contains("\"custom_swanctl\":true"), "{s2}");
         assert!(s2.contains("\"custom_swanctl_files\":[\"custom-peer.conf\"]"), "{s2}");
         assert!(!s2.contains("ferro-ipsec-gw.conf"), "{s2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_psk_removes_managed_conf_only_and_preserves_custom_conf() {
+        let dir = setup_sysroot("clear_psk");
+        let conf_dir = dir.join("etc/swanctl/conf.d");
+        let managed = conf_dir.join(MANAGED_SWANCTL_CONF);
+        let custom = conf_dir.join("vps.conf");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // With custom vps.conf present, clear_psk must NOT touch custom file.
+        fs::write(&managed, "secret = \"old\"\n").unwrap();
+        let r1 = handle_security_ipsec_gw_post(
+            &make_req("{\"action\":\"save\",\"clear_psk\":true}"),
+            Some(&dir),
+            &board,
+            "cp1",
+        );
+        assert_eq!(r1.status, 200);
+        assert!(custom.exists());
+        assert!(managed.exists());
+
+        // Without custom conf files, clear_psk removes managed conf holding the old PSK.
+        let _ = fs::remove_file(&custom);
+        let r2 = handle_security_ipsec_gw_post(
+            &make_req("{\"action\":\"save\",\"clear_psk\":true}"),
+            Some(&dir),
+            &board,
+            "cp2",
+        );
+        assert_eq!(r2.status, 200);
+        assert!(!managed.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -497,8 +497,8 @@ function openOverrideModal(ctx, { app, existing, apps, onDone, readOnly }) {
 
   const actSel = renderSelect([['rate_limit', '队列优先级 / 限速'], ['block', '阻断流量'], ['ignore', '放行纠偏']], act0, { disabled: readOnly });
   const qSel = renderSelect(QUEUE_META.map((q) => [q.code, `${q.code} · ${q.label}`]), q0, { disabled: readOnly });
-  const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: existing?.upload_bit_s ? String(Math.round((Number(existing.upload_bit_s) / 1e6) * 10) / 10) : '0', disabled: readOnly });
-  const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', value: existing?.download_bit_s ? String(Math.round((Number(existing.download_bit_s) / 1e6) * 10) / 10) : '0', disabled: readOnly });
+  const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 2500, step: 'any', value: existing?.upload_bit_s ? String(Math.round((Number(existing.upload_bit_s) / 1e6) * 10) / 10) : '0', disabled: readOnly });
+  const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 2500, step: 'any', value: existing?.download_bit_s ? String(Math.round((Number(existing.download_bit_s) / 1e6) * 10) / 10) : '0', disabled: readOnly });
   const noteIn = h('input', { class: 'input', placeholder: '可选备注', value: existing ? parseReason(existing.reason).note : '', disabled: readOnly });
 
   const rateBox = h('div', { class: 'stack', style: { gap: '12px' } },
@@ -518,7 +518,7 @@ function openOverrideModal(ctx, { app, existing, apps, onDone, readOnly }) {
     const targetName = dispName || app?.shortName || rawName || targetId;
     if (!targetId) return ctx.store.toast('请选择或输入目标应用', 'warn');
     const act = actSel.value, up = Math.max(0, Number(upIn.value || 0)), dn = Math.max(0, Number(dnIn.value || 0));
-    if (!Number.isFinite(up) || !Number.isFinite(dn)) return ctx.store.toast('请输入有效限速值', 'warn');
+    if (!Number.isFinite(up) || !Number.isFinite(dn) || up > 2500 || dn > 2500) return ctx.store.toast('应用限速请填写 0 ~ 2500 Mbps', 'warn');
     submitBtn.disabled = true;
     try {
       const res = await ctx.api.post('/api/traffic/apps/override', {

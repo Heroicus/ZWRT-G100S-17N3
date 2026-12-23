@@ -159,10 +159,32 @@ pub fn handle_lab_hwdiag(
     w.kv_u64("conntrack_hw_offload", snap.conntrack.hw_offload as u64);
     w.kv_u64("conntrack_sw_offload", snap.conntrack.sw_offload as u64);
     w.kv_bool("conntrack_complete", snap.conntrack.complete);
+    let l2_healthy = snap.l2br.present
+        && snap.l2br.ppu_armed
+        && snap.l2br.pon_active_count > 0
+        && snap.l2br.reject_pon_omci_unmapped.is_empty();
     w.kv_bool(
         "hw_offload_zero_warning",
-        snap.conntrack.complete && snap.conntrack.total > 0 && snap.conntrack.hw_offload == 0,
+        !l2_healthy && snap.conntrack.complete && snap.conntrack.total > 0 && snap.conntrack.hw_offload == 0,
     );
+    w.key_obj("l2br");
+    w.kv_bool("present", snap.l2br.present);
+    w.kv_bool("ppu_armed", snap.l2br.ppu_armed);
+    w.kv_bool("d13u_armed", snap.l2br.d13u_armed);
+    w.kv_u64("pon_bridges", snap.l2br.pon_active_count as u64);
+    w.kv_u64("fdb_hw", snap.l2br.fdb_hw as u64);
+    w.kv_u64(
+        "unmapped_rejects",
+        snap.l2br.reject_pon_omci_unmapped.len() as u64,
+    );
+    if let Some(dev) = snap.l2br.reject_pon_omci_unmapped.first() {
+        w.kv_str("reject_reason", "pon_omci_unmapped");
+        w.kv_str("reject_dev", dev);
+    } else {
+        w.kv_null("reject_reason");
+        w.kv_null("reject_dev");
+    }
+    w.end_obj();
     w.kv_u64("hw_rate_slots_used", slots_used as u64);
     w.kv_u64("hw_rate_slots_max", board.hw_rate_slots_max as u64);
     match snap.mem_avail_kb {
@@ -206,4 +228,35 @@ pub fn handle_flight_events(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn lab_hwdiag_exposes_l2br_pon_omci_unmapped_reject() {
+        let dir = PathBuf::from(format!("/tmp/ferro_lab_hwdiag_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/kernel/debug")).unwrap();
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-l2br"),
+            "ppu_armed=1 d13u_armed=0 active_count=0 pon_active_count=0 fdb_hw=0\n\
+             reject[0] dev=br-wan-bridge detail=0 reason=pon_omci_unmapped\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let snapshots = SharedSnapshotCache::new(Some(dir.clone()), 1000, 1024);
+        let hw_slots = Mutex::new(HwRateSlotManager::new());
+        let resp = handle_lab_hwdiag(Some(&dir), &hw_slots, &snapshots, &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(body.contains(r#""l2br":{"#), "{body}");
+        assert!(body.contains(r#""ppu_armed":true"#), "{body}");
+        assert!(body.contains(r#""unmapped_rejects":1"#), "{body}");
+        assert!(body.contains(r#""reject_reason":"pon_omci_unmapped""#), "{body}");
+        assert!(body.contains(r#""reject_dev":"br-wan-bridge""#), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

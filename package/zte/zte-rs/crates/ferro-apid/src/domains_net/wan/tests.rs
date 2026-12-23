@@ -14,12 +14,17 @@ use super::super::qos::{handle_traffic_qos_set, map_aql_mode_for_lowlat};
 use super::super::shared::test_support::{make_req, resp_body, temp_dir};
 use super::super::wireless::{handle_wireless_state_post, FULL_WIFI_RESTART_SEQUENCE};
 use super::dial::handle_wan_dial_log;
-use super::interfaces_get::{handle_wan_interfaces_get, handle_wan_ipv6};
+use super::interfaces_get::{
+    handle_wan_interfaces_get, handle_wan_ipv6, render_wan_interfaces_get, render_wan_ipv6,
+};
 use super::interfaces_set::{
-    handle_wan_interfaces_set, handle_wan_interfaces_set_with_sysroot,
+    clear_stale_static_opts, handle_wan_interfaces_set, handle_wan_interfaces_set_with_sysroot,
     validate_interface_zone_transition,
 };
-use super::iptv::{handle_wan_iptv_get, handle_wan_iptv_set};
+use super::iptv::{
+    handle_wan_iptv_get, handle_wan_iptv_set, resolve_iptv_laa_mac, resolve_iptv_uci_mode,
+    resolve_non_pppoe_auth_type, rollback_iptv_cfg, select_migrated_pppoe_pass,
+};
 use super::ubus::parse_ubus_interface_dump;
 
 #[test]
@@ -772,6 +777,498 @@ config interface 'zte_iptv_main'
             assert!(resp_body(&r).contains("PROTECTED_MGMT_IFACE"), "{}", resp_body(&r));
         }
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wan_6_merge_defaults_restart_guards_stale_static_and_iptv_fixes() {
+    let dir = temp_dir("wan_iptv_fixes");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/br-iptv/brif/lan4")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    fs::write(
+        sys.join("etc/config/network"),
+        "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+\tlist ports 'lan3'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+\toption ipaddr '192.0.2.99'
+\toption gateway '192.0.2.1'
+
+config interface 'zx201_conduit'
+\toption device 'eth0'
+\toption proto 'none'
+
+config interface 'wan_bridge'
+\toption device 'br-wan-bridge'
+\toption proto 'none'
+
+config interface 'zte_pon_wan'
+\toption device 'pon'
+\toption proto 'none'
+",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/firewall"),
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    )
+    .unwrap();
+
+    // 1. Restart/redial blocked on critical/managed interfaces
+    for name in ["zx201_conduit", "lan", "loopback", "wan_bridge", "zte_pon_wan"] {
+        for act in ["restart", "redial"] {
+            let r = handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(r#"{{"action":"{act}","name":"{name}"}}"#)),
+                Some(&sys),
+                &tx,
+                &board,
+                "guard",
+            );
+            assert_eq!(r.status, 409, "{act} {name}: {}", resp_body(&r));
+            assert!(resp_body(&r).contains("PROTECTED_MGMT_IFACE"));
+        }
+    }
+
+    // 2. Dynamic ubus-only `wan_6` merged in both interfaces_get and ipv6;
+    //    non-static `wan` prefers ubus runtime IP/gateway; defaults are safe (0 / disabled).
+    let ubus_dump = r#"{
+        "interface": [
+            {
+                "interface": "wan",
+                "up": true,
+                "proto": "pppoe",
+                "device": "pon.41",
+                "l3_device": "pppoe-wan",
+                "ipv4-address": [{ "address": "100.64.10.20", "mask": 32 }],
+                "route": [{ "target": "0.0.0.0", "mask": 0, "nexthop": "100.64.0.1" }]
+            },
+            {
+                "interface": "wan_6",
+                "up": true,
+                "proto": "dhcpv6",
+                "device": "@wan",
+                "l3_device": "pppoe-wan",
+                "ipv6-address": [{ "address": "240e:390::1", "mask": 64 }],
+                "ipv6-prefix": [{ "address": "240e:390:1234::", "mask": 60 }]
+            }
+        ]
+    }"#;
+    let ubus_map = parse_ubus_interface_dump(ubus_dump);
+    let if_b = resp_body(&render_wan_interfaces_get(Some(&sys), &board, &ubus_map));
+    assert!(if_b.contains(r#""packet_steering":"0""#), "{if_b}");
+    assert!(if_b.contains(r#""ipaddr":"100.64.10.20""#), "runtime IP must beat stale UCI: {if_b}");
+    assert!(if_b.contains(r#""gateway":"100.64.0.1""#), "runtime GW must beat stale UCI: {if_b}");
+    assert!(if_b.contains(r#""name":"wan_6""#), "dynamic wan_6 missing: {if_b}");
+    assert!(if_b.contains(r#""ipv6_pd":"240e:390:1234::/60""#), "{if_b}");
+    assert!(if_b.contains(r#""dynamic":true"#), "{if_b}");
+    assert!(if_b.contains(r#""zone":"wan""#), "wan_6 should inherit wan zone: {if_b}");
+
+    let v6_b = resp_body(&render_wan_ipv6(Some(&sys), &board, &ubus_map));
+    assert!(v6_b.contains(r#""ra_mode":"disabled""#), "{v6_b}");
+    assert!(v6_b.contains(r#""dhcpv6_mode":"disabled""#), "{v6_b}");
+    assert!(v6_b.contains(r#""name":"wan_6""#), "{v6_b}");
+    assert!(v6_b.contains(r#""ipv6addr":"240e:390::1/64""#), "{v6_b}");
+    assert!(v6_b.contains(r#""ipv6_pd":"240e:390:1234::/60""#), "{v6_b}");
+
+    // 3. Clearing stale static options when switching away from static
+    let mut doc = crate::wan_mode::UciDocument::parse(
+        "config interface 'wan'\n\toption proto 'static'\n\toption ipaddr '1.2.3.4'\n\toption netmask '255.255.255.0'\n\toption gateway '1.2.3.1'\n",
+    );
+    clear_stale_static_opts(&mut doc.sections[0], "dhcp");
+    assert!(doc.sections[0].get_option("ipaddr").is_none());
+    assert!(doc.sections[0].get_option("netmask").is_none());
+    assert!(doc.sections[0].get_option("gateway").is_none());
+
+    // 4. IPTV fixes: auth_type never 'ipoe', mode preserved for pppoe, mcast_vlan=0 stays 0,
+    //    available_lan_ports includes _pulled_ports and br-iptv ports, rollback restores file & deletes TSV.
+    assert_eq!(resolve_non_pppoe_auth_type(None), "none");
+    assert_eq!(resolve_non_pppoe_auth_type(Some("ipoe")), "none");
+    for valid in ["ascii", "hex", "auth", "static_unauth"] {
+        assert_eq!(resolve_non_pppoe_auth_type(Some(valid)), valid);
+    }
+    assert_eq!(resolve_iptv_uci_mode(Some("pppoe_auth"), Some("ipoe_bridge")), "ipoe_bridge");
+    assert_eq!(resolve_iptv_uci_mode(Some("pppoe_auth"), None), "ipoe_wan_only");
+    assert_eq!(resolve_iptv_uci_mode(Some("ipoe_route"), Some("ipoe_bridge")), "ipoe_route");
+
+    let iptv_cfg = sys.join("etc/config/zte_iptv");
+    let orig_iptv = "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_bridge'\n\toption auth_type 'pppoe'\n\tlist _pulled_ports 'lan2'\n\tlist lan_ports 'lan2'\n";
+    fs::write(&iptv_cfg, orig_iptv).unwrap();
+    let iptv_b = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(iptv_b.contains(r#""preset":"ipoe_bridge""#), "must preserve UCI mode: {iptv_b}");
+    assert!(iptv_b.contains(r#""mcast_vlan":0"#), "must not rebound absent mcast_vlan to 51: {iptv_b}");
+    assert!(
+        iptv_b.contains(r#""available_lan_ports":["lan1","lan2","lan3","lan4"]"#),
+        "must merge br-lan + _pulled_ports + br-iptv: {iptv_b}"
+    );
+
+    // Non-pppoe GET emits auth_type="none" (never "ipoe") and keeps explicit mcast_vlan=0
+    fs::write(
+        &iptv_cfg,
+        "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_route'\n\toption auth_type 'ipoe'\n",
+    )
+    .unwrap();
+    let iptv_non = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(iptv_non.contains(r#""auth_type":"none""#), "{iptv_non}");
+    assert!(!iptv_non.contains(r#""auth_type":"ipoe""#), "{iptv_non}");
+    let tsv = tx.join("iptv_preset.tsv");
+    fs::write(&tsv, "mcast_vlan\t0\n").unwrap();
+    assert!(resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board)).contains(r#""mcast_vlan":0"#));
+
+    // Rollback restores original file and removes stale iptv_preset.tsv
+    fs::write(&iptv_cfg, "config iptv 'main'\n\toption mode 'broken'\n").unwrap();
+    rollback_iptv_cfg(&iptv_cfg, Some(orig_iptv), "zte_iptv", &tsv, false);
+    assert_eq!(fs::read_to_string(&iptv_cfg).unwrap(), orig_iptv);
+    assert!(!tsv.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn iptv_ipoe_ascii_hex_auth_static_bridge_renew_and_lease_status() {
+    let dir = temp_dir("iptv_ipoe_full");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zte-iptv")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    // 1. auth_type="ascii" + vendorid + hostname + clientid_clone_mac + sendopts array & string
+    let ascii_set = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_route","auth_type":"ascii",
+                "vendorid":"CTCIPTV","hostname":"iptv-stb","clientid":"01aabbccddeeff",
+                "clientid_clone_mac":true,"reqopts":"1, 3, 6 121","strict_reqopts":true,
+                "sendopts":["0x37:010306","60:435443"]}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-ascii",
+    );
+    assert_eq!(ascii_set.status, 200, "{}", resp_body(&ascii_set));
+    let ascii_sb = resp_body(&ascii_set);
+    assert!(ascii_sb.contains(r#""auth_type":"ascii""#), "{ascii_sb}");
+    assert!(ascii_sb.contains(r#""pppoe_enabled":false"#), "{ascii_sb}");
+    let ascii_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(ascii_get.contains(r#""auth_type":"ascii""#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""vendorid":"CTCIPTV""#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""hostname":"iptv-stb""#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""clientid":"01aabbccddeeff""#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""clientid_clone_mac":true"#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""reqopts":"1 3 6 121""#), "{ascii_get}");
+    assert!(ascii_get.contains(r#""strict_reqopts":true"#), "{ascii_get}");
+    assert!(
+        ascii_get.contains(r#""sendopts":["0x37:010306","60:435443"]"#),
+        "{ascii_get}"
+    );
+    // sendopts string fallback (newline/comma separated) + bad reqopts/sendopts rejection
+    let sendopts_str = handle_wan_iptv_set(
+        &make_req(r#"{"sendopts":"0x37:010306\n0x3c:4354"}"#),
+        &tx,
+        &board,
+        "ipoe-sendopts-str",
+    );
+    assert_eq!(sendopts_str.status, 200, "{}", resp_body(&sendopts_str));
+    assert!(
+        resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board))
+            .contains(r#""sendopts":["0x37:010306","0x3c:4354"]"#)
+    );
+    let bad_reqopts = handle_wan_iptv_set(
+        &make_req(r#"{"reqopts":"1 3 abc;id"}"#),
+        &tx,
+        &board,
+        "ipoe-bad-reqopts",
+    );
+    assert_eq!(bad_reqopts.status, 400);
+    let bad_sendopts_type = handle_wan_iptv_set(
+        &make_req(r#"{"sendopts":123}"#),
+        &tx,
+        &board,
+        "ipoe-bad-sendopts",
+    );
+    assert_eq!(bad_sendopts_type.status, 400);
+
+    // 2. auth_type="hex": valid prefixes accepted, invalid/odd/empty rejected
+    let hex_ok = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_route","auth_type":"hex",
+                "opt60_hex":"0x3c:43:54-43 49505456"}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-hex-ok",
+    );
+    assert_eq!(hex_ok.status, 200, "{}", resp_body(&hex_ok));
+    assert!(
+        resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board))
+            .contains(r#""auth_type":"hex""#)
+    );
+    for bad_hex in [
+        r#"{"opt60_hex":"0x3c:ZZ"}"#,
+        r#"{"opt60_hex":"0x3c:123"}"#,
+        r#"{"opt60_hex":"60:abc"}"#,
+        r#"{"enabled":true,"preset":"ipoe_route","auth_type":"hex","opt60_hex":""}"#,
+        r#"{"enabled":true,"preset":"ipoe_bridge","bridge_router_ipoe":true,"auth_type":"hex","opt60_hex":""}"#,
+    ] {
+        let r = handle_wan_iptv_set(&make_req(bad_hex), &tx, &board, "ipoe-hex-bad");
+        assert_eq!(r.status, 400, "{bad_hex}: {}", resp_body(&r));
+    }
+    // Pure L2 bridge (bridge_router_ipoe=false) allows empty opt60_hex
+    let bridge_pure = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_bridge","bridge_router_ipoe":false,
+                "auth_type":"hex","opt60_hex":"","lan_ports":["lan3"]}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-hex-bridge-l2",
+    );
+    assert_eq!(bridge_pure.status, 200, "{}", resp_body(&bridge_pure));
+
+    // 3. auth_type="auth": tlv_md5, auth_user, auth_pass never leaked in GET/POST/TSV, clear_auth_pass
+    let auth_empty_user = handle_wan_iptv_set(
+        &make_req(r#"{"enabled":true,"preset":"ipoe_route","auth_type":"auth","auth_user":""}"#),
+        &tx,
+        &board,
+        "ipoe-auth-empty",
+    );
+    assert_eq!(auth_empty_user.status, 400);
+    let auth_ok = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_route","auth_type":"auth","auth_algo":"tlv_md5",
+                "auth_vendor":"ZTEIPTV","auth_user":"iptv_u1","auth_pass":"Opt60TopSecret!",
+                "auth_template":"{vendor}|{user}|{md5_user_pass}"}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-auth-ok",
+    );
+    assert_eq!(auth_ok.status, 200, "{}", resp_body(&auth_ok));
+    let auth_sb = resp_body(&auth_ok);
+    assert!(auth_sb.contains(r#""auth_type":"auth""#), "{auth_sb}");
+    assert!(auth_sb.contains(r#""has_auth_pass":true"#), "{auth_sb}");
+    assert!(!auth_sb.contains("Opt60TopSecret!"), "auth_pass echoed in POST!");
+    let tsv = fs::read_to_string(tx.join("iptv_preset.tsv")).unwrap();
+    assert!(!tsv.contains("Opt60TopSecret!"), "auth_pass leaked to TSV!");
+    let auth_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(auth_get.contains(r#""auth_type":"auth""#), "{auth_get}");
+    assert!(auth_get.contains(r#""auth_algo":"tlv_md5""#), "{auth_get}");
+    assert!(auth_get.contains(r#""auth_vendor":"ZTEIPTV""#), "{auth_get}");
+    assert!(auth_get.contains(r#""auth_user":"iptv_u1""#), "{auth_get}");
+    assert!(auth_get.contains(r#""has_auth_pass":true"#), "{auth_get}");
+    assert!(
+        auth_get.contains(r#""auth_template":"{vendor}|{user}|{md5_user_pass}""#),
+        "{auth_get}"
+    );
+    assert!(!auth_get.contains("Opt60TopSecret!"), "auth_pass leaked in GET!");
+    let auth_clr = handle_wan_iptv_set(
+        &make_req(r#"{"clear_auth_pass":true}"#),
+        &tx,
+        &board,
+        "ipoe-auth-clr",
+    );
+    assert_eq!(auth_clr.status, 200);
+    assert!(
+        resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board))
+            .contains(r#""has_auth_pass":false"#)
+    );
+    let bad_algo = handle_wan_iptv_set(
+        &make_req(r#"{"auth_algo":"sha999"}"#),
+        &tx,
+        &board,
+        "ipoe-bad-algo",
+    );
+    assert_eq!(bad_algo.status, 400);
+
+    // 4. auth_type="static_unauth": valid IPv4 & contiguous mask accepted, invalid rejected
+    let static_ok = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_route","auth_type":"static_unauth",
+                "static_ipaddr":"10.250.1.2","static_netmask":"255.255.255.252",
+                "static_gateway":"10.250.1.1"}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-static-ok",
+    );
+    assert_eq!(static_ok.status, 200, "{}", resp_body(&static_ok));
+    let static_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(static_get.contains(r#""auth_type":"static_unauth""#), "{static_get}");
+    assert!(static_get.contains(r#""static_ipaddr":"10.250.1.2""#), "{static_get}");
+    assert!(static_get.contains(r#""static_netmask":"255.255.255.252""#), "{static_get}");
+    assert!(static_get.contains(r#""static_gateway":"10.250.1.1""#), "{static_get}");
+    for bad_static in [
+        r#"{"static_ipaddr":"999.1.1.1"}"#,
+        r#"{"static_netmask":"255.0.255.0"}"#,
+        r#"{"static_gateway":"not-an-ip"}"#,
+    ] {
+        let r = handle_wan_iptv_set(&make_req(bad_static), &tx, &board, "ipoe-static-bad");
+        assert_eq!(r.status, 400, "{bad_static}: {}", resp_body(&r));
+    }
+
+    // 5. bridge_router_ipoe + sync_opt121_main + vlan_prio + mcast_prio + pppoe_service/mtu/mcast_mode
+    let bridge_opts = handle_wan_iptv_set(
+        &make_req(
+            r#"{"enabled":true,"preset":"ipoe_bridge","lan_ports":["lan2"],
+                "bridge_router_ipoe":true,"sync_opt121_main":true,
+                "vlan_prio":"4","mcast_prio":5,"pppoe_service":"IPTV-SVC",
+                "pppoe_mtu":1480,"pppoe_mcast_mode":"vlan"}"#,
+        ),
+        &tx,
+        &board,
+        "ipoe-bridge-opts",
+    );
+    assert_eq!(bridge_opts.status, 200, "{}", resp_body(&bridge_opts));
+    assert!(resp_body(&bridge_opts).contains(r#""bridge_router_ipoe":true"#));
+    let bridge_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(bridge_get.contains(r#""bridge_router_ipoe":true"#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""sync_opt121_main":true"#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""vlan_prio":"4""#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""mcast_prio":"5""#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""pppoe_service":"IPTV-SVC""#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""pppoe_mtu":"1480""#), "{bridge_get}");
+    assert!(bridge_get.contains(r#""pppoe_mcast_mode":"vlan""#), "{bridge_get}");
+    assert_eq!(
+        handle_wan_iptv_set(&make_req(r#"{"vlan_prio":"8"}"#), &tx, &board, "bad-prio").status,
+        400
+    );
+    assert_eq!(
+        handle_wan_iptv_set(&make_req(r#"{"pppoe_mtu":"500"}"#), &tx, &board, "bad-mtu").status,
+        400
+    );
+    assert_eq!(
+        handle_wan_iptv_set(
+            &make_req(r#"{"pppoe_mcast_mode":"bridge"}"#),
+            &tx,
+            &board,
+            "bad-mm"
+        )
+        .status,
+        400
+    );
+
+    // Explicit auth_type wins over preset="pppoe_auth"
+    let precedence = handle_wan_iptv_set(
+        &make_req(r#"{"preset":"pppoe_auth","auth_type":"ascii","vendorid":"OverrideCTC"}"#),
+        &tx,
+        &board,
+        "ipoe-prec",
+    );
+    assert_eq!(precedence.status, 200, "{}", resp_body(&precedence));
+    assert!(resp_body(&precedence).contains(r#""auth_type":"ascii""#));
+    assert!(resp_body(&precedence).contains(r#""pppoe_enabled":false"#));
+
+    // 6. action="renew" offline response
+    let renew = handle_wan_iptv_set(
+        &make_req(r#"{"action":"renew"}"#),
+        &tx,
+        &board,
+        "ipoe-renew",
+    );
+    assert_eq!(renew.status, 200, "{}", resp_body(&renew));
+    let rb = resp_body(&renew);
+    assert!(rb.contains(r#""ok":true"#), "{rb}");
+    assert!(rb.contains(r#""action":"renew""#), "{rb}");
+    assert!(rb.contains(r#""applied_live":false"#), "{rb}");
+
+    // 7. Live /var/run/zte-iptv/lease.env + opt121.routes parsing in GET /api/wan/iptv
+    fs::write(
+        sys.join("var/run/zte-iptv/lease.env"),
+        "proto=dhcp\nl3_device=pon.45\nip=10.10.20.30\nmask=24\nrouter=10.10.20.1 10.10.20.2\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("var/run/zte-iptv/opt121.routes"),
+        "10.0.0.0/8 10.10.20.1\n\n172.16.0.0/12 10.10.20.1\n",
+    )
+    .unwrap();
+    let live_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(live_get.contains(r#""ipoe_up":true"#), "{live_get}");
+    assert!(live_get.contains(r#""ipoe_ip":"10.10.20.30""#), "{live_get}");
+    assert!(live_get.contains(r#""ipoe_gw":"10.10.20.1""#), "{live_get}");
+    assert!(live_get.contains(r#""ipoe_proto":"dhcp""#), "{live_get}");
+    assert!(live_get.contains(r#""ipoe_dev":"pon.45""#), "{live_get}");
+    assert!(live_get.contains(r#""opt121_routes":2"#), "{live_get}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn iptv_codex_polish_laa_mac_migration_and_enabled_mode_default() {
+    let dir = temp_dir("iptv_codex_polish");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+
+    // 1. Partial PPPoE POST preserves existing MAC and uses live UCI vlan_id when missing
+    assert_eq!(
+        resolve_iptv_laa_mac(false, None, true, Some("02:de:ad:be:ef:01"), &board, 43),
+        Ok(None)
+    );
+    let mac_v43 = resolve_iptv_laa_mac(false, None, true, None, &board, 43)
+        .unwrap()
+        .expect("derived MAC for vlan 43");
+    let mac_v45 = resolve_iptv_laa_mac(false, None, true, None, &board, 45)
+        .unwrap()
+        .expect("derived MAC for vlan 45");
+    assert_ne!(mac_v43, mac_v45);
+
+    // 2. Legacy PPPoE password migration precedence & guards
+    assert_eq!(
+        select_migrated_pppoe_pass("pppoe", false, None, None, Some("uci_old"), Some("net_old")),
+        Some("uci_old")
+    );
+    assert_eq!(
+        select_migrated_pppoe_pass("pppoe", false, Some(""), Some(""), None, Some("net_old")),
+        Some("net_old")
+    );
+    assert_eq!(
+        select_migrated_pppoe_pass("pppoe", false, None, Some("curr"), Some("uci_old"), Some("net_old")),
+        None
+    );
+    assert_eq!(
+        select_migrated_pppoe_pass("pppoe", false, Some("new"), None, Some("uci_old"), Some("net_old")),
+        None
+    );
+    assert_eq!(
+        select_migrated_pppoe_pass("pppoe", true, None, None, Some("uci_old"), Some("net_old")),
+        None
+    );
+    assert_eq!(
+        select_migrated_pppoe_pass("none", false, None, None, Some("uci_old"), Some("net_old")),
+        None
+    );
+
+    // 3. GET mode default matches apply.rs when enabled & mode missing, keeps ipoe_bridge when disabled
+    let iptv_cfg = sys.join("etc/config/zte_iptv");
+    fs::write(&iptv_cfg, "config iptv 'main'\n\toption enabled '1'\n\toption auth_type 'none'\n").unwrap();
+    let en_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(en_get.contains(r#""preset":"ipoe_wan_only""#), "{en_get}");
+    assert!(en_get.contains(r#""mode":"ipoe_wan_only""#), "{en_get}");
+
+    fs::write(&iptv_cfg, "config iptv 'main'\n\toption enabled '0'\n\toption auth_type 'none'\n").unwrap();
+    let dis_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
+    assert!(dis_get.contains(r#""preset":"ipoe_bridge""#), "{dis_get}");
+    assert!(dis_get.contains(r#""mode":"ipoe_bridge""#), "{dis_get}");
 
     let _ = fs::remove_dir_all(&dir);
 }

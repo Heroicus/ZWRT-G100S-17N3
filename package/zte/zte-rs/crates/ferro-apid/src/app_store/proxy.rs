@@ -12,11 +12,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use zte_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use zte_sys::json::JsonWriter;
 
 use crate::crypto::random_hex_token;
 use crate::http::HttpResponse;
-use crate::infra::sys::setsid_current;
+use crate::infra::sys::{setsid_current, write_atomic_mode};
 
 use super::npu_tun;
 use super::shared::{
@@ -29,12 +30,15 @@ use super::shared::{
 pub(super) const MAX_PROXY_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_SUB_URL_LEN: usize = 1024;
 const MAX_SUB_CONFIG_BYTES: usize = 2 * 1024 * 1024;
-const MIN_TMP_FREE_BYTES_MIHOMO: u64 = 24 * 1024 * 1024;
+const MIN_TMP_FREE_BYTES_MIHOMO: u64 = 72 * 1024 * 1024;
+const MIN_OVERLAY_FREE_BYTES_MIHOMO: u64 = 48 * 1024 * 1024;
 const MAX_MIHOMO_GZ_BYTES: usize = 25 * 1024 * 1024;
 const MAX_MIHOMO_BIN_BYTES: usize = 64 * 1024 * 1024;
 const MIHOMO_MIRROR_PREFIX: &str = "https://ota.heroicus.cn/";
 const MIHOMO_RELEASE_BASE: &str = "https://github.com/MetaCubeX/mihomo/releases";
 const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
+const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
+const MIHOMO_INIT_SCRIPT: &str = "/etc/init.d/mihomo";
 const TPROXY_OWNER_FILE: &str = "/var/run/ferro-tproxy-owner";
 
 // ===========================================================================
@@ -364,16 +368,59 @@ fn is_valid_release_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn parse_mihomo_release_json(json_str: &str) -> Option<(String, Vec<String>)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MihomoAsset {
+    name: String,
+    url: String,
+    sha256: Option<String>,
+}
+
+fn parse_sha256_digest_field(raw: &str) -> Option<String> {
+    let hex = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| raw.trim().strip_prefix("SHA256:"))
+        .unwrap_or_else(|| raw.trim());
+    is_valid_sha256_hex(hex).then(|| hex.to_ascii_lowercase())
+}
+
+fn parse_sha256_checksums(text: &str, filename: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(target) = parts.next() else {
+            continue;
+        };
+        let clean_name = target
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        let base = clean_name.rsplit('/').next().unwrap_or(clean_name);
+        if base == filename && is_valid_sha256_hex(hash) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_mihomo_release_json_assets(
+    json_str: &str,
+) -> Option<(String, Vec<MihomoAsset>, Vec<String>)> {
     let root = JsonParser::parse(json_str)?;
     let tag = root.get("tag_name").and_then(|v| v.as_str())?.trim();
     if !is_valid_release_tag(tag) {
         return None;
     }
     let assets = root.get("assets").and_then(|v| v.as_arr())?;
-    let mut compat_url: Option<String> = None;
-    let mut std_url: Option<String> = None;
-    let mut fallback_url: Option<String> = None;
+    let mut compat: Option<MihomoAsset> = None;
+    let mut std_a: Option<MihomoAsset> = None;
+    let mut fallback: Option<MihomoAsset> = None;
+    let mut checksum_urls: Vec<String> = Vec::new();
     for a in assets {
         let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -386,6 +433,16 @@ fn parse_mihomo_release_json(json_str: &str) -> Option<(String, Vec<String>)> {
         {
             continue;
         }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "checksums.txt" | "sha256sum.txt" | "sha256sums.txt"
+        ) {
+            if !checksum_urls.iter().any(|u| u == url) {
+                checksum_urls.push(url.to_string());
+            }
+            continue;
+        }
         if !name.ends_with(".gz")
             || !name.starts_with("mihomo-linux-arm64")
             || name.contains("cgo")
@@ -394,24 +451,99 @@ fn parse_mihomo_release_json(json_str: &str) -> Option<(String, Vec<String>)> {
         {
             continue;
         }
-        if name.starts_with("mihomo-linux-arm64-compatible-v") && compat_url.is_none() {
-            compat_url = Some(url.to_string());
-        } else if name.starts_with("mihomo-linux-arm64-v") && std_url.is_none() {
-            std_url = Some(url.to_string());
-        } else if fallback_url.is_none() {
-            fallback_url = Some(url.to_string());
+        let sha256 = a
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .and_then(parse_sha256_digest_field);
+        let item = MihomoAsset {
+            name: name.to_string(),
+            url: url.to_string(),
+            sha256,
+        };
+        if name.starts_with("mihomo-linux-arm64-compatible-v") && compat.is_none() {
+            compat = Some(item);
+        } else if name.starts_with("mihomo-linux-arm64-v") && std_a.is_none() {
+            std_a = Some(item);
+        } else if fallback.is_none() {
+            fallback = Some(item);
         }
     }
-    let mut urls = Vec::new();
-    for u in [compat_url, std_url, fallback_url].into_iter().flatten() {
-        if !urls.contains(&u) {
-            urls.push(u);
+    let mut out = Vec::new();
+    for item in [compat, std_a, fallback].into_iter().flatten() {
+        if !out.iter().any(|x: &MihomoAsset| x.url == item.url) {
+            out.push(item);
         }
     }
-    if urls.is_empty() {
+    if out.is_empty() {
         return None;
     }
-    Some((tag.to_string(), urls))
+    Some((tag.to_string(), out, checksum_urls))
+}
+
+#[cfg(test)]
+fn parse_mihomo_release_json(json_str: &str) -> Option<(String, Vec<String>)> {
+    let (tag, assets, _) = parse_mihomo_release_json_assets(json_str)?;
+    Some((tag, assets.into_iter().map(|a| a.url).collect()))
+}
+
+fn compute_go_mem_limit_mib(meminfo: &str) -> u64 {
+    let mem_kb = meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemTotal:")?.trim();
+        rest.split_ascii_whitespace().next()?.parse::<u64>().ok()
+    });
+    let Some(kb) = mem_kb else {
+        return 96;
+    };
+    let mem_mb = kb / 1024;
+    (mem_mb / 4).clamp(96, 256)
+}
+
+fn render_mihomo_init_script() -> String {
+    "#!/bin/sh /etc/rc.common\n\
+# Managed by FerroOS ferro-apid\n\
+START=99\n\
+STOP=10\n\
+USE_PROCD=1\n\
+\n\
+start_service() {\n\
+\t[ -s /etc/mihomo/config.yaml ] || return 0\n\
+\t[ -x /usr/bin/mihomo ] || return 0\n\
+\tlocal mem_kb mem_mb limit_mb\n\
+\tmem_kb=\"$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)\"\n\
+\tmem_mb=$(( ${mem_kb:-393216} / 1024 ))\n\
+\tlimit_mb=$(( mem_mb / 4 ))\n\
+\t[ \"$limit_mb\" -lt 96 ] && limit_mb=96\n\
+\t[ \"$limit_mb\" -gt 256 ] && limit_mb=256\n\
+\tprocd_open_instance\n\
+\tprocd_set_param env QUIC_GO_DISABLE_GSO=1 \"GOMEMLIMIT=${limit_mb}MiB\"\n\
+\tprocd_set_param command /usr/bin/mihomo -d /etc/mihomo -f /etc/mihomo/config.yaml\n\
+\tprocd_set_param respawn 3600 5 5\n\
+\tprocd_set_param stdout 0\n\
+\tprocd_set_param stderr 1\n\
+\tprocd_close_instance\n\
+}\n"
+    .to_string()
+}
+
+fn ensure_mihomo_init_script() {
+    let p = Path::new(MIHOMO_INIT_SCRIPT);
+    if !p.exists() {
+        let _ = write_atomic_mode(p, render_mihomo_init_script().as_bytes(), 0o755);
+    }
+}
+
+fn check_overlay_space_mihomo() -> Result<(), String> {
+    let avail_opt = crate::live_hw::fs_avail_bytes(Path::new("/overlay"))
+        .or_else(|| crate::live_hw::fs_avail_bytes(Path::new("/usr/bin")));
+    if let Some(avail) = avail_opt {
+        if avail < MIN_OVERLAY_FREE_BYTES_MIHOMO {
+            return Err(format!(
+                "/overlay 可用空间不足 48 MiB（当前仅剩 {} MiB），已中止安装 Mihomo",
+                avail / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct TempPathGuard(PathBuf);
@@ -737,30 +869,130 @@ fn fetch_sub_live(app: &str, url: &str) -> Result<String, String> {
     Ok(text)
 }
 
+fn fetch_mihomo_release_api(api_direct: &str) -> Option<(String, Vec<MihomoAsset>, Vec<String>)> {
+    let api_mirror = format!("{MIHOMO_MIRROR_PREFIX}{api_direct}");
+    for aurl in [api_mirror.as_str(), api_direct] {
+        if let Ok(bytes) = run_curl_bounded_bytes(
+            &[
+                "--disable",
+                "-fsSL",
+                "--globoff",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "5",
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                "20",
+                "--max-filesize",
+                "524288",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-A",
+                "FerroOS-AppStore/4.2",
+                "--",
+                aurl,
+            ],
+            524_288,
+            25_000,
+            "mihomo-release-api",
+        ) {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                if let Some(parsed) = parse_mihomo_release_json_assets(s) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fetch_checksum_text(direct_urls: &[String]) -> Option<String> {
+    for direct in direct_urls {
+        let mirror = format!("{MIHOMO_MIRROR_PREFIX}{direct}");
+        for url in [mirror.as_str(), direct.as_str()] {
+            if let Ok(bytes) = run_curl_bounded_bytes(
+                &[
+                    "--disable",
+                    "-fsSL",
+                    "--globoff",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-redirs",
+                    "5",
+                    "--connect-timeout",
+                    "8",
+                    "--max-time",
+                    "15",
+                    "--max-filesize",
+                    "65536",
+                    "-A",
+                    "FerroOS-AppStore/4.2",
+                    "--",
+                    url,
+                ],
+                65_536,
+                20_000,
+                "mihomo-checksums",
+            ) {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    if !s.trim().is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
     let _ctl_guard = lock_proxy_ctl();
     if let Some(avail) = crate::live_hw::fs_avail_bytes(Path::new("/tmp")) {
         if avail < MIN_TMP_FREE_BYTES_MIHOMO {
             return Err(format!(
-                "临时目录 /tmp 可用空间不足 24 MiB（当前仅剩 {} MiB），无法下载解压 Mihomo",
+                "临时目录 /tmp 可用空间不足 72 MiB（当前仅剩 {} MiB），无法下载解压 Mihomo",
                 avail / (1024 * 1024)
             ));
         }
     }
+    check_overlay_space_mihomo()?;
 
     let mut tag_resolved = String::new();
-    let mut direct_asset_urls: Vec<String> = Vec::new();
+    let mut assets: Vec<MihomoAsset> = Vec::new();
+    let mut checksum_urls: Vec<String> = Vec::new();
 
     if let Some(req_tag) = requested_tag {
-        tag_resolved = req_tag.to_string();
-        direct_asset_urls.push(format!(
-            "{MIHOMO_RELEASE_BASE}/download/{req_tag}/mihomo-linux-arm64-compatible-{req_tag}.gz"
-        ));
-        direct_asset_urls.push(format!(
-            "{MIHOMO_RELEASE_BASE}/download/{req_tag}/mihomo-linux-arm64-{req_tag}.gz"
-        ));
+        let api_tag = format!("{MIHOMO_API_TAGS}/{req_tag}");
+        if let Some((tag, parsed_assets, cs_urls)) = fetch_mihomo_release_api(&api_tag) {
+            tag_resolved = tag;
+            assets = parsed_assets;
+            checksum_urls = cs_urls;
+        } else {
+            tag_resolved = req_tag.to_string();
+            for name in [
+                format!("mihomo-linux-arm64-compatible-{req_tag}.gz"),
+                format!("mihomo-linux-arm64-{req_tag}.gz"),
+            ] {
+                let url = format!("{MIHOMO_RELEASE_BASE}/download/{req_tag}/{name}");
+                assets.push(MihomoAsset {
+                    name,
+                    url,
+                    sha256: None,
+                });
+            }
+        }
+    } else if let Some((tag, parsed_assets, cs_urls)) = fetch_mihomo_release_api(MIHOMO_API_LATEST) {
+        tag_resolved = tag;
+        assets = parsed_assets;
+        checksum_urls = cs_urls;
     } else {
-        // 1. Fast path: fetch tiny `version.txt` via OTA mirror then direct GitHub (no API rate limit).
+        // Fallback: resolve latest tag via `version.txt`, then query its release API metadata.
         let ver_direct = format!("{MIHOMO_RELEASE_BASE}/latest/download/version.txt");
         let ver_mirror = format!("{MIHOMO_MIRROR_PREFIX}{ver_direct}");
         for vurl in [ver_mirror.as_str(), ver_direct.as_str()] {
@@ -793,74 +1025,63 @@ fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
                 if let Ok(s) = std::str::from_utf8(&bytes) {
                     let cand = s.trim();
                     if is_valid_release_tag(cand) {
-                        tag_resolved = cand.to_string();
-                        direct_asset_urls.push(format!(
-                            "{MIHOMO_RELEASE_BASE}/download/{cand}/mihomo-linux-arm64-compatible-{cand}.gz"
-                        ));
-                        direct_asset_urls.push(format!(
-                            "{MIHOMO_RELEASE_BASE}/download/{cand}/mihomo-linux-arm64-{cand}.gz"
-                        ));
+                        let api_tag = format!("{MIHOMO_API_TAGS}/{cand}");
+                        if let Some((tag, parsed_assets, cs_urls)) =
+                            fetch_mihomo_release_api(&api_tag)
+                        {
+                            tag_resolved = tag;
+                            assets = parsed_assets;
+                            checksum_urls = cs_urls;
+                        } else {
+                            tag_resolved = cand.to_string();
+                            for name in [
+                                format!("mihomo-linux-arm64-compatible-{cand}.gz"),
+                                format!("mihomo-linux-arm64-{cand}.gz"),
+                            ] {
+                                let url = format!("{MIHOMO_RELEASE_BASE}/download/{cand}/{name}");
+                                assets.push(MihomoAsset {
+                                    name,
+                                    url,
+                                    sha256: None,
+                                });
+                            }
+                        }
                         break;
                     }
                 }
             }
         }
+    }
 
-        // 2. Fallback: GitHub Releases latest API JSON lookup.
-        if direct_asset_urls.is_empty() {
-            let api_mirror = format!("{MIHOMO_MIRROR_PREFIX}{MIHOMO_API_LATEST}");
-            for aurl in [api_mirror.as_str(), MIHOMO_API_LATEST] {
-                if let Ok(bytes) = run_curl_bounded_bytes(
-                    &[
-                        "--disable",
-                        "-fsSL",
-                        "--globoff",
-                        "--proto",
-                        "=https",
-                        "--proto-redir",
-                        "=https",
-                        "--max-redirs",
-                        "5",
-                        "--connect-timeout",
-                        "8",
-                        "--max-time",
-                        "20",
-                        "--max-filesize",
-                        "524288",
-                        "-H",
-                        "Accept: application/vnd.github+json",
-                        "-A",
-                        "FerroOS-AppStore/4.2",
-                        "--",
-                        aurl,
-                    ],
-                    524_288,
-                    25_000,
-                    "mihomo-release-api",
-                ) {
-                    if let Ok(s) = std::str::from_utf8(&bytes) {
-                        if let Some((tag, urls)) = parse_mihomo_release_json(s) {
-                            tag_resolved = tag;
-                            direct_asset_urls = urls;
-                            break;
-                        }
-                    }
+    if assets.is_empty() {
+        return Err("无法获取 Mihomo 最新版本信息，请检查路由器外网连通性或稍后重试".to_string());
+    }
+
+    // Fill missing SHA-256 digests from official checksum file assets (fail closed if unavailable).
+    if assets.iter().any(|a| a.sha256.is_none()) {
+        for cname in ["checksums.txt", "sha256sum.txt", "sha256sums.txt"] {
+            let cu = format!("{MIHOMO_RELEASE_BASE}/download/{tag_resolved}/{cname}");
+            if !checksum_urls.iter().any(|u| u == &cu) {
+                checksum_urls.push(cu);
+            }
+        }
+        if let Some(cs_text) = fetch_checksum_text(&checksum_urls) {
+            for a in &mut assets {
+                if a.sha256.is_none() {
+                    a.sha256 = parse_sha256_checksums(&cs_text, &a.name);
                 }
             }
         }
     }
 
-    if direct_asset_urls.is_empty() {
-        return Err("无法获取 Mihomo 最新版本信息，请检查路由器外网连通性或稍后重试".to_string());
-    }
-
-    // Build mirror-first then direct candidate download URLs.
-    let mut download_urls: Vec<String> = Vec::with_capacity(direct_asset_urls.len() * 2);
-    for u in &direct_asset_urls {
-        download_urls.push(format!("{MIHOMO_MIRROR_PREFIX}{u}"));
-    }
-    for u in direct_asset_urls {
-        download_urls.push(u);
+    let verified_assets: Vec<(&MihomoAsset, &str)> = assets
+        .iter()
+        .filter_map(|a| a.sha256.as_deref().map(|h| (a, h)))
+        .collect();
+    if verified_assets.is_empty() {
+        return Err(
+            "无法获取 Mihomo 官方 SHA-256 校验值，已拒绝安装未校验二进制".to_string(),
+        );
     }
 
     let tmp_gz = PathBuf::from("/tmp/mihomo.new.gz");
@@ -870,51 +1091,67 @@ fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
 
     let mut downloaded = false;
     let mut last_err = String::from("下载 Mihomo 安装包失败");
-    for url in &download_urls {
-        let _ = fs::remove_file(&tmp_gz);
-        let label = redact_sub_url(url);
-        match run_curl_to_file_bounded(
-            &[
-                "--disable",
-                "-fsSL",
-                "--globoff",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-redirs",
-                "5",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "45",
-                "--max-filesize",
-                "26214400",
-                "-A",
-                "FerroOS-AppStore/4.2",
-                "--",
-                url,
-            ],
-            &tmp_gz,
-            MAX_MIHOMO_GZ_BYTES,
-            50_000,
-            &label,
-        ) {
-            Ok(sz) if sz >= 1024 => {
-                let mut magic = [0u8; 2];
-                if let Ok(mut f) = fs::File::open(&tmp_gz) {
-                    if f.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b] {
-                        downloaded = true;
-                        break;
+    'outer: for (asset, expected_sha) in verified_assets {
+        let mirror_url = format!("{MIHOMO_MIRROR_PREFIX}{}", asset.url);
+        for url in [mirror_url.as_str(), asset.url.as_str()] {
+            let _ = fs::remove_file(&tmp_gz);
+            let label = redact_sub_url(url);
+            match run_curl_to_file_bounded(
+                &[
+                    "--disable",
+                    "-fsSL",
+                    "--globoff",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-redirs",
+                    "5",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "45",
+                    "--max-filesize",
+                    "26214400",
+                    "-A",
+                    "FerroOS-AppStore/4.2",
+                    "--",
+                    url,
+                ],
+                &tmp_gz,
+                MAX_MIHOMO_GZ_BYTES,
+                50_000,
+                &label,
+            ) {
+                Ok(sz) if sz >= 1024 => {
+                    let mut magic = [0u8; 2];
+                    let is_gz = fs::File::open(&tmp_gz)
+                        .and_then(|mut f| f.read_exact(&mut magic))
+                        .is_ok()
+                        && magic == [0x1f, 0x8b];
+                    if !is_gz {
+                        last_err = "下载内容不是有效的 gzip 压缩包".to_string();
+                        continue;
                     }
+                    let (actual_sha, _) = sha256_file(&tmp_gz)
+                        .map_err(|e| format!("计算 Mihomo 校验和失败: {e}"))?;
+                    if !sha256_hex_eq(&actual_sha, expected_sha) {
+                        let _ = fs::remove_file(&tmp_gz);
+                        last_err = format!(
+                            "SHA-256 校验不匹配（{}），已拒绝安装未通过校验的二进制",
+                            asset.name
+                        );
+                        continue;
+                    }
+                    downloaded = true;
+                    break 'outer;
                 }
-                last_err = "下载内容不是有效的 gzip 压缩包".to_string();
-            }
-            Ok(_) => {
-                last_err = "下载的 Mihomo 压缩包体积异常偏小".to_string();
-            }
-            Err(e) => {
-                last_err = e;
+                Ok(_) => {
+                    last_err = "下载的 Mihomo 压缩包体积异常偏小".to_string();
+                }
+                Err(e) => {
+                    last_err = e;
+                }
             }
         }
     }
@@ -936,6 +1173,7 @@ fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
             .map_err(|e| format!("无法读取 Mihomo ELF 文件头: {e}"))?;
     }
     verify_elf64_aarch64(&hdr)?;
+    check_overlay_space_mihomo()?;
 
     // Stage inside /usr/bin on the same filesystem for atomic rename (avoids EXDEV across tmpfs->overlay).
     let stage_path = PathBuf::from(format!(
@@ -956,6 +1194,7 @@ fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
         .map_err(|e| format!("原子替换 /usr/bin/mihomo 失败: {e}"))?;
     let _ = fs::create_dir_all("/etc/mihomo");
     let _ = fs::remove_file(&tmp_bin);
+    ensure_mihomo_init_script();
 
     let probed_ver = run_capture_clean("/usr/bin/mihomo", &["-v"])
         .and_then(|out| {
@@ -1087,8 +1326,31 @@ fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) ->
 }
 
 /// Render optional `table inet ferro_tproxy` nftables ruleset for transparent proxy engines
-/// (`mode == "tproxy"`), bypassing reserved LAN/CGNAT subnets and `0xff` self-mark to prevent loops.
-pub fn render_tproxy_nft(tproxy_port: u16, fwmark: u32) -> String {
+/// (`mode == "tproxy"`), matching IPv6 Fake-IP before `reserved_v6` bypass and skipping IPv6
+/// TPROXY redirect when `enable_v6` is false.
+fn render_tproxy_nft_ex(
+    tproxy_port: u16,
+    fwmark: u32,
+    fakeip6: Option<&str>,
+    enable_v6: bool,
+) -> String {
+    let f6 = fakeip6
+        .filter(|s| npu_tun::parse_cidr6(s).is_some_and(|x| x.4 >= 1))
+        .unwrap_or("fc00::/18");
+    let v6_fakeip_rule = if enable_v6 {
+        format!(
+            "        ip6 daddr {f6} meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n"
+        )
+    } else {
+        String::new()
+    };
+    let v6_tproxy_rule = if enable_v6 {
+        format!(
+            "        meta nfproto ipv6 meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "table inet ferro_tproxy\n\
 delete table inet ferro_tproxy\n\
@@ -1111,12 +1373,19 @@ table inet ferro_tproxy {{\n\
         iifname != \"br-lan\" return\n\
         meta mark 0xff return\n\
         ip daddr @reserved_v4 return\n\
+{v6_fakeip_rule}\
         ip6 daddr @reserved_v6 return\n\
         meta nfproto ipv4 meta l4proto {{ tcp, udp }} tproxy ip to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n\
-        meta nfproto ipv6 meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n\
+{v6_tproxy_rule}\
     }}\n\
 }}\n"
     )
+}
+
+/// Render optional `table inet ferro_tproxy` nftables ruleset for transparent proxy engines
+/// (`mode == "tproxy"`), bypassing reserved LAN/CGNAT subnets and `0xff` self-mark to prevent loops.
+pub fn render_tproxy_nft(tproxy_port: u16, fwmark: u32) -> String {
+    render_tproxy_nft_ex(tproxy_port, fwmark, None, true)
 }
 
 pub(super) fn ensure_proxy_config_nonempty(sysroot: Option<&Path>, app: &str) -> Result<(), String> {
@@ -1232,6 +1501,7 @@ pub(super) fn should_teardown_tproxy(sysroot: Option<&Path>, exclude_app: &str) 
 fn apply_tproxy_hooks_live(
     enable: bool,
     tproxy_port: u16,
+    fakeip6: Option<&str>,
     owner: Option<&str>,
 ) -> Result<(), String> {
     if !enable {
@@ -1268,7 +1538,7 @@ fn apply_tproxy_hooks_live(
         &["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100"],
         5_000,
     ) {
-        let _ = apply_tproxy_hooks_live(false, tproxy_port, None);
+        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None);
         return Err(e);
     }
     let _ = run_clean_status_timeout(
@@ -1276,19 +1546,34 @@ fn apply_tproxy_hooks_live(
         &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
         5_000,
     );
-    let _ = run_clean_status_timeout(
+    let v6_ok = match run_clean_status_timeout(
         "ip",
         &["-6", "rule", "add", "fwmark", "0x1", "lookup", "100"],
         5_000,
-    );
-    let _ = run_clean_status_timeout(
-        "ip",
-        &["-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100"],
-        5_000,
-    );
-    let script = render_tproxy_nft(tproxy_port, 1);
+    ) {
+        Ok(()) => {
+            if run_clean_status_timeout(
+                "ip",
+                &["-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100"],
+                5_000,
+            )
+            .is_ok()
+            {
+                true
+            } else {
+                let _ = run_clean_status_timeout(
+                    "ip",
+                    &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
+                    5_000,
+                );
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    let script = render_tproxy_nft_ex(tproxy_port, 1, fakeip6, v6_ok);
     if let Err(e) = run_nft_stdin(&script) {
-        let _ = apply_tproxy_hooks_live(false, tproxy_port, None);
+        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None);
         return Err(e);
     }
     if let Some(own) = owner {
@@ -1363,6 +1648,11 @@ fn spawn_proxy_detached_logged(
         .stderr(Stdio::from(log_err));
     if matches!(app, "mihomo" | "sing-box") {
         cmd.env("QUIC_GO_DISABLE_GSO", "1");
+    }
+    if matches!(app, "mihomo" | "sing-box" | "xray-core") {
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let limit_mib = compute_go_mem_limit_mib(&meminfo);
+        cmd.env("GOMEMLIMIT", format!("{limit_mib}MiB"));
     }
     unsafe {
         cmd.pre_exec(|| {
@@ -1611,6 +1901,105 @@ pub(crate) fn refresh_proxy_npu_cn_ranges_locked() -> Result<(), String> {
     Ok(())
 }
 
+fn collect_boot_restore_cores(sysroot: Option<&Path>) -> Vec<(&'static str, ProxyEngineMeta)> {
+    let mut out = Vec::new();
+    for core in PROXY_ENGINES {
+        let meta = load_proxy_meta(sysroot, core);
+        if !meta.enabled {
+            continue;
+        }
+        let (_, bins, _, _, _) = proxy_engine_defaults(core);
+        if first_existing_path(sysroot, bins).is_some() {
+            out.push((core, meta));
+        }
+    }
+    out
+}
+
+fn other_live_npu_owner(app: &str) -> Option<String> {
+    let cur_owner = npu_tun::read_npu_tun_owner(None)?;
+    if cur_owner != app
+        && PROXY_ENGINES.iter().any(|&c| {
+            c == cur_owner
+                && scan_proc_for_names(Path::new("/proc"), proxy_engine_defaults(c).2).is_some()
+        })
+    {
+        Some(cur_owner)
+    } else {
+        None
+    }
+}
+
+/// Restore user-enabled transparent proxy cores, `ferro_tproxy` hooks/policy routes,
+/// ZFP4 NPU TUN offload, and proxy sysctl tuning on boot.
+pub fn restore_on_boot(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    let mut tproxy_restored = false;
+    for (core, meta) in collect_boot_restore_cores(None) {
+        if meta.mode == "tproxy" && tproxy_restored {
+            continue;
+        }
+        if core == "mihomo" {
+            ensure_mihomo_init_script();
+        }
+        if ensure_proxy_config_nonempty(None, core).is_err() {
+            continue;
+        }
+        let (_, _, procs, _, _) = proxy_engine_defaults(core);
+        let already_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
+        if already_running {
+            let _ctl_guard = lock_proxy_ctl();
+            let ipsec_active = npu_tun::is_ipsec_gw_enabled(None);
+            if meta.mode == "tproxy" {
+                if !ipsec_active
+                    && apply_tproxy_hooks_live(
+                        true,
+                        meta.tproxy_port,
+                        meta.fakeip6.as_deref(),
+                        Some(core),
+                    )
+                    .is_ok()
+                {
+                    npu_tun::apply_proxy_sys_tuning(None);
+                    tproxy_restored = true;
+                }
+            } else if meta.npu_offload && !ipsec_active && matches!(meta.mode.as_str(), "tun" | "mixed") {
+                if other_live_npu_owner(core).is_some() {
+                    npu_tun::apply_proxy_sys_tuning(None);
+                } else {
+                    let recorded_tun = npu_tun::read_npu_tun_binding(None)
+                        .filter(|(owner, _)| owner == core)
+                        .and_then(|(_, dev)| dev);
+                    let tuns = zwrt_netd::turbo::discover_tun_interfaces();
+                    if let Some(dev) =
+                        select_existing_proxy_tun_dev(&tuns, core, recorded_tun.as_deref())
+                    {
+                        if activate_and_record_npu_offload(
+                            core,
+                            &meta.mode,
+                            dev,
+                            meta.fakeip4.as_deref(),
+                            meta.fakeip6.as_deref(),
+                            &[],
+                        )
+                        .is_ok()
+                        {
+                            npu_tun::apply_proxy_sys_tuning(Some(dev));
+                        }
+                    } else {
+                        npu_tun::apply_proxy_sys_tuning(None);
+                    }
+                }
+            }
+        } else if control_proxy_engine_live(core, "start", &meta).is_ok() && meta.mode == "tproxy" {
+            npu_tun::apply_proxy_sys_tuning(None);
+            tproxy_restored = true;
+        }
+    }
+}
+
 fn control_proxy_engine_live(
     app: &str,
     action: &str,
@@ -1618,6 +2007,9 @@ fn control_proxy_engine_live(
 ) -> Result<Option<String>, String> {
     let _ctl_guard = lock_proxy_ctl();
     let (cfg_path, bins, proc_names, _, _) = proxy_engine_defaults(app);
+    if app == "mihomo" && matches!(action, "start" | "restart") {
+        ensure_mihomo_init_script();
+    }
     let init_opt = proxy_init_script(app);
     let pid_path = format!("/var/run/ferro-{app}.pid");
     let log_path = format!("/tmp/ferro-proxy-{app}.log");
@@ -1627,7 +2019,7 @@ fn control_proxy_engine_live(
             let npu_note = disarm_if_npu_owner(app);
             stop_single_proxy_process_live(app);
             if should_teardown_tproxy(None, app) {
-                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
+                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
             }
             Ok(npu_note)
         }
@@ -1635,10 +2027,16 @@ fn control_proxy_engine_live(
             let Some(bin) = first_existing_path(None, bins) else {
                 return Err(format!("未安装 {app} 核心程序"));
             };
+            if meta.mode == "tproxy" && npu_tun::is_ipsec_gw_enabled(None) {
+                return Err(
+                    "硬件 IPsec 网关运行中，无法启动 TPROXY 透明代理（避免 fwmark 标记冲突）"
+                        .to_string(),
+                );
+            }
             // Verify config exists & is non-empty BEFORE touching processes or mounting TPROXY!
             if let Err(e) = ensure_proxy_config_nonempty(None, app) {
                 if should_teardown_tproxy(None, app) {
-                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
+                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
                 }
                 if action == "restart" {
                     if let Some(note) = disarm_if_npu_owner(app) {
@@ -1712,7 +2110,10 @@ fn control_proxy_engine_live(
                         .map(|n| format!("（{n}）"))
                         .unwrap_or_default();
                     if should_teardown_tproxy(None, app) {
-                        let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
+                        let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                    }
+                    if action == "start" {
+                        stop_single_proxy_process_live(app);
                     }
                     return Err(format!("{e}{note}"));
                 }
@@ -1724,7 +2125,10 @@ fn control_proxy_engine_live(
                     .map(|n| format!("（{n}）"))
                     .unwrap_or_default();
                 if should_teardown_tproxy(None, app) {
-                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
+                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                }
+                if action == "start" {
+                    stop_single_proxy_process_live(app);
                 }
                 let secret_hold = proxy_log_secrets(meta);
                 let sec_refs: Vec<&str> = secret_hold.iter().map(|s| s.as_str()).collect();
@@ -1747,14 +2151,20 @@ fn control_proxy_engine_live(
             }
 
             if meta.mode == "tproxy" {
-                if let Err(e) = apply_tproxy_hooks_live(true, meta.tproxy_port, Some(app)) {
+                if let Err(e) = apply_tproxy_hooks_live(
+                    true,
+                    meta.tproxy_port,
+                    meta.fakeip6.as_deref(),
+                    Some(app),
+                ) {
                     let note = disarm_if_npu_owner(app)
                         .map(|n| format!("（{n}）"))
                         .unwrap_or_default();
+                    stop_single_proxy_process_live(app);
                     return Err(format!("{e}{note}"));
                 }
             } else if should_teardown_tproxy(None, app) {
-                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
+                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
             }
 
             let mut npu_note: Option<String> = None;
@@ -1762,18 +2172,7 @@ fn control_proxy_engine_live(
                 if npu_tun::is_ipsec_gw_enabled(None) {
                     npu_note = Some("IPsec 网关运行中，已暂缓 NPU TUN 卸载".to_string());
                 } else {
-                    let cur_owner = npu_tun::read_npu_tun_owner(None);
-                    let other_live_owner = cur_owner.as_deref().filter(|&o| {
-                        o != app
-                            && PROXY_ENGINES.iter().any(|&c| {
-                                c == o
-                                    && scan_proc_for_names(
-                                        Path::new("/proc"),
-                                        proxy_engine_defaults(c).2,
-                                    )
-                                    .is_some()
-                            })
-                    });
+                    let other_live_owner = other_live_npu_owner(app);
                     if let Some(other) = other_live_owner {
                         npu_note = Some(format!(
                             "NPU TUN 卸载正由运行中的 {other} 持有，{app} 保持软件转发"
@@ -1962,19 +2361,26 @@ pub(super) fn handle_proxy_engine_post(
             Err(e) => return Err(HttpResponse::error_json(502, "SUB_FETCH_ERROR", &e, req_id)),
         };
         let kb = (payload.len() + 1023) / 1024;
-        let updated_meta = {
+        let (prev_cfg, prev_meta, updated_meta) = {
             let _guard = lock_store();
             let full_cfg_path = resolve_path(None, cfg_path);
+            let prev_cfg = fs::read_to_string(&full_cfg_path).ok();
+            let prev_meta = load_proxy_meta(None, app);
             if let Err(e) = write_atomic_0600(&full_cfg_path, &payload) {
                 return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
-            let mut meta = load_proxy_meta(None, app);
+            let mut meta = prev_meta.clone();
             meta.sub_url = sub_url;
             meta.sub_updated_at = now_ts;
             if let Err(e) = save_proxy_meta(None, app, &meta) {
+                if let Some(ref old) = prev_cfg {
+                    let _ = write_atomic_0600(&full_cfg_path, old);
+                } else {
+                    let _ = fs::remove_file(&full_cfg_path);
+                }
                 return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
-            meta
+            (prev_cfg, prev_meta, meta)
         };
 
         let was_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
@@ -1982,7 +2388,25 @@ pub(super) fn handle_proxy_engine_post(
             match control_proxy_engine_live(app, "restart", &updated_meta) {
                 Ok(note) => note,
                 Err(e) => {
-                    return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
+                    {
+                        let _guard = lock_store();
+                        let full_cfg_path = resolve_path(None, cfg_path);
+                        if let Some(ref old) = prev_cfg {
+                            let _ = write_atomic_0600(&full_cfg_path, old);
+                        } else {
+                            let _ = fs::remove_file(&full_cfg_path);
+                        }
+                        let _ = save_proxy_meta(None, app, &prev_meta);
+                    }
+                    if prev_cfg.is_some() {
+                        let _ = control_proxy_engine_live(app, "restart", &prev_meta);
+                    }
+                    return Err(HttpResponse::error_json(
+                        500,
+                        "SERVICE_CONTROL_ERROR",
+                        &format!("{e}（已回滚至上一份订阅配置）"),
+                        req_id,
+                    ));
                 }
             }
         } else {
@@ -2157,6 +2581,18 @@ pub(super) fn handle_proxy_engine_post(
                     }
                 }
             }
+            // Reject starting TPROXY while IPsec-GW is active BEFORE writing config or meta.
+            let will_start_tproxy = meta.mode == "tproxy"
+                && (explicit_restart == Some(true)
+                    || (explicit_restart.is_none() && meta.enabled));
+            if will_start_tproxy && npu_tun::is_ipsec_gw_enabled(sysroot) {
+                return Err(HttpResponse::error_json(
+                    409,
+                    "CONFLICT",
+                    "硬件 IPsec 网关运行中，无法启动 TPROXY 透明代理（避免 fwmark 标记冲突）；请先关闭 IPsec 网关或切换为 TUN 模式",
+                    req_id,
+                ));
+            }
             let cfg_text_opt = root
                 .get("config_content")
                 .or_else(|| root.get("config_text"))
@@ -2220,8 +2656,25 @@ pub(super) fn handle_proxy_engine_post(
                 return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
         } else if action == "start" {
+            if meta.mode == "tproxy" && npu_tun::is_ipsec_gw_enabled(sysroot) {
+                return Err(HttpResponse::error_json(
+                    409,
+                    "CONFLICT",
+                    "硬件 IPsec 网关运行中，无法启动 TPROXY 透明代理（避免 fwmark 标记冲突）；请先关闭 IPsec 网关或切换为 TUN 模式",
+                    req_id,
+                ));
+            }
             meta.enabled = true;
             let _ = save_proxy_meta(sysroot, app, &meta);
+        } else if action == "restart" {
+            if meta.mode == "tproxy" && npu_tun::is_ipsec_gw_enabled(sysroot) {
+                return Err(HttpResponse::error_json(
+                    409,
+                    "CONFLICT",
+                    "硬件 IPsec 网关运行中，无法启动 TPROXY 透明代理（避免 fwmark 标记冲突）；请先关闭 IPsec 网关或切换为 TUN 模式",
+                    req_id,
+                ));
+            }
         } else if action == "stop" {
             meta.enabled = false;
             let _ = save_proxy_meta(sysroot, app, &meta);
@@ -2251,11 +2704,19 @@ pub(super) fn handle_proxy_engine_post(
             match control_proxy_engine_live(app, ctl_act, &meta) {
                 Ok(note) => (true, note),
                 Err(e) => {
-                    if action == "start" {
-                        let _g = lock_store();
-                        let mut reverted = meta.clone();
-                        reverted.enabled = prev_enabled;
-                        let _ = save_proxy_meta(None, app, &reverted);
+                    if matches!(action, "start" | "save") && matches!(ctl_act, "start" | "restart") {
+                        {
+                            let _g = lock_store();
+                            let mut reverted = meta.clone();
+                            reverted.enabled = prev_enabled;
+                            let _ = save_proxy_meta(None, app, &reverted);
+                        }
+                        if !prev_enabled {
+                            let _ = ensure_proxy_uci_enabled(None, app, cfg_path, false);
+                            if let Some(init) = proxy_init_script(app) {
+                                let _ = run_clean_status_timeout(init, &["disable"], 5_000);
+                            }
+                        }
                     }
                     return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
                 }
@@ -2465,6 +2926,98 @@ mod tests {
         let (owner, meta) = choose_reconcile_proxy_owner(Some(&dir)).expect("eligible owner");
         assert_eq!(owner, "mihomo");
         assert_eq!(meta.mode, "tun");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_sha256_gomemlimit_tproxy_fakeip6_boot_scan_and_ipsec_conflict() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let rel_json = format!(
+            r#"{{"tag_name":"v1.19.15","assets":[
+                {{"name":"mihomo-linux-arm64-compatible-v1.19.15.gz","digest":"sha256:{digest}","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-compatible-v1.19.15.gz"}},
+                {{"name":"checksums.txt","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/checksums.txt"}}
+            ]}}"#
+        );
+        let (tag, assets, cs_urls) = parse_mihomo_release_json_assets(&rel_json).expect("assets");
+        assert_eq!(tag, "v1.19.15");
+        assert_eq!(assets[0].sha256.as_deref(), Some(digest));
+        assert_eq!(cs_urls.len(), 1);
+        let cs_txt = format!(
+            "{digest}  ./mihomo-linux-arm64-compatible-v1.19.15.gz\n\
+             deadbeef  other.gz\n"
+        );
+        assert_eq!(
+            parse_sha256_checksums(&cs_txt, "mihomo-linux-arm64-compatible-v1.19.15.gz").as_deref(),
+            Some(digest)
+        );
+        assert_eq!(parse_sha256_checksums(&cs_txt, "missing.gz"), None);
+        assert_eq!(parse_sha256_digest_field("sha256:bad"), None);
+
+        assert_eq!(compute_go_mem_limit_mib("MemTotal:       262144 kB\n"), 96);
+        assert_eq!(compute_go_mem_limit_mib("MemTotal:       524288 kB\n"), 128);
+        assert_eq!(compute_go_mem_limit_mib("MemTotal:      2097152 kB\n"), 256);
+        assert_eq!(compute_go_mem_limit_mib(""), 96);
+
+        let nft_v6 = render_tproxy_nft(7893, 1);
+        let fakeip_pos = nft_v6.find("ip6 daddr fc00::/18").expect("fakeip6 rule");
+        let res_pos = nft_v6.find("ip6 daddr @reserved_v6 return").expect("reserved_v6");
+        assert!(fakeip_pos < res_pos, "fakeip6 must precede reserved_v6 bypass");
+        let nft_v4_only = render_tproxy_nft_ex(7893, 1, None, false);
+        assert!(!nft_v4_only.contains("tproxy ip6"));
+        assert!(nft_v4_only.contains("tproxy ip to :7893"));
+
+        let dir = super::super::shared::make_sysroot("boot_conflict");
+        fs::write(dir.join("usr/bin/mihomo"), b"stub").unwrap();
+        fs::write(dir.join("usr/bin/sing-box"), b"stub").unwrap();
+        let m_on = ProxyEngineMeta {
+            enabled: true,
+            mode: "tproxy".to_string(),
+            webui_port: 9090,
+            tproxy_port: 7893,
+            sub_url: String::new(),
+            sub_updated_at: 0,
+            npu_offload: true,
+            fakeip4: None,
+            fakeip6: None,
+        };
+        let m_off = ProxyEngineMeta { enabled: false, ..m_on.clone() };
+        save_proxy_meta(Some(&dir), "mihomo", &m_on).unwrap();
+        save_proxy_meta(Some(&dir), "sing-box", &m_off).unwrap();
+        let boot_list = collect_boot_restore_cores(Some(&dir));
+        assert_eq!(boot_list.len(), 1);
+        assert_eq!(boot_list[0].0, "mihomo");
+        restore_on_boot(Some(&dir));
+
+        // 409 CONFLICT when starting TPROXY while IPsec-GW enabled; TUN mode remains allowed.
+        fs::create_dir_all(dir.join("etc/ipsec-gw")).unwrap();
+        fs::write(dir.join("etc/ipsec-gw/enabled"), "").unwrap();
+        let start_tp = super::super::catalog::handle_app_config_post(
+            &super::super::shared::make_post(r#"{"app":"mihomo","action":"start"}"#),
+            Some(&dir),
+            &crate::snapshot::BoardCapabilities::g100s_17n3(),
+            "c1",
+        );
+        assert_eq!(start_tp.status, 409);
+        let save_tp = super::super::catalog::handle_app_config_post(
+            &super::super::shared::make_post(
+                r#"{"app":"mihomo","action":"save","enabled":true,"mode":"tproxy","restart":true,"config_content":"mixed-port: 7890\n"}"#,
+            ),
+            Some(&dir),
+            &crate::snapshot::BoardCapabilities::g100s_17n3(),
+            "c2",
+        );
+        assert_eq!(save_tp.status, 409);
+        assert!(!dir.join("etc/mihomo/config.yaml").exists());
+        let save_tun = super::super::catalog::handle_app_config_post(
+            &super::super::shared::make_post(
+                r#"{"app":"mihomo","action":"save","enabled":true,"mode":"tun","restart":true,"config_content":"mixed-port: 7890\n"}"#,
+            ),
+            Some(&dir),
+            &crate::snapshot::BoardCapabilities::g100s_17n3(),
+            "c3",
+        );
+        assert_eq!(save_tun.status, 200);
 
         let _ = fs::remove_dir_all(&dir);
     }

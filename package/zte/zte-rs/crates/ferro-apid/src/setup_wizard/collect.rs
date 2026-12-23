@@ -18,6 +18,43 @@ use super::model::{
 // Audit Collection & Honest Scoring
 // ============================================================================
 
+/// Detect whether a transparent proxy core (`mihomo`, `sing-box`, `xray-core`) is active
+/// via `/proc` running processes or enabled UCI configs so setup wizard protects custom DNS.
+pub(super) fn has_active_proxy_core(sysroot: Option<&Path>) -> bool {
+    let proc_dir = resolve_in_sysroot(sysroot, "/proc");
+    if let Ok(entries) = std::fs::read_dir(&proc_dir) {
+        for ent in entries.flatten() {
+            let fname = ent.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let p = ent.path();
+            let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+            let c = comm.trim();
+            if matches!(c, "mihomo" | "sing-box" | "xray" | "xray-core") {
+                return true;
+            }
+        }
+    }
+    for (cfg, stype) in [
+        ("/etc/config/mihomo", "mihomo"),
+        ("/etc/config/sing-box", "sing-box"),
+        ("/etc/config/xray", "xray"),
+    ] {
+        let secs = parse_uci_file(&resolve_in_sysroot(sysroot, cfg));
+        if secs
+            .iter()
+            .any(|s| (s.stype == stype || s.stype == "main" || s.stype == "config") && s.opt_bool("enabled", false))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
     let mut cur = AuditCurrent::default();
 
@@ -367,6 +404,9 @@ pub(super) fn collect_audit_current(sysroot: Option<&Path>) -> AuditCurrent {
         if let Some(ref pd) = pon_detail {
             if !pd.o_state.is_empty() {
                 cur.pon_o_state = normalize_o_state(&pd.o_state);
+            }
+            if cur.pon_auth_status.is_empty() && !pd.auth_status.is_empty() {
+                cur.pon_auth_status = pd.auth_status.clone();
             }
             if pd.rx_dbm.is_some() {
                 cur.pon_rx_dbm = pd.rx_dbm;

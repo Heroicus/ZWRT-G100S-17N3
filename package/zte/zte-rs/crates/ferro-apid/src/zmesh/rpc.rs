@@ -147,6 +147,8 @@ pub(super) fn is_valid_node_action(act: &str) -> bool {
             | "block"
             | "unblock"
             | "steer"
+            | "radio_cfg"
+            | "txpower"
     )
 }
 

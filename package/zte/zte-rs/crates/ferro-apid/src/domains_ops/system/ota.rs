@@ -25,11 +25,25 @@ use crate::snapshot::BoardCapabilities;
 
 pub(super) const OTA_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const OTA_UPLOAD_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+const OTA_MEM_AVAIL_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+const OTA_FLASH_ERR_LOG_PATH: &str = "/tmp/ferro-flash-err.log";
 pub(super) const OTA_UPLOAD_PART_NAME: &str = "ferro-upload.bin.part";
 pub(super) const OTA_UPLOAD_FINAL_NAME: &str = "ferro-firmware.bin";
 pub(super) const OTA_UPLOAD_META_NAME: &str = "ferro-firmware.meta";
+pub(super) const OTA_FLASH_LOCK_NAME: &str = "ferro-ota-flashing.lock";
 
 static OTA_UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_mem_available_bytes() -> Option<u64> {
+    let raw = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib = rest.split_ascii_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
 
 fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
     let name = raw.trim();
@@ -60,16 +74,21 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-fn run_live_sysupgrade_test(firmware_path: &Path) -> (bool, String) {
+fn run_live_sysupgrade_test_with_mode(firmware_path: &Path, keep_config: bool) -> (bool, String) {
     if !Path::new("/sbin/sysupgrade").exists() {
         return (false, "/sbin/sysupgrade 不存在，无法执行兼容性校验".to_string());
     }
     let Some(path_str) = firmware_path.to_str() else {
         return (false, "固件路径非有效 UTF-8".to_string());
     };
+    let args: Vec<&str> = if keep_config {
+        vec!["--test", path_str]
+    } else {
+        vec!["--test", "-n", path_str]
+    };
     match crate::live_hw::run_cmd_capture_timeout(
         "/sbin/sysupgrade",
-        &["--test", path_str],
+        &args,
         30_000,
     ) {
         Ok((code, stdout, stderr)) => {
@@ -98,22 +117,38 @@ fn run_live_sysupgrade_test(firmware_path: &Path) -> (bool, String) {
     }
 }
 
+fn run_live_sysupgrade_test(firmware_path: &Path) -> (bool, String) {
+    run_live_sysupgrade_test_with_mode(firmware_path, true)
+}
+
 /// Spawn detached session-isolated delayed `/sbin/sysupgrade [-n] <firmware>` without `-F`.
-fn spawn_detached_sysupgrade(firmware_path: &Path, keep_config: bool) -> Result<(), String> {
+fn spawn_detached_sysupgrade(
+    firmware_path: &Path,
+    lock_path: &Path,
+    keep_config: bool,
+) -> Result<(), String> {
     extern "C" {
         fn setsid() -> std::os::raw::c_int;
     }
     let Some(path_str) = firmware_path.to_str() else {
         return Err("固件路径非有效 UTF-8".to_string());
     };
+    let Some(lock_str) = lock_path.to_str() else {
+        return Err("刷写锁路径非有效 UTF-8".to_string());
+    };
     // STRICT ANTI-BRICK INVARIANT: NEVER pass `-F` / `--force` to sysupgrade!
+    // Clear the flash lock file only if sysupgrade exits without rebooting.
     let shell_cmd = if keep_config {
-        "sleep 2 && exec /sbin/sysupgrade \"$1\""
+        format!(
+            "sleep 2 && /sbin/sysupgrade \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}; rc=$?; rm -f \"$2\"; exit $rc"
+        )
     } else {
-        "sleep 2 && exec /sbin/sysupgrade -n \"$1\""
+        format!(
+            "sleep 2 && /sbin/sysupgrade -n \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}; rc=$?; rm -f \"$2\"; exit $rc"
+        )
     };
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", shell_cmd, "_", path_str])
+    cmd.args(["-c", &shell_cmd, "_", path_str, lock_str])
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -239,6 +274,14 @@ pub(super) fn ota_upload_impl(
     }
 
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if work_dir.join(OTA_FLASH_LOCK_NAME).exists() {
+        return HttpResponse::error_json(
+            409,
+            "FLASH_IN_PROGRESS",
+            "固件刷写正在启动或执行中，禁止重新上传覆盖暂存镜像",
+            request_id,
+        );
+    }
     let part_path = work_dir.join(OTA_UPLOAD_PART_NAME);
     let final_path = work_dir.join(OTA_UPLOAD_FINAL_NAME);
     let meta_path = work_dir.join(OTA_UPLOAD_META_NAME);
@@ -258,6 +301,23 @@ pub(super) fn ota_upload_impl(
                     ),
                     request_id,
                 );
+            }
+        }
+        if avail_bytes_override.is_none() {
+            let mem_needed = total.saturating_add(OTA_MEM_AVAIL_HEADROOM_BYTES);
+            if let Some(mem_avail) = read_mem_available_bytes() {
+                if mem_avail < mem_needed {
+                    let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                    let avail_mib = mem_avail / (1024 * 1024);
+                    return HttpResponse::error_json(
+                        503,
+                        "INSUFFICIENT_MEMORY",
+                        &format!(
+                            "可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 48 MiB 安全余量）"
+                        ),
+                        request_id,
+                    );
+                }
             }
         }
         let _ = fs::remove_file(&part_path);
@@ -284,6 +344,8 @@ pub(super) fn ota_upload_impl(
         if !req.body.is_empty() {
             if let Err(e) = f.write_all(&req.body) {
                 let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&final_path);
+                let _ = fs::remove_file(&meta_path);
                 return HttpResponse::error_json(
                     500,
                     "INTERNAL_ERROR",
@@ -326,6 +388,9 @@ pub(super) fn ota_upload_impl(
         };
         if !req.body.is_empty() {
             if let Err(e) = f.write_all(&req.body) {
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&final_path);
+                let _ = fs::remove_file(&meta_path);
                 return HttpResponse::error_json(
                     500,
                     "INTERNAL_ERROR",
@@ -354,6 +419,8 @@ pub(super) fn ota_upload_impl(
     let final_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     if final_len != total {
         let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&final_path);
+        let _ = fs::remove_file(&meta_path);
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
@@ -364,6 +431,8 @@ pub(super) fn ota_upload_impl(
 
     if let Err(e) = fs::rename(&part_path, &final_path) {
         let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&final_path);
+        let _ = fs::remove_file(&meta_path);
         return HttpResponse::error_json(
             500,
             "INTERNAL_ERROR",
@@ -376,7 +445,9 @@ pub(super) fn ota_upload_impl(
     let (sha256_hex, size_bytes) = match sha256_file(&final_path) {
         Ok(res) => res,
         Err(e) => {
+            let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&final_path);
+            let _ = fs::remove_file(&meta_path);
             return HttpResponse::error_json(
                 500,
                 "INTERNAL_ERROR",
@@ -428,6 +499,14 @@ pub(super) fn ota_upload_impl(
 
 pub(super) fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpResponse {
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if work_dir.join(OTA_FLASH_LOCK_NAME).exists() {
+        return HttpResponse::error_json(
+            409,
+            "FLASH_IN_PROGRESS",
+            "固件刷写正在启动或执行中，禁止取消或删除暂存镜像",
+            request_id,
+        );
+    }
     let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_PART_NAME));
     let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_FINAL_NAME));
     let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_META_NAME));
@@ -440,12 +519,12 @@ pub(super) fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpRe
     HttpResponse::json(200, w.into_string())
 }
 
-pub(super) fn ota_flash_impl(
+fn ota_flash_impl_with_mode_dyn(
     req: &HttpRequest,
     board: &BoardCapabilities,
     request_id: &str,
     work_dir: &Path,
-    sysupgrade_tester: fn(&Path) -> (bool, String),
+    sysupgrade_tester: &dyn Fn(&Path, bool) -> (bool, String),
     allow_live_flash: bool,
 ) -> HttpResponse {
     if board.nand_read_only_guard {
@@ -473,6 +552,15 @@ pub(super) fn ota_flash_impl(
     let keep_config = extract_json_bool_flex(body, "keep_config").unwrap_or(true);
 
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = work_dir.join(OTA_FLASH_LOCK_NAME);
+    if lock_path.exists() {
+        return HttpResponse::error_json(
+            409,
+            "FLASH_IN_PROGRESS",
+            "已有固件刷写任务正在启动或执行中",
+            request_id,
+        );
+    }
     let final_path = work_dir.join(OTA_UPLOAD_FINAL_NAME);
     if !final_path.is_file() {
         return HttpResponse::error_json(
@@ -504,7 +592,7 @@ pub(super) fn ota_flash_impl(
     }
 
     // Re-verify sysupgrade --test immediately before flashing (NEVER bypass compat_version with -F)
-    let (test_ok, test_output) = sysupgrade_tester(&final_path);
+    let (test_ok, test_output) = sysupgrade_tester(&final_path, keep_config);
     if !test_ok {
         return HttpResponse::error_json_reason(
             409,
@@ -516,7 +604,49 @@ pub(super) fn ota_flash_impl(
     }
 
     if allow_live_flash {
-        if let Err(e) = spawn_detached_sysupgrade(&final_path, keep_config) {
+        let mem_needed = size_bytes.saturating_add(OTA_MEM_AVAIL_HEADROOM_BYTES);
+        if let Some(mem_avail) = read_mem_available_bytes() {
+            if mem_avail < mem_needed {
+                let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                let avail_mib = mem_avail / (1024 * 1024);
+                return HttpResponse::error_json(
+                    503,
+                    "INSUFFICIENT_MEMORY",
+                    &format!(
+                        "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 48 MiB 安全余量）"
+                    ),
+                    request_id,
+                );
+            }
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", monotonic_ms());
+                let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return HttpResponse::error_json(
+                    409,
+                    "FLASH_IN_PROGRESS",
+                    "已有固件刷写任务正在启动或执行中",
+                    request_id,
+                );
+            }
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "INTERNAL_ERROR",
+                    &format!("创建刷写锁文件失败: {e}"),
+                    request_id,
+                );
+            }
+        }
+        if let Err(e) = spawn_detached_sysupgrade(&final_path, &lock_path, keep_config) {
+            let _ = fs::remove_file(&lock_path);
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
     }
@@ -554,6 +684,26 @@ pub(super) fn ota_flash_impl(
     HttpResponse::json(200, w.into_string())
 }
 
+#[cfg(test)]
+pub(super) fn ota_flash_impl(
+    req: &HttpRequest,
+    board: &BoardCapabilities,
+    request_id: &str,
+    work_dir: &Path,
+    sysupgrade_tester: fn(&Path) -> (bool, String),
+    allow_live_flash: bool,
+) -> HttpResponse {
+    // Re-use inner implementation via a thin wrapper to keep existing test signatures intact.
+    ota_flash_impl_with_mode_dyn(
+        req,
+        board,
+        request_id,
+        work_dir,
+        &|p, _keep| sysupgrade_tester(p),
+        allow_live_flash,
+    )
+}
+
 /// `POST /api/system/ota/upload?offset=<n>&total=<n>&filename=<name>&final=<0|1>`
 pub fn handle_system_ota_upload(
     req: &HttpRequest,
@@ -582,12 +732,12 @@ pub fn handle_system_ota_flash(
     request_id: &str,
 ) -> HttpResponse {
     let allow_live_flash = is_live_openwrt_sysroot(None);
-    ota_flash_impl(
+    ota_flash_impl_with_mode_dyn(
         req,
         board,
         request_id,
         Path::new("/tmp"),
-        run_live_sysupgrade_test,
+        &run_live_sysupgrade_test_with_mode,
         allow_live_flash,
     )
 }

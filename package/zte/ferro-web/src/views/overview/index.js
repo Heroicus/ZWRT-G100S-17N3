@@ -118,16 +118,26 @@ function extractSys(ov) {
   const k0 = +(cpu.cpu0_khz || npu.system?.cpu_cur_khz || 0), k1 = +(cpu.cpu1_khz || k0 || 0);
   const mTot = +(mem.total_kb || ov?.memory?.total_kb || 0), mAv = +(mem.avail_kb || ov?.memory?.available_kb || 0);
   const mUsed = +(mem.used_kb || (mTot > 0 ? Math.max(0, mTot - mAv) : 0));
-  const hwTot = +(off.conntrack_total ?? ov?.npu?.ct_total ?? 0), hwF = +(off.conntrack_hw ?? ov?.npu?.ct_hw_offload ?? 0);
+  const npuTop = ov?.npu || {};
+  const hwTot = +(off.conntrack_total ?? npuTop.ct_total ?? 0), hwF = +(off.conntrack_hw ?? npuTop.ct_hw_offload ?? 0);
+  const l2brPonBridges = +(npuTop.l2br_pon_bridges ?? off.l2br_pon_bridges ?? 0);
+  const l2brD13uArmed = Boolean(npuTop.l2br_d13u_armed ?? off.l2br_d13u_armed ?? false);
+  const l2brUnmappedRejects = +(npuTop.l2br_unmapped_rejects ?? off.l2br_unmapped_rejects ?? 0);
+  const offloadReceipt = ov?.offload_receipt || ov?.receipt || null;
+  const l2Rejected = l2brUnmappedRejects > 0
+    || (offloadReceipt?.health === 'Degraded' && /pon_omci_unmapped/i.test(String(offloadReceipt?.summary || '')));
+  const l2Active = !l2Rejected && l2brPonBridges > 0 && npuTop.l2br_ppu_armed !== false
+    && (l2brD13uArmed || offloadReceipt?.hw_programmed === 'true');
   return {
-    home, npu, cpu, mem, off, c0, c1, cTot,
+    home, npu, npuTop, cpu, mem, off, c0, c1, cTot,
     mhz0: k0 > 0 ? Math.round(k0 / 1000) : null, mhz1: k1 > 0 ? Math.round(k1 / 1000) : null,
     sirq: cpu.sirq_pct != null ? Math.round(+cpu.sirq_pct) : null, irq: cpu.irq_pct != null ? Math.round(+cpu.irq_pct) : null,
     gov: String(cpu.governor || npu.system?.cpu_gov || '').toLowerCase(),
     mTot, mAv, mUsed, mPct: mem.used_pct != null ? clamp(mem.used_pct) : mTot > 0 ? clamp((mUsed / mTot) * 100) : 0,
     hwTot, hwF, ddrF: +(off.hw_flows ?? hwF), hwR: fmtHwOffloadRatio(hwF, hwTot),
-    zcU: +(off.zcam_used ?? ov?.npu?.zcam_used ?? 0), zcC: +(off.zcam_capacity ?? ov?.npu?.zcam_capacity ?? 5120) || 5120,
-    therms: [th.soc_c, th.wifi5_c, th.wifi24_c, th.optical_c],
+    l2brPonBridges, l2brD13uArmed, l2brUnmappedRejects, offloadReceipt, l2Rejected, l2Active,
+    zcU: +(off.zcam_used ?? npuTop.zcam_used ?? 0), zcC: +(off.zcam_capacity ?? npuTop.zcam_capacity ?? 5120) || 5120,
+    therms: [th.soc_c ?? npu.system?.temp_cpu_c, th.wifi5_c ?? npu.system?.temp_wifi5_c, th.wifi24_c ?? npu.system?.temp_wifi24_c, th.optical_c],
   };
 }
 
@@ -271,7 +281,7 @@ function openNodeModal(ctx, kind, ov) {
         ['运行', home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--', 1],
         ['双核', `CPU0 ${m.c0 ?? '--'}% · CPU1 ${m.c1 ?? '--'}%${m.mhz0 ? ` (${m.mhz0}M)` : ''}`, 1],
         ['内存', m.mTot > 0 ? `可用 ${mb(m.mAv)}/${mb(m.mTot)} MB` : '--', 1],
-        ['NPU', m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcU}/${m.zcC}` : m.hwR.text, 1],
+        ['NPU', m.l2Rejected ? `L2 桥被拒 (pon_omci_unmapped)${m.hwF > 0 ? ` · 硬解 ${m.hwR.text}` : ''}` : m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcU}/${m.zcC}` : m.l2Active ? `L2 硬件桥 (${m.l2brPonBridges})` : m.hwR.text, 1],
         ['无线 / NAT', `${wf.badge} · ${m.off.fullcone_active === true ? 'FullCone' : m.off.fullcone_active === false ? '标准 NAT' : '未采集'}`],
       ]));
   }
@@ -417,22 +427,22 @@ function createHeroCtrl(ctx, getOv) {
     const [tone, ht, nextR, ctaT, ctaC] = !netUp
       ? ['danger', '外网未连接', 'wan/multiwan', '宽带设置 →', 'btn btn-sm btn-primary']
       : wf.degraded ? ['warn', wf.badge, 'wireless/radios', '检查无线设置 →', 'btn btn-sm btn-primary']
-      : ['ok', wf.wifi7.active ? '网络正常 · Wi-Fi 7 MLO' : pi.online ? `网络正常 · ${pi.short} ${pi.stateTag}` : '网络正常', 'clients/list', '终端管理 →', 'btn btn-sm btn-ghost'];
+      : ['ok', wf.wifi7.active ? '网络正常 · Wi-Fi 7 MLO' : home.internet?.bridge_mode ? '网络正常 · 光猫桥接' : pi.online ? `网络正常 · ${pi.short} ${pi.stateTag}` : '网络正常', 'clients/list', '终端管理 →', 'btn btn-sm btn-ghost'];
     route = nextR; txt(cta, ctaT); cls(cta, ctaC);
     cls(bdg, `badge badge-${tone}`); cls(dot, `status-dot is-${tone}`); txt(lbl, ht);
 
     const nk = wf.degraded ? `${wf.badge}:${wf.reason}` : '';
     if (nk !== key) { key = nk; clearEl(alertH); if (nk) alertH.appendChild(renderAlert('warn', wf.badge, wf.reason)); vis(alertH, Boolean(nk)); }
 
-    txt(netV, wan.rtt_ms != null ? `延迟 ${(+wan.rtt_ms).toFixed(1)} ms` : netUp ? '已联网' : '未联网');
-    netP.update(wIf || 'PPPoE', netUp);
+    txt(netV, wan.rtt_ms != null ? `延迟 ${(+wan.rtt_ms).toFixed(1)} ms` : home.internet?.bridge_mode && netUp ? '桥接直通' : netUp ? '已联网' : '未联网');
+    netP.update(home.internet?.bridge_mode && home.internet?.reason === 'bridge' ? 'L2 桥接' : (wIf || 'PPPoE'), netUp);
     if (isPhys !== upPhys) { upPhys = isPhys; clearEl(upTile); upTile.appendChild(renderTopoNodeSvg(isPhys ? 'wired' : 'fiber')); }
     txt(upK, isPhys ? `WAN ${wIf.toUpperCase()}` : `${pi.short} ${pi.online ? pi.stateTag : '光路'}`);
     txt(upV, pi.online ? `${fmtDbm(pon.rx_dbm, '未采集')}${pon.olt_vendor ? ` · ${pon.olt_vendor}` : ''}` : isPhys ? (wSpd || '已连接') : pon.state || '等待注册');
     upP.update(pi.online ? pi.cap : isPhys ? (wSpd || wIf.toUpperCase()) : '光路', pi.online || isPhys);
 
     txt(gwK, (home.device?.model || ctx.board?.model || 'FerroOS').replace(/^ZTE\s+ZXEN\s+/i, '').trim() || 'FerroOS');
-    txt(gwV, m.hwF > 0 ? `硬解 ${m.hwR.text}` : m.hwR.text);
+    txt(gwV, m.l2Rejected ? 'L2 桥降级' : m.hwF > 0 ? `硬解 ${m.hwR.text}` : m.l2Active ? 'L2 硬件桥' : m.hwR.text);
 
     let wc = +(home.clients?.wireless ?? m.npu.wifi?.stas ?? 0), lc = +(home.clients?.wired ?? 0);
     if (Array.isArray(clients) && clients.length) { const on = clients.filter((c) => c && c.online !== false); wc = on.filter(isWifiClient).length; lc = on.length - wc; }
@@ -558,9 +568,15 @@ function createSiliconCtrl(ctx) {
     txt(mPct, m.mTot > 0 ? `${m.mPct}%` : '--');
 
     const w = m.zcU > 0 ? Math.max(1.5, Math.min(100, (m.zcU / m.zcC) * 100)) : 0;
-    if (m.hwF > 0) {
+    if (m.l2Rejected) {
+      txt(zTxt, 'L2 桥被拒'); zTxt.style.color = 'var(--amber)'; bar.update(w, 'amber');
+      txt(sub, `pon_omci_unmapped (${m.l2brUnmappedRejects || 1}) · 回退 CPU 软桥接${m.hwF > 0 ? ` · L3 硬解 ${m.hwR.text}` : ''}`);
+    } else if (m.hwF > 0) {
       txt(zTxt, `ZCAM ${m.zcU}/${m.zcC}`); zTxt.style.color = 'var(--green)'; bar.update(w, 'green');
       txt(sub, `硬解 ${m.hwR.text} · 硬件流 ${m.ddrF}`);
+    } else if (m.l2Active) {
+      txt(zTxt, `L2 硬件桥 · ${m.l2brPonBridges}`); zTxt.style.color = 'var(--green)'; bar.update(100, 'green');
+      txt(sub, `L2 硬件直通${m.l2brD13uArmed ? ' · D13U' : ''} · ZCAM ${m.zcU}/${m.zcC}`);
     } else {
       txt(zTxt, m.hwR.text); zTxt.style.color = m.hwTot > 0 ? 'var(--amber)' : 'var(--muted)'; bar.update(w, m.hwTot > 0 ? 'amber' : 'blue');
       txt(sub, `ZCAM ${m.zcU}/${m.zcC} · 连接 ${m.hwTot} 条`);
@@ -758,7 +774,7 @@ async function renderConnectionsSub(ctx) {
     txt(sub, `硬解 ${hw} · 快转 ${sw} · CPU ${rows.length - hw - sw}`);
     const kw = String(qIn.value || '').trim().toLowerCase();
     const list = rows.filter((r) => (mode === 'all' || (mode === 'hw' ? r.hw_offload : mode === 'sw' ? (!r.hw_offload && r.sw_offload) : (!r.hw_offload && !r.sw_offload)))
-      && (!kw || `${r.proto} ${r.src} ${r.sport} ${r.dst} ${r.dport} ${r.state}`.toLowerCase().includes(kw)));
+      && (!kw || `${r.proto} ${r.src} ${r.sport} ${fmtEndpoint(r.src, r.sport)} ${r.dst} ${r.dport} ${fmtEndpoint(r.dst, r.dport)} ${r.reply_src || ''} ${r.reply_dst || ''} ${r.state}`.toLowerCase().includes(kw)));
     host.appendChild(renderDataTable([
       { key: 'proto', label: '协议', mono: true },
       { key: 'src', label: '源地址', mono: true, render: (r) => fmtEndpoint(r.src, r.sport) },

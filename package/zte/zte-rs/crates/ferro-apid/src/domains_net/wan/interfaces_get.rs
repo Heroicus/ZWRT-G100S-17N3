@@ -25,6 +25,313 @@ pub fn handle_wan_interfaces_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    let ubus_map = fetch_live_ubus_interfaces(sysroot);
+    render_wan_interfaces_get(sysroot, board, &ubus_map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_iface_entry(
+    w: &mut JsonWriter,
+    sysroot: Option<&Path>,
+    net_doc: &crate::wan_mode::UciDocument,
+    device_ports_map: &BTreeMap<String, Vec<String>>,
+    live_addrs: &BTreeMap<String, crate::live_hw::LiveIfaceAddr>,
+    iface_to_zone: &BTreeMap<String, String>,
+    name: &str,
+    sec: Option<&UciSection>,
+    ubus_st: Option<&super::ubus::UbusIfaceStatus>,
+) {
+    let proto = sec
+        .and_then(|s| s.opt("proto"))
+        .or_else(|| ubus_st.filter(|u| !u.proto.is_empty()).map(|u| u.proto.as_str()))
+        .unwrap_or("none");
+    let cfg_dev = sec
+        .and_then(|s| s.opt("device").or_else(|| s.opt("ifname")))
+        .or_else(|| ubus_st.filter(|u| !u.device.is_empty()).map(|u| u.device.as_str()))
+        .or_else(|| ubus_st.filter(|u| !u.l3_device.is_empty()).map(|u| u.l3_device.as_str()))
+        .unwrap_or(name);
+    let live_dev = if let Some(u) = ubus_st.filter(|u| !u.l3_device.is_empty()) {
+        u.l3_device.clone()
+    } else if proto == "pppoe" {
+        let ppp_name = format!("pppoe-{name}");
+        if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{ppp_name}")).exists() {
+            ppp_name
+        } else {
+            cfg_dev.to_string()
+        }
+    } else if cfg_dev == "@wan" {
+        if resolve_in_sysroot(sysroot, "/sys/class/net/pppoe-wan").exists() {
+            "pppoe-wan".to_string()
+        } else {
+            cfg_dev.to_string()
+        }
+    } else if let Some(u) = ubus_st.filter(|u| !u.device.is_empty()) {
+        u.device.clone()
+    } else {
+        cfg_dev.to_string()
+    };
+
+    let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{live_dev}"));
+    let mut operstate =
+        read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
+    let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
+    let mtu = sec
+        .and_then(|s| s.opt("mtu").and_then(|v| v.parse::<u64>().ok()))
+        .or_else(|| read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok()));
+    let mac = read_sys_str(&net_dir.join("address"))
+        .or_else(|| {
+            read_sys_str(&resolve_in_sysroot(
+                sysroot,
+                &format!("/sys/class/net/{cfg_dev}/address"),
+            ))
+        })
+        .unwrap_or_default();
+    let cfg_macaddr = sec.and_then(|s| s.opt("macaddr")).unwrap_or("");
+    let rx_bytes =
+        read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
+    let tx_bytes =
+        read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
+    let rx_packets = read_sys_str(&net_dir.join("statistics/rx_packets"))
+        .and_then(|v| v.parse::<u64>().ok());
+    let tx_packets = read_sys_str(&net_dir.join("statistics/tx_packets"))
+        .and_then(|v| v.parse::<u64>().ok());
+
+    let live_addr = live_addrs.get(&live_dev);
+    let is_static = proto == "static";
+    let cfg_ip = sec
+        .and_then(|s| s.opt("ipaddr"))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let ubus_ip = ubus_st
+        .and_then(|u| u.ipv4_addresses.first())
+        .map(|a| a.split('/').next().unwrap_or(a).to_string());
+    let ipaddr = if is_static {
+        cfg_ip.or(ubus_ip)
+    } else {
+        ubus_ip
+            .or_else(|| live_addr.map(|a| a.ipv4.clone()))
+            .or(cfg_ip)
+    }
+    .or_else(|| live_addr.map(|a| a.ipv4.clone()))
+    .unwrap_or_default();
+    let ipv6addr = ubus_st
+        .and_then(|u| u.ipv6_addresses.first().cloned())
+        .or_else(|| {
+            sec.and_then(|s| s.opt("ip6addr"))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| live_addr.map(|a| a.ipv6.clone()))
+        .unwrap_or_default();
+    let ipv6_prefixes: Vec<String> = ubus_st.map(|u| u.ipv6_pd.clone()).unwrap_or_default();
+    let ipv6_pd = ipv6_prefixes.join(", ");
+    let cfg_gw = sec
+        .and_then(|s| s.opt("gateway"))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let ubus_gw = ubus_st
+        .filter(|u| !u.gateway.is_empty())
+        .map(|u| u.gateway.clone());
+    let gateway = if is_static {
+        cfg_gw.or(ubus_gw)
+    } else {
+        ubus_gw
+            .or_else(|| live_addr.map(|a| a.gateway.clone()))
+            .or(cfg_gw)
+    }
+    .or_else(|| live_addr.map(|a| a.gateway.clone()))
+    .unwrap_or_default();
+
+    let is_up = ubus_st.map(|u| u.up).unwrap_or_else(|| {
+        operstate == "up"
+            || (operstate == "unknown"
+                && (!ipaddr.is_empty() || !ipv6addr.is_empty() || carrier == Some(true)))
+    });
+    if is_up && operstate == "unknown" {
+        operstate = "up".to_string();
+    } else if !is_up && ubus_st.is_some() && operstate == "unknown" {
+        operstate = "down".to_string();
+    }
+
+    let bridge_ports = device_ports_map
+        .get(cfg_dev)
+        .or_else(|| device_ports_map.get(&live_dev))
+        .cloned()
+        .unwrap_or_else(|| {
+            let sec_ports = sec.map(device_section_ports).unwrap_or_default();
+            if !sec_ports.is_empty() {
+                sec_ports
+            } else {
+                read_brif_ports(sysroot, &live_dev)
+            }
+        });
+    let zone = iface_to_zone
+        .get(name)
+        .or_else(|| {
+            sec.is_none()
+                .then(|| name.strip_suffix("_6"))
+                .flatten()
+                .and_then(|parent| iface_to_zone.get(parent))
+        })
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let metric = sec
+        .and_then(|s| s.opt("metric").and_then(|v| v.parse::<u64>().ok()))
+        .or_else(|| ubus_st.and_then(|u| u.metric));
+    let weight = sec.and_then(|s| s.opt("weight").and_then(|v| v.parse::<u64>().ok()));
+    let mut config_dns: Vec<String> = Vec::new();
+    if let Some(s) = sec {
+        if let Some(dl) = s.lists.get("dns") {
+            for item in dl {
+                for tok in item.split_ascii_whitespace() {
+                    if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
+                        config_dns.push(tok.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(dopt) = s.opt("dns") {
+            for tok in dopt.split_ascii_whitespace() {
+                if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
+                    config_dns.push(tok.to_string());
+                }
+            }
+        }
+    }
+    let runtime_dns: Vec<String> = ubus_st.map(|u| u.dns_servers.clone()).unwrap_or_default();
+    let dns_servers: Vec<String> = if !config_dns.is_empty() {
+        config_dns.clone()
+    } else {
+        runtime_dns.clone()
+    };
+    let dns_joined = config_dns.join(" ");
+    let is_dynamic = sec.is_none();
+
+    w.begin_obj();
+    w.kv_str("name", name);
+    w.kv_str("proto", proto);
+    w.kv_str("device", &live_dev);
+    w.kv_str("config_device", cfg_dev);
+    w.kv_str("ipaddr", &ipaddr);
+    w.kv_str("ipv6addr", &ipv6addr);
+    w.kv_str("ipv6_pd", &ipv6_pd);
+    w.key_arr("ipv6_prefixes");
+    for pfx in &ipv6_prefixes {
+        w.val_str(pfx);
+    }
+    w.end_arr();
+    w.kv_str("netmask", sec.and_then(|s| s.opt("netmask")).unwrap_or(""));
+    w.kv_str("gateway", &gateway);
+    w.kv_str("operstate", &operstate);
+    w.kv_bool("up", is_up);
+    w.kv_bool("pending", ubus_st.map(|u| u.pending).unwrap_or(false));
+    w.key_arr("errors");
+    if let Some(u) = ubus_st {
+        for err in &u.errors {
+            w.begin_obj();
+            w.kv_str("subsystem", &err.subsystem);
+            w.kv_str("code", &err.code);
+            w.end_obj();
+        }
+    }
+    w.end_arr();
+    match ubus_st.and_then(|u| u.uptime) {
+        Some(up_s) => w.kv_u64("uptime", up_s),
+        None => w.kv_null("uptime"),
+    }
+    match carrier {
+        Some(c) => w.kv_bool("carrier", c),
+        None => w.kv_null("carrier"),
+    }
+    match mtu {
+        Some(m) => w.kv_u64("mtu", m),
+        None => w.kv_null("mtu"),
+    }
+    w.kv_str("mac", &mac);
+    w.kv_str("macaddr", cfg_macaddr);
+    match rx_bytes {
+        Some(v) => w.kv_u64("rx_bytes", v),
+        None => w.kv_null("rx_bytes"),
+    }
+    match tx_bytes {
+        Some(v) => w.kv_u64("tx_bytes", v),
+        None => w.kv_null("tx_bytes"),
+    }
+    match rx_packets {
+        Some(v) => w.kv_u64("rx_packets", v),
+        None => w.kv_null("rx_packets"),
+    }
+    match tx_packets {
+        Some(v) => w.kv_u64("tx_packets", v),
+        None => w.kv_null("tx_packets"),
+    }
+    w.key_arr("bridge_ports");
+    for p in &bridge_ports {
+        w.val_str(p);
+    }
+    w.end_arr();
+    w.kv_str("zone", zone);
+    match metric {
+        Some(m) => w.kv_u64("metric", m),
+        None => w.kv_null("metric"),
+    }
+    match weight {
+        Some(wt) => w.kv_u64("weight", wt),
+        None => w.kv_null("weight"),
+    }
+    w.kv_bool("auto", sec.is_none_or(|s| s.opt_bool("auto", true)));
+    w.kv_bool("disabled", sec.is_some_and(|s| s.opt_bool("disabled", false)));
+    w.kv_str("dns", &dns_joined);
+    w.key_arr("config_dns");
+    for d in &config_dns {
+        w.val_str(d);
+    }
+    w.end_arr();
+    w.key_arr("runtime_dns");
+    for d in &runtime_dns {
+        w.val_str(d);
+    }
+    w.end_arr();
+    w.key_arr("dns_servers");
+    for d in &dns_servers {
+        w.val_str(d);
+    }
+    w.end_arr();
+    w.kv_str("username", sec.and_then(|s| s.opt("username")).unwrap_or(""));
+    w.kv_bool(
+        "has_password",
+        sec.and_then(|s| s.opt("password"))
+            .map(|p| !p.is_empty())
+            .unwrap_or(false),
+    );
+    w.kv_bool("peerdns", sec.is_none_or(|s| s.opt_bool("peerdns", true)));
+    w.kv_bool("defaultroute", sec.is_none_or(|s| s.opt_bool("defaultroute", true)));
+    w.kv_str("ip6assign", sec.and_then(|s| s.opt("ip6assign")).unwrap_or(""));
+    w.kv_str("reqprefix", sec.and_then(|s| s.opt("reqprefix")).unwrap_or(""));
+    w.kv_str("reqaddress", sec.and_then(|s| s.opt("reqaddress")).unwrap_or(""));
+    w.kv_str("hostname", sec.and_then(|s| s.opt("hostname")).unwrap_or(""));
+    w.kv_str("service", sec.and_then(|s| s.opt("service")).unwrap_or(""));
+    w.kv_str("ipv6", sec.and_then(|s| s.opt("ipv6")).unwrap_or(""));
+    w.kv_str("keepalive", sec.and_then(|s| s.opt("keepalive")).unwrap_or(""));
+    w.kv_str("ac", sec.and_then(|s| s.opt("ac")).unwrap_or(""));
+    w.kv_str("pppd_options", sec.and_then(|s| s.opt("pppd_options")).unwrap_or(""));
+    match sec.and_then(|s| s.opt("mru").and_then(|v| v.parse::<u64>().ok())) {
+        Some(v) => w.kv_u64("mru", v),
+        None => w.kv_null("mru"),
+    }
+    let iface_managed = is_dynamic || is_system_managed_iface(net_doc, sysroot, name, Some(name));
+    let iface_protected = iface_managed || matches!(name, "lan" | "loopback");
+    w.kv_bool("managed", iface_managed);
+    w.kv_bool("protected", iface_protected);
+    w.kv_bool("dynamic", is_dynamic);
+    w.end_obj();
+}
+
+pub(super) fn render_wan_interfaces_get(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    ubus_map: &BTreeMap<String, super::ubus::UbusIfaceStatus>,
+) -> HttpResponse {
     let net_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/network"))
         .unwrap_or_default();
     let uci = parse_uci_str(&net_raw);
@@ -38,7 +345,6 @@ pub fn handle_wan_interfaces_get(
     let globals_sec = uci.iter().find(|s| s.stype == "globals");
 
     let live_addrs = crate::live_hw::fetch_live_iface_addrs(sysroot);
-    let ubus_map = fetch_live_ubus_interfaces(sysroot);
     let (iface_to_zone, all_zones) = parse_firewall_zone_map(sysroot);
 
     let mut device_ports_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -65,270 +371,36 @@ pub fn handle_wan_interfaces_get(
     w.begin_obj();
     write_board_header(&mut w, board);
     w.key_arr("interfaces");
+    let mut seen_ifaces: BTreeSet<String> = BTreeSet::new();
     for sec in &ifaces {
-        let ubus_st = ubus_map.get(&sec.name);
-        let proto = sec
-            .opt("proto")
-            .or_else(|| ubus_st.filter(|u| !u.proto.is_empty()).map(|u| u.proto.as_str()))
-            .unwrap_or("none");
-        let cfg_dev = sec
-            .opt("device")
-            .or_else(|| sec.opt("ifname"))
-            .unwrap_or(&sec.name);
-        let live_dev = if let Some(u) = ubus_st.filter(|u| !u.l3_device.is_empty()) {
-            u.l3_device.clone()
-        } else if proto == "pppoe" {
-            let ppp_name = format!("pppoe-{}", sec.name);
-            if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{ppp_name}")).exists() {
-                ppp_name
-            } else {
-                cfg_dev.to_string()
-            }
-        } else if cfg_dev == "@wan" {
-            if resolve_in_sysroot(sysroot, "/sys/class/net/pppoe-wan").exists() {
-                "pppoe-wan".to_string()
-            } else {
-                cfg_dev.to_string()
-            }
-        } else if let Some(u) = ubus_st.filter(|u| !u.device.is_empty()) {
-            u.device.clone()
-        } else {
-            cfg_dev.to_string()
-        };
-
-        let net_dir = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{live_dev}"));
-        let mut operstate =
-            read_sys_str(&net_dir.join("operstate")).unwrap_or_else(|| "unknown".into());
-        let carrier = read_sys_str(&net_dir.join("carrier")).map(|v| v == "1");
-        let mtu = sec
-            .opt("mtu")
-            .and_then(|v| v.parse::<u64>().ok())
-            .or_else(|| read_sys_str(&net_dir.join("mtu")).and_then(|v| v.parse::<u64>().ok()));
-        let mac = read_sys_str(&net_dir.join("address"))
-            .or_else(|| {
-                read_sys_str(&resolve_in_sysroot(
-                    sysroot,
-                    &format!("/sys/class/net/{cfg_dev}/address"),
-                ))
-            })
-            .unwrap_or_default();
-        let cfg_macaddr = sec.opt("macaddr").unwrap_or("");
-        let rx_bytes =
-            read_sys_str(&net_dir.join("statistics/rx_bytes")).and_then(|v| v.parse::<u64>().ok());
-        let tx_bytes =
-            read_sys_str(&net_dir.join("statistics/tx_bytes")).and_then(|v| v.parse::<u64>().ok());
-        let rx_packets = read_sys_str(&net_dir.join("statistics/rx_packets"))
-            .and_then(|v| v.parse::<u64>().ok());
-        let tx_packets = read_sys_str(&net_dir.join("statistics/tx_packets"))
-            .and_then(|v| v.parse::<u64>().ok());
-
-        let live_addr = live_addrs.get(&live_dev);
-        let ipaddr = sec
-            .opt("ipaddr")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                ubus_st
-                    .and_then(|u| u.ipv4_addresses.first())
-                    .map(|a| a.split('/').next().unwrap_or(a).to_string())
-            })
-            .or_else(|| live_addr.map(|a| a.ipv4.clone()))
-            .unwrap_or_default();
-        let ipv6addr = ubus_st
-            .and_then(|u| u.ipv6_addresses.first().cloned())
-            .or_else(|| sec.opt("ip6addr").filter(|s| !s.is_empty()).map(|s| s.to_string()))
-            .or_else(|| live_addr.map(|a| a.ipv6.clone()))
-            .unwrap_or_default();
-        let ipv6_prefixes: Vec<String> = ubus_st
-            .map(|u| u.ipv6_pd.clone())
-            .unwrap_or_default();
-        let ipv6_pd = ipv6_prefixes.join(", ");
-        let gateway = sec
-            .opt("gateway")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                ubus_st
-                    .filter(|u| !u.gateway.is_empty())
-                    .map(|u| u.gateway.clone())
-            })
-            .or_else(|| live_addr.map(|a| a.gateway.clone()))
-            .unwrap_or_default();
-
-        let is_up = ubus_st
-            .map(|u| u.up)
-            .unwrap_or_else(|| {
-                operstate == "up"
-                    || (operstate == "unknown"
-                        && (!ipaddr.is_empty() || !ipv6addr.is_empty() || carrier == Some(true)))
-            });
-        if is_up && operstate == "unknown" {
-            operstate = "up".to_string();
-        } else if !is_up && ubus_st.is_some() && operstate == "unknown" {
-            operstate = "down".to_string();
-        }
-
-        let bridge_ports = device_ports_map
-            .get(cfg_dev)
-            .or_else(|| device_ports_map.get(&live_dev))
-            .cloned()
-            .unwrap_or_else(|| {
-                let sec_ports = device_section_ports(sec);
-                if !sec_ports.is_empty() {
-                    sec_ports
-                } else {
-                    read_brif_ports(sysroot, &live_dev)
-                }
-            });
-        let zone = iface_to_zone
-            .get(&sec.name)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        let metric = sec
-            .opt("metric")
-            .and_then(|v| v.parse::<u64>().ok())
-            .or_else(|| ubus_st.and_then(|u| u.metric));
-        let weight = sec.opt("weight").and_then(|v| v.parse::<u64>().ok());
-        let mut config_dns: Vec<String> = Vec::new();
-        if let Some(dl) = sec.lists.get("dns") {
-            for item in dl {
-                for tok in item.split_ascii_whitespace() {
-                    if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
-                        config_dns.push(tok.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(dopt) = sec.opt("dns") {
-            for tok in dopt.split_ascii_whitespace() {
-                if !tok.is_empty() && !config_dns.iter().any(|d| d == tok) {
-                    config_dns.push(tok.to_string());
-                }
-            }
-        }
-        let runtime_dns: Vec<String> = ubus_st.map(|u| u.dns_servers.clone()).unwrap_or_default();
-        let dns_servers: Vec<String> = if !config_dns.is_empty() {
-            config_dns.clone()
-        } else {
-            runtime_dns.clone()
-        };
-        let dns_joined = config_dns.join(" ");
-
-        w.begin_obj();
-        w.kv_str("name", &sec.name);
-        w.kv_str("proto", proto);
-        w.kv_str("device", &live_dev);
-        w.kv_str("config_device", cfg_dev);
-        w.kv_str("ipaddr", &ipaddr);
-        w.kv_str("ipv6addr", &ipv6addr);
-        w.kv_str("ipv6_pd", &ipv6_pd);
-        w.key_arr("ipv6_prefixes");
-        for pfx in &ipv6_prefixes {
-            w.val_str(pfx);
-        }
-        w.end_arr();
-        w.kv_str("netmask", sec.opt("netmask").unwrap_or(""));
-        w.kv_str("gateway", &gateway);
-        w.kv_str("operstate", &operstate);
-        w.kv_bool("up", is_up);
-        w.kv_bool("pending", ubus_st.map(|u| u.pending).unwrap_or(false));
-        w.key_arr("errors");
-        if let Some(u) = ubus_st {
-            for err in &u.errors {
-                w.begin_obj();
-                w.kv_str("subsystem", &err.subsystem);
-                w.kv_str("code", &err.code);
-                w.end_obj();
-            }
-        }
-        w.end_arr();
-        match ubus_st.and_then(|u| u.uptime) {
-            Some(up_s) => w.kv_u64("uptime", up_s),
-            None => w.kv_null("uptime"),
-        }
-        match carrier {
-            Some(c) => w.kv_bool("carrier", c),
-            None => w.kv_null("carrier"),
-        }
-        match mtu {
-            Some(m) => w.kv_u64("mtu", m),
-            None => w.kv_null("mtu"),
-        }
-        w.kv_str("mac", &mac);
-        w.kv_str("macaddr", cfg_macaddr);
-        match rx_bytes {
-            Some(v) => w.kv_u64("rx_bytes", v),
-            None => w.kv_null("rx_bytes"),
-        }
-        match tx_bytes {
-            Some(v) => w.kv_u64("tx_bytes", v),
-            None => w.kv_null("tx_bytes"),
-        }
-        match rx_packets {
-            Some(v) => w.kv_u64("rx_packets", v),
-            None => w.kv_null("rx_packets"),
-        }
-        match tx_packets {
-            Some(v) => w.kv_u64("tx_packets", v),
-            None => w.kv_null("tx_packets"),
-        }
-        w.key_arr("bridge_ports");
-        for p in &bridge_ports {
-            w.val_str(p);
-        }
-        w.end_arr();
-        w.kv_str("zone", zone);
-        match metric {
-            Some(m) => w.kv_u64("metric", m),
-            None => w.kv_null("metric"),
-        }
-        match weight {
-            Some(wt) => w.kv_u64("weight", wt),
-            None => w.kv_null("weight"),
-        }
-        w.kv_bool("auto", sec.opt_bool("auto", true));
-        w.kv_bool("disabled", sec.opt_bool("disabled", false));
-        w.kv_str("dns", &dns_joined);
-        w.key_arr("config_dns");
-        for d in &config_dns {
-            w.val_str(d);
-        }
-        w.end_arr();
-        w.key_arr("runtime_dns");
-        for d in &runtime_dns {
-            w.val_str(d);
-        }
-        w.end_arr();
-        w.key_arr("dns_servers");
-        for d in &dns_servers {
-            w.val_str(d);
-        }
-        w.end_arr();
-        w.kv_str("username", sec.opt("username").unwrap_or(""));
-        w.kv_bool(
-            "has_password",
-            sec.opt("password").map(|p| !p.is_empty()).unwrap_or(false),
+        seen_ifaces.insert(sec.name.clone());
+        write_iface_entry(
+            &mut w,
+            sysroot,
+            &net_doc,
+            &device_ports_map,
+            &live_addrs,
+            &iface_to_zone,
+            &sec.name,
+            Some(sec),
+            ubus_map.get(&sec.name),
         );
-        w.kv_bool("peerdns", sec.opt_bool("peerdns", true));
-        w.kv_bool("defaultroute", sec.opt_bool("defaultroute", true));
-        w.kv_str("ip6assign", sec.opt("ip6assign").unwrap_or(""));
-        w.kv_str("reqprefix", sec.opt("reqprefix").unwrap_or(""));
-        w.kv_str("reqaddress", sec.opt("reqaddress").unwrap_or(""));
-        w.kv_str("hostname", sec.opt("hostname").unwrap_or(""));
-        w.kv_str("service", sec.opt("service").unwrap_or(""));
-        w.kv_str("ipv6", sec.opt("ipv6").unwrap_or(""));
-        w.kv_str("keepalive", sec.opt("keepalive").unwrap_or(""));
-        w.kv_str("ac", sec.opt("ac").unwrap_or(""));
-        w.kv_str("pppd_options", sec.opt("pppd_options").unwrap_or(""));
-        match sec.opt("mru").and_then(|v| v.parse::<u64>().ok()) {
-            Some(v) => w.kv_u64("mru", v),
-            None => w.kv_null("mru"),
+    }
+    for (uname, ubus_st) in ubus_map {
+        if seen_ifaces.contains(uname) || uname == "loopback" {
+            continue;
         }
-        let iface_managed = is_system_managed_iface(&net_doc, sysroot, &sec.name, Some(&sec.name));
-        let iface_protected = iface_managed || matches!(sec.name.as_str(), "lan" | "loopback");
-        w.kv_bool("managed", iface_managed);
-        w.kv_bool("protected", iface_protected);
-        w.end_obj();
+        write_iface_entry(
+            &mut w,
+            sysroot,
+            &net_doc,
+            &device_ports_map,
+            &live_addrs,
+            &iface_to_zone,
+            uname,
+            None,
+            Some(ubus_st),
+        );
     }
     w.end_arr();
 
@@ -413,7 +485,7 @@ pub fn handle_wan_interfaces_get(
         "packet_steering",
         globals_sec
             .and_then(|g| g.opt("packet_steering"))
-            .unwrap_or("1"),
+            .unwrap_or("0"),
     );
     w.kv_str(
         "steering_flows",
@@ -480,6 +552,15 @@ pub fn handle_wan_interfaces_get(
 }
 
 pub fn handle_wan_ipv6(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    let ubus_map = fetch_live_ubus_interfaces(sysroot);
+    render_wan_ipv6(sysroot, board, &ubus_map)
+}
+
+pub(super) fn render_wan_ipv6(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    ubus_map: &BTreeMap<String, super::ubus::UbusIfaceStatus>,
+) -> HttpResponse {
     let net_raw = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/network"))
         .unwrap_or_default();
     let net_uci = parse_uci_str(&net_raw);
@@ -499,29 +580,82 @@ pub fn handle_wan_ipv6(sysroot: Option<&Path>, board: &BoardCapabilities) -> Htt
         .find(|s| s.stype == "dhcp" && s.name == "lan");
     let receipt = build_read_receipt(
         board,
-        !net_uci.is_empty(),
+        !net_uci.is_empty() || !ubus_map.is_empty(),
         HwProgrammed::NotApplicable,
         "IPv6 prefix delegation & RA/DHCPv6 configuration",
     );
 
-    let mut w = JsonWriter::with_capacity(1024);
+    let mut w = JsonWriter::with_capacity(1536);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str("ra_mode", lan_dhcp.and_then(|s| s.opt("ra")).unwrap_or("server"));
+    w.kv_str("ra_mode", lan_dhcp.and_then(|s| s.opt("ra")).unwrap_or("disabled"));
     w.kv_str(
         "dhcpv6_mode",
-        lan_dhcp.and_then(|s| s.opt("dhcpv6")).unwrap_or("server"),
+        lan_dhcp.and_then(|s| s.opt("dhcpv6")).unwrap_or("disabled"),
     );
     w.kv_str("ndp_mode", lan_dhcp.and_then(|s| s.opt("ndp")).unwrap_or("disabled"));
     w.key_arr("interfaces");
+    let mut seen_v6: BTreeSet<String> = BTreeSet::new();
     for sec in &v6_ifaces {
+        seen_v6.insert(sec.name.clone());
         let iface_managed = is_system_managed_iface(&net_doc, sysroot, &sec.name, Some(&sec.name));
+        let ubus_st = ubus_map.get(&sec.name);
+        let ipv6addr = ubus_st
+            .and_then(|u| u.ipv6_addresses.first().map(String::as_str))
+            .unwrap_or("");
+        let prefixes: &[String] = ubus_st.map(|u| u.ipv6_pd.as_slice()).unwrap_or(&[]);
         w.begin_obj();
         w.kv_str("name", &sec.name);
         w.kv_str("proto", sec.opt("proto").unwrap_or("dhcpv6"));
         w.kv_str("reqprefix", sec.opt("reqprefix").unwrap_or("auto"));
         w.kv_str("ip6assign", sec.opt("ip6assign").unwrap_or("60"));
         w.kv_bool("managed", iface_managed);
+        w.kv_bool("dynamic", false);
+        w.kv_str("ipv6addr", ipv6addr);
+        w.kv_str("ipv6_pd", &prefixes.join(", "));
+        w.key_arr("ipv6_prefixes");
+        for pfx in prefixes {
+            w.val_str(pfx);
+        }
+        w.end_arr();
+        w.end_obj();
+    }
+    for (uname, ubus_st) in ubus_map {
+        if seen_v6.contains(uname) || uname == "loopback" {
+            continue;
+        }
+        let is_v6 = ubus_st.proto == "dhcpv6"
+            || !ubus_st.ipv6_addresses.is_empty()
+            || !ubus_st.ipv6_pd.is_empty()
+            || uname.ends_with("_6")
+            || uname.contains('6');
+        if !is_v6 {
+            continue;
+        }
+        let proto = if !ubus_st.proto.is_empty() {
+            ubus_st.proto.as_str()
+        } else {
+            "dhcpv6"
+        };
+        let ipv6addr = ubus_st
+            .ipv6_addresses
+            .first()
+            .map(String::as_str)
+            .unwrap_or("");
+        w.begin_obj();
+        w.kv_str("name", uname);
+        w.kv_str("proto", proto);
+        w.kv_str("reqprefix", "auto");
+        w.kv_str("ip6assign", "");
+        w.kv_bool("managed", true);
+        w.kv_bool("dynamic", true);
+        w.kv_str("ipv6addr", ipv6addr);
+        w.kv_str("ipv6_pd", &ubus_st.ipv6_pd.join(", "));
+        w.key_arr("ipv6_prefixes");
+        for pfx in &ubus_st.ipv6_pd {
+            w.val_str(pfx);
+        }
+        w.end_arr();
         w.end_obj();
     }
     w.end_arr();

@@ -699,7 +699,7 @@ test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, dis
     assert.equal(mwModeGet, mwGetsBefore + 1, 'multiwan reloads on ferro:tx-reverted');
     await dom.findAll(mwView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('切换为桥接模式'))[0].click();
     const portVals = dom.findAll(mwStore.getState().modal.content, (n) => n.tagName === 'OPTION').map((o) => o.attrs?.value ?? o.value);
-    assert.deepEqual(portVals, ['lan2', 'lan3']);
+    assert.deepEqual(portVals, ['lan1', 'lan2', 'lan3', 'lan4']);
     await dom.findAll(mwStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认切换为桥接'))[0].click();
     assert.equal(mwStore.getState().txStatus?.tx_id, 'net-mw-1');
     assert.equal(mwStore.getState().txStatus?.tx_kind, 'net_tx');

@@ -293,7 +293,7 @@ pub(crate) fn resolve_and_validate_radio_channel(
         if is_2g {
             return Ok("6".to_string());
         }
-        if is_160 {
+        if is_160 || matches!(cc.as_str(), "JP" | "DE" | "GB" | "FR" | "EU") {
             return Ok("36".to_string());
         }
         return Ok("149".to_string());
@@ -322,6 +322,16 @@ pub(crate) fn resolve_and_validate_radio_channel(
         ];
         if !VALID_5G.contains(&ch) {
             return Err(format!("5G 频段不支持信道 {ch}"));
+        }
+        if cc == "CN" && (100..=144).contains(&ch) {
+            return Err(format!(
+                "当前国家码 CN 不支持 5G 信道 {ch}，请改用 36–64 或 149–165 信道"
+            ));
+        }
+        if cc == "JP" && ch >= 149 {
+            return Err(format!(
+                "当前国家码 JP 不支持 5G 信道 {ch}，请改用 36–144 信道"
+            ));
         }
         if ch == 165 && !is_20 && !ht_up.is_empty() {
             return Err(
@@ -846,8 +856,8 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
         validate_mlo_unified_constraints(body, &patches, Some(&w_uci))
             .map_err(|e| (400, "VALIDATION_ERROR", e))?;
     }
-    let target_ifaces: Vec<(String, bool)> = if has_unified_cred {
-        let mlo_targets: Vec<(String, bool)> = w_uci
+    let target_ifaces: Vec<(String, bool, bool)> = if has_unified_cred {
+        let mlo_targets: Vec<(String, bool, bool)> = w_uci
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -855,7 +865,15 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
                     && s.opt("mode").unwrap_or("ap") == "ap"
                     && is_managed_mlo_iface(s)
             })
-            .map(|(i, s)| (canonical_uci_ref(&w_uci, i), s.opt("key").is_some_and(|k| !k.is_empty())))
+            .map(|(i, s)| {
+                let is_mld =
+                    is_managed_mlo_iface(s) || s.opt("mld").is_some_and(|m| !m.is_empty());
+                (
+                    canonical_uci_ref(&w_uci, i),
+                    s.opt("key").is_some_and(|k| !k.is_empty()),
+                    is_mld,
+                )
+            })
             .collect();
         if mlo_targets.is_empty() {
             return Err((
@@ -865,7 +883,7 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
             ));
         }
         if unified_enc.is_some()
-            && mlo_targets.iter().any(|(_, has_key)| !has_key)
+            && mlo_targets.iter().any(|(_, has_key, _)| !has_key)
             && unified_key.as_deref().is_none_or(str::is_empty)
         {
             return Err((400, "VALIDATION_ERROR", "启用加密时必须填写至少 8 位 Wi-Fi 密码".to_string()));
@@ -899,13 +917,21 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
     }
 
     if has_unified_cred {
-        for (uref, _) in &target_ifaces {
+        for (uref, _, is_mld) in &target_ifaces {
             if let Some(ref enc) = unified_enc {
                 if matches!(enc.as_str(), "sae" | "sae-compat") {
                     uci_set(&format!("wireless.{uref}.encryption"), enc)?;
                     uci_set(&format!("wireless.{uref}.ieee80211w"), if enc == "sae-compat" { "0" } else { "2" })?;
-                    uci_set(&format!("wireless.{uref}.gcmp256"), "1")?;
-                    uci_set(&format!("wireless.{uref}.sae_ext_key"), "1")?;
+                    if enc == "sae-compat" || *is_mld {
+                        uci_set(&format!("wireless.{uref}.gcmp256"), "1")?;
+                        uci_set(&format!("wireless.{uref}.sae_ext_key"), "1")?;
+                    } else {
+                        let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.gcmp256")]);
+                        let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.sae_ext_key")]);
+                    }
+                } else {
+                    let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.gcmp256")]);
+                    let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.sae_ext_key")]);
                 }
             }
             if let Some(ref s) = unified_ssid {

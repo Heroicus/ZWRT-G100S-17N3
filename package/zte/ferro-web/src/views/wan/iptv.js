@@ -5,7 +5,7 @@ import {
   h, renderAlert, renderBadge, renderButton, renderCard, renderField, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import {
-  WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, mkIn, mkSecret, normMac, parseList, renderErrorBox, validUnicastMac,
+  IPV4_RE, WAN_WRITE_TIMEOUT_MS, clearEl, mkHead, mkIn, mkSecret, normMac, parseList, renderErrorBox, validUnicastMac,
 } from './common.js';
 
 const PRESETS = [
@@ -20,8 +20,40 @@ const MODES = [
   ['ipoe_wan_only', '仅 WAN 侧接入（配合组播代理）'],
 ];
 
+const AUTH_TYPES = [
+  ['none', '免认证 IPoE（自动 DHCP）'],
+  ['ascii', 'IPoE Option 60 文本认证（Vendor ID）'],
+  ['hex', 'IPoE Option 60 十六进制（Hex）'],
+  ['auth', 'IPoE 账号密码认证（动态 Option 60）'],
+  ['pppoe', 'PPPoE 专网拨号'],
+  ['static_unauth', '静态 IP 免认证'],
+];
+
+const AUTH_ALGOS = [
+  ['plain', '明文模板'],
+  ['md5_pass', 'MD5(密码)'],
+  ['md5_user_pass', 'MD5(账号+密码)'],
+  ['tlv_plain', '电信 TLV 明文'],
+  ['tlv_md5', '电信 TLV+MD5'],
+];
+
+const PPPOE_MCAST_MODES = [
+  ['pppoe', 'PPPoE 隧道'],
+  ['vlan', '独立组播 VLAN'],
+];
+
 const DSA_RESERVED = new Set([59, 60, 61, 62]);
 const DEF_PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5'];
+const DEF_VENDOR = 'CTCIPTV';
+const DEF_TPL = '{vendor}|{user}|{pass}';
+
+const prioStr = (v) => (v === null || v === undefined ? '' : String(v).trim());
+const parseSendopts = (raw) => String(raw || '').split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+const normalizeHex = (raw) => String(raw || '')
+  .trim()
+  .replace(/^(?:0x3c|3c|60)\s*:/i, '')
+  .replace(/^0x/i, '')
+  .replace(/[\s:.\-_]+/g, '');
 
 function genLaaMac() {
   const b = new Uint8Array(6);
@@ -48,9 +80,34 @@ export async function renderIptvTab(ctx) {
 
     const rawP = String(iptv.preset || iptv.mode || 'ipoe_bridge');
     const initMode = MODES.some(([k]) => k === rawP) ? rawP : 'ipoe_route';
-    const initPppoe = Boolean(iptv.pppoe_enabled) || rawP === 'pppoe_auth' || iptv.auth_type === 'pppoe';
-    const avail = (Array.isArray(iptv.available_ports) && iptv.available_ports.length
-      ? iptv.available_ports : (Array.isArray(wm?.available_ports) && wm.available_ports.length ? wm.available_ports : DEF_PORTS))
+    const initBridgeIpoe = Boolean(iptv.bridge_router_ipoe);
+    const rawAuth = String(iptv.auth_type || '').trim();
+    const initAuthType = AUTH_TYPES.some(([k]) => k === rawAuth)
+      ? rawAuth
+      : ((Boolean(iptv.pppoe_enabled) || rawP === 'pppoe_auth') ? 'pppoe' : 'none');
+    const rawAlgo = String(iptv.auth_algo || '').trim();
+    const initAlgo = AUTH_ALGOS.some(([k]) => k === rawAlgo) ? rawAlgo : 'plain';
+    const initPppoeMcast = iptv.pppoe_mcast_mode === 'vlan' ? 'vlan' : 'pppoe';
+    const initSendopts = Array.isArray(iptv.sendopts) ? iptv.sendopts.join('\n') : String(iptv.sendopts || '');
+    const initVlanPrio = prioStr(iptv.vlan_prio);
+    const initMcastPrio = prioStr(iptv.mcast_prio);
+    const advConfigured = Boolean(
+      String(iptv.hostname || '').trim() ||
+      String(iptv.clientid || '').trim() ||
+      iptv.clientid_clone_mac ||
+      String(iptv.reqopts || '').trim() ||
+      iptv.strict_reqopts ||
+      initSendopts.trim() ||
+      iptv.sync_opt121_main ||
+      initVlanPrio !== '' ||
+      initMcastPrio !== ''
+    );
+    const routerDialActive = Boolean(iptv.enabled) && (initMode !== 'ipoe_bridge' || initBridgeIpoe);
+
+    const rawAvail = (Array.isArray(iptv.available_lan_ports) && iptv.available_lan_ports.length)
+      ? iptv.available_lan_ports
+      : (Array.isArray(iptv.available_ports) && iptv.available_ports.length ? iptv.available_ports : null);
+    const avail = (rawAvail || (Array.isArray(wm?.available_ports) && wm.available_ports.length ? wm.available_ports : DEF_PORTS))
       .map((p) => String(p).toLowerCase());
     const brPort = wm?.mode === 'bridge' ? String(wm.bridge_port || '').toLowerCase() : '';
     const selPorts = new Set(parseList(iptv.lan_ports ?? iptv.bound_ports).map((p) => p.toLowerCase()).filter((p) => avail.includes(p)));
@@ -63,18 +120,121 @@ export async function renderIptvTab(ctx) {
     const msdChk = h('input', { type: 'checkbox', checked: Boolean(iptv.msd_enabled), disabled: dis });
     const omcChk = h('input', { type: 'checkbox', checked: Boolean(iptv.omcproxy_enabled), disabled: dis });
 
-    const pppoeChk = h('input', { type: 'checkbox', checked: initPppoe, disabled: dis });
-    const pppoeUser = mkIn(iptv.pppoe_username || iptv.pppoe_user || '', 'IPTV 专网账号', dis);
+    // Bridge simultaneous router dial switch
+    const bridgeIpoeChk = h('input', { type: 'checkbox', checked: initBridgeIpoe, disabled: dis });
+    const bridgeIpoeRow = renderSwitchRow(
+      '桥接同时由路由器拨号 (IPoE / PPPoE)',
+      '开启后光猫除桥接机顶盒外，同时建立专网拨号供单播/组播代理取流',
+      bridgeIpoeChk
+    );
+
+    // Dialing & authentication controls
+    const authSel = renderSelect(AUTH_TYPES, initAuthType, { disabled: dis });
+    const vendorIdIn = mkIn(iptv.vendorid || '', '如 CTCIPTV 或抓包文本', dis);
+    const opt60HexIn = mkIn(iptv.opt60_hex || '', '如 0x3c:435443... 或偶数位十六进制', dis);
+
+    const authUserIn = mkIn(iptv.auth_user || '', 'IPoE 认证账号', dis);
+    const authPass = mkSecret(Boolean(iptv.has_auth_pass), 'IPoE 认证密码', dis);
+    const authAlgoSel = renderSelect(AUTH_ALGOS, initAlgo, { disabled: dis });
+    const authVendorIn = mkIn(iptv.auth_vendor || DEF_VENDOR, DEF_VENDOR, dis);
+    const authTplIn = mkIn(iptv.auth_template || DEF_TPL, DEF_TPL, dis);
+
+    const pppoeUserIn = mkIn(iptv.pppoe_username || iptv.pppoe_user || '', 'IPTV PPPoE 账号', dis);
     const pppoePass = mkSecret(Boolean(iptv.has_pppoe_password), 'IPTV 专网密码', dis);
+    const pppoeSvcIn = mkIn(iptv.pppoe_service || '', '留空自动匹配', dis);
+    const pppoeMtuIn = mkIn(iptv.pppoe_mtu ?? '', '留空默认（576–1500）', dis, { type: 'number', min: 576, max: 1500 });
+    const pppoeMcastSel = renderSelect(PPPOE_MCAST_MODES, initPppoeMcast, { disabled: dis });
+
+    const staticIpIn = mkIn(iptv.static_ipaddr || '', '如 10.20.30.40', dis);
+    const staticMaskIn = mkIn(iptv.static_netmask || '', '如 255.255.255.0', dis);
+    const staticGwIn = mkIn(iptv.static_gateway || '', '可选，如 10.20.30.1', dis);
+
     const laaIn = mkIn(iptv.laa_mac || iptv.macaddr || '', iptv.suggested_laa_mac ? `默认 ${iptv.suggested_laa_mac}` : '留空自动派生', dis, { style: { flex: '1', minWidth: '0' } });
-    const pppoeBox = h('div', { class: 'form-grid' },
-      renderField('IPTV 专网账号', pppoeUser),
-      renderField('IPTV 专网密码', pppoePass.node),
-      renderField('专用防冲突 MAC', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, laaIn,
-        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); }, { disabled: dis, style: { height: '38px' } })), '避免与宽带主线冲突'));
-    const syncPppoe = () => { pppoeBox.style.display = pppoeChk.checked ? '' : 'none'; };
-    pppoeChk.addEventListener('change', syncPppoe);
-    syncPppoe();
+
+    // Conditional panels per auth_type
+    const boxNone = h('div', { class: 'hint' }, '自动通过 DHCP 获取专网 IP，不额外发送 Option 60。');
+    const boxAscii = h('div', { class: 'form-grid' },
+      renderField('Vendor ID (Option 60)', vendorIdIn, '按抓包填写明文 Vendor ID'));
+    const boxHex = h('div', { class: 'form-grid' },
+      renderField('Option 60 十六进制', opt60HexIn, '支持 0x3c:/3c:/60:/0x 前缀与冒号或空格分隔'));
+    const boxAuth = h('div', { class: 'stack', style: { gap: '12px' } },
+      h('div', { class: 'form-grid', style: { alignItems: 'start' } },
+        renderField('IPoE 认证账号', authUserIn),
+        renderField('IPoE 认证密码', authPass.node)),
+      h('div', { class: 'form-grid' },
+        renderField('认证算法', authAlgoSel),
+        renderField('厂商标识', authVendorIn, `默认 ${DEF_VENDOR}`),
+        renderField('Option 60 模板', authTplIn, `默认 ${DEF_TPL}`)));
+    const boxPppoe = h('div', { class: 'stack', style: { gap: '12px' } },
+      h('div', { class: 'form-grid', style: { alignItems: 'start' } },
+        renderField('IPTV PPPoE 账号', pppoeUserIn),
+        renderField('IPTV PPPoE 密码', pppoePass.node)),
+      h('div', { class: 'form-grid' },
+        renderField('服务名 (可选)', pppoeSvcIn),
+        renderField('MTU (可选)', pppoeMtuIn, '576–1500'),
+        renderField('组播承载模式', pppoeMcastSel)));
+    const boxStatic = h('div', { class: 'form-grid' },
+      renderField('静态 IPv4 地址', staticIpIn),
+      renderField('子网掩码', staticMaskIn),
+      renderField('专网网关 (可选)', staticGwIn));
+
+    const dialProtoLabel = initAuthType === 'pppoe' || String(iptv.ipoe_proto || '').toLowerCase() === 'pppoe' ? 'PPPoE' : 'IPoE';
+    const mkDialBadge = () => {
+      if (!routerDialActive) return null;
+      const b = iptv.ipoe_up
+        ? renderBadge('ok', `${dialProtoLabel} 已获取${iptv.ipoe_ip ? ` ${iptv.ipoe_ip}` : ''}`)
+        : renderBadge('warn', '拨号等待中');
+      if (iptv.ipoe_gw || iptv.ipoe_dev) {
+        b.title = [iptv.ipoe_gw && `网关 ${iptv.ipoe_gw}`, iptv.ipoe_dev && `设备 ${iptv.ipoe_dev}`].filter(Boolean).join(' · ');
+      }
+      return b;
+    };
+
+    const dialSection = h('div', { class: 'stack soft-panel', style: { gap: '12px' } },
+      h('div', { class: 'spread', style: { gap: '8px' } },
+        h('strong', { style: { fontSize: '13.5px' } }, 'IPTV 拨号与认证方式'),
+        mkDialBadge()),
+      renderField('认证方式', authSel),
+      boxNone, boxAscii, boxHex, boxAuth, boxPppoe, boxStatic,
+      renderField('克隆机顶盒 MAC / 专用 MAC', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, laaIn,
+        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); }, { disabled: dis, style: { height: '38px' } })), 'IPoE BRAS 常绑定机顶盒 MAC，留空自动派生或避免主线冲突'));
+
+    // Advanced DHCP / VLAN options
+    const hostnameIn = mkIn(iptv.hostname || '', '留空不发送', dis);
+    const clientidIn = mkIn(iptv.clientid || '', '如 01aabbccddeeff', dis);
+    const clientidCloneChk = h('input', { type: 'checkbox', checked: Boolean(iptv.clientid_clone_mac), disabled: dis });
+    const reqoptsIn = mkIn(iptv.reqopts || '', '如 1 3 6 15 28 33 121', dis);
+    const strictReqoptsChk = h('input', { type: 'checkbox', checked: Boolean(iptv.strict_reqopts), disabled: dis });
+    const sendoptsIn = h('textarea', {
+      class: 'textarea mono', rows: 2, disabled: dis,
+      placeholder: '每行或逗号分隔，如 0x37:0103060f',
+    });
+    sendoptsIn.value = initSendopts;
+    const syncOpt121Chk = h('input', { type: 'checkbox', checked: Boolean(iptv.sync_opt121_main), disabled: dis });
+    const vlanPrioIn = mkIn(initVlanPrio, '留空不设（0–7）', dis, { type: 'number', min: 0, max: 7 });
+    const mcastPrioIn = mkIn(initMcastPrio, '留空不设（0–7）', dis, { type: 'number', min: 0, max: 7 });
+    const advBadge = renderBadge(advConfigured ? 'info' : 'muted', advConfigured ? '已自定义' : '默认');
+
+    const syncClientid = () => { clientidIn.disabled = dis || clientidCloneChk.checked; };
+    clientidCloneChk.addEventListener('change', syncClientid);
+    syncClientid();
+
+    const syncDialUi = () => {
+      const isBridge = modeSel.value === 'ipoe_bridge';
+      bridgeIpoeRow.style.display = isBridge ? '' : 'none';
+      const showDial = !isBridge || bridgeIpoeChk.checked;
+      dialSection.style.display = showDial ? '' : 'none';
+      const t = authSel.value;
+      boxNone.style.display = t === 'none' ? '' : 'none';
+      boxAscii.style.display = t === 'ascii' ? '' : 'none';
+      boxHex.style.display = t === 'hex' ? '' : 'none';
+      boxAuth.style.display = t === 'auth' ? '' : 'none';
+      boxPppoe.style.display = t === 'pppoe' ? '' : 'none';
+      boxStatic.style.display = t === 'static_unauth' ? '' : 'none';
+    };
+    bridgeIpoeChk.addEventListener('change', syncDialUi);
+    authSel.addEventListener('change', syncDialUi);
+    syncDialUi();
 
     const portHost = h('div', { class: 'stack', style: { gap: '8px' } });
     const portGrid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(112px, 1fr))', gap: '8px' } });
@@ -127,7 +287,7 @@ export async function renderIptvTab(ctx) {
             if (c && avail.filter((p) => p !== brPort).length > 1) selPorts.add(c);
           }
           presetHint.textContent = `已填充「${sp.label}」（${sp.desc}），核对后请保存`;
-          drawPorts(); syncPills();
+          drawPorts(); syncPills(); syncDialUi();
         },
       }, sp.label);
       return { sp, btn };
@@ -136,19 +296,35 @@ export async function renderIptvTab(ctx) {
       const v = Number(vidIn.value), mv = Number(mvidIn.value || 0), m = modeSel.value;
       for (const { sp, btn } of pills) btn.className = `scenario-pill${m === sp.preset && v === sp.vlan_id && mv === sp.mcast_vlan ? ' active' : ''}`;
     };
-    modeSel.addEventListener('change', () => { drawPorts(); syncPills(); });
+    modeSel.addEventListener('change', () => { drawPorts(); syncPills(); syncDialUi(); });
     vidIn.addEventListener('input', syncPills);
     mvidIn.addEventListener('input', syncPills);
     drawPorts(); syncPills();
 
     const errHost = h('div', null);
     const saveBtn = h('button', { type: 'submit', class: 'btn btn-sm btn-primary', disabled: dis }, '保存并应用');
+    const renewBtn = routerDialActive ? renderButton('重新拨号', 'btn-sm', async () => {
+      clearEl(errHost);
+      renewBtn.disabled = true;
+      renewBtn.textContent = '重拨中…';
+      try {
+        const res = await ctx.api.post('/api/wan/iptv', { action: 'renew' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        if (res?.ok === false) throw new Error(res.message || res.error || '重新拨号失败');
+        ctx.store.toast(res?.message || '已触发 IPTV 重新拨号', 'ok');
+        await paint();
+      } catch (err) {
+        errHost.appendChild(renderErrorBox('重新拨号失败', err));
+        renewBtn.disabled = dis;
+        renewBtn.textContent = '重新拨号';
+      }
+    }, { disabled: dis }) : null;
 
     const form = h('form', {
       class: 'stack', style: { gap: '16px' },
       onSubmit: async (ev) => {
         ev.preventDefault(); clearEl(errHost);
         const enabled = Boolean(enChk.checked), mode = modeSel.value;
+        const authType = authSel.value;
         const vid = Number(vidIn.value), mvid = mvidIn.value.trim() === '' ? 0 : Number(mvidIn.value);
         const fail = (t, m) => errHost.appendChild(renderAlert('warn', t, m));
         if (!Number.isInteger(vid) || vid < 1 || vid > 4094) return fail('业务 VLAN 无效', '须为 1–4094 整数。');
@@ -158,16 +334,80 @@ export async function renderIptvTab(ctx) {
         const bound = (mode === 'ipoe_bridge' || mode === 'ipoe_route') ? [...selPorts].filter((p) => p !== brPort) : [];
         if (enabled && mode === 'ipoe_bridge' && !bound.length) return fail('请选择机顶盒网口', '二层桥接须至少绑定 1 个物理 LAN 口。');
         if (bound.length > 0 && bound.length >= avail.filter((p) => p !== brPort).length) return fail('防锁死拦截', '至少保留 1 个管理 LAN 口。');
-        const pppoeOn = enabled && Boolean(pppoeChk.checked), user = pppoeUser.value.trim();
-        if (pppoeOn && !user) return fail('缺少 IPTV 账号', '启用认证型 IPTV 须填写账号。');
+
+        const vlanPrio = vlanPrioIn.value.trim(), mcastPrio = mcastPrioIn.value.trim();
+        if (vlanPrio && !/^[0-7]$/.test(vlanPrio)) return fail('业务 VLAN PCP 无效', '须为 0–7 整数或留空。');
+        if (mcastPrio && !/^[0-7]$/.test(mcastPrio)) return fail('组播 VLAN PCP 无效', '须为 0–7 整数或留空。');
+
+        const routerDialOn = enabled && (mode !== 'ipoe_bridge' || Boolean(bridgeIpoeChk.checked));
+        const hexClean = normalizeHex(opt60HexIn.value);
+        const authUser = authUserIn.value.trim();
+        const pppoeU = pppoeUserIn.value.trim();
+        const pppoeMtu = pppoeMtuIn.value.trim();
+        const staticIp = staticIpIn.value.trim();
+        const staticMask = staticMaskIn.value.trim();
+        const staticGw = staticGwIn.value.trim();
+
+        if (routerDialOn) {
+          if (authType === 'hex' && (!hexClean || hexClean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hexClean))) {
+            return fail('Option 60 十六进制无效', '请填写非空且长度为偶数的十六进制字符（可带 0x3c: 等前缀）。');
+          }
+          if (authType === 'auth' && !authUser) return fail('缺少 IPoE 认证账号', '启用动态 Option 60 账号密码认证须填写账号。');
+          if (authType === 'pppoe') {
+            if (!pppoeU) return fail('缺少 PPPoE 账号', '启用 IPTV PPPoE 拨号须填写账号。');
+            if (pppoeMtu && (!/^\d+$/.test(pppoeMtu) || Number(pppoeMtu) < 576 || Number(pppoeMtu) > 1500)) {
+              return fail('PPPoE MTU 无效', '须为 576–1500 整数或留空。');
+            }
+          }
+          if (authType === 'static_unauth') {
+            if (!IPV4_RE.test(staticIp) || !IPV4_RE.test(staticMask)) {
+              return fail('静态 IPv4 参数无效', '请填写合法的静态 IPv4 地址与子网掩码。');
+            }
+            if (staticGw && !IPV4_RE.test(staticGw)) return fail('专网网关无效', '须为合法的 IPv4 地址或留空。');
+          }
+        }
         const laa = normMac(laaIn.value);
         if (laa && !validUnicastMac(laa)) return fail('专用 MAC 无效', '须为非零单播 MAC 地址。');
 
         const payload = {
-          enabled, preset: mode, mode, vlan_id: vid, mcast_vlan: mvid, lan_ports: bound,
-          igmp_snooping: Boolean(igmpChk.checked), msd_enabled: Boolean(msdChk.checked), omcproxy_enabled: Boolean(omcChk.checked),
-          pppoe_enabled: pppoeOn, pppoe_username: user, laa_mac: laa,
+          enabled,
+          preset: mode,
+          mode,
+          auth_type: authType,
+          bridge_router_ipoe: mode === 'ipoe_bridge' ? Boolean(bridgeIpoeChk.checked) : false,
+          sync_opt121_main: Boolean(syncOpt121Chk.checked),
+          vlan_id: vid,
+          mcast_vlan: mvid,
+          vlan_prio: vlanPrio,
+          mcast_prio: mcastPrio,
+          lan_ports: bound,
+          igmp_snooping: Boolean(igmpChk.checked),
+          msd_enabled: Boolean(msdChk.checked),
+          omcproxy_enabled: Boolean(omcChk.checked),
+          vendorid: vendorIdIn.value.trim(),
+          opt60_hex: authType === 'hex' && routerDialOn ? hexClean.toLowerCase() : opt60HexIn.value.trim(),
+          auth_algo: authAlgoSel.value,
+          auth_vendor: authVendorIn.value.trim() || DEF_VENDOR,
+          auth_user: authUser,
+          auth_template: authTplIn.value.trim() || DEF_TPL,
+          hostname: hostnameIn.value.trim(),
+          clientid: clientidIn.value.trim(),
+          clientid_clone_mac: Boolean(clientidCloneChk.checked),
+          reqopts: reqoptsIn.value.trim(),
+          strict_reqopts: Boolean(strictReqoptsChk.checked),
+          sendopts: parseSendopts(sendoptsIn.value),
+          static_ipaddr: staticIp,
+          static_netmask: staticMask,
+          static_gateway: staticGw,
+          pppoe_enabled: authType === 'pppoe',
+          pppoe_username: pppoeU,
+          pppoe_service: pppoeSvcIn.value.trim(),
+          pppoe_mtu: pppoeMtu,
+          pppoe_mcast_mode: pppoeMcastSel.value,
+          laa_mac: laa,
         };
+        if (authPass.clearChk.checked) payload.clear_auth_pass = true;
+        else if (authPass.input.value) payload.auth_pass = authPass.input.value;
         if (pppoePass.clearChk.checked) payload.clear_pppoe_password = true;
         else if (pppoePass.input.value) payload.pppoe_password = pppoePass.input.value;
 
@@ -196,20 +436,38 @@ export async function renderIptvTab(ctx) {
           renderField('业务 VLAN', vidIn, '1–4094（避开 59–62）'),
           renderField('独立组播 VLAN', mvidIn, '无独立通道时留空')),
         portHost,
+        bridgeIpoeRow,
+        dialSection,
         h('div', { class: 'grid-3' },
           renderSwitchRow('IGMP 侦听', '仅向订阅终端转发组播', igmpChk),
           renderSwitchRow('组播转单播 (zte_msd)', 'HTTP 单播中继，手机流畅看', msdChk),
           renderSwitchRow('组播代理 (omcproxy)', '跨网段转发上游组播流', omcChk)),
-        h('details', { class: 'details-card', open: initPppoe },
-          h('summary', null, h('span', null, '高级：认证型 IPTV（PPPoE 拨号与专用 MAC）'), renderBadge(initPppoe ? 'info' : 'muted', initPppoe ? '已启用认证' : '免认证 IPoE')),
+        h('details', { class: 'details-card', open: advConfigured },
+          h('summary', null, h('span', null, '高级：DHCP 选项与 VLAN 优先级'), advBadge),
           h('div', { class: 'details-body' },
-            renderSwitchRow('启用认证型 IPTV 拨号', '通过 zte_iptv 专网配置建立独立拨号', pppoeChk),
-            pppoeBox))),
+            h('div', { class: 'form-grid' },
+              renderField('DHCP 主机名 (Option 12)', hostnameIn),
+              renderField('Client ID (Option 61)', clientidIn, '启用自动生成时忽略'),
+              renderField('请求参数 (Option 55)', reqoptsIn, '如 1 3 6 15 28 33 121')),
+            h('div', { class: 'grid-3' },
+              renderSwitchRow('按克隆 MAC 自动生成 Option 61', '动态派生 Client ID', clientidCloneChk),
+              renderSwitchRow('仅请求以上参数', 'defaultreqopts=0，严格按 Option 55', strictReqoptsChk),
+              renderSwitchRow('同步 Option 121 专网路由', '下发专网静态路由到主路由表', syncOpt121Chk)),
+            renderField('附加发送选项 (sendopts)', sendoptsIn, '逗号或换行分隔，如 0x37:0103060f'),
+            h('div', { class: 'form-grid' },
+              renderField('业务 VLAN PCP (0–7)', vlanPrioIn, 'IEEE 802.1p 优先级'),
+              renderField('组播 VLAN PCP (0–7)', mcastPrioIn, 'IEEE 802.1p 优先级'))))),
       h('div', { class: 'spread' },
         h('div', { class: 'row', style: { gap: '8px' } },
+          mkDialBadge(),
+          routerDialActive && Number(iptv.opt121_routes || 0) > 0
+            ? renderBadge('info', `Opt121 路由 ${Number(iptv.opt121_routes)} 条`)
+            : null,
           renderBadge(iptv.msd_enabled ? 'ok' : 'muted', iptv.msd_enabled ? 'zte_msd 运行' : 'zte_msd 未启用'),
           renderBadge(iptv.omcproxy_enabled ? 'ok' : 'muted', iptv.omcproxy_enabled ? 'omcproxy 运行' : 'omcproxy 未启用')),
-        renderButton('刷新', 'btn-sm', paint))));
+        h('div', { class: 'row', style: { gap: '8px' } },
+          renewBtn,
+          renderButton('刷新', 'btn-sm', paint)))));
 
     wrap.appendChild(form);
   }

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use zte_sqm_ctl::parse::parse_mac_str;
@@ -207,6 +208,8 @@ pub(super) struct ConnRow {
     pub(super) state: String,
     pub(super) src: String,
     pub(super) dst: String,
+    pub(super) reply_src: String,
+    pub(super) reply_dst: String,
     pub(super) sport: String,
     pub(super) dport: String,
     pub(super) hw_offload: bool,
@@ -215,30 +218,58 @@ pub(super) struct ConnRow {
     pub(super) bytes: u64,
 }
 
+const MAX_CONNTRACK_SCAN_LINES: usize = 65_536;
+
 pub(super) fn parse_conntrack_rows(sysroot: Option<&Path>, limit: usize) -> (Vec<ConnRow>, bool, bool) {
+    parse_conntrack_rows_filtered(sysroot, limit, None)
+}
+
+pub(super) fn parse_conntrack_rows_filtered(
+    sysroot: Option<&Path>,
+    limit: usize,
+    ip_filter: Option<&str>,
+) -> (Vec<ConnRow>, bool, bool) {
     let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
-    let Ok(raw) = fs::read_to_string(&ct_path) else {
+    let Ok(file) = fs::File::open(&ct_path) else {
         return (Vec::new(), false, false);
     };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
     let mut rows = Vec::new();
     let mut complete = true;
-    for line in raw.lines() {
+    let mut scanned = 0usize;
+    let filter = ip_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            complete = false;
+            break;
+        };
+        if n == 0 {
+            break;
+        }
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        if rows.len() >= limit {
+        if scanned >= MAX_CONNTRACK_SCAN_LINES {
             complete = false;
             break;
         }
+        scanned += 1;
+
         let mut proto = "unknown".to_string();
         let mut state = String::new();
         let mut src = String::new();
         let mut dst = String::new();
+        let mut reply_src = String::new();
+        let mut reply_dst = String::new();
         let mut sport = String::new();
         let mut dport = String::new();
         let mut packets = 0u64;
         let mut bytes = 0u64;
+        let mut in_reply = false;
         let hw_offload = t.contains("[HW_OFFLOAD]");
         let sw_offload = t.contains("[OFFLOAD]") && !hw_offload;
 
@@ -247,26 +278,56 @@ pub(super) fn parse_conntrack_rows(sysroot: Option<&Path>, limit: usize) -> (Vec
             proto = toks[2].to_string();
         }
         for tok in &toks {
-            if src.is_empty() && tok.starts_with("src=") {
-                src = tok[4..].to_string();
-            } else if dst.is_empty() && tok.starts_with("dst=") {
-                dst = tok[4..].to_string();
-            } else if sport.is_empty() && tok.starts_with("sport=") {
-                sport = tok[6..].to_string();
-            } else if dport.is_empty() && tok.starts_with("dport=") {
-                dport = tok[6..].to_string();
-            } else if packets == 0 && tok.starts_with("packets=") {
-                packets = tok[8..].parse().unwrap_or(0);
-            } else if bytes == 0 && tok.starts_with("bytes=") {
-                bytes = tok[6..].parse().unwrap_or(0);
+            if let Some(v) = tok.strip_prefix("src=") {
+                if src.is_empty() {
+                    src = v.to_string();
+                } else if !in_reply {
+                    in_reply = true;
+                    reply_src = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("dst=") {
+                if !in_reply && dst.is_empty() {
+                    dst = v.to_string();
+                } else if in_reply && reply_dst.is_empty() {
+                    reply_dst = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("sport=") {
+                if !in_reply && sport.is_empty() {
+                    sport = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("dport=") {
+                if !in_reply && dport.is_empty() {
+                    dport = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("packets=") {
+                packets = packets.saturating_add(v.parse::<u64>().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("bytes=") {
+                bytes = bytes.saturating_add(v.parse::<u64>().unwrap_or(0));
             } else if state.is_empty()
                 && matches!(
                     *tok,
-                    "ESTABLISHED" | "SYN_SENT" | "SYN_RECV" | "TIME_WAIT" | "CLOSE_WAIT" | "FIN_WAIT"
+                    "ESTABLISHED"
+                        | "SYN_SENT"
+                        | "SYN_SENT2"
+                        | "SYN_RECV"
+                        | "TIME_WAIT"
+                        | "CLOSE_WAIT"
+                        | "FIN_WAIT"
+                        | "LAST_ACK"
+                        | "CLOSE"
                 )
             {
                 state = (*tok).to_string();
             }
+        }
+        if let Some(needle) = filter {
+            if src != needle && dst != needle && reply_src != needle && reply_dst != needle {
+                continue;
+            }
+        }
+        if rows.len() >= limit {
+            complete = false;
+            break;
         }
         if state.is_empty() {
             state = if hw_offload {
@@ -282,6 +343,8 @@ pub(super) fn parse_conntrack_rows(sysroot: Option<&Path>, limit: usize) -> (Vec
             state,
             src,
             dst,
+            reply_src,
+            reply_dst,
             sport,
             dport,
             hw_offload,
@@ -334,5 +397,45 @@ pub(super) mod test_support {
 
     pub(in crate::domains_net) fn resp_body(r: &HttpResponse) -> String {
         String::from_utf8_lossy(&r.body).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conntrack_sums_both_directions_captures_reply_dnat_and_tcp_states() {
+        let dir = test_support::temp_dir("ct_sum");
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 LAST_ACK src=192.168.10.20 dst=203.0.113.5 sport=51000 dport=443 packets=5 bytes=2000 src=10.0.0.8 dst=203.0.113.2 sport=443 dport=51000 packets=20 bytes=80000 [ASSURED] [HW_OFFLOAD]\n\
+             ipv4 2 tcp 6 30 SYN_SENT2 src=192.168.10.21 dst=1.1.1.1 sport=51001 dport=80 packets=1 bytes=60 src=1.1.1.1 dst=192.168.10.21 sport=80 dport=51001 packets=2 bytes=120\n\
+             ipv4 2 tcp 6 10 CLOSE src=192.168.10.22 dst=8.8.8.8 sport=51002 dport=53 packets=3 bytes=300 src=8.8.8.8 dst=192.168.10.22 sport=53 dport=51002 packets=4 bytes=400\n",
+        )
+        .unwrap();
+
+        let (all, complete, present) = parse_conntrack_rows(Some(&dir), 10);
+        assert!(present);
+        assert!(complete);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].state, "LAST_ACK");
+        assert_eq!(all[0].packets, 25);
+        assert_eq!(all[0].bytes, 82_000);
+        assert_eq!(all[0].reply_src, "10.0.0.8");
+        assert_eq!(all[0].reply_dst, "203.0.113.2");
+        assert_eq!(all[1].state, "SYN_SENT2");
+        assert_eq!(all[2].state, "CLOSE");
+
+        let (dnat, _, _) = parse_conntrack_rows_filtered(Some(&dir), 10, Some("10.0.0.8"));
+        assert_eq!(dnat.len(), 1);
+        assert_eq!(dnat[0].src, "192.168.10.20");
+
+        let (trunc, complete_trunc, present_trunc) = parse_conntrack_rows_filtered(Some(&dir), 2, None);
+        assert!(present_trunc);
+        assert!(!complete_trunc);
+        assert_eq!(trunc.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

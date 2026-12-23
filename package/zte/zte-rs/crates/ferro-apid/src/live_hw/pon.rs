@@ -333,6 +333,15 @@ fn parse_after_token_f64(line: &str, key: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn clean_cli_dash(raw: &str) -> String {
+    let t = raw.trim();
+    if t == "-" || t == "--" {
+        String::new()
+    } else {
+        t.to_string()
+    }
+}
+
 pub fn parse_ponctl_output(raw: &str) -> LivePonDetail {
     let mut out = LivePonDetail::default();
     for line in raw.lines() {
@@ -341,19 +350,17 @@ pub fn parse_ponctl_output(raw: &str) -> LivePonDetail {
             if let Some((_, val)) = rest.split_once(':') {
                 let v = val.trim();
                 if let Some((m, st)) = v.split_once("->") {
-                    out.mode = m.trim().to_string();
+                    out.mode = clean_cli_dash(m);
                     let st_clean = st.trim();
                     let label = st_clean
                         .split(" (init=")
                         .next()
                         .unwrap_or(st_clean)
                         .trim();
-                    out.o_state_label = label.to_string();
-                    out.o_state = label
-                        .split_ascii_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    out.o_state_label = clean_cli_dash(label);
+                    out.o_state = clean_cli_dash(
+                        label.split_ascii_whitespace().next().unwrap_or(""),
+                    );
                 }
                 if let Some(tl) = parse_after_token_u64(v, "tx_laser=") {
                     out.tx_laser = Some(tl != 0);
@@ -394,23 +401,21 @@ pub fn parse_ponctl_output(raw: &str) -> LivePonDetail {
             if let Some((_, val)) = rest.split_once(':') {
                 let mut parts = val.split('/');
                 if let Some(p0) = parts.next() {
-                    out.active_sn = p0.trim().to_string();
+                    out.active_sn = clean_cli_dash(p0);
                 }
                 if let Some(p1) = parts.next() {
                     let p1 = p1.trim();
-                    out.active_loid = p1
-                        .split_ascii_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    out.active_loid = clean_cli_dash(
+                        p1.split_ascii_whitespace().next().unwrap_or(""),
+                    );
                     if let Some(idx) = p1.find("auth=") {
                         let a = &p1[idx + 5..];
-                        out.auth_status = a
-                            .trim_end_matches(')')
-                            .split(|c: char| c == ')' || c.is_ascii_whitespace())
-                            .next()
-                            .unwrap_or("")
-                            .to_string();
+                        out.auth_status = clean_cli_dash(
+                            a.trim_end_matches(')')
+                                .split(|c: char| c == ')' || c.is_ascii_whitespace())
+                                .next()
+                                .unwrap_or(""),
+                        );
                     }
                 }
             }
@@ -418,29 +423,29 @@ pub fn parse_ponctl_output(raw: &str) -> LivePonDetail {
             let Some((model, val)) = rest.split_once(':') else {
                 continue;
             };
-            let model = model.trim();
+            let model = clean_cli_dash(model);
             let val = val.trim_start();
             if model.is_empty() {
                 continue;
             }
             if val.starts_with("RX=") {
-                out.bosa_model = model.to_string();
+                out.bosa_model = model;
                 out.rx_dbm = parse_after_token_f64(val, "RX=");
                 out.tx_dbm = parse_after_token_f64(val, "TX=");
                 out.bias_ma = parse_after_token_f64(val, "Bias=");
                 out.temp_c = parse_after_token_f64(val, "Temp=");
                 out.voltage_v = parse_after_token_f64(val, "Vcc=");
             } else if val.starts_with("DDM=") && out.bosa_model.is_empty() {
-                out.bosa_model = model.to_string();
+                out.bosa_model = model;
             }
         } else if let Some(rest) = l.strip_prefix("Datapath / Netdevs") {
             if let Some(idx) = rest.find("mac=") {
                 let m = &rest[idx + 4..];
-                out.pon_mac = m
-                    .split(|c: char| c == ',' || c == ')' || c.is_ascii_whitespace())
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                out.pon_mac = clean_cli_dash(
+                    m.split(|c: char| c == ',' || c == ')' || c.is_ascii_whitespace())
+                        .next()
+                        .unwrap_or(""),
+                );
             }
             out.pon_rx_pkts = parse_after_token_u64(rest, "rx=");
             out.pon_tx_pkts = parse_after_token_u64(rest, "tx=");
@@ -466,24 +471,50 @@ pub fn parse_ponctl_output(raw: &str) -> LivePonDetail {
     out
 }
 
+fn pon_detail_cache_stamp() -> (u64, [(u64, u32); 3]) {
+    let home_ms = super::cache::CACHE_PON_HOME
+        .get()
+        .and_then(|mtx| mtx.lock().ok().map(|g| g.fetched_ms))
+        .unwrap_or(0);
+    let mtime = |p: &str| -> (u64, u32) {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0))
+    };
+    (
+        home_ms,
+        [
+            mtime("/etc/config/pon"),
+            mtime("/etc/config/zte_pon"),
+            mtime("/var/run/zte-pon-apply.state"),
+        ],
+    )
+}
+
 pub fn fetch_pon_detail(sysroot: Option<&Path>) -> Option<LivePonDetail> {
     if sysroot.is_some() {
         return None;
     }
-    static CACHE: OnceLock<Mutex<TtlCache<LivePonDetail>>> = OnceLock::new();
-    let mtx = CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
+    type PonStamp = (u64, [(u64, u32); 3]);
+    static CACHE: OnceLock<Mutex<(TtlCache<LivePonDetail>, PonStamp)>> = OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new((TtlCache::new(), (0, [(0, 0); 3]))));
+    let stamp = pon_detail_cache_stamp();
     let now = monotonic_ms();
     {
         let g = mtx.lock().unwrap();
-        if g.value.is_some() && now.saturating_sub(g.fetched_ms) < 2000 {
-            return g.value.clone();
+        if g.0.value.is_some() && g.1 == stamp && now.saturating_sub(g.0.fetched_ms) < 2000 {
+            return g.0.value.clone();
         }
     }
     let raw = run_cmd_stdout("/usr/sbin/zte-ponctl", &["status"])?;
     let parsed = parse_ponctl_output(&raw);
     let mut g = mtx.lock().unwrap();
-    g.fetched_ms = monotonic_ms();
-    g.value = Some(parsed.clone());
+    g.0.fetched_ms = monotonic_ms();
+    g.0.value = Some(parsed.clone());
+    g.1 = pon_detail_cache_stamp();
     Some(parsed)
 }
 
@@ -643,5 +674,27 @@ Optical GN28L96    : RX=-18.50 dBm TX=1.10 dBm Bias=12.00 mA Temp=41.20 C Vcc=3.
         assert!(parse_zwrt_olt_state_json(zombie_pid, Some(&dir.join("proc"))).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ponctl_filters_dash_placeholders() {
+        let sample = "\
+PON Mode / State   : - -> - (init=0, tx_laser=0)
+ONU-ID / EqD       : - / -
+Active SN / LOID   : - / - (auth=-)
+Optical -          : RX=N/A
+Datapath / Netdevs : service_ready=0 flows=0 | pon(down, mac=-, carrier=0)
+";
+        let p = parse_ponctl_output(sample);
+        assert_eq!(p.mode, "");
+        assert_eq!(p.o_state, "");
+        assert_eq!(p.o_state_label, "");
+        assert_eq!(p.active_sn, "");
+        assert_eq!(p.active_loid, "");
+        assert_eq!(p.auth_status, "");
+        assert_eq!(p.bosa_model, "");
+        assert_eq!(p.pon_mac, "");
+        assert!(p.onu_id.is_none());
+        assert!(p.eqd.is_none());
     }
 }

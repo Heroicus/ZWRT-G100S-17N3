@@ -13,7 +13,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +24,7 @@ use crate::http::{
 };
 use crate::infra::sys::write_atomic_0600;
 use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
+use crate::live_hw::run_cmd_capture_timeout;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 const DEFAULT_FEAT_PORT: u16 = 3033;
@@ -135,18 +135,11 @@ fn scan_proc_for_ddnstod(proc_root: &Path) -> Option<u32> {
 }
 
 fn run_capture_clean(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
-        .args(args)
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let (code, stdout, _stderr) = run_cmd_capture_timeout(bin, args, 5_000).ok()?;
+    if code != 0 {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(stdout)
 }
 
 fn probe_device_id_and_version(
@@ -288,25 +281,17 @@ fn ddnsto_save_apply_cmds(enabled: bool, has_token: bool) -> &'static [&'static 
     }
 }
 
-fn run_clean_status(bin: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(bin)
-        .args(args)
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed executing {bin}: {e}"))?;
-    if out.status.success() {
+fn run_clean_status(bin: &str, args: &[&str], secrets: &[&str]) -> Result<(), String> {
+    let (code, _stdout, stderr) = run_cmd_capture_timeout(bin, args, 10_000)?;
+    if code == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "{bin} exited with status {}",
-            out.status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_string())
-        ))
+        let err = sanitize_ddnsto_log_line(stderr.trim(), secrets);
+        Err(if err.is_empty() {
+            format!("{bin} {} exited with status {code}", args.join(" "))
+        } else {
+            format!("{bin} {} exited with status {code}: {err}", args.join(" "))
+        })
     }
 }
 
@@ -451,8 +436,8 @@ pub fn handle_security_ddnsto_post(
     if let Some(ref action) = action_opt {
         if matches!(action.as_str(), "start" | "stop" | "restart") {
             let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
-            let doc = UciDoc::parse(&raw);
-            let cfg = read_ddnsto_config(&doc);
+            let mut doc = UciDoc::parse(&raw);
+            let mut cfg = read_ddnsto_config(&doc);
 
             if !installed && sysroot.is_none() {
                 return HttpResponse::error_json(
@@ -462,16 +447,50 @@ pub fn handle_security_ddnsto_post(
                     request_id,
                 );
             }
-            if matches!(action.as_str(), "start" | "restart") && (!cfg.enabled || !cfg.has_token) {
+            if action == "start" && !cfg.has_token {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "请先开启服务开关并配置有效的 DDNSTO Token 后再启动",
+                    "请先配置有效的 DDNSTO Token 后再启动",
+                    request_id,
+                );
+            }
+            if action == "restart" && (!cfg.enabled || !cfg.has_token) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "请先开启服务开关并配置有效的 DDNSTO Token 后再重启",
                     request_id,
                 );
             }
 
+            // Persist UCI enabled state on stop (0) and on start (1 when token exists).
+            let desired_enabled = match action.as_str() {
+                "stop" => Some(false),
+                "start" => Some(true),
+                _ => None,
+            };
+            let mut uci_updated = false;
+            if let Some(en) = desired_enabled {
+                if cfg.enabled != en {
+                    let sec = ensure_ddnsto_mut(&mut doc);
+                    sec.set_option("enabled", if en { "1" } else { "0" });
+                    let rendered = doc.render();
+                    if let Err(e) = write_atomic_0600(&cfg_path, &rendered) {
+                        return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+                    }
+                    cfg = read_ddnsto_config(&doc);
+                    uci_updated = true;
+                }
+            }
+            let secrets = [cfg.raw_token.as_str(), cfg.raw_feat_password.as_str()];
+
             let applied_live = if sysroot.is_none() {
+                if uci_updated {
+                    if let Err(e) = run_clean_status("uci", &["commit", "ddnsto"], &secrets) {
+                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                    }
+                }
                 let init = Path::new("/etc/init.d/ddnsto");
                 if !init.exists() {
                     return HttpResponse::error_json(
@@ -482,9 +501,7 @@ pub fn handle_security_ddnsto_post(
                     );
                 }
                 for &cmd in ddnsto_service_action_cmds(action.as_str()) {
-                    if matches!(cmd, "enable" | "disable") {
-                        let _ = run_clean_status("/etc/init.d/ddnsto", &[cmd]);
-                    } else if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd]) {
+                    if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets) {
                         return HttpResponse::error_json(
                             500,
                             "SERVICE_CONTROL_ERROR",
@@ -757,16 +774,15 @@ pub fn handle_security_ddnsto_post(
     }
 
     let applied_live = if sysroot.is_none() {
-        if let Err(e) = run_clean_status("uci", &["commit", "ddnsto"]) {
+        let secrets = [new_cfg.raw_token.as_str(), new_cfg.raw_feat_password.as_str()];
+        if let Err(e) = run_clean_status("uci", &["commit", "ddnsto"], &secrets) {
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
         let init = Path::new("/etc/init.d/ddnsto");
         if init.exists() {
             let cmds = ddnsto_save_apply_cmds(new_cfg.enabled, new_cfg.has_token);
             for &cmd in cmds {
-                if !new_cfg.enabled || !new_cfg.has_token || matches!(cmd, "enable" | "disable") {
-                    let _ = run_clean_status("/etc/init.d/ddnsto", &[cmd]);
-                } else if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd]) {
+                if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets) {
                     return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
                 }
             }
@@ -997,6 +1013,31 @@ config ddnsto
         );
         assert_eq!(p_restart.status, 200);
         assert!(String::from_utf8_lossy(&p_restart.body).contains("\"action\":\"restart\""));
+
+        // 5b. `stop` sets UCI enabled='0'; `start` re-enables UCI enabled='1' when token exists.
+        let p_stop = handle_security_ddnsto_post(
+            &make_req("{\"action\":\"stop\"}"),
+            Some(&dir),
+            &board,
+            "r-stop",
+        );
+        assert_eq!(p_stop.status, 200);
+        assert!(String::from_utf8_lossy(&p_stop.body).contains("\"enabled\":false"));
+        assert!(fs::read_to_string(dir.join("etc/config/ddnsto"))
+            .unwrap()
+            .contains("option enabled '0'"));
+
+        let p_start = handle_security_ddnsto_post(
+            &make_req("{\"action\":\"start\"}"),
+            Some(&dir),
+            &board,
+            "r-start",
+        );
+        assert_eq!(p_start.status, 200);
+        assert!(String::from_utf8_lossy(&p_start.body).contains("\"enabled\":true"));
+        assert!(fs::read_to_string(dir.join("etc/config/ddnsto"))
+            .unwrap()
+            .contains("option enabled '1'"));
 
         // 6. Explicit clear_token & clear_feat_password clear secrets cleanly.
         let p_clear = handle_security_ddnsto_post(

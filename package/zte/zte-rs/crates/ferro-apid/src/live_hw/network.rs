@@ -220,6 +220,19 @@ fn wan_cand_better(a: &WanCand, b: &WanCand) -> bool {
         if a.dial_idx != b.dial_idx {
             return a.dial_idx < b.dial_idx;
         }
+    } else {
+        if a.up != b.up {
+            return a.up;
+        }
+        if a.has_default != b.has_default {
+            return a.has_default;
+        }
+        if a.has_default && a.route_metric != b.route_metric {
+            return a.route_metric < b.route_metric;
+        }
+        if a.kind != b.kind {
+            return a.kind > b.kind;
+        }
     }
     a.name < b.name
 }
@@ -505,6 +518,78 @@ fn parse_default_route_devs(rt_text: &str) -> BTreeMap<String, u32> {
     out
 }
 
+/// Scan `/proc/net/ipv6_route` for active IPv6 default routes (`::/0`, excluding `lo` and `RTF_REJECT`).
+fn parse_default_route_devs_v6(rt6_text: &str) -> BTreeMap<String, u32> {
+    let mut out: BTreeMap<String, u32> = BTreeMap::new();
+    for line in rt6_text.lines() {
+        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+        if toks.len() < 10 {
+            continue;
+        }
+        if toks[0] != "00000000000000000000000000000000" || toks[1] != "00" {
+            continue;
+        }
+        let flags = u64::from_str_radix(toks[8], 16).unwrap_or(0);
+        if (flags & 0x1) == 0 || (flags & 0x200) != 0 {
+            continue;
+        }
+        let dev = toks[9];
+        if dev.is_empty() || dev == "lo" {
+            continue;
+        }
+        let metric = u32::from_str_radix(toks[5], 16).unwrap_or(u32::MAX);
+        out.entry(dev.to_string())
+            .and_modify(|m| {
+                if metric < *m {
+                    *m = metric;
+                }
+            })
+            .or_insert(metric);
+    }
+    out
+}
+
+pub(super) fn is_optical_bridge_active(network_uci: &str, br_wan_bridge_up: bool) -> bool {
+    if br_wan_bridge_up {
+        return true;
+    }
+    let mut in_wb = false;
+    let mut found = false;
+    let mut disabled = false;
+    for raw_line in network_uci.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let Some(kw) = parts.next() else { continue };
+        if kw == "config" {
+            if in_wb && !disabled {
+                return true;
+            }
+            let stype = parts.next().map(unquote_uci_tok).unwrap_or("");
+            let sname = parts.next().map(unquote_uci_tok).unwrap_or("");
+            in_wb = stype == "interface" && sname == "wan_bridge";
+            if in_wb {
+                found = true;
+                disabled = false;
+            }
+            continue;
+        }
+        if !in_wb || kw != "option" {
+            continue;
+        }
+        let key = parts.next().map(unquote_uci_tok).unwrap_or("");
+        let val = parts.next().map(unquote_uci_tok).unwrap_or("");
+        if (key == "disabled" && matches!(val, "1" | "true" | "yes" | "on"))
+            || (key == "auto" && val == "0")
+        {
+            disabled = true;
+        }
+    }
+    found && in_wb && !disabled
+}
+
 /// Identify a real physical / configured non-PON WAN interface (e.g. 2.5G `lan1`, `lan1.100`,
 /// `wan`, `usb0`, `eth1`) while excluding internal DSA conduit `eth0` and non-WAN bridges/tunnels.
 fn is_physical_wan(
@@ -527,13 +612,23 @@ fn is_physical_wan(
 fn select_home_wan_cand(
     dev_text: &str,
     route_text: &str,
+    route6_text: &str,
     network_uci: &str,
     is_up_fn: impl Fn(&str) -> bool,
 ) -> Option<WanCand> {
     let uci_wan_devs = parse_uci_wan_devices(network_uci);
-    let default_routes = parse_default_route_devs(route_text);
+    let mut default_routes = parse_default_route_devs(route_text);
+    for (dev, metric) in parse_default_route_devs_v6(route6_text) {
+        default_routes
+            .entry(dev)
+            .and_modify(|m| {
+                if metric < *m {
+                    *m = metric;
+                }
+            })
+            .or_insert(metric);
+    }
     let mut cands: Vec<WanCand> = Vec::new();
-    let mut has_logical = false;
 
     for line in dev_text.lines() {
         let Some((left, right)) = line.split_once(':') else {
@@ -546,6 +641,11 @@ fn select_home_wan_cand(
         let phys_wan = is_physical_wan(name, &uci_wan_devs, &default_routes);
         let (kind, dial_idx) = if name == "pppoe-wan" {
             (1u8, 0u32)
+        } else if let Some(d) = name.strip_prefix("pppoe-wan") {
+            match d.parse::<u32>() {
+                Ok(idx) => (1u8, idx),
+                Err(_) => (1u8, u32::MAX),
+            }
         } else if let Some(d) = name.strip_prefix("pppoe-mdial") {
             match d.parse::<u32>() {
                 Ok(idx) => (3u8, idx),
@@ -570,6 +670,10 @@ fn select_home_wan_cand(
             continue;
         }
         let up = is_up_fn(name);
+        let (has_default, route_metric) = match default_routes.get(name) {
+            Some(&m) => (true, m),
+            None => (false, u32::MAX),
+        };
         let legacy_rank = if kind == 0 {
             if phys_wan {
                 if up { 8 } else { 5 }
@@ -583,12 +687,7 @@ fn select_home_wan_cand(
                 0
             }
         } else {
-            has_logical = true;
             0
-        };
-        let (has_default, route_metric) = match default_routes.get(name) {
-            Some(&m) => (true, m),
-            None => (false, u32::MAX),
         };
         cands.push(WanCand {
             name: name.to_string(),
@@ -605,9 +704,6 @@ fn select_home_wan_cand(
 
     let mut best: Option<WanCand> = None;
     for c in cands {
-        if has_logical && c.kind == 0 {
-            continue;
-        }
         if best.as_ref().map_or(true, |b| wan_cand_better(&c, b)) {
             best = Some(c);
         }
@@ -618,9 +714,10 @@ fn select_home_wan_cand(
 pub(super) fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String, bool, bool, u64, u64, u64, u64, Option<f64>) {
     let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let network_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
 
-    let Some(b) = select_home_wan_cand(&dev_text, &rt_text, &network_uci, |n| netdev_is_up(n, true))
+    let Some(b) = select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
     else {
         return (String::new(), false, false, 0, 0, 0, 0, read_autorate_rtt());
     };
@@ -1001,9 +1098,10 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     }
     let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
     let (dev, rx, tx): (String, u64, u64) = if let Some(cand) =
-        select_home_wan_cand(&dev_text, &rt_text, &net_uci, |n| netdev_is_up(n, true))
+        select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
     {
         (cand.name, cand.rx_bytes, cand.tx_bytes)
     } else if netdev_is_up("pppoe-wan", true) {
@@ -1091,8 +1189,9 @@ pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
         let addrs = fetch_live_iface_addrs(None);
         let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+        let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
         let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
-        let primary_wan = select_home_wan_cand(&dev_text, &rt_text, &net_uci, |n| {
+        let primary_wan = select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| {
             netdev_is_up(n, true)
         })
         .map(|c| c.name);
@@ -1323,7 +1422,7 @@ Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
 lan1\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
 br-lan\t000AA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 ";
-        let c1 = select_home_wan_cand(dev_lan1, rt_lan1, uci_lan1, |n| {
+        let c1 = select_home_wan_cand(dev_lan1, rt_lan1, "", uci_lan1, |n| {
             matches!(n, "eth0" | "lan1" | "br-lan")
         })
         .expect("select lan1");
@@ -1334,7 +1433,7 @@ br-lan\t000AA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         assert_eq!(c1.tx_bytes, 654321);
 
         // Case 2: `lan1` configured as WAN, cable unplugged (`lan1` down) -> must select `lan1` (down), NOT fake `eth0` (up)
-        let c2 = select_home_wan_cand(dev_lan1, "", uci_lan1, |n| matches!(n, "eth0" | "br-lan"))
+        let c2 = select_home_wan_cand(dev_lan1, "", "", uci_lan1, |n| matches!(n, "eth0" | "br-lan"))
             .expect("select down lan1 over eth0");
         assert_eq!(c2.name, "lan1");
         assert!(!c2.up);
@@ -1352,7 +1451,7 @@ pppoe-wan: 777777 700 0 0 0 0 0 0 333333 300 0 0 0 0 0 0
 Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
 pppoe-wan\t00000000\t01006464\t0003\t0\t0\t0\t00000000\t0\t0\t0
 ";
-        let c3 = select_home_wan_cand(dev_pon_pppoe, rt_pppoe, uci_lan1, |_| true)
+        let c3 = select_home_wan_cand(dev_pon_pppoe, rt_pppoe, "", uci_lan1, |_| true)
             .expect("select pppoe-wan");
         assert_eq!(c3.name, "pppoe-wan");
         assert!(c3.up);
@@ -1368,6 +1467,37 @@ br-lan\t00000000\t010AA8C0\t0003\t0\t0\t20\t00000000\t0\t0\t0
         assert!(!is_physical_wan("xfrm0", &[], &default_map));
         assert!(!is_physical_wan("br-lan", &[], &default_map));
         assert!(!is_physical_wan("eth0", &[], &default_map));
+
+        // Case 5: IPv6-only default route marks WAN online with default_route=true
+        let rt6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 pppoe-wan\n";
+        let c5 = select_home_wan_cand(dev_pon_pppoe, "", rt6, "", |n| n == "pppoe-wan").expect("ipv6 wan");
+        assert_eq!(c5.name, "pppoe-wan");
+        assert!(c5.up);
+        assert!(c5.has_default);
+
+        // Case 6: Primary `pppoe-wan` down does NOT discard active secondary `usb0` or `pppoe-wan2`
+        let dev_dual = "\
+pppoe-wan: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+pppoe-wan2: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0
+usb0: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0
+";
+        let rt_usb = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nusb0\t00000000\t0101A8C0\t0003\t0\t0\t20\t00000000\t0\t0\t0\n";
+        let c6 = select_home_wan_cand(dev_dual, rt_usb, "", "", |n| n == "usb0").expect("usb failover");
+        assert_eq!(c6.name, "usb0");
+        assert!(c6.has_default);
+
+        // Case 7: Lower-metric physical primary WAN `usb0` beats higher-metric `pppoe-wan2`
+        let rt_metric = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                         usb0\t00000000\t0101A8C0\t0003\t0\t0\t10\t00000000\t0\t0\t0\n\
+                         pppoe-wan2\t00000000\t01006464\t0003\t0\t0\t20\t00000000\t0\t0\t0\n";
+        let c7 = select_home_wan_cand(dev_dual, rt_metric, "", "", |n| matches!(n, "usb0" | "pppoe-wan2"))
+            .expect("lower metric usb0");
+        assert_eq!(c7.name, "usb0");
+        assert_eq!(c7.route_metric, 10);
+
+        assert!(is_optical_bridge_active("config interface 'wan_bridge'\n\toption proto 'none'\n\toption auto '1'\n", false));
+        assert!(!is_optical_bridge_active("config interface 'wan_bridge'\n\toption disabled '1'\n", false));
+        assert!(is_optical_bridge_active("", true));
     }
 
 }

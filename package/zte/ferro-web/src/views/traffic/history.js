@@ -97,14 +97,15 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
   async function postHistory(body, okMsg, btn) {
     if (btn) btn.disabled = true;
     try {
-      await ctx.api.post('/api/traffic/history', body, { timeoutMs: 20000 });
+      const res = await ctx.api.post('/api/traffic/history', body, { timeoutMs: 20000 });
       ctx.store.toast(okMsg, 'ok');
       await load();
-      return true;
+      return res || true;
     } catch (err) {
       ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
+      return null;
+    } finally {
       if (btn) btn.disabled = readOnly;
-      return false;
     }
   }
 
@@ -117,8 +118,10 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
 
   function openSettings(data, flushSec) {
     const intSel = renderSelect(FLUSH_OPTS, String(flushSec), { disabled: readOnly }, (v) => `${v} 秒`);
-    const saveInt = renderButton('保存', 'btn-sm btn-primary', () => postHistory({ action: 'set_config', flush_interval_sec: Number(intSel.value) }, '自动保存周期已更新', saveInt), { disabled: readOnly });
-    const flushBtn = renderButton('立即保存至闪存', 'btn-sm', () => postHistory({ action: 'flush' }, '统计已落盘保存', flushBtn), { disabled: readOnly });
+    const lastFlushDd = h('dd', { class: 'mono' }, fmtTimestamp(data?.last_flush_ts));
+    const refreshFlushTs = (res) => { if (res && typeof res === 'object' && res.last_flush_ts != null) lastFlushDd.textContent = fmtTimestamp(res.last_flush_ts); };
+    const saveInt = renderButton('保存', 'btn-sm btn-primary', async () => refreshFlushTs(await postHistory({ action: 'set_config', flush_interval_sec: Number(intSel.value) }, '自动保存周期已更新', saveInt)), { disabled: readOnly });
+    const flushBtn = renderButton('立即保存至闪存', 'btn-sm', async () => refreshFlushTs(await postHistory({ action: 'flush' }, '统计已落盘保存', flushBtn)), { disabled: readOnly });
 
     ctx.store.openDrawer('统计设置与导出', h('div', { class: 'stack', style: { gap: '14px' } },
       h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
@@ -128,7 +131,7 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
       h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('strong', { style: { fontSize: '13.5px' } }, '持久化配置'),
         renderField('自动落盘间隔', h('div', { class: 'row', style: { gap: '8px' } }, intSel, saveInt)),
-        h('dl', { class: 'kv-list' }, h('dt', null, '路径'), h('dd', { class: 'mono' }, data?.persist_path || '/etc/ferro/traffic-stats.json'), h('dt', null, '上次保存'), h('dd', { class: 'mono' }, fmtTimestamp(data?.last_flush_ts))),
+        h('dl', { class: 'kv-list' }, h('dt', null, '路径'), h('dd', { class: 'mono' }, data?.persist_path || '/etc/ferro/traffic-stats.json'), h('dt', null, '上次保存'), lastFlushDd),
         h('div', { class: 'row' }, flushBtn)
       ),
       h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '8px', borderColor: 'var(--rose-border)' } },

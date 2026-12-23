@@ -30,23 +30,143 @@ pub(super) fn has_gzip_magic(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
-/// Inspect `tar -tzf` stdout and reject empty archives, control characters, absolute paths,
-/// or any `..` parent traversal component.
+fn is_unsafe_tar_path(path: &str) -> bool {
+    path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn is_safe_etc_symlink(src: &str, dst: &str) -> bool {
+    let src_t = src.trim();
+    let dst_t = dst.trim();
+    if is_unsafe_tar_path(src_t) || !src_t.starts_with("etc/") {
+        return false;
+    }
+    if dst_t.is_empty()
+        || dst_t.contains('\\')
+        || dst_t.split('/').any(|seg| seg == "..")
+    {
+        return false;
+    }
+    const FORBIDDEN_ROOTS: &[&str] = &[
+        "/bin", "/sbin", "/usr", "/lib", "/proc", "/sys", "/dev", "/overlay", "/root",
+    ];
+    if dst_t.starts_with('/') {
+        if FORBIDDEN_ROOTS
+            .iter()
+            .any(|p| dst_t == *p || dst_t.starts_with(&format!("{p}/")))
+        {
+            return false;
+        }
+        if !(dst_t == "/etc" || dst_t.starts_with("/etc/")) {
+            return false;
+        }
+    }
+    let dst_lower = dst_t.to_ascii_lowercase();
+    let dst_norm = dst_lower.strip_prefix("/etc/").unwrap_or(&dst_lower);
+    const SENSITIVE_TARGETS: &[&str] = &[
+        "shadow",
+        "shadow-",
+        "passwd",
+        "passwd-",
+        "gshadow",
+        "dropbear",
+        "authorized_keys",
+        "uhttpd.key",
+    ];
+    if SENSITIVE_TARGETS.iter().any(|s| {
+        dst_norm == *s
+            || dst_norm.starts_with(&format!("{s}/"))
+            || dst_norm.ends_with(&format!("/{s}"))
+            || dst_norm.contains(&format!("/{s}/"))
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Inspect `tar -tvzf` (or plain path list) stdout and reject empty archives, control
+/// characters, hardlinks (`h`), device nodes (`b`/`c`), FIFOs/sockets (`p`/`s`),
+/// absolute paths, `..` parent traversal, and symlinks whose target escapes `/etc/`.
 pub(super) fn validate_tar_entries(tar_list_output: &str) -> Result<usize, String> {
     let mut count = 0usize;
     for raw_line in tar_list_output.lines() {
-        let entry = raw_line.trim_end_matches('\r');
-        if entry.is_empty() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
             continue;
         }
-        if entry.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err("备份包条目包含非法控制字符".to_string());
         }
-        if entry.starts_with('/') || entry.starts_with('\\') {
-            return Err(format!("拒绝含绝对路径穿越的恶意备份包条目: {entry}"));
-        }
-        if entry.split(['/', '\\']).any(|seg| seg == "..") {
-            return Err(format!("拒绝含 '..' 路径穿越的恶意备份包条目: {entry}"));
+        let b = line.as_bytes();
+        let is_verbose = b.len() >= 11
+            && matches!(b[0], b'-' | b'd' | b'l' | b'h' | b'b' | b'c' | b'p' | b's')
+            && b[1..10]
+                .iter()
+                .all(|&c| matches!(c, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+            && b[10].is_ascii_whitespace();
+        let entry = if is_verbose {
+            let ftype = b[0] as char;
+            if matches!(ftype, 'h' | 'b' | 'c' | 'p' | 's') {
+                return Err(format!("拒绝含危险特殊文件类型 ({ftype}) 的备份包条目: {line}"));
+            }
+            // BusyBox/GNU `tar -tvzf` formats:
+            //   perms owner/group size YYYY-MM-DD HH:MM:SS path [-> target]
+            //   perms owner/group size YYYY-MM-DD HH:MM path [-> target]
+            //   perms owner/group size Mon DD HH:MM path [-> target]
+            let mut toks = line.split_ascii_whitespace();
+            let _perms = toks.next();
+            let _owner = toks.next();
+            let _size = toks.next();
+            let date_tok = toks.next().unwrap_or("");
+            let rest_str = if date_tok.contains('-') {
+                // Skip time token (`HH:MM` or `HH:MM:SS`), take remainder of line.
+                let after_date = line.find(date_tok).map(|i| &line[i + date_tok.len()..]).unwrap_or("");
+                let trimmed = after_date.trim_start();
+                trimmed
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .map(|i| trimmed[i..].trim_start())
+                    .unwrap_or("")
+            } else {
+                // BSD/classic format: Mon DD HH:MM path
+                let after_date = line.find(date_tok).map(|i| &line[i + date_tok.len()..]).unwrap_or("");
+                let after_day = after_date.trim_start();
+                let after_day_rest = after_day
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .map(|i| after_day[i..].trim_start())
+                    .unwrap_or("");
+                after_day_rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .map(|i| after_day_rest[i..].trim_start())
+                    .unwrap_or("")
+            };
+            if ftype == 'l' {
+                let Some((src, dst)) = rest_str.split_once(" -> ") else {
+                    return Err(format!("拒绝无法解析目标的符号链接条目: {line}"));
+                };
+                if !is_safe_etc_symlink(src, dst) {
+                    return Err(format!("拒绝逃逸 /etc/ 或包含危险目标的符号链接条目: {line}"));
+                }
+                src.trim()
+            } else if let Some((src, dst)) = rest_str.split_once(" -> ") {
+                if !is_safe_etc_symlink(src, dst) {
+                    return Err(format!("拒绝含不安全链接目标的备份包条目: {line}"));
+                }
+                src.trim()
+            } else {
+                rest_str
+            }
+        } else if let Some((src, dst)) = line.split_once(" -> ") {
+            if !is_safe_etc_symlink(src, dst) {
+                return Err(format!("拒绝含不安全链接目标的备份包条目: {line}"));
+            }
+            src.trim()
+        } else {
+            line
+        };
+        if is_unsafe_tar_path(entry) {
+            return Err(format!("拒绝含绝对路径或 '..' 穿越的恶意备份包条目: {entry}"));
         }
         count += 1;
     }
@@ -120,6 +240,18 @@ pub(super) fn backup_archive_impl(
         return HttpResponse::error_json(status, code, &msg, request_id);
     }
 
+    if let Ok(meta) = fs::metadata(&tmp_path) {
+        if meta.len() > crate::http::MAX_BACKUP_RESTORE_BYTES as u64 {
+            let _ = fs::remove_file(&tmp_path);
+            return HttpResponse::error_json(
+                413,
+                "PAYLOAD_TOO_LARGE",
+                "生成的配置备份包超过 8 MiB 恢复上限，请先清理大文件（如 geoip/cache）后重试",
+                request_id,
+            );
+        }
+    }
+
     let bytes = match fs::read(&tmp_path) {
         Ok(b) => b,
         Err(e) => {
@@ -133,6 +265,15 @@ pub(super) fn backup_archive_impl(
         }
     };
     let _ = fs::remove_file(&tmp_path);
+
+    if bytes.len() > crate::http::MAX_BACKUP_RESTORE_BYTES {
+        return HttpResponse::error_json(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            "生成的配置备份包超过 8 MiB 恢复上限，请先清理大文件（如 geoip/cache）后重试",
+            request_id,
+        );
+    }
 
     if !has_gzip_magic(&bytes) {
         return HttpResponse::error_json(
@@ -233,10 +374,10 @@ pub(super) fn backup_restore_impl(
         );
     };
 
-    // Inspect archive with `tar -tzf` (LD_PRELOAD stripped) to verify integrity & block traversal.
+    // Inspect archive with `tar -tvzf` (LD_PRELOAD stripped) to verify integrity & block traversal/links/devices.
     let tar_list = match crate::live_hw::run_cmd_capture_timeout(
         "tar",
-        &["-tzf", restore_str],
+        &["-tvzf", restore_str],
         15_000,
     ) {
         Ok((0, stdout, _)) => stdout,
@@ -245,7 +386,7 @@ pub(super) fn backup_restore_impl(
             let reason = if !stderr.trim().is_empty() {
                 truncate_utf8(stderr.trim(), 512)
             } else {
-                format!("tar -tzf exit {code}")
+                format!("tar -tvzf exit {code}")
             };
             return HttpResponse::error_json_reason(
                 400,
@@ -260,7 +401,7 @@ pub(super) fn backup_restore_impl(
             return HttpResponse::error_json(
                 500,
                 "INTERNAL_ERROR",
-                &format!("执行 tar -tzf 校验失败: {e}"),
+                &format!("执行 tar -tvzf 校验失败: {e}"),
                 request_id,
             );
         }
@@ -343,4 +484,40 @@ pub fn handle_system_backup_restore(
         run_live_sysupgrade_restore,
         allow_live_restore,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_oversized_gzip(path: &Path) -> Result<(), String> {
+        let mut buf = vec![0u8; crate::http::MAX_BACKUP_RESTORE_BYTES + 1];
+        buf[0] = 0x1f;
+        buf[1] = 0x8b;
+        fs::write(path, &buf).map_err(|e| e.to_string())
+    }
+
+    fn write_small_gzip(path: &Path) -> Result<(), String> {
+        fs::write(path, [0x1f, 0x8b, 0x08, 0x00]).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn backup_archive_rejects_oversized_archive_matching_restore_limit() {
+        let dir = std::env::temp_dir().join(format!("fa4_backup_size_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let resp_big = backup_archive_impl("bk-big", &dir, write_oversized_gzip);
+        assert_eq!(resp_big.status, 413);
+        let body_big = String::from_utf8_lossy(&resp_big.body);
+        assert!(body_big.contains("PAYLOAD_TOO_LARGE"), "{body_big}");
+        assert!(!dir.join(BACKUP_ARCHIVE_TMP_NAME).exists());
+
+        let resp_ok = backup_archive_impl("bk-ok", &dir, write_small_gzip);
+        assert_eq!(resp_ok.status, 200);
+        assert_eq!(resp_ok.body, vec![0x1f, 0x8b, 0x08, 0x00]);
+        assert!(!dir.join(BACKUP_ARCHIVE_TMP_NAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

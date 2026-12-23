@@ -362,7 +362,25 @@ pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
             cur.tcp_cc.as_str()
         };
 
-        let (status, pts, cur_desc) = if !cur.has_sqm_uci && cur.tcp_cc.is_empty() {
+        let (status, pts, cur_desc) = if cur.wan_mode_bridge && !cur.sqm_enabled {
+            if cc_bbr {
+                (
+                    "optimal",
+                    15,
+                    format!(
+                        "光猫桥接模式：L2 硬件直通不经过 L3 流控（默认保持关闭），TCP CC=bbr，AQL={aql_label}"
+                    ),
+                )
+            } else {
+                (
+                    "warn",
+                    12,
+                    format!(
+                        "光猫桥接模式：已跳过默认 SQM 开启，但 TCP 拥塞控制为 {cc_label}（推荐 bbr）"
+                    ),
+                )
+            }
+        } else if !cur.has_sqm_uci && cur.tcp_cc.is_empty() {
             ("critical", 0, "未读取到流控配置 (/etc/config/sqm-npu) 与拥塞控制状态".to_string())
         } else if cur.sqm_enabled && cur.down_mbps > 0 && cur.down_mbps < 300 {
             (
@@ -447,7 +465,87 @@ pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
     // 6. Broadband WAN & PON Optical State (or Pure-Router Physical WAN) + IPv6 (10 pts)
     {
         let proto_ok = matches!(cur.wan_proto.as_str(), "pppoe" | "dhcp" | "static");
-        if cur.pon_disabled {
+        if cur.wan_mode_bridge {
+            let pon_online = is_pon_online(cur);
+            let pon_has_live = !cur.pon_o_state.is_empty()
+                || !cur.pon_auth_status.is_empty()
+                || cur.pon_service_ready.is_some();
+            let pon_state_label = if !cur.pon_o_state.is_empty() {
+                cur.pon_o_state.as_str()
+            } else if cur.pon_auth_status.eq_ignore_ascii_case("authenticated") {
+                "EPON 已认证"
+            } else if cur.pon_service_ready == Some(true) {
+                "已就绪"
+            } else {
+                "待采集"
+            };
+            let rx_ok = cur
+                .pon_rx_dbm
+                .map(|r| (-27.0..=-7.0).contains(&r))
+                .unwrap_or(false);
+            let rx_bad = cur
+                .pon_rx_dbm
+                .map(|r| !(-28.0..=-6.0).contains(&r))
+                .unwrap_or(false);
+            let (status, pts, cur_desc) = if pon_has_live && !pon_online {
+                (
+                    "critical",
+                    0,
+                    format!("光猫桥接模式：光口未注册成功（当前状态 {pon_state_label}）"),
+                )
+            } else if rx_bad {
+                (
+                    "critical",
+                    2,
+                    format!(
+                        "光猫桥接模式：光功率异常（收光 {:.2} dBm，建议 -27 ~ -8 dBm）",
+                        cur.pon_rx_dbm.unwrap_or(0.0)
+                    ),
+                )
+            } else if !cur.l2br_pon_omci_unmapped.is_empty() {
+                (
+                    "warn",
+                    4,
+                    format!(
+                        "光猫桥接模式：{} 存在 pon_omci_unmapped，当前退回 CPU 软桥接",
+                        cur.l2br_pon_omci_unmapped.join(",")
+                    ),
+                )
+            } else if pon_online && rx_ok && cur.l2br_pon_active > 0 {
+                (
+                    "optimal",
+                    10,
+                    format!(
+                        "光猫桥接模式：PON {pon_state_label} 正常（收光 {:.2} dBm），L2 硬件直通已激活（pon_bridges={}）",
+                        cur.pon_rx_dbm.unwrap_or(0.0),
+                        cur.l2br_pon_active
+                    ),
+                )
+            } else if pon_online {
+                (
+                    "warn",
+                    7,
+                    format!("光猫桥接模式：PON {pon_state_label} 在线，L2 硬件桥或光功率待复核"),
+                )
+            } else {
+                (
+                    "warn",
+                    6,
+                    "光猫桥接模式（免本机拨号）：光口注册/收光实机状态待采集".to_string(),
+                )
+            };
+            checks.push(AuditCheck {
+                id: "wan_pon",
+                category: "光猫桥接",
+                title: "光口注册与 L2 透传状态",
+                status,
+                current: cur_desc,
+                recommended: "桥接模式下保持光口 O5 / EPON_LINK_UP、收光 -27~-8 dBm 且 NPU L2 桥已激活（由下级路由拨号）".to_string(),
+                impact: "光衰过大或 PON 未注册上线会导致下级路由器拨号失败或丢包".to_string(),
+                auto_fixable: false,
+                points: pts,
+            });
+        } else if cur.pon_disabled {
             // Pure-router mode: internal PON intentionally disabled (`pon.main.enabled == '0'`),
             // using physical Ethernet WAN (e.g. 2.5G `lan1`). Never flag missing PON registration!
             let dev_label = if cur.wan_device.is_empty() {
@@ -770,6 +868,7 @@ pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     w.kv_str("wan_username", &report.current.wan_username);
     w.kv_str("wan_ipv4", &report.current.wan_ipv4);
     w.kv_bool("pon_disabled", report.current.pon_disabled);
+    w.kv_bool("wan_mode_bridge", report.current.wan_mode_bridge);
     w.kv_str("pon_o_state", &report.current.pon_o_state);
     w.kv_str("pon_mode", &report.current.pon_mode);
     w.kv_bool(

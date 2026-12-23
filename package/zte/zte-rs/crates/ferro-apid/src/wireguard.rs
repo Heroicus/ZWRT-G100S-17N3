@@ -270,6 +270,146 @@ fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> 
     write_atomic_mode(path, content.as_bytes(), mode)
 }
 
+fn apply_firewall_live() -> Result<(), String> {
+    let out = Command::new("uci")
+        .args(["commit", "firewall"])
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run uci commit firewall: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "uci commit firewall failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let _ = thread::Builder::new()
+        .name("ferro-wg-fwreload".to_string())
+        .spawn(|| {
+            let _ = Command::new("/etc/init.d/firewall")
+                .arg("reload")
+                .env_remove("LD_PRELOAD")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+    Ok(())
+}
+
+fn sync_wg_firewall_up(sysroot: Option<&Path>, iface: &str, listen_port: u64) -> Result<bool, String> {
+    let fw_path = resolve_in_sysroot(sysroot, "/etc/config/firewall");
+    let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+    let mut doc = UciDoc::parse(&raw);
+    let mut changed = false;
+
+    let attached = doc
+        .sections
+        .iter()
+        .any(|s| s.stype == "zone" && s.get_list("network").iter().any(|n| n == iface));
+    if !attached {
+        let vpn_idx = doc
+            .sections
+            .iter()
+            .position(|s| s.stype == "zone" && s.get_option("name") == Some("vpn"));
+        let z = if let Some(idx) = vpn_idx {
+            &mut doc.sections[idx]
+        } else {
+            doc.sections.push(UciSection::new_named("zone", "vpn"));
+            let sec = doc.sections.last_mut().unwrap();
+            sec.set_option("name", "vpn");
+            sec.set_option("input", "ACCEPT");
+            sec.set_option("output", "ACCEPT");
+            sec.set_option("forward", "REJECT");
+            sec.set_option("masq", "1");
+            sec.set_option("mtu_fix", "1");
+            sec
+        };
+        let mut nets = z.get_list("network");
+        if !nets.iter().any(|n| n == iface) {
+            nets.push(iface.to_string());
+            z.set_list("network", &nets);
+            changed = true;
+        }
+        for (fwd_name, dest) in [("wg_vpn_lan", "lan"), ("wg_vpn_wan", "wan")] {
+            let exists = doc.sections.iter().any(|s| {
+                s.stype == "forwarding"
+                    && s.get_option("src") == Some("vpn")
+                    && s.get_option("dest") == Some(dest)
+            });
+            if !exists {
+                doc.sections
+                    .push(UciSection::new_named("forwarding", fwd_name));
+                let f = doc.sections.last_mut().unwrap();
+                f.set_option("src", "vpn");
+                f.set_option("dest", dest);
+                changed = true;
+            }
+        }
+    }
+
+    if listen_port > 0 {
+        let rule_id = format!("wg_allow_{iface}");
+        let rule_name = format!("Allow-WireGuard-{iface}");
+        let port_str = listen_port.to_string();
+        let r = if doc.find_named("rule", &rule_id).is_some() {
+            doc.find_named_mut("rule", &rule_id).unwrap()
+        } else {
+            doc.sections.push(UciSection::new_named("rule", &rule_id));
+            changed = true;
+            doc.sections.last_mut().unwrap()
+        };
+        if r.get_option("name") != Some(rule_name.as_str())
+            || r.get_option("src") != Some("wan")
+            || r.get_option("proto") != Some("udp")
+            || r.get_option("dest_port") != Some(port_str.as_str())
+            || r.get_option("target") != Some("ACCEPT")
+        {
+            r.set_option("name", &rule_name);
+            r.set_option("src", "wan");
+            r.set_option("proto", "udp");
+            r.set_option("dest_port", &port_str);
+            r.set_option("target", "ACCEPT");
+            changed = true;
+        }
+    }
+
+    if changed {
+        write_atomic_preserve_mode(&fw_path, &doc.render())?;
+    }
+    Ok(changed)
+}
+
+fn sync_wg_firewall_down(sysroot: Option<&Path>, iface: &str) -> Result<bool, String> {
+    let fw_path = resolve_in_sysroot(sysroot, "/etc/config/firewall");
+    let Ok(raw) = fs::read_to_string(&fw_path) else {
+        return Ok(false);
+    };
+    let mut doc = UciDoc::parse(&raw);
+    let mut changed = false;
+    for sec in doc.sections.iter_mut().filter(|s| s.stype == "zone") {
+        let nets = sec.get_list("network");
+        if nets.iter().any(|n| n == iface) {
+            let kept: Vec<String> = nets.into_iter().filter(|n| n != iface).collect();
+            sec.set_list("network", &kept);
+            changed = true;
+        }
+    }
+    let rule_id = format!("wg_allow_{iface}");
+    let before = doc.sections.len();
+    doc.sections
+        .retain(|s| !(s.stype == "rule" && s.name.as_deref() == Some(rule_id.as_str())));
+    if doc.sections.len() != before {
+        changed = true;
+    }
+    if changed {
+        write_atomic_preserve_mode(&fw_path, &doc.render())?;
+    }
+    Ok(changed)
+}
+
 fn apply_network_live() -> Result<(), String> {
     let out = Command::new("uci")
         .args(["commit", "network"])
@@ -409,7 +549,10 @@ fn render_wireguard_json(
 
     w.key_arr("peers");
     for (idx, peer) in wg_peers.iter().enumerate() {
-        let iface_name = peer.stype.trim_start_matches("wireguard_");
+        let iface_name = peer
+            .stype
+            .strip_prefix("wireguard_")
+            .unwrap_or(&peer.stype);
         let peer_id = peer
             .name
             .clone()
@@ -616,9 +759,18 @@ pub fn handle_security_wireguard_post(
             if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
             }
+            let fw_changed = match sync_wg_firewall_up(sysroot, &name, listen_port) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id),
+            };
             let applied_live = if sysroot.is_none() {
                 if let Err(e) = apply_network_live() {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                if fw_changed {
+                    if let Err(e) = apply_firewall_live() {
+                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                    }
                 }
                 true
             } else {
@@ -673,9 +825,18 @@ pub fn handle_security_wireguard_post(
             if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
             }
+            let fw_changed = match sync_wg_firewall_down(sysroot, &name) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id),
+            };
             let applied_live = if sysroot.is_none() {
                 if let Err(e) = apply_network_live() {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+                if fw_changed {
+                    if let Err(e) = apply_firewall_live() {
+                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                    }
                 }
                 true
             } else {
@@ -745,6 +906,22 @@ pub fn handle_security_wireguard_post(
                     );
                 }
             }
+            if !endpoint_host.is_empty() {
+                let bad_ep = endpoint_host.contains('[')
+                    || endpoint_host.contains(']')
+                    || endpoint_host.contains('\\')
+                    || endpoint_host.bytes().any(|b| b.is_ascii_whitespace())
+                    || (endpoint_host.contains(':')
+                        && endpoint_host.parse::<std::net::Ipv6Addr>().is_err());
+                if bad_ep {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid endpoint_host (use bare IPv4, bare IPv6, or hostname without port/brackets/backslash)",
+                        request_id,
+                    );
+                }
+            }
             if let Some(ref psk) = preshared_key {
                 if has_control_chars(psk) || psk.len() > 64 {
                     return HttpResponse::error_json(
@@ -765,17 +942,30 @@ pub fn handle_security_wireguard_post(
             }
 
             let peer_stype = format!("wireguard_{iface}");
-            let req_id_opt = extract_json_string(&body, "id")
-                .map(|s| s.trim().to_string())
-                .filter(|s| is_valid_section_id(s));
+            let req_id_opt = match extract_json_string(&body, "id").map(|s| s.trim().to_string()) {
+                Some(s) if !s.is_empty() => {
+                    if !is_valid_section_id(&s) {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "invalid peer id",
+                            request_id,
+                        );
+                    }
+                    Some(s)
+                }
+                _ => None,
+            };
 
-            let existing_idx = doc.sections.iter().position(|s| {
-                s.stype == peer_stype
-                    && (req_id_opt
-                        .as_deref()
-                        .is_some_and(|id| s.name.as_deref() == Some(id))
-                        || s.get_option("public_key") == Some(public_key.as_str()))
-            });
+            let existing_idx = match req_id_opt.as_deref() {
+                Some(id) => doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == peer_stype && s.name.as_deref() == Some(id)),
+                None => doc.sections.iter().position(|s| {
+                    s.stype == peer_stype && s.get_option("public_key") == Some(public_key.as_str())
+                }),
+            };
 
             let sec = if let Some(idx) = existing_idx {
                 &mut doc.sections[idx]
@@ -884,7 +1074,12 @@ pub fn handle_security_wireguard_post(
                 }
                 let match_id = !id.is_empty() && s.name.as_deref() == Some(id.as_str());
                 let match_pk = !pubk.is_empty() && s.get_option("public_key") == Some(pubk.as_str());
-                !(match_id || match_pk)
+                let matched = if !id.is_empty() && !pubk.is_empty() {
+                    match_id && match_pk
+                } else {
+                    match_id || match_pk
+                };
+                !matched
             });
             if doc.sections.len() == before {
                 return HttpResponse::error_json(
@@ -1054,6 +1249,113 @@ mod tests {
         let net_final = fs::read_to_string(dir.join("etc/config/network")).unwrap();
         assert!(net_final.contains("config interface 'lan'"));
         assert!(!net_final.contains("wg0"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wireguard_firewall_sync_endpoint_validation_and_exact_peer_matching() {
+        let dir = PathBuf::from(format!("/tmp/ferro_wg_fw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption proto 'static'\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Save interface creates vpn zone + forwardings + WAN UDP allow rule.
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req("{\"action\":\"save_interface\",\"name\":\"wg0\",\"listen_port\":51822}"),
+                Some(&dir),
+                &board,
+                "fw1",
+            )
+            .status,
+            200
+        );
+        let fw = fs::read_to_string(dir.join("etc/config/firewall")).unwrap();
+        assert!(fw.contains("config zone 'vpn'"), "{fw}");
+        assert!(fw.contains("list network 'wg0'"), "{fw}");
+        assert!(fw.contains("option dest 'lan'"), "{fw}");
+        assert!(fw.contains("option dest 'wan'"), "{fw}");
+        assert!(fw.contains("config rule 'wg_allow_wg0'"), "{fw}");
+        assert!(fw.contains("option dest_port '51822'"), "{fw}");
+
+        // Endpoint host rejects brackets, host:port, and backslash; accepts bare IPv6.
+        for bad in ["[2001:db8::1]", "peer.example.com:51820", "bad\\host", "1.2.3.4:51820"] {
+            let resp = handle_security_wireguard_post(
+                &make_req(&format!(
+                    r#"{{"action":"save_peer","interface":"wg0","public_key":"PK_BAD","endpoint_host":"{}"}}"#,
+                    bad.replace('\\', "\\\\")
+                )),
+                Some(&dir),
+                &board,
+                "ep-bad",
+            );
+            assert_eq!(resp.status, 400, "must reject endpoint_host={bad}");
+        }
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req(r#"{"action":"save_peer","interface":"wg0","id":"p1","public_key":"PK_A","endpoint_host":"2001:db8::1"}"#),
+                Some(&dir),
+                &board,
+                "ep-ok",
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req(r#"{"action":"save_peer","interface":"wg0","id":"p2","public_key":"PK_B"}"#),
+                Some(&dir),
+                &board,
+                "p2",
+            )
+            .status,
+            200
+        );
+        // delete_peer with mismatched (id, public_key) must NOT delete either peer!
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req(r#"{"action":"delete_peer","interface":"wg0","id":"p1","public_key":"PK_B"}"#),
+                Some(&dir),
+                &board,
+                "dp-miss",
+            )
+            .status,
+            404
+        );
+        // Exact match deletes only p1.
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req(r#"{"action":"delete_peer","interface":"wg0","id":"p1","public_key":"PK_A"}"#),
+                Some(&dir),
+                &board,
+                "dp-ok",
+            )
+            .status,
+            200
+        );
+        let net = fs::read_to_string(dir.join("etc/config/network")).unwrap();
+        assert!(!net.contains("PK_A") && net.contains("PK_B"));
+
+        // delete_interface cleans up firewall rule and zone membership.
+        assert_eq!(
+            handle_security_wireguard_post(
+                &make_req(r#"{"action":"delete_interface","name":"wg0"}"#),
+                Some(&dir),
+                &board,
+                "fw-del",
+            )
+            .status,
+            200
+        );
+        let fw_after = fs::read_to_string(dir.join("etc/config/firewall")).unwrap();
+        assert!(!fw_after.contains("wg_allow_wg0"), "{fw_after}");
+        assert!(!fw_after.contains("list network 'wg0'"), "{fw_after}");
 
         let _ = fs::remove_dir_all(&dir);
     }

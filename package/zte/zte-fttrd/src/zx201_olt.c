@@ -569,17 +569,31 @@ static void zx201_lease_result(struct fttr_ctx *ctx, int rc)
 	ctx->lease_err = rc;
 }
 
-static void zx201_lease_arm(struct fttr_ctx *ctx)
+static const struct fttr_ctx *g_lease_expire_ctx;
+
+static int zx201_lease_arm(struct fttr_ctx *ctx)
 {
-	if (ctx->lease_state == FTTR_LEASE_UNSUPPORTED || ctx->periph_fd < 0)
-		return;
-	zx201_lease_result(ctx, zx201_lease_ioctl(ctx, FTTR_LASER_LEASE_MS));
+	int rc;
+
+	if (ctx->periph_fd < 0)
+		return -EBADF;
+	if (ctx->lease_lost)
+		return -ETIMEDOUT;
+	if (ctx->lease_state == FTTR_LEASE_UNSUPPORTED)
+		return 0;
+	rc = zx201_lease_ioctl(ctx, FTTR_LASER_LEASE_MS);
+	zx201_lease_result(ctx, rc);
+	if (rc == -ENOTTY)
+		return 0;
+	return rc;
 }
 
 static void zx201_lease_disarm(struct fttr_ctx *ctx)
 {
 	int rc;
 
+	if (g_lease_expire_ctx == ctx)
+		g_lease_expire_ctx = NULL;
 	if (ctx->lease_state == FTTR_LEASE_UNSUPPORTED || ctx->periph_fd < 0)
 		return;
 	rc = zx201_lease_ioctl(ctx, 0U);
@@ -594,8 +608,8 @@ void zx201_laser_lease_feed(struct fttr_ctx *ctx)
 {
 	int64_t now;
 
-	if (!ctx->laser_on || ctx->lease_lost || ctx->periph_fd < 0 ||
-	    ctx->lease_state == FTTR_LEASE_UNSUPPORTED)
+	if (!ctx->laser_on || ctx->lease_lost || g_lease_expire_ctx == ctx ||
+	    ctx->periph_fd < 0 || ctx->lease_state == FTTR_LEASE_UNSUPPORTED)
 		return;
 	now = fttr_mono_ms();
 	if (ctx->lease_fed_ms && now - ctx->lease_fed_ms < FTTR_LASER_LEASE_GAP_MS)
@@ -650,10 +664,20 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 {
 	uint32_t dtx = 0, dtx_next;
 	int rc = 0;
+	int off_ctrl_rc = 0;
+	int off_reg_rc = 0;
+	bool dtx_read_ok = false;
+	bool dtx_off_confirmed = false;
 
 	if (on) {
+		if (!ctx->hw_ready || ctx->periph_fd < 0)
+			return -ENODEV;
+		if (!ctx->bosa.calibrated)
+			return -EINVAL;
 		/* Ensure UX3326 GPIO6 (RST_N / enable) is released HIGH */
-		(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT, ZX201_UX3326_RST_N_BIT);
+		rc = zx201_reg_write(ctx, ZX201_REG_GPIO_OUT, ZX201_UX3326_RST_N_BIT);
+		if (rc < 0)
+			return rc;
 		/* 0x004400 is an alias of TOP CRM on ZX279201 and is write-blocked
 		 * by the kernel allowlist.  The real gate is fttr_ctrl: enabling
 		 * it marks the OLT active, tx_disable=0 clears pondis_soft and
@@ -662,11 +686,16 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 		rc = zx201_fttr_ctrl_write("enable=1");
 		if (rc < 0)
 			return rc;
-		rc = zx201_fttr_ctrl_write("tx_disable=0");
-		if (rc < 0)
+		rc = zx201_lease_arm(ctx);
+		if (rc != 0)
 			return rc;
+		rc = zx201_fttr_ctrl_write("tx_disable=0");
+		if (rc < 0) {
+			zx201_lease_disarm(ctx);
+			return rc;
+		}
 	} else {
-		(void)zx201_fttr_ctrl_write("tx_disable=1");
+		off_ctrl_rc = zx201_fttr_ctrl_write("tx_disable=1");
 	}
 
 	/* OEM Fpp_Fpga_Register_Add / Drv_G_LinkCfgSet (0x030400):
@@ -674,23 +703,72 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 	 * BIT2=scren(1), BIT1=txen(1), BIT0=pondis_soft(0=enable, 1=disable) -> 0x36
 	 */
 	if (zx201_reg_read(ctx, ZX201_REG_DTX_TX_CFG, &dtx) == 0) {
+		dtx_read_ok = true;
 		dtx_next = on ? ((dtx | 0x36U) & ~0x09U) : ((dtx & ~0x02U) | 0x01U);
-		if (dtx_next != dtx)
-			(void)zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, dtx_next);
+		if (dtx_next != dtx) {
+			rc = zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, dtx_next);
+			if (!on)
+				off_reg_rc = rc;
+		}
+		if (!on && off_reg_rc == 0) {
+			uint32_t dtx_rb = 0;
+
+			if (dtx_next == dtx) {
+				dtx_off_confirmed = (dtx & 0x01U) != 0U && (dtx & 0x02U) == 0U;
+			} else if (zx201_reg_read(ctx, ZX201_REG_DTX_TX_CFG, &dtx_rb) == 0) {
+				dtx_off_confirmed = (dtx_rb & 0x01U) != 0U && (dtx_rb & 0x02U) == 0U;
+			} else {
+				dtx_read_ok = false;
+			}
+		}
 	} else if (!on) {
-		(void)zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, 0x01U);
+		off_reg_rc = zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, 0x01U);
+		rc = off_reg_rc;
+	} else {
+		rc = -EIO;
 	}
 
-	ctx->laser_on = on;
-	if (on) {
-		zx201_boost_discovery(ctx, fttr_mono_sec());
-		zx201_lease_arm(ctx);
-	} else if (rc < 0) {
-		fprintf(stderr, "zte-fttrd: laser off: register access failed (%d); "
-			"leaving kernel lease to expire\n", rc);
+	if (on && rc < 0) {
+		int rb_ctrl_rc = zx201_fttr_ctrl_write("tx_disable=1");
+		int rb_reg_rc = zx201_reg_write(ctx, ZX201_REG_DTX_TX_CFG, 0x01U);
+
+		if (rb_ctrl_rc == 0 && rb_reg_rc == 0) {
+			zx201_lease_disarm(ctx);
+			ctx->laser_on = false;
+		} else {
+			g_lease_expire_ctx = ctx;
+			ctx->laser_on = true;
+			fprintf(stderr, "zte-fttrd: laser-on rollback off failed "
+				"(fttr_ctrl=%d dtx=%d); leaving kernel lease to expire\n",
+				rb_ctrl_rc, rb_reg_rc);
+		}
 		zx201_led_update(ctx);
 		return rc;
+	}
+
+	if (on) {
+		ctx->laser_on = true;
+		if (g_lease_expire_ctx == ctx)
+			g_lease_expire_ctx = NULL;
+		zx201_boost_discovery(ctx, fttr_mono_sec());
 	} else {
+		bool off_ok = (off_ctrl_rc == 0 && off_reg_rc == 0 &&
+			       (!dtx_read_ok || dtx_off_confirmed)) ||
+			      ((off_ctrl_rc == 0 || off_reg_rc == 0) && dtx_off_confirmed);
+		if (!off_ok) {
+			int fail_rc = off_ctrl_rc < 0 ? off_ctrl_rc :
+				      (off_reg_rc < 0 ? off_reg_rc : -EIO);
+			ctx->laser_on = true;
+			g_lease_expire_ctx = ctx;
+			fprintf(stderr, "zte-fttrd: laser off failed "
+				"(fttr_ctrl=%d dtx=%d read_ok=%d confirmed=%d); "
+				"leaving kernel lease to expire\n",
+				off_ctrl_rc, off_reg_rc,
+				dtx_read_ok ? 1 : 0, dtx_off_confirmed ? 1 : 0);
+			zx201_led_update(ctx);
+			return fail_rc;
+		}
+		ctx->laser_on = false;
 		zx201_lease_disarm(ctx);
 	}
 	zx201_led_update(ctx);

@@ -86,7 +86,7 @@ function parseSec(raw) {
   const s = String(raw || '').trim();
   const o = { has: Boolean(s), kat: null, gcm: false, sha: false, sm4: false, pd0: '', bp: '', irqs: 0, pkts: 0, bytes: 0, err: 0, trng: 0, algs: [], fbk: 0 };
   if (!s) return o;
-  const rx = (k) => new RegExp(`(?:^|\\n)\\s*${k}:\\s*([^\\n]+)`).exec(s)?.[1] || '';
+  const rx = (k) => new RegExp(`(?:^|\\n)\\s*${k}\\s*:\\s*([^\\n]+)`).exec(s)?.[1] || '';
   const kN = (line, k) => +(new RegExp(`(?:^|\\s)${k}=(\\d+)`).exec(line)?.[1] || 0);
   o.kat = (rx('kat_selftest').split(/\s+/)[0] || '').toUpperCase() || null;
   o.gcm = /^ENABLED/i.test(rx('aes_gcm_hw'));
@@ -192,7 +192,17 @@ function buildHwDiag(ctx, st, act) {
   const zUsed = num(ofl.zcam_used, diag?.zcam_used, np.zcam_used, hn.zcam_used), zCap = pos(ofl.zcam_capacity, diag?.zcam_capacity, np.zcam_capacity, hn.zcam_capacity);
   const zPct = zUsed !== null && zCap ? Math.min(100, (zUsed / zCap) * 100) : null, zRdy = diag?.zcam_ready ?? np.zcam_ready ?? ofl.ready ?? null;
   const npuErr = num(ofl.error), npuPend = num(ofl.pending);
-  const hwZero = (ctOk === true && ctTot > 0 && ctHw === 0) || (diag?.hw_offload_zero_warning === true && (ctHw === null || ctHw === 0));
+  const { esp_rss: er, esp_ipv6: e6, qos_enabled: qe, l2br_armed: l2, fullcone_active: fca, fullcone: fc0, tcp_cc: tcc } = ofl;
+  const l2Obj = diag?.l2br || null;
+  const l2Armed = np.l2br_ppu_armed ?? (l2Obj?.present ? l2Obj.ppu_armed : l2);
+  const l2Unmapped = +(np.l2br_unmapped_rejects ?? l2Obj?.unmapped_rejects ?? 0);
+  const l2RejReason = l2Unmapped > 0 ? (l2Obj?.reject_reason || 'pon_omci_unmapped') : '';
+  const l2RejDev = l2Unmapped > 0 ? (l2Obj?.reject_dev || '') : '';
+  const l2PonBr = +(np.l2br_pon_bridges ?? l2Obj?.pon_bridges ?? 0);
+  const l2FdbHw = +(np.l2br_fdb_hw ?? l2Obj?.fdb_hw ?? 0);
+  const l2D13u = Boolean(np.l2br_d13u_armed ?? l2Obj?.d13u_armed);
+  const l2Healthy = l2Unmapped === 0 && l2PonBr > 0 && l2Armed === true;
+  const hwZero = !l2Healthy && ((ctOk === true && ctTot > 0 && ctHw === 0) || (diag?.hw_offload_zero_warning === true && (ctHw === null || ctHw === 0)));
   const fHw = ofl.flow_offloading_hw ?? hn.hw_offload_enabled ?? null, fSw = ofl.flow_offloading ?? hn.offload_enabled ?? null;
 
   const khzM = (...vs) => { const k = pos(...vs); return k ? Math.round(k / 1000) : null; };
@@ -213,7 +223,7 @@ function buildHwDiag(ctx, st, act) {
   const mloWarn = (mloOn || mlo?.configured) && (deg.length > 0 || (mlo?.active === false && Boolean(mlo?.reason || mlo?.last_error)));
 
   const hasEv = ofl.ready != null || zRdy != null || ctTot != null || hwFlows != null || zUsed != null;
-  const [tt, tl] = !hasCore ? ['danger', '采集失败'] : npuErr > 0 ? ['danger', `NPU错 ${fi(npuErr)}`] : deg.length ? ['warn', `${deg.join('/')} 未广播`] : ofl.ready === false || zRdy === false ? ['warn', '未就绪'] : hwZero ? ['warn', '硬解未命中'] : fHw === false ? ['warn', '硬解关闭'] : errs.length ? ['warn', '部分暂缺'] : hasEv ? ['ok', '硬件引擎正常'] : ['muted', '待采集'];
+  const [tt, tl] = !hasCore ? ['danger', '采集失败'] : npuErr > 0 ? ['danger', `NPU错 ${fi(npuErr)}`] : deg.length ? ['warn', `${deg.join('/')} 未广播`] : l2Unmapped > 0 ? ['warn', 'L2 桥被拒'] : ofl.ready === false || zRdy === false ? ['warn', '未就绪'] : hwZero ? ['warn', '硬解未命中'] : fHw === false ? ['warn', '硬解关闭'] : errs.length ? ['warn', '部分暂缺'] : hasEv ? ['ok', '硬件引擎正常'] : ['muted', '待采集'];
 
   root.appendChild(renderSectionHeader('硬件引擎诊断', `${model} · ${wChip}${upd ? ` · ${fclk(upd)}` : ''}`, D('row', rb(tt, tl), B(ref ? '刷新中…' : '刷新', act.onRefresh, '', { disabled: ref }))));
 
@@ -222,6 +232,7 @@ function buildHwDiag(ctx, st, act) {
     return root;
   }
   if (errs.length) root.appendChild(actAlert('warn', `部分遥测接口采集失败（${errs.length} 项）`, errs.map((e) => `${e.label}(${e.message})`).join(' · '), '重试', act.onRefresh));
+  if (l2Unmapped > 0) root.appendChild(actAlert('warn', `光猫 L2 硬件桥被拒 (${l2RejReason || 'pon_omci_unmapped'})`, `${l2RejDev || 'br-wan-bridge'} 当前走 CPU 软桥接；开启 l2br_epon_untagged / l2br_gpon_untagged 可启用硬件直通。`, '流控 →', go(ctx, 'traffic/qos')));
   if (hwZero) root.appendChild(actAlert('warn', '活跃连接尚未命中 NPU 硬件流表', `活跃 ${fi(ctTot)} 条，硬件流 0（软快转 ${fi(ctSw)}）。`, '流控 →', go(ctx, 'traffic/qos')));
   if (mloWarn || deg.length) root.appendChild(actAlert('danger', deg.length ? `${deg.join(' / ')} 射频未广播` : 'MLO 未就绪', cat(num(mlo?.links) !== null && `MLO ${mlo.links}/2`, mlo?.reason || mlo?.last_error || '核查信道频宽'), 'Wi-Fi →', go(ctx, 'wireless/radios')));
 
@@ -292,13 +303,17 @@ function buildHwDiag(ctx, st, act) {
   );
   root.appendChild(D('grid-2', woeCard, buildSecCard(ctx, sec, errs.find((e) => e.key === 'sec')?.message || '', diag?.sec_debugfs_present)));
 
-  const { esp_rss: er, esp_ipv6: e6, qos_enabled: qe, l2br_armed: l2, fullcone_active: fca, fullcone: fc0, tcp_cc: tcc } = ofl;
   const zxR = ofl.zx279201_ready ?? hn.zx279201_ready ?? null, zx10 = ofl.zx279201_10g_link ?? null, zxP = ofl.zx279201_phy_link ?? null;
   const zxSp = pos(ofl.zx279201_speed_mbps, hn.zx279201_speed_mbps), sfp = Boolean(hn.sfp_combo && hn.sfp_active), sfpSp = pos(hn.sfp_speed, zxSp);
   const phyT = sfp ? `SFP 光口激活${sfpSp ? ` · ${sfpSp} Mbps` : ''}` : zxP === true ? `RJ45${zxSp ? `·${zxSp}M` : ''}${ofl.zx279201_duplex ? ` ${ofl.zx279201_duplex}` : ''}` : zxP === false ? '未接' : '--';
   const fcK = fca != null || fc0 != null || hn.fullcone != null, fc = fca === true || +fc0 > 0 || +hn.fullcone > 0;
   const cc = tcc ? String(tcc) : '', mc = ofl.mcast_offload ?? hn.mcast_offload ?? null;
   const sw = (v, a, b) => (v === true ? a : v === false ? b : '--');
+  const l2Val = l2Unmapped > 0
+    ? `${l2RejReason || 'pon_omci_unmapped'}${l2RejDev ? `(${l2RejDev})` : ''}`
+    : l2Healthy
+      ? `桥${l2PonBr}${l2D13u ? '·D13U' : ''}·FDB${l2FdbHw}`
+      : l2Armed ? '就绪' : l2Armed === false ? '常规' : '--';
 
   const matrix = [
     ...(hasZx ? [
@@ -309,7 +324,7 @@ function buildHwDiag(ctx, st, act) {
     [fcK && fc ? 'ok' : 'muted', 'FullCone', !fcK ? '--' : fc ? 'NAT1' : '标准'],
     [/^bbr$/i.test(cc) ? 'ok' : cc ? 'info' : 'muted', 'TCP 拥塞', cc ? cc.toUpperCase() : '--'],
     [er ? 'ok' : 'muted', 'ESP RSS/v6', er == null && e6 == null ? '--' : `${sw(er, 'RSS开', 'RSS关')}·${sw(e6, 'v6开', 'v6关')}`],
-    [qe ? 'ok' : 'muted', 'QoS / L2', qe != null || l2 != null ? `QoS${qe ? '开' : '关'}·L2${l2 ? '就绪' : '常规'}` : '--'],
+    [l2Unmapped > 0 ? 'warn' : qe || l2Healthy ? 'ok' : 'muted', 'QoS / L2', qe != null || l2Armed != null || l2Unmapped > 0 ? `QoS${qe ? '开' : '关'}·L2${l2Val}` : '--'],
     [mc ? 'ok' : 'muted', '组播硬解', mc === true ? `开(${fi(num(ofl.mcast_active_groups, hn.mcast_active_groups) ?? 0)})` : mc === false ? '关' : '--'],
   ];
 
@@ -374,7 +389,11 @@ async function renderHwDiagTab(ctx) {
  * ============================================================================ */
 
 function timeAxis(frames) {
-  const n = frames.length, ts = frames.map((f) => pos(f?.ts_sec)), v = ts.filter((t) => t !== null);
+  const n = frames.length;
+  const up = frames.map((f) => num(f?.uptime_ms));
+  const hasMono = up.filter((t) => t !== null && t >= 0).length >= 2;
+  const ts = hasMono ? up : frames.map((f) => pos(f?.ts_sec));
+  const v = ts.filter((t) => t !== null);
   const minT = v.length >= 2 ? Math.min(...v) : null, maxT = v.length >= 2 ? Math.max(...v) : null, useT = minT !== null && maxT > minT;
   const ratio = (i) => (n <= 1 ? 0.5 : useT && ts[i] !== null ? Math.max(0, Math.min(1, (ts[i] - minT) / (maxT - minT))) : Math.max(0, Math.min(1, i / (n - 1))));
   const near = (r) => {
@@ -386,7 +405,8 @@ function timeAxis(frames) {
     for (let i = 0; i < n; i++) if (ts[i] !== null) { const d = Math.abs(ts[i] - tgt); if (d < bd) { bd = d; bi = i; } }
     return bi;
   };
-  return { span: useT ? Math.max(0, maxT - minT) : Math.max(0, n - 1), ratio, near };
+  const span = useT ? (hasMono ? (maxT - minT) / 1000 : maxT - minT) : n - 1;
+  return { span: Math.max(0, span), ratio, near };
 }
 
 function buildChart({ title, unit, frames, axis, series, minB = null, maxB = null, fIdx = -1, onPick }) {
@@ -510,7 +530,7 @@ function buildBlackbox(ctx, bb, act) {
 
   const marks = aIdx.map((i) => {
     const f = frames[i], t = anomTone(f.anomaly_flags), col = t === 'danger' ? 'var(--red-dot)' : t === 'warn' ? 'var(--amber-dot)' : 'var(--blue)';
-    return h('button', { type: 'button', title: `#${f.seq}(${fclk(f.ts_sec)})`, 'aria-label': `跳转至异常帧 #${f.seq}`, onClick: () => pickIdx(i, true, true), style: `${BAR}left:${(axis.ratio(i) * 100).toFixed(3)}%;width:3px;padding:0;border:0;background:${col};cursor:pointer` });
+    return h('button', { type: 'button', title: `#${f.seq}(${fclk(f.ts_sec)})`, 'aria-label': `跳转至异常帧 #${f.seq}`, onClick: () => pickIdx(i, true, true, true), style: `${BAR}left:${(axis.ratio(i) * 100).toFixed(3)}%;width:3px;padding:0;border:0;background:${col};cursor:pointer` });
   });
   if (fIdx >= 0 && fIdx < n) marks.push(h('span', { title: `冻结#${frz.trigger_seq}`, style: `${BAR}pointer-events:none;left:${(axis.ratio(fIdx) * 100).toFixed(3)}%;width:2px;background:var(--amber)` }));
   const tCur = h('span', { style: `${ABS}${BAR}left:${(axis.ratio(sIdx) * 100).toFixed(3)}%;width:2px;background:var(--blue)` });
@@ -524,7 +544,7 @@ function buildBlackbox(ctx, bb, act) {
       ? { title: 'ZCAM', unit: '槽', minB: 0, series: [mkS('ZCAM', 'var(--blue)', (f) => f.zcam_used, (v) => `${fi(v)}槽`)] }
       : { title: '光功率 (dBm)', unit: 'dBm', minB: -32, maxB: -5, series: [mkS('RX', 'var(--blue)', (f) => f.optical_rx_dbm, (v) => `${v.toFixed(2)}dBm`)] };
 
-  const onCh = (i, drag) => (i === null ? (bb.tOpen && drawTbl()) : pickIdx(i, !drag, true));
+  const onCh = (i, drag) => (i === null ? (bb.tOpen && drawTbl()) : pickIdx(i, !drag, true, true));
   const charts = [
     { title: 'CPU/软中断 (%)', unit: '%', minB: 0, maxB: 100, series: [mkS('CPU', 'var(--chart-down)', frameCpu, (v) => `${v.toFixed(1)}%`), mkS('SIRQ', 'var(--amber-dot)', (f) => f.cpu_softirq_pct, (v) => `S${v.toFixed(1)}%`, true)] },
     { title: '可用内存 (MB)', unit: 'MB', minB: 0, series: [mkS('内存', 'var(--chart-up)', fMemMb, (v) => `${v}MB`)] },
@@ -544,7 +564,7 @@ function buildBlackbox(ctx, bb, act) {
     if (!list.length) { tbody.appendChild(h('tr', null, h('td', { colspan: '10', class: 'ta-center hint' }, '无匹配帧'))); return; }
     for (const i of list) {
       const f = frames[i], sel = i === sIdx, c = frameCpu(f), an = decAnom(f.anomaly_flags), mm = fMemMb(f);
-      tbody.appendChild(h('tr', { style: `cursor:pointer${sel ? ';background:var(--hl);font-weight:600' : ''}`, onClick: () => pickIdx(i, true, true) },
+      tbody.appendChild(h('tr', { style: `cursor:pointer${sel ? ';background:var(--hl);font-weight:600' : ''}`, onClick: () => pickIdx(i, true, true, true) },
         h('td', { class: 'mono' }, `#${f.seq ?? i}`, sel ? S('badge badge-info', '当前') : null),
         td(fclk(f.ts_sec)), td(tierB(f.sampling_tier), 0), td(fPct(c)), td(mm !== null ? `${mm}M` : '--'),
         td(f.wan_rx_kbps != null || f.wan_tx_kbps != null ? `↓${fMbps(f.wan_rx_kbps)}/↑${fMbps(f.wan_tx_kbps)}M` : '--'),
@@ -558,7 +578,9 @@ function buildBlackbox(ctx, bb, act) {
   const f0 = frames[0], fM = frames[(n - 1) >> 1], fL = frames[n - 1];
   function syncView(i) {
     const f = frames[i]; if (!f) return;
-    const lt = pos(fL?.ts_sec), ct = pos(f.ts_sec), diff = lt && ct ? Math.max(0, lt - ct) : Math.max(0, n - 1 - i);
+    const lu = num(fL?.uptime_ms), cu = num(f.uptime_ms);
+    const lt = pos(fL?.ts_sec), ct = pos(f.ts_sec);
+    const diff = lu !== null && cu !== null && lu >= cu ? (lu - cu) / 1000 : lt && ct && lt >= ct ? lt - ct : Math.max(0, n - 1 - i);
     curB.textContent = `#${f.seq ?? i}·${fclk(f.ts_sec)}`;
     offB.textContent = i === n - 1 ? '最新' : `-${fspan(diff)}`;
     clearEl(tSlot); tSlot.appendChild(tierB(f.sampling_tier));
@@ -583,7 +605,9 @@ function buildBlackbox(ctx, bb, act) {
     for (const ch of charts) ch.setCursor(i);
   }
 
-  function pickIdx(ni, rebuild = true, enterRep = false) {
+  const playBtn = B(play ? '⏸ 暂停' : '▶ 回放', () => act.onPlay(sIdx, n));
+  function pickIdx(ni, rebuild = true, enterRep = false, fromUser = false) {
+    if (fromUser && bb.play) { act.onStop?.(); playBtn.textContent = '▶ 回放'; }
     sIdx = Math.max(0, Math.min(n - 1, Math.round(ni)));
     slider.value = String(sIdx);
     act.onPick(frames[sIdx], enterRep);
@@ -596,12 +620,12 @@ function buildBlackbox(ctx, bb, act) {
     if (rebuild && bb.tOpen) drawTbl();
   }
 
-  slider.addEventListener('input', () => pickIdx(+slider.value, false, true));
-  slider.addEventListener('change', () => pickIdx(+slider.value, true, true));
-  const jumpA = (d) => { if (aIdx.length) pickIdx(d < 0 ? [...aIdx].reverse().find((i) => i < sIdx) ?? aIdx[aIdx.length - 1] : aIdx.find((i) => i > sIdx) ?? aIdx[0], true, true); };
+  slider.addEventListener('input', () => pickIdx(+slider.value, false, true, true));
+  slider.addEventListener('change', () => pickIdx(+slider.value, true, true, true));
+  const jumpA = (d) => { if (aIdx.length) pickIdx(d < 0 ? [...aIdx].reverse().find((i) => i < sIdx) ?? aIdx[aIdx.length - 1] : aIdx.find((i) => i > sIdx) ?? aIdx[0], true, true, true); };
 
   root.appendChild(renderCard(cHead('时间轴回放', tlBadge, headCta), D('stack',
-    DS('spread', 'flex-wrap:wrap;gap:8px', D('row', curB, offB, tSlot, aSlot), D('row', B(play ? '⏸ 暂停' : '▶ 回放', () => act.onPlay(sIdx, n)), ...(aIdx.length ? [B('◀异常', () => jumpA(-1)), B('异常▶', () => jumpA(1))] : []), ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}s`, () => pickIdx(sIdx + d, true, true))))),
+    DS('spread', 'flex-wrap:wrap;gap:8px', D('row', curB, offB, tSlot, aSlot), D('row', playBtn, ...(aIdx.length ? [B('◀异常', () => jumpA(-1)), B('异常▶', () => jumpA(1))] : []), ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}s`, () => pickIdx(sIdx + d, true, true, true))))),
     D('soft-panel', track, slider, D('spread hint mono', S(null, `#${f0.seq}·${fclk(f0.ts_sec)}`), S(null, `#${fM.seq}·${fclk(fM.ts_sec)}`), S(null, `#${fL.seq}·${fclk(fL.ts_sec)}`))),
     D('stat-grid-5', ...ms.map((m) => m.el)),
     exMeta
@@ -692,6 +716,7 @@ async function renderBlackboxTab(ctx) {
       onPick: (f, rep) => { if (!f) return; bb.selSeq = f.seq; if (rep) { bb.fol = false; ctx.store?.enterReplay?.(f); } },
       onLive: () => { stop(); bb.fol = true; bb.src = 'ring'; bb.selSeq = null; ctx.store?.exitReplay?.(); toast(ctx, '已恢复实时', 'ok', 2000); load(false, 'ring'); },
       onPlay: togglePlay,
+      onStop: stop,
       onM4: (m) => { bb.m4 = m; paint(); },
       onMode: (m) => { bb.tMode = m; },
     });

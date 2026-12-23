@@ -221,6 +221,7 @@ struct zmeshd_state {
 	int8_t                     node_ft_pushed[ZMESH_MAX_NODES];
 	uint16_t                   node_ft_mdid[ZMESH_MAX_NODES];
 	struct zmesh_node_renew    node_renew[ZMESH_MAX_NODES]; /* parallel to nodes[] */
+	bool                       node_wsc_m2_sent[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	uint32_t                   profile_crc; /* names and keys node_renew[] is about */
 	uint32_t                   profile_crc_all; /* the same with what zte_acd adds */
 	uint64_t                   ft_transitions;
@@ -1342,6 +1343,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	st->node_client_cnt[st->node_count] = 0U;
 	st->node_bss_cnt[st->node_count] = 0U;
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
+	st->node_wsc_m2_sent[st->node_count] = false;
 	if (is_new_out)
 		*is_new_out = true;
 	return (int)(st->node_count++);
@@ -1616,6 +1618,7 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	st->node_client_cnt[st->node_count] = 0U;
 	st->node_bss_cnt[st->node_count] = 0U;
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
+	st->node_wsc_m2_sent[st->node_count] = false;
 	st->node_count++;
 	return nd;
 }
@@ -4527,6 +4530,10 @@ static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int w
 
 	st->wsc_handshakes++;
 	/* An M1 may name another MAC than its sender: that one is done as well */
+	if (widx >= 0 && (size_t)widx < st->node_count)
+		st->node_wsc_m2_sent[widx] = true;
+	if (sidx >= 0 && (size_t)sidx < st->node_count)
+		st->node_wsc_m2_sent[sidx] = true;
 	if (sidx >= 0 && widx != sidx)
 		renew_note_m2(st, widx, bands, assumed_single);
 	renew_note_m2(st, sidx >= 0 ? sidx : widx, bands, assumed_single);
@@ -4912,6 +4919,14 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		zmesh_json_escape(elay, sizeof(elay), nd->eth_layout);
 		zmesh_json_escape(etxst, sizeof(etxst), nd->tx_status);
 
+		bool is_m2 = st->node_wsc_m2_sent[i];
+#ifndef ZMESH_NO_WSC
+		bool is_enr = enrolled_or_alias_has(st, nd->al_mac);
+#else
+		bool is_enr = false;
+#endif
+		bool is_mgd = nd->encrypted_ready || nd->ssh_managed || is_m2 || is_enr;
+
 		n = snprintf(out + pos, out_sz - pos,
 			     "%s{\"node_id\":\"%s\",\"al_mac\":\"%s\",\"name\":\"%s\","
 			     "\"vendor\":\"%s\",\"model\":\"%s\",\"serial_number\":\"%s\",\"gpon_sn\":\"%s\",\"proto_id\":\"%s\","
@@ -4919,7 +4934,8 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     "\"hw_ver\":\"%s\",\"eth_layout\":\"%s\",\"role\":\"%s\","
 			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
-			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
+			     "\"encrypted_ready\":%s,\"wsc_m2_sent\":%s,\"enrolled\":%s,"
+			     "\"need_re_pair\":%s,\"tx_status\":\"%s\","
 			     "\"ssh_managed\":%s,\"managed\":%s,\"online\":%s,\"rx_packets\":%u,"
 			     "\"last_seen_ms\":%llu,"
 			     "\"capabilities\":{\"led\":%s,\"locate\":%s,\"reboot\":%s,"
@@ -4937,10 +4953,12 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     (unsigned)nd->link_tx_mbps, (unsigned)nd->link_rx_mbps,
 			     (int)nd->light_state,
 			     nd->encrypted_ready ? "true" : "false",
+			     is_m2 ? "true" : "false",
+			     is_enr ? "true" : "false",
 			     nd->need_re_pair ? "true" : "false",
 			     etxst,
 			     nd->ssh_managed ? "true" : "false",
-			     (nd->encrypted_ready || nd->ssh_managed) ? "true" : "false",
+			     is_mgd ? "true" : "false",
 			     nd->online ? "true" : "false",
 			     (unsigned)nd->rx_packets,
 			     (unsigned long long)nd->last_seen_ms,
@@ -5270,7 +5288,12 @@ static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_s
 
 	zmesh_format_mac(st->net.local_mac, al_mac_s);
 	for (i = 0U; i < st->node_count; ++i) {
-		if (st->nodes[i].encrypted_ready || st->nodes[i].ssh_managed) {
+		bool is_enr = false;
+#ifndef ZMESH_NO_WSC
+		is_enr = enrolled_or_alias_has(st, st->nodes[i].al_mac);
+#endif
+		if (st->nodes[i].encrypted_ready || st->nodes[i].ssh_managed ||
+		    st->node_wsc_m2_sent[i] || is_enr) {
 			managed_total++;
 			if (st->nodes[i].online)
 				managed_online++;
@@ -5356,6 +5379,13 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	struct zmesh_action_ir sync_act;
 	size_t i, sent = 0U;
 
+	if (!st || st->role == ZMESH_ROLE_AGENT) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,"
+			       "\"message\":\"zmesh.sync registrar RPC rejected in agent role\"}}\n");
+		return;
+	}
+
 	(void)json_get_bool(req, "remote_only", &remote_only);
 	(void)json_get_bool(req, "sync_local", &sync_local);
 	allow_local = (!remote_only && sync_local);
@@ -5393,6 +5423,15 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 		if (zmeshd_ir_exec_action(&st->ir, &host, &st->nodes[i], &sync_act) == ZMESH_OK)
 			node_sent = true;
 		if (zmeshd_ir_lower_intent(&st->ir, &st->nodes[i], &st->intent, &st->rpc_tx) == ZMESH_OK) {
+			if (st->rpc_tx.ethertype == ZMESH_ETH_P_1905 &&
+			    st->rpc_tx.len >= 17U &&
+			    st->rpc_tx.buf[2] == 0x00U &&
+			    st->rpc_tx.buf[3] == (uint8_t)ZMESH_CMDU_AP_AUTOCFG_RENEW &&
+			    st->rpc_tx.buf[8] == ZMESH_TLV_AL_MAC &&
+			    st->rpc_tx.buf[9] == 0x00U && st->rpc_tx.buf[10] == 0x06U &&
+			    !zmesh_mac_is_zero(st->net.local_mac)) {
+				memcpy(st->rpc_tx.buf + 11U, st->net.local_mac, 6U);
+			}
 			if (zmeshd_net_send_l2(&st->net, st->rpc_tx.dst_mac, st->rpc_tx.ethertype,
 					       st->rpc_tx.buf, st->rpc_tx.len) == ZMESH_OK)
 				node_sent = true;
@@ -5865,6 +5904,8 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 						(st->node_count - i - 1U) * sizeof(st->node_ft_mdid[0]));
 					memmove(&st->node_renew[i], &st->node_renew[i + 1U],
 						(st->node_count - i - 1U) * sizeof(st->node_renew[0]));
+					memmove(&st->node_wsc_m2_sent[i], &st->node_wsc_m2_sent[i + 1U],
+						(st->node_count - i - 1U) * sizeof(st->node_wsc_m2_sent[0]));
 				}
 				st->node_count--;
 				/* Explicit user unbind clears boot hetero latch so 11r can recover immediately */

@@ -523,16 +523,91 @@ fn parse_nl80211_rate_info(data: &[u8]) -> (Option<f64>, Option<&'static str>) {
 
 #[cfg(any(target_os = "linux", test))]
 fn wifi_std_rank(s: &str) -> u8 {
-    if s.contains("Wi-Fi 7") {
+    let up = s.to_ascii_uppercase();
+    if s.contains("Wi-Fi 7") || up.contains("EHT") || up.contains("11BE") {
         4
-    } else if s.contains("Wi-Fi 6") {
+    } else if s.contains("Wi-Fi 6") || up.contains("11AX") {
         3
-    } else if s.contains("Wi-Fi 5") {
+    } else if s.contains("Wi-Fi 5") || up.contains("11AC") {
         2
-    } else if s.contains("Wi-Fi 4") {
+    } else if s.contains("Wi-Fi 4") || up.contains("11N") {
         1
     } else {
         0
+    }
+}
+
+/// Merge station telemetry across multiple AP interfaces so MLO clients retain
+/// stronger signal, max TX/RX rates, and highest Wi-Fi standard instead of being overwritten.
+#[cfg(any(target_os = "linux", test))]
+fn merge_wifi_client_info(
+    map: &mut BTreeMap<String, WifiClientInfo>,
+    mac: String,
+    incoming: WifiClientInfo,
+) {
+    let Some(existing) = map.get_mut(&mac) else {
+        map.insert(mac, incoming);
+        return;
+    };
+    let prev_sig = existing.signal_dbm;
+    let inc_sig = incoming.signal_dbm;
+    let inc_better_sig = match (prev_sig, inc_sig) {
+        (None, Some(_)) => true,
+        (Some(p), Some(i)) => i > p,
+        _ => false,
+    };
+    let inc_mlo_upgrade = incoming.mld_sta && !existing.mld_sta;
+
+    existing.is_wireless |= incoming.is_wireless;
+    if incoming.associated {
+        if !existing.associated || inc_mlo_upgrade || (inc_better_sig && existing.mld_sta == incoming.mld_sta) {
+            if !incoming.ifname.is_empty() {
+                existing.ifname = incoming.ifname;
+            }
+        }
+        existing.associated = true;
+    } else if existing.ifname.is_empty() && !incoming.ifname.is_empty() {
+        existing.ifname = incoming.ifname;
+    }
+
+    if inc_better_sig {
+        existing.signal_dbm = inc_sig;
+        if incoming.noise_dbm.is_some() {
+            existing.noise_dbm = incoming.noise_dbm;
+        }
+    } else if existing.noise_dbm.is_none() && incoming.noise_dbm.is_some() {
+        existing.noise_dbm = incoming.noise_dbm;
+    }
+    if let (Some(sig), Some(noise)) = (existing.signal_dbm, existing.noise_dbm) {
+        existing.snr = Some(sig - noise);
+    } else if existing.snr.is_none() {
+        existing.snr = incoming.snr;
+    }
+
+    if let Some(r) = incoming.rx_rate_mbps {
+        if existing.rx_rate_mbps.map_or(true, |cur| r > cur) {
+            existing.rx_rate_mbps = Some(r);
+        }
+    }
+    if let Some(r) = incoming.tx_rate_mbps {
+        if existing.tx_rate_mbps.map_or(true, |cur| r > cur) {
+            existing.tx_rate_mbps = Some(r);
+        }
+    }
+
+    existing.mld_sta |= incoming.mld_sta;
+    let inc_rank = wifi_std_rank(&incoming.wifi_standard);
+    let cur_rank = wifi_std_rank(&existing.wifi_standard);
+    if inc_rank > cur_rank
+        || (existing.wifi_standard.is_empty() && !incoming.wifi_standard.is_empty())
+        || (inc_rank == cur_rank
+            && incoming.wifi_standard.contains("MLO")
+            && !existing.wifi_standard.contains("MLO"))
+    {
+        existing.wifi_standard = incoming.wifi_standard;
+    }
+    if existing.mld_sta && !existing.wifi_standard.is_empty() && !existing.wifi_standard.contains("MLO") {
+        existing.wifi_standard = format!("{} MLO", existing.wifi_standard);
     }
 }
 
@@ -1077,7 +1152,7 @@ mod nl80211_linux {
                 match step {
                     NlDumpStep::Done => {
                         for (k, v) in staged {
-                            map.insert(k, v);
+                            merge_wifi_client_info(map, k, v);
                         }
                         break;
                     }
@@ -1155,6 +1230,54 @@ pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> BTreeMap<String, WifiCl
 mod tests {
     use super::*;
     use zwrt_netd::netlink::NlMsgBuilder;
+
+    #[test]
+    fn merge_wifi_client_info_preserves_stronger_mlo_telemetry() {
+        let mut map = BTreeMap::new();
+        let mac = "aa:bb:cc:dd:ee:01".to_string();
+        merge_wifi_client_info(
+            &mut map,
+            mac.clone(),
+            WifiClientInfo {
+                is_wireless: true,
+                associated: true,
+                ifname: "phy0-ap0".to_string(),
+                signal_dbm: Some(-42),
+                noise_dbm: Some(-92),
+                snr: Some(50),
+                rx_rate_mbps: Some(2882.4),
+                tx_rate_mbps: Some(4323.5),
+                wifi_standard: "Wi-Fi 7 MLO".to_string(),
+                mld_sta: true,
+            },
+        );
+        // Second AP interface reports weaker legacy/non-MLO view -> must NOT downgrade!
+        merge_wifi_client_info(
+            &mut map,
+            mac.clone(),
+            WifiClientInfo {
+                is_wireless: true,
+                associated: true,
+                ifname: "phy1-ap0".to_string(),
+                signal_dbm: Some(-65),
+                noise_dbm: Some(-90),
+                snr: Some(25),
+                rx_rate_mbps: Some(1200.0),
+                tx_rate_mbps: Some(5100.0),
+                wifi_standard: "Wi-Fi 6".to_string(),
+                mld_sta: false,
+            },
+        );
+        let merged = map.get(&mac).unwrap();
+        assert_eq!(merged.ifname, "phy0-ap0");
+        assert_eq!(merged.signal_dbm, Some(-42));
+        assert_eq!(merged.noise_dbm, Some(-92));
+        assert_eq!(merged.snr, Some(50));
+        assert_eq!(merged.rx_rate_mbps, Some(2882.4));
+        assert_eq!(merged.tx_rate_mbps, Some(5100.0));
+        assert_eq!(merged.wifi_standard, "Wi-Fi 7 MLO");
+        assert!(merged.mld_sta);
+    }
 
     #[test]
     fn wifi7_cache_bypass_and_generation_guard() {

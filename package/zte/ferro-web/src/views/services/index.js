@@ -13,7 +13,17 @@ const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools'
 const S = '/api/services/';
 const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里', '223.5.5.5'], ['腾讯', '119.29.29.29'], ['114DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
-const DDNS_SVCS = ['cloudflare.com-v4', 'alidns.com', 'dnspod.cn', 'duckdns.org', 'no-ip.com', 'dynv6.com'];
+const DDNS_BUILT_IN = new Set(['duckdns.org', 'dynv6.com', '3322.org', 'oray.com']);
+const DDNS_SVCS = [
+  ['duckdns.org', 'duckdns.org (内置)'],
+  ['dynv6.com', 'dynv6.com (内置)'],
+  ['3322.org', '3322.org (内置)'],
+  ['oray.com', 'oray.com (内置)'],
+  ['cloudflare.com-v4', 'cloudflare.com-v4 (需扩展包)'],
+  ['dnspod.cn', 'dnspod.cn (需扩展包)'],
+  ['no-ip.com', 'no-ip.com (需扩展包)'],
+  ['alidns.com', 'alidns.com (需扩展包)'],
+];
 const LTO = { timeoutMs: 60000 }, STO = { timeoutMs: 30000 };
 const SM = 'btn btn-sm', PRI = 'btn btn-primary btn-sm', DNG = 'btn btn-danger btn-sm', GHO = 'btn btn-ghost btn-sm';
 const REND = { justifyContent: 'flex-end', gap: '6px' }, MUTED = { fontSize: '12.5px', color: 'var(--muted)' };
@@ -131,7 +141,7 @@ const isDns = (raw) => {
   const h0 = s.replace(/^\[|\]$/g, '');
   return isV4(h0) || isV6(h0);
 };
-const isLease = (s) => { const t = lo(s); if (t === 'infinite') return true; const m = t.match(/^(\d+)([smhd])?$/); return Boolean(m && Number(m[1]) > 0); };
+const isLease = (s) => { const t = lo(s); if (t === 'infinite') return true; const m = t.match(/^(\d+)([smhdw])?$/); return Boolean(m && Number(m[1]) > 0); };
 const fmtRem = (e) => { if (e === 0 || e === '0') return '永久'; const n = Number(e || 0); if (!n) return '--'; const d = n - Math.floor(Date.now() / 1000); return d <= 0 ? '已过期' : fmtDuration(d); };
 const pfx = (ip) => (isV4(ip) ? ip : '192.168.10.1').replace(/\.\d+$/, '');
 const poolRng = (ip, s, l) => { const a = Number(s || 100), b = Number(l || 150), n = (v4U(isV4(ip) ? ip : '192.168.10.1') & 0xffffff00) >>> 0; return a > 0 && b > 0 ? `${uV4(n + Math.min(254, a))} – ${uV4(n + Math.min(254, a + b - 1))}` : `${pfx(ip)}.x`; };
@@ -166,7 +176,7 @@ async function renderDhcp(c, rel, vs) {
   for (const s of statics) { for (const m of getMacs(s)) byMac.set(lo(m), s); if (s.ip) byIp.set(tr(s.ip), s); }
   const pFl = (r) => (Array.isArray(r) ? r : tr(r).split(/[\s,]+/)).map(tr).filter(Boolean);
   const isWan = (p) => /^wan/i.test(tr(p?.interface || p?.name));
-  const pV6 = (p) => { const w = isWan(p) && Boolean(p.ignore); return { w, v6: w ? 'disabled' : (p.dhcpv6 || 'disabled'), ra: w ? 'disabled' : (p.ra || 'disabled'), ndp: w ? 'disabled' : (p.ndp || 'disabled') }; };
+  const pV6 = (p) => ({ w: isWan(p) && Boolean(p.ignore), v6: p.dhcpv6 || 'disabled', ra: p.ra || 'disabled', ndp: p.ndp || 'disabled' });
 
   function openPool(p) {
     if (!gW(c)) return;
@@ -260,9 +270,9 @@ async function renderDhcp(c, rel, vs) {
       ['start', 'IPv4 范围', 1, (r) => r.ignore ? '不分配' : `${r.start ?? 100} 起 · ${r.limit ?? 150} 台`],
       ['leasetime', '租期', 1, (r) => r.ignore ? '--' : (r.leasetime || '12h')],
       ['dhcpv6', 'IPv6 (DHCPv6/RA/NDP)', 1, (r) => {
-        const v = pV6(r); if (v.w) return '已关闭 (WAN)'; if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return '已关闭';
+        const v = pV6(r); if (v.v6 === 'disabled' && v.ra === 'disabled' && v.ndp === 'disabled') return v.w ? '已关闭 (WAN)' : '已关闭';
         const fl = pFl(r.ra_flags).map((f) => f === 'managed-config' ? 'M' : f === 'other-config' ? 'O' : f);
-        return `${v.v6}/${v.ra}/${v.ndp} (${[asB(r.ra_slaac, true) ? 'SLAAC' : '关SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
+        return `${v.v6}/${v.ra}/${v.ndp} (${[asB(r.ra_slaac, !v.w) ? 'SLAAC' : '关SLAAC', ...(fl.length ? [fl.join('+')] : [])].join(', ')})`;
       }],
       ['ignore', '状态', (r) => onBg(!r.ignore)],
       ['_ops', '操作', 2, (r) => aBtn(c, '配置', () => openPool(r))],
@@ -303,6 +313,7 @@ async function renderDns(c, rel) {
   }
   on(newI, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addS(newI.value); } });
 
+  const ovrC = d.managed_by ? chk(false) : null;
   const svB = aBtn(c, '保存 DNS 策略', null, { type: 'submit', cls: 'btn btn-primary' });
   const form = h('form', {
     class: 'stack',
@@ -311,16 +322,18 @@ async function renderDns(c, rel) {
       const p = tr(newI.value); if (p && !addS(p) && !srvs.includes(p)) return;
       const cs = Number(csI.value);
       if (srvs.some((s) => !isDns(s)) || !Number.isInteger(cs) || cs < 0 || cs > 50000) return msg(c, 'DNS 参数无效', 'warn');
-      if (nrC.checked && !srvs.length) return msg(c, '开启忽略运营商 DNS 须至少配置一个上游', 'warn');
+      if (nrC.checked && !srvs.some((s) => !s.startsWith('/'))) return msg(c, '开启忽略运营商 DNS 须至少配置一个全局上游', 'warn');
+      if (d.managed_by && !ovrC?.checked) return msg(c, `DNS 当前由 ${d.managed_by} 接管，请先勾选确认覆盖`, 'warn');
       svB.disabled = true;
-      try { await post(c, API.dns, { action: 'update_dns', cachesize: String(cs), noresolv: nrC.checked, rebind_protection: rbC.checked, servers: srvs }, { ok: 'DNS 已生效', rel }); }
+      try { await post(c, API.dns, { action: 'update_dns', cachesize: String(cs), noresolv: nrC.checked, rebind_protection: rbC.checked, servers: srvs, ...(d.managed_by ? { force_override: true } : {}) }, { ok: 'DNS 已生效', rel }); }
       catch (e) { msg(c, eTxt(e), 'danger'); } finally { svB.disabled = isRep(c); }
     },
   },
-    d.managed_by ? al('info', `DNS 由 ${d.managed_by} 接管`, '修改上游前请确认分流链路。') : null,
+    d.managed_by ? al('info', `DNS 由 ${d.managed_by} 接管`, '修改上游前请确认分流链路，并勾选下方确认覆盖。') : null,
     sH, rw(newI, aBtn(c, '+ 添加', () => addS(newI.value))),
     pills(DNS_PRE.map(([l, ip]) => [`+ ${l}`, ip]), addS, { disabled: isRep(c), 'data-mutates-hw': 'true' }),
-    sw('忽略运营商 DNS (noresolv)', '仅转发自定义上游', nrC),
+    sw('忽略运营商 DNS (noresolv)', '仅转发自定义全局上游', nrC),
+    ovrC ? sw(`确认覆盖 ${d.managed_by} 策略`, '强制写入 custom upstream', ovrC) : null,
     det('缓存与安全', st(gr(fi('缓存数', csI)), sw('防 DNS 重绑定', '拦截内网异常响应', rbC))),
     re(svB)
   );
@@ -370,7 +383,8 @@ async function renderLan(c, rel, vs) {
 
   function openLan() {
     if (!gW(c) || !lan) return;
-    const ipI = inp(lan.ipaddr, '192.168.10.1'), mI = inp(lan.netmask || '255.255.255.0', '255.255.255.0'), v6S = so([['60', '/60'], ['64', '/64'], ['disabled', '禁用']], ip6 || 'disabled');
+    const ipI = inp(lan.ipaddr, '192.168.10.1'), mI = inp(lan.netmask || '255.255.255.0', '255.255.255.0');
+    const v6S = so([['60', '/60'], ['64', '/64'], ['56', '/56'], ['48', '/48'], ['62', '/62'], ['disabled', '禁用']], ip6 || 'disabled', null, (v) => `/${v}`);
     let nIp = lan.ipaddr;
     const sv = mSave(c, '保存并应用', () => {
       const ipaddr = tr(ipI.value), netmask = tr(mI.value), ip6assign = v6S.value === 'disabled' ? '' : v6S.value;
@@ -379,14 +393,20 @@ async function renderLan(c, rel, vs) {
       return {
         u: API.rt, b: { action: 'edit_lan', ipaddr, netmask, ip6assign }, ok: chg ? null : `LAN 已保存 (${ipaddr})`, rel: chg ? null : rel,
         done: async (r) => {
-          if (!chg) return;
+          if (r?.confirm_required === true || (r?.tx_id && r?.confirmed !== true && r?.confirm_required !== false)) {
+            const raw = r.deadline_remaining_s ?? r.rollback_timeout_s ?? 90;
+            const rem = Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
+            c.store.setState?.({ txStatus: { tx_id: String(r.tx_id || '').trim(), tx_kind: String(r.tx_kind || 'net_tx'), phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+            msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
+          }
+          if (!chg) return rel();
           if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
           const L = loc(), u = `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/lan`;
-          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, '网络重载后请访问新地址。'), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
+          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, '网络重载后请访问新地址，并在顶部横幅确认保留（90 秒超时自动回滚）。'), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
         },
       };
     }, rel);
-    modal(c, '修改局域网 IP', st(al('warn', '将重载网络', `当前 ${lan.ipaddr}`), gr(fi('管理 IPv4', ipI), fi('掩码', mI), fi('IPv6 前缀', v6S))), mf(c, sv));
+    modal(c, '修改局域网 IP', st(al('warn', '将重载网络（90s 自动回滚）', `当前 ${lan.ipaddr}`), gr(fi('管理 IPv4', ipI), fi('掩码', mI), fi('IPv6 前缀', v6S))), mf(c, sv));
   }
 
   const ifOps = ifs.length ? ifs.map((i) => [i.name, `${i.name}${i.proto ? ` (${i.proto})` : ''}`]) : [['lan', 'lan'], ['wan', 'wan'], ['wan6', 'wan6']];
@@ -426,10 +446,16 @@ async function renderLan(c, rel, vs) {
       kv(['桥接', lan.device || 'br-lan', 1], ['管理 IPv4', lan.ipaddr, 1], ['掩码', lan.netmask || '255.255.255.0', 1], ['IPv6 前缀', ip6 ? `/${ip6}` : '已禁用', 1]))
       : card('局域网 (LAN)', bg('danger', '读取失败'), rw(bt('重试读取', rel), bt('修改局域网 IP', null, SM, { disabled: true })), al('danger', '无法读取 LAN 配置，已锁定编辑', lOk ? '缺少有效 IPv4' : eTxt(lanV))),
     rOk ? card('静态路由', bg('muted', `${s4.length + s6.length} 条`), aBtn(c, '+ 添加静态路由', () => openRt(), { cls: PRI }), rT, rTb) : errC('静态路由', rtV, rel),
-    rOk ? det(rw(h('span', null, '内核路由表'), bg('muted', `${k4.length} IPv4${k6.length ? ` · ${k6.length} IPv6` : ''}`)), tbl([
-      ['target', '目标', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认路由' : t; }],
-      ['gateway', '下一跳', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '直连'], ['netmask', '掩码', 1, (r) => r.netmask || r.mask || '--'], ['interface', '接口', 1], ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
-    ], k4)) : null
+    rOk ? det(rw(h('span', null, '内核路由表'), bg('muted', `${k4.length} IPv4 · ${k6.length} IPv6`)), st(
+      tbl([
+        ['target', 'IPv4 目标', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认路由' : t; }],
+        ['gateway', '下一跳', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '直连'], ['netmask', '掩码', 1, (r) => r.netmask || r.mask || '--'], ['interface', '接口', 1], ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
+      ], k4),
+      k6.length ? tbl([
+        ['target', 'IPv6 目标', 1, (r) => { const t = r.target || r.destination || '::/0'; return t === '::/0' ? '默认路由 (::/0)' : t; }],
+        ['gateway', '下一跳', 1, (r) => r.gateway || '直连'], ['interface', '接口', 1], ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
+      ], k6) : mt('暂无内核 IPv6 路由记录。')
+    )) : null
   );
 }
 
@@ -460,25 +486,44 @@ async function renderDdns(c, rel) {
 
   function openDdns(ex = null) {
     if (!gW(c)) return;
-    const ed = Boolean(ex), cur = ex?.service_name || DDNS_SVCS[0];
-    const nI = inp(ex?.name || '', 'myddns_v4', { disabled: ed }), sS = so((DDNS_SVCS.includes(cur) ? DDNS_SVCS : [cur, ...DDNS_SVCS]).map((p) => [p, p]), cur);
-    const dI = inp(ex?.domain || '', 'home.example.org'), ifS = so([['wan', 'wan (IPv4)'], ['wan6', 'wan6 (IPv6)']], ex?.interface || 'wan');
-    const v6C = chk(asB(ex?.use_ipv6, (ex?.interface || 'wan') === 'wan6')), hint = mt('');
-    const sync = () => { hint.textContent = v6C.checked ? 'IPv6 (AAAA) 模式。' : 'IPv4 (A) 模式；更新 IPv6 请选 wan6。'; };
-    on(ifS, 'change', () => { v6C.checked = ifS.value === 'wan6'; sync(); }); on(v6C, 'change', sync); sync();
+    const ed = Boolean(ex), cur = ex?.service_name || DDNS_SVCS[0][0];
+    const inList = DDNS_SVCS.some(([v]) => v === cur);
+    const nI = inp(ex?.name || '', 'myddns_v4', { disabled: ed });
+    const sS = so([...DDNS_SVCS, ['__custom__', '自定义服务商…']], inList ? cur : '__custom__');
+    const scI = inp(inList ? '' : cur, '例如 afraid.org');
+    const scBox = fi('自定义服务商标识', scI);
+    scBox.style.display = sS.value === '__custom__' ? '' : 'none';
+    on(sS, 'change', () => { scBox.style.display = sS.value === '__custom__' ? '' : 'none'; });
+    const dI = inp(ex?.domain || '', 'home.example.org');
+    const lhI = inp(ex?.lookup_host || ex?.domain || '', '留空默认同动态域名');
+    const ipSrcS = so([['network', '接口地址 (network)'], ['web', '公网检测 (web)']], ex?.ip_source || 'network');
+    const ifOps = [['wan', 'wan (IPv4)'], ['wan6', 'wan6 (IPv6)'], ['wan_6', 'wan_6 (IPv6)']];
+    const curIf = ex?.interface || 'wan';
+    const ifS = so(ifOps, curIf, null, (v) => v);
+    const ifBox = fi('接口', ifS);
+    ifBox.style.display = ipSrcS.value === 'web' ? 'none' : '';
+    const v6C = chk(asB(ex?.use_ipv6, curIf === 'wan6' || curIf === 'wan_6')), httpsC = chk(asB(ex?.use_https, false)), hint = mt('');
+    const sync = () => {
+      ifBox.style.display = ipSrcS.value === 'web' ? 'none' : '';
+      hint.textContent = v6C.checked ? 'IPv6 (AAAA) 模式。' : 'IPv4 (A) 模式；更新 IPv6 请选 wan6 或 wan_6。';
+    };
+    on(ipSrcS, 'change', sync);
+    on(ifS, 'change', () => { v6C.checked = ifS.value === 'wan6' || ifS.value === 'wan_6'; sync(); });
+    on(v6C, 'change', sync); sync();
     const uI = inp(ex?.username || '', '账号 / AK', 'input'), pI = inp('', ed && ex?.has_password ? '留空不变' : 'Token', { type: 'password' }, 'input');
     const clrC = ed && ex?.has_password ? chk(false) : null, enC = chk(ex ? Boolean(ex.enabled) : true);
 
     const sv = mSave(c, ed ? '保存修改' : '添加 DDNS', () => {
-      const name = tr(nI.value), domain = tr(dI.value);
-      if ((!ed && !isUci(name)) || !domain || /\s/.test(domain)) { msg(c, '名称（禁用 -）或域名无效', 'warn'); return null; }
-      const b = { action: ed ? 'edit' : 'add', name, service_name: sS.value, domain, interface: ifS.value, use_ipv6: v6C.checked, username: tr(uI.value), enabled: enC.checked };
+      const name = tr(nI.value), domain = tr(dI.value), lookup_host = tr(lhI.value) || domain;
+      const service_name = sS.value === '__custom__' ? tr(scI.value) : sS.value;
+      if ((!ed && !isUci(name)) || !domain || /\s/.test(domain) || !service_name || /\s/.test(service_name)) { msg(c, '名称（禁用 -）、服务商或域名无效', 'warn'); return null; }
+      const b = { action: ed ? 'edit' : 'add', name, service_name, domain, lookup_host, ip_source: ipSrcS.value, interface: ipSrcS.value === 'web' ? '' : ifS.value, use_ipv6: v6C.checked, use_https: httpsC.checked, username: tr(uI.value), enabled: enC.checked };
       if (pI.value) b.password = pI.value; else if (clrC?.checked) b.clear_password = true;
       return { u: API.ddns, b, ok: `DDNS ${name} 已保存` };
     }, rel);
     modal(c, ed ? `编辑 DDNS — ${ex.name}` : '新增 DDNS', st(
-      gr(fi('配置名', nI), fi('服务商', sS), fi('动态域名', dI), fi('接口', ifS), fi('账号', uI), fi('密钥', pwdR(pI))),
-      sw('IPv6 (AAAA)', '选 wan6 自动开启', v6C), hint, clrC ? sw('清空密钥', '清除已存密钥', clrC) : null, sw('启用更新', '自动同步', enC)
+      gr(fi('配置名', nI), fi('服务商', sS), scBox, fi('动态域名 (domain)', dI), fi('查询域名 (lookup_host)', lhI), fi('取址方式', ipSrcS), ifBox, fi('账号', uI), fi('密钥', pwdR(pI))),
+      sw('IPv6 (AAAA)', '选 wan6 / wan_6 自动开启', v6C), sw('启用 HTTPS (cacert)', '使用 /etc/ssl/certs 校验证书', httpsC), hint, clrC ? sw('清空密钥', '清除已存密钥', clrC) : null, sw('启用更新', '自动同步', enC)
     ), mf(c, sv));
   }
 
@@ -489,11 +534,12 @@ async function renderDdns(c, rel) {
     dOk ? card('DDNS 动态域名', bg('muted', `${list.length} 项`), aBtn(c, '+ 新增 DDNS', () => openDdns(null), { cls: PRI }),
       dd.installed === false ? al('warn', '未安装 ddns-scripts', '请先在软件商店安装。') : null,
       tbl([
-        ['name', '配置名', (r) => mn(r.name || '--', 1)], ['service_name', '服务商', 1],
-        ['domain', '域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6'); return rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')); }],
+        ['name', '配置名', (r) => mn(r.name || '--', 1)],
+        ['service_name', '服务商', (r) => rw(mn(r.service_name || '--'), r.service_name ? bg(DDNS_BUILT_IN.has(r.service_name) ? 'ok' : 'warn', DDNS_BUILT_IN.has(r.service_name) ? '内置' : '扩展') : null)],
+        ['domain', '域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6'); return st(rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')), r.last_log ? mt(r.last_log) : null); }],
         ['has_password', '密钥', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配' : '未配')],
         ['enabled', '状态', (r) => onBg(r.enabled)],
-        ['_ops', '操作', 2, (r) => re(aBtn(c, '更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已刷新 ${r.name}` }))), aBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
+        ['_ops', '操作', 2, (r) => re(aBtn(c, '更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已触发 ${r.name} 更新`, rel }))), aBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
       ], list)
     ) : errC('DDNS 动态域名', dd, rel),
     uOk ? card('UPnP 自动映射', onBg(uOn, `已开 · ${ls.length}`, '已停用'), aBtn(c, uOn ? '停用 UPnP' : '启用 UPnP', togU, { cls: uOn ? SM : PRI, dis: up.installed === false }),
@@ -583,7 +629,7 @@ async function renderStorage(c, rel, vs) {
     const sv = mSave(c, ed ? '保存共享' : '添加共享', () => {
       const name = tr(nI.value), path = tr(pI.value);
       if (!name || /[\/\\\s]/.test(name) || (!ed && shares.some((s) => s.name === name)) || !path.startsWith('/') || path.includes('..')) { msg(c, '共享名或路径无效', 'warn'); return null; }
-      return { u: API.st, to: LTO, ok: `共享「${name}」已保存`, b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: gC.checked, browseable: bC.checked, users: tr(uI.value) } };
+      return { u: API.st, to: LTO, ok: `共享「${name}」已保存`, b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: gC.checked, browseable: bC.checked, users: gC.checked ? '' : tr(uI.value) } };
     }, rel);
     modal(c, ed ? `编辑共享 — ${ex.name}` : '添加 SMB 共享', st(
       pills(mntL.map(([mp, fs]) => [`${mp} (${fs})`, mp]), (mp) => { pI.value = mp; if (!ed && !tr(nI.value)) nI.value = mp.split('/').filter(Boolean).pop() || 'share'; }),
@@ -632,7 +678,9 @@ async function renderStorage(c, rel, vs) {
         ['mounted', '状态', (r) => onBg(r.mounted, '已挂载', '未挂载')],
         ['_ops', '操作', 2, (r) => {
           const bs = [], w = isWhole(r), b = smartDev(r.device);
-          if (!w) bs.push(r.mounted ? delB(c, r.device, API.st, { action: 'umount', device: r.device, mountpoint: r.mountpoint }, rel, { lb: '卸载', t: '卸载分区', m: `卸载「${r.device}」？`, okL: '确认卸载', ok: `已卸载 ${r.device}`, to: LTO }) : aBtn(c, '挂载', () => openMnt(r)));
+          const hasPart = w && disks.some((d) => !isWhole(d) && tr(d.device).startsWith(tr(r.device)));
+          const allowWholeMount = w && /^\/dev\/sd[a-z]$/.test(tr(r.device)) && (r.mounted || !hasPart);
+          if (!w || allowWholeMount) bs.push(r.mounted ? delB(c, r.device, API.st, { action: 'umount', device: r.device, mountpoint: r.mountpoint }, rel, { lb: '卸载', t: '卸载分区', m: `卸载「${r.device}」？`, okL: '确认卸载', ok: `已卸载 ${r.device}`, to: LTO }) : aBtn(c, '挂载', () => openMnt(r)));
           if (b && (w || !wholeSet.has(b))) bs.push(aBtn(c, 'SMART', () => openSmart(r), { cls: GHO }));
           if (!w && canFmt(r)) bs.push(aBtn(c, '格式化', () => openFmt(r), { cls: DNG }));
           return re(...bs);

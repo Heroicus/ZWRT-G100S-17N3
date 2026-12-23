@@ -11,6 +11,7 @@ import {
 export const ROW_END = { justifyContent: 'flex-end', gap: '6px' };
 export const SOFT_BOX = { padding: '12px 14px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)' };
 export const LONG_OPTS = { timeoutMs: 60000 };
+export const INSTALL_OPTS = { timeoutMs: 180000 };
 export const SEC_API = '/api/security/';
 
 const MUTED = { fontSize: '12px', color: 'var(--muted)' };
@@ -142,7 +143,7 @@ export async function installPkg(ctx, pkg, btn, label, reload) {
   btn.disabled = true;
   btn.textContent = '安装中…';
   try {
-    const r = await ctx.api.post('/api/system/packages', { action: 'install', package: pkg, name: pkg }, LONG_OPTS);
+    const r = await ctx.api.post('/api/system/packages', { action: 'install', package: pkg, name: pkg }, INSTALL_OPTS);
     if (r?.ok === false || (r?.exit_code != null && Number(r.exit_code) !== 0)) throw new Error(r?.message || r?.error || r?.output || `退出码 ${r?.exit_code}`);
     ctx.store.toast(`${label} 已安装`, 'ok');
     await reload();
@@ -220,7 +221,7 @@ function openIpsecGwModal(ctx, gw, reload) {
   ), mkFoot(ctx, saveB));
 }
 
-function renderIpsecGwSection(ctx, gw, reload, activeTp) {
+function renderIpsecGwSection(ctx, gw, reload, activeProxy) {
   const rp = isReplay(ctx);
   const inst = Boolean(gw.installed);
   const en = Boolean(gw.enabled);
@@ -247,11 +248,11 @@ function renderIpsecGwSection(ctx, gw, reload, activeTp) {
     type: 'checkbox', class: 'apple-switch', checked: en, disabled: rp || !inst, 'aria-label': 'IPsec 分流网关开关',
     onChange: async () => {
       if (sw.checked) {
-        if (activeTp) {
+        if (activeProxy) {
           sw.checked = false;
           confirmModal(ctx, {
             title: '透明代理互斥提醒', confirmLabel: '继续开启', tone: 'primary',
-            message: `「${activeTp}」正运行 TPROXY，同时开启 IPsec 网关可能导致路由冲突，建议先停止。仍要开启吗？`,
+            message: `「${activeProxy.id}」正运行 ${String(activeProxy.mode || 'tproxy').toUpperCase()} 代理模式，同时开启 IPsec 网关可能导致路由或 NPU 卸载冲突，建议先停止。仍要开启吗？`,
             onConfirm: async () => { sw.checked = true; await runAct('up', '开启', sw, () => { sw.checked = false; }); },
           });
           return;
@@ -331,7 +332,7 @@ async function installMihomo(ctx, btn, reload) {
   if (isReplay(ctx)) return;
   const o = btn.textContent; btn.disabled = true; btn.textContent = '安装中…';
   try {
-    const r = await ctx.api.post(APP_API, { app: 'mihomo', action: 'install_mihomo' }, LONG_OPTS);
+    const r = await ctx.api.post(APP_API, { app: 'mihomo', action: 'install_mihomo' }, INSTALL_OPTS);
     if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
     ctx.store.toast(r?.message || `Mihomo${r?.version ? ` ${r.version}` : ''} 已安装`, 'ok'); await reload();
   } catch (e) { ctx.store.toast(`安装失败：${errMsg(e)}`, 'danger'); btn.disabled = isReplay(ctx); btn.textContent = o; }
@@ -497,10 +498,10 @@ export async function renderGlobalProxyView(ctx) {
     const ipsecUp = Boolean(gw.installed) && ipsecEn && Boolean(gw.tunnel_up);
     const hwOn = ipsecUp && Boolean(gw.hw_enabled) && Number(gw.hw_packets || 0) > 0;
     const anyRun = PROXY_CORES.find((c) => { const a = apps.find((x) => x.id === c.id); return a?.installed && a?.running; });
-    const activeTp = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && String(a.mode || 'tproxy').toLowerCase() === 'tproxy');
+    const activeProxy = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && ['tproxy', 'tun', 'mixed'].includes(String(a.mode || 'tproxy').toLowerCase()));
     if (tab === null) tab = ipsecEn ? 'ipsec' : anyRun ? 'proxy' : 'ipsec';
 
-    const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeTp ? activeTp.id : '') : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
+    const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null) : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('机场订阅代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn);
     const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬解'] : ipsecUp ? ['ok', '运行中'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
     const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : ['muted', '未启用'];

@@ -19,8 +19,12 @@ use super::lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH}
 use super::mlo::{
     append_disable_11r_cleanup_ops, collect_active_11r_wifi_sections,
     is_managed_mlo_active_in_uci, is_managed_mlo_iface, is_mlo_active_in_uci,
-    reject_11r_if_mlo_active_in_uci, section_is_mlo_iface, WirelessUciOp,
+    section_is_mlo_iface, WirelessUciOp,
 };
+
+fn is_any_mlo_active_for_11r(w_uci: &[UciSection]) -> bool {
+    is_mlo_active_in_uci(w_uci) || is_managed_mlo_active_in_uci(w_uci)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::domains_net) struct RoamingApplyPlan {
@@ -34,26 +38,53 @@ pub(super) fn check_roaming_mlo_conflict(
     body: &str,
     w_uci: &[UciSection],
 ) -> Result<(), (u16, &'static str, String)> {
-    reject_11r_if_mlo_active_in_uci(w_uci, extract_json_bool(body, "ieee80211r") == Some(true))
+    if extract_json_bool(body, "ieee80211r") == Some(true) && is_any_mlo_active_for_11r(w_uci) {
+        return Err((
+            409,
+            "MLO_CONFLICT",
+            "当前已开启 Wi-Fi 7 MLO，802.11r 快速漫游与其互斥，不可开启".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Build the exact unified UCI mutation plan for `POST /api/wireless/roaming`:
-/// - Persists `zte_roam.global` (`roam_rssi_5g`, `roam_rssi_threshold` = `roam_rssi_5g`, `roam_rssi_2g`, 11k/v/r)
-/// - Mirrors to `zmesh.global` (`roam_11r`, `roam_11k`, `roam_11v`, `roam_rssi_threshold` = `roam_rssi_5g`, `roam_rssi_2g`)
+/// - Persists `zte_roam.global` (`roam_rssi_5g`, `roam_rssi_threshold` = `roam_rssi_5g`, 11k/v/r,
+///   keeping `zte_roam.global.roam_rssi_2g` on `usteer`'s 2.4G→5G upgrade ceiling scale `-55/-60/-58`)
+/// - Mirrors to `zmesh.global` (`roam_11r`, `roam_11k`, `roam_11v`, `roam_rssi_threshold`, `roam_rssi_2g` floor)
 /// - Mirrors to `zte_mesh.global` (`ieee80211r`, `ieee80211k`, `bss_transition`, `rssi_steer_threshold`)
-/// - Updates ALL `wifi-iface` sections in `/etc/config/wireless` (`default_radio*`, `zmesh_ap_*`, `zmesh_ext*`, etc.)
+/// - Updates eligible `wifi-iface` sections in `/etc/config/wireless` (skipping open/owe/guest on 11r enable)
 ///   BEFORE any daemon reload so Roaming, Mesh, and Wi-Fi 7 MLO never disagree.
+#[cfg(test)]
 pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
     body: &str,
     w_uci: &[UciSection],
     has_zmesh: bool,
     has_zte_mesh: bool,
 ) -> RoamingApplyPlan {
-    let mlo_active = is_mlo_active_in_uci(w_uci) || is_managed_mlo_active_in_uci(w_uci);
+    plan_wireless_roaming_uci_ops_with_zmesh(body, w_uci, has_zmesh, None, has_zte_mesh)
+}
+
+fn plan_wireless_roaming_uci_ops_with_zmesh(
+    body: &str,
+    w_uci: &[UciSection],
+    has_zmesh: bool,
+    zmesh_sec: Option<&UciSection>,
+    has_zte_mesh: bool,
+) -> RoamingApplyPlan {
+    let mlo_active = is_any_mlo_active_for_11r(w_uci);
+    let r11r_mode_req = extract_json_string(body, "roam_11r_mode")
+        .or_else(|| extract_json_string(body, "roam_11r"));
+    let keep_zmesh_auto = !mlo_active
+        && (r11r_mode_req.as_deref() == Some("auto")
+            || (extract_json_bool(body, "ieee80211r").is_none()
+                && zmesh_sec.and_then(|s| s.opt("roam_11r")) == Some("auto")));
 
     let en_opt = extract_json_bool(body, "enabled");
     let r_opt = if mlo_active {
         Some(false)
+    } else if r11r_mode_req.as_deref() == Some("auto") {
+        None
     } else {
         extract_json_bool(body, "ieee80211r")
     };
@@ -62,7 +93,9 @@ pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
         .or_else(|| extract_json_bool(body, "ieee80211v"));
     let rssi_5g_opt = extract_json_i64_flex(body, "roam_rssi_5g")
         .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"));
-    let rssi_2g_opt = extract_json_i64_flex(body, "roam_rssi_2g");
+    let rssi_2g_floor_opt = extract_json_i64_flex(body, "roam_rssi_2g");
+    let steer_2g_opt = extract_json_i64_flex(body, "band_steer_2g_rssi")
+        .or_else(|| extract_json_i64_flex(body, "roam_rssi_2g_upgrade"));
     let prof_opt = extract_json_string(body, "profile");
 
     let mut plan = RoamingApplyPlan::default();
@@ -80,6 +113,10 @@ pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
         plan.ops.push(WirelessUciOp::Set(
             "zte_roam.global.ieee80211r".to_string(),
             if v { "1" } else { "0" }.to_string(),
+        ));
+    } else if r11r_mode_req.as_deref() == Some("auto") {
+        plan.ops.push(WirelessUciOp::DeleteQuiet(
+            "zte_roam.global.ieee80211r".to_string(),
         ));
     }
     if let Some(v) = k_opt {
@@ -108,12 +145,25 @@ pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
             clamped,
         ));
     }
-    if let Some(rssi2) = rssi_2g_opt {
-        let clamped = rssi2.clamp(-95, -40).to_string();
+    // usteer treats zte_roam.global.roam_rssi_2g as the 2.4G→5G upgrade ceiling (-55/-60/-58),
+    // NEVER zmeshd's weak-signal floor (-82/-78/-72).
+    if let Some(steer2) = steer_2g_opt {
         plan.ops.push(WirelessUciOp::Set(
             "zte_roam.global.roam_rssi_2g".to_string(),
-            clamped,
+            steer2.clamp(-75, -35).to_string(),
         ));
+    } else if let Some(ref p) = prof_opt {
+        if let Some(mapped_2g) = match p.as_str() {
+            "conservative" => Some("-55"),
+            "balanced" => Some("-60"),
+            "aggressive" => Some("-58"),
+            _ => None,
+        } {
+            plan.ops.push(WirelessUciOp::Set(
+                "zte_roam.global.roam_rssi_2g".to_string(),
+                mapped_2g.to_string(),
+            ));
+        }
     }
     if let Some(ref p) = prof_opt {
         if matches!(p.as_str(), "aggressive" | "balanced" | "conservative") {
@@ -126,44 +176,41 @@ pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
     plan.ops.push(WirelessUciOp::Commit("zte_roam"));
 
     if has_zmesh {
+        let mut zmesh_dirty = false;
+        let mut push_zmesh = |key: &str, val: &str| {
+            let opt = key.rsplit('.').next().unwrap_or("");
+            if zmesh_sec.and_then(|s| s.opt(opt)) != Some(val) {
+                plan.ops
+                    .push(WirelessUciOp::Set(key.to_string(), val.to_string()));
+                zmesh_dirty = true;
+            }
+        };
         if let Some(v) = r_opt {
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_11r".to_string(),
-                if v { "1" } else { "0" }.to_string(),
-            ));
+            if !keep_zmesh_auto {
+                push_zmesh("zmesh.global.roam_11r", if v { "1" } else { "0" });
+            }
+        } else if r11r_mode_req.as_deref() == Some("auto") {
+            push_zmesh("zmesh.global.roam_11r", "auto");
         }
         if let Some(v) = k_opt {
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_11k".to_string(),
-                if v { "1" } else { "0" }.to_string(),
-            ));
+            push_zmesh("zmesh.global.roam_11k", if v { "1" } else { "0" });
         }
         if let Some(v) = bss_opt {
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_11v".to_string(),
-                if v { "1" } else { "0" }.to_string(),
-            ));
+            push_zmesh("zmesh.global.roam_11v", if v { "1" } else { "0" });
         }
         if let Some(rssi) = rssi_5g_opt {
             let clamped = rssi.clamp(-95, -40).to_string();
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_rssi_threshold".to_string(),
-                clamped.clone(),
-            ));
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_rssi_5g".to_string(),
-                clamped,
-            ));
+            push_zmesh("zmesh.global.roam_rssi_threshold", &clamped);
+            push_zmesh("zmesh.global.roam_rssi_5g", &clamped);
         }
-        if let Some(rssi2) = rssi_2g_opt {
+        if let Some(rssi2) = rssi_2g_floor_opt {
             let clamped = rssi2.clamp(-95, -40).to_string();
-            plan.ops.push(WirelessUciOp::Set(
-                "zmesh.global.roam_rssi_2g".to_string(),
-                clamped,
-            ));
+            push_zmesh("zmesh.global.roam_rssi_2g", &clamped);
         }
-        plan.ops.push(WirelessUciOp::Commit("zmesh"));
-        plan.zmesh_changed = true;
+        if zmesh_dirty {
+            plan.ops.push(WirelessUciOp::Commit("zmesh"));
+            plan.zmesh_changed = true;
+        }
     }
 
     if has_zte_mesh {
@@ -218,11 +265,35 @@ pub(in crate::domains_net) fn plan_wireless_roaming_uci_ops(
             }
             if let Some(v) = r_opt {
                 if v {
-                    plan.ops.push(WirelessUciOp::Set(
-                        format!("wireless.{uref}.ieee80211r"),
-                        "1".to_string(),
-                    ));
-                    plan.wireless_changed = true;
+                    let enc = sec.opt("encryption").unwrap_or("sae-mixed");
+                    let enc_base = enc
+                        .split('+')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let is_open = matches!(enc_base.as_str(), "none" | "owe");
+                    let is_guest = sec.opt("network") == Some("guest")
+                        || sec.opt_bool("guest", false)
+                        || sec.opt_bool("isolate", false)
+                        || sec.name.to_ascii_lowercase().contains("_guest");
+                    if !is_open && !is_guest {
+                        let is_pure_wpa2_psk =
+                            matches!(enc_base.as_str(), "psk" | "psk2" | "psk-mixed");
+                        plan.ops.push(WirelessUciOp::Set(
+                            format!("wireless.{uref}.ieee80211r"),
+                            "1".to_string(),
+                        ));
+                        plan.ops.push(WirelessUciOp::Set(
+                            format!("wireless.{uref}.ft_over_ds"),
+                            "0".to_string(),
+                        ));
+                        plan.ops.push(WirelessUciOp::Set(
+                            format!("wireless.{uref}.ft_psk_generate_local"),
+                            if is_pure_wpa2_psk { "1" } else { "0" }.to_string(),
+                        ));
+                        plan.wireless_changed = true;
+                    }
                 } else if append_disable_11r_cleanup_ops(&mut plan.ops, &uref, sec) {
                     plan.wireless_changed = true;
                 }
@@ -263,10 +334,21 @@ pub(super) fn apply_live_wireless_roaming(body: &str) -> Result<bool, (u16, &'st
     if !Path::new("/etc/config/zte_roam").exists() {
         let _ = fs::write("/etc/config/zte_roam", "");
     }
-    let plan = plan_wireless_roaming_uci_ops(
+    let has_zmesh = Path::new("/etc/config/zmesh").exists();
+    let zmesh_uci = if has_zmesh {
+        parse_uci_file(Path::new("/etc/config/zmesh"))
+    } else {
+        Vec::new()
+    };
+    let zmesh_sec = zmesh_uci
+        .iter()
+        .find(|s| s.name == "global")
+        .or_else(|| zmesh_uci.first());
+    let plan = plan_wireless_roaming_uci_ops_with_zmesh(
         body,
         &w_uci,
-        Path::new("/etc/config/zmesh").exists(),
+        has_zmesh,
+        zmesh_sec,
         Path::new("/etc/config/zte_mesh").exists(),
     );
 
@@ -335,7 +417,7 @@ pub fn handle_wireless_roaming_get(
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let w_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
-    let mlo_active = is_mlo_active_in_uci(&w_uci);
+    let mlo_active = is_any_mlo_active_for_11r(&w_uci);
     let effective_11r_sections = collect_active_11r_wifi_sections(&w_uci);
 
     let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_roam"));
@@ -411,7 +493,13 @@ pub fn handle_wireless_roaming_get(
     write_board_header(&mut w, board);
     w.kv_bool("enabled", enabled);
     w.kv_str("profile", profile);
+    let roam_11r_mode = zmesh_sec
+        .and_then(|s| s.opt("roam_11r"))
+        .unwrap_or("");
     w.kv_bool("ieee80211r", ieee80211r);
+    if !roam_11r_mode.is_empty() {
+        w.kv_str("roam_11r_mode", roam_11r_mode);
+    }
     w.key_arr("effective_11r_sections");
     for s in &effective_11r_sections {
         w.val_str(s);

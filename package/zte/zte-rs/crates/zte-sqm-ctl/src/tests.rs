@@ -911,6 +911,9 @@ fn test_mac_schedule_dscp_ports_and_ctmark() {
     assert_eq!(parse_weekdays_mask("weekdays"), 0x3e);
     assert_eq!(parse_weekdays_mask("weekend"), 0x41);
     assert_eq!(parse_weekdays_mask("mon,wed,fri"), (1 << 1) | (1 << 3) | (1 << 5));
+    assert_eq!(parse_weekdays_mask("mon-fri"), 0x3e);
+    assert_eq!(parse_weekdays_mask("1-5"), 0x3e);
+    assert_eq!(parse_weekdays_mask("fri-sun"), (1 << 5) | (1 << 6) | 1);
     assert_eq!(parse_weekdays_mask("7"), 1);
 
     // Cross-midnight window: Mon..Fri 23:00 -> 07:00

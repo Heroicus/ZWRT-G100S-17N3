@@ -11,6 +11,7 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::snapshot::BoardCapabilities;
 
 use super::downloads::{handle_aria2_post, handle_lucky_post, load_aria2_config};
+use super::generic;
 use super::npu_tun;
 use super::proxy::{
     extract_sub_url_host, handle_proxy_engine_post, load_proxy_meta, proxy_engine_defaults,
@@ -18,7 +19,7 @@ use super::proxy::{
 };
 use super::shared::{
     any_path_exists, canonical_app_id, collect_app_logs, redact_sub_url, resolve_path,
-    scan_proc_for_names, JsonParser, DEFAULT_LUCKY_PORT, PROXY_ENGINES, TPROXY_SELF_MARK,
+    scan_proc_for_names, JsonParser, UciDoc, DEFAULT_LUCKY_PORT, PROXY_ENGINES, TPROXY_SELF_MARK,
 };
 use super::tunnels::{
     handle_frpc_post, handle_tailscale_post, handle_zerotier_post, load_frpc_config,
@@ -339,6 +340,24 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
     }
 
     list
+}
+
+fn load_ddnsto_secrets(sysroot: Option<&Path>) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(resolve_path(sysroot, "/etc/config/ddnsto")) else {
+        return Vec::new();
+    };
+    let doc = UciDoc::parse(&raw);
+    let mut secrets = Vec::new();
+    for sec in doc.sections.iter().filter(|s| s.stype == "ddnsto") {
+        for key in ["token", "feat_password"] {
+            if let Some(val) = sec.get_option(key) {
+                if !val.is_empty() {
+                    secrets.push(val.to_string());
+                }
+            }
+        }
+    }
+    secrets
 }
 
 fn write_logs_array(w: &mut JsonWriter, logs: &[String]) {
@@ -673,7 +692,9 @@ fn render_app_detail_json_ex(
         "ddnsto" => {
             let installed = any_path_exists(sysroot, &["/usr/sbin/ddnstod", "/usr/bin/ddnstod"]);
             let pid = scan_proc_for_names(&proc_root, &["ddnstod"]);
-            let logs = collect_app_logs(sysroot, "ddnsto", &["ddnsto", "ddnstod"], &[]);
+            let secret_hold = load_ddnsto_secrets(sysroot);
+            let sec_refs: Vec<&str> = secret_hold.iter().map(|s| s.as_str()).collect();
+            let logs = collect_app_logs(sysroot, "ddnsto", &["ddnsto", "ddnstod"], &sec_refs);
             w.kv_str("zh_name", "DDNSTO 远程控制");
             w.kv_bool("installed", installed);
             w.kv_bool("running", pid.is_some());
@@ -774,14 +795,14 @@ pub fn handle_app_config_get(
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let req_id = req.request_id();
-    let app_q = req
+    let app_raw = req
         .query_param_decoded("app")
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     // Lock-free read: all config files are replaced atomically via `write_atomic_0600`, so GET
     // NEVER blocks behind slow external CLI commands (e.g. `tailscale up` or `init.d`).
-    if app_q.is_none() || app_q.as_deref() == Some("all") {
+    if app_raw.is_none() || app_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
         let apps = collect_all_apps_summary(sysroot);
         let mut w = JsonWriter::with_capacity(2048);
         w.begin_obj();
@@ -817,13 +838,9 @@ pub fn handle_app_config_get(
         return HttpResponse::json(200, w.into_string());
     }
 
-    let Some(app) = canonical_app_id(app_q.as_deref().unwrap_or("")) else {
-        return HttpResponse::error_json(
-            400,
-            "VALIDATION_ERROR",
-            "unsupported app id",
-            &req_id,
-        );
+    let raw = app_raw.as_deref().unwrap_or("");
+    let Some(app) = canonical_app_id(raw) else {
+        return generic::handle_generic_app_get(raw, sysroot, board, &req_id);
     };
     HttpResponse::json(
         200,
@@ -847,16 +864,17 @@ pub fn handle_app_config_post(
     let app_raw = root
         .get("app")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let Some(app) = canonical_app_id(app_raw) else {
-        return HttpResponse::error_json(400, "VALIDATION_ERROR", "unsupported app id", req_id);
-    };
+        .unwrap_or("")
+        .trim();
     let action = root
         .get("action")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "save".to_string());
+    let Some(app) = canonical_app_id(app_raw) else {
+        return generic::handle_generic_app_post(app_raw, &root, &action, sysroot, board, req_id);
+    };
     if !matches!(
         action.as_str(),
         "save" | "start" | "stop" | "restart" | "logout" | "logs" | "fetch_sub" | "install_mihomo"
@@ -906,7 +924,7 @@ pub fn handle_app_config_post(
             ),
             "mihomo" => (&["mihomo"], proxy_log_secrets(&load_proxy_meta(sysroot, "mihomo"))),
             "lucky" => (&["lucky"], Vec::new()),
-            "ddnsto" => (&["ddnsto", "ddnstod"], Vec::new()),
+            "ddnsto" => (&["ddnsto", "ddnstod"], load_ddnsto_secrets(sysroot)),
             "prplmesh" => (&["prplmesh", "beerocks"], Vec::new()),
             _ => (&["ipsec-gw", "charon", "swanctl"], Vec::new()),
         };
@@ -1577,6 +1595,36 @@ mod tests {
         assert!(clr_s.contains("\"has_sub_url\":false"), "{clr_s}");
         assert!(clr_s.contains("\"sub_url_preview\":\"\""), "{clr_s}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddnsto_logs_redact_uci_secrets_and_kv_flags() {
+        let dir = make_sysroot("ddnsto_redact");
+        let board = BoardCapabilities::g100s_17n3();
+        fs::write(
+            dir.join("etc/config/ddnsto"),
+            "config ddnsto\n\toption token 'DdnstoTok9988'\n\toption feat_password 'FeatPass7766'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("var/log/ddnsto.log"),
+            "ddnstod: raw DdnstoTok9988 feat_password=OtherSecret1 pass=ShortPass --token=CliTok22\n\
+             ddnstod: pwd FeatPass7766\n",
+        )
+        .unwrap();
+        let resp = handle_app_config_post(
+            &make_post(r#"{"app":"ddnsto","action":"logs"}"#),
+            Some(&dir),
+            &board,
+            "dd1",
+        );
+        assert_eq!(resp.status, 200);
+        let s = String::from_utf8_lossy(&resp.body);
+        for leak in ["DdnstoTok9988", "FeatPass7766", "OtherSecret1", "ShortPass", "CliTok22"] {
+            assert!(!s.contains(leak), "ddnsto secret leaked ({leak}): {s}");
+        }
+        assert!(s.contains("[REDACTED]"), "{s}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -98,23 +98,106 @@ fn is_safe_mountpoint(mp: &str) -> bool {
     !mp.bytes().any(|b| matches!(b, b';' | b'|' | b'&' | b'$' | b'`' | b'"' | b'\''))
 }
 
-fn is_safe_share_path(path: &str) -> bool {
+fn is_forbidden_share_path(norm: &str) -> bool {
+    matches!(
+        norm,
+        "" | "/etc"
+            | "/overlay"
+            | "/root"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/rom"
+            | "/bin"
+            | "/sbin"
+            | "/usr"
+            | "/var"
+    ) || [
+        "/etc/",
+        "/overlay/",
+        "/root/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/rom/",
+        "/bin/",
+        "/sbin/",
+        "/usr/",
+        "/var/",
+    ]
+    .iter()
+    .any(|p| norm.starts_with(p))
+}
+
+fn is_allowed_share_root(norm: &str) -> bool {
+    norm == "/mnt"
+        || norm.starts_with("/mnt/")
+        || norm == "/media"
+        || norm.starts_with("/media/")
+        || norm == "/tmp/mounts"
+        || norm.starts_with("/tmp/mounts/")
+}
+
+fn normalize_abs_share_path(path: &str) -> Option<String> {
     if !path.starts_with('/') || path.len() > 256 || has_control_chars(path) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return None;
+        }
+        parts.push(comp);
+    }
+    if parts.is_empty() {
+        return Some("/".to_string());
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn is_safe_share_path_in_sysroot(path: &str, sysroot: Option<&Path>) -> bool {
+    let Some(norm) = normalize_abs_share_path(path) else {
+        return false;
+    };
+    if is_forbidden_share_path(&norm) || !is_allowed_share_root(&norm) {
         return false;
     }
-    for comp in path.split('/') {
-        if comp == ".." {
-            return false;
+    let canon_root = sysroot.and_then(|r| fs::canonicalize(r).ok());
+    let mut cur = PathBuf::from(&norm);
+    loop {
+        let candidate = resolve_in_sysroot(sysroot, &cur.to_string_lossy());
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            let virt = if let Some(ref root) = canon_root {
+                let Ok(rel) = canon.strip_prefix(root) else {
+                    // Symlink escaped outside sysroot entirely.
+                    return false;
+                };
+                if rel.as_os_str().is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", rel.to_string_lossy())
+                }
+            } else {
+                canon.to_string_lossy().into_owned()
+            };
+            let Some(vnorm) = normalize_abs_share_path(&virt) else {
+                return false;
+            };
+            return !is_forbidden_share_path(&vnorm) && is_allowed_share_root(&vnorm);
+        }
+        if !cur.pop() || cur.as_os_str() == "/" {
+            break;
         }
     }
-    let norm = path.trim_end_matches('/');
-    !matches!(
-        norm,
-        "" | "/etc" | "/proc" | "/sys" | "/dev" | "/rom" | "/root" | "/sbin" | "/bin" | "/usr"
-    ) && !norm.starts_with("/etc/")
-        && !norm.starts_with("/proc/")
-        && !norm.starts_with("/sys/")
-        && !norm.starts_with("/dev/")
+    true
+}
+
+#[cfg(test)]
+fn is_safe_share_path(path: &str) -> bool {
+    is_safe_share_path_in_sysroot(path, None)
 }
 
 fn is_removable_block_name(name: &str) -> bool {
@@ -1313,11 +1396,11 @@ pub fn handle_services_storage_post(
                     request_id,
                 );
             }
-            if !is_safe_share_path(&path) {
+            if !is_safe_share_path_in_sysroot(&path, sysroot) {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "invalid or forbidden share path",
+                    "invalid or forbidden share path (must resolve under /mnt, /media, or /tmp/mounts)",
                     request_id,
                 );
             }
@@ -1355,11 +1438,17 @@ pub fn handle_services_storage_post(
             sec.set_option("browseable", if browseable { "yes" } else { "no" });
             sec.set_option("create_mask", "0666");
             sec.set_option("dir_mask", "0777");
-            if users.is_empty() {
+            if guest_ok || users.is_empty() {
                 sec.delete_option("users");
             } else {
                 sec.set_option("users", &users);
             }
+
+            let ksmbd_enabled = doc
+                .first_by_type("globals")
+                .and_then(|s| s.get_option("enabled"))
+                .map(|v| is_uci_truthy(Some(v)))
+                .unwrap_or(false);
 
             if let Err(e) = write_atomic_0644(&cfg_path, &doc.render()) {
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
@@ -1369,7 +1458,7 @@ pub fn handle_services_storage_post(
                 if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
                 }
-                if Path::new("/etc/init.d/ksmbd").exists() {
+                if ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
                     let _ = run_clean_status("/etc/init.d/ksmbd", &["restart"]);
                 }
                 true
@@ -1426,6 +1515,12 @@ pub fn handle_services_storage_post(
                 );
             }
 
+            let ksmbd_enabled = doc
+                .first_by_type("globals")
+                .and_then(|s| s.get_option("enabled"))
+                .map(|v| is_uci_truthy(Some(v)))
+                .unwrap_or(false);
+
             if let Err(e) = write_atomic_0644(&cfg_path, &doc.render()) {
                 return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
             }
@@ -1434,7 +1529,7 @@ pub fn handle_services_storage_post(
                 if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
                 }
-                if Path::new("/etc/init.d/ksmbd").exists() {
+                if ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
                     let _ = run_clean_status("/etc/init.d/ksmbd", &["restart"]);
                 }
                 true
@@ -1558,15 +1653,35 @@ pub fn handle_services_storage_post(
                 .map(|s| s.trim().to_string())
                 .filter(|s| is_valid_cifs_id(s));
 
-            let existing_idx = doc.sections.iter().position(|s| {
-                (s.stype == "natshare" || s.stype == "share")
-                    && (req_id_opt
-                        .as_deref()
-                        .is_some_and(|id| s.name.as_deref() == Some(id))
-                        || s.get_option("mountpoint")
+            let existing_idx = if let Some(ref id) = req_id_opt {
+                let by_id = doc.sections.iter().position(|s| {
+                    (s.stype == "natshare" || s.stype == "share")
+                        && s.name.as_deref() == Some(id.as_str())
+                });
+                let mp_conflict = doc.sections.iter().enumerate().any(|(idx, s)| {
+                    Some(idx) != by_id
+                        && (s.stype == "natshare" || s.stype == "share")
+                        && s.get_option("mountpoint")
                             .or_else(|| s.get_option("natpath"))
-                            == Some(mountpoint.as_str()))
-            });
+                            == Some(mountpoint.as_str())
+                });
+                if mp_conflict {
+                    return HttpResponse::error_json(
+                        409,
+                        "CONFLICT",
+                        "挂载点已被其他远程共享占用",
+                        request_id,
+                    );
+                }
+                by_id
+            } else {
+                doc.sections.iter().position(|s| {
+                    (s.stype == "natshare" || s.stype == "share")
+                        && s.get_option("mountpoint")
+                            .or_else(|| s.get_option("natpath"))
+                            == Some(mountpoint.as_str())
+                })
+            };
             let sec = if let Some(idx) = existing_idx {
                 &mut doc.sections[idx]
             } else {
@@ -2468,6 +2583,51 @@ mod tests {
             .status,
             400
         );
+        for forbidden_p in ["/overlay", "/overlay/upper", "/root", "/var", "/var/log", "/bin", "/usr/bin", "/mnt/../etc"] {
+            assert!(!is_safe_share_path(forbidden_p), "{forbidden_p} must be rejected");
+        }
+        fs::create_dir_all(dir.join("mnt/usb1")).unwrap();
+        fs::create_dir_all(dir.join("overlay")).unwrap();
+        std::os::unix::fs::symlink(dir.join("overlay"), dir.join("mnt/escape_link")).unwrap();
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req("{\"action\":\"add_share\",\"name\":\"sym\",\"path\":\"/mnt/escape_link/sub\"}"),
+                Some(&dir),
+                &board,
+                "r2sym"
+            )
+            .status,
+            400
+        );
+        // Switching share to guest_ok=true clears legacy users option.
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req("{\"action\":\"add_share\",\"name\":\"Priv\",\"path\":\"/mnt/usb1\",\"guest_ok\":false,\"users\":\"alice\"}"),
+                Some(&dir),
+                &board,
+                "r2u1"
+            )
+            .status,
+            200
+        );
+        let p_guest = handle_services_storage_post(
+            &make_req("{\"action\":\"add_share\",\"name\":\"Priv\",\"path\":\"/mnt/usb1\",\"guest_ok\":true,\"users\":\"alice\"}"),
+            Some(&dir),
+            &board,
+            "r2u2",
+        );
+        assert_eq!(p_guest.status, 200);
+        assert!(String::from_utf8_lossy(&p_guest.body).contains("\"users\":\"\""));
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req("{\"action\":\"del_share\",\"name\":\"Priv\"}"),
+                Some(&dir),
+                &board,
+                "r2u3"
+            )
+            .status,
+            200
+        );
 
         // Update global + add share + delete share roundtrip.
         let p_glob = handle_services_storage_post(
@@ -2544,6 +2704,40 @@ mod tests {
         );
         assert_eq!(p_cifs_clr.status, 200);
         assert!(String::from_utf8_lossy(&p_cifs_clr.body).contains("\"has_password\":false"));
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req(
+                    "{\"action\":\"cifs_save\",\"id\":\"cifs_a\",\"server\":\"192.168.10.200\",\"share\":\"movies\",\"mountpoint\":\"/mnt/nas_a\",\"smbver\":\"3.0\",\"mode\":\"rw\"}"
+                ),
+                Some(&dir),
+                &board,
+                "r6d"
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req(
+                    "{\"action\":\"cifs_save\",\"id\":\"cifs_a\",\"server\":\"192.168.10.200\",\"share\":\"movies\",\"mountpoint\":\"/mnt/nas_movies\",\"smbver\":\"3.0\",\"mode\":\"rw\"}"
+                ),
+                Some(&dir),
+                &board,
+                "r6e"
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            handle_services_storage_post(
+                &make_req("{\"action\":\"cifs_del\",\"id\":\"cifs_a\"}"),
+                Some(&dir),
+                &board,
+                "r6f"
+            )
+            .status,
+            200
+        );
         assert_eq!(
             handle_services_storage_post(
                 &make_req("{\"action\":\"cifs_mount\",\"mountpoint\":\"/mnt/nas_movies\"}"),

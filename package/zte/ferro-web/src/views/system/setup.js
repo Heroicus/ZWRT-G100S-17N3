@@ -264,11 +264,13 @@ export async function renderSetupWizardView(ctx) {
     const bad = checkForm(f);
     if (bad) { st.step = bad[0]; toast(bad[1], 'warn'); shake(); return; }
     const mlo = resolveSetupMlo(st.audit?.current || {});
+    const effWifiMlo = f.wifi_optimize && ((mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)) ? mlo.managed : (f.wifi_mlo ? (mlo.managed || mlo.canEnable) : (mlo.managed && !mlo.canDisable)));
+    const togglingMlo = Boolean(f.wifi_optimize && effWifiMlo !== Boolean(mlo.managed));
     const b = {
       ...f, down_mbps: clp(f.down_mbps, 10, 10000, 1000), up_mbps: clp(f.up_mbps, 5, 10000, 50),
-      wifi_mlo: f.wifi_optimize && ((mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)) ? mlo.managed : (f.wifi_mlo ? (mlo.managed || mlo.canEnable) : (mlo.managed && !mlo.canDisable))),
+      wifi_mlo: effWifiMlo,
       pppoe_user: f.wan_action === 'pppoe' ? String(f.pppoe_user || '').trim() : '', pppoe_pass: f.wan_action === 'pppoe' ? String(f.pppoe_pass || '') : '',
-      wifi_ssid: f.wifi_optimize ? String(f.wifi_ssid || '').trim() : '', wifi_password: f.wifi_optimize ? String(f.wifi_password || '') : '',
+      wifi_ssid: (f.wifi_optimize && !togglingMlo) ? String(f.wifi_ssid || '').trim() : '', wifi_password: (f.wifi_optimize && !togglingMlo) ? String(f.wifi_password || '') : '',
     };
     for (const k of ['pppoe_user', 'pppoe_pass', 'wifi_ssid', 'wifi_password']) if (!b[k]) delete b[k];
 
@@ -382,12 +384,16 @@ export async function renderSetupWizardView(ctx) {
         mlo.warning ? A('warn', 'MLO 状态提醒', mlo.warning) : null,
         mlo.lastError ? A('danger', 'MLO 上次操作失败', mlo.lastError) : null,
         swRow('5G 160MHz 与固定信道', `当前 ${c.wifi_5g_htmode || NA} · ${c.wifi_country || NA}`, chk('wifi_optimize', true, dis)),
-        swRow('Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', false, mloDis)),
-        f.wifi_optimize ? dv('forge-fold',
-          dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B('info', '仅作用于主 Wi-Fi / MLO，不影响访客与 IoT 热点')),
-          dv('form-grid',
-            field('wifi_ssid', '主 Wi-Fi 名称', 'wifi', okSsid, { maxlength: 32, placeholder: c.wifi_ssid || '留空不变' }).el,
-            field('wifi_password', '主 Wi-Fi 密码', 'lock', okKey, { placeholder: '8–63 字节，留空不变' }, 'fPw').el)) : null),
+        swRow('Wi-Fi 7 MLO 双频聚合', mloDesc, chk('wifi_mlo', true, mloDis)),
+        f.wifi_optimize ? (() => {
+          const effMlo = (mlo.pending || mlo.thirdParty || (!mlo.managed && mlo.requiredConfirmations.length > 0)) ? mlo.managed : (f.wifi_mlo ? (mlo.managed || mlo.canEnable) : (mlo.managed && !mlo.canDisable));
+          const togglingMlo = Boolean(effMlo !== Boolean(mlo.managed));
+          return dv('forge-fold',
+            dv('spread', h('strong', null, '修改主 Wi-Fi（可选）'), B(togglingMlo ? 'warn' : 'info', togglingMlo ? '切换 MLO 时暂禁改名/改密' : '仅作用于主 Wi-Fi / MLO，不影响访客与 IoT 热点')),
+            dv('form-grid',
+              field('wifi_ssid', '主 Wi-Fi 名称', 'wifi', okSsid, { maxlength: 32, disabled: dis || togglingMlo, placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : (c.wifi_ssid || '留空不变') }).el,
+              field('wifi_password', '主 Wi-Fi 密码', 'lock', okKey, { disabled: dis || togglingMlo, placeholder: togglingMlo ? '完成 MLO 切换后可单独修改' : '8–63 字节，留空不变' }, 'fPw').el));
+        })() : null),
       dv('stack forge-stagger forge-d2',
         dv('spread', h('strong', null, '流控加速场景'), st.dirty ? bt('btn btn-sm btn-ghost', '恢复推荐值', () => { st.f = { ...DEF, down_mbps: st.f.down_mbps, up_mbps: st.f.up_mbps, wifi_mlo: mlo.managed || (mlo.canEnable && !mlo.pending && mlo.requiredConfirmations.length === 0) }; st.dirty = false; toast('已恢复推荐参数'); paint(true); }, { disabled: dis }) : null),
         dv('grid-3', ...MODES.map(([id, t, tag, tone, d]) => {

@@ -184,55 +184,122 @@ pub(super) fn wants_enable_roam_11r(body: &str) -> bool {
         })
 }
 
-pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String> {
-    // Hold shared cross-process Wi-Fi lock across the full read -> plan -> commit cycle;
-    // dropped automatically on return before `sync_zmesh_services_live` invokes init scripts.
-    let _wifi_lock = crate::domains_net::try_lock_wifi_write(
-        Path::new(crate::domains_net::WIFI7_LOCK_PATH),
-        250,
-    )
-    .map_err(|e| format!("WIFI_BUSY:{e}"))?;
-    crate::domains_net::reject_11r_if_mlo_active(None, wants_enable_roam_11r(body))
-        .map_err(|(_, code, msg)| format!("{code}:{msg}"))?;
+thread_local! {
+    static SKIP_NEXT_SYNC_IN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-    let existing = parse_uci_file(Path::new("/etc/config/zmesh"));
-    let existing_sec = existing
+fn is_active_prplmesh_agent_in_uci_path(path: &Path) -> bool {
+    let prpl_uci = parse_uci_file(path);
+    prpl_uci
         .iter()
-        .find(|s| s.name == "global")
-        .or_else(|| existing.first());
+        .find(|s| s.name == "config")
+        .or_else(|| prpl_uci.first())
+        .is_some_and(|s| {
+            s.opt_bool("enabled", false) && s.opt("management_mode") == Some("Multi-AP-Agent")
+        })
+}
 
-    let enabled_opt = extract_json_bool(body, "enabled");
-    let req_user_disabled = extract_json_bool(body, "user_disabled");
-    let prev_enabled = existing_sec
-        .map(|s| s.opt_bool("enabled", false))
-        .unwrap_or(false);
-    let prev_user_disabled = existing_sec
-        .and_then(|s| s.opt("user_disabled"))
-        .map(|v| matches!(v, "1" | "true" | "yes" | "on"))
-        .unwrap_or_else(|| {
-            let zte = parse_uci_file(Path::new("/etc/config/zte_mesh"));
-            zte.iter()
-                .find(|s| s.name == "global")
-                .map(|s| s.opt_bool("user_disabled", false))
-                .unwrap_or(false)
-        });
-    let arch_mode = if let Some(am) = extract_json_string(body, "arch_mode") {
-        if matches!(am.as_str(), "zmesh_hybrid" | "prplmesh") {
-            am
+fn should_restore_lan_dhcp_from_prev_state(
+    prev_enabled: bool,
+    prev_arch_mode: &str,
+    prev_role: &str,
+    prpl_path: &Path,
+) -> bool {
+    (prev_enabled && prev_arch_mode == "prplmesh" && prev_role == "agent")
+        || is_active_prplmesh_agent_in_uci_path(prpl_path)
+}
+
+fn is_prplmesh_agent_in_uci() -> bool {
+    is_active_prplmesh_agent_in_uci_path(Path::new("/etc/config/prplmesh"))
+}
+
+fn restore_lan_dhcp_after_prpl_agent() {
+    if !Path::new("/etc/config/dhcp").exists() {
+        return;
+    }
+    let dhcp_uci = parse_uci_file(Path::new("/etc/config/dhcp"));
+    let lan_ignored = dhcp_uci
+        .iter()
+        .find(|s| s.stype == "dhcp" && s.name == "lan")
+        .is_some_and(|s| s.opt_bool("ignore", false));
+    if !lan_ignored {
+        return;
+    }
+    let _ = run_uci_set_kv("dhcp.lan.ignore", "0");
+    if run_uci(&["commit", "dhcp"]).is_ok() && Path::new("/etc/init.d/dnsmasq").exists() {
+        spawn_detached("/etc/init.d/dnsmasq", &["reload"]);
+    }
+}
+
+pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSettings, String> {
+    SKIP_NEXT_SYNC_IN_THREAD.with(|f| f.set(false));
+    let (saved, prev_was_prpl_agent) = {
+        // Hold shared cross-process Wi-Fi lock across the full read -> plan -> commit cycle;
+        // dropped automatically before `sync_zmesh_services_live_checked` invokes init scripts.
+        let _wifi_lock = crate::domains_net::try_lock_wifi_write(
+            Path::new(crate::domains_net::WIFI7_LOCK_PATH),
+            250,
+        )
+        .map_err(|e| format!("WIFI_BUSY:{e}"))?;
+        crate::domains_net::reject_11r_if_mlo_active(None, wants_enable_roam_11r(body))
+            .map_err(|(_, code, msg)| format!("{code}:{msg}"))?;
+
+        let existing = parse_uci_file(Path::new("/etc/config/zmesh"));
+        let existing_sec = existing
+            .iter()
+            .find(|s| s.name == "global")
+            .or_else(|| existing.first());
+
+        let enabled_opt = extract_json_bool(body, "enabled");
+        let req_user_disabled = extract_json_bool(body, "user_disabled");
+        let prev_enabled = existing_sec
+            .map(|s| s.opt_bool("enabled", false))
+            .unwrap_or(false);
+        let eff_enabled = enabled_opt.unwrap_or(prev_enabled);
+        let prev_arch_mode = current_mesh_arch_mode(None);
+        let prev_user_disabled = existing_sec
+            .and_then(|s| s.opt("user_disabled"))
+            .map(|v| matches!(v, "1" | "true" | "yes" | "on"))
+            .unwrap_or_else(|| {
+                let zte = parse_uci_file(Path::new("/etc/config/zte_mesh"));
+                zte.iter()
+                    .find(|s| s.name == "global")
+                    .map(|s| s.opt_bool("user_disabled", false))
+                    .unwrap_or(false)
+            });
+        let arch_mode = if let Some(am) = extract_json_string(body, "arch_mode") {
+            if matches!(am.as_str(), "zmesh_hybrid" | "prplmesh") {
+                am
+            } else {
+                return Err(format!("invalid arch_mode: {am}"));
+            }
         } else {
-            return Err(format!("invalid arch_mode: {am}"));
+            existing_sec
+                .and_then(|s| s.opt("arch_mode"))
+                .unwrap_or("zmesh_hybrid")
+                .to_string()
+        };
+        // Reject switching into or enabling prplMesh while managed Wi-Fi 7 MLO (zte_wifi7_mlo) is active.
+        if arch_mode == "prplmesh"
+            && (eff_enabled || prev_arch_mode != "prplmesh")
+            && crate::domains_net::reject_11r_if_mlo_active(None, true).is_err()
+        {
+            return Err(
+                "MLO_CONFLICT:当前已开启 Wi-Fi 7 MLO (zte_wifi7_mlo)，与 prplMesh EasyMesh 不兼容，请先关闭 MLO 后再切换引擎"
+                    .to_string(),
+            );
         }
-    } else {
-        existing_sec
-            .and_then(|s| s.opt("arch_mode"))
-            .unwrap_or("zmesh_hybrid")
-            .to_string()
-    };
 
-    let prev_role = existing_sec
-        .and_then(|s| s.opt("role"))
-        .unwrap_or("controller")
-        .to_string();
+        let prev_role = existing_sec
+            .and_then(|s| s.opt("role"))
+            .unwrap_or("controller")
+            .to_string();
+        let prev_was_prpl_agent = should_restore_lan_dhcp_from_prev_state(
+            prev_enabled,
+            &prev_arch_mode,
+            &prev_role,
+            Path::new("/etc/config/prplmesh"),
+        );
     let role = if let Some(r_raw) = extract_json_string(body, "role") {
         match r_raw.as_str() {
             "controller" | "auto" => "controller".to_string(),
@@ -480,7 +547,8 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
         let _ = run_uci(&["commit", "zte_mesh"]);
     }
 
-    // Mirror 802.11k/v/r and RSSI settings to zte_roam when present so Roaming & Mesh stay 100% consistent
+    // Mirror 802.11k/v/r and 5G RSSI settings to zte_roam when present so Roaming & Mesh stay consistent.
+    // Keep zte_roam.global.roam_rssi_2g untouched (usteer uses it as 2.4G→5G upgrade ceiling, not floor).
     let r11r_mode_opt = extract_json_string(body, "roam_11r_mode")
         .or_else(|| extract_json_string(body, "roam_11r"));
     if Path::new("/etc/config/zte_roam").exists()
@@ -488,8 +556,7 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
             || extract_json_bool(body, "roam_11v").is_some()
             || extract_json_bool(body, "roam_11r").is_some()
             || r11r_mode_opt.is_some()
-            || rssi_5g_opt.is_some()
-            || rssi_2g_opt.is_some())
+            || rssi_5g_opt.is_some())
     {
         let _ = run_uci_set_kv("zte_roam.global", "roam");
         if let Some(v) = extract_json_bool(body, "roam_11k") {
@@ -504,6 +571,8 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
         } else if let Some(ref m) = r11r_mode_opt {
             if matches!(m.as_str(), "1" | "0") {
                 let _ = run_uci_set_kv("zte_roam.global.ieee80211r", m);
+            } else if m == "auto" {
+                let _ = run_uci_quiet(&["delete", "zte_roam.global.ieee80211r"]);
             }
         }
         if let Some(rssi) = rssi_5g_opt {
@@ -512,27 +581,50 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
             let _ = run_uci_set_kv("zte_roam.global.roam_rssi_threshold", &val);
             let _ = run_uci_set_kv("zte_roam.global.roam_rssi_5g", &val);
         }
-        if let Some(rssi2) = rssi_2g_opt {
-            let clamped = rssi2.clamp(-95, -40);
-            let _ = run_uci_set_kv("zte_roam.global.roam_rssi_2g", &clamped.to_string());
-        }
         let _ = run_uci(&["commit", "zte_roam"]);
+        if Path::new("/etc/init.d/usteer").exists() {
+            spawn_detached("/etc/init.d/usteer", &["reload"]);
+        }
     }
 
-    Ok(SavedMeshSettings {
-        enabled: enabled_opt,
-        prev_enabled,
-        user_disabled: eff_user_disabled,
-        arch_mode,
-        role,
-        role_changed,
-    })
+        let saved = SavedMeshSettings {
+            enabled: enabled_opt,
+            prev_enabled,
+            user_disabled: eff_user_disabled,
+            arch_mode,
+            role,
+            role_changed,
+        };
+        (saved, prev_was_prpl_agent)
+    };
+
+    // Execute service reconciliation after dropping WIFI7_LOCK_PATH so prplmesh-ctl errors
+    // propagate directly through `actions.rs` without changing `SavedMeshSettings`.
+    sync_zmesh_services_live_checked(&saved, prev_was_prpl_agent)?;
+    SKIP_NEXT_SYNC_IN_THREAD.with(|f| f.set(true));
+    Ok(saved)
 }
 
 pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
+    if SKIP_NEXT_SYNC_IN_THREAD.with(|f| f.replace(false)) {
+        return;
+    }
+    let prev_was_prpl_agent = is_prplmesh_agent_in_uci();
+    if let Err(e) = sync_zmesh_services_live_checked(saved, prev_was_prpl_agent) {
+        eprintln!("ferro-apid: {e}");
+    }
+}
+
+fn sync_zmesh_services_live_checked(
+    saved: &SavedMeshSettings,
+    prev_was_prpl_agent: bool,
+) -> Result<(), String> {
     let eff_enabled = saved.enabled.unwrap_or(saved.prev_enabled);
 
     if !eff_enabled {
+        if prev_was_prpl_agent {
+            restore_lan_dhcp_after_prpl_agent();
+        }
         if Path::new("/etc/config/prplmesh").exists() {
             with_wifi_lock_best_effort("prplmesh disable UCI commit", || {
                 let _ = run_uci_set_kv("prplmesh.config.enabled", "0");
@@ -554,7 +646,7 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["stop"], 5000);
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["disable"], 5000);
         }
-        return;
+        return Ok(());
     }
 
     if saved.arch_mode == "prplmesh" {
@@ -566,6 +658,7 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["stop"], 5000);
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmesh-agent", &["disable"], 5000);
         }
+        let mut prpl_ctl_args: Option<Vec<String>> = None;
         if Path::new("/etc/config/prplmesh").exists() {
             with_wifi_lock_best_effort("prplmesh enable UCI commit", || {
                 let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
@@ -578,11 +671,22 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
                     .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
                     .unwrap_or("");
                 let enc = z_sec.and_then(|s| s.opt("encryption")).unwrap_or("sae-mixed");
+                // Map sae-compat -> sae-mixed so WPA2 clients are not dropped on prplMesh.
+                let prpl_enc = match enc {
+                    "sae-compat" => "sae-mixed",
+                    "sae" | "sae-mixed" | "psk2" => enc,
+                    _ => "sae-mixed",
+                };
+                let bh_mode = z_sec
+                    .and_then(|s| s.opt("backhaul_mode").or_else(|| s.opt("backhaul")))
+                    .unwrap_or("wired");
 
                 let _ = run_uci_set_kv("prplmesh.config.enabled", "1");
                 if saved.role == "agent" {
                     let _ = run_uci_set_kv("prplmesh.config.management_mode", "Multi-AP-Agent");
                     let _ = run_uci_set_kv("prplmesh.config.master", "0");
+                    let bh_arg = if bh_mode == "wireless" { "wireless" } else { "wired" };
+                    prpl_ctl_args = Some(vec!["agent".to_string(), bh_arg.to_string()]);
                 } else {
                     let _ = run_uci_set_kv(
                         "prplmesh.config.management_mode",
@@ -595,15 +699,54 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
                         let _ = run_uci_set_kv("prplmesh.main_24_5", "bss_profile");
                         let _ = run_uci_set_kv("prplmesh.main_24_5.ssid", ssid);
                         let _ = run_uci_set_kv("prplmesh.main_24_5.key", psk);
-                        let _ = run_uci_set_kv("prplmesh.main_24_5.encryption", enc);
+                        let _ = run_uci_set_kv("prplmesh.main_24_5.encryption", prpl_enc);
                         let _ = run_uci_set_kv("prplmesh.main_24_5.backhaul", "1");
+                        prpl_ctl_args = Some(vec![
+                            "controller".to_string(),
+                            ssid.to_string(),
+                            psk.to_string(),
+                            prpl_enc.to_string(),
+                        ]);
                     }
                 }
                 let _ = run_uci(&["commit", "prplmesh"]);
                 chmod_0600_quiet(Path::new("/etc/config/prplmesh"));
             });
         }
-        if Path::new("/etc/init.d/prplmesh").exists() {
+        if prev_was_prpl_agent && saved.role != "agent" {
+            restore_lan_dhcp_after_prpl_agent();
+        }
+        let mut applied_via_ctl = false;
+        if let Some(args) = prpl_ctl_args {
+            if Path::new("/usr/sbin/prplmesh-ctl").exists() {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match crate::live_hw::run_cmd_capture_timeout(
+                    "/usr/sbin/prplmesh-ctl",
+                    &arg_refs,
+                    15_000,
+                ) {
+                    Ok((0, _, _)) => {
+                        applied_via_ctl = true;
+                    }
+                    Ok((code, out, err)) => {
+                        let detail = if !err.trim().is_empty() {
+                            err.trim()
+                        } else {
+                            out.trim()
+                        };
+                        return Err(if detail.is_empty() {
+                            format!("prplmesh-ctl failed with exit code {code}")
+                        } else {
+                            format!("prplmesh-ctl failed (exit {code}): {detail}")
+                        });
+                    }
+                    Err(e) => {
+                        return Err(format!("prplmesh-ctl execution failed: {e}"));
+                    }
+                }
+            }
+        }
+        if !applied_via_ctl && Path::new("/etc/init.d/prplmesh").exists() {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/prplmesh", &["enable"], 5000);
             spawn_detached("/etc/init.d/prplmesh", &["restart"]);
         }
@@ -618,6 +761,9 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
         if Path::new("/etc/init.d/prplmesh").exists() {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/prplmesh", &["stop"], 5000);
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/prplmesh", &["disable"], 5000);
+        }
+        if prev_was_prpl_agent && saved.role != "agent" {
+            restore_lan_dhcp_after_prpl_agent();
         }
         if Path::new("/etc/init.d/zmeshd").exists() {
             let _ = crate::live_hw::run_cmd_capture_timeout("/etc/init.d/zmeshd", &["enable"], 5000);
@@ -639,6 +785,7 @@ pub(super) fn sync_zmesh_services_live(saved: &SavedMeshSettings) {
             }
         }
     }
+    Ok(())
 }
 
 pub(super) fn ensure_zmeshd_socket_ready_live(_body: &str) -> Result<(), String> {
@@ -702,4 +849,76 @@ pub(super) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCred
     }
     chmod_0600_quiet(Path::new("/etc/config/zmesh"));
     Ok(creds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn disabled_prplmesh_agent_does_not_trigger_lan_dhcp_restore() {
+        let dir = PathBuf::from(format!(
+            "/tmp/ferro40_zmesh_svc_{}_{}",
+            std::process::id(),
+            zte_sys::libc_ffi::monotonic_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let prpl_path = dir.join("prplmesh");
+
+        fs::write(
+            &prpl_path,
+            "config prplmesh 'config'\n\toption enabled '0'\n\toption management_mode 'Multi-AP-Agent'\n",
+        )
+        .unwrap();
+        assert!(!is_active_prplmesh_agent_in_uci_path(&prpl_path));
+        assert!(!should_restore_lan_dhcp_from_prev_state(
+            false,
+            "prplmesh",
+            "agent",
+            &prpl_path,
+        ));
+        assert!(!should_restore_lan_dhcp_from_prev_state(
+            false,
+            "zmesh_hybrid",
+            "controller",
+            &prpl_path,
+        ));
+        // Previously active zmesh prplmesh agent still triggers restore even if config already flipped.
+        assert!(should_restore_lan_dhcp_from_prev_state(
+            true,
+            "prplmesh",
+            "agent",
+            &prpl_path,
+        ));
+
+        fs::write(
+            &prpl_path,
+            "config prplmesh 'config'\n\toption management_mode 'Multi-AP-Agent'\n",
+        )
+        .unwrap();
+        assert!(!is_active_prplmesh_agent_in_uci_path(&prpl_path));
+
+        fs::write(
+            &prpl_path,
+            "config prplmesh 'config'\n\toption enabled '1'\n\toption management_mode 'Multi-AP-Controller-and-Agent'\n",
+        )
+        .unwrap();
+        assert!(!is_active_prplmesh_agent_in_uci_path(&prpl_path));
+
+        fs::write(
+            &prpl_path,
+            "config prplmesh 'config'\n\toption enabled '1'\n\toption management_mode 'Multi-AP-Agent'\n",
+        )
+        .unwrap();
+        assert!(is_active_prplmesh_agent_in_uci_path(&prpl_path));
+        assert!(should_restore_lan_dhcp_from_prev_state(
+            false,
+            "zmesh_hybrid",
+            "controller",
+            &prpl_path,
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

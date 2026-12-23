@@ -1244,3 +1244,80 @@ fn codex_2b_14_eht160_radio_optimize_runs_alongside_enable_mlo_toggle() {
     assert!(body.contains("5GHz 信道已固定为安全非 DFS 信道 36"), "{body}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bridge_mode_audit_skips_sqm_and_proxy_preserves_custom_dns() {
+    // 1. Bridge mode Check 5 & Check 6 do not penalize missing PPPoE/SQM
+    let cur = AuditCurrent {
+        has_network_uci: true,
+        has_firewall_uci: true,
+        has_wireless_uci: true,
+        has_sqm_uci: true,
+        has_dhcp_uci: true,
+        wan_mode_bridge: true,
+        pon_o_state: "O5".to_string(),
+        pon_rx_dbm: Some(-14.0),
+        l2br_pon_active: 1,
+        sqm_enabled: false,
+        tcp_cc: "bbr".to_string(),
+        flow_offloading: true,
+        flow_offloading_hw: true,
+        synflood_protect: true,
+        npu_ready: Some(true),
+        woe_active: Some(true),
+        packet_steering: 0,
+        cpu_governor: "performance".to_string(),
+        cpu_max_khz: Some(1_200_000),
+        wifi_5g_htmode: "EHT160".to_string(),
+        wifi_5g_channel: "36".to_string(),
+        wifi_country: "CN".to_string(),
+        wifi_mlo: true,
+        wifi_mlo_active: Some(true),
+        dns_cachesize: 2000,
+        rebind_protection: true,
+        ..Default::default()
+    };
+    let rep = evaluate_audit(&cur);
+    let sqm_chk = rep.checks.iter().find(|c| c.id == "sqm_qos").unwrap();
+    let wan_chk = rep.checks.iter().find(|c| c.id == "wan_pon").unwrap();
+    assert_eq!(sqm_chk.status, "optimal", "{sqm_chk:?}");
+    assert_eq!(wan_chk.status, "optimal", "{wan_chk:?}");
+    assert_eq!(rep.score, 100);
+
+    // 2. Optimize in bridge mode skips enabling SQM, and active proxy core preserves custom DNS
+    let dir = make_temp_dir("bridge_proxy_dns");
+    setup_bottlenecked_sysroot(&dir);
+    write_file(
+        &dir,
+        "/etc/config/network",
+        "config globals 'globals'\n\toption packet_steering '0'\n\n\
+         config interface 'wan_bridge'\n\toption disabled '0'\n\toption l2br_untagged '0'\n",
+    );
+    write_file(
+        &dir,
+        "/etc/config/sqm-npu",
+        "config wan 'wan'\n\toption enabled '0'\n",
+    );
+    write_file(
+        &dir,
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption cachesize '150'\n\toption rebind_protection '0'\n\tlist server '10.0.0.53'\n",
+    );
+    write_file(&dir, "/proc/999/comm", "mihomo\n");
+    let tx = dir.join("tx");
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+    let resp = handle_setup_optimize(
+        &post_req(r#"{"profile":"max_speed","qos_optimize":true,"dns_optimize":true,"dns_preset":"cn_fast"}"#),
+        Some(&dir),
+        &tx,
+        &board,
+        "req-bridge-proxy",
+    );
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.contains("光猫桥接模式"), "{body}");
+    assert!(body.contains("代理核心"), "{body}");
+    assert!(!body.contains("223.5.5.5"), "must preserve custom DNS when proxy core active: {body}");
+    let _ = fs::remove_dir_all(&dir);
+}

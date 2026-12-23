@@ -281,6 +281,7 @@ pub struct WanSlot {
     pub gateway: String,
     pub mark: u32,
     pub table: u32,
+    pub metric: u32,
     pub uci_weight: Option<u32>,
 }
 
@@ -334,33 +335,14 @@ pub(crate) fn format_mwan_mark_set_expr(mark: u32) -> String {
     )
 }
 
-/// Ensure `/etc/dnsmasq.d` exists and `/etc/dnsmasq.conf` idempotently includes
-/// `conf-dir=/etc/dnsmasq.d`, so dnsmasq always loads FerroOS nftset drop-ins
-/// regardless of whether IPsec-GW is enabled or disabled.
-/// Returns `Ok(true)` if `/etc/dnsmasq.conf` was updated.
+/// Ensure `/etc/dnsmasq.d` exists so `dnsmasq.init` mounts and loads FerroOS nftset drop-ins
+/// inside `procd-ujail`. Returns `Ok(true)` if `/etc/dnsmasq.d` was newly created (caller should
+/// restart dnsmasq so procd refreshes jail mounts).
 pub(crate) fn ensure_dnsmasq_conf_dir(sysroot: Option<&Path>) -> Result<bool, String> {
     let dir = resolve_in_sysroot(sysroot, FERRO_DNSMASQ_DIR_REL);
+    let existed = dir.is_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-
-    let conf_path = resolve_in_sysroot(sysroot, "/etc/dnsmasq.conf");
-    let existing = fs::read_to_string(&conf_path).unwrap_or_default();
-    let already_configured = existing.lines().any(|line| {
-        let t = line.trim();
-        !t.starts_with('#')
-            && (t == "conf-dir=/etc/dnsmasq.d" || t.starts_with("conf-dir=/etc/dnsmasq.d,"))
-    });
-    if already_configured {
-        return Ok(false);
-    }
-
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str("# Managed by FerroOS (always-mounted dnsmasq drop-in)\n");
-    next.push_str("conf-dir=/etc/dnsmasq.d\n");
-    write_file_atomic(&conf_path, &next)?;
-    Ok(true)
+    Ok(!existed)
 }
 
 /// Restart dnsmasq on live hardware so new `conf-dir` drop-in files are actually loaded
@@ -696,6 +678,7 @@ fn compute_wan_slots_fingerprint(slots: &[WanSlot]) -> u64 {
         mix(&mut h, &[if s.up { 1 } else { 0 }]);
         mix(&mut h, s.ip.as_bytes());
         mix(&mut h, s.gateway.as_bytes());
+        mix(&mut h, &s.metric.to_le_bytes());
         mix(&mut h, &s.uci_weight.unwrap_or(0).to_le_bytes());
     }
     h
@@ -707,7 +690,7 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
     let ubus_map = crate::domains_net::fetch_live_ubus_interfaces(sysroot);
     let route_gws = read_default_routes_by_dev(sysroot);
 
-    let mut raw_wans: Vec<(String, String, String, String, String, Option<u32>)> = Vec::new();
+    let mut raw_wans: Vec<(String, String, String, String, String, u32, Option<u32>)> = Vec::new();
     for sec in &sections {
         if sec.stype != "interface" {
             continue;
@@ -748,6 +731,10 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
         }
         let cfg_ip = sec.opt("ipaddr").unwrap_or("").to_string();
         let cfg_gw = sec.opt("gateway").unwrap_or("").to_string();
+        let metric = sec
+            .opt("metric")
+            .and_then(|m| m.trim().parse::<u32>().ok())
+            .unwrap_or(10);
         let uci_weight = sec
             .opt("weight")
             .and_then(|w| w.trim().parse::<u32>().ok())
@@ -759,20 +746,17 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             proto.to_string(),
             cfg_ip,
             cfg_gw,
+            metric,
             uci_weight,
         ));
     }
 
-    // Deterministic order: "wan" first, then numeric/lexicographic ("wan2", "wan3", ...)
-    raw_wans.sort_by(|a, b| {
-        let rank_a = if a.0 == "wan" { 0 } else { 1 };
-        let rank_b = if b.0 == "wan" { 0 } else { 1 };
-        rank_a.cmp(&rank_b).then_with(|| a.0.cmp(&b.0))
-    });
+    // Deterministic order: user UCI `metric` ascending, then interface name.
+    raw_wans.sort_by(|a, b| a.5.cmp(&b.5).then_with(|| a.0.cmp(&b.0)));
     raw_wans.truncate(MWAN_MAX_WANS);
 
     let mut slots = Vec::with_capacity(raw_wans.len());
-    for (idx, (iface, cfg_dev, proto, cfg_ip, cfg_gw, uci_weight)) in raw_wans.into_iter().enumerate() {
+    for (idx, (iface, cfg_dev, proto, cfg_ip, cfg_gw, metric, uci_weight)) in raw_wans.into_iter().enumerate() {
         let ubus_st = ubus_map.get(&iface);
         let l3_dev = if let Some(u) = ubus_st.filter(|u| !u.l3_device.is_empty()) {
             u.l3_device.clone()
@@ -832,6 +816,7 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             gateway,
             mark: MWAN_MARK_BASE + idx as u32,
             table: MWAN_TABLE_BASE + idx as u32,
+            metric,
             uci_weight,
         });
     }
@@ -1038,17 +1023,19 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
     nft.push_str("table inet ferro_mwan\ndelete table inet ferro_mwan\n");
     nft.push_str("table inet ferro_mwan {\n");
 
-    // Emit 4 ISP IPv4 interval sets
-    for (set_name, cidrs) in [
-        ("isp_ct", ISP_CT_CIDRS),
-        ("isp_cu", ISP_CU_CIDRS),
-        ("isp_cm", ISP_CM_CIDRS),
-        ("isp_cernet", ISP_CERNET_CIDRS),
-    ] {
-        nft.push_str(&format!(
-            "    set {set_name} {{\n        type ipv4_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n",
-            cidrs.join(", ")
-        ));
+    // Emit 4 ISP IPv4 interval sets only in `isp_routing` mode.
+    if cfg.mode == "isp_routing" {
+        for (set_name, cidrs) in [
+            ("isp_ct", ISP_CT_CIDRS),
+            ("isp_cu", ISP_CU_CIDRS),
+            ("isp_cm", ISP_CM_CIDRS),
+            ("isp_cernet", ISP_CERNET_CIDRS),
+        ] {
+            nft.push_str(&format!(
+                "    set {set_name} {{\n        type ipv4_addr\n        flags interval\n        elements = {{ {} }}\n    }}\n",
+                cidrs.join(", ")
+            ));
+        }
     }
 
     // Emit custom domain sets + dnsmasq nftset entries
@@ -1077,8 +1064,9 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
 
     // Pre-compute weighted balance active slots and emit helper verdict chains BEFORE prerouting
     // so `vmap` can `goto` each slot chain and perform masked RMW without clobbering `meta mark [31:8]`.
+    let use_weighted_fallback = matches!(cfg.mode.as_str(), "weighted_balance" | "isp_routing");
     let mut wb_active: Vec<(u32, u32)> = Vec::new();
-    if cfg.mode == "weighted_balance" {
+    if use_weighted_fallback {
         for s in slots {
             if !s.up {
                 continue;
@@ -1206,27 +1194,29 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
         }
     }
 
-    // 2. ISP routing rules (active in `isp_routing` mode or whenever any ISP is bound to a WAN)
-    for (isp_key, set_name) in [
-        ("ct", "isp_ct"),
-        ("cu", "isp_cu"),
-        ("cm", "isp_cm"),
-        ("cernet", "isp_cernet"),
-    ] {
-        if let Some(wan_iface) = cfg.isp_routes.get(isp_key) {
-            if !wan_iface.is_empty() {
-                if let Some(&mark) = mark_by_iface.get(wan_iface.as_str()) {
-                    let mark_expr = format_mwan_mark_set_expr(mark);
-                    nft.push_str(&format!(
-                        "        ip daddr @{set_name} {mark_expr} counter accept comment \"mwan:isp:{isp_key}\"\n"
-                    ));
+    // 2. ISP routing rules (active only when `cfg.mode == "isp_routing"`).
+    if cfg.mode == "isp_routing" {
+        for (isp_key, set_name) in [
+            ("ct", "isp_ct"),
+            ("cu", "isp_cu"),
+            ("cm", "isp_cm"),
+            ("cernet", "isp_cernet"),
+        ] {
+            if let Some(wan_iface) = cfg.isp_routes.get(isp_key) {
+                if !wan_iface.is_empty() {
+                    if let Some(&mark) = mark_by_iface.get(wan_iface.as_str()) {
+                        let mark_expr = format_mwan_mark_set_expr(mark);
+                        nft.push_str(&format!(
+                            "        ip daddr @{set_name} {mark_expr} counter accept comment \"mwan:isp:{isp_key}\"\n"
+                        ));
+                    }
                 }
             }
         }
     }
 
-    // 3. Weighted load balancing (stateless sticky `jhash` -> `vmap`, ZERO `ct mark` writes!)
-    if cfg.mode == "weighted_balance" {
+    // 3. Weighted load balancing / ISP fallback (stateless sticky `jhash` -> `vmap`, ZERO `ct mark` writes!)
+    if use_weighted_fallback {
         if wb_active.len() == 1 {
             let mark_expr = format_mwan_mark_set_expr(wb_active[0].0);
             nft.push_str(&format!(
@@ -1499,6 +1489,7 @@ fn render_response_json(
         w.kv_str("gateway", &s.gateway);
         w.kv_str("mark", &format!("0x{:x}", s.mark));
         w.kv_u64("table", s.table as u64);
+        w.kv_u64("metric", s.metric as u64);
         w.kv_u64("weight", weight as u64);
         w.end_obj();
     }
@@ -1973,7 +1964,7 @@ mod tests {
 
         let mut cfg = MwanPolicyConfig::default();
         cfg.enabled = true;
-        cfg.mode = "weighted_balance".to_string();
+        cfg.mode = "isp_routing".to_string();
         cfg.sticky_hash = true;
         cfg.weights.insert("wan".to_string(), 2);
         cfg.weights.insert("wan2".to_string(), 1);
@@ -1998,36 +1989,52 @@ mod tests {
             enabled: true,
         });
 
-        let (nft, dns) = build_mwan_artifacts(&cfg, &slots);
-        assert!(nft.contains("table inet ferro_mwan {"));
+        let (nft_isp, dns) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft_isp.contains("table inet ferro_mwan {"));
         // ZERO ct mark writes/reads anywhere (Patch 317 SQM exclusive!)
-        assert!(!nft.contains("ct mark"), "mwan MUST NEVER touch ct mark!\n{nft}");
+        assert!(!nft_isp.contains("ct mark"), "mwan MUST NEVER touch ct mark!\n{nft_isp}");
         assert!(
-            zwrt_fw::audit_ruleset_metadata_isolation(&nft).is_ok(),
+            zwrt_fw::audit_ruleset_metadata_isolation(&nft_isp).is_ok(),
             "generated mwan ruleset must pass P0-04 metadata isolation audit"
         );
         // Masked RMW preserves upper 24 bits [31:8]
-        assert!(nft.contains("ip daddr @isp_ct meta mark set meta mark & 0xffffff00 | 0x00000011 counter accept comment \"mwan:isp:ct\""));
-        assert!(nft.contains("ip daddr @isp_cu meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:isp:cu\""));
+        assert!(nft_isp.contains("ip daddr @isp_ct meta mark set meta mark & 0xffffff00 | 0x00000011 counter accept comment \"mwan:isp:ct\""));
+        assert!(nft_isp.contains("ip daddr @isp_cu meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:isp:cu\""));
+        // Unmatched traffic in isp_routing falls back to sticky weighted balance chains
+        assert!(nft_isp.contains("chain wb_slot_0 {"));
+        assert!(nft_isp.contains("chain wb_slot_1 {"));
+        assert!(nft_isp.contains("jhash ip saddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
+        cfg.sticky_hash = false;
+        let (nft_isp_flow, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft_isp_flow.contains("jhash ip saddr . ip daddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
+        cfg.sticky_hash = true;
         // src_cidr + domain pinning AND src_cidr-only pinning with comment AFTER accept
-        assert!(nft.contains("ip saddr 192.168.10.50 ip daddr @custom_dom_corp1 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:corp1\""));
-        assert!(nft.contains("ip saddr 192.168.10.200/32 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:nas1\""));
-        // Sticky weighted balance uses vmap -> helper chains with masked RMW
+        assert!(nft_isp.contains("ip saddr 192.168.10.50 ip daddr @custom_dom_corp1 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:corp1\""));
+        assert!(nft_isp.contains("ip saddr 192.168.10.200/32 meta mark set meta mark & 0xffffff00 | 0x00000012 counter accept comment \"mwan:custom:nas1\""));
+        assert!(nft_isp.contains("set custom_dom_corp1"));
+        assert!(dns.contains("nftset=/corp.example.com/4#inet#ferro_mwan#custom_dom_corp1"));
+
+        // Sticky weighted balance uses vmap -> helper chains and must NOT emit hidden isp_* rules.
+        cfg.mode = "weighted_balance".to_string();
+        let (nft, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(!nft.contains("ct mark"), "mwan MUST NEVER touch ct mark!\n{nft}");
+        assert!(!nft.contains("mwan:isp:"), "weighted_balance must not emit isp_* rules!\n{nft}");
+        assert!(!nft.contains("set isp_ct"), "weighted_balance must not emit unused isp_* sets!\n{nft}");
         assert!(nft.contains("chain wb_slot_0 {"));
         assert!(nft.contains("jhash ip saddr mod 3 vmap { 0 : goto wb_slot_0, 1 : goto wb_slot_0, 2 : goto wb_slot_1 }"));
-        assert!(nft.contains("set custom_dom_corp1"));
-        assert!(dns.contains("nftset=/corp.example.com/4#inet#ferro_mwan#custom_dom_corp1"));
 
         // Non-sticky switches to per-flow src+dst jhash (still zero ct mark!)
         cfg.sticky_hash = false;
         let (nft_flow, _) = build_mwan_artifacts(&cfg, &slots);
         assert!(nft_flow.contains("jhash ip saddr . ip daddr mod 3 vmap"));
         assert!(!nft_flow.contains("ct mark"));
+        assert!(!nft_flow.contains("mwan:isp:"));
 
-        // Failover mode selects primary active WAN
+        // Failover mode selects primary active WAN and must NOT emit hidden isp_* rules.
         cfg.mode = "failover".to_string();
         let (nft_fo, _) = build_mwan_artifacts(&cfg, &slots);
         assert!(nft_fo.contains("meta mark set meta mark & 0xffffff00 | 0x00000011 counter accept comment \"mwan:failover\""));
+        assert!(!nft_fo.contains("mwan:isp:"), "failover must not emit isp_* rules!\n{nft_fo}");
 
         // Disabled removes table completely (zero overhead)
         cfg.enabled = false;
@@ -2080,7 +2087,7 @@ mod tests {
         assert!(body.contains("\"mode\":\"isp_routing\""));
         assert!(body.contains("\"ct\":\"wan\""));
 
-        // Add custom route with src_cidr + domain -> verify /etc/dnsmasq.d/91-ferro-mwan.conf AND /etc/dnsmasq.conf!
+        // Add custom route with src_cidr + domain -> verify /etc/dnsmasq.d/91-ferro-mwan.conf without mutating /etc/dnsmasq.conf
         let add = handle_mwan_policy_post(
             &mk_req(
                 r#"{"action":"save_custom_route","id":"r_office","name":"Office","match_type":"domain","src_cidr":"192.168.10.0/24","value":"office.example.com","wan_iface":"wan2","enabled":true}"#,
@@ -2093,18 +2100,13 @@ mod tests {
         let dns_file = fs::read_to_string(dir.join("etc/dnsmasq.d/91-ferro-mwan.conf"))
             .expect("91-ferro-mwan.conf created in /etc/dnsmasq.d");
         assert!(dns_file.contains("nftset=/office.example.com/4#inet#ferro_mwan#custom_dom_r_office"));
-        let dns_main = fs::read_to_string(dir.join("etc/dnsmasq.conf"))
-            .expect("/etc/dnsmasq.conf updated");
-        assert!(dns_main.contains("conf-dir=/etc/dnsmasq.d"));
-        // Verify idempotency: second call does not duplicate conf-dir=/etc/dnsmasq.d
+        assert!(!dir.join("etc/dnsmasq.conf").exists());
         assert!(!ensure_dnsmasq_conf_dir(Some(&dir)).unwrap());
-        assert_eq!(
-            fs::read_to_string(dir.join("etc/dnsmasq.conf"))
-                .unwrap()
-                .matches("conf-dir=/etc/dnsmasq.d")
-                .count(),
-            1
-        );
+        let fresh_dir = mk_sysroot("dnsdir_new");
+        let _ = fs::remove_dir_all(fresh_dir.join("etc/dnsmasq.d"));
+        assert!(ensure_dnsmasq_conf_dir(Some(&fresh_dir)).unwrap());
+        assert!(!ensure_dnsmasq_conf_dir(Some(&fresh_dir)).unwrap());
+        let _ = fs::remove_dir_all(&fresh_dir);
 
         let got = handle_mwan_policy_get(Some(&dir), &board);
         assert_eq!(got.status, 200);
@@ -2123,6 +2125,34 @@ mod tests {
         assert_eq!(del.status, 200);
         assert!(!String::from_utf8(del.body).unwrap().contains("r_office"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_metric_orders_slots_and_failover_target() {
+        let dir = mk_sysroot("metric");
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\n\
+             config interface 'wan'\n\toption device 'pon'\n\toption proto 'pppoe'\n\toption metric '20'\n\n\
+             config interface 'wan2'\n\toption device 'lan5'\n\toption proto 'pppoe'\n\toption metric '5'\n",
+        )
+        .unwrap();
+        let slots = discover_wan_slots(Some(&dir));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].iface, "wan2");
+        assert_eq!(slots[0].metric, 5);
+        assert_eq!(slots[1].iface, "wan");
+        assert_eq!(slots[1].metric, 20);
+
+        let mut cfg = MwanPolicyConfig::default();
+        cfg.enabled = true;
+        cfg.mode = "failover".to_string();
+        let (nft, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft.contains("0x00000011 counter accept comment \"mwan:failover\""), "{nft}");
+        let body = render_response_json(&cfg, &slots, false, &BTreeMap::new(), None, None);
+        assert!(body.contains(r#""metric":5"#), "{body}");
+        assert!(body.contains(r#""metric":20"#), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

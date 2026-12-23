@@ -43,10 +43,10 @@ use zte_sys::libc_ffi::{cstr_from_buf, monotonic_ms, realtime_sec, signal, SIGIN
 use zwrt_fw::PolicyMetadataContract;
 use zwrt_netd::multiwan::MULTIWAN_FWMARK_MASK;
 use zwrt_txcfg::{
-    adopt_external_drift, begin_tx_at, confirm_tx_at, detect_external_drift, evaluate_tx_diff,
-    recover_incomplete_tx_at, rollback_tx_at, seal_config_secrets, tx_status, write_file_atomic,
-    AuthorityRegistry, HeadManifest, SecretVault, TxDiffRequest, TxError, TxGuardHandshake,
-    TxGuardState, TxOptions, TxPhase, ZwrtConfig,
+    adopt_external_drift, begin_tx_at, check_expired_at, confirm_tx_at, detect_external_drift,
+    evaluate_tx_diff, recover_incomplete_tx_at, rollback_tx_at, seal_config_secrets, tx_status,
+    write_file_atomic, AuthorityRegistry, HeadManifest, SecretVault, TxDiffRequest, TxError,
+    TxGuardHandshake, TxGuardState, TxOptions, TxPhase, ZwrtConfig,
 };
 
 use crate::auth::AuthConfig;
@@ -179,11 +179,50 @@ pub(crate) fn upsert_sqm_npu_host_limit_atomic(
 
 fn persist_host_limit_live(mac: &[u8; 6], up_kbps: u32, down_kbps: u32, burst_bytes: u32) -> Result<(), String> {
     upsert_sqm_npu_host_limit_atomic(Path::new("/etc/config/sqm-npu"), mac, up_kbps, down_kbps, burst_bytes)?;
-    let eff = Path::new("/tmp/sqm-npu.effective");
+    let eff = Path::new("/var/run/sqm-npu-effective.uci");
     if eff.exists() {
         let _ = upsert_sqm_npu_host_limit_atomic(eff, mac, up_kbps, down_kbps, burst_bytes);
     }
     Ok(())
+}
+
+/// Execute live HW programming BEFORE persisting UCI so a failed `zte-core client-limits`
+/// call never leaves stale rules in `/etc/config/sqm-npu` or `/var/run/sqm-npu-effective.uci`.
+/// Returns `Ok((hw_applied, config_saved, hw_detail))` or `Err(persist_error)` (after HW rollback).
+fn apply_and_persist_traffic_limit<F, R, P>(
+    has_live_zte_core: bool,
+    live_router: bool,
+    hw_apply: F,
+    hw_rollback: R,
+    persist: P,
+) -> Result<(bool, bool, String), String>
+where
+    F: FnOnce() -> (bool, String),
+    R: FnOnce(),
+    P: FnOnce() -> Result<(), String>,
+{
+    if has_live_zte_core {
+        let (hw_applied, hw_detail) = hw_apply();
+        if !hw_applied {
+            return Ok((false, false, hw_detail));
+        }
+        if live_router {
+            if let Err(e) = persist() {
+                hw_rollback();
+                return Err(e);
+            }
+        }
+        Ok((true, true, hw_detail))
+    } else {
+        if live_router {
+            persist()?;
+        }
+        Ok((
+            false,
+            true,
+            "awaiting kernel NPU readback programmed=true".to_string(),
+        ))
+    }
 }
 
 /// Apply kernel `zte-core client-limits list` JSON readback onto `HwRateSlotManager` via `mark_hw_readback()`.
@@ -552,6 +591,7 @@ pub fn handle_tx_status(
     request_id: &str,
 ) -> HttpResponse {
     let now = realtime_sec();
+    let _ = check_expired_at(state_dir, now);
     let st = match tx_status(state_dir) {
         Ok(s) => s,
         Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
@@ -719,6 +759,7 @@ pub fn handle_tx_commit(
         }
     }
 
+    let _ = check_expired_at(state_dir, now_sec);
     let current = load_or_default_config(config_path);
     let raw_candidate = match build_candidate_config(&current, body_str) {
         Ok(c) => c,
@@ -1217,7 +1258,34 @@ pub fn handle_traffic_limits_set(
     let is_online = extract_json_bool(body_str, "online").unwrap_or(true);
 
     let mut mgr = slots.lock().unwrap();
+    let prev_entry = mgr.get(&mac_bytes).cloned();
     let alloc_res = mgr.allocate_or_update(mac_bytes, up_kbps, down_kbps, burst_bytes, is_online);
+    let rollback_slot = |slots: &Mutex<HwRateSlotManager>| {
+        let mut g = slots.lock().unwrap();
+        match &prev_entry {
+            Some(prev) => {
+                let _ = g.allocate_or_update(
+                    mac_bytes,
+                    prev.up_kbps,
+                    prev.down_kbps,
+                    prev.burst_bytes,
+                    prev.online,
+                );
+                if let Some(slot) = prev.slot {
+                    let _ = g.mark_hw_readback(
+                        &mac_bytes,
+                        slot,
+                        prev.programmed,
+                        prev.error,
+                        prev.observed_metered,
+                    );
+                }
+            }
+            None => {
+                let _ = g.release(&mac_bytes);
+            }
+        }
+    };
     match alloc_res {
         Ok(outcome) => {
             drop(mgr);
@@ -1230,20 +1298,16 @@ pub fn handle_traffic_limits_set(
             };
 
             let live_router = is_live_openwrt_sysroot(None);
-            let mut config_saved = !live_router;
-            if live_router {
-                if let Err(e) = persist_host_limit_live(&mac_bytes, up_kbps, down_kbps, burst_bytes) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                config_saved = true;
-            }
+            let live_zte_core = is_live_zte_core();
 
-            // On live router hardware, immediately invoke `/usr/sbin/zte-core client-limits`
-            // using kernel UAPI bytes/sec (`kbps * 125`), keeping unit tests 100% isolated.
-            let (hw_applied, hw_detail) = if is_live_zte_core() {
+            // On live router hardware, invoke `/usr/sbin/zte-core client-limits` FIRST
+            // using kernel UAPI bytes/sec (`kbps * 125`), and only persist to UCI after
+            // hardware programming succeeds so failures never leave stale UCI state.
+            let hw_apply = || {
                 let up_bps = kbps_to_npu_bytes_per_sec(up_kbps);
                 let dn_bps = kbps_to_npu_bytes_per_sec(down_kbps);
-                let cmd_res = if up_bps == 0 && dn_bps == 0 {
+                let is_clear = up_bps == 0 && dn_bps == 0;
+                let cmd_res = if is_clear {
                     crate::live_hw::run_cmd_capture_timeout(
                         "/usr/sbin/zte-core",
                         &["client-limits", "clear", &mac_fmt],
@@ -1268,20 +1332,51 @@ pub fn handle_traffic_limits_set(
                     }
                 };
                 match cmd_res {
-                    Ok((0, stdout, _)) => {
-                        refresh_hw_readback_live(slots);
-                        // Also mark readback if CLI returned a slot directly
-                        if let Some(s) = extract_json_u64(&stdout, "slot") {
-                            let mut g = slots.lock().unwrap();
-                            let _ = g.mark_hw_readback(
-                                &mac_bytes,
-                                s.min(u8::MAX as u64) as u8,
-                                true,
-                                0,
-                                true,
-                            );
+                    Ok((0, stdout, stderr)) => {
+                        if is_clear {
+                            refresh_hw_readback_live(slots);
+                            (true, "cleared via zte-core client-limits & persisted to UCI sqm-npu".to_string())
+                        } else {
+                            let explicit_err_str = extract_json_string(&stdout, "error")
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                            let explicit_err_num = extract_json_u64(&stdout, "error")
+                                .map(|n| n != 0)
+                                .unwrap_or(false)
+                                || stdout.contains("\"error\":-")
+                                || stdout.contains("\"error\": -");
+                            let explicitly_failed =
+                                extract_json_bool(&stdout, "programmed") == Some(false)
+                                    || extract_json_bool(&stdout, "ok") == Some(false)
+                                    || explicit_err_str
+                                    || explicit_err_num;
+                            if explicitly_failed {
+                                let extra = if !stderr.trim().is_empty() {
+                                    stderr.trim()
+                                } else {
+                                    stdout.trim()
+                                };
+                                let detail = if extra.is_empty() {
+                                    "zte-core client-limits reported programming failure".to_string()
+                                } else {
+                                    format!("zte-core client-limits reported failure: {extra}")
+                                };
+                                (false, detail)
+                            } else {
+                                refresh_hw_readback_live(slots);
+                                if let Some(s) = extract_json_u64(&stdout, "slot") {
+                                    let mut g = slots.lock().unwrap();
+                                    let _ = g.mark_hw_readback(
+                                        &mac_bytes,
+                                        s.min(u8::MAX as u64) as u8,
+                                        true,
+                                        0,
+                                        true,
+                                    );
+                                }
+                                (true, "programmed via zte-core client-limits & persisted to UCI sqm-npu".to_string())
+                            }
                         }
-                        (true, "programmed via zte-core client-limits & persisted to UCI sqm-npu".to_string())
                     }
                     Ok((code, _, err)) => (
                         false,
@@ -1289,9 +1384,55 @@ pub fn handle_traffic_limits_set(
                     ),
                     Err(e) => (false, format!("zte-core client-limits failed: {e}")),
                 }
-            } else {
-                (false, "awaiting kernel NPU readback programmed=true".to_string())
             };
+            let hw_rollback = || {
+                if !live_zte_core {
+                    return;
+                }
+                match &prev_entry {
+                    Some(prev) if prev.up_kbps > 0 || prev.down_kbps > 0 => {
+                        let up_s = kbps_to_npu_bytes_per_sec(prev.up_kbps).to_string();
+                        let dn_s = kbps_to_npu_bytes_per_sec(prev.down_kbps).to_string();
+                        if prev.burst_bytes > 0 {
+                            let burst_s = prev.burst_bytes.to_string();
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                "/usr/sbin/zte-core",
+                                &["client-limits", "set", &mac_fmt, &up_s, &dn_s, &burst_s],
+                                3000,
+                            );
+                        } else {
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                "/usr/sbin/zte-core",
+                                &["client-limits", "set", &mac_fmt, &up_s, &dn_s],
+                                3000,
+                            );
+                        }
+                    }
+                    _ => {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zte-core",
+                            &["client-limits", "clear", &mac_fmt],
+                            3000,
+                        );
+                    }
+                }
+            };
+            let (hw_applied, config_saved, hw_detail) = match apply_and_persist_traffic_limit(
+                live_zte_core,
+                live_router,
+                hw_apply,
+                hw_rollback,
+                || persist_host_limit_live(&mac_bytes, up_kbps, down_kbps, burst_bytes),
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    rollback_slot(slots);
+                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                }
+            };
+            if live_zte_core && !hw_applied {
+                rollback_slot(slots);
+            }
 
             let (counts, entry_slot, entry_programmed) = {
                 let g = slots.lock().unwrap();
@@ -1983,6 +2124,15 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     }
     let hw_ready = extract_json_bool(trimmed, "hw_ready")?;
     let laser_on = extract_json_bool(trimmed, "laser_on").unwrap_or(false);
+    let laser_guard_bool = extract_json_bool(trimmed, "laser_guard")
+        .or_else(|| extract_json_u64(trimmed, "laser_guard").map(|v| v != 0));
+    let laser_guard_str = if laser_guard_bool.is_none() {
+        extract_json_string(trimmed, "laser_guard")
+    } else {
+        None
+    };
+    let laser_forced_off = extract_json_bool(trimmed, "laser_forced_off")
+        .or_else(|| extract_json_u64(trimmed, "laser_forced_off").map(|v| v != 0));
     let calibrated = extract_json_bool(trimmed, "calibrated").unwrap_or(false);
     let rogue_alarm = extract_json_bool(trimmed, "rogue_alarm").unwrap_or(false);
     let bip_errors = extract_json_u64(trimmed, "bip_errors").unwrap_or(0);
@@ -2195,6 +2345,14 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     // Direct zte-fttrd English telemetry fields
     w.kv_bool("hw_ready", hw_ready);
     w.kv_bool("laser_on", laser_on);
+    if let Some(v) = laser_guard_bool {
+        w.kv_bool("laser_guard", v);
+    } else if let Some(ref s) = laser_guard_str {
+        w.kv_str("laser_guard", s);
+    }
+    if let Some(v) = laser_forced_off {
+        w.kv_bool("laser_forced_off", v);
+    }
     w.kv_bool("calibrated", calibrated);
     match olt_tx_dbm {
         Some(v) => w.kv_f64("olt_tx_dbm", v, 2),
@@ -2707,6 +2865,18 @@ fn execute_fttr_laser_action(
                     }
                     Ok((code, msg))
                 }
+                "rescan" => {
+                    if Path::new("/usr/sbin/zwrt-olt").exists() {
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/zwrt-olt",
+                            &["discover"],
+                            5000,
+                        )
+                        .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                    } else {
+                        Err("/usr/sbin/zwrt-olt not installed".to_string())
+                    }
+                }
                 _ => Ok((0, String::new())),
             }
         };
@@ -2799,10 +2969,12 @@ pub fn handle_ota_status_req(
         req.query_param("check"),
         Some("1" | "true" | "yes" | "force")
     );
-    if want_check && is_live_openwrt_sysroot(sysroot) {
-        run_live_ota_check();
-    }
-    handle_ota_status(sysroot, board)
+    let check_err = if want_check && is_live_openwrt_sysroot(sysroot) {
+        run_live_ota_check().err()
+    } else {
+        None
+    };
+    handle_ota_status_with_check_error(sysroot, board, check_err.as_deref())
 }
 
 fn run_live_ota_cmd(args: &[&str], timeout_ms: u64) -> Result<(i32, String, String), String> {
@@ -2818,8 +2990,21 @@ fn run_live_ota_cmd(args: &[&str], timeout_ms: u64) -> Result<(i32, String, Stri
     }
 }
 
-fn run_live_ota_check() {
-    let _ = run_live_ota_cmd(&["check", "--force"], 10_000);
+fn run_live_ota_check() -> Result<(), String> {
+    match run_live_ota_cmd(&["check", "--force"], 45_000) {
+        Ok((0, _, _)) => Ok(()),
+        Ok((code, stdout, stderr)) => {
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim()
+            } else {
+                "OTA check failed"
+            };
+            Err(format!("zte-ota check exit={code}: {detail}"))
+        }
+        Err(e) => Err(format!("zte-ota check failed: {e}")),
+    }
 }
 
 fn check_heyang_read_only_guard(
@@ -2827,17 +3012,8 @@ fn check_heyang_read_only_guard(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> Option<HttpResponse> {
-    if !board.nand_read_only_guard {
-        return None;
-    }
-    let jedec_path = resolve_in_sysroot(sysroot, "/sys/class/mtd/mtd0/device/id");
-    if fs::read_to_string(&jedec_path)
-        .map(|s| {
-            s.to_ascii_lowercase().contains("01,25")
-                || s.to_ascii_lowercase().contains("0125")
-        })
-        .unwrap_or(false)
-    {
+    let blocked = crate::snapshot::probe_heyang_nand(sysroot).unwrap_or(board.nand_read_only_guard);
+    if blocked {
         return Some(HttpResponse::error_json_reason(
             409,
             "HEYANG_FLASH_READ_ONLY",
@@ -2850,6 +3026,14 @@ fn check_heyang_read_only_guard(
 }
 
 pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    handle_ota_status_with_check_error(sysroot, board, None)
+}
+
+fn handle_ota_status_with_check_error(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    check_err_override: Option<&str>,
+) -> HttpResponse {
     let dev = detect_device(sysroot);
     let mut state = OtaState::load(sysroot);
     let now_epoch = std::time::SystemTime::now()
@@ -2914,7 +3098,10 @@ pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> H
         w.kv_opt_str("latest_version", cc.latest_version.as_deref());
         w.kv_u64("checked_at", cc.checked_at);
         w.kv_opt_str("release_notes", cc.notes.as_deref());
-        w.kv_opt_str("check_error", cc.error.as_deref());
+        w.kv_opt_str(
+            "check_error",
+            check_err_override.or(cc.error.as_deref()),
+        );
         w.kv_u64("download_size", cc.size);
         w.kv_opt_str("published_at", cc.published_at.as_deref());
         w.kv_bool("board_supported", cc.board_supported);
@@ -2927,7 +3114,7 @@ pub fn handle_ota_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> H
         w.kv_null("latest_version");
         w.kv_u64("checked_at", 0);
         w.kv_null("release_notes");
-        w.kv_null("check_error");
+        w.kv_opt_str("check_error", check_err_override);
         w.kv_u64("download_size", 0);
         w.kv_null("published_at");
         w.kv_bool("board_supported", true);
@@ -2972,10 +3159,12 @@ pub fn handle_ota_apply_guard(
     let action = extract_json_string(body_str, "action");
     match action.as_deref() {
         Some("check") => {
-            if is_live_openwrt_sysroot(sysroot) {
-                run_live_ota_check();
-            }
-            return handle_ota_status(sysroot, board);
+            let check_err = if is_live_openwrt_sysroot(sysroot) {
+                run_live_ota_check().err()
+            } else {
+                None
+            };
+            return handle_ota_status_with_check_error(sysroot, board, check_err.as_deref());
         }
         Some("download") => {
             if let Some(resp) = check_heyang_read_only_guard(sysroot, board, request_id) {
@@ -3767,5 +3956,92 @@ mod tests {
         assert_eq!(r_cf.status, 200);
         assert!(String::from_utf8_lossy(&r_cf.body).contains(r#""tx_kind":"txcfg""#));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heyang_guard_blocks_space_separated_and_fails_safe_on_missing_or_malformed() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_heyang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id_path = dir.join("sys/class/mtd/mtd0/device/id");
+        fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+
+        let mut guarded = BoardCapabilities::g100p_17n3_256m();
+        guarded.nand_read_only_guard = true;
+        let mut unguarded = BoardCapabilities::g100s_17n3();
+        unguarded.nand_read_only_guard = false;
+
+        // Space-separated "01 25" blocks even if board flag was false
+        fs::write(&id_path, "01 25 00 00\n").unwrap();
+        assert_eq!(check_heyang_read_only_guard(Some(&dir), &guarded, "h1").unwrap().status, 409);
+        assert_eq!(check_heyang_read_only_guard(Some(&dir), &unguarded, "h2").unwrap().status, 409);
+
+        // Valid non-Heyang JEDEC allows even if board flag was true
+        fs::write(&id_path, "c8 d1\n").unwrap();
+        assert!(check_heyang_read_only_guard(Some(&dir), &guarded, "h3").is_none());
+        assert!(check_heyang_read_only_guard(Some(&dir), &unguarded, "h4").is_none());
+
+        // Malformed or missing JEDEC falls back to board.nand_read_only_guard (fail-safe)
+        fs::write(&id_path, "unknown\n").unwrap();
+        assert_eq!(check_heyang_read_only_guard(Some(&dir), &guarded, "h5").unwrap().status, 409);
+        assert!(check_heyang_read_only_guard(Some(&dir), &unguarded, "h6").is_none());
+        let _ = fs::remove_file(&id_path);
+        assert_eq!(check_heyang_read_only_guard(Some(&dir), &guarded, "h7").unwrap().status, 409);
+        assert!(check_heyang_read_only_guard(Some(&dir), &unguarded, "h8").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traffic_limit_hw_failure_does_not_persist_uci_and_persist_failure_rolls_back_hw() {
+        // 1. HW failure -> persist MUST NOT run, config_saved=false, hw_applied=false
+        let mut persist_called = false;
+        let res_fail = apply_and_persist_traffic_limit(
+            true,
+            true,
+            || (false, "zte-core exit=1".to_string()),
+            || panic!("hw_rollback must not run when hw_apply failed"),
+            || {
+                persist_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!persist_called);
+        assert_eq!(res_fail.0, false);
+        assert_eq!(res_fail.1, false);
+        assert!(res_fail.2.contains("exit=1"));
+
+        // 2. HW success -> persist runs strictly AFTER hw_apply
+        let order: std::cell::RefCell<Vec<&str>> = std::cell::RefCell::new(Vec::new());
+        let res_ok = apply_and_persist_traffic_limit(
+            true,
+            true,
+            || {
+                order.borrow_mut().push("hw");
+                (true, "ok".to_string())
+            },
+            || panic!("hw_rollback must not run when persist succeeded"),
+            || {
+                order.borrow_mut().push("persist");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["hw", "persist"]);
+        assert_eq!(res_ok, (true, true, "ok".to_string()));
+
+        // 3. HW success + persist failure -> hw_rollback runs and returns Err
+        let mut rolled_back = false;
+        let res_err = apply_and_persist_traffic_limit(
+            true,
+            true,
+            || (true, "ok".to_string()),
+            || {
+                rolled_back = true;
+            },
+            || Err("disk full".to_string()),
+        );
+        assert!(rolled_back);
+        assert_eq!(res_err.unwrap_err(), "disk full");
     }
 }

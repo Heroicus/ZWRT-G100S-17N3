@@ -321,8 +321,15 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
 		cancel_pending_relight();
-		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
-		uloop_timeout_set(&g_poll_timer, 500);
+		if (!g_ctx.hw_ready || g_ctx.periph_fd < 0) {
+			rc = -ENODEV;
+		} else if (!g_ctx.bosa.calibrated) {
+			rc = -EINVAL;
+		} else {
+			rc = zx201_olt_set_laser(&g_ctx, true);
+			if (rc == 0)
+				uloop_timeout_set(&g_poll_timer, 500);
+		}
 	} else if (strcmp(cmd, "laser_off") == 0) {
 		cancel_pending_relight();
 		rc = zx201_olt_set_laser(&g_ctx, false);
@@ -345,6 +352,8 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	blob_buf_init(&b, 0);
 	blobmsg_add_u8(&b, "ok", rc == 0);
 	blobmsg_add_u32(&b, "code", (uint32_t)(rc < 0 ? -rc : 0));
+	if (rc < 0)
+		blobmsg_add_string(&b, "error", strerror(-rc));
 	return ubus_send_reply(ctx, req, b.head);
 }
 

@@ -566,10 +566,40 @@ fn dispatch_zmesh_rpc_action(
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
             }
-            let mut pw = JsonWriter::with_capacity(128);
+            let mut pw = JsonWriter::with_capacity(256);
             pw.begin_obj();
             pw.kv_str("al_mac", &al_mac);
             pw.kv_str("action", &sub_act);
+            for key in ["sta_mac", "src_bssid", "target_bssid", "dst_bssid"] {
+                if let Some(m) = extract_json_string(body, key) {
+                    if is_valid_mac_colon(&m) {
+                        pw.kv_str(key, &m);
+                    }
+                }
+            }
+            if let Some(band) = extract_json_string(body, "band") {
+                if !band.is_empty() && is_valid_uci_value(&band) {
+                    pw.kv_str("band", &band);
+                }
+            }
+            if let Some(ch) = extract_json_u64_flex(body, "channel") {
+                if ch <= 255 {
+                    pw.kv_u64("channel", ch);
+                }
+            }
+            if let Some(ht) = extract_json_string(body, "htmode") {
+                if !ht.is_empty() && is_valid_uci_value(&ht) {
+                    pw.kv_str("htmode", &ht);
+                }
+            }
+            if let Some(txp) = extract_json_i64_flex(body, "txpower") {
+                if (-128..=127).contains(&txp) {
+                    pw.kv_i64("txpower", txp);
+                }
+            }
+            if let Some(dis) = extract_json_bool(body, "disabled") {
+                pw.kv_bool("disabled", dis);
+            }
             pw.end_obj();
             zmesh_rpc_call(sysroot, "zmesh.node.action", Some(&pw.into_string()), 5000)
         }

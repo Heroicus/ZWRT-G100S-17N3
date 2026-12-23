@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-[ "$ACTION" = "ifup" ] || exit 0
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
 [ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "wan6" ] || exit 0
 [ -f /etc/ipsec-gw/enabled ] || exit 0
 [ -x /usr/sbin/ipsec-gw-ctl ] || exit 0

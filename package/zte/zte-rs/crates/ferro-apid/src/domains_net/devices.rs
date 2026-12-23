@@ -113,6 +113,7 @@ pub(super) fn write_device_json(
         configured && !is_managed && !is_protected && references.is_empty() && doc_matches_len == 1;
     let can_be_parent =
         !is_managed && !is_wireless_netdev(sysroot, dname) && !is_pppoe_netdev(dname) && dname != "lo";
+    let can_be_macvlan_parent = is_allowed_macvlan_parent(net_doc, sysroot, dname, sec_name_opt);
     let can_be_bridge_port = !is_managed
         && !matches!(dtype, "bridge" | "macvlan")
         && dname != "lo"
@@ -190,6 +191,7 @@ pub(super) fn write_device_json(
     kv_arr(w, "references", &references);
     w.kv_bool("can_delete", can_delete);
     w.kv_str("blocked_reason", &blocked_reason);
+    w.kv_bool("can_be_macvlan_parent", can_be_macvlan_parent);
     w.end_obj();
 }
 
@@ -303,6 +305,74 @@ fn is_wireless_netdev(sysroot: Option<&Path>, name: &str) -> bool {
 
 fn is_pppoe_netdev(name: &str) -> bool {
     name.starts_with("ppp")
+}
+
+fn is_pon_parent_for_macvlan(name: &str) -> bool {
+    name == "pon" || split_valid_vlan_suffix(name).is_some_and(|(base, _)| base == "pon")
+}
+
+fn is_enslaved_in_wan_bridge(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    name: &str,
+) -> bool {
+    if read_brif_ports(sysroot, "br-wan-bridge")
+        .iter()
+        .any(|p| port_base(p) == name)
+    {
+        return true;
+    }
+    let wb_disabled = doc
+        .sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some("wan_bridge"))
+        .is_some_and(|s| {
+            matches!(s.get_option("disabled"), Some("1" | "true" | "yes" | "on"))
+                || s.get_option("auto") == Some("0")
+        });
+    if wb_disabled {
+        return false;
+    }
+    doc.sections.iter().any(|sec| {
+        ((sec.stype == "device" && sec.get_option("name") == Some("br-wan-bridge"))
+            || (sec.stype == "bridge-vlan" && sec.get_option("device") == Some("br-wan-bridge")))
+            && sec.get_list("ports").iter().any(|p| port_base(p) == name)
+    })
+}
+
+fn is_allowed_macvlan_parent(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+    name: &str,
+    sec_name: Option<&str>,
+) -> bool {
+    let sname = sec_name.unwrap_or("");
+    if name == "lo"
+        || name == "br-iptv"
+        || name == "br-wan-bridge"
+        || matches!(name, "wan_bridge_dev" | "wan_bridge")
+        || matches!(sname, "wan_bridge_dev" | "wan_bridge")
+        || name.starts_with("zte_iptv_")
+        || sname.starts_with("zte_iptv_")
+        || name == "zx201_conduit"
+        || sname == "zx201_conduit"
+        || (name == "eth0" && has_zx201_conduit(doc, sysroot))
+        || is_wireless_netdev(sysroot, name)
+        || is_pppoe_netdev(name)
+        || is_iptv_owned_port(doc, sysroot, name)
+    {
+        return false;
+    }
+    if is_pon_parent_for_macvlan(name) {
+        return !is_enslaved_in_wan_bridge(doc, sysroot, name);
+    }
+    if is_pon_or_fttr(name, sname) {
+        return false;
+    }
+    if is_active_eth_wan_port(doc, name) {
+        return true;
+    }
+    !is_system_managed_iface(doc, sysroot, name, sec_name)
 }
 
 fn is_pon_or_fttr(name: &str, sec_name: &str) -> bool {
@@ -882,13 +952,51 @@ pub(super) fn commit_mgmt_network_tx(
 ) -> Result<crate::wan_mode::NetTxHandle, HttpResponse> {
     crate::wan_mode::validate_rendered_network_uci(new_raw)
         .map_err(|e| HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id))?;
+    let tx_dir = resolve_in_sysroot(sysroot, crate::wan_mode::NET_TX_DIR);
+    let prev_active = crate::wan_mode::net_tx_status(sysroot).and_then(|st| {
+        fs::read_to_string(tx_dir.join("active.tx"))
+            .ok()
+            .map(|raw| (st, raw))
+    });
+    let restore_tx = |tx_id: &str| {
+        if let Some((ref prev_st, ref prev_raw)) = prev_active {
+            let _ = crate::wan_mode::write_atomic_0644(&tx_dir.join("active.tx"), prev_raw);
+            if live {
+                let _ = crate::wan_mode::spawn_net_tx_watchdog(
+                    sysroot,
+                    &crate::wan_mode::NetTxHandle {
+                        tx_id: prev_st.tx_id.clone(),
+                        deadline_sec: prev_st.deadline_sec,
+                        remaining_sec: prev_st.remaining_sec.max(1),
+                    },
+                    true,
+                );
+            }
+        } else {
+            crate::wan_mode::abort_net_tx(sysroot, tx_id);
+        }
+    };
+
     let tx = crate::wan_mode::begin_net_tx(sysroot, net_path, orig_raw, live)
         .map_err(|e| HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id))?;
-    apply_network_doc_atomic(sysroot, net_path, orig_raw, new_raw, false, Some(&tx.tx_id))
-        .map_err(|e| HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id))?;
+    if let Err(e) = crate::wan_mode::write_atomic_0644(net_path, new_raw) {
+        restore_tx(&tx.tx_id);
+        return Err(HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id));
+    }
+    if live {
+        if let Err(e) = crate::wan_mode::run_uci_commit_network() {
+            let _ = crate::wan_mode::write_atomic_0644(net_path, orig_raw);
+            let _ = crate::wan_mode::run_uci_revert_network();
+            restore_tx(&tx.tx_id);
+            return Err(HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id));
+        }
+    }
     if let Err(e) = crate::wan_mode::spawn_net_tx_watchdog(sysroot, &tx, live) {
         let _ = crate::wan_mode::write_atomic_0644(net_path, orig_raw);
-        crate::wan_mode::abort_net_tx(sysroot, &tx.tx_id);
+        if live {
+            let _ = crate::wan_mode::run_uci_revert_network();
+        }
+        restore_tx(&tx.tx_id);
         return Err(HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id));
     }
     crate::wan_mode::schedule_live_network_reload(live);
@@ -1260,7 +1368,12 @@ fn validate_vlan_or_macvlan_parent(
         .iter()
         .find(|s| s.stype == "device" && s.get_option("name") == Some(ifname))
         .and_then(|s| s.name.as_deref());
-    if is_system_managed_iface(doc, sysroot, ifname, parent_sec_name) {
+    let parent_allowed = if dev_type == "macvlan" {
+        is_allowed_macvlan_parent(doc, sysroot, ifname, parent_sec_name)
+    } else {
+        !is_system_managed_iface(doc, sysroot, ifname, parent_sec_name)
+    };
+    if !parent_allowed {
         return Err(HttpResponse::error_json(
             409,
             "PROTECTED_DEVICE",
@@ -1325,6 +1438,18 @@ fn validate_vlan_or_macvlan_parent(
                 400,
                 "VALIDATION_ERROR",
                 "macvlan mode must be private|vepa|bridge|passthru",
+                request_id,
+            ));
+        }
+        if mode == "passthru"
+            && (is_pon_parent_for_macvlan(ifname) || is_active_eth_wan_port(doc, ifname))
+        {
+            return Err(HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                &format!(
+                    "macvlan mode 'passthru' 禁止绑定到 PON 或活跃 WAN 父接口 '{ifname}'（会独占 RX），请改用 bridge/vepa/private"
+                ),
                 request_id,
             ));
         }
@@ -1919,6 +2044,9 @@ pub(super) fn handle_delete_device(
             Ok(i) => i,
             Err(resp) => return resp,
         }) else {
+            if let Some(r) = protected_device_reason(&name, None, &doc, sysroot, true) {
+                return HttpResponse::error_json(409, "PROTECTED_DEVICE", &r, request_id);
+            }
             return HttpResponse::error_json(
                 404,
                 "DEVICE_NOT_FOUND",
@@ -2659,6 +2787,250 @@ config interface 'lan'
         assert!(mb.contains(r#""state":"pending_confirm""#), "{mb}");
         assert!(mb.contains(r#""applied_live":false"#), "{mb}");
         assert!(mb.contains(r#""runtime_applied":false"#), "{mb}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macvlan_parent_whitelist_for_pon_and_active_wan_plus_tx_preserve() {
+        let dir = temp_dir("macvlan_pon_tx");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        for p in [
+            "pon", "pon.3206", "pon.0", "eth0", "eth1", "eth1.41", "lan2", "lan3", "fttr0",
+            "br-iptv", "br-wan-bridge", "pppoe-wan", "phy0-ap0",
+        ] {
+            fs::create_dir_all(sys.join(format!("sys/class/net/{p}"))).unwrap();
+        }
+        fs::create_dir_all(sys.join("sys/class/net/phy0-ap0/wireless")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let net_path = sys.join("etc/config/network");
+        fs::write(
+            sys.join("etc/config/zte_iptv"),
+            "config iptv 'main'\n\tlist _pulled_ports 'lan2'\n",
+        )
+        .unwrap();
+        let base_net = "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan3'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+
+config interface 'wan'
+\toption device 'eth1.41'
+\toption proto 'dhcp'
+
+config interface 'zx201_conduit'
+\toption device 'eth0'
+\toption proto 'none'
+";
+        fs::write(&net_path, base_net).unwrap();
+
+        let get_b = resp_body(&handle_wan_interfaces_get(Some(&sys), &board));
+        let dev_slice = |name: &str| -> String {
+            let needle = format!(r#""name":"{name}""#);
+            let idx = get_b.find(&needle).unwrap_or_else(|| panic!("missing {name}: {get_b}"));
+            let end = get_b[idx..].find('}').map(|o| idx + o + 1).unwrap_or(get_b.len());
+            get_b[idx..end].to_string()
+        };
+        for ok_mv in ["pon", "pon.3206", "eth1", "eth1.41"] {
+            let s = dev_slice(ok_mv);
+            assert!(s.contains(r#""can_be_macvlan_parent":true"#), "{ok_mv}: {s}");
+            assert!(s.contains(r#""can_be_parent":false"#), "{ok_mv}: {s}");
+            assert!(s.contains(r#""can_be_bridge_port":false"#), "{ok_mv}: {s}");
+        }
+        for bad_mv in ["pon.0", "eth0", "lan2", "fttr0", "br-iptv", "br-wan-bridge", "pppoe-wan", "phy0-ap0"] {
+            let s = dev_slice(bad_mv);
+            assert!(s.contains(r#""can_be_macvlan_parent":false"#), "{bad_mv}: {s}");
+        }
+
+        // Create macvlan on pon, pon.3206, eth1, eth1.41 succeeds
+        for (mv, parent) in [
+            ("mv_pon", "pon"),
+            ("mv_3206", "pon.3206"),
+            ("mv_e1", "eth1"),
+            ("mv_e41", "eth1.41"),
+        ] {
+            let r = handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(r#"{{"action":"create_device","name":"{mv}","type":"macvlan","ifname":"{parent}","mode":"vepa"}}"#)),
+                Some(&sys),
+                &tx,
+                &board,
+                "mv-ok",
+            );
+            assert_eq!(r.status, 200, "{mv} on {parent}: {}", resp_body(&r));
+        }
+
+        // Blocked macvlan parents rejected with 409
+        for bad in ["pon.0", "eth0", "lan2", "fttr0", "br-iptv", "br-wan-bridge", "pppoe-wan", "phy0-ap0"] {
+            let r = handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(r#"{{"action":"create_device","name":"mv_bad","type":"macvlan","ifname":"{bad}","mode":"vepa"}}"#)),
+                Some(&sys),
+                &tx,
+                &board,
+                "mv-bad",
+            );
+            assert_eq!(r.status, 409, "{bad}: {}", resp_body(&r));
+        }
+
+        // pon.3206 still protected against save_device, delete_device, and joining a normal bridge
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(r#"{"action":"save_device","name":"pon.3206","mtu":1492}"#),
+                Some(&sys),
+                &tx,
+                &board,
+                "save-pon3206",
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(r#"{"action":"delete_device","name":"pon.3206"}"#),
+                Some(&sys),
+                &tx,
+                &board,
+                "del-pon3206",
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(r#"{"action":"create_device","name":"br-bad","type":"bridge","ports":["pon.3206"]}"#),
+                Some(&sys),
+                &tx,
+                &board,
+                "br-pon3206",
+            )
+            .status,
+            409
+        );
+
+        // pon/pon.<VID> enslaved in br-wan-bridge is rejected while non-enslaved sibling remains allowed
+        let br_net = format!(
+            "{base_net}\nconfig device 'wan_bridge_dev'\n\toption name 'br-wan-bridge'\n\toption type 'bridge'\n\tlist ports 'pon.3206'\n\tlist ports 'lan2'\n\nconfig interface 'wan_bridge'\n\toption proto 'none'\n\toption device 'br-wan-bridge'\n\toption auto '1'\n"
+        );
+        fs::write(&net_path, &br_net).unwrap();
+        let br_doc = crate::wan_mode::UciDocument::parse(&br_net);
+        assert!(!is_allowed_macvlan_parent(&br_doc, Some(&sys), "pon.3206", None));
+        assert!(is_allowed_macvlan_parent(&br_doc, Some(&sys), "pon", None));
+        assert_eq!(
+            handle_wan_interfaces_set_with_sysroot(
+                &make_req(r#"{"action":"create_device","name":"mv_blk","type":"macvlan","ifname":"pon.3206","mode":"vepa"}"#),
+                Some(&sys),
+                &tx,
+                &board,
+                "mv-blk",
+            )
+            .status,
+            409
+        );
+        fs::create_dir_all(sys.join("sys/class/net/br-wan-bridge/brif/pon")).unwrap();
+        let clean_doc = crate::wan_mode::UciDocument::parse(base_net);
+        assert!(!is_allowed_macvlan_parent(&clean_doc, Some(&sys), "pon", None));
+        assert!(is_allowed_macvlan_parent(&clean_doc, Some(&sys), "pon.3206", None));
+        let _ = fs::remove_dir_all(sys.join("sys/class/net/br-wan-bridge/brif"));
+        fs::write(&net_path, base_net).unwrap();
+
+        // commit_mgmt_network_tx failure on tx2 must preserve tx1 baseline.network & active.tx
+        let tx1 = crate::wan_mode::begin_net_tx(Some(&sys), &net_path, base_net, false).unwrap();
+        let tx_dir = resolve_in_sysroot(Some(&sys), crate::wan_mode::NET_TX_DIR);
+        let dir_target = dir.join("not_a_file");
+        fs::create_dir_all(&dir_target).unwrap();
+        let tx2_err = commit_mgmt_network_tx(Some(&sys), &dir_target, base_net, base_net, false, "tx2-fail");
+        assert!(tx2_err.is_err());
+        assert_eq!(
+            fs::read_to_string(tx_dir.join("baseline.network")).unwrap(),
+            base_net
+        );
+        assert_eq!(crate::wan_mode::net_tx_status(Some(&sys)).unwrap().tx_id, tx1.tx_id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macvlan_passthru_rejected_on_pon_and_active_wan_parents() {
+        let dir = temp_dir("mv_passthru");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        let net_path = sys.join("etc/config/network");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        for n in ["pon", "pon.3206", "eth1", "eth1.41", "lan3"] {
+            fs::create_dir_all(sys.join(format!("sys/class/net/{n}"))).unwrap();
+        }
+        fs::write(
+            &net_path,
+            "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan3'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+
+config interface 'wan'
+\toption device 'eth1.41'
+\toption proto 'dhcp'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        for parent in ["pon", "pon.3206", "eth1", "eth1.41"] {
+            let bad = handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(
+                    r#"{{"action":"create_device","name":"mv_pt","type":"macvlan","ifname":"{parent}","mode":"passthru"}}"#
+                )),
+                Some(&sys),
+                &tx,
+                &board,
+                "mv-pt-bad",
+            );
+            assert_eq!(bad.status, 400, "{parent}: {}", resp_body(&bad));
+            assert!(resp_body(&bad).contains("VALIDATION_ERROR"));
+        }
+
+        for (name, parent, mode) in [
+            ("mv_pon_br", "pon", "bridge"),
+            ("mv_3206_vepa", "pon.3206", "vepa"),
+            ("mv_eth1_br", "eth1", "bridge"),
+            ("mv_eth41_priv", "eth1.41", "private"),
+        ] {
+            let ok = handle_wan_interfaces_set_with_sysroot(
+                &make_req(&format!(
+                    r#"{{"action":"create_device","name":"{name}","type":"macvlan","ifname":"{parent}","mode":"{mode}"}}"#
+                )),
+                Some(&sys),
+                &tx,
+                &board,
+                "mv-non-pt-ok",
+            );
+            assert_eq!(ok.status, 200, "{name}/{parent}/{mode}: {}", resp_body(&ok));
+        }
+
+        // Updating an existing shared macvlan to passthru on pon.3206 must also be rejected.
+        let edit_bad = handle_wan_interfaces_set_with_sysroot(
+            &make_req(
+                r#"{"action":"save_device","name":"mv_3206_vepa","type":"macvlan","ifname":"pon.3206","mode":"passthru"}"#,
+            ),
+            Some(&sys),
+            &tx,
+            &board,
+            "mv-pt-edit-bad",
+        );
+        assert_eq!(edit_bad.status, 400, "{}", resp_body(&edit_bad));
+        assert!(resp_body(&edit_bad).contains("VALIDATION_ERROR"));
 
         let _ = fs::remove_dir_all(&dir);
     }

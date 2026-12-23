@@ -108,6 +108,10 @@ export function createSseClient({
           'board_id',
           'compatible',
           'config_gen',
+          'sample_seq',
+          'offload_receipt',
+          'freshness',
+          'evidence_state',
           'receipt',
           'home',
           'npu_live',
@@ -165,6 +169,7 @@ export function createSseClient({
   function onVisibilityChange() {
     if (typeof document === 'undefined' || manualClosed) return;
     if (document.visibilityState === 'hidden') {
+      clearReconnect();
       closeRaw();
       store?.setState({ sseStatus: 'closed' });
     } else if (!es) {

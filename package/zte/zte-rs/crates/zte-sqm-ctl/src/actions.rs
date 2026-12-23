@@ -34,16 +34,17 @@ use crate::json_views::{
     load_arp_table, load_dhcp_leases, load_ipv6_neigh, AUTORATE_STATE_PATH, SQM_UCI_PATH,
 };
 use crate::limits_cmd::cmd_hist_flush;
-use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno};
+use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno, ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
-    append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content_v6_with_caps,
-    build_mac_guard_sig, build_nft_table, collect_uci_mac_policies_with_leases,
+    append_mac_nft_set_elements, apply_oaf_app_rule_overrides, build_app_rule_oaf_overrides,
+    build_apply_kcmd_prefix, build_autorate_args_content_v6_with_caps, build_mac_guard_sig,
+    build_nft_table_with_app_blocks, collect_uci_app_rules, collect_uci_mac_policies_with_leases,
     compute_apply_params, compute_blocked_neigh_sig, dedup_effective_mac_policies,
     doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, encode_pon_secsch_op,
     find_client_limit_entry, find_static_host_limit, parse_pon_wrr_weights_uci_checked,
     parse_q_caps_pct_uci_checked, parse_u8_mask_str, resolve_strict_mask_uci, validate_pcq_pair,
-    EffMacPol,
+    AppRuleOafOverrides, EffMacPol,
 };
 use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
@@ -770,6 +771,16 @@ pub fn sync_mac_policy_runtime(
     }
 }
 
+fn load_app_rule_overrides(io: &dyn CtlIo, doc: &UciDoc) -> AppRuleOafOverrides {
+    if collect_uci_app_rules(doc).is_empty() {
+        return AppRuleOafOverrides::default();
+    }
+    let db_path = io.resolve_path(ZTE_OAF_DB_DEFAULT_PATH);
+    let db_bytes = fs::read(db_path).ok();
+    let db = db_bytes.as_deref().and_then(|b| ZoafDb::from_bytes(b).ok());
+    build_app_rule_oaf_overrides(doc, db.as_ref())
+}
+
 fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&str>) {
     let target = io.resolve_path(DNSMASQ_SET_PATH);
     let rules = dnsmasq_rules.unwrap_or("");
@@ -779,7 +790,8 @@ fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&st
             && io.root_prefix().is_none()
             && io.path_executable("/etc/init.d/dnsmasq")
         {
-            let _ = io.exec_capture(&["/etc/init.d/dnsmasq", "reload"]);
+            // SIGHUP reload does not rescan --conf-dir; restart whenever the file is removed.
+            let _ = io.exec_capture(&["/etc/init.d/dnsmasq", "restart"]);
         }
         return;
     }
@@ -790,23 +802,32 @@ fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&st
             .map(|out| out.contains(" nftset"))
             .unwrap_or(false);
         if !has_nftset {
-            let _ = fs::remove_file(&target);
+            if fs::remove_file(&target).is_ok() && io.path_executable("/etc/init.d/dnsmasq") {
+                let _ = io.exec_capture(&["/etc/init.d/dnsmasq", "restart"]);
+            }
             return;
         }
     }
 
-    if let Ok(old) = fs::read(&target) {
-        if old == rules.as_bytes() {
-            return;
+    let newly_created = !target.exists();
+    if !newly_created {
+        if let Ok(old) = fs::read(&target) {
+            if old == rules.as_bytes() {
+                return;
+            }
         }
     }
 
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if write_atomic(&target, rules.as_bytes(), false).is_err() {
         return;
     }
 
     if io.root_prefix().is_none() && io.path_executable("/etc/init.d/dnsmasq") {
-        let _ = io.exec_capture(&["/etc/init.d/dnsmasq", "reload"]);
+        // Always restart when created or modified because dnsmasq SIGHUP does not rescan --conf-dir.
+        let _ = io.exec_capture(&["/etc/init.d/dnsmasq", "restart"]);
     }
 }
 
@@ -874,11 +895,14 @@ fn cmd_oaf_reload_locked(io: &dyn CtlIo) -> i32 {
             return 1;
         }
     };
+    let app_ov = load_app_rule_overrides(io, &doc);
+    apply_oaf_app_rule_overrides(&mut built.cmd_text, &mut built.dnsmasq_text, &app_ov);
     let stats = &built.stats;
     let has_rules = stats.db_domains != 0
         || stats.db_sigs != 0
         || stats.custom_domains != 0
-        || stats.custom_sigs != 0;
+        || stats.custom_sigs != 0
+        || !app_ov.kcmd_overrides.is_empty();
     let result = replace_oaf_rules(io, &built.cmd_text, has_rules);
     unsafe { secure_zero(built.cmd_text.as_bytes_mut()) };
     if let Err(e) = result {
@@ -1275,6 +1299,11 @@ fn apply_enabled_policy_once(
     let mut dns_buf = String::with_capacity(4096);
     let mut oaf_cmd = String::with_capacity(4096);
 
+    let app_ov = if params.is_smart {
+        load_app_rule_overrides(io, doc)
+    } else {
+        AppRuleOafOverrides::default()
+    };
     let oaf_rules = match oaf_build_sqm_cmds(
         io,
         None,
@@ -1284,11 +1313,21 @@ fn apply_enabled_policy_once(
         &mut oaf_cmd,
         Some(&mut dns_buf),
     ) {
-        Ok(stats) => stats
-            .db_domains
-            .saturating_add(stats.db_sigs)
-            .saturating_add(stats.custom_domains)
-            .saturating_add(stats.custom_sigs),
+        Ok(stats) => {
+            apply_oaf_app_rule_overrides(&mut oaf_cmd, &mut dns_buf, &app_ov);
+            stats
+                .db_domains
+                .saturating_add(stats.db_sigs)
+                .saturating_add(stats.custom_domains)
+                .saturating_add(stats.custom_sigs)
+                .saturating_add(
+                    app_ov
+                        .kcmd_overrides
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .count() as u32,
+                )
+        }
         Err(oaf_err) => {
             unsafe { secure_zero(oaf_cmd.as_bytes_mut()) };
             io.write_stderr(&format!(
@@ -1320,7 +1359,8 @@ fn apply_enabled_policy_once(
         )
     };
 
-    let (nft_script, mac_guard_sig) = if params.is_smart || has_block || !pols.is_empty() {
+    let (nft_script, mac_guard_sig) =
+        if params.is_smart || has_block || !pols.is_empty() || app_ov.has_block {
         let arps = if has_block {
             load_arp_table(io, 128)
         } else {
@@ -1344,7 +1384,7 @@ fn apply_enabled_policy_once(
             (0, 0)
         };
         let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        let nb = build_nft_table(
+        let nb = build_nft_table_with_app_blocks(
             Some(doc),
             Some(wan),
             params.is_smart,
@@ -1352,6 +1392,7 @@ fn apply_enabled_policy_once(
             &arps,
             &leases,
             &neigh6,
+            &app_ov.blocked_ports,
             &mut stderr_cb,
         );
         let sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
@@ -2777,6 +2818,162 @@ mod pass3_actions_tests {
         .unwrap();
         assert_eq!(cmd_apply_policy_locked(&io_fail_status), 1);
         assert_eq!(*io_fail_status.set_flags_calls.lock().unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domain2_p1_dnsmasq_restart_and_oaf_non_kernel_override_readback() {
+        struct DnsAndOafIo {
+            root: String,
+            simulate_live_dnsmasq: bool,
+            dns_calls: Mutex<Vec<Vec<String>>>,
+            qst: Mutex<zte_npu_qos_status>,
+            snap: Mutex<zte_npu_sqm_snap_req>,
+            stderr: Mutex<String>,
+        }
+
+        impl CtlIo for DnsAndOafIo {
+            fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+                if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                    unsafe { *(arg as *mut zte_npu_qos_status) = *self.qst.lock().unwrap() };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_SQM_SNAP {
+                    unsafe { *(arg as *mut zte_npu_sqm_snap_req) = *self.snap.lock().unwrap() };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_QOS_OP {
+                    let op = unsafe { *(arg as *const zte_npu_qos_op_req) };
+                    if op.op == ZTE_NPU_QOS_OP_SET_FLAGS {
+                        let mut q = self.qst.lock().unwrap();
+                        q.flags = (q.flags & !op.flags_mask) | (op.flags_val & op.flags_mask);
+                    }
+                }
+                Ok(())
+            }
+            fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn exec_capture(&self, argv: &[&str]) -> Result<String, i32> {
+                if argv == ["/usr/sbin/dnsmasq", "-v"] {
+                    return Ok("Dnsmasq version 2.90 nftset".to_string());
+                }
+                self.dns_calls
+                    .lock()
+                    .unwrap()
+                    .push(argv.iter().map(|s| (*s).to_string()).collect());
+                Ok(String::new())
+            }
+            fn exec_capture_env(&self, _argv: &[&str], _k: &str, _v: &str) -> Result<String, i32> {
+                Ok(String::new())
+            }
+            fn path_executable(&self, abs_path: &str) -> bool {
+                self.simulate_live_dnsmasq
+                    && matches!(abs_path, "/etc/init.d/dnsmasq" | "/usr/sbin/dnsmasq")
+            }
+            fn root_prefix(&self) -> Option<&str> {
+                if self.simulate_live_dnsmasq {
+                    None
+                } else {
+                    Some(&self.root)
+                }
+            }
+            fn resolve_path(&self, abs_path: &str) -> std::path::PathBuf {
+                crate::io_adapter::resolve_rel(Some(&self.root), abs_path)
+            }
+            fn now_epoch(&self) -> i64 {
+                0
+            }
+            fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+                None
+            }
+            fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+                (0, LocalTime::default())
+            }
+            fn mono_ns(&self) -> u64 {
+                0
+            }
+            fn clock_synced(&self) -> bool {
+                false
+            }
+            fn write_stdout(&self, _s: &str) {}
+            fn write_stderr(&self, s: &str) {
+                self.stderr.lock().unwrap().push_str(s);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_d2_p1_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("usr/share/sqm-npu")).unwrap();
+
+        // 1. sync_dnsmasq_sets restarts dnsmasq on create, modify, and delete (no-op when unchanged)
+        let dns_io = DnsAndOafIo {
+            root: dir.to_string_lossy().into_owned(),
+            simulate_live_dnsmasq: true,
+            dns_calls: Mutex::new(Vec::new()),
+            qst: Mutex::new(zte_npu_qos_status::default()),
+            snap: Mutex::new(zte_npu_sqm_snap_req::default()),
+            stderr: Mutex::new(String::new()),
+        };
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_q14\n"));
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_q14\n")); // unchanged
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/b.test/4#inet#zte_sqm#zte_q14\n")); // modified
+        sync_dnsmasq_sets(&dns_io, false, None); // deleted
+        let calls = dns_io.dns_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["/etc/init.d/dnsmasq".to_string(), "restart".to_string()],
+                vec!["/etc/init.d/dnsmasq".to_string(), "restart".to_string()],
+                vec!["/etc/init.d/dnsmasq".to_string(), "restart".to_string()],
+            ]
+        );
+
+        // 2. Non-kernel DNS/nft app block override must NOT trip kernel OAF readback failure
+        let mut db = crate::oaf::ZoafDb::new();
+        db.upsert_app(5018, 4, false, "Video");
+        db.add_domain("video.example.cn", 5, 4, 5018, false);
+        db.add_sig("v5018", 17, 0, 0, 1935, 1936, "", "", "", 5, 4, 5018, false);
+        fs::write(dir.join("usr/share/sqm-npu/oaf.db"), db.encode_v2()).unwrap();
+        let doc = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n\
+             \toption upload '100000'\n\toption download '0'\n\
+             config app_rule 'r_blk'\n\toption enabled '1'\n\toption app_id '5018'\n\toption action 'block'\n",
+        );
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n\
+             \toption upload '100000'\n\toption download '0'\n\
+             config app_rule 'r_blk'\n\toption enabled '1'\n\toption app_id '5018'\n\toption action 'block'\n",
+        )
+        .unwrap();
+        let mut qst = zte_npu_qos_status::default();
+        qst.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED;
+        let mut snap = zte_npu_sqm_snap_req::default();
+        snap.enabled = 1; // domain_rules = 0, sig_rules = 0
+        let oaf_io = DnsAndOafIo {
+            root: dir.to_string_lossy().into_owned(),
+            simulate_live_dnsmasq: false,
+            dns_calls: Mutex::new(Vec::new()),
+            qst: Mutex::new(qst),
+            snap: Mutex::new(snap),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_oaf_reload_locked(&oaf_io), 0, "{}", oaf_io.stderr.lock().unwrap());
+        let outcome = apply_enabled_policy_once(&oaf_io, &doc, true);
+        assert!(outcome.ok, "{}", oaf_io.stderr.lock().unwrap());
+        assert_eq!(
+            oaf_io.qst.lock().unwrap().flags & ZTE_NPU_QOS_F_QUEUE_SPLIT,
+            0,
+            "DNS/nft-only block override must not set kernel queue_split"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

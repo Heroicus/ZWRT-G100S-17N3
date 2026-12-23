@@ -1037,6 +1037,12 @@ for (let r in radios) {
 				set_if_diff(psec, 'sae_ext_key', '1');
 			} else if (sec_cfg.enc == 'sae') {
 				set_if_diff(psec, 'ieee80211w', '2');
+				del_if_set(psec, 'gcmp256');
+				del_if_set(psec, 'sae_ext_key');
+			} else {
+				del_if_set(psec, 'ieee80211w');
+				del_if_set(psec, 'gcmp256');
+				del_if_set(psec, 'sae_ext_key');
 			}
 		}
 		set_if_diff(psec, 'ieee80211k', r11k);

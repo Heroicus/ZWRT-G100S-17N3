@@ -192,6 +192,19 @@ impl OtaOps for LinuxOtaOps {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            extern "C" {
+                fn setsid() -> std::os::raw::c_int;
+            }
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = setsid();
+                    Ok(())
+                });
+            }
+        }
 
         let child = cmd
             .spawn()
@@ -447,7 +460,6 @@ fn run_check_sync(
         return Err("No valid manifest URL configured.".to_string());
     }
 
-    transaction::invalidate(sysroot)?;
     let now = ops.now_sec();
     let mut fetched: Option<(String, String, OtaManifest)> = None;
     let mut errors: Vec<String> = Vec::new();
@@ -478,18 +490,23 @@ fn run_check_sync(
             "未能取得可信的更新信息：{}",
             errors.join("; ")
         );
-        let err_cache = CheckCache {
-            checked_at: now,
-            channel: channel.to_string(),
-            source: config.mirror_mode.clone(),
-            manifest_url: config.manifest_url.clone(),
-            board: device.board.clone(),
-            compat_version: device.compat_version.clone(),
-            current_version: device.current_version.clone(),
-            error: Some(err_msg.clone()),
-            ..CheckCache::default()
-        };
-        let _ = err_cache.save(sysroot);
+        if let Some(mut existing) = CheckCache::load(sysroot) {
+            existing.error = Some(err_msg.clone());
+            let _ = existing.save(sysroot);
+        } else {
+            let err_cache = CheckCache {
+                checked_at: now,
+                channel: channel.to_string(),
+                source: config.mirror_mode.clone(),
+                manifest_url: config.manifest_url.clone(),
+                board: device.board.clone(),
+                compat_version: device.compat_version.clone(),
+                current_version: device.current_version.clone(),
+                error: Some(err_msg.clone()),
+                ..CheckCache::default()
+            };
+            let _ = err_cache.save(sysroot);
+        }
         return Err(err_msg);
     };
 

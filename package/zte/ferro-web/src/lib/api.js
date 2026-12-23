@@ -97,7 +97,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
 
     const headers = {
       Accept: 'application/json',
-      'X-Ferro-View-Mode': replay ? 'replay' : 'live',
+      ...(opts.omitViewMode ? {} : { 'X-Ferro-View-Mode': replay ? 'replay' : 'live' }),
       ...(opts.headers || {}),
     };
 
@@ -124,6 +124,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
 
     let res;
+    let parsed = null;
     try {
       res = await getFetch()(url, {
         method: upper,
@@ -132,8 +133,28 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
         body: payload,
         signal: ctrl ? ctrl.signal : undefined,
       });
+
+      const ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+      if (opts.raw) {
+        parsed = await res.arrayBuffer();
+      } else if (ct.includes('application/json')) {
+        const txt = await res.text();
+        if (txt) {
+          try {
+            parsed = JSON.parse(txt);
+          } catch (_) {
+            parsed = { raw: txt };
+          }
+        }
+      } else {
+        const txt = await res.text();
+        try {
+          parsed = txt ? JSON.parse(txt) : null;
+        } catch (_) {
+          parsed = txt;
+        }
+      }
     } catch (err) {
-      if (timer) clearTimeout(timer);
       const aborted = err && err.name === 'AbortError';
       throw new ApiError(
         0,
@@ -141,29 +162,8 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
         aborted ? `请求超时 (${timeoutMs}ms)` : `控制面连接失败：${err?.message || String(err)}`,
         'client-network-error'
       );
-    }
-    if (timer) clearTimeout(timer);
-
-    const ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
-    let parsed = null;
-    if (opts.raw) {
-      parsed = await res.arrayBuffer();
-    } else if (ct.includes('application/json')) {
-      const txt = await res.text();
-      if (txt) {
-        try {
-          parsed = JSON.parse(txt);
-        } catch (_) {
-          parsed = { raw: txt };
-        }
-      }
-    } else {
-      const txt = await res.text();
-      try {
-        parsed = txt ? JSON.parse(txt) : null;
-      } catch (_) {
-        parsed = txt;
-      }
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
     if (!res.ok) {
@@ -226,7 +226,7 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     },
     async logout() {
       try {
-        await request('POST', '/api/auth/logout', {}, { allowInReplay: true, skipAuthRedirect: true });
+        await request('POST', '/api/auth/logout', {}, { allowInReplay: true, skipAuthRedirect: true, omitViewMode: true });
       } finally {
         setCsrf('');
       }

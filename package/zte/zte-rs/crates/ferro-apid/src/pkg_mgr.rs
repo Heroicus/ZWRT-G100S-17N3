@@ -10,7 +10,7 @@
 //! - Direct zero-fork read of `/lib/apk/db/installed` and `/etc/apk/repositories.d/*`.
 //! - Strips `LD_PRELOAD` before spawning `/usr/bin/apk`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,7 +49,25 @@ pub const PROTECTED_CORE_PACKAGES: &[&str] = &[
     "apk-mbedtls",
     "apk-openssl",
     "rpcd",
+    "zte-pon-core",
+    "zte-pon-tools",
+    "zte-pon-runtime",
+    "zte-wifi7-runtime",
+    "zte-sqm-runtime",
+    "wpad-openssl",
+    "kmod-mt7996e",
+    "kmod-cfg80211",
+    "kmod-mac80211",
+    "ca-bundle",
+    "curl",
+    "ppp",
+    "ppp-mod-pppoe",
+    "nftables-json",
+    "ubi-utils",
 ];
+
+const MIN_OVERLAY_FREE_BYTES_APK: u64 = 8 * 1024 * 1024;
+const MIN_OVERLAY_FREE_BYTES_PROXY_APK: u64 = 24 * 1024 * 1024;
 
 static APK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -483,6 +501,7 @@ pub fn is_valid_pkg_name(name: &str) -> bool {
 pub fn is_protected_core_package(name: &str) -> bool {
     PROTECTED_CORE_PACKAGES.contains(&name)
         || name.starts_with("kernel-")
+        || name.starts_with("kmod-zte-npu")
         || name.starts_with("libubus")
         || name.starts_with("libubox")
         || name.starts_with("libuci")
@@ -495,22 +514,66 @@ pub struct InstalledPkg {
     pub description: String,
     pub size_bytes: u64,
     pub installed_size: u64,
+    pub provides: Vec<String>,
+    pub init_services: Vec<String>,
+    pub config_files: Vec<String>,
+    pub bin_paths: Vec<String>,
+}
+
+fn build_installed_set(pkgs: &[InstalledPkg]) -> HashSet<String> {
+    let mut set = HashSet::with_capacity(pkgs.len() * 2);
+    for p in pkgs {
+        set.insert(p.name.clone());
+        for prov in &p.provides {
+            set.insert(prov.clone());
+        }
+    }
+    set
+}
+
+fn is_valid_apk_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && !dir.contains('\\')
+        && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && dir.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn is_valid_apk_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 /// Parse OpenWrt 25.12 `/lib/apk/db/installed` directly (zero fork).
 pub fn parse_apk_installed_db(raw: &str) -> Vec<InstalledPkg> {
     let mut pkgs = Vec::new();
     let mut cur = InstalledPkg::default();
+    let mut cur_dir = String::new();
 
-    let flush = |pkgs: &mut Vec<InstalledPkg>, cur: &mut InstalledPkg| {
+    let flush = |pkgs: &mut Vec<InstalledPkg>, cur: &mut InstalledPkg, cur_dir: &mut String| {
+        cur_dir.clear();
         if !cur.name.is_empty() {
+            // Prioritize `/etc/config/*` entries before other `/etc/<dir>/*` files when capping.
+            cur.config_files.sort_by(|a, b| {
+                let a_uci = a.starts_with("/etc/config/");
+                let b_uci = b.starts_with("/etc/config/");
+                b_uci.cmp(&a_uci).then_with(|| a.cmp(b))
+            });
+            cur.config_files.dedup();
+            cur.config_files.truncate(8);
+            cur.bin_paths.truncate(8);
             pkgs.push(std::mem::take(cur));
+        } else {
+            *cur = InstalledPkg::default();
         }
     };
 
     for line in raw.lines() {
         if line.is_empty() {
-            flush(&mut pkgs, &mut cur);
+            flush(&mut pkgs, &mut cur, &mut cur_dir);
             continue;
         }
         if let Some(v) = line.strip_prefix("P:") {
@@ -523,11 +586,132 @@ pub fn parse_apk_installed_db(raw: &str) -> Vec<InstalledPkg> {
             cur.size_bytes = v.trim().parse::<u64>().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("I:") {
             cur.installed_size = v.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("p:") {
+            for tok in v.split_ascii_whitespace() {
+                if tok.starts_with("cmd:") || tok.starts_with("so:") || tok.starts_with("pc:") {
+                    continue;
+                }
+                let prov = tok.split('=').next().unwrap_or("").trim();
+                if !prov.is_empty() {
+                    cur.provides.push(prov.to_string());
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("F:") {
+            let trimmed = v.trim().trim_matches('/');
+            if is_valid_apk_dir(trimmed) {
+                cur_dir = trimmed.to_string();
+            } else {
+                cur_dir.clear();
+            }
+        } else if let Some(v) = line.strip_prefix("R:") {
+            if cur_dir.is_empty() {
+                continue;
+            }
+            let fname = v.trim();
+            if !is_valid_apk_filename(fname) {
+                continue;
+            }
+            if cur_dir == "etc/init.d" {
+                if crate::app_store::generic::is_valid_service_name(fname)
+                    && !cur.init_services.iter().any(|s| s == fname)
+                {
+                    cur.init_services.push(fname.to_string());
+                }
+            } else if crate::app_store::generic::is_safe_apk_config_entry(&cur_dir, fname) {
+                let abs = format!("/{cur_dir}/{fname}");
+                if !cur.config_files.iter().any(|p| p == &abs) {
+                    cur.config_files.push(abs);
+                }
+            } else if matches!(cur_dir.as_str(), "usr/bin" | "usr/sbin" | "bin" | "sbin") {
+                let abs = format!("/{cur_dir}/{fname}");
+                if cur.bin_paths.len() < 8 && !cur.bin_paths.iter().any(|p| p == &abs) {
+                    cur.bin_paths.push(abs);
+                }
+            }
         }
     }
-    flush(&mut pkgs, &mut cur);
+    flush(&mut pkgs, &mut cur, &mut cur_dir);
     pkgs.sort_by(|a, b| a.name.cmp(&b.name));
     pkgs
+}
+
+pub fn load_installed_pkgs(sysroot: Option<&Path>) -> Vec<InstalledPkg> {
+    let db_path = resolve_path(sysroot, "/lib/apk/db/installed");
+    let raw = fs::read_to_string(&db_path).unwrap_or_default();
+    parse_apk_installed_db(&raw)
+}
+
+fn read_apk_world(path: &Path) -> HashSet<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+            continue;
+        }
+        let name = t.split(['=', '<', '>', '~']).next().unwrap_or("").trim();
+        if !name.is_empty() {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+pub fn detect_user_installed_names(
+    sysroot: Option<&Path>,
+    pkgs: &[InstalledPkg],
+) -> HashSet<String> {
+    let rom_world_path = resolve_path(sysroot, "/rom/etc/apk/world");
+    let rom_db_path = resolve_path(sysroot, "/rom/lib/apk/db/installed");
+    let live_world_path = resolve_path(sysroot, "/etc/apk/world");
+
+    let (rom_db_present, rom_pkgs) = match fs::read_to_string(&rom_db_path) {
+        Ok(raw) => (
+            true,
+            parse_apk_installed_db(&raw)
+                .into_iter()
+                .map(|p| p.name)
+                .collect::<HashSet<String>>(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, HashSet::new()),
+        // Fail safe on non-NotFound I/O errors so ROM packages are never misclassified as user-installed.
+        Err(_) => return HashSet::new(),
+    };
+    let has_rom = rom_world_path.exists() || rom_db_present;
+    let rom_world = read_apk_world(&rom_world_path);
+    let live_world = read_apk_world(&live_world_path);
+
+    let in_world = |world: &HashSet<String>, pkg: &InstalledPkg| -> bool {
+        world.contains(&pkg.name) || pkg.provides.iter().any(|pr| world.contains(pr))
+    };
+
+    let mut out = HashSet::new();
+    for p in pkgs {
+        if is_protected_core_package(&p.name) {
+            continue;
+        }
+        let in_live_world = in_world(&live_world, p);
+        if has_rom {
+            let in_rom = rom_pkgs.contains(&p.name) || in_world(&rom_world, p);
+            if !in_rom
+                && (in_live_world
+                    || (!p.name.starts_with("lib")
+                        && !p.name.starts_with("kmod-")
+                        && (!p.init_services.is_empty() || !p.bin_paths.is_empty())))
+            {
+                out.insert(p.name.clone());
+            }
+        } else if in_live_world
+            || (!p.name.starts_with("lib")
+                && !p.name.starts_with("kmod-")
+                && !p.init_services.is_empty())
+        {
+            out.insert(p.name.clone());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -648,8 +832,8 @@ pub fn handle_system_packages_get(
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let db_path = resolve_path(sysroot, "/lib/apk/db/installed");
-    let raw = fs::read_to_string(&db_path).unwrap_or_default();
-    let pkgs = parse_apk_installed_db(&raw);
+    let pkgs = load_installed_pkgs(sysroot);
+    let user_installed_set = detect_user_installed_names(sysroot, &pkgs);
     let repos = read_apk_repos(sysroot);
 
     let receipt = Receipt5D {
@@ -684,7 +868,54 @@ pub fn handle_system_packages_get(
         ),
     };
 
-    let installed_set: HashSet<String> = pkgs.iter().map(|p| p.name.clone()).collect();
+    let installed_set = build_installed_set(&pkgs);
+    let mut catalog_pkg_names: HashSet<&str> = HashSet::new();
+    for c in CURATED_CATALOG {
+        catalog_pkg_names.insert(c.name);
+        for ip in c.install_pkgs {
+            catalog_pkg_names.insert(ip);
+        }
+    }
+
+    let snap = crate::app_store::generic::RuntimeSnapshot::capture(sysroot);
+    let mut probe_cache: HashMap<&str, crate::app_store::generic::GenericRuntimeProbe> =
+        HashMap::new();
+    for p in &pkgs {
+        if is_protected_core_package(&p.name) {
+            continue;
+        }
+        let in_catalog = catalog_pkg_names.contains(p.name.as_str())
+            || p.provides
+                .iter()
+                .any(|pr| catalog_pkg_names.contains(pr.as_str()));
+        let eligible = !p.init_services.is_empty()
+            || !p.config_files.is_empty()
+            || !p.bin_paths.is_empty()
+            || in_catalog
+            || user_installed_set.contains(&p.name);
+        if eligible {
+            probe_cache.insert(p.name.as_str(), snap.probe(sysroot, p));
+        }
+    }
+
+    let match_catalog_pkg = |c: &CuratedPkg| -> Option<&InstalledPkg> {
+        pkgs.iter()
+            .find(|p| p.name == c.name)
+            .or_else(|| {
+                c.install_pkgs
+                    .iter()
+                    .find_map(|ip| pkgs.iter().find(|p| p.name == *ip))
+            })
+            .or_else(|| {
+                pkgs.iter().find(|p| {
+                    p.provides.iter().any(|pr| {
+                        pr == c.name || c.install_pkgs.iter().any(|ip| ip == pr)
+                    })
+                })
+            })
+    };
+
+    let empty_probe = crate::app_store::generic::GenericRuntimeProbe::default();
     let mut w = JsonWriter::with_capacity(8192);
     w.begin_obj();
     w.kv_bool("ok", true);
@@ -695,8 +926,14 @@ pub fn handle_system_packages_get(
     w.key_arr("catalog");
     for c in CURATED_CATALOG {
         let all_inst = c.install_pkgs.iter().all(|p| installed_set.contains(*p));
+        let matched_pkg = match_catalog_pkg(c);
+        let installed_pkg = matched_pkg.map(|p| p.name.as_str()).unwrap_or("");
+        let probe = matched_pkg
+            .and_then(|p| probe_cache.get(p.name.as_str()))
+            .unwrap_or(&empty_probe);
         w.begin_obj();
         w.kv_str("name", c.name);
+        w.kv_str("installed_pkg", installed_pkg);
         w.kv_str("zh_name", c.zh_name);
         w.kv_str("zh_desc", c.zh_desc);
         w.kv_str("category", c.category);
@@ -707,12 +944,30 @@ pub fn handle_system_packages_get(
             w.val_str(ip);
         }
         w.end_arr();
+        w.kv_str("init_service", &probe.init_service);
+        w.key_arr("config_files");
+        for cf in &probe.config_files {
+            w.val_str(cf);
+        }
+        w.end_arr();
+        w.key_arr("bin_paths");
+        for bp in &probe.bin_paths {
+            w.val_str(bp);
+        }
+        w.end_arr();
+        w.kv_bool("running", probe.running);
+        w.kv_bool("enabled", probe.enabled);
+        w.kv_u64("webui_port", probe.webui_port as u64);
+        w.kv_str("webui_path", &probe.webui_path);
         w.end_obj();
     }
     w.end_arr();
     w.key_arr("packages");
-    for p in pkgs.iter().take(1024) {
+    for p in &pkgs {
         let (zh_name, zh_desc, category) = pkg_zh_meta(&p.name, &p.description);
+        let protected = is_protected_core_package(&p.name);
+        let user_installed = user_installed_set.contains(&p.name);
+        let probe = probe_cache.get(p.name.as_str()).unwrap_or(&empty_probe);
         w.begin_obj();
         w.kv_str("name", &p.name);
         w.kv_str("version", &p.version);
@@ -722,7 +977,24 @@ pub fn handle_system_packages_get(
         w.kv_str("category", category);
         w.kv_u64("size_bytes", p.size_bytes);
         w.kv_u64("installed_size", p.installed_size);
-        w.kv_bool("protected_core", is_protected_core_package(&p.name));
+        w.kv_bool("protected_core", protected);
+        w.kv_bool("user_installed", user_installed);
+        w.kv_str("init_service", &probe.init_service);
+        w.key_arr("config_files");
+        for cf in &probe.config_files {
+            w.val_str(cf);
+        }
+        w.end_arr();
+        w.key_arr("bin_paths");
+        for bp in &probe.bin_paths {
+            w.val_str(bp);
+        }
+        w.end_arr();
+        w.kv_bool("has_bin", !p.bin_paths.is_empty());
+        w.kv_bool("running", probe.running);
+        w.kv_bool("enabled", probe.enabled);
+        w.kv_u64("webui_port", probe.webui_port as u64);
+        w.kv_str("webui_path", &probe.webui_path);
         w.end_obj();
     }
     w.end_arr();
@@ -803,8 +1075,7 @@ pub fn handle_system_packages_post(
                 fs::read_to_string(resolve_path(sysroot, "/lib/apk/db/installed"))
                     .unwrap_or_default();
             let installed_pkgs = parse_apk_installed_db(&installed_raw);
-            let installed_set: HashSet<String> =
-                installed_pkgs.iter().map(|p| p.name.clone()).collect();
+            let installed_set = build_installed_set(&installed_pkgs);
 
             let q_lower = query.to_lowercase();
             let mut hits: Vec<ApkSearchHit> = Vec::new();
@@ -940,6 +1211,32 @@ pub fn handle_system_packages_post(
             }
             // Also expand single curated alias like `btrfs-progs` when caller passed its bundle.
             let pkg_joined = pkg_list.join(" ");
+            if sysroot.is_none() {
+                let min_free = if pkg_list
+                    .iter()
+                    .any(|p| matches!(p.as_str(), "sing-box" | "xray-core" | "xray" | "mihomo"))
+                {
+                    MIN_OVERLAY_FREE_BYTES_PROXY_APK
+                } else {
+                    MIN_OVERLAY_FREE_BYTES_APK
+                };
+                let avail_opt = crate::live_hw::fs_avail_bytes(Path::new("/overlay"))
+                    .or_else(|| crate::live_hw::fs_avail_bytes(Path::new("/")));
+                if let Some(avail) = avail_opt {
+                    if avail < min_free {
+                        return HttpResponse::error_json(
+                            507,
+                            "INSUFFICIENT_SPACE",
+                            &format!(
+                                "闪存可用空间不足 {} MiB（当前剩余 {} MiB），已中止安装",
+                                min_free / (1024 * 1024),
+                                avail / (1024 * 1024)
+                            ),
+                            request_id,
+                        );
+                    }
+                }
+            }
             let (exit_code, output, applied_live) = if sysroot.is_none() {
                 let mut args: Vec<&str> = Vec::with_capacity(pkg_list.len() + 1);
                 args.push("add");
@@ -1007,6 +1304,22 @@ pub fn handle_system_packages_post(
                 );
             }
             let (exit_code, output, applied_live) = if sysroot.is_none() {
+                if let Some(proxy_app) = match pkg.as_str() {
+                    "sing-box" => Some("sing-box"),
+                    "xray-core" | "xray" => Some("xray-core"),
+                    "mihomo" => Some("mihomo"),
+                    _ => None,
+                } {
+                    let stop_req = HttpRequest {
+                        method: "POST".to_string(),
+                        target: "/api/system/app-config".to_string(),
+                        path: "/api/system/app-config".to_string(),
+                        query: String::new(),
+                        headers: std::collections::BTreeMap::new(),
+                        body: format!(r#"{{"app":"{proxy_app}","action":"stop"}}"#).into_bytes(),
+                    };
+                    let _ = crate::app_store::handle_app_config_post(&stop_req, None, board, request_id);
+                }
                 match run_apk_command(&["del", &pkg]) {
                     Ok((c, out)) => (c, out, true),
                     Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
@@ -1073,7 +1386,8 @@ mod tests {
         fs::write(
             dir.join("lib/apk/db/installed"),
             "P:zte-core\nV:4.0.1-r1\nS:2900000\nI:3100000\nT:FerroOS Rust Core\n\n\
-             P:curl\nV:8.11.0-r1\nS:120000\nI:250000\nT:Command line URL transfer\n\n",
+             P:curl\nV:8.11.0-r1\nS:120000\nI:250000\nT:Command line URL transfer\n\n\
+             P:nano\nV:8.2-r1\nS:95000\nI:190000\nT:Terminal text editor\n\n",
         )
         .unwrap();
         fs::write(
@@ -1097,7 +1411,7 @@ mod tests {
         assert!(gs.contains("\"receipt\":{"));
 
         // Core package removal MUST be hard-blocked with 409 AUTHORITY_VIOLATION!
-        for core in ["base-files", "zte-core", "ferro-web", "uhttpd", "netifd", "busybox", "dropbear", "kernel", "procd", "ubus", "uci", "dnsmasq", "firewall4"] {
+        for core in ["base-files", "zte-core", "ferro-web", "uhttpd", "netifd", "busybox", "dropbear", "kernel", "procd", "ubus", "uci", "dnsmasq", "firewall4", "curl"] {
             let r = handle_system_packages_post(
                 &make_req(&format!("{{\"action\":\"remove\",\"package\":\"{core}\"}}")),
                 Some(&dir),
@@ -1175,7 +1489,7 @@ mod tests {
         );
         assert_eq!(
             handle_system_packages_post(
-                &make_req("{\"action\":\"remove\",\"package\":\"curl\"}"),
+                &make_req("{\"action\":\"remove\",\"package\":\"nano\"}"),
                 Some(&dir),
                 &board,
                 "r-rem"
@@ -1232,5 +1546,201 @@ xfrpc-3.04.888-r1 - Lightweight FRP client\n";
         assert!(CURATED_CATALOG.iter().any(|c| c.name == "btrfs-progs"));
         assert!(!CURATED_CATALOG.iter().any(|c| c.name == "prplmesh"));
         assert!(!CURATED_CATALOG.iter().any(|c| c.name == "kmod-fs-btrfs"));
+    }
+
+    #[test]
+    fn apk_provides_recognition_and_expanded_core_protection() {
+        let raw = "\
+P:miniupnpd-nftables\n\
+V:2.3.7-r1\n\
+p:miniupnpd=2.3.7-r1 cmd:miniupnpd\n\
+T:Lightweight UPnP daemon (nftables)\n\n";
+        let pkgs = parse_apk_installed_db(raw);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].provides, vec!["miniupnpd"]);
+
+        let dir = PathBuf::from(format!("/tmp/ferro_pkg_prov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/apk/db")).unwrap();
+        fs::write(dir.join("lib/apk/db/installed"), raw).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let g = handle_system_packages_get(Some(&dir), &board);
+        let gs = String::from_utf8_lossy(&g.body);
+        let mini_pos = gs.find(r#""name":"miniupnpd""#).expect("miniupnpd in catalog");
+        let mini_slice = &gs[mini_pos..mini_pos + 260.min(gs.len() - mini_pos)];
+        assert!(mini_slice.contains(r#""installed":true"#), "{mini_slice}");
+
+        for core in [
+            "zte-pon-core",
+            "zte-pon-tools",
+            "zte-pon-runtime",
+            "zte-wifi7-runtime",
+            "zte-sqm-runtime",
+            "wpad-openssl",
+            "kmod-zte-npu-v4",
+            "kmod-mt7996e",
+            "kmod-cfg80211",
+            "kmod-mac80211",
+            "ca-bundle",
+            "curl",
+            "ppp",
+            "ppp-mod-pppoe",
+            "nftables-json",
+            "ubi-utils",
+        ] {
+            assert!(is_protected_core_package(core), "{core} must be protected");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apk_fr_ownership_parsing_and_rom_user_installed_diff() {
+        let dir = PathBuf::from(format!("/tmp/ferro_pkg_romdiff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("etc/apk")).unwrap();
+        fs::create_dir_all(dir.join("rom/lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("rom/etc/apk")).unwrap();
+        fs::create_dir_all(dir.join("etc/rc.d")).unwrap();
+
+        let rom_db = "\
+P:base-files\nV:1-r1\nF:etc/init.d\nR:boot\n\n\
+P:baked-tool\nV:1.0-r1\nF:usr/bin\nR:baked-tool\n\n";
+        let live_db = "\
+P:base-files\nV:1-r1\nF:etc/init.d\nR:boot\n\n\
+P:baked-tool\nV:1.0-r1\nF:usr/bin\nR:baked-tool\n\n\
+P:ttyd\nV:1.7.7-r1\nT:Web terminal\nF:etc/init.d\nR:ttyd\nF:etc/config\nR:ttyd\nF:etc/dropbear\nR:authorized_keys\nF:etc/ssl\nR:cert.pem\nF:usr/bin\nR:ttyd\n\n\
+P:miniupnpd-nftables\nV:2.3.7-r1\np:miniupnpd=2.3.7-r1 cmd:miniupnpd\nF:etc/init.d\nR:miniupnpd\nF:etc/config\nR:upnpd\nF:usr/sbin\nR:miniupnpd\n\n\
+P:adguardhome\nV:0.107.55-r1\nF:etc/init.d\nR:adguardhome\nF:etc/adguardhome\nR:secret.key\nR:extra.yaml\nF:usr/bin\nR:AdGuardHome\n\n\
+P:alist\nV:3.40.0-r1\nF:etc/init.d\nR:alist\nF:etc/alist\nR:config.json\nF:usr/bin\nR:alist\n\n\
+P:kmod-user-picked\nV:7.3.8-r1\nT:User-installed kmod\n\n\
+P:libdep-auto\nV:1.0-r1\nT:Auto dep lib\n\n";
+
+        fs::write(dir.join("rom/lib/apk/db/installed"), rom_db).unwrap();
+        fs::write(dir.join("rom/etc/apk/world"), "base-files\nbaked-tool\n").unwrap();
+        fs::write(dir.join("lib/apk/db/installed"), live_db).unwrap();
+        fs::write(
+            dir.join("etc/apk/world"),
+            "base-files\nbaked-tool\nttyd\nminiupnpd-nftables\nkmod-user-picked\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/rc.d/S95ttyd"), "").unwrap();
+
+        let pkgs = load_installed_pkgs(Some(&dir));
+        let ttyd = pkgs.iter().find(|p| p.name == "ttyd").unwrap();
+        assert_eq!(ttyd.init_services, vec!["ttyd"]);
+        assert_eq!(ttyd.config_files, vec!["/etc/config/ttyd"]); // excludes dropbear/authorized_keys & ssl/cert.pem!
+        assert_eq!(ttyd.bin_paths, vec!["/usr/bin/ttyd"]);
+
+        let upnp = pkgs.iter().find(|p| p.name == "miniupnpd-nftables").unwrap();
+        assert_eq!(upnp.init_services, vec!["miniupnpd"]);
+        assert_eq!(upnp.config_files, vec!["/etc/config/upnpd"]);
+        assert_eq!(upnp.bin_paths, vec!["/usr/sbin/miniupnpd"]);
+
+        let agh = pkgs.iter().find(|p| p.name == "adguardhome").unwrap();
+        assert_eq!(agh.init_services, vec!["adguardhome"]);
+        assert_eq!(agh.config_files, vec!["/etc/adguardhome/extra.yaml"]); // excludes *.key!
+        assert_eq!(agh.bin_paths, vec!["/usr/bin/AdGuardHome"]);
+
+        let alist = pkgs.iter().find(|p| p.name == "alist").unwrap();
+        assert_eq!(alist.config_files, vec!["/etc/alist/config.json"]);
+
+        let user_set = detect_user_installed_names(Some(&dir), &pkgs);
+        assert!(user_set.contains("ttyd"));
+        assert!(user_set.contains("miniupnpd-nftables"));
+        assert!(user_set.contains("adguardhome")); // not in rom, non-lib/kmod, has init+bin
+        assert!(user_set.contains("alist"));
+        assert!(user_set.contains("kmod-user-picked")); // explicitly in live_world & not in rom
+        assert!(!user_set.contains("base-files"));
+        assert!(!user_set.contains("baked-tool"));
+        assert!(!user_set.contains("libdep-auto"));
+
+        let board = BoardCapabilities::g100s_17n3();
+        let g = handle_system_packages_get(Some(&dir), &board);
+        assert_eq!(g.status, 200);
+        let gs = String::from_utf8_lossy(&g.body);
+        assert!(gs.contains(r#""user_installed":true"#), "{gs}");
+        assert!(gs.contains(r#""init_service":"ttyd""#), "{gs}");
+        assert!(gs.contains(r#""enabled":true"#), "{gs}");
+        assert!(gs.contains(r#""has_bin":true"#), "{gs}");
+
+        // Catalog entry for `miniupnpd` matches `miniupnpd-nftables` via `provides` and exposes runtime metadata.
+        let mini_pos = gs.find(r#""name":"miniupnpd""#).expect("miniupnpd in catalog");
+        let mini_slice = &gs[mini_pos..mini_pos + 380.min(gs.len() - mini_pos)];
+        assert!(mini_slice.contains(r#""installed":true"#), "{mini_slice}");
+        assert!(mini_slice.contains(r#""init_service":"miniupnpd""#), "{mini_slice}");
+        assert!(mini_slice.contains(r#"/etc/config/upnpd"#), "{mini_slice}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rom_absent_fallback_marks_live_world_and_init_services_as_user_installed() {
+        let dir = PathBuf::from(format!("/tmp/ferro_pkg_norom_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("etc/apk")).unwrap();
+        fs::write(
+            dir.join("lib/apk/db/installed"),
+            "P:svc-app\nV:1.0-r1\nF:etc/init.d\nR:svc-app\n\n\
+             P:world-pkg\nV:1.0-r1\n\n\
+             P:libfoo\nV:1.0-r1\nF:etc/init.d\nR:libfoo\n\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/apk/world"), "world-pkg\n").unwrap();
+
+        let pkgs = load_installed_pkgs(Some(&dir));
+        let user_set = detect_user_installed_names(Some(&dir), &pkgs);
+        assert!(user_set.contains("svc-app"));
+        assert!(user_set.contains("world-pkg"));
+        assert!(!user_set.contains("libfoo"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn miniupnpd_catalog_installed_pkg_provides_and_rom_io_failsafe() {
+        let dir = PathBuf::from(format!("/tmp/ferro_pkg_mini_prov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("etc/apk")).unwrap();
+        fs::create_dir_all(dir.join("rom/lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("rom/etc/apk")).unwrap();
+
+        let live_db = "\
+P:miniupnpd-nftables\nV:2.3.7-r1\np:miniupnpd=2.3.7-r1 cmd:miniupnpd\nF:etc/init.d\nR:miniupnpd\nF:etc/config\nR:upnpd\n\n";
+        fs::write(dir.join("lib/apk/db/installed"), live_db).unwrap();
+        fs::write(dir.join("rom/lib/apk/db/installed"), "").unwrap();
+        // Virtual provider listed in live world (not ROM) -> matched via `provides`.
+        fs::write(dir.join("etc/apk/world"), "miniupnpd\n").unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let g = handle_system_packages_get(Some(&dir), &board);
+        assert_eq!(g.status, 200);
+        let gs = String::from_utf8_lossy(&g.body);
+        let mini_pos = gs.find(r#""name":"miniupnpd""#).expect("miniupnpd in catalog");
+        let mini_slice = &gs[mini_pos..mini_pos + 380.min(gs.len() - mini_pos)];
+        assert!(mini_slice.contains(r#""installed":true"#), "{mini_slice}");
+        assert!(
+            mini_slice.contains(r#""installed_pkg":"miniupnpd-nftables""#),
+            "{mini_slice}"
+        );
+
+        let pkgs = load_installed_pkgs(Some(&dir));
+        let user_set = detect_user_installed_names(Some(&dir), &pkgs);
+        assert!(user_set.contains("miniupnpd-nftables"));
+        assert!(!user_set.contains("miniupnpd"));
+        assert_eq!(user_set.len(), 1);
+
+        // When virtual provider is in ROM world, it must NOT be classified as user-installed.
+        fs::write(dir.join("rom/etc/apk/world"), "miniupnpd\n").unwrap();
+        assert!(detect_user_installed_names(Some(&dir), &pkgs).is_empty());
+
+        // When /rom/lib/apk/db/installed exists but fails to read (non-NotFound), fail safe.
+        fs::remove_file(dir.join("rom/etc/apk/world")).unwrap();
+        fs::remove_file(dir.join("rom/lib/apk/db/installed")).unwrap();
+        fs::create_dir_all(dir.join("rom/lib/apk/db/installed")).unwrap();
+        assert!(detect_user_installed_names(Some(&dir), &pkgs).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

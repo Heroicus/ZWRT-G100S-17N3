@@ -567,17 +567,18 @@ fn issue36_roam_rssi_unified_with_zte_roam_and_split_band_blank_psk_preservation
     assert!(b1.contains(r#""has_passphrase_5g":true"#), "{b1}");
     assert!(!b1.contains("Main5GSecret99"), "5G passphrase leaked!");
 
-    // 2. Explicit zte_roam.global values override zmesh.global seamlessly
+    // 2. Explicit zte_roam.global 5G overrides zmesh.global; roam_rssi_2g stays on zmesh floor (-78)
+    //    because zte_roam.global.roam_rssi_2g is usteer's 2.4G→5G upgrade ceiling.
     fs::write(
         sys.join("etc/config/zte_roam"),
-        "config roam 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-69'\n\toption roam_rssi_2g '-75'\n",
+        "config roam 'global'\n\toption enabled '1'\n\toption roam_rssi_5g '-69'\n\toption roam_rssi_2g '-58'\n",
     )
     .unwrap();
     let resp2 = handle_wireless_mesh_get(Some(&sys), &board);
     assert_eq!(resp2.status, 200);
     let b2 = String::from_utf8_lossy(&resp2.body);
     assert!(b2.contains(r#""roam_rssi_5g":-69"#), "{b2}");
-    assert!(b2.contains(r#""roam_rssi_2g":-75"#), "{b2}");
+    assert!(b2.contains(r#""roam_rssi_2g":-78"#), "{b2}");
     assert!(b2.contains(r#""roam_rssi_threshold":-69"#), "{b2}");
 
     // 3. POST save with roam_rssi_5g/2g + split-band blank passphrase_5g preserves secret & stages unified values
@@ -1616,6 +1617,46 @@ config wifi-iface 'extra_lan'
     )
     .unwrap();
     assert_eq!(read_primary_wifi_credentials_checked(Some(&sys)), Ok(None));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zmesh_agent_role_wsc_managed_light_state_int_and_suffix() {
+    let dir = tmp_dir("agent_wsc_light");
+    let sys = dir.join("sys");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption role 'agent'\n\toption arch_mode 'zmesh_hybrid'\n\toption essid_suffix '_5G'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_status.json"),
+        r#"{"version":"1.1.0","role":"agent","al_mac":"aa:bb:cc:dd:ee:02","nodes_total":2,"nodes_online":2}"#,
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":2,"nodes":[
+            {"node_id":"ctrl","al_mac":"aa:bb:cc:dd:ee:01","model":"G100P-17N6","proto_id":"easymesh","role":"controller","light_state":1,"wsc_m2_sent":true,"online":true},
+            {"node_id":"oem","al_mac":"aa:bb:cc:dd:ee:03","model":"G1612-C","proto_id":"zte_oem","role":"agent","light_state":-1,"enrolled":true,"online":true}
+        ]}"#,
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+    let resp = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains(r#""ssid_5g_suffix":"_5G""#), "{body}");
+    assert!(body.contains(r#""nodes_total":2"#), "{body}");
+    assert!(body.contains(r#""discovered_count":0"#), "{body}");
+    assert!(body.contains(r#""role":"controller""#), "{body}");
+    assert!(body.contains(r#""light_state":1"#), "{body}");
+    assert!(body.contains(r#""light_state":-1"#), "{body}");
+    assert!(body.contains(r#""wsc_m2_sent":true"#), "{body}");
+    assert!(body.contains(r#""enrolled":true"#), "{body}");
 
     let _ = fs::remove_dir_all(&dir);
 }

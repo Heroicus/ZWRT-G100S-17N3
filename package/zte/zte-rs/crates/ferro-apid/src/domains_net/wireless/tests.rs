@@ -33,7 +33,9 @@ use super::roaming::{
     check_roaming_mlo_conflict, handle_wireless_mesh_get, handle_wireless_roaming_get,
     plan_wireless_roaming_uci_ops, MESH_PAIR_UBUS_METHOD, MESH_SYNC_UBUS_ARGS,
 };
-use super::spectrum::{handle_wireless_spectrum, parse_nl80211_survey_metrics};
+use super::spectrum::{
+    handle_wireless_spectrum, parse_nl80211_survey_metrics, parse_nl80211_survey_metrics_seq,
+};
 use super::ssids::{
     handle_wireless_ssids_get, parse_hostapd_runtime_ssid_conf, resolve_ssid_candidate_ifnames,
     resolve_wifi_iface_in_uci,
@@ -373,7 +375,7 @@ fn v420_wireless_no_auto_channel_unified_mlo_save_roaming_and_spectrum() {
     assert!(roam_body.contains(r#""bss_transition":true"#), "{roam_body}");
     assert!(roam_body.contains(r#""profile":"aggressive""#), "{roam_body}");
     assert!(roam_body.contains(r#""roam_rssi_5g":"-68""#), "{roam_body}");
-    assert!(roam_body.contains(r#""roam_rssi_2g":"-75""#), "{roam_body}");
+    assert!(roam_body.contains(r#""roam_rssi_2g":"-78""#), "{roam_body}");
     assert!(roam_body.contains(r#""mlo_active":true"#), "{roam_body}");
 
     // 4. P0 Spectrum: attr 82 ignored (real uapi is 84) + active_width_mhz emitted
@@ -493,7 +495,7 @@ config wifi-iface 'uplink_sta'\n\toption device 'radio1'\n\toption mode 'sta'\n\
         ("zte_roam.global.ieee80211r", "0"),
         ("zte_roam.global.roam_rssi_5g", "-67"),
         ("zte_roam.global.roam_rssi_threshold", "-67"),
-        ("zte_roam.global.roam_rssi_2g", "-74"),
+        ("zte_roam.global.roam_rssi_2g", "-58"),
         ("zmesh.global.roam_11r", "0"),
         ("zmesh.global.roam_rssi_threshold", "-67"),
         ("zmesh.global.roam_rssi_2g", "-74"),
@@ -1484,4 +1486,96 @@ config wifi-iface 'default_radio1'
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireless_country_5g_nl80211_ack_seq_and_roaming_11r_rules() {
+    // 1. Country-aware 5G fallback & channel restrictions
+    assert_eq!(resolve_and_validate_radio_channel("5g", "EHT80", "JP", "auto").unwrap(), "36");
+    assert!(resolve_and_validate_radio_channel("5g", "EHT80", "CN", "100").is_err());
+    assert!(resolve_and_validate_radio_channel("5g", "EHT80", "JP", "149").is_err());
+
+    // 2. nl80211 seq check, NLMSG_ERROR(0) ACK must not terminate before NLMSG_DONE, NLM_F_DUMP_INTR skipped
+    let put_attr = |dst: &mut Vec<u8>, ty: u16, val: &[u8]| {
+        let len = (4 + val.len()) as u16;
+        dst.extend_from_slice(&len.to_ne_bytes());
+        dst.extend_from_slice(&ty.to_ne_bytes());
+        dst.extend_from_slice(val);
+        while dst.len() % 4 != 0 {
+            dst.push(0);
+        }
+    };
+    let push_msg = |dst: &mut Vec<u8>, ty: u16, flags: u16, seq: u32, payload: &[u8]| {
+        let total = (16 + payload.len()) as u32;
+        dst.extend_from_slice(&total.to_ne_bytes());
+        dst.extend_from_slice(&ty.to_ne_bytes());
+        dst.extend_from_slice(&flags.to_ne_bytes());
+        dst.extend_from_slice(&seq.to_ne_bytes());
+        dst.extend_from_slice(&0u32.to_ne_bytes());
+        dst.extend_from_slice(payload);
+    };
+    let mut nested = Vec::new();
+    put_attr(&mut nested, 1, &5180u32.to_ne_bytes());
+    put_attr(&mut nested, 2, &[(-88i8) as u8]);
+    put_attr(&mut nested, 3, &[]);
+    let mut surv_payload = vec![51u8, 1, 0, 0];
+    put_attr(&mut surv_payload, 84, &nested);
+
+    let mut stream = Vec::new();
+    push_msg(&mut stream, 2, 0, 2, &0i32.to_ne_bytes()); // NLMSG_ERROR err=0 ACK
+    push_msg(&mut stream, 28, 0, 99, &surv_payload); // wrong seq
+    push_msg(&mut stream, 28, 0x0010, 2, &surv_payload); // NLM_F_DUMP_INTR
+    let mut iu = None;
+    let mut any = None;
+    assert!(!parse_nl80211_survey_metrics_seq(&stream, "5g", 2, &mut iu, &mut any));
+    assert!(iu.is_none() && any.is_none());
+
+    let mut tail = Vec::new();
+    push_msg(&mut tail, 28, 0, 2, &surv_payload); // valid seq=2
+    push_msg(&mut tail, 3, 0, 2, &[]); // NLMSG_DONE
+    assert!(parse_nl80211_survey_metrics_seq(&tail, "5g", 2, &mut iu, &mut any));
+    assert_eq!(iu.unwrap().noise_dbm, Some(-88));
+
+    // 3. Roaming 11r enable skips open/owe/guest, sets ft_over_ds=0 and ft_psk_generate_local appropriately,
+    //    and preserves roam_11r='auto' when roam_11r_mode='auto'.
+    let mut w = Vec::new();
+    for (name, enc, net, iso) in [
+        ("ap_sae", "sae-mixed", "lan", "0"),
+        ("ap_psk", "psk2", "lan", "0"),
+        ("ap_open", "none", "lan", "0"),
+        ("ap_owe", "owe", "lan", "0"),
+        ("ap_guest", "psk2", "guest", "1"),
+    ] {
+        let mut s = UciSection {
+            stype: "wifi-iface".to_string(),
+            name: name.to_string(),
+            ..Default::default()
+        };
+        s.options.insert("mode".to_string(), "ap".to_string());
+        s.options.insert("encryption".to_string(), enc.to_string());
+        s.options.insert("network".to_string(), net.to_string());
+        s.options.insert("isolate".to_string(), iso.to_string());
+        w.push(s);
+    }
+    let p_en = plan_wireless_roaming_uci_ops(
+        r#"{"enabled":true,"ieee80211r":true,"roam_rssi_5g":-70,"roam_rssi_2g":-78}"#,
+        &w,
+        true,
+        false,
+    );
+    assert!(p_en.ops.contains(&WirelessUciOp::Set("wireless.ap_sae.ieee80211r".into(), "1".into())));
+    assert!(p_en.ops.contains(&WirelessUciOp::Set("wireless.ap_sae.ft_over_ds".into(), "0".into())));
+    assert!(p_en.ops.contains(&WirelessUciOp::Set("wireless.ap_sae.ft_psk_generate_local".into(), "0".into())));
+    assert!(p_en.ops.contains(&WirelessUciOp::Set("wireless.ap_psk.ft_psk_generate_local".into(), "1".into())));
+    assert!(!p_en.ops.iter().any(|op| matches!(op, WirelessUciOp::Set(k, _) if k.contains("ap_open") || k.contains("ap_owe") || k.contains("ap_guest"))));
+    assert!(!p_en.ops.contains(&WirelessUciOp::Set("zte_roam.global.roam_rssi_2g".into(), "-78".into())));
+
+    let p_auto = plan_wireless_roaming_uci_ops(
+        r#"{"enabled":true,"roam_11r_mode":"auto","roam_rssi_5g":-70,"roam_rssi_2g":-78}"#,
+        &w,
+        true,
+        false,
+    );
+    assert!(p_auto.ops.contains(&WirelessUciOp::DeleteQuiet("zte_roam.global.ieee80211r".into())));
+    assert!(p_auto.ops.contains(&WirelessUciOp::Set("zmesh.global.roam_11r".into(), "auto".into())));
 }

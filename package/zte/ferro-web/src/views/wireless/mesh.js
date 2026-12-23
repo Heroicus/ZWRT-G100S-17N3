@@ -189,35 +189,50 @@ function adoptDlg(ctx, item, cfg, ro, reload) {
   );
 }
 
-function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false) {
-  const mac = macOf(node), vMac = MAC_RE.test(mac), ctrl = Boolean(isRoot), bh = bhOf(node, ctrl);
+function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, localIsAgent = false, ctrlIp = '') {
+  const mac = macOf(node), vMac = MAC_RE.test(mac), ctrl = Boolean(isRoot && !localIsAgent), bh = bhOf(node, ctrl);
+  const isUpCtrl = Boolean(localIsAgent && !isRoot && (isCtrl(node) || (ctrlIp && node?.ip && String(node.ip).trim() === String(ctrlIp).trim())));
+  const roNode = ro || isUpCtrl;
   const name = node.name || node.model || node.ip || mac || 'Mesh 节点', curRm = String(node.room || '').trim();
   const cTotal = Math.max(Array.isArray(clis) ? clis.length : 0, cliOf(node) ?? 0);
   const closeR = async () => { ctx.store.closeDrawer(); await reload(); };
 
-  const roomIn = inp({ placeholder: '如 客厅 / 主卧（留空清除）', maxlength: 64, disabled: ro || !vMac, value: curRm });
-  const saveRmB = btn('保存房间标签', 'btn-sm btn-primary', ro || !vMac, () => {
+  const roomIn = inp({ placeholder: '如 客厅 / 主卧（留空清除）', maxlength: 64, disabled: roNode || !vMac, value: curRm });
+  const saveRmB = btn('保存房间标签', 'btn-sm btn-primary', roNode || !vMac, () => {
     const rm = roomIn.value.trim();
-    return mPost(ctx, { action: 'set_node_room', al_mac: mac, mac, room: rm }, rm ? `已将「${name}」房间标签设为「${rm}」` : `已清除「${name}」房间标签`, closeR, saveRmB, '保存中…', ro || !vMac);
+    return mPost(ctx, { action: 'set_node_room', al_mac: mac, mac, room: rm }, rm ? `已将「${name}」房间标签设为「${rm}」` : `已清除「${name}」房间标签`, closeR, saveRmB, '保存中…', roNode || !vMac);
   });
 
+  const protoId = String(node.proto_id || node.protocol || '').toLowerCase();
+  const noDirectSyncOrReboot = protoId === 'easymesh' || protoId === 'zte_oem';
   const acts = [];
   if (disc) {
-    acts.push(btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () => { ctx.store.closeDrawer(); adoptDlg(ctx, node, aCfg, ro, reload); }));
-  } else if (!ctrl && vMac && arch !== 'prplmesh') {
-    const addA = (l, body, ok, busy, cb = reload) => { const b = btn(l, '', ro, () => mPost(ctx, body, ok, cb, b, busy, ro)); acts.push(b); };
-    const addC = (l, c, t, w, okL, busy, body, ok) => acts.push(btn(l, c, ro, () => {
-      const okB = btn(okL, 'btn-danger', ro, () => mPost(ctx, body, ok, closeR, okB, busy, ro, true));
-      ctx.store.openModal(t, alrt('warn', `确定${t.slice(0, 2)}「${name}」？`, w), cls('row', btn('取消', '', false, () => ctx.store.closeModal()), okB));
-    }));
-    addA('同步 Wi-Fi 配置', { action: 'node_action', al_mac: mac, node_action: 'wireless_sync' }, `已向「${name}」下发 Wi-Fi 同步`, '同步中…');
+    if (!localIsAgent && !isUpCtrl) {
+      acts.push(btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () => { ctx.store.closeDrawer(); adoptDlg(ctx, node, aCfg, ro, reload); }));
+    }
+  } else if (!isRoot && !isUpCtrl && vMac && arch !== 'prplmesh') {
+    const addA = (l, body, ok, busy, cb = reload, dis = ro, tip = undefined) => {
+      const b = btn(l, '', dis, () => mPost(ctx, body, ok, cb, b, busy, dis));
+      if (tip) b.title = tip;
+      acts.push(b);
+    };
+    const addC = (l, c, t, w, okL, busy, body, ok, dis = ro, tip = undefined) => {
+      const b = btn(l, c, dis, () => {
+        const okB = btn(okL, 'btn-danger', dis, () => mPost(ctx, body, ok, closeR, okB, busy, dis, true));
+        ctx.store.openModal(t, alrt('warn', `确定${t.slice(0, 2)}「${name}」？`, w), cls('row', btn('取消', '', false, () => ctx.store.closeModal()), okB));
+      });
+      if (tip) b.title = tip;
+      acts.push(b);
+    };
+    const unSupTip = noDirectSyncOrReboot ? 'EasyMesh / ZTE FTTR 节点不支持单节点直下发，请使用全网同步或原厂管理' : undefined;
+    addA('同步 Wi-Fi 配置', { action: 'node_action', al_mac: mac, node_action: 'wireless_sync' }, `已向「${name}」下发 Wi-Fi 同步`, '同步中…', reload, ro || noDirectSyncOrReboot, unSupTip);
     if (node.capabilities?.locate) addA('指示灯定位', { action: 'node_action', al_mac: mac, node_action: 'locate' }, `已触发「${name}」闪烁定位`, '触发中…', null);
-    addC('重启子节点', '', '重启子节点', '重启期间连接到该节点的终端将短暂漫游至其他节点。', '确认重启', '重启中…', { action: 'node_action', al_mac: mac, node_action: 'reboot' }, `已向「${name}」发送重启指令`);
+    addC('重启子节点', '', '重启子节点', '重启期间连接到该节点的终端将短暂漫游至其他节点。', '确认重启', '重启中…', { action: 'node_action', al_mac: mac, node_action: 'reboot' }, `已向「${name}」发送重启指令`, ro || noDirectSyncOrReboot, unSupTip);
     addC('解绑移除', 'btn-danger', '解绑子节点', `将移除 ${mac} 并停止 Wi-Fi 同步。`, '确认解绑', '解绑中…', { action: 'unpair', al_mac: mac }, `已解绑「${name}」`);
   }
 
   const kvs = [
-    ['角色', ctrl ? '主路由 (Controller)' : disc ? '待纳管子节点' : isCtrl(node) ? '远端节点 (对端主控)' : '已纳管子节点 (Agent)'],
+    ['角色', isRoot ? (localIsAgent ? '本机节点 (Agent)' : '主路由 (Controller)') : disc ? '待纳管子节点' : isCtrl(node) ? (localIsAgent ? '主路由 (Controller)' : '远端节点 (对端主控)') : '已纳管子节点 (Agent)'],
     ['厂商 / 型号', [node.vendor, node.model].filter(Boolean).join(' · ') || '--'],
     ['管理 IP', node.ip || '--', 1], ['AL MAC', mac || '--', 1],
     ['网口状态', node.port_count > 0 ? `${node.ports_up ?? 0} / ${node.port_count} 口在线` : '--', 1],
@@ -227,7 +242,8 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false) 
   ctx.store.openDrawer(name, cls(
     'stack',
     cls('row', bdg(ctrl || isOn(node) ? 'ok' : 'muted', ctrl || isOn(node) ? '在线' : '离线'), bdg(bh.tone, bh.label), bdg('info', pLbl(node)), disc ? bdg('warn', '待纳管') : null),
-    vMac ? h('div', { class: 'rf-band-col' }, spr(8, h('strong', { style: { fontSize: '13.5px' } }, '房间标签'), h('span', { class: 'hint' }, '节点分组标签')), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: ro || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
+    vMac && !isUpCtrl ? h('div', { class: 'rf-band-col' }, spr(8, h('strong', { style: { fontSize: '13.5px' } }, '房间标签'), h('span', { class: 'hint' }, '节点分组标签')), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: roNode || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
+    isUpCtrl ? alrt('info', '上游主控只读', '当前本机处于子节点 (Agent) 模式，无法对上游 Controller 执行纳管、同步或解绑操作。') : null,
     h('dl', { class: 'kv-list', style: { gridTemplateColumns: 'minmax(96px,128px) minmax(0,1fr)' } }, ...kvs.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)])),
     acts.length ? h('div', { class: 'row', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } }, ...acts) : null
   ), { subtitle: [curRm || '未设房间标签', node.ip || mac].filter(Boolean).join(' · '), wide: true });
@@ -236,19 +252,20 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false) 
 function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const ov = ctx.store?.getState?.()?.overview || {};
   const rawMdl = String(ov?.home?.device?.model || ctx.board?.model || '').replace(/^ZTE\s+ZXEN\s+/i, '').trim();
-  const safeCtrl = ctrlNode && isLocalCtrl(ctrlNode, d) ? ctrlNode : null;
-  const mdl = rawMdl || safeCtrl?.model || '本机主路由';
-  const hIp = safeCtrl?.ip || d.controller_ip || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
+  const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
+  const safeCtrl = !localIsAgent && ctrlNode && isLocalCtrl(ctrlNode, d) ? ctrlNode : null;
+  const mdl = rawMdl || safeCtrl?.model || (localIsAgent ? '本机节点' : '本机主路由');
+  const hIp = safeCtrl?.ip || (!localIsAgent ? d.controller_ip : '') || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
   const lMac = nMac(d.al_mac);
   const rn = {
-    ...(safeCtrl || {}),
+    ...(safeCtrl || (localIsAgent && ctrlNode ? ctrlNode : {})),
     node_id: d.local_node_id || safeCtrl?.node_id || '__root__',
     al_mac: d.al_mac || safeCtrl?.al_mac || '',
     name: rawMdl || safeCtrl?.name || mdl,
     model: mdl,
     ip: safeCtrl?.ip || hIp,
     room: safeCtrl?.room || (lMac && d.node_rooms?.[lMac]) || '',
-    role: 'controller',
+    role: localIsAgent ? 'agent' : 'controller',
     online: true,
     clients: Array.isArray(safeCtrl?.clients) ? safeCtrl.clients : [],
   };
@@ -367,22 +384,24 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     } else svg.appendChild(sp(dp, 'var(--muted)', 1.3, '3,3', 0.45));
   }
 
+  const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
   for (const it of items) {
     const cx = Math.round(it.x + it.w / 2);
     if (it.k === 'r') {
       const { node: n, disc, clis, bh } = it.e, isR = it.e === root, on = isR || isOn(n), warn = disc || n.need_re_pair;
-      const acc = isR ? 'var(--blue)' : !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
-      const [tBg, tBd, tFg] = isR ? ['var(--blue-soft)', 'var(--blue-line)', 'var(--blue)'] : !on ? ['var(--soft)', 'var(--line)', 'var(--muted)'] : disc || bh.k === 'wireless' ? ['var(--amber-soft)', 'var(--amber-border)', 'var(--amber)'] : ['var(--mint)', 'var(--mint-border)', 'var(--green)'];
-      const rm = String(n.room || '').trim(), bn = n.name || n.model || n.ip || macOf(n) || (isR ? '本机主路由' : '子节点');
-      const ttl = isR ? `[主路由] ${bn}` : `${!on ? '[离线] ' : ''}${rm ? `[${rm}] ` : ''}${bn}`;
-      const [pTxt, pTw] = fitTxt(isR ? (d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 80, 10), pw = Math.max(44, pTw + 12);
+      const isNodeCtrl = isR ? !localIsAgent : (localIsAgent && isCtrl(n));
+      const acc = isNodeCtrl ? 'var(--blue)' : !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
+      const [tBg, tBd, tFg] = isNodeCtrl ? ['var(--blue-soft)', 'var(--blue-line)', 'var(--blue)'] : !on ? ['var(--soft)', 'var(--line)', 'var(--muted)'] : disc || bh.k === 'wireless' ? ['var(--amber-soft)', 'var(--amber-border)', 'var(--amber)'] : ['var(--mint)', 'var(--mint-border)', 'var(--green)'];
+      const rm = String(n.room || '').trim(), bn = n.name || n.model || n.ip || macOf(n) || (isR ? (localIsAgent ? '本机节点' : '本机主路由') : '子节点');
+      const ttl = isNodeCtrl ? `[主路由] ${bn}` : isR ? `[本机节点] ${bn}` : `${!on ? '[离线] ' : ''}${rm ? `[${rm}] ` : ''}${bn}`;
+      const [pTxt, pTw] = fitTxt(isR ? (localIsAgent ? 'Agent' : d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 80, 10), pw = Math.max(44, pTw + 12);
       const rootSsid = d.smart_connect === false && d.ssid && d.ssid_5g && d.ssid_5g !== d.ssid ? `${d.ssid} / ${d.ssid_5g}` : d.ssid;
       const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 176 - pw, 10.5);
       const wN = clis.filter((x) => x._l.wifi).length, cN = Math.max(clis.length, cliOf(n) ?? 0);
-      const foot = isR ? [kids.length ? `子节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : '主路由在线'].filter(Boolean).join(' · ')
-        : disc ? '待纳管 · 点击纳管' : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
+      const foot = isR ? [kids.length ? `节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : (localIsAgent ? '本机节点在线' : '主路由在线')].filter(Boolean).join(' · ')
+        : disc ? (localIsAgent ? '待纳管 · Agent 只读' : '待纳管 · 点击纳管') : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
       const tx = it.x + 56, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
-      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR),
+      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || ''),
         sr(it.x, it.y, it.w, it.h, 12, BG, acc, isR ? 2.2 : 1.8, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
         ...ic(it.x + 11, it.cy - 18, 36, 10, tBg, tBd, tFg, UI_ICONS.router, 1, 0.14),
         on ? sc(it.x + it.w - 14, it.y + 15, 7.5, dc, 0.18) : null,
@@ -396,7 +415,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
-      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root)),
+      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root, localIsAgent, d.controller_ip || '')),
         svgEl('title', {}, `${nm} (${c.ip || c.mac || '--'}) · ${lm.label}`),
         sr(it.x, it.y, it.w, it.h, 9, BG, c.blocked ? 'var(--red-dot)' : BD, 1.15, { class: 'mb' }),
         ...ic(it.x + 8, it.cy - 13, 26, 7, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
@@ -423,17 +442,21 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
   );
 }
 
-function nodeTbl(ctx, topo, arch, aCfg, ro, reload) {
+function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp = '') {
   return tbl([
     { label: '节点 / 房间标签', render: (e) => {
-      const n = e.node, isR = e === topo.root;
-      return row(7, dot(e.disc ? 'warn' : isR ? 'info' : isOn(n) ? 'ok' : ''), h('div', null, h('strong', null, `${isR ? '[主路由] ' : ''}${n.name || n.model || n.ip || macOf(n) || '节点'}`), h('div', { class: 'hint' }, [n.room || (isR ? 'Controller' : '未设房间标签'), n.model].filter(Boolean).join(' · '))));
+      const n = e.node, isR = e === topo.root, isNodeCtrl = isR ? !localIsAgent : (localIsAgent && isCtrl(n));
+      return row(7, dot(e.disc ? 'warn' : isNodeCtrl ? 'info' : isOn(n) ? 'ok' : ''), h('div', null, h('strong', null, `${isNodeCtrl ? '[主路由] ' : isR ? '[本机节点] ' : ''}${n.name || n.model || n.ip || macOf(n) || '节点'}`), h('div', { class: 'hint' }, [n.room || (isNodeCtrl ? 'Controller' : isR ? 'Agent' : '未设房间标签'), n.model].filter(Boolean).join(' · '))));
     } },
     { label: '状态', render: (e) => bdg(e.disc ? 'warn' : e === topo.root || isOn(e.node) ? 'ok' : 'muted', e.disc ? '待纳管' : e === topo.root || isOn(e.node) ? '在线' : '离线') },
     { label: '回程 / 协议', render: (e) => row(6, bdg(e.bh.tone, e.bh.label), bdg('muted', pLbl(e.node))) },
     { label: 'IP / MAC', mono: true, render: (e) => h('div', null, h('div', null, e.node.ip || '--'), h('div', { class: 'hint' }, macOf(e.node) || '--')) },
     { label: '终端', mono: true, align: 'right', render: (e) => `${Math.max(e.clis.length, cliOf(e.node) ?? 0)} 台` },
-    { label: '操作', align: 'right', render: (e) => btn(e.disc ? '纳管' : '管理', 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload, e === topo.root)) },
+    { label: '操作', align: 'right', render: (e) => {
+      const isUpCtrl = localIsAgent && e !== topo.root && (isCtrl(e.node) || Boolean(ctrlIp && e.node?.ip && String(e.node.ip).trim() === String(ctrlIp).trim()));
+      const lbl = localIsAgent && (e.disc || isUpCtrl) ? '查看' : (e.disc ? '纳管' : '管理');
+      return btn(lbl, 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload, e === topo.root, localIsAgent, ctrlIp));
+    } },
   ], [topo.root, ...topo.kids], '暂无 Mesh 节点');
 }
 
@@ -464,14 +487,15 @@ export async function renderMeshTab(ctx) {
     const ctrlNode = nodes.find((n) => isLocalCtrl(n, d)) || null, managed = nodes.filter((n) => n !== ctrlNode);
     const onN = d.nodes_online ?? nodes.filter(isOn).length, totN = d.nodes_total ?? nodes.length;
     const aCfg = { u: d.ubus_user || 'root', hasP: !!d.has_ubus_pass };
+    const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
 
     if (disc.length) {
-      const adoptAllB = btn('一键全部纳管', 'btn-sm btn-primary', ro || isPrpl, () =>
+      const adoptAllB = !localIsAgent ? btn('一键全部纳管', 'btn-sm btn-primary', ro || isPrpl, () =>
         mPost(ctx, { action: 'adopt_all_discovered' }, (r) => {
           const rpc = r?.rpc_result || r || {}, okC = rpc.adopted ?? disc.length, fC = rpc.failed ?? 0;
           return fC > 0 ? `已纳管 ${okC} 台，${fC} 台失败（请点击节点单独配置凭据）` : `已一键纳管全部 ${okC} 台子节点`;
-        }, load, adoptAllB, '正在批量纳管…', ro || isPrpl));
-      host.appendChild(alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, isPrpl ? 'prplMesh 引擎请通过配对窗或节点详情查看入网状态。' : '点击右侧一键纳管并同步主路由 Wi-Fi；也可点击拓扑节点单独配置房间标签与凭据。'), !isPrpl ? adoptAllB : null)));
+        }, load, adoptAllB, '正在批量纳管…', ro || isPrpl)) : null;
+      host.appendChild(alrt('info', `发现 ${disc.length} 台在线子节点尚未纳管`, spr(10, h('span', null, localIsAgent ? '当前本机处于 Agent 模式，仅主路由可执行纳管操作。' : isPrpl ? 'prplMesh 引擎请通过配对窗或节点详情查看入网状态。' : '点击右侧一键纳管并同步主路由 Wi-Fi；也可点击拓扑节点单独配置房间标签与凭据。'), !isPrpl && !localIsAgent ? adoptAllB : null)));
     }
 
     const topo = buildTopo(ctx, ctrlNode, managed, disc, d, clients);
@@ -485,7 +509,7 @@ export async function renderMeshTab(ctx) {
       clearEl(topoSlot);
       topoSlot.appendChild(topoView === 'graph'
         ? svgTopo(ctx, topo, expCli, (k) => { expCli.has(k) ? expCli.delete(k) : expCli.add(k); paintTopo(); }, d, arch, aCfg, ro, load, cliErr, openPair)
-        : nodeTbl(ctx, topo, arch, aCfg, ro, load));
+        : nodeTbl(ctx, topo, arch, aCfg, ro, load, localIsAgent, d.controller_ip || ''));
     };
     paintTopo();
 
@@ -498,11 +522,13 @@ export async function renderMeshTab(ctx) {
       row(8, h('h3', null, 'Mesh 组网拓扑'), bdg(run ? 'ok' : d.enabled ? 'warn' : 'muted', h('span', { class: 'row', style: { gap: '6px' } }, dot(run ? 'ok' : d.enabled ? 'warn' : ''), run ? `${eng} · ${onN}/${totN} 在线` : d.enabled ? `${eng} · 待运行` : '未启用'))),
       row(8, h('div', { class: 'scenario-inline', role: 'tablist' }, ...tabs.map(([, b]) => b)), pairBtn)
     );
-    const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', ro, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', ro)) : null;
+    const syncDis = ro || localIsAgent;
+    const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', syncDis, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', syncDis)) : null;
+    if (syncB && localIsAgent) syncB.title = '当前本机处于子节点 (Agent) 模式，不可发起主路由 Wi-Fi 同步';
     host.appendChild(crd(topoHead, cls('stack', topoSlot,
       h('div', { class: 'spread', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
-        h('span', { class: 'hint' }, '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
-        row(8, syncB, !isPrpl ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
+        h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
+        row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
       )
     )));
 

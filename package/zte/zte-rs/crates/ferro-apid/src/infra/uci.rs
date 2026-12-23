@@ -75,18 +75,6 @@ impl UciSection {
     }
 }
 
-fn unquote_uci(raw: &str) -> String {
-    let s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\''))
-            || (s.starts_with('"') && s.ends_with('"')))
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
 fn split_uci_tokens(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
@@ -98,24 +86,49 @@ fn split_uci_tokens(line: &str) -> Vec<String> {
         if i >= bytes.len() || bytes[i] == b'#' {
             break;
         }
-        let quote = bytes[i];
-        if quote == b'\'' || quote == b'"' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                i += 1;
+        let mut tok = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'#' => break,
+                b'\'' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        let ch = line[i..].chars().next().unwrap();
+                        tok.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 1;
+                        }
+                        let ch = line[i..].chars().next().unwrap();
+                        tok.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 1;
+                    let ch = line[i..].chars().next().unwrap();
+                    tok.push(ch);
+                    i += ch.len_utf8();
+                }
+                _ => {
+                    let ch = line[i..].chars().next().unwrap();
+                    tok.push(ch);
+                    i += ch.len_utf8();
+                }
             }
-            out.push(line[start..i].to_string());
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\t' && bytes[i] != b'#' {
-                i += 1;
-            }
-            out.push(unquote_uci(&line[start..i]));
         }
+        out.push(tok);
     }
     out
 }
@@ -590,6 +603,33 @@ config wifi-iface
         assert_eq!(canonical_uci_ref(&secs, 1), "@wifi-iface[0]");
         assert_eq!(canonical_uci_ref(&secs, 2), "@wifi-iface[1]");
         assert_eq!(canonical_uci_ref(&secs, 3), "@wifi-iface[2]");
+    }
+
+    #[test]
+    fn readonly_parse_unescapes_adjacent_posix_single_quotes() {
+        let raw = "\
+config wifi-iface 'ap0'
+\toption ssid 'Hero'\\''s WiFi'
+\toption key \\''leading-quote'
+\toption empty_lead ''\\''only'
+\toption multi 'a'\\''b'\\''c'
+\toption hash 'keep#literal' # trailing comment
+";
+        let secs = parse_uci_str(raw);
+        assert_eq!(secs.len(), 1);
+        assert_eq!(secs[0].opt("ssid"), Some("Hero's WiFi"));
+        assert_eq!(secs[0].opt("key"), Some("'leading-quote"));
+        assert_eq!(secs[0].opt("empty_lead"), Some("'only"));
+        assert_eq!(secs[0].opt("multi"), Some("a'b'c"));
+        assert_eq!(secs[0].opt("hash"), Some("keep#literal"));
+        assert_eq!(
+            parse_uci_str(&format!(
+                "config demo 'd'\n\toption k {}\n",
+                format_uci_value("'Hero's")
+            ))[0]
+                .opt("k"),
+            Some("'Hero's")
+        );
     }
 
     #[test]

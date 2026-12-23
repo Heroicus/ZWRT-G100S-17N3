@@ -10,6 +10,7 @@ use std::str::FromStr;
 use zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6;
 use zte_sys::uapi_npu::{ZTE_NPU_SQM_MAX_MPOL_BATCH, ZTE_NPU_SQM_RULE_APPS_MAX};
 
+use crate::oaf::ZoafDb;
 use crate::parse::{
     crc32_ieee, format_dscp, format_mac_str, format_port_spec, parse_hhmm_minutes, parse_mac_str,
     parse_weekdays_mask, time_window_is_active, truncate_utf8, valid_ifname, valid_ip_or_cidr,
@@ -17,6 +18,281 @@ use crate::parse::{
     AF_INET_U8,
 };
 use crate::uci::{UciDoc, UciSec};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedAppRule {
+    pub sec_id: String,
+    pub app_id: u16,
+    pub name: String,
+    pub action: String, // "block" | "prioritize" | "rate_limit" | "ignore" | "observe"
+    pub queue: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedPortRule {
+    pub proto: u8, // 6=tcp, 17=udp, 0=both
+    pub sp_lo: u16,
+    pub sp_hi: u16,
+    pub dp_lo: u16,
+    pub dp_hi: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppRuleOafOverrides {
+    pub kcmd_overrides: String,
+    pub dns_overrides: Vec<(String, &'static str)>,
+    pub blocked_ports: Vec<BlockedPortRule>,
+    pub has_block: bool,
+    pub rule_count: usize,
+}
+
+fn parse_app_rule_queue(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if t.len() == 2 && (t.starts_with('Q') || t.starts_with('q')) {
+        let d = t.as_bytes()[1];
+        if (b'0'..=b'7').contains(&d) {
+            return Some(d - b'0');
+        }
+    }
+    t.parse::<u8>().ok().filter(|&q| q <= 7)
+}
+
+fn queue_to_oaf_target_and_stem(q: u8) -> (&'static str, &'static str) {
+    match q {
+        0 => ("q0", "zte_q0"),
+        1 => ("q1", "zte_q1"),
+        2 => ("q2", "zte_q2"),
+        3 => ("q3", "zte_q3"),
+        4 => ("q4", "zte_q4"),
+        5 => ("q5", "zte_q5"),
+        6 => ("bulk", "zte_bulk"),
+        _ => ("bt", "zte_bt"),
+    }
+}
+
+fn sanitize_oaf_domain(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if clean.len() < 3 || clean.contains('*') || clean.contains('/') || clean.contains(' ') {
+        return None;
+    }
+    if clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && clean.contains('.')
+        && !clean.starts_with('-')
+        && !clean.ends_with('.')
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+pub fn collect_uci_app_rules(doc: &UciDoc) -> Vec<ParsedAppRule> {
+    let mut out = Vec::new();
+    for s in &doc.secs {
+        if out.len() >= 128 {
+            break;
+        }
+        if s.stype != "app_rule" || !s.get_bool("enabled", true) {
+            continue;
+        }
+        let raw_aid = s.get("app_id", "").trim();
+        let stripped = raw_aid
+            .strip_prefix("oaf:")
+            .or_else(|| raw_aid.strip_prefix("app:"))
+            .unwrap_or(raw_aid);
+        let Ok(aid) = stripped.parse::<u16>() else {
+            continue;
+        };
+        if aid == 0 {
+            continue;
+        }
+        let act = match s.get("action", "observe").trim().to_ascii_lowercase().as_str() {
+            "block" | "drop" => "block",
+            "prioritize" | "priority" => "prioritize",
+            "rate_limit" | "limit" => "rate_limit",
+            "ignore" => "ignore",
+            "observe" => "observe",
+            _ => continue,
+        };
+        let queue = parse_app_rule_queue(s.get("queue", ""));
+        out.push(ParsedAppRule {
+            sec_id: truncate_utf8(&s.name, 39),
+            app_id: aid,
+            name: truncate_utf8(s.get("name", ""), 47),
+            action: act.to_string(),
+            queue,
+        });
+    }
+    out
+}
+
+/// Compile `config app_rule` overrides (`block`, `prioritize`/`rate_limit` queue overrides, `ignore`)
+/// against `oaf.db` into kernel OAF `@1:` override commands, dnsmasq nftset targets, and
+/// L4 port rules for `mac_guard` (`ct mark set 0x5351fffe`).
+pub fn build_app_rule_oaf_overrides(doc: &UciDoc, db: Option<&ZoafDb>) -> AppRuleOafOverrides {
+    let rules = collect_uci_app_rules(doc);
+    let mut ov = AppRuleOafOverrides::default();
+    if rules.is_empty() {
+        return ov;
+    }
+    ov.has_block = rules.iter().any(|r| r.action == "block");
+    let Some(db) = db else {
+        return ov;
+    };
+
+    for r in &rules {
+        if r.action == "ignore" || r.action == "observe" {
+            continue;
+        }
+        let cat_id = db
+            .apps()
+            .iter()
+            .find(|a| a.app_id == r.app_id)
+            .map(|a| a.cat_id)
+            .unwrap_or(0);
+        if r.action == "block" {
+            for dom in db.domains() {
+                if dom.app_id == r.app_id {
+                    if let Some(clean) = sanitize_oaf_domain(db.str_at(dom.pattern)) {
+                        ov.dns_overrides.push((clean, "zte_app_block"));
+                        ov.rule_count += 1;
+                    }
+                }
+            }
+            for sig in db.sigs() {
+                if sig.app_id != r.app_id {
+                    continue;
+                }
+                let host_raw = db.str_at(sig.host);
+                if !host_raw.is_empty() {
+                    if let Some(clean) = sanitize_oaf_domain(host_raw) {
+                        ov.dns_overrides.push((clean, "zte_app_block"));
+                        ov.rule_count += 1;
+                    }
+                }
+                let is_pure_l4 = host_raw.is_empty()
+                    && db.str_at(sig.dict).is_empty()
+                    && db.str_at(sig.req).is_empty()
+                    && sig.pred_count == 0;
+                let has_sp = sig.sp_lo >= 1 && sig.sp_hi >= sig.sp_lo;
+                if is_pure_l4
+                    && sig.dp_lo >= 1
+                    && sig.dp_hi >= sig.dp_lo
+                    && (has_sp || (sig.dp_hi - sig.dp_lo) < 10_000)
+                    && ov.blocked_ports.len() < 64
+                {
+                    let bp = BlockedPortRule {
+                        proto: sig.proto,
+                        sp_lo: if has_sp { sig.sp_lo } else { 0 },
+                        sp_hi: if has_sp { sig.sp_hi } else { 0 },
+                        dp_lo: sig.dp_lo,
+                        dp_hi: sig.dp_hi,
+                    };
+                    if !ov.blocked_ports.contains(&bp) {
+                        ov.blocked_ports.push(bp);
+                        ov.rule_count += 1;
+                    }
+                }
+            }
+        } else if let Some(q) = r.queue {
+            let (tgt, stem) = queue_to_oaf_target_and_stem(q);
+            for dom in db.domains() {
+                if dom.app_id == r.app_id {
+                    if let Some(clean) = sanitize_oaf_domain(db.str_at(dom.pattern)) {
+                        let _ = writeln!(
+                            ov.kcmd_overrides,
+                            "domain add {clean} {tgt} @1:{cat_id}:{}",
+                            r.app_id
+                        );
+                        ov.dns_overrides.push((clean, stem));
+                        ov.rule_count += 1;
+                    }
+                }
+            }
+            for sig in db.sigs() {
+                if sig.app_id != r.app_id {
+                    continue;
+                }
+                let host_raw = db.str_at(sig.host);
+                let dict_raw = db.str_at(sig.dict);
+                let req_raw = db.str_at(sig.req);
+                let name_raw = db.str_at(sig.name);
+                let pstr = match sig.proto {
+                    6 => "tcp",
+                    17 => "udp",
+                    _ => "any",
+                };
+                let sp_s = if sig.sp_hi == 0 {
+                    "0".to_string()
+                } else if sig.sp_lo == sig.sp_hi {
+                    sig.sp_lo.to_string()
+                } else {
+                    format!("{}-{}", sig.sp_lo, sig.sp_hi)
+                };
+                let dp_s = if sig.dp_hi == 0 {
+                    "0".to_string()
+                } else if sig.dp_lo == sig.dp_hi {
+                    sig.dp_lo.to_string()
+                } else {
+                    format!("{}-{}", sig.dp_lo, sig.dp_hi)
+                };
+                let sname = if name_raw.is_empty() { "ov" } else { name_raw };
+                let d_tok = if dict_raw.is_empty() { "-" } else { dict_raw };
+                let r_tok = if req_raw.is_empty() { "-" } else { req_raw };
+                let h_tok = if host_raw.is_empty() { "-" } else { host_raw };
+                let _ = writeln!(
+                    ov.kcmd_overrides,
+                    "sig add {sname} {pstr} {sp_s} {dp_s} {d_tok} {tgt} {r_tok} {h_tok} @1:{cat_id}:{}",
+                    r.app_id
+                );
+                if let Some(clean) = sanitize_oaf_domain(host_raw) {
+                    ov.dns_overrides.push((clean, stem));
+                }
+                ov.rule_count += 1;
+            }
+        }
+    }
+    ov
+}
+
+/// Inject `@1:` custom overrides right before `oaf commit\n` and replace matching dnsmasq nftset lines.
+pub fn apply_oaf_app_rule_overrides(
+    oaf_cmd: &mut String,
+    dns_buf: &mut String,
+    ov: &AppRuleOafOverrides,
+) {
+    if !ov.kcmd_overrides.is_empty() {
+        if let Some(pos) = oaf_cmd.rfind("oaf commit\n") {
+            oaf_cmd.insert_str(pos, &ov.kcmd_overrides);
+        } else {
+            oaf_cmd.push_str(&ov.kcmd_overrides);
+        }
+    }
+    if ov.dns_overrides.is_empty() {
+        return;
+    }
+    let mut lines: Vec<String> = dns_buf.lines().map(|l| l.to_string()).collect();
+    for (dom, stem) in &ov.dns_overrides {
+        let prefix = format!("nftset=/{dom}/");
+        let new_line = format!("nftset=/{dom}/4#inet#zte_sqm#{stem}4,6#inet#zte_sqm#{stem}6");
+        if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+            *slot = new_line;
+        } else {
+            lines.push(new_line);
+        }
+    }
+    dns_buf.clear();
+    for l in lines {
+        dns_buf.push_str(&l);
+        dns_buf.push('\n');
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ParsedMacPol {
@@ -308,6 +584,11 @@ fn collect_uci_mac_policies_inner(
 }
 
 pub fn collect_uci_app_limits(doc: &UciDoc) -> Vec<ParsedAppLimit> {
+    let ignored_apps: Vec<u16> = collect_uci_app_rules(doc)
+        .into_iter()
+        .filter(|r| r.action == "ignore")
+        .map(|r| r.app_id)
+        .collect();
     let mut out = Vec::new();
     for s in &doc.secs {
         if out.len() >= 128 {
@@ -317,6 +598,9 @@ pub fn collect_uci_app_limits(doc: &UciDoc) -> Vec<ParsedAppLimit> {
             continue;
         }
         let aid = s.get_u32("app_id", 0);
+        if aid > 0 && aid <= 65535 && ignored_apps.contains(&(aid as u16)) {
+            continue;
+        }
         let cid = s.get_u32("cat_id", 0);
         let up_k = s.get_u32("up_kbps", 0);
         let dn_k = s.get_u32("down_kbps", 0);
@@ -709,6 +993,21 @@ pub fn build_nft_table(
     neigh6: &[ArpEntry],
     stderr_cb: &mut dyn FnMut(&str),
 ) -> String {
+    build_nft_table_with_app_blocks(doc, wan_sec, is_smart, eff, arps, leases, neigh6, &[], stderr_cb)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_nft_table_with_app_blocks(
+    doc: Option<&UciDoc>,
+    wan_sec: Option<&UciSec>,
+    is_smart: bool,
+    eff: &[EffMacPol],
+    arps: &[ArpEntry],
+    leases: &[LeaseEntry],
+    neigh6: &[ArpEntry],
+    blocked_app_ports: &[BlockedPortRule],
+    stderr_cb: &mut dyn FnMut(&str),
+) -> String {
     const STEMS: [&str; 9] = [
         "zte_q0", "zte_q1", "zte_q2", "zte_q3", "zte_q4", "zte_q5", "zte_game", "zte_bulk",
         "zte_bt",
@@ -717,6 +1016,10 @@ pub fn build_nft_table(
         0x5351_18c0, 0x5351_18c1, 0x5351_18c2, 0x5351_18c3, 0x5351_18c4, 0x5351_18c5,
         0x5351_1ac1, 0x5351_1cc6, 0x5351_18e7,
     ];
+    let has_app_block = !blocked_app_ports.is_empty()
+        || doc
+            .map(|d| collect_uci_app_rules(d).iter().any(|r| r.action == "block"))
+            .unwrap_or(false);
 
     let mut nb = String::with_capacity(4096);
     nb.push_str("table inet zte_sqm\ndelete table inet zte_sqm\n");
@@ -728,6 +1031,12 @@ pub fn build_nft_table(
          \tset zte_block_ip4 { type ipv4_addr; }\n\
          \tset zte_block_ip6 { type ipv6_addr; }\n",
     );
+    if has_app_block {
+        nb.push_str(
+            "\tset zte_app_block4 { type ipv4_addr; flags interval,timeout; timeout 2h; }\n\
+             \tset zte_app_block6 { type ipv6_addr; flags interval,timeout; timeout 2h; }\n",
+        );
+    }
     if is_smart {
         nb.push_str("\tset zte_mac_vip { type ether_addr; }\n");
         for stem in &STEMS {
@@ -741,8 +1050,48 @@ pub fn build_nft_table(
 
     nb.push_str(
         "\tchain mac_guard {\n\
-         \t\ttype filter hook forward priority filter - 10; policy accept;\n\
-         \t\tct mark 0x5351fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
+         \t\ttype filter hook forward priority filter - 10; policy accept;\n",
+    );
+    if has_app_block {
+        nb.push_str(
+            "\t\tip daddr @zte_app_block4 counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
+             \t\tip6 daddr @zte_app_block6 counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n",
+        );
+        for bp in blocked_app_ports {
+            let protos: &[&str] = match bp.proto {
+                6 => &["tcp"],
+                17 => &["udp"],
+                _ => &["tcp", "udp"],
+            };
+            let dp_s = if bp.dp_lo == bp.dp_hi {
+                format!("{}", bp.dp_lo)
+            } else {
+                format!("{}-{}", bp.dp_lo, bp.dp_hi)
+            };
+            let sp_clause = if bp.sp_lo >= 1 && bp.sp_hi >= bp.sp_lo {
+                if bp.sp_lo == bp.sp_hi {
+                    format!(" sport {}", bp.sp_lo)
+                } else {
+                    format!(" sport {}-{}", bp.sp_lo, bp.sp_hi)
+                }
+            } else {
+                String::new()
+            };
+            for &p in protos {
+                let sp_full = if sp_clause.is_empty() {
+                    String::new()
+                } else {
+                    format!("{sp_clause} {p}")
+                };
+                let _ = writeln!(
+                    nb,
+                    "\t\tiifname \"br-lan\" oifname != \"br-lan\" {p}{sp_full} dport {dp_s} counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\""
+                );
+            }
+        }
+    }
+    nb.push_str(
+        "\t\tct mark 0x5351fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
          \t\tct mark 0x5351fffe counter drop comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
          \t\tether saddr @zte_mac_block counter drop comment \"SQM_RULE:MAC_Time_Block\"\n\
          \t\tip saddr @zte_block_ip4 counter drop comment \"SQM_RULE:MAC_Time_Block\"\n\
@@ -1564,6 +1913,63 @@ pub fn audit_sqm_nft_ct_mark_isolation(nft_text: &str) -> Result<SqmCtMarkAudit,
 #[cfg(test)]
 mod pass3_policy_tests {
     use super::*;
+
+    #[test]
+    fn app_rule_block_queue_override_and_ignore_compile_cleanly() {
+        use crate::oaf::ZoafDb;
+        let mut db = ZoafDb::new();
+        db.upsert_app(5002, 1, false, "Game");
+        db.upsert_app(5018, 4, false, "Video");
+        db.add_domain("game.example.cn", 4, 1, 5002, false);
+        db.add_domain("video.example.cn", 5, 4, 5018, false);
+        db.add_sig("v5018", 17, 0, 0, 1935, 1936, "", "", "", 5, 4, 5018, false);
+
+        let doc = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             config app_rule 'r_blk'\n\toption enabled '1'\n\toption app_id '5018'\n\toption action 'block'\n\
+             config app_rule 'r_prio'\n\toption enabled '1'\n\toption app_id '5002'\n\toption action 'prioritize'\n\toption queue 'Q1'\n\
+             config app_limit 'al_all_a5018'\n\toption enabled '1'\n\toption app_id '5018'\n\toption up_kbps '500'\n\
+             config app_rule 'r_ign'\n\toption enabled '1'\n\toption app_id '5018'\n\toption action 'ignore'\n",
+        );
+        // ignore suppresses matching app_limit
+        assert!(collect_uci_app_limits(&doc).is_empty());
+
+        let doc_blk = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             config app_rule 'r_blk'\n\toption enabled '1'\n\toption app_id '5018'\n\toption action 'block'\n\
+             config app_rule 'r_prio'\n\toption enabled '1'\n\toption app_id '5002'\n\toption action 'prioritize'\n\toption queue 'Q1'\n",
+        );
+        let ov = build_app_rule_oaf_overrides(&doc_blk, Some(&db));
+        assert!(ov.has_block);
+        assert!(ov.kcmd_overrides.contains("domain add game.example.cn q1 @1:1:5002"));
+        assert!(ov.dns_overrides.iter().any(|(d, s)| d == "video.example.cn" && *s == "zte_app_block"));
+        assert_eq!(ov.blocked_ports.len(), 1);
+
+        let mut oaf_cmd = "oaf begin\noaf commit\n".to_string();
+        let mut dns_buf = "nftset=/game.example.cn/4#inet#zte_sqm#zte_q44,6#inet#zte_sqm#zte_q46\n".to_string();
+        apply_oaf_app_rule_overrides(&mut oaf_cmd, &mut dns_buf, &ov);
+        assert!(oaf_cmd.starts_with("oaf begin\ndomain add game.example.cn q1 @1:1:5002\noaf commit\n"));
+        assert!(dns_buf.contains("nftset=/game.example.cn/4#inet#zte_sqm#zte_q14,6#inet#zte_sqm#zte_q16"));
+        assert!(dns_buf.contains("nftset=/video.example.cn/4#inet#zte_sqm#zte_app_block4,6#inet#zte_sqm#zte_app_block6"));
+
+        let nft = build_nft_table_with_app_blocks(
+            Some(&doc_blk),
+            doc_blk.find_named(Some("wan"), Some("wan")),
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &ov.blocked_ports,
+            &mut |_| {},
+        );
+        assert!(nft.contains("set zte_app_block4"));
+        assert!(nft.contains("ip daddr @zte_app_block4 counter ct mark set 0x5351fffe"));
+        assert!(nft.contains(
+            "iifname \"br-lan\" oifname != \"br-lan\" udp dport 1935-1936 counter ct mark set 0x5351fffe"
+        ));
+        assert!(audit_sqm_nft_ct_mark_isolation(&nft).is_ok());
+    }
 
     #[test]
     fn balanced_profile_resolves_zero_strict_mask() {

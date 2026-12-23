@@ -289,25 +289,44 @@ pub fn parse_weekdays_mask(s: &str) -> u8 {
         return 0x41;
     }
 
+    let day_bit = |tok: &str| -> Option<u8> {
+        if tok.eq_ignore_ascii_case("sun") || tok == "0" || tok == "7" {
+            Some(0)
+        } else if tok.eq_ignore_ascii_case("mon") || tok == "1" {
+            Some(1)
+        } else if tok.eq_ignore_ascii_case("tue") || tok == "2" {
+            Some(2)
+        } else if tok.eq_ignore_ascii_case("wed") || tok == "3" {
+            Some(3)
+        } else if tok.eq_ignore_ascii_case("thu") || tok == "4" {
+            Some(4)
+        } else if tok.eq_ignore_ascii_case("fri") || tok == "5" {
+            Some(5)
+        } else if tok.eq_ignore_ascii_case("sat") || tok == "6" {
+            Some(6)
+        } else {
+            None
+        }
+    };
+
     let mut mask = 0u8;
     for tok in s.split(|c: char| matches!(c, ' ' | ',' | ';' | '\t')) {
         if tok.is_empty() {
             continue;
         }
-        if tok.eq_ignore_ascii_case("sun") || tok == "0" || tok == "7" {
-            mask |= 1 << 0;
-        } else if tok.eq_ignore_ascii_case("mon") || tok == "1" {
-            mask |= 1 << 1;
-        } else if tok.eq_ignore_ascii_case("tue") || tok == "2" {
-            mask |= 1 << 2;
-        } else if tok.eq_ignore_ascii_case("wed") || tok == "3" {
-            mask |= 1 << 3;
-        } else if tok.eq_ignore_ascii_case("thu") || tok == "4" {
-            mask |= 1 << 4;
-        } else if tok.eq_ignore_ascii_case("fri") || tok == "5" {
-            mask |= 1 << 5;
-        } else if tok.eq_ignore_ascii_case("sat") || tok == "6" {
-            mask |= 1 << 6;
+        if let Some(d) = day_bit(tok) {
+            mask |= 1 << d;
+        } else if let Some((a, b)) = tok.split_once('-') {
+            if let (Some(start), Some(end)) = (day_bit(a.trim()), day_bit(b.trim())) {
+                let mut d = start;
+                loop {
+                    mask |= 1 << d;
+                    if d == end {
+                        break;
+                    }
+                    d = (d + 1) % 7;
+                }
+            }
         } else if let Some(hex) = tok.strip_prefix("0x") {
             if let Ok(v) = u32::from_str_radix(hex, 16) {
                 mask |= (v as u8) & 0x7f;

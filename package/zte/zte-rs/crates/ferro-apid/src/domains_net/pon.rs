@@ -37,10 +37,35 @@ fn is_plausible_json_container(s: &str) -> bool {
 }
 
 pub fn has_pon_hardware_node(sysroot: Option<&Path>) -> bool {
-    let dt_pon_1 = resolve_in_sysroot(sysroot, "/proc/device-tree/soc/pon@17000000");
-    let dt_pon_2 = resolve_in_sysroot(sysroot, "/proc/device-tree/soc/pon");
+    let dev_node = resolve_in_sysroot(sysroot, "/dev/zte-pon");
     let net_pon = resolve_in_sysroot(sysroot, "/sys/class/net/pon");
-    dt_pon_1.exists() || dt_pon_2.exists() || net_pon.exists()
+    let dbg_pon = resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133_pon");
+    if dev_node.exists() || net_pon.exists() || dbg_pon.exists() {
+        return true;
+    }
+    if PON_DT_CANDIDATE_DIRS
+        .iter()
+        .any(|p| resolve_in_sysroot(sysroot, p).exists())
+    {
+        return true;
+    }
+    let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
+    if uci.is_empty() {
+        uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_pon"));
+    }
+    if let Some(dev) = uci
+        .iter()
+        .find(|s| s.name == "main")
+        .or_else(|| uci.first())
+        .and_then(|s| s.opt("device"))
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && is_valid_netdev_name(d))
+    {
+        if resolve_in_sysroot(sysroot, &format!("/sys/class/net/{dev}")).exists() {
+            return true;
+        }
+    }
+    false
 }
 
 const PON_DT_CANDIDATE_DIRS: &[&str] = &[
@@ -72,7 +97,10 @@ fn detect_pon_capabilities(
             .is_some_and(|d| d.join("zte,symmetric-10g-bosa").exists());
     if !sym10g {
         if let Ok(calib) =
-            fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte-pon-calib.state"))
+            fs::read_to_string(resolve_in_sysroot(sysroot, "/var/run/zte-pon-calib.state"))
+                .or_else(|_| {
+                    fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte-pon-calib.state"))
+                })
         {
             for line in calib.lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -260,7 +288,7 @@ pub fn handle_wan_pon_get(
     let macaddr = resolve_pon_staged_or_uci(
         &persisted,
         "macaddr",
-        sec.and_then(|s| s.opt("macaddr")),
+        sec.and_then(|s| s.opt("macaddr").or_else(|| s.opt("pon_mac"))),
         "",
     );
     let operator_id = resolve_pon_staged_or_uci(
@@ -436,12 +464,16 @@ pub fn handle_wan_pon_get(
         .unwrap_or_else(|| o_state.clone());
 
     let has_direct = live_pon.as_ref().and_then(|p| p.rx_dbm).is_some() || runtime_json.is_some();
-    let is_o5 = o_state == "O5";
+    let is_ready = o_state == "O5"
+        || o_state.eq_ignore_ascii_case("EPON_LINK_UP")
+        || o_state.eq_ignore_ascii_case("LINK_UP")
+        || o_state.eq_ignore_ascii_case("REGISTERED")
+        || o_state.eq_ignore_ascii_case("AUTHENTICATED");
 
     let receipt = Receipt5D {
         config_saved: !uci.is_empty() || !persisted.is_empty(),
         runtime_applied: pon_hw && has_direct,
-        hw_programmed: if pon_hw && is_o5 {
+        hw_programmed: if pon_hw && is_ready {
             HwProgrammed::True
         } else if pon_hw {
             HwProgrammed::Unknown
@@ -454,7 +486,7 @@ pub fn handle_wan_pon_get(
             EvidenceLevel::Unknown
         },
         rollback_ready: true,
-        stage: if is_o5 && has_direct {
+        stage: if is_ready && has_direct {
             ExecutionStage::Proven
         } else {
             ExecutionStage::Observed
@@ -537,6 +569,7 @@ pub fn handle_wan_pon_get(
     // Non-secret factory identity (zero regid/loid_passwd leakage)
     w.key_obj("factory");
     if let Some(ref fac) = factory_cache {
+        let fac_pon_mac = zte_pon_core::types::pon_label_text(&fac.mac);
         w.kv_bool("valid", fac.valid);
         w.kv_str("sn", &fac.sn);
         w.kv_str("model", &fac.model);
@@ -544,7 +577,14 @@ pub fn handle_wan_pon_get(
         w.kv_str("vendor_id", &fac.vendor_id);
         w.kv_str("vssn", &fac.vssn);
         w.kv_str("mac", &fac.mac);
-        w.kv_str("pon_mac", &fac.mac);
+        w.kv_str(
+            "pon_mac",
+            if fac_pon_mac.is_empty() {
+                &fac.mac
+            } else {
+                &fac_pon_mac
+            },
+        );
         w.kv_str("param_part", &fac.param_part);
     } else {
         let fallback_sn = live_pon
@@ -634,10 +674,77 @@ pub fn handle_wan_pon_get(
         None => w.kv_null("bias_ma"),
     }
     w.end_obj();
+    let l2br = crate::live_hw::read_l2br_debugfs_state(sysroot);
+    w.key_obj("l2br");
+    w.kv_bool("present", l2br.present);
+    w.kv_bool("ppu_armed", l2br.ppu_armed);
+    w.kv_bool("d13u_armed", l2br.d13u_armed);
+    match l2br.epon_untagged_param {
+        Some(v) => w.kv_bool("epon_untagged", v),
+        None => w.kv_null("epon_untagged"),
+    }
+    match l2br.gpon_untagged_param {
+        Some(v) => w.kv_bool("gpon_untagged", v),
+        None => w.kv_null("gpon_untagged"),
+    }
+    w.key_arr("pon_omci_unmapped");
+    for dev in &l2br.reject_pon_omci_unmapped {
+        w.val_str(dev);
+    }
+    w.end_arr();
+    w.end_obj();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+fn rollback_pon_cfg(
+    pon_uci_path: &Path,
+    orig_raw: Option<&str>,
+    existed: bool,
+    pkg: &str,
+    tsv_path: &Path,
+    run_revert: bool,
+) {
+    match orig_raw {
+        Some(raw) => {
+            let _ = crate::wan_mode::write_atomic_preserve_mode(pon_uci_path, raw);
+        }
+        None if !existed => {
+            let _ = fs::remove_file(pon_uci_path);
+        }
+        None => {}
+    }
+    if run_revert {
+        let _ = run_uci_quiet(&["revert", pkg]);
+    }
+    let _ = fs::remove_file(tsv_path);
+}
+
+fn pon_clear_option_keys(clear_reg_id: bool, clear_mac: bool) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    if clear_reg_id {
+        keys.extend_from_slice(&["registration_id", "reg_id", "regid"]);
+    }
+    if clear_mac {
+        keys.extend_from_slice(&["macaddr", "pon_mac"]);
+    }
+    keys
+}
+
+fn is_valid_registration_id(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return !hex.is_empty()
+            && hex.len() <= 72
+            && hex.len() % 2 == 0
+            && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    t.len() <= 36 || (t.len() == 72 && t.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn zte_pon_mgr_bin() -> &'static str {
@@ -702,7 +809,25 @@ fn handle_wan_pon_action(
             } else {
                 "zte_pon"
             };
-            let existing = parse_uci_file(Path::new(&format!("/etc/config/{pkg}")));
+            let pon_uci_path_str = format!("/etc/config/{pkg}");
+            let pon_uci_path = Path::new(&pon_uci_path_str);
+            let pon_existed = pon_uci_path.exists();
+            let orig_pon_raw = if pon_existed {
+                match fs::read_to_string(pon_uci_path) {
+                    Ok(raw) => Some(raw),
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            500,
+                            "UCI_READ_ERROR",
+                            &format!("failed reading {}: {e}", pon_uci_path.display()),
+                            request_id,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let existing = parse_uci_file(pon_uci_path);
             let sec = existing
                 .iter()
                 .find(|s| s.name == "main")
@@ -710,8 +835,11 @@ fn handle_wan_pon_action(
                 .filter(|s| !s.name.starts_with('@') && is_valid_uci_section(&s.name))
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "main".to_string());
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.macaddr")]);
+            for key in pon_clear_option_keys(false, true) {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+            }
             if let Err(e) = run_uci(&["commit", pkg]) {
+                rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
                 return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
             }
             if Path::new("/etc/init.d/zte-pon-mac").exists() {
@@ -722,6 +850,7 @@ fn handle_wan_pon_action(
                 );
             }
             if let Err(e) = apply_live_pon_mgr() {
+                rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
                 return HttpResponse::error_json(500, "PON_APPLY_ERROR", &e, request_id);
             }
             crate::live_hw::invalidate_live_caches_for_pkg("pon");
@@ -937,6 +1066,47 @@ pub fn handle_wan_pon_set(
                 400,
                 "VALIDATION_ERROR",
                 "mode must be xgpon|gpon|xgspon|epon|10gepon_asym|10gepon_sym (auto is not valid)",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref sn) = sn_opt {
+        let t = sn.trim();
+        if !t.is_empty() && !zte_sys::pon::valid_sn(t) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "serial_number must be 12 chars (4 alnum + 8 hex) or 16 hex chars",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref loid) = loid_opt {
+        if loid.trim().len() > 24 {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "loid exceeds 24 bytes",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref lpw) = loid_pass_opt {
+        if lpw.len() > 12 {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "loid_password exceeds 12 bytes",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref reg_id) = reg_id_opt {
+        if !is_valid_registration_id(reg_id) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "registration_id must be <=36 bytes, 72 hex chars, or 0x-prefixed even hex (<=74 chars)",
                 request_id,
             );
         }
@@ -1302,7 +1472,25 @@ pub fn handle_wan_pon_set(
         } else {
             "zte_pon"
         };
-        let existing = parse_uci_file(Path::new(&format!("/etc/config/{pkg}")));
+        let pon_uci_path_str = format!("/etc/config/{pkg}");
+        let pon_uci_path = Path::new(&pon_uci_path_str);
+        let pon_existed = pon_uci_path.exists();
+        let orig_pon_raw = if pon_existed {
+            match fs::read_to_string(pon_uci_path) {
+                Ok(raw) => Some(raw),
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_READ_ERROR",
+                        &format!("failed reading {}: {e}", pon_uci_path.display()),
+                        request_id,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let existing = parse_uci_file(pon_uci_path);
         let sec = existing
             .iter()
             .find(|s| s.name == "main")
@@ -1333,6 +1521,7 @@ pub fn handle_wan_pon_set(
             let t = v.trim();
             if !t.is_empty() {
                 if let Err(e) = run_uci_set_kv(&format!("{pkg}.{sec}.mode"), t) {
+                    rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
                 }
             }
@@ -1348,14 +1537,24 @@ pub fn handle_wan_pon_set(
         }
         uci_set_or_del("serial_number", &sn_opt);
         if clear_reg_id {
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.registration_id")]);
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.reg_id")]);
+            for key in pon_clear_option_keys(true, false) {
+                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+            }
         } else if let Some(ref v) = reg_id_opt {
             if !v.is_empty() {
                 let _ = run_uci_set_kv(&format!("{pkg}.{sec}.registration_id"), v);
             }
         }
-        uci_set_or_del("macaddr", &mac_opt);
+        if let Some(ref v) = mac_opt {
+            let t = v.trim();
+            if t.is_empty() {
+                for key in pon_clear_option_keys(false, true) {
+                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+                }
+            } else {
+                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.macaddr"), t);
+            }
+        }
         uci_set_or_del("operator_id", &norm_operator_id);
         if let Some(ref v) = norm_oam_operator {
             if v.is_empty() {
@@ -1414,6 +1613,7 @@ pub fn handle_wan_pon_set(
         uci_set_or_del("epon_auth_mode", &norm_epon_auth);
 
         if let Err(e) = run_uci(&["commit", pkg]) {
+            rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
         if mac_opt.is_some() && Path::new("/etc/init.d/zte-pon-mac").exists() {
@@ -1424,6 +1624,7 @@ pub fn handle_wan_pon_set(
             );
         }
         if let Err(e) = apply_live_pon_mgr() {
+            rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
             return HttpResponse::error_json(500, "PON_APPLY_ERROR", &e, request_id);
         }
         crate::live_hw::invalidate_live_caches_for_pkg("pon");
@@ -1511,7 +1712,7 @@ mod tests {
         // 2. Save all 23+ fields with secrets & decoupled operator_id vs oam_operator
         let save_all = handle_wan_pon_set(
             &make_req(
-                r#"{"enabled":true,"mode":"10gepon_asym","loid":"LOID9988","loid_password":"TopSecretLoidPw!",
+                r#"{"enabled":true,"mode":"10gepon_asym","loid":"LOID9988","loid_password":"TopSecPw12!",
                     "serial_number":"ZTEG87654321","registration_id":"00112233445566778899AABBCCDD",
                     "macaddr":"AA:BB:CC:DD:EE:11","operator_id":"CMCC","oam_operator":"ctc",
                     "vendor_id":"ZTEG","equipment_id":"G100S-PRO","hardware_version":"V2.0",
@@ -1529,7 +1730,7 @@ mod tests {
 
         // Zero plaintext secret written to staging TSV
         let tsv = fs::read_to_string(tx.join("pon_state.tsv")).unwrap();
-        assert!(!tsv.contains("TopSecretLoidPw!"));
+        assert!(!tsv.contains("TopSecPw12!"));
         assert!(!tsv.contains("00112233445566778899AABBCCDD"));
         assert!(!tsv.contains("00112233445566778899aabbccddeeff"));
 
@@ -1552,9 +1753,10 @@ mod tests {
             get_all.contains(r#""supported_modes":["xgpon","gpon","10gepon_asym"]"#),
             "{get_all}"
         );
-        assert!(get_all.contains(r#""pon_mac":"10:22:33:44:55:66""#), "{get_all}");
+        assert!(get_all.contains(r#""mac":"10:22:33:44:55:66""#), "{get_all}");
+        assert!(get_all.contains(r#""pon_mac":"10:22:33:44:55:6e""#), "{get_all}");
         // Neither user secrets nor factory secrets may EVER appear in GET!
-        assert!(!get_all.contains("TopSecretLoidPw!"));
+        assert!(!get_all.contains("TopSecPw12!"));
         assert!(!get_all.contains("00112233445566778899AABBCCDD"));
         assert!(!get_all.contains("00112233445566778899aabbccddeeff"));
         assert!(!get_all.contains("FACTORY_SECRET_REGID_999"));
@@ -1598,6 +1800,134 @@ mod tests {
             assert!(resp_body(&r).contains(r#""ok":true"#));
         }
         assert!(resp_body(&handle_wan_pon_get(Some(&sys), &tx, &board)).contains(r#""macaddr":"""#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pon_hw_nodes_calib_fallback_validation_rollback_l2br_and_epon_ready() {
+        let dir = temp_dir("pon_fixes");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Dead /proc/device-tree/soc/pon@17000000 is ignored; real nodes are detected
+        fs::create_dir_all(sys.join("proc/device-tree/soc/pon@17000000")).unwrap();
+        assert!(!has_pon_hardware_node(Some(&sys)));
+        for node in [
+            "dev/zte-pon",
+            "sys/class/net/pon",
+            "sys/kernel/debug/zx279133_pon",
+            "proc/device-tree/soc/nppt@19000000/pon",
+        ] {
+            let sub = temp_dir("pon_node");
+            let p = sub.join(node);
+            fs::create_dir_all(&p).unwrap();
+            assert!(has_pon_hardware_node(Some(&sub)), "expected true for {node}");
+            let _ = fs::remove_dir_all(&sub);
+        }
+        // Configured device node in /etc/config/pon
+        let sub_dev = temp_dir("pon_cfg_dev");
+        fs::create_dir_all(sub_dev.join("etc/config")).unwrap();
+        fs::create_dir_all(sub_dev.join("sys/class/net/epon0")).unwrap();
+        fs::write(
+            sub_dev.join("etc/config/pon"),
+            "config pon 'main'\n\toption device 'epon0'\n",
+        )
+        .unwrap();
+        assert!(has_pon_hardware_node(Some(&sub_dev)));
+        let _ = fs::remove_dir_all(&sub_dev);
+
+        // 2. detect_pon_capabilities reads /var/run/zte-pon-calib.state (fallback /tmp)
+        fs::create_dir_all(sys.join("var/run")).unwrap();
+        fs::write(sys.join("var/run/zte-pon-calib.state"), "calib_chip=GN28L96\n").unwrap();
+        let (_, sym10g_run, modes_run) = detect_pon_capabilities(Some(&sys), None);
+        assert!(sym10g_run && modes_run.contains(&"xgspon"));
+        fs::remove_file(sys.join("var/run/zte-pon-calib.state")).unwrap();
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::write(sys.join("tmp/zte-pon-calib.state"), "calib_chip=UX3362\n").unwrap();
+        let (_, sym10g_tmp, _) = detect_pon_capabilities(Some(&sys), None);
+        assert!(sym10g_tmp);
+
+        // 3. Pre-commit validation for serial_number, loid, loid_password, registration_id
+        for bad in [
+            r#"{"serial_number":"BADSN"}"#,
+            r#"{"loid":"1234567890123456789012345"}"#,
+            r#"{"loid_password":"1234567890123"}"#,
+            r#"{"registration_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            r#"{"registration_id":"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF0011223"}"#,
+            r#"{"registration_id":"00112233445566778899AABBCCDDEEFF00112233"}"#,
+            r#"{"registration_id":"0x"}"#,
+            r#"{"registration_id":"0x123"}"#,
+            r#"{"registration_id":"0xZZ"}"#,
+        ] {
+            let r = handle_wan_pon_set(&make_req(bad), &tx, &board, "p-val-bad");
+            assert_eq!(r.status, 400, "{bad}: {}", resp_body(&r));
+        }
+        let hex72 = "00".repeat(36);
+        for ok_reg in [
+            hex72.clone(),
+            format!("0x{hex72}"),
+            "0X001122aabb".to_string(),
+        ] {
+            assert_eq!(
+                handle_wan_pon_set(
+                    &make_req(&format!(r#"{{"registration_id":"{ok_reg}"}}"#)),
+                    &tx,
+                    &board,
+                    "p-val-ok"
+                )
+                .status,
+                200,
+                "{ok_reg}"
+            );
+        }
+
+        // 4. Legacy clear keys include regid and pon_mac; GET falls back to legacy pon_mac
+        assert_eq!(pon_clear_option_keys(true, false), vec!["registration_id", "reg_id", "regid"]);
+        assert_eq!(pon_clear_option_keys(false, true), vec!["macaddr", "pon_mac"]);
+        let legacy_pon_cfg = sys.join("etc/config/pon");
+        fs::write(&legacy_pon_cfg, "config pon 'main'\n\toption pon_mac '00:11:22:33:44:55'\n").unwrap();
+        let legacy_body = resp_body(&handle_wan_pon_get(Some(&sys), &tx, &board));
+        assert!(legacy_body.contains(r#""macaddr":"00:11:22:33:44:55""#), "{legacy_body}");
+
+        // 5. Rollback restores /etc/config/pon, never deletes existing file on read failure, and removes pon_state.tsv
+        let pon_cfg = sys.join("etc/config/pon");
+        let orig = "config pon 'main'\n\toption mode 'xgpon'\n";
+        fs::write(&pon_cfg, "config pon 'main'\n\toption mode 'broken'\n").unwrap();
+        let tsv = tx.join("pon_state.tsv");
+        assert!(tsv.exists());
+        rollback_pon_cfg(&pon_cfg, None, true, "pon", &tsv, false);
+        assert!(pon_cfg.exists(), "must never delete existing file when orig_raw is None");
+        fs::write(&tsv, "mode\txgpon\n").unwrap();
+        rollback_pon_cfg(&pon_cfg, Some(orig), true, "pon", &tsv, false);
+        assert_eq!(fs::read_to_string(&pon_cfg).unwrap(), orig);
+        assert!(!tsv.exists());
+
+        // 6. GET exposes l2br state and recognizes EPON_LINK_UP as ready in receipt
+        fs::create_dir_all(sys.join("sys/class/net/pon")).unwrap();
+        fs::create_dir_all(sys.join("sys/kernel/debug")).unwrap();
+        fs::create_dir_all(sys.join("sys/module/npu_pon/parameters")).unwrap();
+        fs::write(
+            sys.join("sys/kernel/debug/zx279133-l2br"),
+            "ppu_armed=1 d13u_armed=1 active_count=1\nreject[0] dev=br-wan-bridge reason=pon_omci_unmapped\n",
+        )
+        .unwrap();
+        fs::write(sys.join("sys/module/npu_pon/parameters/l2br_epon_untagged"), "Y\n").unwrap();
+        fs::write(sys.join("sys/module/npu_pon/parameters/l2br_gpon_untagged"), "N\n").unwrap();
+        fs::write(sys.join("tmp/zte_pon_status.json"), r#"{"o_state":"EPON_LINK_UP"}"#).unwrap();
+
+        let body = resp_body(&handle_wan_pon_get(Some(&sys), &tx, &board));
+        assert!(
+            body.contains(
+                r#""l2br":{"present":true,"ppu_armed":true,"d13u_armed":true,"epon_untagged":true,"gpon_untagged":false,"pon_omci_unmapped":["br-wan-bridge"]}"#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#""hw_programmed":"true""#), "{body}");
+        assert!(body.contains(r#""stage":"Proven""#), "{body}");
 
         let _ = fs::remove_dir_all(&dir);
     }

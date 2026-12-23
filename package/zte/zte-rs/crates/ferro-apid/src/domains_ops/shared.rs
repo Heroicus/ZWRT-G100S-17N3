@@ -136,11 +136,27 @@ pub(super) fn uci_delete_quiet(key: &str) {
     let _ = crate::infra::sys::run_uci_quiet(&["delete", key]);
 }
 
-pub(super) fn uci_commit_and_reload(pkg: &str, reload_cmds: &[(&str, &[&str])]) -> Result<(), String> {
+pub(crate) fn uci_revert_quiet(pkg: &str) {
+    let _ = crate::infra::sys::run_uci_quiet(&["revert", pkg]);
+}
+
+/// Commit a UCI package and run each reload command sequentially with a 10s wall-clock cap,
+/// surfacing non-zero exit codes / stderr instead of swallowing reload failures.
+/// Missing init scripts are skipped gracefully for minimal/test sysroots.
+pub(crate) fn uci_commit_and_reload(pkg: &str, reloads: &[(&str, &[&str])]) -> Result<(), String> {
     run_uci_cmd(&["commit", pkg])?;
-    for (prog, args) in reload_cmds {
-        if Path::new(prog).exists() {
-            crate::infra::sys::spawn_detached_quiet(prog, args);
+    for (prog, args) in reloads {
+        if !Path::new(prog).exists() {
+            continue;
+        }
+        let (code, _stdout, stderr) = crate::live_hw::run_cmd_capture_timeout(prog, args, 10_000)?;
+        if code != 0 {
+            let err = stderr.trim();
+            return Err(if err.is_empty() {
+                format!("{prog} {} exited {code}", args.join(" "))
+            } else {
+                format!("{prog} {} exited {code}: {err}", args.join(" "))
+            });
         }
     }
     Ok(())

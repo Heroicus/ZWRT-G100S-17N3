@@ -26,6 +26,7 @@ use super::shared::{
 
 const DEFAULT_QOS_WEIGHTS: [u64; 8] = [0, 64, 48, 32, 24, 16, 8, 4];
 const MAX_QOS_RATE_BIT_S: u64 = 10_000_000_000;
+const MAX_APP_LIMIT_BIT_S: u64 = 2_500_000_000;
 const MIN_PCQ_RATE_KBPS: u64 = 64;
 const MAX_PCQ_RATE_KBPS: u64 = 10_000_000;
 const QOS_QUEUE_LABELS: [&str; 8] = [
@@ -123,10 +124,16 @@ pub fn handle_traffic_qos_get(
         .or_else(|| global.and_then(|g| g.opt("profile").map(|s| s.to_string())))
         .unwrap_or_else(|| "smart".to_string());
     let is_smart = !raw_profile.eq_ignore_ascii_case("balanced");
-    let profile = if !is_smart {
-        "smart".to_string()
-    } else {
-        raw_profile
+    let profile = raw_profile;
+    let raw_ecn = persisted
+        .get("ecn")
+        .cloned()
+        .or_else(|| global.and_then(|g| g.opt("ecn_ce_mark").map(|s| s.to_string())))
+        .unwrap_or_else(|| "auto".to_string());
+    let ecn = match raw_ecn.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => "on",
+        "0" | "false" | "no" | "off" => "off",
+        _ => "auto",
     };
     let upload_bit_s = persisted
         .get("upload_bit_s")
@@ -207,6 +214,7 @@ pub fn handle_traffic_qos_get(
     }
     w.end_arr();
     w.kv_str("aql_mode", &aql_mode);
+    w.kv_str("ecn", ecn);
     w.key_arr("wan_weights");
     for wt in &weights {
         w.val_u64(*wt);
@@ -261,6 +269,37 @@ fn normalize_qos_profile_input(raw: &str) -> (String, Option<bool>) {
         "off" | "disabled" => ("off".to_string(), Some(false)),
         _ => (lc, None),
     }
+}
+
+fn validate_tcp_cc(cc: &str, sysroot: Option<&Path>, is_live: bool) -> Result<(), String> {
+    if !is_valid_uci_section(cc) {
+        return Err("invalid tcp_cc".to_string());
+    }
+    let cc_path = if sysroot.is_some() {
+        Some(resolve_in_sysroot(
+            sysroot,
+            "/proc/sys/net/ipv4/tcp_available_congestion_control",
+        ))
+    } else if is_live {
+        Some(Path::new("/proc/sys/net/ipv4/tcp_available_congestion_control").to_path_buf())
+    } else {
+        None
+    };
+    if let Some(p) = cc_path {
+        if let Some(avail) = read_sys_str(&p) {
+            if !avail.split_ascii_whitespace().any(|tok| tok == cc) {
+                return Err(format!("unsupported tcp_cc '{cc}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn app_limit_uci_sections(aid: u16) -> [String; 2] {
+    [
+        format!("sqm-npu.al_all_a{aid}"),
+        format!("sqm-npu.al_any_a{aid}"),
+    ]
 }
 
 pub fn handle_traffic_qos_set(
@@ -330,6 +369,26 @@ pub fn handle_traffic_qos_set(
     };
     let tcp_cc_opt = extract_json_string(body, "tcp_cc");
     let aql_opt = extract_json_string(body, "aql_mode");
+    let ecn_opt: Option<&'static str> = match extract_json_bool(body, "ecn") {
+        Some(true) => Some("on"),
+        Some(false) => Some("off"),
+        None => match extract_json_string(body, "ecn") {
+            Some(ref s) => match s.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some("auto"),
+                "on" | "1" | "true" | "yes" => Some("on"),
+                "off" | "0" | "false" | "no" => Some("off"),
+                _ => {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "ecn must be auto|on|off (or boolean)",
+                        request_id,
+                    );
+                }
+            },
+            None => None,
+        },
+    };
 
     if let Some(ref p) = raw_profile_opt {
         if !is_valid_uci_section(p) {
@@ -343,9 +402,10 @@ pub fn handle_traffic_qos_set(
         }
         norm
     });
+    let is_live = is_live_openwrt_host(tx_state_dir);
     if let Some(ref cc) = tcp_cc_opt {
-        if !is_valid_uci_section(cc) {
-            return HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid tcp_cc", request_id);
+        if let Err(e) = validate_tcp_cc(cc, None, is_live) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, request_id);
         }
     }
     let canonical_aql_opt = match aql_opt {
@@ -363,7 +423,6 @@ pub fn handle_traffic_qos_set(
         None => None,
     };
 
-    let is_live = is_live_openwrt_host(tx_state_dir);
     let live_uci_opt = (is_live
         && (strict_mask_opt.is_some()
             || strict_q0_opt.is_some()
@@ -474,6 +533,9 @@ pub fn handle_traffic_qos_set(
     if let Some(ref aql) = canonical_aql_opt {
         map.insert("aql_mode".to_string(), aql.clone());
     }
+    if let Some(ecn) = ecn_opt {
+        map.insert("ecn".to_string(), ecn.to_string());
+    }
 
     let upload_kbps = up_bits_opt.map(|b| b / 1000);
     let download_kbps = dn_bits_opt.map(|b| b / 1000);
@@ -518,6 +580,12 @@ pub fn handle_traffic_qos_set(
         if let Some(ref aql) = canonical_aql_opt {
             sets.push(("sqm-npu.wan.aql_mode", aql.clone()));
         }
+        if let Some(ecn) = ecn_opt {
+            sets.push((
+                "sqm-npu.wan.ecn_ce_mark",
+                if ecn == "off" { "0" } else { "1" }.to_string(),
+            ));
+        }
         if !sets.is_empty() {
             if let Err(e) = run_uci_set_kv("sqm-npu.wan", "wan") {
                 let _ = run_uci_quiet(&["revert", "sqm-npu"]);
@@ -548,10 +616,24 @@ pub fn handle_traffic_qos_set(
             spawn_detached("/usr/sbin/zte-lowlat", &["set-aql", aql]);
         }
         if let Some(ref cc) = tcp_cc_opt {
-            let avail = fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
-                .unwrap_or_default();
-            if avail.split_ascii_whitespace().any(|tok| tok == cc) {
-                let _ = fs::write("/proc/sys/net/ipv4/tcp_congestion_control", format!("{cc}\n"));
+            match crate::live_hw::run_cmd_capture_timeout(
+                "/usr/sbin/zte-npu-status",
+                &["set-tcp-cc", cc],
+                5000,
+            ) {
+                Ok((0, _, _)) => {}
+                Ok((rc, _, stderr)) => {
+                    let detail = stderr.trim();
+                    let msg = if detail.is_empty() {
+                        format!("zte-npu-status set-tcp-cc {cc} exited {rc}")
+                    } else {
+                        format!("zte-npu-status set-tcp-cc {cc} exited {rc}: {detail}")
+                    };
+                    return HttpResponse::error_json(500, "SYSCTL_APPLY_ERROR", &msg, request_id);
+                }
+                Err(e) => {
+                    return HttpResponse::error_json(500, "SYSCTL_APPLY_ERROR", &e, request_id);
+                }
             }
         }
         // Only clear local staging TSV after live UCI commit succeeds (never write TSV beforehand).
@@ -580,6 +662,9 @@ pub fn handle_traffic_qos_set(
     }
     if let Some(ref aql) = canonical_aql_opt {
         w.kv_str("aql_mode", aql);
+    }
+    if let Some(ecn) = ecn_opt {
+        w.kv_str("ecn", ecn);
     }
     if let Some(uk) = upload_kbps {
         w.kv_u64("upload_kbps", uk);
@@ -887,7 +972,9 @@ fn apply_live_traffic_app_override(
     if action == "clear" {
         let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
         if let Some(aid) = numeric_aid {
-            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
+            for key in app_limit_uci_sections(aid) {
+                let _ = run_uci_quiet(&["delete", &key]);
+            }
         }
         run_uci(&["commit", "sqm-npu"])?;
         let mut exit_code = 0i32;
@@ -924,18 +1011,20 @@ fn apply_live_traffic_app_override(
     run_uci_set_kv(&format!("sqm-npu.{sec}.reason"), reason)?;
 
     if let Some(aid) = numeric_aid {
+        let [lsec_key, legacy_key] = app_limit_uci_sections(aid);
         if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
-            let lsec = format!("al_any_a{aid}");
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}"), "app_limit");
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.enabled"), "1");
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.app_id"), &aid.to_string());
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.cat_id"), "0");
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.mac"), "");
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.up_kbps"), &up_kbps.to_string());
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.down_kbps"), &dn_kbps.to_string());
-            let _ = run_uci_set_kv(&format!("sqm-npu.{lsec}.name"), label);
+            let _ = run_uci_quiet(&["delete", &legacy_key]);
+            let _ = run_uci_set_kv(&lsec_key, "app_limit");
+            let _ = run_uci_set_kv(&format!("{lsec_key}.enabled"), "1");
+            let _ = run_uci_set_kv(&format!("{lsec_key}.app_id"), &aid.to_string());
+            let _ = run_uci_set_kv(&format!("{lsec_key}.cat_id"), "0");
+            let _ = run_uci_set_kv(&format!("{lsec_key}.mac"), "");
+            let _ = run_uci_set_kv(&format!("{lsec_key}.up_kbps"), &up_kbps.to_string());
+            let _ = run_uci_set_kv(&format!("{lsec_key}.down_kbps"), &dn_kbps.to_string());
+            let _ = run_uci_set_kv(&format!("{lsec_key}.name"), label);
         } else {
-            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.al_any_a{aid}")]);
+            let _ = run_uci_quiet(&["delete", &lsec_key]);
+            let _ = run_uci_quiet(&["delete", &legacy_key]);
         }
     }
 
@@ -970,9 +1059,8 @@ fn apply_live_traffic_app_override(
             }
         }
     }
-    if action != "ignore" {
-        spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
-    }
+    // Always re-apply SQM/nft rules (including when switching block -> ignore).
+    spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
     Ok(exit_code)
 }
 
@@ -1025,6 +1113,14 @@ pub fn handle_traffic_apps_override(
     let dn = extract_json_u64_flex(body, "download_bit_s")
         .or_else(|| extract_json_u64_flex(body, "down_kbps").map(|k| k.saturating_mul(1000)))
         .unwrap_or(0);
+    if up > MAX_APP_LIMIT_BIT_S || dn > MAX_APP_LIMIT_BIT_S {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "app rate limit must be 0..=2500 Mbps (2500000 kbps)",
+            request_id,
+        );
+    }
     let reason = clean_tsv_cell(
         &extract_json_string(body, "reason")
             .unwrap_or_else(|| "operator_false_positive_override".to_string()),
@@ -1078,7 +1174,7 @@ pub fn handle_traffic_apps_override(
 
     let receipt = build_write_receipt(
         board,
-        if applied_live && action != "ignore" {
+        if applied_live && action != "ignore" && numeric_aid.is_some() {
             HwProgrammed::True
         } else {
             HwProgrammed::NotApplicable
@@ -1112,9 +1208,15 @@ pub fn handle_traffic_apps_override(
 }
 
 pub fn handle_traffic_lowlat(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
-    let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zte_lowlat"));
+    let sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
     let fw = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/firewall"));
-    let sec = uci.first();
+    let wan = sqm_uci
+        .iter()
+        .find(|s| s.stype == "wan" || s.stype == "global" || s.stype == "sqm" || s.stype == "qos");
+    let enabled = wan.map(|s| s.opt_bool("enabled", false)).unwrap_or(false);
+    let profile = wan.and_then(|s| s.opt("profile")).unwrap_or("smart");
+    let raw_aql = wan.and_then(|s| s.opt("aql_mode")).unwrap_or("auto");
+    let aql_mode = map_aql_mode_for_lowlat(raw_aql).unwrap_or("auto");
     let fullcone = fw
         .iter()
         .find(|s| s.stype == "defaults")
@@ -1125,20 +1227,25 @@ pub fn handle_traffic_lowlat(sysroot: Option<&Path>, board: &BoardCapabilities) 
         "/proc/sys/net/ipv4/tcp_congestion_control",
     ))
     .unwrap_or_else(|| "cubic".to_string());
+    let lowlat_live = crate::live_hw::fetch_lowlat_status_json(sysroot);
 
     let receipt = build_read_receipt(
         board,
-        !uci.is_empty() || !fw.is_empty(),
+        !sqm_uci.is_empty() || !fw.is_empty() || lowlat_live.is_some(),
         HwProgrammed::NotApplicable,
-        "low-latency TCP CC / FullCone / queue shaping state",
+        "low-latency TCP CC / FullCone / SQM AQL state",
     );
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(768);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_bool("enabled", sec.map(|s| s.opt_bool("enabled", false)).unwrap_or(false));
-    w.kv_str("profile", sec.and_then(|s| s.opt("profile")).unwrap_or("standard"));
+    w.kv_bool("enabled", enabled);
+    w.kv_str("profile", profile);
+    w.kv_str("aql_mode", aql_mode);
     w.kv_str("tcp_cc", &tcp_cc);
     w.kv_bool("fullcone_nat", fullcone);
+    if let Some(ref lj) = lowlat_live {
+        w.kv_raw("lowlat_live", lj);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1223,7 +1330,7 @@ mod tests {
              \toption name '和平精英'\n\
              \toption action 'prioritize'\n\
              \toption queue 'Q0'\n\
-             config app_limit 'al_any_a5515'\n\
+             config app_limit 'al_all_a5515'\n\
              \toption enabled '1'\n\
              \toption app_id '5515'\n\
              \toption up_kbps '10000'\n\
@@ -1474,6 +1581,89 @@ mod tests {
             .status,
             200
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qos_balanced_not_masked_ecn_roundtrip_lowlat_and_app_limit_2500_cap() {
+        let dir = temp_dir("qos_ecn_ll_cap");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\
+             \toption enabled '1'\n\
+             \toption profile 'balanced'\n\
+             \toption aql_mode 'gaming'\n\
+             \toption ecn_ce_mark '0'\n",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // GET must expose real profile='balanced' (not masked as 'smart') and ecn='off'
+        let got = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(got.contains(r#""profile":"balanced""#), "{got}");
+        assert!(got.contains(r#""ecn":"off""#), "{got}");
+        assert!(got.contains(r#""strict_q0":false"#), "{got}");
+
+        // GET /api/traffic/lowlat reads /etc/config/sqm-npu instead of non-existent zte_lowlat
+        let ll = resp_body(&handle_traffic_lowlat(Some(&sys), &board));
+        assert!(ll.contains(r#""enabled":true"#), "{ll}");
+        assert!(ll.contains(r#""profile":"balanced""#), "{ll}");
+        assert!(ll.contains(r#""aql_mode":"gaming""#), "{ll}");
+
+        // POST /api/traffic/qos wires ecn and rejects invalid ecn
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"ecn":"bogus"}"#), &tx, &board, "ecn-bad").status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"ecn":"on"}"#), &tx, &board, "ecn-on").status,
+            200
+        );
+        assert!(resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board)).contains(r#""ecn":"on""#));
+
+        // POST /api/traffic/apps/override enforces 0..=2500 Mbps and doesn't claim hw_programmed=true for unknown app
+        let over = handle_traffic_apps_override(
+            &make_req(r#"{"app_id":"5002","action":"rate_limit","download_bit_s":2500000001}"#),
+            &tx,
+            &board,
+            false,
+            "ov-over",
+        );
+        assert_eq!(over.status, 400, "{}", resp_body(&over));
+        let ok_cap = handle_traffic_apps_override(
+            &make_req(r#"{"app_id":"unknown_app_xyz","action":"rate_limit","download_bit_s":2500000000}"#),
+            &tx,
+            &board,
+            false,
+            "ov-ok",
+        );
+        assert_eq!(ok_cap.status, 200, "{}", resp_body(&ok_cap));
+        assert!(!resp_body(&ok_cap).contains(r#""hw_programmed":"true""#), "{}", resp_body(&ok_cap));
+
+        // Legacy al_any_a{aid} is deleted alongside al_all_a{aid}
+        assert_eq!(
+            app_limit_uci_sections(5002),
+            [
+                "sqm-npu.al_all_a5002".to_string(),
+                "sqm-npu.al_any_a5002".to_string(),
+            ]
+        );
+
+        // tcp_cc availability check uses sysroot when provided and skips host /proc in offline tests
+        assert!(validate_tcp_cc("bbr", None, false).is_ok());
+        fs::create_dir_all(sys.join("proc/sys/net/ipv4")).unwrap();
+        fs::write(
+            sys.join("proc/sys/net/ipv4/tcp_available_congestion_control"),
+            "cubic reno\n",
+        )
+        .unwrap();
+        assert!(validate_tcp_cc("bbr", Some(&sys), false).is_err());
+        assert!(validate_tcp_cc("cubic", Some(&sys), false).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

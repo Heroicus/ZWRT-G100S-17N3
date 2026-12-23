@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use zte_sqm_ctl::hw_slots::{kbps_to_bit_s, HwRateSlotManager};
-use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
+use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str, parse_weekdays_mask};
 use zte_sys::json::JsonWriter;
 use zwrt_txcfg::write_file_atomic;
 
@@ -197,6 +197,102 @@ fn is_valid_rfc1123_hostname(s: &str) -> bool {
         return false;
     }
     b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+fn is_lan_neighbor_dev(dev: &str) -> bool {
+    let d = dev.trim();
+    if d.is_empty() {
+        return true;
+    }
+    if d == "lo"
+        || d.starts_with("pon")
+        || d.starts_with("pppoe-")
+        || d.starts_with("wan")
+        || d.starts_with("sit")
+        || d.starts_with("gre")
+        || d.starts_with("xfrm")
+        || d.starts_with("wg")
+    {
+        return false;
+    }
+    d == "br-lan"
+        || d.starts_with("lan")
+        || d.starts_with("eth")
+        || d.starts_with("phy")
+        || d.starts_with("wl")
+        || d.starts_with("ra")
+        || d.starts_with("zte-mld")
+}
+
+fn is_usable_lan_neighbor_ip(ip: &str) -> bool {
+    let s = ip.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Ok(v6) = s.parse::<std::net::Ipv6Addr>() {
+        let segs = v6.segments();
+        return !v6.is_loopback()
+            && !v6.is_unspecified()
+            && !v6.is_multicast()
+            && (segs[0] & 0xffc0) != 0xfe80;
+    }
+    if let Ok(v4) = s.parse::<std::net::Ipv4Addr>() {
+        return !v4.is_loopback()
+            && !v4.is_unspecified()
+            && !v4.is_multicast()
+            && !v4.is_link_local();
+    }
+    false
+}
+
+/// Merge live IPv4/IPv6 neighbors into `by_mac`, filling IPs for existing entries and
+/// discovering IPv6-only wired (or wireless) LAN clients whose MAC is not yet present.
+fn merge_neighbors_into_clients(
+    by_mac: &mut BTreeMap<String, ClientEntry>,
+    neighbors: Vec<crate::live_hw::LiveNeighbor>,
+) -> bool {
+    let mut discovered = false;
+    for nb in neighbors {
+        let Some(mb) = parse_mac_str(&nb.mac) else {
+            continue;
+        };
+        if mb == [0u8; 6] {
+            continue;
+        }
+        let norm = format_mac_str(&mb);
+        let online_state = matches!(nb.state.as_str(), "REACHABLE" | "DELAY" | "PROBE");
+        let valid_state = online_state || nb.state == "STALE";
+        let usable_ip = is_usable_lan_neighbor_ip(&nb.ip);
+        if let Some(e) = by_mac.get_mut(&norm) {
+            if e.ip.is_empty() && usable_ip {
+                e.ip = nb.ip;
+            }
+            if online_state {
+                e.online = true;
+            }
+        } else if valid_state && usable_ip && is_lan_neighbor_dev(&nb.device) {
+            let iface = if nb.device.is_empty() {
+                "br-lan".to_string()
+            } else {
+                nb.device
+            };
+            let access = if iface.starts_with("phy")
+                || iface.starts_with("wl")
+                || iface.starts_with("ra")
+                || iface.starts_with("zte-mld")
+            {
+                "wifi"
+            } else {
+                "wired"
+            };
+            by_mac.insert(
+                norm.clone(),
+                new_client_entry(norm, nb.ip, String::new(), iface, access, online_state, 0),
+            );
+            discovered = true;
+        }
+    }
+    discovered
 }
 
 fn new_client_entry(mac: String, ip: String, hostname: String, interface: String, access_type: &str, online: bool, lease_expiry: u64) -> ClientEntry {
@@ -541,21 +637,10 @@ pub(super) fn collect_clients(
         }
     }
 
-    // 6b. Merge live IPv4/IPv6 neighbors (fills IP for pure Wi-Fi / static-IP stations)
+    // 6b. Merge live IPv4/IPv6 neighbors (fills IP for Wi-Fi/static clients and discovers IPv6-only LAN clients)
     let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
-    for nb in neighbors {
-        let Some(mb) = parse_mac_str(&nb.mac) else {
-            continue;
-        };
-        let norm = format_mac_str(&mb);
-        if let Some(e) = by_mac.get_mut(&norm) {
-            if e.ip.is_empty() && !nb.ip.is_empty() && !nb.ip.starts_with("fe80:") {
-                e.ip = nb.ip;
-            }
-            if matches!(nb.state.as_str(), "REACHABLE" | "DELAY" | "PROBE") {
-                e.online = true;
-            }
-        }
+    if merge_neighbors_into_clients(&mut by_mac, neighbors) {
+        any_source = true;
     }
 
     let sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
@@ -1083,10 +1168,16 @@ pub fn handle_clients_groups_post(
                 );
             }
             let before = store.groups.len();
+            let mut deleted_groups: Vec<(String, String)> = Vec::new();
             store.groups.retain(|g| {
                 let by_id = id_opt.as_deref().is_some_and(|id| g.id == id);
                 let by_name = name_opt.as_deref().is_some_and(|nm| g.name == nm);
-                !(by_id || by_name)
+                if by_id || by_name {
+                    deleted_groups.push((g.id.clone(), g.name.clone()));
+                    false
+                } else {
+                    true
+                }
             });
             if store.groups.len() == before {
                 return HttpResponse::error_json(
@@ -1099,6 +1190,7 @@ pub fn handle_clients_groups_post(
             if let Err(e) = save_client_meta(sysroot, &store) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            let _ = crate::ikuai_ctrl::remove_schedules_for_groups(sysroot, &deleted_groups);
             let receipt = build_write_receipt(
                 board,
                 HwProgrammed::NotApplicable,
@@ -1344,6 +1436,338 @@ fn apply_live_dhcp_unbind(mac_bytes: &[u8; 6]) -> Result<bool, String> {
     Ok(removed)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FwUnblockOp {
+    DeleteSection(String),
+    DelList {
+        sec_ref: String,
+        raw_macs: Vec<String>,
+    },
+    SetScalar {
+        sec_ref: String,
+        remaining: String,
+    },
+}
+
+fn sec_has_nonempty(sec: &UciSection, key: &str) -> bool {
+    sec.opt(key).is_some_and(|v| !v.trim().is_empty())
+        || sec
+            .lists
+            .get(key)
+            .is_some_and(|ls| ls.iter().any(|v| !v.trim().is_empty()))
+}
+
+fn sec_is_nonzero_num(sec: &UciSection, key: &str) -> bool {
+    sec.opt(key)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn is_always_on_full_fw_block(sec: &UciSection) -> bool {
+    if sec.name.starts_with("ferro_blk_") {
+        return true;
+    }
+    let proto_ok = |raw: &str| {
+        raw.split_ascii_whitespace()
+            .all(|t| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("any"))
+    };
+    if sec.opt("proto").is_some_and(|p| !proto_ok(p))
+        || sec
+            .lists
+            .get("proto")
+            .is_some_and(|ls| ls.iter().any(|p| !proto_ok(p)))
+    {
+        return false;
+    }
+    if sec.opt("src").map(str::trim).is_some_and(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("lan")
+            && s != "*"
+            && !s.eq_ignore_ascii_case("any")
+    }) {
+        return false;
+    }
+    let dest_ok = sec
+        .opt("dest")
+        .map(str::trim)
+        .is_some_and(|d| {
+            d.eq_ignore_ascii_case("wan") || d == "*" || d.eq_ignore_ascii_case("any")
+        });
+    if !dest_ok {
+        return false;
+    }
+    if sec
+        .opt("family")
+        .map(str::trim)
+        .is_some_and(|f| !f.is_empty() && !f.eq_ignore_ascii_case("any") && f != "*")
+    {
+        return false;
+    }
+    const RESTRICTIVE_KEYS: &[&str] = &[
+        "dest_port",
+        "src_port",
+        "dest_ip",
+        "src_ip",
+        "ipset",
+        "icmp_type",
+        "start_time",
+        "stop_time",
+        "start_date",
+        "stop_date",
+        "weekdays",
+        "monthdays",
+        "limit",
+        "limit_burst",
+        "connlimit",
+        "helper",
+        "mark",
+        "dscp",
+        "utc_time",
+        "extra",
+        "cats",
+        "cat_ids",
+        "apps",
+        "app_ids",
+    ];
+    if RESTRICTIVE_KEYS.iter().any(|k| sec_has_nonempty(sec, k)) {
+        return false;
+    }
+    if sec_is_nonzero_num(sec, "quota_min")
+        || sec_is_nonzero_num(sec, "quota_mb")
+        || sec_is_nonzero_num(sec, "cat_mask")
+        || sec.opt_bool("block_doh", false)
+        || sec.opt_bool("quic_fallback", false)
+    {
+        return false;
+    }
+    true
+}
+
+/// Collect `ferro_blk_*` or exact always-on full-traffic firewall DROP/REJECT rules matching
+/// `mac_bytes` in reverse order (preserving anonymous indices). Handles both `list src_mac`
+/// and scalar space-separated `option src_mac 'MAC_A MAC_B'`.
+fn matching_fw_block_refs(uci: &[UciSection], mac_bytes: &[u8; 6]) -> Vec<FwUnblockOp> {
+    let mut out = Vec::new();
+    for idx in (0..uci.len()).rev() {
+        let s = &uci[idx];
+        if s.stype != "rule" {
+            continue;
+        }
+        let target = s.opt("target").unwrap_or("");
+        if !target.eq_ignore_ascii_case("DROP") && !target.eq_ignore_ascii_case("REJECT") {
+            continue;
+        }
+        if !is_always_on_full_fw_block(s) {
+            continue;
+        }
+
+        let mut negated = false;
+        let mut opt_matched = false;
+        let mut opt_other = false;
+        let mut remaining_opt: Vec<String> = Vec::new();
+        if let Some(m) = s.opt("src_mac") {
+            for tok in m.split_ascii_whitespace() {
+                if tok.starts_with('!') {
+                    negated = true;
+                    break;
+                }
+                if parse_mac_str(tok).as_ref() == Some(mac_bytes) {
+                    opt_matched = true;
+                } else {
+                    opt_other = true;
+                    remaining_opt.push(tok.to_string());
+                }
+            }
+        }
+        let mut matched_list: Vec<String> = Vec::new();
+        let mut list_other = false;
+        if let Some(ml) = s.lists.get("src_mac") {
+            for item in ml {
+                for tok in item.split_ascii_whitespace() {
+                    if tok.starts_with('!') {
+                        negated = true;
+                        break;
+                    }
+                    if parse_mac_str(tok).as_ref() == Some(mac_bytes) {
+                        matched_list.push(tok.to_string());
+                    } else {
+                        list_other = true;
+                    }
+                }
+                if negated {
+                    break;
+                }
+            }
+        }
+        if negated || (!opt_matched && matched_list.is_empty()) {
+            continue;
+        }
+
+        let sec_ref = canonical_uci_ref(uci, idx);
+        if !opt_other && !list_other {
+            out.push(FwUnblockOp::DeleteSection(sec_ref));
+        } else {
+            if !matched_list.is_empty() {
+                out.push(FwUnblockOp::DelList {
+                    sec_ref: sec_ref.clone(),
+                    raw_macs: matched_list,
+                });
+            }
+            if opt_matched && !remaining_opt.is_empty() {
+                out.push(FwUnblockOp::SetScalar {
+                    sec_ref,
+                    remaining: remaining_opt.join(" "),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn is_sqm_mac_block_section(sec: &UciSection, mac_bytes: &[u8; 6], ferro_sec: &str) -> bool {
+    if sec.stype != "mac_policy" {
+        return false;
+    }
+    let mac_match =
+        sec.name == ferro_sec || sec.opt("mac").and_then(parse_mac_str).as_ref() == Some(mac_bytes);
+    if !mac_match {
+        return false;
+    }
+    let is_block = sec
+        .opt("mode")
+        .is_some_and(|m| m.eq_ignore_ascii_case("block") || m.eq_ignore_ascii_case("drop"))
+        || sec
+            .opt("action")
+            .is_some_and(|a| a.eq_ignore_ascii_case("block") || a.eq_ignore_ascii_case("drop"))
+        || (sec.name == ferro_sec && sec.opt("mode").is_none())
+        || (sec.name.starts_with("ferro_blk_") && sec.opt("mode").is_none());
+    if !is_block {
+        return false;
+    }
+    if sec.name == ferro_sec || sec.name.starts_with("ferro_blk_") {
+        return true;
+    }
+    // Non-ferro_blk_* rules must be exact always-on full-traffic block rules.
+    if sec
+        .opt("mode")
+        .is_some_and(|m| !m.eq_ignore_ascii_case("block") && !m.eq_ignore_ascii_case("drop"))
+        || sec
+            .opt("action")
+            .is_some_and(|a| !a.eq_ignore_ascii_case("block") && !a.eq_ignore_ascii_case("drop"))
+    {
+        return false;
+    }
+    if ["hostname", "cats", "cat_ids", "apps", "app_ids"]
+        .iter()
+        .any(|k| sec_has_nonempty(sec, k))
+    {
+        return false;
+    }
+    if sec_is_nonzero_num(sec, "cat_mask")
+        || sec_is_nonzero_num(sec, "quota_min")
+        || sec_is_nonzero_num(sec, "quota_mb")
+        || sec.opt_bool("block_doh", false)
+        || sec.opt_bool("quic_fallback", false)
+    {
+        return false;
+    }
+    if sec
+        .opt("start_time")
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "00:00")
+    {
+        return false;
+    }
+    if sec
+        .opt("end_time")
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "24:00" && v != "23:59")
+    {
+        return false;
+    }
+    if sec
+        .opt("weekdays")
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && parse_weekdays_mask(v) != 0x7f)
+    {
+        return false;
+    }
+    true
+}
+
+/// Collect all matching `sqm-npu` `mac_policy` block sections for `mac_bytes` in reverse order.
+fn matching_sqm_block_refs(uci: &[UciSection], mac_bytes: &[u8; 6], ferro_sec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for idx in (0..uci.len()).rev() {
+        if is_sqm_mac_block_section(&uci[idx], mac_bytes, ferro_sec) {
+            out.push(canonical_uci_ref(uci, idx));
+        }
+    }
+    out
+}
+
+/// Update `/var/run/sqm-npu-effective.uci` (if present) for `mac_policy` block changes so
+/// `sqm-npu-ctl sync-mac-policy --force` honors the new block/unblock instead of rolling back
+/// to stale runtime state.
+fn sync_effective_uci_mac_policy(
+    path: &Path,
+    mac_bytes: &[u8; 6],
+    sec_name: &str,
+    block: bool,
+) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let mut updated = String::with_capacity(raw.len() + 128);
+    let mut lines = raw.split_inclusive('\n').peekable();
+    while let Some(first) = lines.next() {
+        let mut blk = first.to_owned();
+        while let Some(line) = lines.next_if(|l| l.split_whitespace().next() != Some("config")) {
+            blk.push_str(line);
+        }
+        let parsed = parse_uci_str(&blk);
+        let remove = parsed
+            .iter()
+            .any(|s| is_sqm_mac_block_section(s, mac_bytes, sec_name));
+        if !remove {
+            updated.push_str(&blk);
+        }
+    }
+    if block {
+        let mac_upper = format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]
+        );
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!(
+            "config mac_policy '{sec_name}'\n\toption mac '{mac_upper}'\n\toption mode 'block'\n\toption action 'block'\n\toption enabled '1'\n"
+        ));
+    }
+    write_file_atomic(path, &updated)
+}
+
+fn parse_uci_str(raw: &str) -> Vec<UciSection> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = Path::new("/tmp").join(format!(
+        "ferro_uci_blk_{}_{}_{}.uci",
+        std::process::id(),
+        seq,
+        fnv1a_64_hex(raw)
+    ));
+    if fs::write(&tmp, raw).is_err() {
+        return Vec::new();
+    }
+    let parsed = parse_uci_file(&tmp);
+    let _ = fs::remove_file(&tmp);
+    parsed
+}
+
 /// Apply or remove a real MAC block rule in live `/etc/config/firewall` + `/etc/config/sqm-npu`
 /// so both CPU-routed and NPU-offloaded flows for the MAC are enforced immediately.
 fn apply_live_client_block(mac_bytes: &[u8; 6], block: bool) -> Result<(), String> {
@@ -1372,16 +1796,59 @@ fn apply_live_client_block(mac_bytes: &[u8; 6], block: bool) -> Result<(), Strin
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.action"), "block");
             let _ = run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1");
             let _ = run_uci(&["commit", "sqm-npu"]);
+            let _ = sync_effective_uci_mac_policy(
+                Path::new("/var/run/sqm-npu-effective.uci"),
+                mac_bytes,
+                &sec,
+                true,
+            );
             spawn_detached("/usr/sbin/sqm-npu-ctl", &["sync-mac-policy", "--force"]);
         }
     } else {
-        let _ = run_uci_quiet(&["delete", &format!("firewall.{sec}")]);
+        let fw_uci = parse_uci_file(Path::new("/etc/config/firewall"));
+        let fw_matches = matching_fw_block_refs(&fw_uci, mac_bytes);
+        if fw_matches.is_empty() {
+            let _ = run_uci_quiet(&["delete", &format!("firewall.{sec}")]);
+        } else {
+            for op in fw_matches {
+                match op {
+                    FwUnblockOp::DeleteSection(sec_ref) => {
+                        let _ = run_uci_quiet(&["delete", &format!("firewall.{sec_ref}")]);
+                    }
+                    FwUnblockOp::DelList { sec_ref, raw_macs } => {
+                        for rm in raw_macs {
+                            let _ = run_uci_quiet(&[
+                                "del_list",
+                                &format!("firewall.{sec_ref}.src_mac={rm}"),
+                            ]);
+                        }
+                    }
+                    FwUnblockOp::SetScalar { sec_ref, remaining } => {
+                        let _ = run_uci_set_kv(&format!("firewall.{sec_ref}.src_mac"), &remaining);
+                    }
+                }
+            }
+        }
         let _ = run_uci(&["commit", "firewall"]);
         spawn_detached("/etc/init.d/firewall", &["reload"]);
 
         if Path::new("/etc/config/sqm-npu").exists() {
-            let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
+            let sqm_uci = parse_uci_file(Path::new("/etc/config/sqm-npu"));
+            let sqm_matches = matching_sqm_block_refs(&sqm_uci, mac_bytes, &sec);
+            if sqm_matches.is_empty() {
+                let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
+            } else {
+                for sec_ref in sqm_matches {
+                    let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec_ref}")]);
+                }
+            }
             let _ = run_uci(&["commit", "sqm-npu"]);
+            let _ = sync_effective_uci_mac_policy(
+                Path::new("/var/run/sqm-npu-effective.uci"),
+                mac_bytes,
+                &sec,
+                false,
+            );
             spawn_detached("/usr/sbin/sqm-npu-ctl", &["sync-mac-policy", "--force"]);
         }
     }
@@ -1811,7 +2278,17 @@ mod tests {
         assert!(pol_b.contains(r#""up_kbps":500"#), "{pol_b}");
         assert!(pol_b.contains(r#""down_kbps":2500"#), "{pol_b}");
 
-        // delete_group removes group cleanly
+        // delete_group removes group cleanly AND removes ghost schedules referencing its group_id
+        // (matching strictly by group_id when non-empty; name-only legacy fallback tested in ikuai_ctrl).
+        let saved_gid = load_client_meta(Some(&sys)).groups[0].id.clone();
+        fs::create_dir_all(sys.join("etc/ferro")).unwrap();
+        fs::write(
+            sys.join("etc/ferro/ikuai-ctrl.json"),
+            format!(
+                r#"{{"custom_apps":[],"app_policies":[],"conn_limits":[],"schedules":[{{"id":"s_kid","name":"KidNight","target_mac":"","target_macs":["aa:bb:cc:dd:ee:01"],"group_id":"{saved_gid}","group_name":"儿童设备","days":[1,2,3,4,5],"start":"22:00","end":"07:00","action":"block","up_mbps":0,"down_mbps":0,"enabled":true}},{{"id":"s_keep","name":"Keep","target_mac":"aa:bb:cc:dd:ee:02","target_macs":[],"group_id":"","group_name":"","days":[1,2,3,4,5],"start":"22:00","end":"07:00","action":"block","up_mbps":0,"down_mbps":0,"enabled":true}}]}}"#
+            ),
+        )
+        .unwrap();
         let g_del = handle_clients_groups_post(
             &make_req(r#"{"action":"delete_group","name":"儿童设备"}"#),
             Some(&sys),
@@ -1821,6 +2298,118 @@ mod tests {
         assert_eq!(g_del.status, 200, "{}", resp_body(&g_del));
         let g_after = resp_body(&handle_clients_groups(Some(&sys), &board));
         assert!(!g_after.contains("儿童设备"), "{g_after}");
+        let ik_after = fs::read_to_string(sys.join("etc/ferro/ikuai-ctrl.json")).unwrap();
+        assert!(!ik_after.contains("s_kid"), "ghost schedule not cleaned: {ik_after}");
+        assert!(ik_after.contains("s_keep"), "unrelated schedule dropped: {ik_after}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_matching_effective_uci_sync_and_ipv6_neighbor_discovery() {
+        let dir = temp_dir("blk_v6_clients");
+        let eff = dir.join("sqm-npu-effective.uci");
+        fs::write(
+            &eff,
+            "config wan 'wan'\n\toption enabled '1'\n\n\
+             config mac_policy 'old_blk'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption enabled '1'\n\n\
+             config mac_policy 'other_vip'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'vip'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        let mac = parse_mac_str("aa:bb:cc:dd:ee:01").unwrap();
+        // Blocking replaces old_blk with ferro_blk_* and preserves wan + vip
+        sync_effective_uci_mac_policy(&eff, &mac, "ferro_blk_aabbccddee01", true).unwrap();
+        let s_blk = fs::read_to_string(&eff).unwrap();
+        assert!(!s_blk.contains("old_blk"), "{s_blk}");
+        assert!(s_blk.contains("ferro_blk_aabbccddee01"), "{s_blk}");
+        assert!(s_blk.contains("other_vip"), "{s_blk}");
+        assert!(s_blk.contains("config wan 'wan'"), "{s_blk}");
+        // Unblocking removes ferro_blk_* and preserves wan + vip
+        sync_effective_uci_mac_policy(&eff, &mac, "ferro_blk_aabbccddee01", false).unwrap();
+        let s_unblk = fs::read_to_string(&eff).unwrap();
+        assert!(!s_unblk.contains("ferro_blk_aabbccddee01"), "{s_unblk}");
+        assert!(s_unblk.contains("other_vip"), "{s_unblk}");
+
+        // Matching fw & sqm block refs handle custom names, list src_mac, and scalar space-separated src_mac,
+        // while preserving port/schedule/L7/quota rules.
+        let fw_path = dir.join("firewall");
+        fs::write(
+            &fw_path,
+            "config rule 'custom_drop'\n\toption dest 'wan'\n\toption target 'DROP'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'shared_reject'\n\toption src 'lan'\n\toption dest 'wan'\n\toption target 'REJECT'\n\tlist src_mac 'AA:BB:CC:DD:EE:01'\n\tlist src_mac 'AA:BB:CC:DD:EE:02'\n\
+             config rule 'shared_scalar'\n\toption dest '*'\n\toption target 'DROP'\n\toption src_mac 'AA:BB:CC:DD:EE:01 AA:BB:CC:DD:EE:03'\n\
+             config rule 'router_input_drop'\n\toption src 'lan'\n\toption target 'DROP'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'lan_dest_drop'\n\toption src 'lan'\n\toption dest 'lan'\n\toption target 'DROP'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'ferro_blk_aabbccddee01'\n\toption target 'DROP'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'port_block'\n\toption dest 'wan'\n\toption target 'DROP'\n\toption dest_port '443'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'sched_block'\n\toption dest 'wan'\n\toption target 'DROP'\n\toption start_time '22:00'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'l7_block'\n\toption dest 'wan'\n\toption target 'DROP'\n\toption cats '1 2'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n\
+             config rule 'doh_block'\n\toption dest 'wan'\n\toption target 'DROP'\n\toption block_doh '1'\n\toption src_mac 'AA:BB:CC:DD:EE:01'\n",
+        )
+        .unwrap();
+        let fw_matches = matching_fw_block_refs(&parse_uci_file(&fw_path), &mac);
+        assert_eq!(fw_matches.len(), 4, "{fw_matches:?}");
+        assert!(fw_matches.contains(&FwUnblockOp::DeleteSection("custom_drop".to_string())));
+        assert!(fw_matches.contains(&FwUnblockOp::DeleteSection("ferro_blk_aabbccddee01".to_string())));
+        assert!(fw_matches.contains(&FwUnblockOp::DelList {
+            sec_ref: "shared_reject".to_string(),
+            raw_macs: vec!["AA:BB:CC:DD:EE:01".to_string()],
+        }));
+        assert!(fw_matches.contains(&FwUnblockOp::SetScalar {
+            sec_ref: "shared_scalar".to_string(),
+            remaining: "AA:BB:CC:DD:EE:03".to_string(),
+        }));
+
+        // sqm-npu mac_policy narrowing preserves L7/quota/DoH/scheduled policies
+        let sqm_path = dir.join("sqm_narrow");
+        fs::write(
+            &sqm_path,
+            "config mac_policy 'old_blk'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption enabled '1'\n\
+             config mac_policy 'l7_cats'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption cats '1 4'\n\
+             config mac_policy 'l7_apps'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption apps '5018'\n\
+             config mac_policy 'quota_pol'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption quota_min '60'\n\
+             config mac_policy 'doh_pol'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption block_doh '1'\n\
+             config mac_policy 'sched_pol'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption start_time '22:00'\n\toption end_time '07:00'\n\
+             config mac_policy 'weekday_pol'\n\toption mac 'AA:BB:CC:DD:EE:01'\n\toption mode 'block'\n\toption weekdays 'mon-fri'\n",
+        )
+        .unwrap();
+        let sqm_matches = matching_sqm_block_refs(&parse_uci_file(&sqm_path), &mac, "ferro_blk_aabbccddee01");
+        assert_eq!(sqm_matches, vec!["old_blk".to_string()]);
+
+        // IPv6-only wired neighbor discovery excludes fe80:: and WAN devices
+        let mut by_mac = BTreeMap::new();
+        let discovered = merge_neighbors_into_clients(
+            &mut by_mac,
+            vec![
+                crate::live_hw::LiveNeighbor {
+                    ip: "2001:db8:10::88".to_string(),
+                    device: "br-lan".to_string(),
+                    mac: "aa:bb:cc:dd:ee:88".to_string(),
+                    state: "REACHABLE".to_string(),
+                    family: "ipv6",
+                },
+                crate::live_hw::LiveNeighbor {
+                    ip: "fe80::1".to_string(),
+                    device: "br-lan".to_string(),
+                    mac: "aa:bb:cc:dd:ee:89".to_string(),
+                    state: "REACHABLE".to_string(),
+                    family: "ipv6",
+                },
+                crate::live_hw::LiveNeighbor {
+                    ip: "2001:db8:wan::1".to_string(),
+                    device: "pon".to_string(),
+                    mac: "aa:bb:cc:dd:ee:90".to_string(),
+                    state: "REACHABLE".to_string(),
+                    family: "ipv6",
+                },
+            ],
+        );
+        assert!(discovered);
+        assert!(by_mac.contains_key("aa:bb:cc:dd:ee:88"));
+        assert_eq!(by_mac["aa:bb:cc:dd:ee:88"].access_type, "wired");
+        assert!(by_mac["aa:bb:cc:dd:ee:88"].online);
+        assert!(!by_mac.contains_key("aa:bb:cc:dd:ee:89"));
+        assert!(!by_mac.contains_key("aa:bb:cc:dd:ee:90"));
 
         let _ = fs::remove_dir_all(&dir);
     }

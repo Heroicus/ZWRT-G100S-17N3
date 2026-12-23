@@ -11,7 +11,7 @@ use super::backup::{
     backup_archive_impl, backup_restore_impl, has_gzip_magic, validate_tar_entries,
     BACKUP_ARCHIVE_TMP_NAME, BACKUP_RESTORE_TMP_NAME,
 };
-use super::general::power_action_shell_cmd;
+use super::general::{power_action_shell_cmd, redact_log_line};
 use super::ota::{
     ota_flash_impl, ota_upload_clear_impl, ota_upload_impl, OTA_UPLOAD_FINAL_NAME,
     OTA_UPLOAD_MAX_TOTAL_BYTES, OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME,
@@ -843,5 +843,81 @@ fn v420_system_hostname_and_cron_hardening() {
     assert!(after_off.contains("0 3 * * * /usr/bin/logger reboot-check"), "{after_off}");
     assert!(after_off.contains("*/5 * * * * /usr/bin/keepalive"), "{after_off}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tar_tvzf_rejects_links_and_devices_and_logs_redact_secrets_and_ntp_roundtrips() {
+    // 1. tar -tvzf validation rejects symlinks, hardlinks, devices, FIFOs, and unsafe targets
+    assert!(validate_tar_entries(
+        "drwxr-xr-x 0/0         0 2026-01-01 00:00:00 etc/config/\n\
+         -rw------- 0/0       128 2026-01-01 00:00:00 etc/config/network\n"
+    )
+    .is_ok());
+    assert!(validate_tar_entries(
+        "lrwxrwxrwx 0/0         0 2026-01-01 00:00:00 etc/evil -> /etc/shadow\n"
+    )
+    .is_err());
+    assert!(validate_tar_entries(
+        "hrw-r--r-- 0/0         0 2026-01-01 00:00:00 etc/hl link to ../etc/passwd\n"
+    )
+    .is_err());
+    assert!(validate_tar_entries(
+        "crw-r--r-- 0/0       1,3 2026-01-01 00:00:00 dev/null\n"
+    )
+    .is_err());
+    assert!(validate_tar_entries(
+        "brw-r--r-- 0/0       8,0 2026-01-01 00:00:00 dev/sda\n"
+    )
+    .is_err());
+
+    // 2. Log secret redaction covers all required patterns
+    let redacted = redact_log_line(
+        "cmd password=secret123 passwd='p2' token=tok_abc feat_password=fp9 secret: s4 --authkey tskey-auth-xyz --authkey=k5",
+    );
+    for leaked in ["secret123", "p2", "tok_abc", "fp9", "s4", "tskey-auth-xyz", "k5"] {
+        assert!(!redacted.contains(leaked), "leaked {leaked} in {redacted}");
+    }
+
+    // 3. NTP fields exposed on GET and validated/saved on POST
+    let dir = tmp_dir("ntp_general");
+    let sysroot = dir.join("sys");
+    let state = dir.join("state");
+    fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        sysroot.join("etc/config/system"),
+        "config system\n\toption hostname 'Ferro'\n\toption timezone 'CST-8'\n\n\
+         config timeserver 'ntp'\n\toption enabled '1'\n\tlist server 'ntp.aliyun.com'\n\tlist server 'time.apple.com'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+    let get_body = resp_body(&handle_system_general_get(Some(&sysroot), &board));
+    assert!(get_body.contains(r#""current_time_utc":""#), "{get_body}");
+    assert!(get_body.contains(r#""ntp_enabled":true"#), "{get_body}");
+    assert!(
+        get_body.contains(r#""ntp_servers":["ntp.aliyun.com","time.apple.com"]"#),
+        "{get_body}"
+    );
+    let bad_ntp = handle_system_general_post(
+        &make_post(
+            "/api/system/general",
+            r#"{"ntp_servers":["bad;rm -rf /"]}"#,
+        ),
+        &state,
+        &board,
+        "ntp-bad",
+    );
+    assert_eq!(bad_ntp.status, 400);
+    let ok_ntp = handle_system_general_post(
+        &make_post(
+            "/api/system/general",
+            r#"{"ntp_enabled":true,"ntp_servers":["ntp.aliyun.com","ntp.tencent.com"]}"#,
+        ),
+        &state,
+        &board,
+        "ntp-ok",
+    );
+    assert_eq!(ok_ntp.status, 200);
     let _ = fs::remove_dir_all(&dir);
 }

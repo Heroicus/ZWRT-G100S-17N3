@@ -25,6 +25,7 @@ const ZT_RE = /^[0-9a-fA-F]{16}$/;
 const HTTP = ['http', '://'].join('');
 const HTTPS = ['https', '://'].join('');
 const T60 = { timeoutMs: 60000 };
+const T180 = { timeoutMs: 180000 };
 
 const CATS = {
   mesh_remote: ['组网远程', 'globe', '#2563eb,#1d4ed8'],
@@ -32,9 +33,12 @@ const CATS = {
   storage_dl: ['下载存储', 'down', '#059669,#0d9488'],
   net_tools: ['网络工具', 'latency', '#0284c7,#0369a1'],
   drivers_fs: ['驱动与文件系统', 'cpu', '#d97706,#b45309'],
+  user_ext: ['自装扩展', 'layers', '#0f766e,#115e59'],
   system_core: ['系统基础', 'settings', '#475569,#334155'],
 };
-const normCat = (c) => { const k = String(c || '').trim().toLowerCase(); return k === 'proxy_security' ? 'proxy_sec' : (CATS[k] ? k : 'net_tools'); };
+const catKey = (c) => { const k = String(c || '').trim().toLowerCase(); return k === 'proxy_security' ? 'proxy_sec' : k; };
+const isKnownCat = (c) => Object.hasOwn(CATS, catKey(c));
+const normCat = (c) => { const k = catKey(c); return Object.hasOwn(CATS, k) ? k : 'net_tools'; };
 
 const BADGES = {
   tailscale: ['TS', '#2563eb,#1e40af'], zerotier: ['ZT', '#f59e0b,#d97706'], frpc: ['FRP', '#0ea5e9,#0284c7'],
@@ -43,7 +47,16 @@ const BADGES = {
   prplmesh: ['PM', '#3b82f6,#1d4ed8'], 'ipsec-gw': ['IP', '#0d9488,#115e59'], 'rp-pppoe-server': ['PP', '#0891b2,#155e75'],
 };
 const ALIAS = { 'prplmesh-helper': 'prplmesh', 'ferro-ipsec-gw': 'ipsec-gw', 'kmod-fs-btrfs': 'btrfs-progs' };
-const ROUTES = { ddnsto: 'security/access', prplmesh: 'wireless/mesh', 'ipsec-gw': 'security/proxy', 'rp-pppoe-server': 'services/access-pppoe' };
+const CLI_TOOLS = new Set('wakeonlan etherwake iperf3 tcpdump mtr-nojson ethtool htop nano-full usbutils vnstat2 openssh-sftp-server'.split(' '));
+const ROUTES = {
+  ddnsto: 'security/ddnsto', prplmesh: 'wireless/mesh', 'ipsec-gw': 'security/proxy', 'rp-pppoe-server': 'services/access-pppoe',
+  'wireguard-tools': 'security/vpn', 'ddns-scripts': 'services/ddns', miniupnpd: 'services/ddns', 'miniupnpd-nftables': 'services/ddns',
+  mwan3: 'wan/multiwan', 'btrfs-progs': 'services/storage', 'kmod-fs-btrfs': 'services/storage', 'kmod-fs-nfs': 'services/storage',
+  'kmod-fs-xfs': 'services/storage', 'samba4-server': 'services/storage',
+  'kmod-usb-net-rndis': 'wan/interfaces', 'kmod-usb-net-cdc-ncm': 'wan/interfaces', 'kmod-usb-net-qmi-wwan': 'wan/interfaces',
+  'kmod-nft-connlimit': 'clients/policy',
+  ...Object.fromEntries([...CLI_TOOLS].map((k) => [k, 'services/tools'])),
+};
 const MODALS = new Set('tailscale zerotier frpc aria2 sing-box xray-core mihomo lucky'.split(' '));
 const PROXIES = new Set(['sing-box', 'xray-core', 'mihomo']);
 const DEF_TP = { 'sing-box': 7895, 'xray-core': 12345, mihomo: 7893 };
@@ -128,41 +141,65 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   const dBtn = (t, c, fn, x) => btn(t, c, fn, { disabled: locked, ...x });
   const isCore = (p) => Boolean(p?.protected_core || CORE.has(String(p?.name || '')));
   const coreN = pkgs.filter(isCore).length;
-  const instSet = new Set(pkgs.map((p) => String(p.name || '')));
+  const pkgMap = new Map(pkgs.map((p) => [String(p.name || ''), p]));
+  const instSet = new Set(pkgMap.keys());
   const rtMap = new Map(rtApps.map((a) => [String(a.id || ''), a]));
 
   const seen = new Set();
   const items = [];
-  const addItem = (name, appId, base, rt, inCat) => {
-    if (!name || seen.has(name) || (appId && seen.has(appId))) return;
-    const fb = EXTRA[appId] || [name, 'OpenWrt 扩展组件', 'net_tools'];
+  const addItem = (name, appId, base, rt, inCat, userExt = false) => {
+    const installedPkg = String(base?.installed_pkg || '');
+    if (!name || seen.has(name) || (appId && seen.has(appId)) || (installedPkg && seen.has(installedPkg))) return;
+    const fb = EXTRA[appId] || [name, 'OpenWrt 扩展组件', userExt ? 'user_ext' : 'net_tools'];
     const iPkgs = Array.isArray(base?.install_pkgs) && base.install_pkgs.length ? base.install_pkgs : [name];
+    const pkgInfo = (installedPkg ? pkgMap.get(installedPkg) : null) || pkgMap.get(name) || iPkgs.map((p) => pkgMap.get(p)).find(Boolean) || null;
     const hits = iPkgs.filter((p) => instSet.has(p)).length;
     const partial = iPkgs.length > 1 && hits > 0 && hits < iPkgs.length;
     const installed = Boolean(base?.installed === true || (rt?.installed === true && !partial) || (iPkgs.length > 0 && hits === iPkgs.length));
+    const removePkg = installedPkg || name;
+    const hasModal = MODALS.has(appId);
+    const routeTarget = ROUTES[appId] || ROUTES[name] || normR(rt?.route_hint || '');
+    const isCliTool = CLI_TOOLS.has(appId) || CLI_TOOLS.has(name);
+    const isLuciPkg = /^luci(-|$)/.test(name);
+    const initService = String(base?.init_service || pkgInfo?.init_service || '');
+    const configFiles = Array.isArray(base?.config_files) && base.config_files.length ? base.config_files : (Array.isArray(pkgInfo?.config_files) ? pkgInfo.config_files : []);
+    const binPaths = Array.isArray(base?.bin_paths) && base.bin_paths.length ? base.bin_paths : (Array.isArray(pkgInfo?.bin_paths) ? pkgInfo.bin_paths : []);
+    const webuiPort = +(rt?.webui_port || base?.webui_port || pkgInfo?.webui_port || 0);
+    const webuiPath = String(rt?.webui_path || base?.webui_path || pkgInfo?.webui_path || (webuiPort > 0 ? '/' : ''));
     items.push({
-      ...base, name, appId,
-      zh_name: base?.zh_name || rt?.zh_name || fb[0],
-      zh_desc: base?.zh_desc || rt?.zh_desc || fb[1],
+      ...base, name, appId, installedPkg, removePkg,
+      zh_name: base?.zh_name || pkgInfo?.zh_name || rt?.zh_name || fb[0],
+      zh_desc: base?.zh_desc || pkgInfo?.zh_desc || rt?.zh_desc || fb[1],
       category: normCat(base?.category || rt?.category || fb[2]),
       install_pkgs: iPkgs, installed, partial,
-      apkRemovable: !isCore({ name, protected_core: base?.protected_core }) && (instSet.has(name) || hits > 0),
-      manualOnly: !inCat && Boolean(MANUAL[appId]),
-      running: Boolean(rt?.running),
-      protected_core: Boolean(base?.protected_core || isCore({ name })),
-      hasModal: MODALS.has(appId),
-      routeTarget: ROUTES[appId] || ROUTES[name] || normR(rt?.route_hint || ''),
-      webuiPort: +(rt?.webui_port || 0),
-      webuiPath: String(rt?.webui_path || '/'),
+      userInstalled: Boolean(userExt || base?.user_installed || pkgInfo?.user_installed),
+      apkRemovable: !isCore({ name, protected_core: base?.protected_core || pkgInfo?.protected_core })
+        && !isCore({ name: removePkg, protected_core: pkgInfo?.protected_core })
+        && (instSet.has(name) || (Boolean(installedPkg) && instSet.has(installedPkg)) || hits > 0),
+      manualOnly: !inCat && !userExt && Boolean(MANUAL[appId]),
+      running: Boolean(rt?.running || base?.running || pkgInfo?.running),
+      enabled: Boolean(base?.enabled ?? pkgInfo?.enabled),
+      protected_core: Boolean(base?.protected_core || pkgInfo?.protected_core || isCore({ name })),
+      hasModal, routeTarget, isCliTool, isLuciPkg, initService, configFiles, binPaths,
+      hasGenericModal: !hasModal && !routeTarget && !isLuciPkg && Boolean(initService || configFiles.length || webuiPort > 0),
+      webuiPort, webuiPath,
       summary: String(rt?.summary || (rt?.running && rt?.mode ? `模式: ${rt.mode}` : '')),
     });
     seen.add(name);
     if (appId) seen.add(appId);
+    if (installedPkg) seen.add(installedPkg);
   };
 
   for (const c of rawCat) { const n = String(c.name || ''); const id = ALIAS[n] || n; addItem(n, id, c, rtMap.get(id) || rtMap.get(n), true); }
   for (const rt of rtApps) { const id = String(rt.id || ''); if (id) addItem(id === 'ipsec-gw' ? 'ferro-ipsec-gw' : id, id, null, rt, false); }
   if (instSet.has('rp-pppoe-server')) addItem('rp-pppoe-server', 'rp-pppoe-server', { installed: true }, null, true);
+  for (const p of pkgs) {
+    const pn = String(p?.name || '');
+    if (p?.user_installed === true && !isCore(p) && pn && !seen.has(pn)) {
+      const pCat = isKnownCat(p.category) && catKey(p.category) !== 'system_core' ? p.category : 'user_ext';
+      addItem(pn, pn, { ...p, installed: true, category: pCat }, rtMap.get(pn) || null, false, true);
+    }
+  }
 
   const instN = items.filter((x) => x.installed).length;
   const runN = items.filter((x) => x.running).length;
@@ -187,7 +224,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const orig = b.textContent;
     b.disabled = true; b.textContent = action === 'install' ? '安装中…' : '执行中…';
     try {
-      const r = await api.post('/api/system/packages', spec ? { action, package: spec, name: spec } : { action }, T60);
+      const r = await api.post('/api/system/packages', spec ? { action, package: spec, name: spec } : { action }, action === 'install' || action === 'update' ? T180 : T60);
       const out = r?.output || r?.stdout || r?.stderr || '';
       if (r?.ok === false || (r?.exit_code != null && +r.exit_code !== 0)) {
         const m = r?.message || r?.error || out || `退出码 ${r.exit_code}`;
@@ -205,17 +242,18 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   }
 
   function confirmRemove(pkg) {
-    if (locked || isCore(pkg)) return;
+    const rmName = String(pkg.removePkg || pkg.name || '');
+    if (locked || !rmName || isCore(pkg) || isCore({ ...pkg, name: rmName })) return;
     const eB = h('div', null);
     const go = btn('确认卸载', 'btn-danger', async () => {
       clr(eB); go.disabled = true; go.textContent = '卸载中…';
       try {
-        const r = await api.post('/api/system/packages', { action: 'remove', package: pkg.name, name: pkg.name }, T60);
+        const r = await api.post('/api/system/packages', { action: 'remove', package: rmName, name: rmName }, T60);
         if (r?.ok === false || (r?.exit_code != null && +r.exit_code !== 0)) throw new Error(r?.message || r?.error || r?.output || `退出码 ${r.exit_code}`);
-        store.closeModal(); store.toast(`已卸载 ${pkg.zh_name || pkg.name}`, 'warn'); await reload();
+        store.closeModal(); store.toast(`已卸载 ${pkg.zh_name || rmName}`, 'warn'); await reload();
       } catch (e) { eB.appendChild(alrt('danger', '卸载失败', errS(e))); go.disabled = false; go.textContent = '确认卸载'; }
     });
-    store.openModal('确认卸载软件包', stk(12, alrt('warn', '卸载确认', `确定卸载「${pkg.zh_name || pkg.name}」(${pkg.name})？`), eB), mFoot(ctx, go));
+    store.openModal('确认卸载软件包', stk(12, alrt('warn', '卸载确认', `确定卸载「${pkg.zh_name || rmName}」(${rmName})？`), eB), mFoot(ctx, go));
   }
 
   function openGuide(it) {
@@ -234,6 +272,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const body = stk(12, h('div', { class: 'empty-box' }, `读取 ${it.zh_name}…`));
     const foot = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, btn('关闭', '', () => store.closeModal()));
     let logsOn = false;
+    let selIdx = 0;
+    const drafts = new Map();
     store.openModal(`${it.zh_name} · 配置与控制`, body, foot);
 
     const tIn = (v, ph, o) => inp({ disabled: locked, placeholder: ph, value: v ?? '', ...o });
@@ -266,27 +306,32 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, lTxt.trim() || '暂无日志')));
       };
 
-      const logBtn = btn(logsOn ? '隐藏日志' : '日志', 'btn-sm', async () => {
-        logsOn = !logsOn; logBtn.textContent = logsOn ? '隐藏日志' : '日志';
+      const isGen = Boolean(d.generic === true || !MODALS.has(id));
+      const logLbl = isGen ? '运行日志' : '日志';
+      const logBtn = btn(logsOn ? '隐藏日志' : logLbl, 'btn-sm', async () => {
+        logsOn = !logsOn; logBtn.textContent = logsOn ? '隐藏日志' : logLbl;
         if (logsOn && !lTxt.trim()) { try { lTxt = await getLog(); } catch (e) { store.toast(`获取日志失败：${errS(e)}`, 'danger'); } }
         paintLog();
       });
       const unBtn = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED }) : null;
 
       async function act(pl, okMsg, b) {
-        if (locked) return;
+        if (locked) return false;
         clr(eB);
         const orig = b ? b.textContent : '';
         if (b) { b.disabled = true; b.textContent = '执行中…'; }
         try {
           const r = await api.post('/api/system/app-config', { app: id, ...pl }, T60);
           if (r?.ok === false) throw new Error(r?.message || r?.error || '操作失败');
+          if (pl.action === 'save' && pl.config_path) drafts.delete(String(pl.config_path));
           store.toast(r?.message || okMsg, 'ok');
-          if (r?.app === id) paint(r); else await load();
+          if (r?.app === id && (!isGen || Array.isArray(r.config_files))) paint(r); else await load();
           reload().catch(() => {});
+          return true;
         } catch (e) {
           const m = errS(e); eB.appendChild(alrt('danger', '执行失败', m)); store.toast(`失败：${m}`, 'danger');
           if (b) { b.disabled = locked; b.textContent = orig; }
+          return false;
         }
       }
 
@@ -385,7 +430,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
               hd(h('strong', { style: { fontSize: '12.5px' } }, `隧道 #${i + 1}`), dBtn('删除', 'btn-sm btn-danger', () => { rules.splice(i, 1); paintRules(); })),
               fg(
                 fld('名称', tIn(p.name, 'ssh', { onInput: (e) => { p.name = e.target.value; } })),
-                fld('协议', sel([['tcp', 'TCP'], ['udp', 'UDP'], ['http', 'HTTP'], ['https', 'HTTPS']], p.type, { disabled: locked, onChange: (e) => { p.type = e.target.value; clr(s5); s5.appendChild(slot5(p)); } })),
+                fld('协议', sel([['tcp', 'TCP'], ['udp', 'UDP'], ['http', 'HTTP'], ['https', 'HTTPS']], p.type, { disabled: locked, onChange: (e) => { p.type = e.target.value; if (p.type === 'http' || p.type === 'https') p.remote_port = ''; else p.custom_domains = ''; clr(s5); s5.appendChild(slot5(p)); } })),
                 fld('内网 IP', tIn(p.local_ip, '127.0.0.1', { onInput: (e) => { p.local_ip = e.target.value; } })),
                 fld('内网端口', nIn(p.local_port, 1, 65535, { onInput: (e) => { p.local_port = e.target.value; } })),
                 s5)));
@@ -400,10 +445,11 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           for (const p of rules) {
             const name = p.name.trim();
             if (!name) continue;
-            const lp = +(p.local_port || 0); const rp = +(p.remote_port || 0);
+            const web = p.type === 'http' || p.type === 'https';
+            const lp = +(p.local_port || 0); const rp = web ? 0 : +(p.remote_port || 0);
             if (!Number.isInteger(lp) || lp < 1 || lp > 65535) { clr(eB); eB.appendChild(alrt('warn', '端口无效', `「${name}」内网端口须 1–65535`)); return; }
-            if ((p.type === 'tcp' || p.type === 'udp') && (!Number.isInteger(rp) || rp < 1 || rp > 65535)) { clr(eB); eB.appendChild(alrt('warn', '远端端口无效', `「${name}」须填 1–65535`)); return; }
-            vr.push({ name, type: p.type, local_ip: p.local_ip.trim() || '127.0.0.1', local_port: lp, remote_port: rp, custom_domains: p.custom_domains.split(',').map((s) => s.trim()).filter(Boolean) });
+            if (!web && (!Number.isInteger(rp) || rp < 1 || rp > 65535)) { clr(eB); eB.appendChild(alrt('warn', '远端端口无效', `「${name}」须填 1–65535`)); return; }
+            vr.push({ name, type: p.type, local_ip: p.local_ip.trim() || '127.0.0.1', local_port: lp, remote_port: rp, custom_domains: web ? p.custom_domains.split(',').map((s) => s.trim()).filter(Boolean) : [] });
           }
           const pl = { action: 'save', enabled: enSw.checked, server_addr: aIn.value.trim(), server_port: +(pIn.value || 7000), proxies: vr };
           if (tokF.input.value.trim()) pl.token = tokF.input.value.trim(); else if (tokF.clrBox?.checked) pl.clear_token = true;
@@ -436,7 +482,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const tpIn = nIn(+(d.tproxy_port ?? cfg.tproxy_port ?? defTp), 1, 65535);
         const mark = String(d.self_mark || '0xff');
         const area = h('textarea', { class: 'textarea mono', rows: '10', disabled: locked, placeholder: id === 'mihomo' ? 'YAML 配置…' : 'JSON 配置…' });
-        area.value = String(d.config_content ?? d.config_text ?? cfg.config_content ?? '');
+        const origCfg = String(d.config_content ?? d.config_text ?? cfg.config_content ?? '');
+        area.value = origCfg;
         const webUrl = rawW > 0 ? safeWeb(rawW, d.webui_path || '/ui') : '';
         const tpNote = alrt('info', `TPROXY 防环契约 · self_mark ${mark}`, `透明代理将接管 br-lan 至 :${tpIn.value}，出站须设置路由标记 ${mark} 防回环。`);
         const syncTp = () => { tpNote.style.display = mS.value === 'tproxy' ? 'block' : 'none'; };
@@ -452,11 +499,73 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           const tp = +(tpIn.value || defTp); const wp = +(wIn.value || 0);
           if (!Number.isInteger(tp) || tp < 1 || tp > 65535) { clr(eB); eB.appendChild(alrt('warn', 'TPROXY 端口无效', '须 1–65535')); return; }
           if (!Number.isInteger(wp) || wp < 0 || wp > 65535) { clr(eB); eB.appendChild(alrt('warn', '面板端口无效', '须 0–65535')); return; }
-          act({ action: 'save', enabled: restart ? true : enSw.checked, mode: mS.value, tproxy_port: tp, webui_port: wp, config_content: area.value, restart }, `${it.zh_name} 已保存${restart ? '并重启' : ''}`, b);
+          const pl = { action: 'save', enabled: enSw.checked, mode: mS.value, tproxy_port: tp, webui_port: wp, restart };
+          if (area.value !== origCfg) pl.config_content = area.value;
+          act(pl, `${it.zh_name} 已保存${restart ? '并重启' : ''}`, b);
         };
         const sOnly = dBtn('仅保存', 'btn-sm', () => svP(false, sOnly));
         const sRun = dBtn('保存并重启', 'btn-primary', () => svP(true, sRun));
         setFoot(logBtn, unBtn, sOnly, sRun);
+      } else if (isGen) {
+        const port = +(d.webui_port || it.webuiPort || 0);
+        const wUrl = port > 0 ? safeWeb(port, d.webui_path || it.webuiPath || '/') : '';
+        const svc = String(d.init_service || it.initService || '');
+        const cfgFiles = Array.isArray(d.config_files) ? d.config_files : [];
+        const bins = Array.isArray(d.bin_paths) ? d.bin_paths : (it.binPaths || []);
+        const sec = [
+          h('div', { class: 'soft-panel spread' },
+            row(8, dot(run ? 'ok' : ''), bdg(run ? 'ok' : 'muted', run ? '运行中' : '已停止'),
+              h('span', { class: 'hint' }, d.summary || (port > 0 ? `:${port}` : (svc || it.name)))),
+            run && wUrl ? btn(`打开管理台 (:${port})`, 'btn-sm btn-primary', () => openTab(wUrl)) : null),
+        ];
+        if (svc) {
+          const enSw = chk(d.enabled ?? it.enabled, locked);
+          enSw.addEventListener('change', () => {
+            const next = enSw.checked; enSw.disabled = true;
+            act({ action: next ? 'enable' : 'disable' }, `${it.zh_name} 已${next ? '开启' : '关闭'}开机自启`)
+              .then((ok) => { if (!ok) { enSw.checked = !next; enSw.disabled = locked; } });
+          });
+          sec.push(swRow('开机自启', `/etc/init.d/${svc}`, enSw), svcRow(false));
+          if (!run && cfgFiles.some((f) => String(f?.path || '').startsWith('/etc/config/'))) {
+            sec.push(h('div', { class: 'hint' }, '若启动后未持续运行，请在下方配置中确认 enabled 选项为 1 后点「保存并重启」。'));
+          }
+        }
+        const fBs = [logBtn, unBtn];
+        if (cfgFiles.length) {
+          if (selIdx < 0 || selIdx >= cfgFiles.length) selIdx = 0;
+          const roNote = h('span', { class: 'hint' }, '只读文件');
+          const area = h('textarea', { class: 'textarea mono', rows: '10' });
+          const saveCfg = (restart, b) => {
+            const f = cfgFiles[selIdx];
+            if (!f || f.writable === false) return;
+            act({ action: 'save', config_path: f.path, config_content: area.value, restart }, `${it.zh_name} 配置已保存${restart ? '并重启' : ''}`, b);
+          };
+          const svCfgB = dBtn('保存配置', '', () => saveCfg(false, svCfgB));
+          const svRstB = svc ? dBtn('保存并重启', 'btn-primary', () => saveCfg(true, svRstB)) : null;
+          const syncFile = () => {
+            const f = cfgFiles[selIdx] || {};
+            const fp = String(f.path || '');
+            const ro = locked || f.writable === false;
+            area.value = drafts.has(fp) ? drafts.get(fp) : String(f.content ?? '');
+            area.disabled = ro; roNote.hidden = f.writable !== false;
+            svCfgB.disabled = ro; if (svRstB) svRstB.disabled = ro;
+          };
+          area.addEventListener('input', () => { drafts.set(String(cfgFiles[selIdx]?.path || ''), area.value); });
+          const fPick = cfgFiles.length > 1
+            ? sel(cfgFiles.map((f, i) => [String(i), `${f.path}${f.writable === false ? ' (只读)' : ''}`]), String(selIdx), { onChange: (e) => { selIdx = +e.target.value || 0; syncFile(); } })
+            : h('span', { class: 'mono hint', style: S_BRK12 }, String(cfgFiles[0].path || ''));
+          syncFile();
+          sec.push(stk(6, hd(h('strong', { style: S_F13 }, '配置文件'), roNote), fPick, area));
+          fBs.push(svCfgB, svRstB);
+        } else if (bins.length && !svc) {
+          sec.push(h('div', { class: 'soft-panel stack', style: { gap: '6px' } },
+            h('strong', { style: S_F13 }, '已安装命令行工具'),
+            ...bins.map((bp) => h('span', { class: 'mono', style: S_BRK12 }, bp))));
+          fBs.push(btn('前往终端使用', 'btn-primary', () => { store.closeModal(); store.navigate('services/tools'); }));
+        }
+        sec.push(lB);
+        body.appendChild(stk(10, ...sec));
+        setFoot(...fBs);
       } else {
         const port = +(d.webui_port || it.webuiPort || 16601);
         const wUrl = safeWeb(port, d.webui_path || it.webuiPath || '/');
@@ -476,10 +585,29 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   // Single-Primary-CTA App Store Cards
   // -------------------------------------------------------------------------
 
+  async function installMihomoApp(b) {
+    if (locked) return;
+    const orig = b.textContent;
+    b.disabled = true; b.textContent = '安装中…';
+    try {
+      const r = await api.post('/api/system/app-config', { app: 'mihomo', action: 'install_mihomo' }, T180);
+      if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
+      store.toast(r?.message || `Mihomo${r?.version ? ` ${r.version}` : ''} 已安装`, 'ok');
+      await reload();
+    } catch (e) {
+      const m = errS(e); showCmd('Mihomo 安装异常', m, 'danger'); store.toast(`安装失败：${m}`, 'danger');
+      b.disabled = locked; b.textContent = orig;
+    }
+  }
+
   function cardItem(it) {
     const stDot = it.running ? 'ok' : it.installed ? 'info' : it.partial ? 'warn' : '';
     const stTxt = it.running ? '运行中' : it.installed ? '已安装' : it.partial ? '缺组件' : '未安装';
-    const sum = it.summary || (it.installed && it.webuiPort > 0 ? `WebUI :${it.webuiPort}` : '') || (it.installed && it.routeTarget ? '已集成管理页' : '');
+    const sum = it.installed && it.isLuciPkg
+      ? 'FerroOS 无 LuCI 界面，请安装底层核心包'
+      : it.installed && !it.hasModal && !it.hasGenericModal && !it.routeTarget && it.binPaths.length > 0
+        ? `命令行: ${it.binPaths[0]}`
+        : it.summary || (it.installed && it.webuiPort > 0 ? `WebUI :${it.webuiPort}` : '') || (it.installed && it.initService ? `服务: ${it.initService}` : '') || (it.installed && it.routeTarget ? '已集成管理页' : '');
     const cLbl = CATS[it.category]?.[0] || '组件';
     let fL; let fR;
     if (it.partial) {
@@ -487,15 +615,32 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       const fb = dBtn('补齐组件', 'btn-sm btn-primary', () => pkgOp(fb, 'install', it.install_pkgs.join(','), `已补齐 ${it.zh_name}`));
       fR = fb;
     } else if (!it.installed) {
-      fL = bdg('muted', cLbl);
-      fR = it.manualOnly ? btn('安装指引', 'btn-sm', () => openGuide(it))
-        : (() => { const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`)); return ib; })();
+      if (it.appId === 'mihomo') {
+        fL = btn('手动指引', 'btn-sm btn-ghost', () => openGuide(it));
+        const ib = dBtn('一键安装', 'btn-sm btn-primary', () => installMihomoApp(ib));
+        fR = ib;
+      } else {
+        fL = bdg('muted', cLbl);
+        fR = it.manualOnly ? btn('安装指引', 'btn-sm', () => openGuide(it))
+          : (() => { const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`)); return ib; })();
+      }
     } else if (it.hasModal) {
       fL = h('span', { class: 'hint', style: { fontSize: '12px' } }, cLbl);
       fR = btn('配置', 'btn-sm btn-primary', () => openModal(it));
+    } else if (it.hasGenericModal) {
+      const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
+      fL = wUrl ? btn(`打开 :${it.webuiPort}`, 'btn-sm', () => openTab(wUrl))
+        : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : h('span', { class: 'hint', style: { fontSize: '12px' } }, cLbl));
+      fR = btn('管理', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.routeTarget) {
       fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : bdg('info', '内置');
-      fR = btn('打开', 'btn-sm btn-primary', () => store.navigate(it.routeTarget));
+      fR = btn(it.isCliTool ? '去终端' : '打开', 'btn-sm btn-primary', () => store.navigate(it.routeTarget));
+    } else if (it.isLuciPkg) {
+      fL = bdg('warn', '无 LuCI');
+      fR = isCore(it) ? bdg('info', '核心') : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED }) : bdg('muted', cLbl));
+    } else if (it.binPaths.length > 0) {
+      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : bdg('muted', cLbl);
+      fR = btn('去终端', 'btn-sm btn-primary', () => store.navigate('services/tools'));
     } else {
       fL = bdg('muted', cLbl);
       fR = isCore(it) ? bdg('info', '核心') : dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED });
@@ -526,7 +671,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
   const nameCell = (r, core) => stk(2,
     row(6, h('strong', null, r.zh_name && r.zh_name !== r.name ? r.zh_name : r.name),
-      r.category && CATS[normCat(r.category)] ? bdg(normCat(r.category) === 'system_core' ? 'muted' : 'info', CATS[normCat(r.category)][0]) : null,
+      r.category && isKnownCat(r.category) ? bdg(normCat(r.category) === 'system_core' ? 'muted' : 'info', CATS[normCat(r.category)][0]) : null,
       core && isCore(r) ? bdg('ok', '核心') : null),
     h('span', { class: 'mono hint' }, r.name));
 
@@ -571,7 +716,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         pts.push(hd(bdg('info', `搜索结果 (${rows.length})`), btn('清除', 'btn-sm btn-ghost', () => clr(srcHost))), tbl([
           { key: 'name', label: '名称 / 包名', render: (x) => nameCell(x, false) },
           { key: 'version', label: '版本', mono: true },
-          { key: 'zh_desc', label: '说明', render: (x) => x.zh_desc || x.description || '--' },
+          { key: 'zh_desc', label: '说明', render: (x) => { const d = x.zh_desc || x.description || '--'; return /^luci(-|$)/.test(x.name) ? row(6, bdg('warn', '无 LuCI 框架'), h('span', null, d)) : d; } },
           { key: 'act', label: '操作', align: 'right', render: (x) => { if (x.installed || instSet.has(x.name)) return bdg('ok', '已安装'); const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', x.install_pkgs?.length ? x.install_pkgs.join(',') : x.name, `已安装 ${x.zh_name || x.name}`)); return ib; } },
         ], rows, '无匹配'));
       } else if (PKG_RE.test(q) && !instSet.has(q)) {
@@ -585,9 +730,11 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
   const updBtn = dBtn('刷新软件源', 'btn-sm', () => pkgOp(updBtn, 'update', '', '软件源索引已刷新'));
   const cnt = (k) => (k === 'all' ? items.length : k === 'installed' ? instN : items.filter((c) => c.category === k).length);
+  const extN = cnt('user_ext');
+  if (cat === 'user_ext' && !extN) { cat = 'all'; stateRef.pkgCat = 'all'; }
   const catBar = pills([
     ['all', `全部 (${cnt('all')})`], ['installed', `已安装 (${cnt('installed')})`],
-    ...['mesh_remote', 'proxy_sec', 'storage_dl', 'net_tools', 'drivers_fs'].map((k) => [k, `${CATS[k][0]} (${cnt(k)})`]),
+    ...['mesh_remote', 'proxy_sec', 'storage_dl', 'net_tools', 'drivers_fs', ...(extN > 0 ? ['user_ext'] : [])].map((k) => [k, `${CATS[k][0]} (${cnt(k)})`]),
   ], cat, (id) => { cat = id; stateRef.pkgCat = id; paintGrid(); });
 
   let fTm = null;

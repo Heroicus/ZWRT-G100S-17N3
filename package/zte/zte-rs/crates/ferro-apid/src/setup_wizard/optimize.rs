@@ -15,7 +15,7 @@ use crate::receipt::HwProgrammed;
 use crate::snapshot::BoardCapabilities;
 
 use super::audit::evaluate_audit;
-use super::collect::collect_audit_current;
+use super::collect::{collect_audit_current, has_active_proxy_core};
 use super::live_exec::{
     is_live_execution, is_setup_completed, mark_setup_completed, run_reload_sync,
     select_wifi_reload_plan, spawn_delayed_reload, spawn_delayed_wifi_full_restart,
@@ -425,6 +425,7 @@ pub fn handle_setup_optimize(
     let wifi_optimize = extract_bool_flex(body, "wifi_optimize").unwrap_or(true);
     let wifi_mlo = extract_bool_flex(body, "wifi_mlo").unwrap_or(true);
     let dns_optimize = extract_bool_flex(body, "dns_optimize").unwrap_or(true);
+    let dns_override = extract_bool_flex(body, "dns_override").unwrap_or(false);
 
     // 2. Capture pre-optimization audit state
     let before_cur = collect_audit_current(sysroot);
@@ -492,6 +493,8 @@ pub fn handle_setup_optimize(
                     let _net_guard = crate::wan_mode::lock_network_write(None)?;
                     uci_set_live("network.wan", "interface", false)?;
                     uci_set_live("network.wan.proto", "pppoe", false)?;
+                    uci_delete_quiet_live("network.wan.disabled");
+                    uci_delete_quiet_live("network.wan.auto");
                     if !pppoe_user.is_empty() {
                         uci_set_live("network.wan.username", &pppoe_user, false)?;
                     }
@@ -543,6 +546,8 @@ pub fn handle_setup_optimize(
                     let _net_guard = crate::wan_mode::lock_network_write(None)?;
                     uci_set_live("network.wan", "interface", false)?;
                     uci_set_live("network.wan.proto", "dhcp", false)?;
+                    uci_delete_quiet_live("network.wan.disabled");
+                    uci_delete_quiet_live("network.wan.auto");
                     uci_delete_quiet_live("network.wan.username");
                     uci_delete_quiet_live("network.wan.password");
                     uci_commit_live("network")
@@ -623,12 +628,23 @@ pub fn handle_setup_optimize(
                 uci_delete_quiet_live(&format!("{gref}.steering_flows"));
                 if before_cur.bridge_upstream_bare_pon || !before_cur.l2br_pon_omci_unmapped.is_empty()
                 {
-                    let _ = crate::live_hw::enable_l2br_untagged_params(None);
-                    if net_uci
+                    let explicit_disabled = net_uci
                         .iter()
-                        .any(|s| s.stype == "interface" && s.name == "wan_bridge")
-                    {
-                        let _ = uci_set_live("network.wan_bridge.l2br_untagged", "1", false);
+                        .find(|s| s.stype == "interface" && s.name == "wan_bridge")
+                        .and_then(|s| s.opt("l2br_untagged"))
+                        .map(|v| v.trim() == "0")
+                        .unwrap_or(false);
+                    if !explicit_disabled {
+                        let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(None);
+                        if !epon_ok && !gpon_ok {
+                            return Err("启用 NPU L2 桥 untagged 直通参数失败（l2br_epon_untagged / l2br_gpon_untagged）".to_string());
+                        }
+                        if net_uci
+                            .iter()
+                            .any(|s| s.stype == "interface" && s.name == "wan_bridge")
+                        {
+                            uci_set_live("network.wan_bridge.l2br_untagged", "1", false)?;
+                        }
                     }
                 }
                 uci_commit_live("network")?;
@@ -724,6 +740,13 @@ pub fn handle_setup_optimize(
             title: "智能流控 QoS 与拥塞控制",
             status: "skipped",
             detail: "未勾选智能流控与拥塞控制优化".to_string(),
+        });
+    } else if before_cur.wan_mode_bridge && !before_cur.sqm_enabled {
+        steps.push(OptimizeStep {
+            id: "qos",
+            title: "智能流控 QoS 与拥塞控制",
+            status: "skipped",
+            detail: "检测到光猫桥接模式，L2 透传流量不经过本机 L3 流控，已跳过默认启用 SQM".to_string(),
         });
     } else {
         let (target_down_kbps, target_up_kbps, target_autorate, sqm_profile, target_aql) =
@@ -1060,7 +1083,12 @@ pub fn handle_setup_optimize(
     } else {
         let mut ok = true;
         let mut err_msg = String::new();
+        let proxy_dns_active = has_active_proxy_core(sysroot);
         let protect_ipsec_dns = before_cur.ipsec_gw_dns_active;
+        let preserve_custom_dns =
+            !before_cur.dns_servers.is_empty() && !dns_override && dns_preset != DnsPreset::Keep;
+        let skip_upstream_override =
+            protect_ipsec_dns || (proxy_dns_active && !dns_override) || preserve_custom_dns;
         if live {
             let dhcp_uci = parse_uci_file(Path::new("/etc/config/dhcp"));
             let dns_ref = find_uci_section_ref(&dhcp_uci, "dhcp", "dnsmasq", |_| true)
@@ -1073,8 +1101,8 @@ pub fn handle_setup_optimize(
                     false,
                 )?;
                 uci_set_live(&format!("{dns_ref}.rebind_protection"), "1", false)?;
-                // When ipsec-gw split DNS is active, skip overwriting upstream servers to protect routing!
-                if !protect_ipsec_dns {
+                // Protect ipsec-gw split DNS, active proxy cores, and custom upstreams unless explicitly overridden.
+                if !skip_upstream_override {
                     match dns_preset {
                         DnsPreset::Keep => {}
                         DnsPreset::CnFast => {
@@ -1085,6 +1113,7 @@ pub fn handle_setup_optimize(
                         }
                         DnsPreset::Isp => {
                             uci_delete_quiet_live(&format!("{dns_ref}.server"));
+                            uci_set_live(&format!("{dns_ref}.noresolv"), "0", false)?;
                         }
                     }
                 }
@@ -1106,6 +1135,10 @@ pub fn handle_setup_optimize(
             projected.rebind_protection = true;
             let preset_desc = if protect_ipsec_dns {
                 "检测到已启用 ipsec-gw 分流 DNS，已保留原分流上游不覆盖"
+            } else if proxy_dns_active && !dns_override {
+                "检测到代理核心 (mihomo/sing-box/xray-core) 运行或启用中，已保留原上游 DNS 不覆盖"
+            } else if preserve_custom_dns {
+                "检测到已配置自定义上游 DNS，未强制覆盖（如需覆盖请显式确认）"
             } else {
                 match dns_preset {
                     DnsPreset::Keep => "保持当前上游 DNS 列表不变",

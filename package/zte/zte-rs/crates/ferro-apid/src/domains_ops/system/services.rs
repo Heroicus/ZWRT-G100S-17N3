@@ -10,7 +10,7 @@ use zte_sys::json::JsonWriter;
 
 use super::super::shared::{
     find_live_uci_section_ref, is_live_openwrt_sysroot, read_ttyd_uci_enabled, run_uci_cmd,
-    uci_set,
+    spawn_detached_shell_cmd, uci_set,
 };
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, parse_uci_file, write_board_header,
@@ -295,70 +295,136 @@ fn sync_optional_plugin_uci_live(name: &str, turn_on: bool) {
     }
 }
 
-fn apply_optional_plugin_toggle_live(
+fn notify_fttr_config_change_live() {
+    let _ = crate::live_hw::run_cmd_capture_timeout(
+        "ubus",
+        &[
+            "call",
+            "service",
+            "event",
+            r#"{"type":"config.change","data":{"package":"zte_fttr"}}"#,
+        ],
+        3000,
+    );
+}
+
+fn apply_optional_plugin_action_live(
     name: &str,
-    turn_on: bool,
+    action: &str,
     script_str: &str,
 ) -> (i32, &'static str, String) {
-    // `swanctl`: delegate to `ipsec-gw-ctl` when present (on `off`, only invoke
-    // `ipsec-gw-ctl disable` when IPsec-GW is active so non-IPsec custom dnsmasq
-    // configs are never disturbed, then stop + disable `swanctl` unconditionally).
-    if name == "swanctl" && Path::new("/usr/sbin/ipsec-gw-ctl").exists() {
-        let ipsec_active = Path::new("/etc/ipsec-gw/enabled").exists()
-            || read_uci_opt_bool(None, "/etc/config/ipsec_gw", "ipsec_gw", "enabled")
-                .unwrap_or(false);
-        if turn_on {
-            let res =
-                match crate::live_hw::run_cmd_capture_timeout("/usr/sbin/ipsec-gw-ctl", &["enable"], 25_000) {
-                    Ok((code, out, err)) => {
-                        (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
-                    }
+    let turn_on = matches!(action, "on" | "start" | "restart");
+    let exec_inner = || -> (i32, &'static str, String) {
+        // `swanctl`: delegate to `ipsec-gw-ctl` when present (on `off`/`stop`, only invoke
+        // `ipsec-gw-ctl disable` when IPsec-GW is active so non-IPsec custom dnsmasq
+        // configs are never disturbed, then stop + disable `swanctl` unconditionally).
+        if name == "swanctl" && Path::new("/usr/sbin/ipsec-gw-ctl").exists() {
+            let ipsec_active = Path::new("/etc/ipsec-gw/enabled").exists()
+                || read_uci_opt_bool(None, "/etc/config/ipsec_gw", "ipsec_gw", "enabled")
+                    .unwrap_or(false);
+            if turn_on {
+                let res = match crate::live_hw::run_cmd_capture_timeout(
+                    "/usr/sbin/ipsec-gw-ctl",
+                    &["enable"],
+                    40_000,
+                ) {
+                    Ok((code, out, err)) => (
+                        code,
+                        if code == 0 { "ok" } else { "failed" },
+                        merge_cmd_output(out, err),
+                    ),
                     Err(e) => (-1, "failed", e),
                 };
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            return res;
-        } else if ipsec_active {
-            let res =
-                match crate::live_hw::run_cmd_capture_timeout("/usr/sbin/ipsec-gw-ctl", &["disable"], 15_000) {
-                    Ok((code, out, err)) => {
-                        (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
-                    }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                return res;
+            } else if ipsec_active {
+                let res = match crate::live_hw::run_cmd_capture_timeout(
+                    "/usr/sbin/ipsec-gw-ctl",
+                    &["disable"],
+                    40_000,
+                ) {
+                    Ok((code, out, err)) => (
+                        code,
+                        if code == 0 { "ok" } else { "failed" },
+                        merge_cmd_output(out, err),
+                    ),
                     Err(e) => (-1, "failed", e),
                 };
-            let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 5000);
-            let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 5000);
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            return res;
+                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 10_000);
+                if action == "off" {
+                    let _ =
+                        crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                return res;
+            }
         }
-    }
 
-    sync_optional_plugin_uci_live(name, turn_on);
+        sync_optional_plugin_uci_live(name, turn_on);
 
-    let res = if turn_on {
-        let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["enable"], 8000);
-        let start_verb = if matches!(name, "ddnsto" | "ksmbd" | "miniupnpd" | "zmeshd" | "prplmesh") {
-            "restart"
+        let cmd_timeout = if name == "swanctl" { 40_000 } else { 8000 };
+        let res = if matches!(action, "on" | "off") {
+            if turn_on {
+                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["enable"], 8000);
+                let start_verb = if matches!(
+                    name,
+                    "ddnsto" | "ksmbd" | "miniupnpd" | "zmeshd" | "prplmesh"
+                ) {
+                    "restart"
+                } else {
+                    "start"
+                };
+                match crate::live_hw::run_cmd_capture_timeout(script_str, &[start_verb], cmd_timeout)
+                {
+                    Ok((code, out, err)) => (
+                        code,
+                        if code == 0 { "ok" } else { "failed" },
+                        merge_cmd_output(out, err),
+                    ),
+                    Err(e) => (-1, "failed", e),
+                }
+            } else {
+                let stop_res =
+                    match crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], cmd_timeout)
+                    {
+                        Ok((code, out, err)) => (
+                            code,
+                            if code == 0 { "ok" } else { "failed" },
+                            merge_cmd_output(out, err),
+                        ),
+                        Err(e) => (-1, "failed", e),
+                    };
+                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
+                stop_res
+            }
         } else {
-            "start"
-        };
-        match crate::live_hw::run_cmd_capture_timeout(script_str, &[start_verb], 8000) {
-            Ok((code, out, err)) => {
-                (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
+            let verb = if action == "restart" && name == "zte-fttrd" {
+                "restart"
+            } else {
+                action
+            };
+            match crate::live_hw::run_cmd_capture_timeout(script_str, &[verb], cmd_timeout) {
+                Ok((code, out, err)) => (
+                    code,
+                    if code == 0 { "ok" } else { "failed" },
+                    merge_cmd_output(out, err),
+                ),
+                Err(e) => (-1, "failed", e),
             }
-            Err(e) => (-1, "failed", e),
+        };
+        if name == "zte-fttrd" {
+            notify_fttr_config_change_live();
         }
-    } else {
-        let stop_res = match crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 8000) {
-            Ok((code, out, err)) => {
-                (code, if code == 0 { "ok" } else { "failed" }, merge_cmd_output(out, err))
-            }
-            Err(e) => (-1, "failed", e),
-        };
-        let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
-        stop_res
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        res
     };
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    res
+
+    if name == "swanctl" {
+        // Strict lock order: IPSEC_GW_LOCK -> PROXY_CTL_LOCK.
+        crate::ipsec_gw::with_ipsec_gw_lock(|| crate::app_store::with_proxy_ctl_lock(exec_inner))
+    } else {
+        exec_inner()
+    }
 }
 
 pub fn handle_system_services_get(
@@ -480,7 +546,10 @@ pub fn handle_system_service_action(
         return HttpResponse::error_json(404, "NOT_FOUND", "init.d service not found", request_id);
     }
 
-    if name == "ddnsto" && action == "on" && !ddnsto_has_configured_token(sysroot) {
+    if name == "ddnsto"
+        && matches!(action, "on" | "start" | "restart")
+        && !ddnsto_has_configured_token(sysroot)
+    {
         return HttpResponse::error_json_reason(
             400,
             "VALIDATION_ERROR",
@@ -490,7 +559,7 @@ pub fn handle_system_service_action(
         );
     }
     if name == "zte-fttrd"
-        && action == "on"
+        && matches!(action, "on" | "start" | "restart")
         && board.fttr_matrix.support_tier == zte_npu_ctl::fttr::FttrSupportTier::Unsupported
     {
         return HttpResponse::error_json_reason(
@@ -502,11 +571,30 @@ pub fn handle_system_service_action(
         );
     }
 
+    let is_managed_plugin = matches!(
+        name,
+        "swanctl"
+            | "ddnsto"
+            | "zte-fttrd"
+            | "zmeshd"
+            | "zmesh-agent"
+            | "prplmesh"
+            | "ksmbd"
+            | "miniupnpd"
+    );
     let live = is_live_openwrt_sysroot(sysroot);
     let (exit_code, status_str, output) = if live {
         let script_str = script.to_string_lossy().to_string();
-        if matches!(action, "on" | "off") {
-            apply_optional_plugin_toggle_live(name, action == "on", &script_str)
+        if name == "ferro-apid" && matches!(action, "restart" | "reload") {
+            let cmd = format!("sleep 1 && exec /etc/init.d/ferro-apid {action}");
+            match spawn_detached_shell_cmd(&cmd) {
+                Ok(()) => (0, "accepted", "scheduled detached self-restart".to_string()),
+                Err(e) => (-1, "failed", e),
+            }
+        } else if matches!(action, "on" | "off")
+            || (is_managed_plugin && matches!(action, "start" | "stop" | "restart"))
+        {
+            apply_optional_plugin_action_live(name, action, &script_str)
         } else {
             if name == "ttyd" {
                 let ttyd_ref = find_live_uci_section_ref("ttyd", "ttyd", |_| true)

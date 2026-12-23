@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.5 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 4.6 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -40,8 +40,10 @@ const TZS = [
 ].map(([z, t, c, o]) => ({ z, t, l: `${c} (UTC${o}) · ${z}` }));
 
 const WDAYS = '日一二三四五六'.split('').map((d, i) => [String(i), `每周${d}`]);
-const RB_MARK = '# ferro-scheduled-reboot';
-const RB_CMD = 'sleep 70 && touch /etc/banner && reboot';
+const RB_MARK = '# ferro-auto-reboot';
+const RB_MARKS = new Set(['# ferro-auto-reboot', '# ferro-scheduled-reboot', '# FerroOS 定时重启']);
+const RB_CMD = 'sleep 70 && touch /etc/banner && /sbin/reboot';
+const isRbCmd = (c) => c === RB_CMD || c === 'sleep 70 && touch /etc/banner && reboot';
 const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/;
 const OTA_CH = 1048576;
 const OTA_MAX = 67108864;
@@ -153,12 +155,15 @@ function parseCron(raw) {
   for (const ln of String(raw || '').split(/\r?\n/)) {
     const t = ln.trim();
     if (!t) continue;
-    if (t === RB_MARK) { mg = true; continue; }
+    if (RB_MARKS.has(t)) { mg = true; continue; }
     if (t.startsWith('#')) { mg = false; continue; }
-    const p = t.split(/\s+/);
+    const lo = t.toLowerCase();
+    const hasInlineMark = lo.includes('# ferro-auto-reboot') || lo.includes('# ferro-scheduled-reboot');
+    const clean = hasInlineMark ? t.replace(/\s+#\s*ferro-(?:auto|scheduled)-reboot\b.*$/i, '').trim() : t;
+    const p = clean.split(/\s+/);
     if (p.length < 6) { mg = false; continue; }
     const command = p.slice(5).join(' ');
-    const isReboot = mg || command === RB_CMD;
+    const isReboot = mg || hasInlineMark || isRbCmd(command);
     mg = false;
     out.push({ raw: t, min: p[0], hour: p[1], dom: p[2], mon: p[3], dow: p[4], schedule: p.slice(0, 5).join(' '), command, isReboot });
   }
@@ -182,7 +187,12 @@ function upsertRebootCron(raw, mode, dow, hr, mn) {
   let skip = false;
   for (const ln of String(raw || '').split(/\r?\n/)) {
     const t = ln.trim();
-    if (t === RB_MARK) { skip = true; continue; }
+    const lo = t.toLowerCase();
+    if (lo.includes('# ferro-auto-reboot') || lo.includes('# ferro-scheduled-reboot')) {
+      skip = RB_MARKS.has(t);
+      continue;
+    }
+    if (RB_MARKS.has(t)) { skip = true; continue; }
     if (skip) {
       if (!t) continue;
       skip = false;
@@ -190,14 +200,18 @@ function upsertRebootCron(raw, mode, dow, hr, mn) {
     }
     if (t && !t.startsWith('#')) {
       const p = t.split(/\s+/);
-      if (p.length >= 6 && p.slice(5).join(' ') === RB_CMD) continue;
+      if (p.length >= 6 && isRbCmd(p.slice(5).join(' '))) continue;
     }
     kept.push(ln);
   }
   while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
   if (mode === 'daily' || mode === 'weekly') {
+    const parsedHr = Number(hr);
+    const parsedMn = Number(mn);
+    const safeHr = Number.isFinite(parsedHr) ? Math.max(0, Math.min(23, Math.trunc(parsedHr))) : 4;
+    const safeMn = Number.isFinite(parsedMn) ? Math.max(0, Math.min(59, Math.trunc(parsedMn))) : 0;
     if (kept.length) kept.push('');
-    kept.push(RB_MARK, `${Math.max(0, Math.min(59, +mn || 0))} ${Math.max(0, Math.min(23, +hr || 4))} * * ${mode === 'weekly' ? String(dow || '0') : '*'} ${RB_CMD}`);
+    kept.push(`${safeMn} ${safeHr} * * ${mode === 'weekly' ? String(dow || '0') : '*'} ${RB_CMD} ${RB_MARK}`);
   }
   return kept.length ? `${kept.join('\n')}\n` : '';
 }
@@ -261,7 +275,7 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
         const d = await res.json().catch(() => null);
         const cur = String(d?.boot_id || '').trim();
         const chg = Boolean(baseBoot && cur && cur !== baseBoot);
-        if (chg || seenDown) {
+        if (baseBoot ? chg : seenDown) {
           okBack = true; stop();
           if (onBadge) onBadge('ok', '已上线');
           fill.style.width = '100%'; fill.style.background = 'var(--green-dot)';
@@ -313,6 +327,10 @@ function genCard(ctx, g, genErr, ota, reload) {
   const tIn = h('input', { class: 'input mono', type: 'text', value: g.timezone, disabled: dis, placeholder: 'CST-8' });
   tIn.value = g.timezone;
   zSel.addEventListener('change', () => { const hit = opts.find((o) => o.z === zSel.value); if (hit) tIn.value = hit.t; });
+  const ntpChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: Boolean(g.ntp_enabled), disabled: dis });
+  ntpChk.checked = Boolean(g.ntp_enabled);
+  const ntpIn = h('input', { class: 'input mono', type: 'text', value: (g.ntp_servers || []).join(', '), disabled: dis, placeholder: 'ntp.aliyun.com, ntp.tencent.com' });
+  ntpIn.value = (g.ntp_servers || []).join(', ');
 
   const errBox = h('div', null);
   const svBtn = mkB('保存设置', 'btn-sm btn-primary', async () => {
@@ -321,13 +339,15 @@ function genCard(ctx, g, genErr, ota, reload) {
     const hostname = hIn.value.trim();
     const zonename = zSel.value.trim() || 'Asia/Shanghai';
     const timezone = tIn.value.trim() || 'CST-8';
+    const ntp_enabled = Boolean(ntpChk.checked);
+    const ntp_servers = ntpIn.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
     if (!hostname || hostname.length > 63 || !HOST_RE.test(hostname)) {
       errBox.appendChild(A('warn', '主机名无效', '须符合 RFC 1123（字母/数字/-/.，1~63 位，不支持 _）。'));
       return;
     }
     svBtn.disabled = true; svBtn.textContent = '保存中…';
     try {
-      await ctx.api.post('/api/system/general', { hostname, timezone, zonename }, T15);
+      await ctx.api.post('/api/system/general', { hostname, timezone, zonename, ntp_enabled, ntp_servers }, T15);
       ctx.store.toast(`常规设置已保存 (${hostname})`, 'ok');
       if (reload) await reload();
     } catch (e) {
@@ -344,6 +364,8 @@ function genCard(ctx, g, genErr, ota, reload) {
       fld('路由器主机名', hIn, hint('字母、数字、- 与 .（RFC 1123）')),
       fld('地区与时区', zSel),
       fld('POSIX 时区', tIn, hint('切换地区自动同步')),
+      swRow('NTP 时间同步', g.current_time_utc ? `UTC ${g.current_time_utc}` : '自动校时', ntpChk),
+      fld('NTP 服务器', ntpIn, hint('多个地址用逗号或空格分隔')),
       h('div', { class: 'soft-panel spread', style: { gap: '10px' } },
         h('div', null, h('div', { style: { fontWeight: 600, fontSize: '13.5px' } }, '一键满速优化向导'), hint('Wi-Fi 7 固定信道、NPU 卸载与 DNS 体检')),
         mkB('打开向导', 'btn-sm', () => ctx.store.navigate('system/setup'))
@@ -375,8 +397,8 @@ function cpuCard(ctx, g, genErr, reload) {
   const curK = Number(cf.cur_freq_khz || 0) || (g.cpu_cur_mhz != null ? +g.cpu_cur_mhz * 1000 : 0);
   const curG = String(cf.governor || cf.saved_governor || '').trim().toLowerCase();
   const dis = isRo(ctx) || Boolean(genErr);
-  const iMin = nearF(freqs, Number(cf.min_freq_khz || cf.saved_min_khz || lowF));
-  const iMax = Math.max(iMin, nearF(freqs, Number(cf.max_freq_khz || cf.saved_max_khz || hiF)));
+  const iMin = nearF(freqs, Number(cf.saved_min_khz || cf.min_freq_khz || lowF));
+  const iMax = Math.max(iMin, nearF(freqs, Number(cf.saved_max_khz || cf.max_freq_khz || hiF)));
 
   const ps = [
     { id: 'perf', g: hasG('performance') ? 'performance' : autoG, l: '满速运行（推荐）', mn: nearF(freqs, 688128), mx: hiF },
@@ -589,6 +611,8 @@ async function otaTab(ctx, reload) {
   const gr = gS.status === 'fulfilled' && gS.value ? gS.value : {};
   const g = {
     hostname: gr.hostname || 'FerroOS', timezone: gr.timezone || 'CST-8', zonename: gr.zonename || 'Asia/Shanghai',
+    current_time_utc: gr.current_time_utc || '', ntp_enabled: gr.ntp_enabled !== false,
+    ntp_servers: Array.isArray(gr.ntp_servers) ? gr.ntp_servers : [],
     uptime_sec: gr.uptime_sec, loadavg: gr.loadavg || '', mem_total_kib: gr.mem_total_kib, mem_available_kib: gr.mem_available_kib,
     cpu_opp_max_mhz: gr.cpu_opp_max_mhz || 1200, cpu_cur_mhz: gr.cpu_cur_mhz, soc_temp_millic: gr.soc_temp_millic, cpufreq: gr.cpufreq || null,
     heyang_nand_read_only_guard: Boolean(gr.heyang_nand_read_only_guard || ota.heyang_read_only_guard),
@@ -599,7 +623,7 @@ async function otaTab(ctx, reload) {
   const memA = ota.mem_available_bytes || (g.mem_available_kib ? g.mem_available_kib * 1024 : 0);
   const locked = isRo(ctx);
   const nandRo = g.heyang_nand_read_only_guard;
-  let st = { ...ota }; let keep = ota.keep_config !== false; let autoAp = false;
+  let st = { ...ota }; let keep = ota.keep_config !== false; let keepLocked = false; let autoAp = false;
   let pollTm = null; let stopRb = null; let hero = null;
   const bn = h('div', { style: { display: 'none' } });
   const stopP = () => { if (pollTm) { clearInterval(pollTm); pollTm = null; } };
@@ -651,14 +675,14 @@ async function otaTab(ctx, reload) {
     if (locked || nandRo) return;
     const nv = fVer(st.latest_version || st.target_version || '新版本');
     const go = mkB('开始下载并升级', 'btn-primary', async () => {
-      ctx.store.closeModal(); autoAp = true;
+      ctx.store.closeModal(); autoAp = true; keepLocked = true;
       try {
         const r = await ctx.api.post('/api/system/ota/apply', { action: 'download', keep_config: keep }, { timeoutMs: 25000 });
         st = { ...st, ...(r || {}), phase: r?.phase && r.phase !== 'idle' ? r.phase : 'downloading', state_error: null };
         paintOta(st, '');
         if (st.phase === 'ready' && st.ready_to_flash) await execApply(); else startPoll();
       } catch (e) {
-        autoAp = false; st = { ...st, phase: 'error', state_error: errS(e) }; paintOta(st, '');
+        autoAp = false; keepLocked = false; st = { ...st, phase: 'error', state_error: errS(e) }; paintOta(st, '');
         ctx.store.toast(`启动下载失败：${errS(e)}`, 'danger');
       }
     });
@@ -673,14 +697,17 @@ async function otaTab(ctx, reload) {
     autoAp = false; stopP();
     try {
       const r = await ctx.api.post('/api/system/ota/apply', { action: 'cancel' }, T15);
-      st = { ...st, ...(r || {}) }; paintOta(st, '');
+      st = { ...st, ...(r || {}) };
+      if ((st.phase || 'idle') === 'idle') keepLocked = false;
+      paintOta(st, '');
       ctx.store.toast(st.phase === 'idle' ? '已取消升级' : `当前状态：${st.phase}`, st.phase === 'idle' ? 'info' : 'warn');
     } catch (e) { ctx.store.toast(`取消失败：${errS(e)}`, 'danger'); }
   }
 
   const mkKeep = () => {
-    const c = h('input', { type: 'checkbox', checked: keep, disabled: locked, onChange: () => { keep = c.checked; } });
-    return h('label', { class: 'row', style: { gap: '8px', cursor: locked ? 'not-allowed' : 'pointer', fontSize: '13px' } }, c, h('span', null, '保留当前配置'));
+    const dis = locked || keepLocked || autoAp || busyP(st.phase) || st.phase === 'flashing';
+    const c = h('input', { type: 'checkbox', checked: keep, disabled: dis, onChange: () => { keep = c.checked; } });
+    return h('label', { class: 'row', style: { gap: '8px', cursor: dis ? 'not-allowed' : 'pointer', fontSize: '13px' } }, c, h('span', null, '保留当前配置'));
   };
 
   function paintOta(s, at, prevBootId = '') {

@@ -562,6 +562,15 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
             if enc == "sae-compat" {
                 run_uci_set_kv(&format!("wireless.{sec_ref}.ieee80211w"), "0")
                     .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+            } else if enc == "sae" {
+                run_uci_set_kv(&format!("wireless.{sec_ref}.ieee80211w"), "2")
+                    .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.gcmp256")]);
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.sae_ext_key")]);
+            } else {
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.ieee80211w")]);
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.gcmp256")]);
+                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.sae_ext_key")]);
             }
             if enc == "none" || enc == "owe" {
                 let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.key")]);
@@ -628,6 +637,8 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
 
     run_uci(&["commit", "wireless"]).map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
     crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-    spawn_full_wifi_restart();
+    if !extract_json_bool(body, "skip_reload").unwrap_or(false) {
+        spawn_full_wifi_restart();
+    }
     Ok(true)
 }

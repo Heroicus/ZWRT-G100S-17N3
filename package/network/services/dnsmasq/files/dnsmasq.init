@@ -1246,6 +1246,13 @@ dnsmasq_start()
 	config_foreach filter_dnsmasq ipset dnsmasq_ipset_add "$cfg"
 	echo >> "$CONFIGFILE_TMP"
 
+	for extra_confdir in /etc/dnsmasq.d /tmp/dnsmasq.d; do
+		if [ -d "$extra_confdir" ] && [ "$extra_confdir" != "${dnsmasqconfdir%/}" ]; then
+			xappend "--conf-dir=$extra_confdir"
+			append EXTRA_MOUNT "$extra_confdir"
+		fi
+	done
+
 	mv -f "$CONFIGFILE_TMP" "$CONFIGFILE"
 	mv -f "$HOSTFILE_TMP" "$HOSTFILE"
 
@@ -1293,7 +1300,7 @@ dnsmasq_start()
 	if [ "$dns_redirect" = 1 ]; then
 		nft add table inet dnsmasq
 		nft add chain inet dnsmasq prerouting "{ type nat hook prerouting priority -95; policy accept; }"
-		nft add rule inet dnsmasq prerouting "meta nfproto { ipv4, ipv6 } udp dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
+		nft add rule inet dnsmasq prerouting "meta nfproto { ipv4, ipv6 } meta l4proto { tcp, udp } th dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
 	fi
 }
 

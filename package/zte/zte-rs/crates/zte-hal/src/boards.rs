@@ -509,18 +509,18 @@ pub const BOARD_G100P_17N6: BoardProfile = BoardProfile {
     soc: SocFamily::Zx279133,
     ram_mb: 512,
     flash: BOARD_G100S_17N3.flash,
-    // DTS defines G100_NO_FTTR and deletes sfp-mux properties: downstream FTTR optical
-    // bus and control paths are NOT enabled in firmware on 17N6 (VID 11).
+    // Downstream FTTR hardware parity with G100S-17N3 matches zx279133-zte-g100p-17n6.dts
+    // (UX3326S on I2C-1 @ 0x60 with /bob_ux3326s.bin calibration from mtd3).
     optical: OpticalBusSpec {
         upstream_i2c_bus: 0,
         upstream_bosa_chip: "GN28L96",
         upstream_i2c_addr: 0x50,
         txp_gpio: "gpio2.2",
         pon_power_gpio: Some("gpio2.4"),
-        fttr_i2c_bus: None,
-        fttr_bosa_chip: None,
-        fttr_i2c_addr: None,
-        fttr_cal_file: None,
+        fttr_i2c_bus: Some(1),
+        fttr_bosa_chip: Some("UX3326S"),
+        fttr_i2c_addr: Some(0x60),
+        fttr_cal_file: Some("/bob_ux3326s.bin"),
         companion_chip: Some("ZX279201"),
         companion_spi_bus: Some("ssp0.0"),
     },
@@ -781,20 +781,20 @@ mod tests {
     use crate::ports::optical_bus_routing;
 
     #[test]
-    fn p007_17n6_clears_fttr_optical_fields_while_17n3_boards_keep_fttr() {
-        assert!(!BOARD_G100P_17N6.has_fttr_miniolt());
-        assert_eq!(BOARD_G100P_17N6.optical.fttr_i2c_bus, None);
-        assert_eq!(BOARD_G100P_17N6.optical.fttr_bosa_chip, None);
-        assert_eq!(BOARD_G100P_17N6.optical.fttr_i2c_addr, None);
-        assert_eq!(BOARD_G100P_17N6.optical.fttr_cal_file, None);
+    fn p007_17n6_and_17n3_boards_match_fttr_dts_fields() {
+        assert!(BOARD_G100P_17N6.has_fttr_miniolt());
+        assert_eq!(BOARD_G100P_17N6.optical.fttr_i2c_bus, Some(1));
+        assert_eq!(BOARD_G100P_17N6.optical.fttr_bosa_chip, Some("UX3326S"));
+        assert_eq!(BOARD_G100P_17N6.optical.fttr_i2c_addr, Some(0x60));
+        assert_eq!(BOARD_G100P_17N6.optical.fttr_cal_file, Some("/bob_ux3326s.bin"));
         assert_eq!(BOARD_G100P_17N6.optical.upstream_bosa_chip, "GN28L96");
 
         let routing_n6 = optical_bus_routing(&BOARD_G100P_17N6);
-        assert!(!routing_n6.fttr_supported);
-        assert_eq!(routing_n6.fttr_i2c_dev, None);
-        assert_eq!(routing_n6.fttr_bosa_chip, None);
-        assert_eq!(routing_n6.fttr_i2c_addr, None);
-        assert_eq!(routing_n6.fttr_cal_file, None);
+        assert!(routing_n6.fttr_supported);
+        assert_eq!(routing_n6.fttr_i2c_dev.as_deref(), Some("/dev/i2c-1"));
+        assert_eq!(routing_n6.fttr_bosa_chip, Some("UX3326S"));
+        assert_eq!(routing_n6.fttr_i2c_addr, Some(0x60));
+        assert_eq!(routing_n6.fttr_cal_file, Some("/bob_ux3326s.bin"));
 
         assert!(BOARD_G100S_17N3.has_fttr_miniolt());
         assert_eq!(BOARD_G100S_17N3.optical.fttr_i2c_bus, Some(1));

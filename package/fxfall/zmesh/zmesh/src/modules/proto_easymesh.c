@@ -10,6 +10,7 @@
 #include <string.h>
 
 static uint16_t g_em_mid = 1U;
+static uint8_t g_em_local_al_mac[6];
 
 static int easymesh_match(const struct zmesh_rx_frame *rx)
 {
@@ -111,7 +112,34 @@ static zmesh_err_t easymesh_lower_intent(const struct zmesh_node_ir *target,
 	memcpy(tx_out->dst_mac, ZMESH_1905_MCAST_MAC, 6U);
 	band = (intent->channel_5g > 0U) ? ZMESH_1905_BAND_5G : ZMESH_1905_BAND_24G;
 	return zmesh_1905_build_autocfg_renew(tx_out->buf, sizeof(tx_out->buf), &tx_out->len,
-					      g_em_mid++, target->al_mac, band);
+					      g_em_mid++, g_em_local_al_mac, band);
+}
+
+static int easymesh_on_rx_cmdu(const struct zmesh_mod_host_api *host,
+			       const uint8_t src_mac[6], uint16_t msg_type,
+			       uint16_t mid, uint8_t flags,
+			       const uint8_t *tlv_buf, size_t tlv_len)
+{
+	(void)src_mac;
+	(void)msg_type;
+	(void)mid;
+	(void)flags;
+	(void)tlv_buf;
+	(void)tlv_len;
+	if (host && !zmesh_mac_is_zero(host->local_al_mac))
+		memcpy(g_em_local_al_mac, host->local_al_mac, 6U);
+	return 0;
+}
+
+static zmesh_err_t easymesh_exec_action(const struct zmesh_mod_host_api *host,
+					struct zmesh_node_ir *target,
+					const struct zmesh_action_ir *act)
+{
+	(void)target;
+	(void)act;
+	if (host && !zmesh_mac_is_zero(host->local_al_mac))
+		memcpy(g_em_local_al_mac, host->local_al_mac, 6U);
+	return ZMESH_ERR_UNSUPPORTED;
 }
 
 static zmesh_err_t easymesh_lower_roam(const struct zmesh_node_ir *target,
@@ -131,7 +159,9 @@ static const struct zmesh_proto_ops g_easymesh_ops = {
 	.match_frame  = easymesh_match,
 	.decode_to_ir = easymesh_decode,
 	.lower_intent = easymesh_lower_intent,
-	.lower_roam   = easymesh_lower_roam
+	.lower_roam   = easymesh_lower_roam,
+	.on_rx_cmdu   = easymesh_on_rx_cmdu,
+	.exec_action  = easymesh_exec_action
 };
 
 static const struct zmesh_mod_desc g_easymesh_desc = {

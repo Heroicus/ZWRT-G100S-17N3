@@ -10,6 +10,52 @@ OEM_DIR=/etc/zte-miniolt
 OEM_BIN="$OEM_DIR/xpondrvARM32.bin"
 OEM_LOADER="$OEM_DIR/lib/ld-linux-armhf.so.3"
 WORKDIR=/var/run/zte-miniolt
+OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
+OLT_OWNER_FLOCK="${OLT_OWNER_FLOCK:-${OLT_OWNER_LOCK}.flock}"
+
+miniolt_owner_lock_read_competitor() {
+	local cur_owner="" cur_pid="" line
+	[ -f "$OLT_OWNER_LOCK" ] || return 1
+
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			owner=*) cur_owner="${line#owner=}" ;;
+			pid=*) cur_pid="${line#pid=}" ;;
+		esac
+	done < "$OLT_OWNER_LOCK"
+
+	case "$cur_pid" in
+		''|*[!0-9]*)
+			logger -t zte-miniolt -p daemon.err "OLT_LOCK_IO_ERROR: invalid PID in $OLT_OWNER_LOCK; refusing start"
+			return 0
+			;;
+	esac
+	if [ -z "$cur_owner" ]; then
+		logger -t zte-miniolt -p daemon.err "OLT_LOCK_IO_ERROR: missing owner in $OLT_OWNER_LOCK; refusing start"
+		return 0
+	fi
+	[ "$cur_owner" = "zte-miniolt" ] && return 1
+	if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null; then
+		logger -t zte-miniolt -p daemon.err "OLT_OWNER_CONFLICT: /dev/peripheral held by $cur_owner (pid=$cur_pid); refusing zte-miniolt start"
+		return 0
+	fi
+	# Read-only: leave stale-lock reclamation to run-miniolt.sh under flock.
+	return 1
+}
+
+miniolt_owner_lock_held_by_competitor() {
+	if command -v flock >/dev/null 2>&1; then
+		mkdir -p "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
+		(
+			flock 9 || exit 2
+			miniolt_owner_lock_read_competitor && exit 0
+			exit 10
+		) 9>"$OLT_OWNER_FLOCK"
+		[ "$?" -eq 10 ] && return 1
+		return 0
+	fi
+	miniolt_owner_lock_read_competitor
+}
 
 EXTRA_COMMANDS="ready"
 EXTRA_HELP="	ready	Check if companion mini-OLT hardware and imported runtime files are ready"
@@ -51,6 +97,9 @@ start_service() {
 		enabled="$(uci -q get zte-miniolt.main.enabled || echo 0)"
 		[ "$enabled" = "1" ] || return 0
 	fi
+	if miniolt_owner_lock_held_by_competitor; then
+		return 1
+	fi
 	if ! miniolt_check_prereqs; then
 		assert_laser_off
 		logger -t zte-miniolt "prerequisites missing; run 'zte-miniolt-ctl import-oem <dir>' first"
@@ -64,6 +113,7 @@ start_service() {
 }
 
 stop_service() {
+	miniolt_owner_lock_held_by_competitor && return 0
 	assert_laser_off
 	local p
 	for p in /sys/class/net/fttr0/device/fttr_gem_list /sys/class/net/fttr0/fttr_gem_list; do

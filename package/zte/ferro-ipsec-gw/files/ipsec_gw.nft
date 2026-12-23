@@ -13,7 +13,7 @@ table inet ipsec_gw {
         elements = {
             0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
             169.254.0.0/16, 172.16.0.0/12, 192.0.2.0/24, 192.168.0.0/16,
-            198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255/32
+            198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4
         }
     }
 
@@ -28,13 +28,12 @@ table inet ipsec_gw {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
         iifname != "br-lan" return
-        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited
         ip daddr @reserved_v4 return
         ip6 daddr @reserved_v6 return
         ip daddr @china_ip return
         ip6 daddr @china_ip6 return
-        meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
-        meta mark set 0x42 counter
+        meta nfproto ipv6 return
+        meta mark set meta mark & 0xffffff00 | 0x42 counter
     }
 
     chain output {
@@ -48,13 +47,20 @@ table inet ipsec_gw {
         ip daddr @china_ip return
         ip6 daddr @china_ip6 return
         meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
-        meta mark set 0x42 counter
+        meta mark set meta mark & 0xffffff00 | 0x42 counter
     }
 
     chain forward {
         type filter hook forward priority filter; policy accept;
         iifname "br-lan" oifname "xfrm0" tcp flags syn tcp option maxseg size set 1260
         iifname "xfrm0" oifname "br-lan" tcp flags syn tcp option maxseg size set 1260
+        iifname != "br-lan" return
+        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited
+        ip daddr @reserved_v4 return
+        ip6 daddr @reserved_v6 return
+        ip daddr @china_ip return
+        ip6 daddr @china_ip6 return
+        meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
     }
 
     chain postrouting {

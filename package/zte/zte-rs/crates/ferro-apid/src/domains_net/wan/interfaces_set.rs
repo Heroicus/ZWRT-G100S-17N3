@@ -67,9 +67,29 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 .or_else(|| extract_json_string(body, "logical_wan"))
                 .or_else(|| extract_json_string(body, "interface"))
                 .unwrap_or_default();
+            if !is_valid_uci_section(&name) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "missing or invalid interface name",
+                    request_id,
+                );
+            }
+            let net_doc = read_network_doc_lenient(sysroot, live);
+            if matches!(name.as_str(), "lan" | "loopback" | "wan_bridge" | "zx201_conduit")
+                || name.starts_with("zte_pon_")
+                || is_system_managed_iface(&net_doc, sysroot, &name, Some(&name))
+            {
+                return HttpResponse::error_json(
+                    409,
+                    "PROTECTED_MGMT_IFACE",
+                    &format!("受管或核心接口 '{name}' 禁止一键重启/重拨"),
+                    request_id,
+                );
+            }
             let opt_sid = extract_json_u64_flex(body, "pppoe_sid")
                 .map(|v| v.min(u16::MAX as u64) as u16);
-            execute_wan_redial(&name, opt_sid, None, tx_state_dir, board, &action, request_id)
+            execute_wan_redial(&name, opt_sid, sysroot, tx_state_dir, board, &action, request_id)
         }
         "stop" | "start" => {
             let name = extract_json_string(body, "name")
@@ -506,7 +526,9 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     request_id,
                 );
             }
-            let proto = extract_json_string(body, "proto").unwrap_or_else(|| "dhcp".to_string());
+            let proto_opt = extract_json_string(body, "proto");
+            let proto_explicit = proto_opt.is_some();
+            let proto = proto_opt.unwrap_or_else(|| "dhcp".to_string());
             if !matches!(
                 proto.as_str(),
                 "dhcp"
@@ -845,9 +867,10 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                         || gateway_opt.is_some()
                         || disabled_opt.is_some()
                         || auto_opt.is_some()
-                        || existing_idx
-                            .and_then(|i| doc.sections[i].get_option("proto"))
-                            .is_some_and(|p| p != proto));
+                        || (proto_explicit
+                            && existing_idx
+                                .and_then(|i| doc.sections[i].get_option("proto"))
+                                .is_some_and(|p| p != proto)));
 
                 let target_idx = if let Some(i) = existing_idx {
                     i
@@ -867,7 +890,12 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 };
                 {
                     let sec = &mut doc.sections[target_idx];
-                    sec.set_option("proto", &proto);
+                    if proto_explicit || existing_idx.is_none() {
+                        if proto_explicit {
+                            clear_stale_static_opts(sec, &proto);
+                        }
+                        sec.set_option("proto", &proto);
+                    }
                     let mut set_or_del = |opt_name: &str, val: &Option<String>| {
                         if let Some(ref v) = val {
                             let t = v.trim();
@@ -1014,6 +1042,14 @@ pub fn handle_wan_interfaces_set_with_sysroot(
     }
 }
 
+pub(super) fn clear_stale_static_opts(sec: &mut crate::wan_mode::UciSection, proto: &str) {
+    if sec.get_option("proto") == Some("static") && matches!(proto, "dhcp" | "pppoe") {
+        sec.delete_option("ipaddr");
+        sec.delete_option("netmask");
+        sec.delete_option("gateway");
+    }
+}
+
 /// Prevent implicitly escalating a non-LAN / guest / WAN / IoT / DMZ interface into the trusted `lan`
 /// firewall zone when the user is only editing parameters like MTU.
 pub(super) fn validate_interface_zone_transition(
@@ -1055,4 +1091,28 @@ pub(super) fn validate_interface_zone_transition(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_stale_static_opts;
+
+    #[test]
+    fn clear_stale_static_opts_only_clears_when_previous_proto_was_static() {
+        let mut dhcp_doc = crate::wan_mode::UciDocument::parse(
+            "config interface 'wan'\n\toption proto 'dhcp'\n\toption ipaddr '192.168.1.50'\n",
+        );
+        clear_stale_static_opts(&mut dhcp_doc.sections[0], "dhcp");
+        assert_eq!(dhcp_doc.sections[0].get_option("ipaddr"), Some("192.168.1.50"));
+
+        let mut static_doc = crate::wan_mode::UciDocument::parse(
+            "config interface 'lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n\toption gateway '192.168.10.254'\n",
+        );
+        clear_stale_static_opts(&mut static_doc.sections[0], "static");
+        assert_eq!(static_doc.sections[0].get_option("ipaddr"), Some("192.168.10.1"));
+        clear_stale_static_opts(&mut static_doc.sections[0], "pppoe");
+        assert!(static_doc.sections[0].get_option("ipaddr").is_none());
+        assert!(static_doc.sections[0].get_option("netmask").is_none());
+        assert!(static_doc.sections[0].get_option("gateway").is_none());
+    }
 }

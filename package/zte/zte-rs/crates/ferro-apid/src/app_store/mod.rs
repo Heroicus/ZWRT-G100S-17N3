@@ -19,6 +19,7 @@
 
 mod catalog;
 mod downloads;
+pub(crate) mod generic;
 mod npu_tun;
 mod proxy;
 mod shared;
@@ -28,7 +29,7 @@ pub use catalog::{handle_app_config_get, handle_app_config_post};
 pub(crate) use npu_tun::apply_sec_tuning;
 pub(crate) use proxy::{
     disarm_active_proxy_npu_locked, reconcile_proxy_npu_offload_locked,
-    refresh_proxy_npu_cn_ranges_locked, with_proxy_ctl_lock,
+    refresh_proxy_npu_cn_ranges_locked, restore_on_boot, with_proxy_ctl_lock,
 };
 pub use proxy::render_tproxy_nft;
 pub use shared::sanitize_app_log_line;

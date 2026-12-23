@@ -28,6 +28,16 @@ pub const CSRF_HEADER_NAME: &str = "x-ferro-csrf";
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 12 * 3600;
 pub const DEFAULT_SHADOW_PATH: &str = "/etc/shadow";
 const MAX_ACTIVE_SESSIONS: usize = 64;
+const LOGIN_RATE_MAX_FAILURES: u32 = 5;
+const LOGIN_RATE_COOLDOWN_SECS: u64 = 30;
+const MAX_TRACKED_LOGIN_IPS: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+struct LoginFailureState {
+    count: u32,
+    blocked_until_sec: u64,
+    last_seen_sec: u64,
+}
 
 /// Authoritative credential verification backend (zero hardcoded production passwords).
 #[derive(Clone, Debug)]
@@ -127,6 +137,7 @@ pub enum AuthError {
     OriginMismatch,
     CsrfInvalid,
     ReplayModeReadOnly,
+    TooManyRequests,
 }
 
 impl AuthError {
@@ -138,6 +149,7 @@ impl AuthError {
             | Self::QueryTokenForbidden => 401,
             Self::OriginMismatch | Self::CsrfInvalid => 403,
             Self::ReplayModeReadOnly => 409,
+            Self::TooManyRequests => 429,
         }
     }
 
@@ -151,6 +163,7 @@ impl AuthError {
             Self::OriginMismatch => "ORIGIN_MISMATCH",
             Self::CsrfInvalid => "CSRF_VALIDATION_FAILED",
             Self::ReplayModeReadOnly => "REPLAY_READ_ONLY",
+            Self::TooManyRequests => "RATE_LIMITED",
         }
     }
 
@@ -164,6 +177,7 @@ impl AuthError {
             Self::OriginMismatch => "origin_mismatch",
             Self::CsrfInvalid => "csrf_validation_failed",
             Self::ReplayModeReadOnly => "replay_read_only",
+            Self::TooManyRequests => "too_many_attempts",
         }
     }
 }
@@ -719,6 +733,7 @@ pub struct AuthEngine {
     sessions: Mutex<BTreeMap<String, SessionRecord>>,
     password_lock: Mutex<()>,
     salted_hash_override: Mutex<Option<String>>,
+    login_failures: Mutex<BTreeMap<String, LoginFailureState>>,
 }
 
 impl AuthEngine {
@@ -728,6 +743,7 @@ impl AuthEngine {
             sessions: Mutex::new(BTreeMap::new()),
             password_lock: Mutex::new(()),
             salted_hash_override: Mutex::new(None),
+            login_failures: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -845,6 +861,99 @@ impl AuthEngine {
         }
     }
 
+    /// Update the administrator password and revoke every active session except `keep_session_id`.
+    /// Returns the revoked session IDs so callers can also disconnect their SSE streams.
+    pub fn set_password_keeping_session(
+        &self,
+        new_password: &str,
+        keep_session_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        self.set_password(new_password)?;
+        Ok(self.revoke_other_sessions(keep_session_id))
+    }
+
+    /// Reject login attempts from `client_ip` during its active cooldown window.
+    pub fn check_login_rate_limit(&self, client_ip: &str, now_sec: u64) -> Result<(), AuthError> {
+        let key = if client_ip.trim().is_empty() {
+            "unknown"
+        } else {
+            client_ip.trim()
+        };
+        let mut map = self.login_failures.lock().unwrap();
+        if let Some(st) = map.get(key) {
+            if st.blocked_until_sec > now_sec {
+                return Err(AuthError::TooManyRequests);
+            }
+            if st.blocked_until_sec != 0 {
+                map.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a failed login attempt for `client_ip`, activating a 30s cooldown after 5 failures.
+    pub fn record_login_failure(&self, client_ip: &str, now_sec: u64) {
+        let key = if client_ip.trim().is_empty() {
+            "unknown"
+        } else {
+            client_ip.trim()
+        };
+        let mut map = self.login_failures.lock().unwrap();
+        map.retain(|_, st| {
+            st.blocked_until_sec > now_sec
+                || (st.blocked_until_sec == 0
+                    && now_sec.saturating_sub(st.last_seen_sec) < LOGIN_RATE_COOLDOWN_SECS)
+        });
+        if map.len() >= MAX_TRACKED_LOGIN_IPS && !map.contains_key(key) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen_sec)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let st = map.entry(key.to_string()).or_default();
+        st.last_seen_sec = now_sec;
+        st.count = st.count.saturating_add(1);
+        if st.count >= LOGIN_RATE_MAX_FAILURES {
+            st.blocked_until_sec = now_sec.saturating_add(LOGIN_RATE_COOLDOWN_SECS);
+            st.count = 0;
+        }
+    }
+
+    /// Clear failed-login tracking for `client_ip` after a successful login.
+    pub fn clear_login_failures(&self, client_ip: &str) {
+        let key = if client_ip.trim().is_empty() {
+            "unknown"
+        } else {
+            client_ip.trim()
+        };
+        self.login_failures.lock().unwrap().remove(key);
+    }
+
+    /// Authenticate with per-IP failed-login rate limiting (5 failures -> 30s cooldown).
+    pub fn login_with_ip(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: &str,
+        now_sec: u64,
+    ) -> Result<SessionRecord, AuthError> {
+        self.check_login_rate_limit(client_ip, now_sec)?;
+        match self.login(username, password, now_sec) {
+            Ok(session) => {
+                self.clear_login_failures(client_ip);
+                Ok(session)
+            }
+            Err(AuthError::InvalidCredentials) => {
+                self.record_login_failure(client_ip, now_sec);
+                Err(AuthError::InvalidCredentials)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Authenticate username/password and mint a new server-side session + CSRF token.
     pub fn login(
         &self,
@@ -908,6 +1017,20 @@ impl AuthEngine {
     pub fn revoke_session(&self, session_id: &str) -> bool {
         let mut map = self.sessions.lock().unwrap();
         map.remove(session_id).is_some()
+    }
+
+    /// Revoke all active sessions except `keep_session_id` and return the revoked IDs.
+    pub fn revoke_other_sessions(&self, keep_session_id: Option<&str>) -> Vec<String> {
+        let mut map = self.sessions.lock().unwrap();
+        let revoked: Vec<String> = map
+            .keys()
+            .filter(|sid| Some(sid.as_str()) != keep_session_id)
+            .cloned()
+            .collect();
+        for sid in &revoked {
+            map.remove(sid);
+        }
+        revoked
     }
 
     /// Validate CSRF token, exact-scheme same-origin, and replay-mode read-only guard.
@@ -1001,6 +1124,15 @@ impl AuthEngine {
         )
     }
 
+    /// Build `Secure` cookie-clearing `Set-Cookie` header for HTTPS -> HTTP downgrade
+    /// so browsers drop the previously issued `Secure` session cookie cleanly.
+    pub fn format_clear_secure_cookie_downgrade() -> String {
+        format!(
+            "{}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+            SESSION_COOKIE_NAME
+        )
+    }
+
     pub fn active_session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
@@ -1012,5 +1144,56 @@ impl AuthEngine {
         let mut out: Vec<SessionRecord> = map.values().cloned().collect();
         out.sort_by_key(|s| s.created_at_sec);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_change_revokes_other_sessions_and_keeps_caller() {
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "OldPass#1"));
+        let keep = auth.login("root", "OldPass#1", 100).unwrap();
+        let other1 = auth.login("root", "OldPass#1", 101).unwrap();
+        let other2 = auth.login("root", "OldPass#1", 102).unwrap();
+        assert_eq!(auth.active_session_count(), 3);
+
+        let revoked = auth
+            .set_password_keeping_session("NewPass#2", Some(&keep.session_id))
+            .unwrap();
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked.contains(&other1.session_id));
+        assert!(revoked.contains(&other2.session_id));
+        assert_eq!(auth.active_session_count(), 1);
+        assert_eq!(auth.list_sessions(103)[0].session_id, keep.session_id);
+        assert_eq!(auth.login("root", "OldPass#1", 103), Err(AuthError::InvalidCredentials));
+        assert!(auth.login("root", "NewPass#2", 103).is_ok());
+    }
+
+    #[test]
+    fn login_rate_limit_blocks_after_five_failures_per_ip() {
+        let auth = AuthEngine::new(AuthConfig::for_test_only("root", "Secret#9"));
+        for i in 0..5u64 {
+            assert_eq!(
+                auth.login_with_ip("root", "bad", "192.168.10.2", 1000 + i),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+        // 6th attempt within 30s cooldown returns 429 TooManyRequests even with correct password.
+        let blocked = auth.login_with_ip("root", "Secret#9", "192.168.10.2", 1010);
+        assert_eq!(blocked, Err(AuthError::TooManyRequests));
+        assert_eq!(AuthError::TooManyRequests.status_code(), 429);
+        assert_eq!(AuthError::TooManyRequests.code_str(), "RATE_LIMITED");
+
+        // Different IP is unaffected.
+        assert!(auth
+            .login_with_ip("root", "Secret#9", "192.168.10.3", 1010)
+            .is_ok());
+
+        // Cooldown expires after 30s (1004 + 30 = 1034).
+        assert!(auth
+            .login_with_ip("root", "Secret#9", "192.168.10.2", 1034)
+            .is_ok());
     }
 }

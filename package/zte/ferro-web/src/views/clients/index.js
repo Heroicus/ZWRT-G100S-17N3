@@ -128,10 +128,12 @@ function mergeClients(raws, lims, notes, groups, conns, scheds) {
   return arr(raws).map((raw) => {
     const mac = nMac(raw?.mac), lim = lMap.get(mac);
     const nick = String(raw?.nickname || raw?.note || notes.get(mac) || '').trim();
+    const dhcpHost = raw?.dhcp_hostname && raw.dhcp_hostname !== '*' ? String(raw.dhcp_hostname).trim() : '';
     const host = raw?.hostname && raw.hostname !== '*' ? String(raw.hostname).trim() : '';
+    const cleanHost = dhcpHost || (nick && host === nick ? '' : host);
     const mine = sMac.get(mac) || [];
     return {
-      ...raw, mac, display_name: nick || host || '未命名设备', nickname: nick, raw_hostname: host,
+      ...raw, mac, display_name: nick || host || '未命名设备', nickname: nick, dhcp_hostname: dhcpHost, raw_hostname: cleanHost,
       ...ratePair(lim || raw),
       hw_slot_index: lim ? lim.slot : (raw.hw_slot_index ?? null),
       limit_programmed: lim ? lim.programmed : null,
@@ -163,8 +165,10 @@ async function submitLimit(ctx, mac, uk, dk, online) {
   const r = await ctx.api.post('/api/traffic/limits', {
     mac: lMac(mac), up_kbps: u, down_kbps: d, upload_bit_s: u * 1000, download_bit_s: d * 1000, online: Boolean(online),
   });
-  return !(r?.hw_applied === false || r?.receipt?.hw_programmed === false);
+  return r?.hw_applied !== false && r?.receipt?.hw_programmed !== false && r?.receipt?.hw_programmed !== 'false';
 }
+
+const isHwCleared = (r) => r?.hw_cleared !== false && r?.receipt?.hw_programmed !== false && r?.receipt?.hw_programmed !== 'false';
 
 async function applyLimit(ctx, mac, ed, online, elBtn, onOk, onErr) {
   const p = ed.val();
@@ -284,14 +288,14 @@ function openLimitModal(ctx, clients, ex, onDone, grp, cliMap) {
       const p = ed.val();
       if (p.error || (p.upKbps <= 0 && p.downKbps <= 0)) return setAlrt(errH, 'warn', '速率无效', p.error || '请设置大于 0 的限速');
       go.disabled = true;
-      let ok = 0, fail = '';
+      let ok = 0, pend = 0, fail = '';
       for (const m of arr(grp.members)) {
         const c = cliMap.get(nMac(m));
-        try { await submitLimit(ctx, m, p.upKbps, p.downKbps, c ? c.online !== false : false); ok += 1; }
+        try { const hw = await submitLimit(ctx, m, p.upKbps, p.downKbps, c ? c.online !== false : false); ok += 1; if (!hw) pend += 1; }
         catch (err) { fail = slotFull(err) ? '32 槽已满，其余未变更' : errTxt(err); if (slotFull(err)) break; }
       }
       ctx.store.closeModal();
-      ctx.store.toast(fail ? `已完成 ${ok}/${grp.members.length} 台；${fail}` : `已限速 ${ok} 台`, fail ? 'warn' : 'ok');
+      ctx.store.toast(fail ? `已完成 ${ok}/${grp.members.length} 台；${fail}` : pend ? `已保存 ${ok} 台（${pend} 台待同步硬件）` : `已限速 ${ok} 台`, fail || pend ? 'warn' : 'ok');
       if (onDone) await onDone();
       return;
     }
@@ -459,7 +463,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
     if (!ip) return setConns({ loading: false, loaded: true, complete: true, rows: [] });
     try {
       const r = await ctx.api.get(`/api/overview/connections?limit=512&ip=${encodeURIComponent(ip)}`);
-      setConns({ loading: false, loaded: true, complete: r?.complete !== false, rows: arr(r?.connections).filter((x) => x.src === ip || x.dst === ip) });
+      setConns({ loading: false, loaded: true, complete: r?.complete !== false, rows: arr(r?.connections).filter((x) => x.src === ip || x.dst === ip || x.reply_src === ip || x.reply_dst === ip) });
     } catch (err) { setConns({ loading: false, loaded: true, error: errTxt(err), rows: [] }); }
   }
 
@@ -473,7 +477,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
       const nIn = mkIn(c.nickname || '', rep, '支持中文，留空恢复主机名', { class: 'input' });
       const sNick = B('保存昵称', 'btn-primary', () => { const v = nIn.value.trim(); dAct(() => postGrp(ctx, { action: 'set_note', mac: lMac(c.mac), name: v, note: v }), v ? '备注已保存' : '已恢复主机名', '保存失败', sNick, 'ok', '不影响 DHCP/DNS'); }, rep);
       const ipIn = mkIn(c.static_ip || c.ip || '', rep, '192.168.10.20');
-      const bBtn = B(c.static_bound ? '更新静态 IP' : '绑定静态 IP', '', () => { const ip = ipIn.value.trim(); if (!okIp4(ip)) return note('warn', 'IPv4 无效'); dAct(() => cliAct(ctx, c.mac, { action: 'static_bind', ip, hostname: safeHost(c.raw_hostname || c.hostname) }), `已绑定 ${ip}`, '绑定失败', bBtn); }, rep);
+      const bBtn = B(c.static_bound ? '更新静态 IP' : '绑定静态 IP', '', () => { const ip = ipIn.value.trim(); if (!okIp4(ip)) return note('warn', 'IPv4 无效'); dAct(() => cliAct(ctx, c.mac, { action: 'static_bind', ip, hostname: safeHost(c.dhcp_hostname || c.raw_hostname) }), `已绑定 ${ip}`, '绑定失败', bBtn); }, rep);
       const uBtn = c.static_bound ? B('解绑', 'btn-ghost', () => dAct(() => cliAct(ctx, c.mac, { action: 'unbind_static' }), '已解除静态绑定', '解绑失败', uBtn), rep) : null;
 
       const grpEl = s.groups.length
@@ -485,7 +489,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         : el('div', 'spread', el('span', 'hint', '暂无分组'), B('创建分组 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('clients/policy'); }));
 
       const kvs = [
-        ['DHCP 主机名', c.raw_hostname || '--', 1], ['接口', c.interface || '--', 1],
+        ['DHCP 主机名', c.dhcp_hostname || c.raw_hostname || '--', 1], ['接口', c.interface || '--', 1],
         ['无线信号', Number(c.signal_dbm) < 0 ? `${c.signal_dbm} dBm${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : '有线直连', 0],
         ['硬件槽位', c.hw_slot_index != null ? `#${c.hw_slot_index}` : isLim(c) ? '待同步' : '未占用', 1],
         ['租约剩余', c.lease_expiry > 0 ? fmtDuration(Math.max(0, c.lease_expiry - Math.floor(Date.now() / 1000))) : '--', 1],
@@ -505,12 +509,17 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         note();
         applyLimit(ctx, c.mac, ed, c.online !== false, apBtn, async (hw, msg, p) => { note(hw ? 'ok' : 'warn', msg, fmtPair(p.upKbps * 1000, p.downKbps * 1000)); await refAll(); }, note);
       }, rep);
-      const clrBtn = lim ? B('解除限速', 'btn-danger', () => dAct(() => clearLimit(ctx, c.mac), '已解除限速', '解除失败', clrBtn), rep) : null;
+      const clrBtn = lim ? B('解除限速', 'btn-danger', () => runAct(ctx, () => clearLimit(ctx, c.mac), null, async (r) => {
+        const hw = isHwCleared(r), msg = hw ? '已解除限速' : '限速已移除（硬件待同步）';
+        ctx.store.toast(msg, hw ? 'ok' : 'warn');
+        note(hw ? 'ok' : 'warn', msg);
+        await refAll();
+      }, clrBtn, (e) => note('danger', '解除失败', errTxt(e))), rep) : null;
       const cl = c.conn_limit_rule, maxIn = mkIn(cl ? cl.max_conns : '', rep, '如 200', { type: 'number', min: 10, max: 65535 });
       const sCl = B(cl ? '更新上限' : '保存上限', '', () => {
         const v = Math.round(+maxIn.value || 0);
         if (!(v >= 10 && v <= 65535)) return note('warn', '范围 10–65535');
-        postIkuai(ctx, { action: 'save_conn_limit', ...(cl?.id ? { id: cl.id } : {}), mac: lMac(c.mac), ip: c.ip || '', hostname: c.display_name, max_conns: v, enabled: true }, `上限设为 ${v}`, refAll, sCl);
+        postIkuai(ctx, { action: 'save_conn_limit', ...(cl?.id ? { id: cl.id } : {}), mac: lMac(c.mac), ...(c.ip && !String(c.ip).includes(':') ? { ip: c.ip } : {}), hostname: c.display_name, max_conns: v, enabled: true }, `上限设为 ${v}`, refAll, sCl);
       }, rep);
       const dCl = cl ? B('取消限制', 'btn-danger btn-sm', () => postIkuai(ctx, { action: 'delete_conn_limit', id: cl.id }, '已取消限制', refAll, dCl), rep) : null;
 
@@ -736,7 +745,11 @@ export async function renderView(ctx, subRoute) {
             col('mac', '终端', (r) => { const c = cMap.get(r.mac); return two(c?.display_name || '未命名', [c?.ip, r.mac].filter(Boolean).join(' · ')); }),
             col('rate', '限速', (r) => fmtPair(r.upload_bit_s, r.download_bit_s), { mono: true }),
             col('st', '状态', (r) => r.error ? bdg('danger', `异常 (${r.error})`) : r.programmed ? bdg('ok', '硬件生效') : r.online === false ? bdg('muted', '离线占槽') : bdg('info', '待同步')),
-            col('ops', '操作', (r) => editDel(() => openLimitModal(ctx, s.clients, r, reload), () => runAct(ctx, () => clearLimit(ctx, r.mac), '已释放槽位', reload), rep, repFn, '释放'), { align: 'right' }),
+            col('ops', '操作', (r) => editDel(() => openLimitModal(ctx, s.clients, r, reload), () => runAct(ctx, () => clearLimit(ctx, r.mac), null, async (res) => {
+              const hw = isHwCleared(res);
+              ctx.store.toast(hw ? '已释放槽位' : '记录已移除（硬件槽位待同步）', hw ? 'ok' : 'warn');
+              await reload();
+            }), rep, repFn, '释放'), { align: 'right' }),
           ], s.limits, '暂无硬件限速')
         ));
       }

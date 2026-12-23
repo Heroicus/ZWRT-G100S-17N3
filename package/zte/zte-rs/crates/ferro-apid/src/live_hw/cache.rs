@@ -368,13 +368,18 @@ pub fn apply_uci_live(
     if !commit.success() {
         return Err(format!("uci commit {pkg} failed"));
     }
-    if let Some((prog, args)) = reload_args {
-        let _ = Command::new(prog)
-            .args(args)
-            .env_remove("LD_PRELOAD")
-            .spawn();
-    }
     invalidate_live_caches_for_pkg(pkg);
+    if let Some((prog, args)) = reload_args {
+        let (code, _, stderr) = run_cmd_capture_timeout(prog, args, 12_000)?;
+        if code != 0 {
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("{prog} exited with code {code}")
+            } else {
+                format!("{prog} exited with code {code}: {detail}")
+            });
+        }
+    }
     Ok(())
 }
 

@@ -483,7 +483,7 @@ export async function renderFttrTab(ctx) {
     host.appendChild(crd(heroHead, heroBody));
 
     // Layer 2: Primary Sub-ONT Registry Table
-    const rescanBtn = mkBtn('重新发现从光猫', 'btn-sm', isReplay || !runState.running, async () => {
+    const rescanBtn = mkBtn('重新发现从光猫', 'btn-sm', isReplay || !runState.running || !laser.isOn, async () => {
       rescanBtn.disabled = true;
       rescanBtn.textContent = '扫描中…';
       try {
@@ -493,7 +493,7 @@ export async function renderFttrTab(ctx) {
         await loadAndRender();
       } catch (err) {
         ctx.store.toast(`扫描失败：${err?.message || err}`, 'danger');
-        rescanBtn.disabled = isReplay || !runState.running;
+        rescanBtn.disabled = isReplay || !runState.running || !laser.isOn;
         rescanBtn.textContent = '重新发现从光猫';
       }
     });

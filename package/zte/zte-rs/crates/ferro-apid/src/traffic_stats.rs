@@ -101,8 +101,10 @@ struct TrafficEngine {
     loaded: bool,
     dirty: bool,
     flows_baselined: bool,
+    ft_clients_baselined: bool,
     flush_interval_sec: u64,
     last_flush_ts: u64,
+    last_flush_mono_ms: u64,
     peak_rx_bps: u64,
     peak_tx_bps: u64,
     hourly: Vec<TimeBucket>,
@@ -111,6 +113,7 @@ struct TrafficEngine {
     interfaces: BTreeMap<String, IfaceStat>,
     clients: BTreeMap<String, ClientStat>,
     prev_flows: HashMap<FlowKey, (u64, u64)>,
+    prev_ft_clients: HashMap<String, (u64, u64)>,
 }
 
 impl Default for TrafficEngine {
@@ -119,8 +122,10 @@ impl Default for TrafficEngine {
             loaded: false,
             dirty: false,
             flows_baselined: false,
+            ft_clients_baselined: false,
             flush_interval_sec: DEFAULT_FLUSH_INTERVAL_SEC,
             last_flush_ts: 0,
+            last_flush_mono_ms: 0,
             peak_rx_bps: 0,
             peak_tx_bps: 0,
             hourly: Vec::new(),
@@ -129,6 +134,7 @@ impl Default for TrafficEngine {
             interfaces: BTreeMap::new(),
             clients: BTreeMap::new(),
             prev_flows: HashMap::new(),
+            prev_ft_clients: HashMap::new(),
         }
     }
 }
@@ -174,6 +180,17 @@ pub fn sample_tick(sysroot: Option<&Path>) {
     let now_sec = realtime_sec();
     with_engine(sysroot, |eng| {
         eng.sample_at(sysroot, now_sec, now_ms);
+    });
+}
+
+/// Persist any dirty in-memory traffic counters on graceful daemon shutdown.
+pub fn flush_on_shutdown(sysroot: Option<&Path>) {
+    let now_sec = realtime_sec();
+    let now_mono = monotonic_ms();
+    with_engine(sysroot, |eng| {
+        if eng.dirty {
+            let _ = eng.persist_now_at(sysroot, now_sec, now_mono);
+        }
     });
 }
 
@@ -350,6 +367,8 @@ impl TrafficEngine {
         self.clients.clear();
         self.prev_flows.clear();
         self.flows_baselined = false;
+        self.prev_ft_clients.clear();
+        self.ft_clients_baselined = false;
         self.dirty = true;
     }
 
@@ -428,13 +447,13 @@ impl TrafficEngine {
         // 2. Sample per-client traffic from dhcp.leases + arp + bounded nf_conntrack
         self.sample_clients(sysroot, now_sec);
 
-        // 3. Low-wear periodic persistence
+        // 3. Low-wear periodic persistence gated by monotonic uptime (immune to RTC/NTP jumps)
         if self.dirty
-            && now_sec > 0
-            && (self.last_flush_ts == 0
-                || now_sec.saturating_sub(self.last_flush_ts) >= self.flush_interval_sec)
+            && (self.last_flush_mono_ms == 0
+                || now_mono_ms.saturating_sub(self.last_flush_mono_ms)
+                    >= self.flush_interval_sec.saturating_mul(1000))
         {
-            let _ = self.persist_now(sysroot, now_sec);
+            let _ = self.persist_now_at(sysroot, now_sec, now_mono_ms);
         }
     }
 
@@ -564,6 +583,11 @@ impl TrafficEngine {
             }
         }
 
+        // 2a. Merge per-client offloaded rx/tx byte deltas from `/proc/net/nf_flowtable_clients`
+        //     (strictly `record=mac` lines so `record=ip` sub-records are never double-counted).
+        //     When present & readable, skip `[OFFLOAD]` / `[HW_OFFLOAD]` conntrack lines below.
+        let ft_clients_present = self.sample_flowtable_clients(sysroot, &mac_to_meta, now_sec);
+
         if ip_to_client.is_empty() {
             return;
         }
@@ -594,17 +618,30 @@ impl TrafficEngine {
             if scanned > MAX_CONNTRACK_SCAN {
                 break;
             }
-            let Some((key, orig_bytes, reply_bytes)) = parse_conntrack_flow_bytes(&line) else {
+            let Some((key, reply_src_ip, reply_dst_ip, orig_bytes, reply_bytes)) =
+                parse_conntrack_flow_bytes(&line, ft_clients_present)
+            else {
                 continue;
             };
-            // Determine whether src or dst is a LAN client, and strictly EXCLUDE LAN-to-LAN flows!
+            // Determine whether src or dst (or reply tuple for IPv4 DNAT/DMZ) is a LAN client,
+            // and strictly EXCLUDE LAN-to-LAN flows!
             let src_client = ip_to_client.get(&key.src_ip);
             let dst_client = ip_to_client.get(&key.dst_ip);
             let (client_info, peer_addr, client_is_orig) = match (src_client, dst_client) {
                 (Some(_), Some(_)) => continue, // intra-LAN client-to-client
                 (Some(info), None) => (info, key.dst_ip, true),
                 (None, Some(info)) => (info, key.src_ip, false),
-                (None, None) => continue,
+                (None, None) => {
+                    let r_src = reply_src_ip.and_then(|a| ip_to_client.get(&a));
+                    let r_dst = reply_dst_ip.and_then(|a| ip_to_client.get(&a));
+                    match (r_src, r_dst) {
+                        (Some(_), Some(_)) => continue,
+                        // DNAT/DMZ inbound: orig was WAN -> public IP, reply is LAN -> WAN
+                        (Some(info), None) => (info, reply_dst_ip.unwrap_or(key.src_ip), false),
+                        (None, Some(info)) => (info, reply_src_ip.unwrap_or(key.dst_ip), true),
+                        (None, None) => continue,
+                    }
+                }
             };
             if is_lan_or_local_peer(peer_addr, &lan_v4_subnets) {
                 continue;
@@ -668,6 +705,62 @@ impl TrafficEngine {
         self.prev_flows = cur_flows;
         self.flows_baselined = true;
         self.prune_clients();
+    }
+
+    fn sample_flowtable_clients(
+        &mut self,
+        sysroot: Option<&Path>,
+        mac_to_meta: &HashMap<String, (String, String)>,
+        now_sec: u64,
+    ) -> bool {
+        let ft_path = resolve_in_sysroot(sysroot, "/proc/net/nf_flowtable_clients");
+        let Ok(raw) = fs::read_to_string(&ft_path) else {
+            return false;
+        };
+        let is_baseline = !self.ft_clients_baselined;
+        let mut cur: HashMap<String, (u64, u64)> = HashMap::new();
+        for line in raw.lines() {
+            let Some((mac, total_up, total_dn)) = parse_flowtable_client_line(line) else {
+                continue;
+            };
+            let (dtx, drx) = if is_baseline {
+                (0, 0)
+            } else {
+                match self.prev_ft_clients.get(&mac) {
+                    Some(&(pup, pdn)) => (
+                        if total_up >= pup { total_up - pup } else { total_up },
+                        if total_dn >= pdn { total_dn - pdn } else { total_dn },
+                    ),
+                    None => (total_up, total_dn),
+                }
+            };
+            cur.insert(mac.clone(), (total_up, total_dn));
+            if drx > 0 || dtx > 0 {
+                let (ip, host) = mac_to_meta.get(&mac).cloned().unwrap_or_default();
+                let entry = self.clients.entry(mac.clone()).or_insert_with(|| ClientStat {
+                    mac,
+                    ip: ip.clone(),
+                    hostname: host.clone(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    last_seen: now_sec,
+                });
+                if entry.ip.is_empty() && !ip.is_empty() {
+                    entry.ip = ip;
+                }
+                if entry.hostname.is_empty() && !host.is_empty() {
+                    entry.hostname = host;
+                }
+                entry.last_seen = now_sec;
+                entry.rx_bytes = entry.rx_bytes.saturating_add(drx);
+                entry.tx_bytes = entry.tx_bytes.saturating_add(dtx);
+                self.dirty = true;
+            }
+        }
+        self.prev_ft_clients = cur;
+        self.ft_clients_baselined = true;
+        self.prune_clients();
+        true
     }
 
     fn prune_clients(&mut self) {
@@ -736,11 +829,21 @@ impl TrafficEngine {
     }
 
     fn persist_now(&mut self, sysroot: Option<&Path>, now_sec: u64) -> Result<(), String> {
+        self.persist_now_at(sysroot, now_sec, monotonic_ms())
+    }
+
+    fn persist_now_at(
+        &mut self,
+        sysroot: Option<&Path>,
+        now_sec: u64,
+        now_mono_ms: u64,
+    ) -> Result<(), String> {
         let path = resolve_in_sysroot(sysroot, TRAFFIC_STATS_REL_PATH);
         let json = self.serialize_persist_json(now_sec);
         write_file_atomic(&path, &json)?;
-        // Only update last_flush_ts / dirty AFTER atomic write succeeds!
+        // Only update last_flush_ts / last_flush_mono_ms / dirty AFTER atomic write succeeds!
         self.last_flush_ts = now_sec;
+        self.last_flush_mono_ms = now_mono_ms.max(1);
         self.dirty = false;
         Ok(())
     }
@@ -860,6 +963,7 @@ impl TrafficEngine {
         }
         self.prune_clients();
         self.flows_baselined = false;
+        self.ft_clients_baselined = false;
         self.dirty = false;
     }
 
@@ -1339,7 +1443,53 @@ fn iface_display_label(iface: &str) -> String {
 }
 
 fn select_primary_wan_delta(deltas: &[(String, u64, u64, u64, u64)]) -> (u64, u64, u64, u64) {
-    let sum_group = |pred: fn(&str) -> bool, swap: bool| -> Option<(u64, u64, u64, u64)> {
+    let has_pon_vlan = deltas.iter().any(|(s, _, _, _, _)| s.starts_with("pon."));
+    let wan_vlan_bases: Vec<&str> = deltas
+        .iter()
+        .filter_map(|(s, _, _, _, _)| {
+            if s.starts_with("wan") {
+                s.split_once('.').map(|(base, _)| base)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let pppoe_bases: Vec<&str> = deltas
+        .iter()
+        .filter_map(|(s, _, _, _, _)| s.strip_prefix("pppoe-"))
+        .collect();
+
+    // Multi-WAN aware: sum all active PPPoE links + any non-PPPoE wan*/wan*.* links,
+    // NEVER summing a parent interface (`pon`, `wan`) together with its VLAN child (`pon.*`, `wan.*`).
+    let mut found_wan = false;
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut rbps = 0u64;
+    let mut tbps = 0u64;
+    for (iface, dr, dt, rb, tb) in deltas {
+        let include = if iface.starts_with("pppoe-") {
+            true
+        } else if iface.starts_with("wan") {
+            let base = iface.split_once('.').map(|(b, _)| b).unwrap_or(iface.as_str());
+            let covered_by_pppoe = pppoe_bases.iter().any(|&pb| pb == base);
+            let is_parent_with_vlan = !iface.contains('.') && wan_vlan_bases.iter().any(|&b| b == iface.as_str());
+            !covered_by_pppoe && !is_parent_with_vlan
+        } else {
+            false
+        };
+        if include {
+            found_wan = true;
+            rx = rx.saturating_add(*dr);
+            tx = tx.saturating_add(*dt);
+            rbps = rbps.saturating_add(*rb);
+            tbps = tbps.saturating_add(*tb);
+        }
+    }
+    if found_wan {
+        return (rx, tx, rbps, tbps);
+    }
+
+    let sum_group = |pred: &dyn Fn(&str) -> bool, swap: bool| -> Option<(u64, u64, u64, u64)> {
         let mut found = false;
         let mut rx = 0u64;
         let mut tx = 0u64;
@@ -1361,26 +1511,50 @@ fn select_primary_wan_delta(deltas: &[(String, u64, u64, u64, u64)]) -> (u64, u6
                 }
             }
         }
-        if found {
-            Some((rx, tx, rbps, tbps))
-        } else {
-            None
-        }
+        found.then_some((rx, tx, rbps, tbps))
     };
 
-    if let Some(res) = sum_group(|s| s.starts_with("pppoe-"), false) {
+    if let Some(res) = sum_group(
+        &|s| if has_pon_vlan { s.starts_with("pon.") } else { s == "pon" },
+        false,
+    ) {
         return res;
     }
-    if let Some(res) = sum_group(|s| s == "wan" || s.starts_with("wan"), false) {
+    if let Some(res) = sum_group(&|s| s == "br-lan", true) {
         return res;
     }
-    if let Some(res) = sum_group(|s| s == "pon" || s.starts_with("pon."), false) {
-        return res;
+    sum_group(&|_| true, false).unwrap_or((0, 0, 0, 0))
+}
+
+fn parse_flowtable_client_line(line: &str) -> Option<(String, u64, u64)> {
+    let mut mac_opt: Option<String> = None;
+    let mut up_bytes: u64 = 0;
+    let mut dn_bytes: u64 = 0;
+    let mut has_totals = false;
+    let mut record_kind: Option<&str> = None;
+
+    for tok in line.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("client_mac=") {
+            if let Some(mb) = parse_mac_str(v) {
+                if mb != [0u8; 6] {
+                    mac_opt = Some(format_mac_str(&mb));
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("total_upload_bytes=") {
+            up_bytes = v.parse::<u64>().unwrap_or(0);
+            has_totals = true;
+        } else if let Some(v) = tok.strip_prefix("total_download_bytes=") {
+            dn_bytes = v.parse::<u64>().unwrap_or(0);
+            has_totals = true;
+        } else if let Some(v) = tok.strip_prefix("record=") {
+            record_kind = Some(v);
+        }
     }
-    if let Some(res) = sum_group(|s| s == "br-lan", true) {
-        return res;
+    // Skip per-IP sub-records to avoid double counting with the aggregate `record=mac` entry.
+    if record_kind.is_some_and(|r| r != "mac") || !has_totals {
+        return None;
     }
-    sum_group(|_| true, false).unwrap_or((0, 0, 0, 0))
+    Some((mac_opt?, up_bytes, dn_bytes))
 }
 
 fn is_non_wan_ipv6(ip: Ipv6Addr) -> bool {
@@ -1452,7 +1626,13 @@ fn is_lan_or_local_peer(addr: FlowAddr, lan_v4_subnets: &[(u32, u32)]) -> bool {
     }
 }
 
-fn parse_conntrack_flow_bytes(line: &str) -> Option<(FlowKey, u64, u64)> {
+fn parse_conntrack_flow_bytes(
+    line: &str,
+    skip_offloaded: bool,
+) -> Option<(FlowKey, Option<FlowAddr>, Option<FlowAddr>, u64, u64)> {
+    if skip_offloaded && (line.contains("[OFFLOAD]") || line.contains("[HW_OFFLOAD]")) {
+        return None;
+    }
     let mut toks = line.split_ascii_whitespace();
     let family = toks.next()?;
     let is_v6 = match family {
@@ -1472,6 +1652,8 @@ fn parse_conntrack_flow_bytes(line: &str) -> Option<(FlowKey, u64, u64)> {
 
     let mut src_ip: Option<FlowAddr> = None;
     let mut dst_ip: Option<FlowAddr> = None;
+    let mut reply_src_ip: Option<FlowAddr> = None;
+    let mut reply_dst_ip: Option<FlowAddr> = None;
     let mut sport: u16 = 0;
     let mut dport: u16 = 0;
     let mut have_sport = false;
@@ -1480,28 +1662,29 @@ fn parse_conntrack_flow_bytes(line: &str) -> Option<(FlowKey, u64, u64)> {
     let mut reply_bytes: u64 = 0;
     let mut in_reply = false;
 
+    let parse_addr = |v: &str| -> Option<FlowAddr> {
+        if is_v6 {
+            v.parse::<Ipv6Addr>().ok().map(|ip| FlowAddr::V6(u128::from(ip)))
+        } else {
+            v.parse::<Ipv4Addr>().ok().map(|ip| FlowAddr::V4(u32::from(ip)))
+        }
+    };
+
     for tok in line.split_ascii_whitespace() {
         if let Some(v) = tok.strip_prefix("src=") {
             if src_ip.is_none() {
-                if is_v6 {
-                    if let Ok(ip) = v.parse::<Ipv6Addr>() {
-                        src_ip = Some(FlowAddr::V6(u128::from(ip)));
-                    }
-                } else if let Ok(ip) = v.parse::<Ipv4Addr>() {
-                    src_ip = Some(FlowAddr::V4(u32::from(ip)));
-                }
+                src_ip = parse_addr(v);
             } else {
                 in_reply = true;
+                if reply_src_ip.is_none() {
+                    reply_src_ip = parse_addr(v);
+                }
             }
         } else if let Some(v) = tok.strip_prefix("dst=") {
             if !in_reply && dst_ip.is_none() {
-                if is_v6 {
-                    if let Ok(ip) = v.parse::<Ipv6Addr>() {
-                        dst_ip = Some(FlowAddr::V6(u128::from(ip)));
-                    }
-                } else if let Ok(ip) = v.parse::<Ipv4Addr>() {
-                    dst_ip = Some(FlowAddr::V4(u32::from(ip)));
-                }
+                dst_ip = parse_addr(v);
+            } else if in_reply && reply_dst_ip.is_none() {
+                reply_dst_ip = parse_addr(v);
             }
         } else if let Some(v) = tok.strip_prefix("sport=") {
             if !in_reply && !have_sport {
@@ -1531,6 +1714,8 @@ fn parse_conntrack_flow_bytes(line: &str) -> Option<(FlowKey, u64, u64)> {
             dst_ip: dst_ip?,
             dport,
         },
+        reply_src_ip,
+        reply_dst_ip,
         orig_bytes.unwrap_or(0),
         reply_bytes,
     ))
@@ -2067,5 +2252,172 @@ ipv6 10 tcp 6 59 ESTABLISHED src=2001:db8:10::20 dst=2606:4700:4700::1111 sport=
         let top = eng.ranked_clients();
         assert_eq!(top.len(), MAX_CLIENTS_RETURNED);
         assert_eq!(top[0].hostname, "host-79");
+    }
+
+    #[test]
+    fn flowtable_offload_deltas_wan_vlan_dedup_dnat_reply_and_monotonic_flush() {
+        let dir = mk_temp_sysroot("ft_wan_dnat");
+        fs::write(
+            dir.join("tmp/dhcp.leases"),
+            "1800000000 aa:bb:cc:dd:ee:01 192.168.10.50 Server *\n",
+        )
+        .unwrap();
+
+        // 1. select_primary_wan_delta: never double-count parent+VLAN, sum multi-WAN
+        assert_eq!(
+            select_primary_wan_delta(&[
+                ("pon".to_string(), 1000, 500, 8000, 4000),
+                ("pon.41".to_string(), 1000, 500, 8000, 4000),
+            ]),
+            (1000, 500, 8000, 4000)
+        );
+        assert_eq!(
+            select_primary_wan_delta(&[
+                ("wan".to_string(), 1000, 500, 8000, 4000),
+                ("wan.10".to_string(), 1000, 500, 8000, 4000),
+            ]),
+            (1000, 500, 8000, 4000)
+        );
+        assert_eq!(
+            select_primary_wan_delta(&[
+                ("pppoe-wan".to_string(), 1000, 400, 8000, 3200),
+                ("wan".to_string(), 1000, 400, 8000, 3200),
+                ("wan2".to_string(), 500, 200, 4000, 1600),
+                ("pon.41".to_string(), 1000, 400, 8000, 3200),
+            ]),
+            (1500, 600, 12000, 4800)
+        );
+
+        // 2. /proc/net/nf_flowtable_clients ignores record=ip, baselines record=mac, counts deltas
+        fs::write(
+            dir.join("proc/net/nf_flowtable_clients"),
+            "version=2 source=flowtable\n\
+             client_ifindex=3 client_ip=192.168.10.50 client_mac=aa:bb:cc:dd:ee:01 upload_bytes_per_sec=0 download_bytes_per_sec=0 total_upload_bytes=1000 total_download_bytes=5000 connections=1 hw_connections=1 sw_connections=0 hw_full_connections=1 hw_partial_connections=0 record=ip\n\
+             client_mac=aa:bb:cc:dd:ee:01 upload_bytes_per_sec=0 download_bytes_per_sec=0 total_upload_bytes=1000 total_download_bytes=5000 connections=1 hw_connections=1 sw_connections=0 hw_full_connections=1 hw_partial_connections=0 record=mac\n",
+        )
+        .unwrap();
+        // Also test IPv4 DNAT/DMZ inbound conntrack attribution via reply tuple
+        fs::write(dir.join("proc/net/nf_conntrack"), "").unwrap();
+
+        let mut eng = TrafficEngine::default();
+        eng.ensure_loaded(Some(&dir));
+        eng.sample_at(Some(&dir), 1_700_000_000, 10_000);
+        // First pass baselines -> 0 bytes attributed
+        assert!(eng.clients.is_empty());
+
+        fs::write(
+            dir.join("proc/net/nf_flowtable_clients"),
+            "version=2 source=flowtable\n\
+             client_ifindex=3 client_ip=192.168.10.50 client_mac=aa:bb:cc:dd:ee:01 upload_bytes_per_sec=0 download_bytes_per_sec=0 total_upload_bytes=4000 total_download_bytes=25000 connections=1 hw_connections=1 sw_connections=0 hw_full_connections=1 hw_partial_connections=0 record=ip\n\
+             client_mac=aa:bb:cc:dd:ee:01 upload_bytes_per_sec=0 download_bytes_per_sec=0 total_upload_bytes=4000 total_download_bytes=25000 connections=1 hw_connections=1 sw_connections=0 hw_full_connections=1 hw_partial_connections=0 record=mac\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=1.2.3.4 dst=203.0.113.2 sport=45000 dport=8080 packets=5 bytes=10000 src=192.168.10.50 dst=1.2.3.4 sport=8080 dport=45000 packets=20 bytes=2000 [ASSURED]\n",
+        )
+        .unwrap();
+
+        // Simulate backward NTP wall-clock jump (1_700_000_000 -> 1_600_000_000) with monotonic advance!
+        eng.flush_interval_sec = 300;
+        eng.last_flush_ts = 1_700_000_000;
+        eng.last_flush_mono_ms = 10_000;
+        eng.sample_at(Some(&dir), 1_600_000_000, 320_000);
+
+        let srv = eng.clients.get("aa:bb:cc:dd:ee:01").expect("client tracked");
+        // flowtable: rx += 20_000, tx += 3_000; DNAT inbound: rx += 10_000 (orig), tx += 2_000 (reply)
+        assert_eq!(srv.rx_bytes, 30_000);
+        assert_eq!(srv.tx_bytes, 5_000);
+        // Auto-flush must still have triggered based on monotonic clock despite NTP jump backward!
+        assert!(dir.join("etc/ferro/traffic-stats.json").exists());
+        assert!(!eng.dirty);
+        assert_eq!(eng.last_flush_mono_ms, 320_000);
+
+        // flush_on_shutdown persists dirty state
+        let _ = fs::remove_file(dir.join("etc/ferro/traffic-stats.json"));
+        with_engine(Some(&dir), |e| {
+            e.dirty = true;
+            e.clients.insert(
+                "aa:bb:cc:dd:ee:01".to_string(),
+                ClientStat {
+                    mac: "aa:bb:cc:dd:ee:01".to_string(),
+                    ip: "192.168.10.50".to_string(),
+                    hostname: "Server".to_string(),
+                    rx_bytes: 30_000,
+                    tx_bytes: 5_000,
+                    last_seen: 1_600_000_000,
+                },
+            );
+        });
+        flush_on_shutdown(Some(&dir));
+        assert!(dir.join("etc/ferro/traffic-stats.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flowtable_clients_present_skips_offloaded_conntrack_no_double_count() {
+        let dir = mk_temp_sysroot("ft_dedup");
+        fs::write(
+            dir.join("tmp/dhcp.leases"),
+            "1800000000 aa:bb:cc:dd:ee:01 192.168.10.50 PC *\n",
+        )
+        .unwrap();
+
+        // Case A: nf_flowtable_clients IS present -> skip [OFFLOAD] / [HW_OFFLOAD] conntrack lines,
+        // keep non-offloaded conntrack lines AND nf_flowtable_clients deltas (zero double-counting).
+        fs::write(
+            dir.join("proc/net/nf_flowtable_clients"),
+            "version=2 source=flowtable\n\
+             client_mac=aa:bb:cc:dd:ee:01 total_upload_bytes=100 total_download_bytes=500 record=mac\n",
+        )
+        .unwrap();
+        fs::write(dir.join("proc/net/nf_conntrack"), "").unwrap();
+
+        let mut eng = TrafficEngine::default();
+        eng.ensure_loaded(Some(&dir));
+        eng.sample_clients(Some(&dir), 1_700_000_000);
+
+        fs::write(
+            dir.join("proc/net/nf_flowtable_clients"),
+            "version=2 source=flowtable\n\
+             client_mac=aa:bb:cc:dd:ee:01 total_upload_bytes=1100 total_download_bytes=5500 record=mac\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51000 dport=443 packets=5 bytes=1000 src=1.1.1.1 dst=203.0.113.2 sport=443 dport=51000 packets=20 bytes=5000 [ASSURED] [HW_OFFLOAD]\n\
+             ipv4 2 tcp 6 59 ESTABLISHED src=192.168.10.50 dst=1.1.1.2 sport=51001 dport=443 packets=5 bytes=900 src=1.1.1.2 dst=203.0.113.2 sport=443 dport=51001 packets=20 bytes=4000 [ASSURED] [OFFLOAD]\n\
+             ipv4 2 udp 17 29 src=192.168.10.50 dst=8.8.8.8 sport=52000 dport=53 packets=1 bytes=200 src=8.8.8.8 dst=203.0.113.2 sport=53 dport=52000 packets=1 bytes=300\n",
+        )
+        .unwrap();
+        eng.sample_clients(Some(&dir), 1_700_000_010);
+
+        let pc = eng.clients.get("aa:bb:cc:dd:ee:01").expect("PC tracked");
+        assert_eq!(pc.tx_bytes, 1200, "1000 ft + 200 non-offloaded ct");
+        assert_eq!(pc.rx_bytes, 5300, "5000 ft + 300 non-offloaded ct");
+
+        // Case B: nf_flowtable_clients absent -> [OFFLOAD] / [HW_OFFLOAD] conntrack lines ARE counted.
+        let dir2 = mk_temp_sysroot("ft_absent");
+        fs::write(
+            dir2.join("tmp/dhcp.leases"),
+            "1800000000 aa:bb:cc:dd:ee:01 192.168.10.50 PC *\n",
+        )
+        .unwrap();
+        fs::write(dir2.join("proc/net/nf_conntrack"), "").unwrap();
+        let mut eng2 = TrafficEngine::default();
+        eng2.ensure_loaded(Some(&dir2));
+        eng2.sample_clients(Some(&dir2), 1_700_000_000);
+        fs::write(
+            dir2.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 59 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51000 dport=443 packets=5 bytes=1000 src=1.1.1.1 dst=203.0.113.2 sport=443 dport=51000 packets=20 bytes=5000 [ASSURED] [HW_OFFLOAD]\n",
+        )
+        .unwrap();
+        eng2.sample_clients(Some(&dir2), 1_700_000_010);
+        let pc2 = eng2.clients.get("aa:bb:cc:dd:ee:01").expect("PC tracked");
+        assert_eq!(pc2.tx_bytes, 1000);
+        assert_eq!(pc2.rx_bytes, 5000);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

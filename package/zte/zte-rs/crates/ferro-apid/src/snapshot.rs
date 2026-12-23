@@ -158,6 +158,12 @@ impl BoardCapabilities {
         base.fttr_vlan_aware_tx = base.fttr_matrix.vlan_aware_tx;
         base.olt_ownership = Some(inspect_olt_ownership_with_root(sysroot));
 
+        // Detect Heyang HYF2GQ4UTACAE SPI-NAND read-only guard dynamically from JEDEC ID
+        // (01 25 on mtd0/device/id) instead of hardcoding true for all g100p-17n3-256m units.
+        if matches!(base.board_id.as_str(), "g100p-17n3-256m" | "g100s-17n3") {
+            base.nand_read_only_guard = is_heyang_nand_read_only(sysroot, &base.board_id);
+        }
+
         base
     }
 
@@ -820,6 +826,70 @@ impl SharedSnapshotCache {
     }
 }
 
+pub(crate) fn parse_jedec_id_bytes(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_sep = trimmed.contains(|c: char| c.is_ascii_whitespace() || c == ',' || c == ':' || c == '-');
+    let bytes: Vec<u8> = if has_sep {
+        let mut out = Vec::new();
+        for tok in trimmed.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ':' || c == '-') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let hex = t
+                .strip_prefix("0x")
+                .or_else(|| t.strip_prefix("0X"))
+                .unwrap_or(t);
+            if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+        }
+        out
+    } else {
+        let hex = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex.len() < 4 || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let mut i = 0;
+        while i < hex.len() {
+            out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
+            i += 2;
+        }
+        out
+    };
+    if bytes.len() < 2 {
+        return None;
+    }
+    if bytes.iter().all(|&b| b == 0x00) || bytes.iter().all(|&b| b == 0xff) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Probe `/sys/class/mtd/mtd0/device/id` for Heyang HYF2GQ4UTACAE (`01 25`).
+/// - `Some(true)`: valid JEDEC bytes starting with `[0x01, 0x25]`
+/// - `Some(false)`: valid non-Heyang JEDEC bytes (`len >= 2`, not all `0x00`/`0xff`)
+/// - `None`: missing, unreadable, empty, malformed, `<2` bytes, or all `0x00`/`0xff`
+pub(crate) fn probe_heyang_nand(sysroot: Option<&Path>) -> Option<bool> {
+    let jedec_path = resolve_in_sysroot(sysroot, "/sys/class/mtd/mtd0/device/id");
+    let raw = fs::read_to_string(&jedec_path).ok()?;
+    let bytes = parse_jedec_id_bytes(&raw)?;
+    Some(bytes[0] == 0x01 && bytes[1] == 0x25)
+}
+
+/// Centralized fail-safe Heyang HYF2GQ4UTACAE SPI-NAND read-only guard check.
+pub(crate) fn is_heyang_nand_read_only(sysroot: Option<&Path>, board_id: &str) -> bool {
+    probe_heyang_nand(sysroot).unwrap_or(board_id == "g100p-17n3-256m")
+}
+
 pub(crate) fn resolve_in_sysroot(sysroot: Option<&Path>, abs: &str) -> PathBuf {
     match sysroot {
         Some(root) => root.join(abs.trim_start_matches('/')),
@@ -1070,6 +1140,58 @@ mod tests {
         assert!(js.contains("\"l2br_pon_bridges\":1"));
         assert!(js.contains("\"l2br_d13u_armed\":true"));
         assert!(js.contains("\"l2br_unmapped_rejects\":0"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heyang_nand_read_only_guard_parses_jedec_and_fails_safe() {
+        let dir = std::env::temp_dir().join(format!("fa4_snap_heyang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id_path = dir.join("sys/class/mtd/mtd0/device/id");
+
+        // Missing file -> fail-safe true on g100p-17n3-256m, false on g100s-17n3
+        assert!(is_heyang_nand_read_only(Some(&dir), "g100p-17n3-256m"));
+        assert!(!is_heyang_nand_read_only(Some(&dir), "g100s-17n3"));
+
+        fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+        for heyang_val in ["01 25\n", "01 25 00 00\n", "01,25\n", "0125\n", "0x01 0x25\n"] {
+            fs::write(&id_path, heyang_val).unwrap();
+            assert!(
+                is_heyang_nand_read_only(Some(&dir), "g100p-17n3-256m"),
+                "expected true for {heyang_val:?}"
+            );
+            assert!(
+                is_heyang_nand_read_only(Some(&dir), "g100s-17n3"),
+                "expected true for {heyang_val:?}"
+            );
+        }
+
+        // Safe non-Heyang JEDEC IDs (e.g. GigaDevice, Winbond)
+        for safe_val in ["c8 d1\n", "ef aa 21\n", "0xc8 0xd1\n"] {
+            fs::write(&id_path, safe_val).unwrap();
+            assert!(
+                !is_heyang_nand_read_only(Some(&dir), "g100p-17n3-256m"),
+                "expected false for {safe_val:?}"
+            );
+            assert!(
+                !is_heyang_nand_read_only(Some(&dir), "g100s-17n3"),
+                "expected false for {safe_val:?}"
+            );
+        }
+
+        // Malformed / empty / <2 bytes / all-00 / all-ff -> fail-safe
+        for bad_val in ["", "   \n", "unknown\n", "01\n", "012\n", "00 00\n", "ff ff\n", "01 25 zz\n"] {
+            fs::write(&id_path, bad_val).unwrap();
+            assert!(
+                is_heyang_nand_read_only(Some(&dir), "g100p-17n3-256m"),
+                "expected fail-safe true for {bad_val:?}"
+            );
+            assert!(
+                !is_heyang_nand_read_only(Some(&dir), "g100s-17n3"),
+                "expected fail-safe false for {bad_val:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

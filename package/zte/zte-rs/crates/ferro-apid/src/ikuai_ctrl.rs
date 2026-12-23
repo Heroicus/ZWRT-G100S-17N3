@@ -54,11 +54,15 @@ const LEGACY_IKUAI_DNSMASQ_REL_PATH: &str = "/etc/ipsec-gw/dnsmasq.d/90-ferro-ik
 const CLIENT_META_REL_PATH: &str = "/etc/ferro/client-meta.json";
 const SCHEDULE_TICK_INTERVAL_MS: u64 = 60_000;
 const MODPROBE_RETRY_INTERVAL_MS: u64 = 30_000;
+/// `META_FT_DENY_OFFLOAD` checked by fw4 patch 006 so software rate-limit rules are never offloaded.
+const META_FT_DENY_OFFLOAD: u32 = 0x0010_0000;
 
 static IKUAI_LOCK: Mutex<()> = Mutex::new(());
 static LAST_MODPROBE_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SCHED_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTIVE_SCHED_FP: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_ACTIVE_BLOCK_FP: AtomicU64 = AtomicU64::new(0);
+static LAST_APPLIED_NFT_SCRIPT: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomApp {
@@ -170,6 +174,60 @@ pub(crate) fn has_active_route_wan(sysroot: Option<&Path>) -> bool {
         .any(|p| p.enabled && p.action == "route_wan" && !p.wan_iface.is_empty())
 }
 
+/// Remove schedules referencing a deleted client group (`group_id` or `group_name`)
+/// so no ghost schedules remain in `<sysroot>/etc/ferro/ikuai-ctrl.json`.
+pub(crate) fn remove_schedules_for_groups(
+    sysroot: Option<&Path>,
+    groups: &[(String, String)],
+) -> Result<usize, String> {
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let _g = IKUAI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_config(sysroot);
+    let before = cfg.schedules.len();
+    cfg.schedules.retain(|sc| {
+        let sc_gid = sc.group_id.trim();
+        let sc_gname = sc.group_name.trim();
+        if sc_gid.is_empty() && sc_gname.is_empty() {
+            return true;
+        }
+        !groups.iter().any(|(gid, gname)| {
+            let gid_t = gid.trim();
+            let gname_t = gname.trim();
+            if !sc_gid.is_empty() {
+                !gid_t.is_empty() && sc_gid == gid_t
+            } else {
+                !gname_t.is_empty() && sc_gname == gname_t
+            }
+        })
+    });
+    let removed = before.saturating_sub(cfg.schedules.len());
+    if removed == 0 {
+        return Ok(0);
+    }
+    save_config(sysroot, &cfg)?;
+    if sysroot.is_none() {
+        let dt = LocalDateTime::from_unix(realtime_sec(), read_tz_offset_sec(None));
+        let oaf = load_oaf_index(None);
+        let has_cl = cfg.conn_limits.iter().any(|c| c.enabled);
+        let connlimit_ready = check_connlimit_kmod(None, has_cl, false);
+        let mac_addrs = read_lan_mac_addrs(None);
+        if apply_rules_locked(None, &cfg, &oaf, connlimit_ready, dt, &mac_addrs, false).is_ok() {
+            let fp = compute_active_schedule_fingerprint(
+                None,
+                &cfg.schedules,
+                &cfg.app_policies,
+                dt,
+                &mac_addrs,
+                connlimit_ready,
+            );
+            LAST_ACTIVE_SCHED_FP.store(fp, Ordering::Relaxed);
+        }
+    }
+    Ok(removed)
+}
+
 /// One-shot boot restore: re-apply persisted L7 policies, connlimits, and schedules once when enabled.
 pub fn restore_on_boot(sysroot: Option<&Path>) {
     if sysroot.is_some() {
@@ -188,15 +246,22 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
     let has_cl = cfg.conn_limits.iter().any(|c| c.enabled);
     let connlimit_ready = check_connlimit_kmod(None, has_cl, false);
     let mac_addrs = read_lan_mac_addrs(None);
-    if apply_rules_locked(None, &cfg, &oaf, connlimit_ready, dt, &mac_addrs).is_ok() {
-        let fp = compute_active_schedule_fingerprint(None, &cfg.schedules, dt, &mac_addrs, connlimit_ready);
+    if apply_rules_locked(None, &cfg, &oaf, connlimit_ready, dt, &mac_addrs, false).is_ok() {
+        let fp = compute_active_schedule_fingerprint(
+            None,
+            &cfg.schedules,
+            &cfg.app_policies,
+            dt,
+            &mac_addrs,
+            connlimit_ready,
+        );
         LAST_ACTIVE_SCHED_FP.store(fp, Ordering::Relaxed);
     }
 }
 
 /// Periodically called from `server.rs` blackbox loop (1 Hz).
 /// Rate-limited to every 60s on live hardware and only re-applies nftables when active schedules,
-/// group memberships, client IPv4/IPv6 addresses, or connlimit module readiness change.
+/// per-MAC app policies, group memberships, client IPv4/IPv6 addresses, or connlimit module readiness change.
 /// Also piggybacks rate-limited Multi-WAN link/PPPoE state sync (every 30s).
 pub fn schedule_tick(sysroot: Option<&Path>) {
     sync_if_wan_changed(sysroot);
@@ -218,7 +283,11 @@ pub fn schedule_tick(sysroot: Option<&Path>) {
     let _g = IKUAI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = load_config(sysroot);
     let has_cl = cfg.conn_limits.iter().any(|c| c.enabled);
-    if cfg.schedules.is_empty() && !has_cl {
+    let has_per_mac_app = cfg
+        .app_policies
+        .iter()
+        .any(|p| p.enabled && !p.target_mac.is_empty() && p.target_mac != "all");
+    if cfg.schedules.is_empty() && !has_cl && !has_per_mac_app {
         return;
     }
     let now_sec = realtime_sec();
@@ -226,14 +295,21 @@ pub fn schedule_tick(sysroot: Option<&Path>) {
     let dt = LocalDateTime::from_unix(now_sec, tz);
     let connlimit_ready = check_connlimit_kmod(sysroot, has_cl, false);
     let mac_addrs = read_lan_mac_addrs(sysroot);
-    let fp = compute_active_schedule_fingerprint(sysroot, &cfg.schedules, dt, &mac_addrs, connlimit_ready);
+    let fp = compute_active_schedule_fingerprint(
+        sysroot,
+        &cfg.schedules,
+        &cfg.app_policies,
+        dt,
+        &mac_addrs,
+        connlimit_ready,
+    );
     let prev_fp = LAST_ACTIVE_SCHED_FP.load(Ordering::Relaxed);
     if sysroot.is_none() && fp == prev_fp {
         return;
     }
     if sysroot.is_none() {
         let oaf = load_oaf_index(sysroot);
-        if apply_rules_locked(sysroot, &cfg, &oaf, connlimit_ready, dt, &mac_addrs).is_ok() {
+        if apply_rules_locked(sysroot, &cfg, &oaf, connlimit_ready, dt, &mac_addrs, false).is_ok() {
             LAST_ACTIVE_SCHED_FP.store(fp, Ordering::Relaxed);
         }
     }
@@ -413,13 +489,15 @@ pub fn handle_ikuai_post(
     let mac_addrs = read_lan_mac_addrs(sysroot);
 
     // Apply nftables rules BEFORE saving config on live so failed apply never persists broken state.
+    let force_nft = action == "apply";
     let (applied, generated_active) =
-        match apply_rules_locked(sysroot, &cfg, &oaf, connlimit_ready, dt, &mac_addrs) {
+        match apply_rules_locked(sysroot, &cfg, &oaf, connlimit_ready, dt, &mac_addrs, force_nft) {
             Ok((live, active)) => {
                 if live {
                     let fp = compute_active_schedule_fingerprint(
                         sysroot,
                         &cfg.schedules,
+                        &cfg.app_policies,
                         dt,
                         &mac_addrs,
                         connlimit_ready,
@@ -461,6 +539,7 @@ fn apply_rules_locked(
     connlimit_ready: bool,
     dt: LocalDateTime,
     mac_addrs: &BTreeMap<String, LanClientAddrs>,
+    force_nft: bool,
 ) -> Result<(bool, bool), String> {
     let (nft_script, dnsmasq_conf, has_route_wan) =
         build_ikuai_artifacts_inner(sysroot, cfg, oaf, connlimit_ready, dt, mac_addrs);
@@ -480,12 +559,17 @@ fn apply_rules_locked(
     let prev_dns_existed = dns_path.exists();
     let prev_dns = fs::read_to_string(&dns_path).unwrap_or_default();
     let dns_changed = prev_dns != dnsmasq_conf;
+    let dns_newly_created = !prev_dns_existed && !dnsmasq_conf.is_empty();
     if dns_changed {
         if dnsmasq_conf.is_empty() {
             if prev_dns_existed {
                 let _ = fs::remove_file(&dns_path);
             }
         } else {
+            if let Some(parent) = dns_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
             write_file_atomic(&dns_path, &dnsmasq_conf)?;
         }
     }
@@ -500,21 +584,148 @@ fn apply_rules_locked(
         ensure_wan_tables(None)?;
     }
 
-    if let Err(e) = run_nft_stdin(&nft_script) {
-        if dns_changed {
-            if prev_dns_existed {
-                let _ = write_file_atomic(&dns_path, &prev_dns);
-            } else {
-                let _ = fs::remove_file(&dns_path);
+    // Avoid gratuitous `delete table inet ferro_ikuai` when both the rendered nft script
+    // and dnsmasq nftset mappings are identical (preserving counters and nftsets);
+    // force re-apply when domain mappings change so stale `app_dom_*` entries are flushed.
+    let table_active = check_nft_active(None);
+    let should_apply_nft = {
+        let prev = LAST_APPLIED_NFT_SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+        should_reapply_nft(
+            prev.as_ref(),
+            &nft_script,
+            &dnsmasq_conf,
+            has_active_table,
+            table_active,
+            force_nft,
+        )
+    };
+
+    if should_apply_nft {
+        if let Err(e) = run_nft_stdin(&nft_script) {
+            if dns_changed {
+                if prev_dns_existed {
+                    let _ = write_file_atomic(&dns_path, &prev_dns);
+                } else {
+                    let _ = fs::remove_file(&dns_path);
+                }
             }
+            return Err(e);
         }
-        return Err(e);
+        *LAST_APPLIED_NFT_SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((nft_script.clone(), dnsmasq_conf.clone()));
     }
 
-    if dns_changed || confdir_added || legacy_removed {
+    // Tear down existing HW-offloaded / conntrack sessions when block rules become active.
+    let (block_fp, blocked_ips, has_any_block) =
+        collect_active_block_targets(sysroot, cfg, oaf, dt, mac_addrs);
+    let prev_block_fp = LAST_ACTIVE_BLOCK_FP.load(Ordering::Relaxed);
+    if has_any_block {
+        if block_fp != prev_block_fp || force_nft {
+            flush_flows_for_block(&blocked_ips);
+            LAST_ACTIVE_BLOCK_FP.store(block_fp, Ordering::Relaxed);
+        }
+    } else if prev_block_fp != 0 {
+        LAST_ACTIVE_BLOCK_FP.store(0, Ordering::Relaxed);
+    }
+
+    if dns_newly_created || dns_changed || confdir_added || legacy_removed {
         restart_dnsmasq_live();
     }
     Ok((true, has_active_table))
+}
+
+fn should_reapply_nft(
+    prev: Option<&(String, String)>,
+    nft_script: &str,
+    dnsmasq_conf: &str,
+    has_active_table: bool,
+    table_active: bool,
+    force_nft: bool,
+) -> bool {
+    if force_nft || (!has_active_table && table_active) {
+        return true;
+    }
+    let unchanged = prev.is_some_and(|(s, d)| s == nft_script && d == dnsmasq_conf)
+        && (!has_active_table || table_active);
+    !unchanged
+}
+
+fn collect_active_block_targets(
+    sysroot: Option<&Path>,
+    cfg: &IkuaiCtrlConfig,
+    oaf: &OafAppIndex,
+    dt: LocalDateTime,
+    mac_addrs: &BTreeMap<String, LanClientAddrs>,
+) -> (u64, Vec<String>, bool) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *h ^= 0xFF;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut has_any = false;
+    let mut ips: BTreeSet<String> = BTreeSet::new();
+
+    for sc in &cfg.schedules {
+        if sc.action != "block" || !is_schedule_active(sc, dt) {
+            continue;
+        }
+        match resolve_schedule_targets(sysroot, sc) {
+            ScheduleTargets::All => {
+                has_any = true;
+                mix(&mut h, sc.id.as_bytes());
+                mix(&mut h, b"ALL");
+            }
+            ScheduleTargets::Macs(macs) if !macs.is_empty() => {
+                has_any = true;
+                mix(&mut h, sc.id.as_bytes());
+                for mac in macs {
+                    mix(&mut h, mac.as_bytes());
+                    if let Some(addrs) = mac_addrs.get(&mac) {
+                        for ip in addrs.ipv4.iter().chain(addrs.ipv6.iter()) {
+                            mix(&mut h, ip.as_bytes());
+                            if ips.len() < 32 {
+                                ips.insert(ip.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ScheduleTargets::Macs(_) => {}
+        }
+    }
+
+    for pol in &cfg.app_policies {
+        if !pol.enabled || pol.action != "block" {
+            continue;
+        }
+        let (domains, cidrs, ports) = resolve_app_matchers(&pol.app_id, &cfg.custom_apps, oaf);
+        if domains.is_empty() && cidrs.is_empty() && ports.is_empty() {
+            continue;
+        }
+        has_any = true;
+        mix(&mut h, pol.id.as_bytes());
+        mix(&mut h, pol.app_id.as_bytes());
+        mix(&mut h, pol.target_mac.as_bytes());
+        // Do NOT add per-app block client IPs to IP-wide `conntrack -D -s/-d <ip>` flush list,
+        // so unrelated sessions on that client stay alive.
+    }
+
+    (if has_any { h } else { 0 }, ips.into_iter().collect(), has_any)
+}
+
+fn flush_flows_for_block(blocked_ips: &[String]) {
+    let flush_path = Path::new("/sys/kernel/debug/zx279133-np/flush_wanid");
+    if flush_path.exists() {
+        let _ = fs::write(flush_path, "all\n");
+    }
+    for ip in blocked_ips.iter().take(32) {
+        let _ = run_cmd_capture_timeout("conntrack", &["-D", "-s", ip], 1500);
+        let _ = run_cmd_capture_timeout("conntrack", &["-D", "-d", ip], 1500);
+    }
 }
 
 /// Resolve member MACs for a client group from `<sysroot>/etc/ferro/client-meta.json`
@@ -739,43 +950,72 @@ fn build_ikuai_artifacts_inner(
                 }
             }
         } else if sc.action == "limit" {
+            let deny_offload = sc.up_mbps > 0 || sc.down_mbps > 0;
             if sc.up_mbps > 0 {
-                let rate = format_nft_rate_mbps(sc.up_mbps);
+                let act = format_nft_limit_action(sc.up_mbps);
                 match &targets {
                     ScheduleTargets::All => {
-                        forward_rules
-                            .push(format!("iifname \"br-lan\" limit rate over {rate} drop"));
+                        forward_rules.push(format!("iifname \"br-lan\" {act}"));
                     }
                     ScheduleTargets::Macs(macs) => {
                         for mac in macs {
-                            forward_rules.push(format!(
-                                "ether saddr {mac} limit rate over {rate} drop"
-                            ));
+                            forward_rules.push(format!("ether saddr {mac} {act}"));
+                        }
+                    }
+                }
+            } else if deny_offload {
+                // Mark opposite direction to prevent bidirectional flow_offload_add bypass
+                // without applying rate-limiting to the unlimited direction.
+                let mark_only = format_nft_deny_offload_action();
+                match &targets {
+                    ScheduleTargets::All => {
+                        forward_rules.push(format!("iifname \"br-lan\" {mark_only}"));
+                    }
+                    ScheduleTargets::Macs(macs) => {
+                        for mac in macs {
+                            forward_rules.push(format!("ether saddr {mac} {mark_only}"));
                         }
                     }
                 }
             }
             if sc.down_mbps > 0 {
-                let rate = format_nft_rate_mbps(sc.down_mbps);
+                let act = format_nft_limit_action(sc.down_mbps);
                 match &targets {
                     ScheduleTargets::All => {
-                        forward_rules
-                            .push(format!("oifname \"br-lan\" limit rate over {rate} drop"));
+                        forward_rules.push(format!("oifname \"br-lan\" {act}"));
                     }
                     ScheduleTargets::Macs(macs) => {
                         for mac in macs {
                             // Download rate limit: match IPv4/IPv6 destination addresses when known.
-                            // NEVER fall back to `ether saddr` (which is upload, not download!).
+                            // NEVER fall back to `ether saddr` limit (which would throttle upload!).
                             if let Some(addrs) = mac_addrs.get(mac) {
                                 for ip4 in &addrs.ipv4 {
-                                    forward_rules.push(format!(
-                                        "ip daddr {ip4} limit rate over {rate} drop"
-                                    ));
+                                    forward_rules.push(format!("ip daddr {ip4} {act}"));
                                 }
                                 for ip6 in &addrs.ipv6 {
-                                    forward_rules.push(format!(
-                                        "ip6 daddr {ip6} limit rate over {rate} drop"
-                                    ));
+                                    forward_rules.push(format!("ip6 daddr {ip6} {act}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if deny_offload {
+                // Mark opposite direction to prevent bidirectional flow_offload_add bypass
+                // without applying rate-limiting to the unlimited direction.
+                let mark_only = format_nft_deny_offload_action();
+                match &targets {
+                    ScheduleTargets::All => {
+                        forward_rules.push(format!("oifname \"br-lan\" {mark_only}"));
+                    }
+                    ScheduleTargets::Macs(macs) => {
+                        for mac in macs {
+                            forward_rules.push(format!("ether daddr {mac} {mark_only}"));
+                            if let Some(addrs) = mac_addrs.get(mac) {
+                                for ip4 in &addrs.ipv4 {
+                                    forward_rules.push(format!("ip daddr {ip4} {mark_only}"));
+                                }
+                                for ip6 in &addrs.ipv6 {
+                                    forward_rules.push(format!("ip6 daddr {ip6} {mark_only}"));
                                 }
                             }
                         }
@@ -845,8 +1085,7 @@ fn build_ikuai_artifacts_inner(
                 }
             }
             "limit" => {
-                let rate = format_nft_rate_mbps(pol.rate_mbps.max(1));
-                let act = format!("limit rate over {rate} drop");
+                let act = format_nft_limit_action(pol.rate_mbps.max(1));
                 // Upload direction (client -> app)
                 if has_domains {
                     forward_rules.push(format!("{target_prefix}ip daddr @{set4_name} {act}"));
@@ -891,6 +1130,19 @@ fn build_ikuai_artifacts_inner(
                         for &ps in &ports {
                             emit_port_rules(&mut forward_rules, &pfx6, ps, true, &act);
                         }
+                    }
+                } else {
+                    let mark_only = format_nft_deny_offload_action();
+                    let pfx_dl = format!("ether daddr {} ", pol.target_mac);
+                    if has_domains {
+                        forward_rules.push(format!("{pfx_dl}ip saddr @{set4_name} {mark_only}"));
+                        forward_rules.push(format!("{pfx_dl}ip6 saddr @{set6_name} {mark_only}"));
+                    }
+                    for cidr in &cidrs {
+                        forward_rules.push(format!("{pfx_dl}ip saddr {cidr} {mark_only}"));
+                    }
+                    for &ps in &ports {
+                        emit_port_rules(&mut forward_rules, &pfx_dl, ps, true, &mark_only);
                     }
                 }
             }
@@ -973,6 +1225,24 @@ fn format_nft_rate_mbps(mbps: u32) -> String {
     } else {
         format!("{} kbytes/second", (m as u64).saturating_mul(125))
     }
+}
+
+/// Set `META_FT_DENY_OFFLOAD` (`0x00100000`) without rate-limiting so opposite-direction
+/// packets cannot enter bidirectional `flow_offload_add`.
+fn format_nft_deny_offload_action() -> String {
+    format!("meta mark set meta mark | 0x{META_FT_DENY_OFFLOAD:08x}")
+}
+
+/// Set `META_FT_DENY_OFFLOAD` (`0x00100000`) before applying rate limit + TCP-friendly burst.
+fn format_nft_limit_action(mbps: u32) -> String {
+    let m = mbps.max(1);
+    let rate = format_nft_rate_mbps(m);
+    let rate_kb = (m as u64).saturating_mul(125);
+    let burst_kb = (rate_kb / 4).max(16);
+    format!(
+        "{} limit rate over {rate} burst {burst_kb} kbytes drop",
+        format_nft_deny_offload_action()
+    )
 }
 
 fn resolve_app_display_name(
@@ -1293,6 +1563,7 @@ pub(crate) fn is_schedule_active(sc: &TimeSchedule, dt: LocalDateTime) -> bool {
 fn compute_active_schedule_fingerprint(
     sysroot: Option<&Path>,
     schedules: &[TimeSchedule],
+    app_policies: &[AppPolicy],
     dt: LocalDateTime,
     mac_addrs: &BTreeMap<String, LanClientAddrs>,
     connlimit_ready: bool,
@@ -1324,6 +1595,20 @@ fn compute_active_schedule_fingerprint(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    for pol in app_policies {
+        if pol.enabled && !pol.target_mac.is_empty() && pol.target_mac != "all" {
+            mix(&mut h, pol.id.as_bytes());
+            mix(&mut h, pol.target_mac.as_bytes());
+            if let Some(addrs) = mac_addrs.get(&pol.target_mac) {
+                for ip4 in &addrs.ipv4 {
+                    mix(&mut h, ip4.as_bytes());
+                }
+                for ip6 in &addrs.ipv6 {
+                    mix(&mut h, ip6.as_bytes());
                 }
             }
         }
@@ -1691,12 +1976,13 @@ fn parse_schedule_input(
         .trim()
         .to_string();
 
+    let enabled = extract_json_bool(json, "enabled").unwrap_or(true);
     let has_group = !group_id.is_empty() || !group_name.is_empty();
     let target_mac = if has_group {
         // Group schedule safety: NEVER silently fall back to "all"!
         let resolved_group = resolve_client_group_macs(sysroot, &group_id, &group_name);
         if let Some(members) = resolved_group {
-            if strict_group_check && members.is_empty() && target_macs.is_empty() {
+            if strict_group_check && enabled && members.is_empty() && target_macs.is_empty() {
                 return Err("分组为空，无法创建分时段管控规则，请先向分组添加终端".to_string());
             }
             if target_macs.is_empty() {
@@ -1708,12 +1994,12 @@ fn parse_schedule_input(
         } else if !raw_target_mac.is_empty() && !raw_target_mac.eq_ignore_ascii_case("all") {
             // Backward-compatible single concrete MAC with group_name display tag
             normalize_mac_or_all(&raw_target_mac, false)?
-        } else if strict_group_check {
+        } else if strict_group_check && enabled {
             return Err(
                 "找不到指定的终端分组或分组无有效成员，拒绝回退为全部终端".to_string(),
             );
         } else {
-            // Legacy persisted file with missing group -> keep empty so build_ikuai_artifacts emits 0 rules
+            // Legacy persisted file or disabled schedule with missing group -> keep empty so 0 rules emitted
             String::new()
         }
     } else if !target_macs.is_empty() {
@@ -1762,7 +2048,6 @@ fn parse_schedule_input(
             "at least one of up_mbps or down_mbps must be >= 1 for limit schedule".to_string(),
         );
     }
-    let enabled = extract_json_bool(json, "enabled").unwrap_or(true);
     Ok(TimeSchedule {
         id,
         name,
@@ -2200,13 +2485,14 @@ mod tests {
         // route_wan uses masked meta mark RMW (`0x12` for wan2) — zero upper-bit clobber, zero ct mark!
         assert!(nft.contains("meta mark set meta mark & 0xffffff00 | 0x00000012"));
         assert!(!nft.contains("ct mark"));
-        // Bidirectional app limit: both daddr/dport (upload) AND saddr/sport (download)
-        assert!(nft.contains("ip daddr @app_dom_myapp limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("ip saddr @app_dom_myapp limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("ip6 daddr @app_dom6_myapp limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("ip6 saddr @app_dom6_myapp limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("tcp dport 8080 limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("tcp sport 8080 limit rate over 2 mbytes/second drop"));
+        // Bidirectional app limit: both daddr/dport (upload) AND saddr/sport (download),
+        // with META_FT_DENY_OFFLOAD (0x00100000) and TCP-friendly burst.
+        assert!(nft.contains("ip daddr @app_dom_myapp meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("ip saddr @app_dom_myapp meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("ip6 daddr @app_dom6_myapp meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("ip6 saddr @app_dom6_myapp meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("tcp dport 8080 meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("tcp sport 8080 meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
         assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 ct state new ct count over 250 drop"));
         // Block schedule emits ether saddr + ether daddr + IPv4 daddr + IPv6 daddr
         assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 drop"));
@@ -2214,11 +2500,13 @@ mod tests {
         assert!(nft.contains("ip daddr 192.168.10.25 drop"));
         assert!(nft.contains("ip6 daddr 2001:db8:10::25 drop"));
         // Limit schedule emits upload (ether saddr) + IPv4 & IPv6 download (ip/ip6 daddr)
-        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 limit rate over 1 mbytes/second drop"));
-        assert!(nft.contains("ip daddr 192.168.10.25 limit rate over 2 mbytes/second drop"));
-        assert!(nft.contains("ip6 daddr 2001:db8:10::25 limit rate over 2 mbytes/second drop"));
-        // Unknown-IP download-only schedule MUST NEVER emit ether saddr!
-        assert!(!nft.contains("ether saddr aa:bb:cc:dd:ee:99"));
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 meta mark set meta mark | 0x00100000 limit rate over 1 mbytes/second burst 250 kbytes drop"));
+        assert!(nft.contains("ip daddr 192.168.10.25 meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        assert!(nft.contains("ip6 daddr 2001:db8:10::25 meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+        // Unknown-IP download-only schedule MUST NEVER rate-limit ether saddr,
+        // while still marking META_FT_DENY_OFFLOAD on ether saddr to block HW offload bypass.
+        assert!(!nft.contains("ether saddr aa:bb:cc:dd:ee:99 meta mark set meta mark | 0x00100000 limit rate"));
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:99 meta mark set meta mark | 0x00100000"));
         assert!(dns.contains(
             "nftset=/game.example.com/4#inet#ferro_ikuai#app_dom_myapp,6#inet#ferro_ikuai#app_dom6_myapp"
         ));
@@ -2241,7 +2529,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Empty group MUST return 400 VALIDATION_ERROR even if caller passes target_mac="all"!
+        // 1. Enabled empty group MUST return 400 VALIDATION_ERROR even if caller passes target_mac="all"!
         let empty_resp = handle_ikuai_post(
             &mk_req(
                 r#"{"action":"save_schedule","name":"BadEmpty","group_name":"EmptyGrp","target_mac":"all","days":[1,2,3,4,5],"start":"22:00","end":"07:00","rule_action":"block","enabled":true}"#,
@@ -2251,6 +2539,57 @@ mod tests {
             "req-e1",
         );
         assert_eq!(empty_resp.status, 400);
+
+        // 1b. Disabling (`enabled: false`) a schedule whose group is empty MUST succeed!
+        let empty_dis = handle_ikuai_post(
+            &mk_req(
+                r#"{"action":"save_schedule","id":"s_empty_dis","name":"DisableEmpty","group_name":"EmptyGrp","days":[1,2,3,4,5],"start":"22:00","end":"07:00","rule_action":"block","enabled":false}"#,
+            ),
+            Some(&dir),
+            &board,
+            "req-e1b",
+        );
+        assert_eq!(empty_dis.status, 200);
+
+        // 1c. Per-MAC app_policy IP changes MUST change the schedule_tick fingerprint!
+        let app_pols = vec![AppPolicy {
+            id: "pa1".to_string(),
+            app_id: "oaf:1001".to_string(),
+            app_name: "Demo".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:01".to_string(),
+            action: "limit".to_string(),
+            rate_mbps: 5,
+            wan_iface: String::new(),
+            enabled: true,
+        }];
+        let dt_fp = LocalDateTime {
+            year: 2026,
+            month: 3,
+            day: 2,
+            hour: 12,
+            minute: 0,
+            weekday: 1,
+        };
+        let mut ma1 = BTreeMap::new();
+        ma1.insert(
+            "aa:bb:cc:dd:ee:01".to_string(),
+            LanClientAddrs {
+                ipv4: vec!["192.168.10.25".to_string()],
+                ipv6: Vec::new(),
+            },
+        );
+        let mut ma2 = BTreeMap::new();
+        ma2.insert(
+            "aa:bb:cc:dd:ee:01".to_string(),
+            LanClientAddrs {
+                ipv4: vec!["192.168.10.99".to_string()],
+                ipv6: vec!["2001:db8:10::99".to_string()],
+            },
+        );
+        assert_ne!(
+            compute_active_schedule_fingerprint(Some(&dir), &[], &app_pols, dt_fp, &ma1, false),
+            compute_active_schedule_fingerprint(Some(&dir), &[], &app_pols, dt_fp, &ma2, false),
+        );
 
         // 2. Missing group with target_mac="all" MUST return 400 VALIDATION_ERROR!
         let missing_resp = handle_ikuai_post(
@@ -2393,15 +2732,16 @@ mod tests {
         assert_eq!(r4.status, 200);
         assert!(String::from_utf8(r4.body).unwrap().contains("\"active_now\":"));
 
-        // 6. Verify dnsmasq nftset file was generated in always-mounted /etc/dnsmasq.d AND /etc/dnsmasq.conf
+        // 6. Verify dnsmasq nftset file was generated in always-mounted /etc/dnsmasq.d without mutating /etc/dnsmasq.conf
         let dns_conf = fs::read_to_string(dir.join("etc/dnsmasq.d/90-ferro-ikuai-apps.conf"))
             .expect("dnsmasq conf created in /etc/dnsmasq.d");
         assert!(dns_conf.contains(
             "nftset=/app.demo.test/4#inet#ferro_ikuai#app_dom_c_test,6#inet#ferro_ikuai#app_dom6_c_test"
         ));
-        let dns_main = fs::read_to_string(dir.join("etc/dnsmasq.conf"))
-            .expect("etc/dnsmasq.conf includes conf-dir");
-        assert!(dns_main.contains("conf-dir=/etc/dnsmasq.d"));
+        assert!(
+            !dir.join("etc/dnsmasq.conf").exists(),
+            "ensure_dnsmasq_conf_dir must not mutate /etc/dnsmasq.conf"
+        );
 
         // 7. Delete policy and verify persistence
         let r5 = handle_ikuai_post(
@@ -2475,6 +2815,188 @@ mod tests {
         assert!(dns.contains(
             "nftset=/stream.example.cn/4#inet#ferro_ikuai#app_dom_oaf_1001,6#inet#ferro_ikuai#app_dom6_oaf_1001"
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domain2_p1_fixes_group_id_match_offload_mark_dns_invalidation_and_app_flush() {
+        let dir = mk_sysroot("d2_p1", true);
+
+        // 1. remove_schedules_for_groups matches strictly by group_id when sc.group_id is non-empty,
+        //    and only falls back to group_name when sc.group_id is empty.
+        let mut cfg = IkuaiCtrlConfig::default();
+        cfg.schedules.push(TimeSchedule {
+            id: "s_renamed".to_string(),
+            name: "RenamedGroupSched".to_string(),
+            target_mac: String::new(),
+            target_macs: vec!["aa:bb:cc:dd:ee:01".to_string()],
+            group_id: "g_real_new".to_string(),
+            group_name: "Kids".to_string(),
+            days: vec![1, 2, 3, 4, 5],
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            action: "block".to_string(),
+            up_mbps: 0,
+            down_mbps: 0,
+            enabled: true,
+        });
+        cfg.schedules.push(TimeSchedule {
+            id: "s_legacy_name".to_string(),
+            name: "LegacyNameOnly".to_string(),
+            target_mac: String::new(),
+            target_macs: vec!["aa:bb:cc:dd:ee:02".to_string()],
+            group_id: String::new(),
+            group_name: "Kids".to_string(),
+            days: vec![1, 2, 3, 4, 5],
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            action: "block".to_string(),
+            up_mbps: 0,
+            down_mbps: 0,
+            enabled: true,
+        });
+        cfg.schedules.push(TimeSchedule {
+            id: "s_exact_id".to_string(),
+            name: "ExactId".to_string(),
+            target_mac: String::new(),
+            target_macs: vec!["aa:bb:cc:dd:ee:03".to_string()],
+            group_id: "g_old".to_string(),
+            group_name: "OtherName".to_string(),
+            days: vec![1, 2, 3, 4, 5],
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            action: "block".to_string(),
+            up_mbps: 0,
+            down_mbps: 0,
+            enabled: true,
+        });
+        save_config(Some(&dir), &cfg).unwrap();
+        let removed =
+            remove_schedules_for_groups(Some(&dir), &[("g_old".to_string(), "Kids".to_string())])
+                .unwrap();
+        assert_eq!(removed, 2);
+        let after = load_config(Some(&dir));
+        assert_eq!(after.schedules.len(), 1);
+        assert_eq!(after.schedules[0].id, "s_renamed");
+
+        // 2. One-way upload-only schedule emits META_FT_DENY_OFFLOAD on BOTH directions without
+        //    rate-limiting download; all-target download-only does the same on iifname "br-lan".
+        let mut lim_cfg = IkuaiCtrlConfig::default();
+        lim_cfg.schedules.push(TimeSchedule {
+            id: "s_up_only".to_string(),
+            name: "UpOnly".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:01".to_string(),
+            target_macs: Vec::new(),
+            group_id: String::new(),
+            group_name: String::new(),
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            start: "00:00".to_string(),
+            end: "24:00".to_string(),
+            action: "limit".to_string(),
+            up_mbps: 8,
+            down_mbps: 0,
+            enabled: true,
+        });
+        lim_cfg.schedules.push(TimeSchedule {
+            id: "s_all_dn".to_string(),
+            name: "AllDnOnly".to_string(),
+            target_mac: "all".to_string(),
+            target_macs: Vec::new(),
+            group_id: String::new(),
+            group_name: String::new(),
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            start: "00:00".to_string(),
+            end: "24:00".to_string(),
+            action: "limit".to_string(),
+            up_mbps: 0,
+            down_mbps: 16,
+            enabled: true,
+        });
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 3,
+            day: 2,
+            hour: 12,
+            minute: 0,
+            weekday: 1,
+        };
+        let mac_addrs = read_lan_mac_addrs(Some(&dir));
+        let (nft, _) =
+            build_ikuai_artifacts(Some(&dir), &lim_cfg, &OafAppIndex::default(), true, dt, &mac_addrs);
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 meta mark set meta mark | 0x00100000 limit rate over 1 mbytes/second burst 250 kbytes drop"));
+        assert!(nft.contains("ether daddr aa:bb:cc:dd:ee:01 meta mark set meta mark | 0x00100000\n"));
+        assert!(nft.contains("ip daddr 192.168.10.25 meta mark set meta mark | 0x00100000\n"));
+        assert!(nft.contains("ip6 daddr 2001:db8:10::25 meta mark set meta mark | 0x00100000\n"));
+        assert!(nft.contains("iifname \"br-lan\" meta mark set meta mark | 0x00100000\n"));
+        assert!(nft.contains("oifname \"br-lan\" meta mark set meta mark | 0x00100000 limit rate over 2 mbytes/second burst 500 kbytes drop"));
+
+        // 3. Changing custom app domain mappings invalidates cached nft apply even with identical nft_script.
+        let prev = ("table inet ferro_ikuai {}".to_string(), "nftset=/old.example/...\n".to_string());
+        assert!(!should_reapply_nft(
+            Some(&prev),
+            "table inet ferro_ikuai {}",
+            "nftset=/old.example/...\n",
+            true,
+            true,
+            false
+        ));
+        assert!(should_reapply_nft(
+            Some(&prev),
+            "table inet ferro_ikuai {}",
+            "nftset=/new.example/...\n",
+            true,
+            true,
+            false
+        ));
+
+        // 4. App block policy does NOT add client IP to IP-wide conntrack flush list;
+        //    full-device schedule block DOES.
+        let mut blk_cfg = IkuaiCtrlConfig::default();
+        blk_cfg.custom_apps.push(CustomApp {
+            id: "c1".to_string(),
+            name: "Video".to_string(),
+            category: "影音流媒".to_string(),
+            ports: String::new(),
+            domains: "video.test".to_string(),
+            cidrs: String::new(),
+            enabled: true,
+        });
+        blk_cfg.app_policies.push(AppPolicy {
+            id: "pa1".to_string(),
+            app_id: "c1".to_string(),
+            app_name: "Video".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:01".to_string(),
+            action: "block".to_string(),
+            rate_mbps: 0,
+            wan_iface: String::new(),
+            enabled: true,
+        });
+        let (_, app_ips, app_has) =
+            collect_active_block_targets(Some(&dir), &blk_cfg, &OafAppIndex::default(), dt, &mac_addrs);
+        assert!(app_has);
+        assert!(app_ips.is_empty(), "app block must NOT flush unrelated client conntrack: {app_ips:?}");
+
+        blk_cfg.schedules.push(TimeSchedule {
+            id: "s_full".to_string(),
+            name: "FullBlock".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:01".to_string(),
+            target_macs: Vec::new(),
+            group_id: String::new(),
+            group_name: String::new(),
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            start: "00:00".to_string(),
+            end: "24:00".to_string(),
+            action: "block".to_string(),
+            up_mbps: 0,
+            down_mbps: 0,
+            enabled: true,
+        });
+        let (_, sched_ips, sched_has) =
+            collect_active_block_targets(Some(&dir), &blk_cfg, &OafAppIndex::default(), dt, &mac_addrs);
+        assert!(sched_has);
+        assert!(sched_ips.contains(&"192.168.10.25".to_string()));
+        assert!(sched_ips.contains(&"2001:db8:10::25".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }

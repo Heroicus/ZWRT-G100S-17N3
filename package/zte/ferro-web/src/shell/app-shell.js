@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.5 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
+// FerroOS 4.6 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField } from '../lib/ui-kit.js';
 import {
@@ -93,7 +93,13 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   let showSetupPill = false;
   let setupAuditProbed = false;
   let setupDismissedInSession = false;
-  let passwordEmpty = Boolean(store.getState().auth?.passwordEmpty);
+  const isPasswordEmpty = () => Boolean(store.getState().auth?.passwordEmpty);
+  const setPasswordEmpty = (val) => {
+    const next = Boolean(val);
+    if (isPasswordEmpty() !== next) {
+      store.setState((cur) => ({ auth: { ...cur.auth, passwordEmpty: next } }));
+    }
+  };
   let passwordStatusProbed = false;
   let passwordPromptShown = false;
   let otaInfo = null;
@@ -175,9 +181,8 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       try {
         await api.setPassword(p1, '');
         f1.input.value = f2.input.value = '';
-        passwordEmpty = false;
         passwordStatusProbed = true;
-        store.setState((cur) => ({ auth: { ...cur.auth, passwordEmpty: false } }));
+        setPasswordEmpty(false);
         store.closeModal();
         renderTopbar();
         store.toast('管理员密码已设置生效', 'ok');
@@ -204,10 +209,10 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   }
 
   function maybePromptSetPassword() {
-    if (!passwordEmpty || passwordPromptShown || !shellMounted) return;
+    if (!isPasswordEmpty() || passwordPromptShown || !shellMounted) return;
     passwordPromptShown = true;
     Promise.resolve().then(() => {
-      if (!passwordEmpty || !shellMounted || !store.getState().auth.authenticated) return;
+      if (!isPasswordEmpty() || !shellMounted || !store.getState().auth.authenticated) return;
       if (store.getState().modal?.open) { passwordPromptShown = false; return; }
       openSetPasswordModal();
     });
@@ -215,7 +220,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
 
   async function probePasswordStatus() {
     if (passwordStatusProbed) {
-      if (passwordEmpty) { renderTopbar(); maybePromptSetPassword(); }
+      if (isPasswordEmpty()) { renderTopbar(); maybePromptSetPassword(); }
       return;
     }
     passwordStatusProbed = true;
@@ -224,9 +229,9 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       const res = await api.authStatus();
       if (!shellMounted || !store.getState().auth.authenticated) return;
       if (res && typeof res.password_empty === 'boolean') {
-        passwordEmpty = res.password_empty;
+        setPasswordEmpty(res.password_empty);
         renderTopbar();
-        if (passwordEmpty) maybePromptSetPassword();
+        if (isPasswordEmpty()) maybePromptSetPassword();
       }
     } catch (_) {}
   }
@@ -267,7 +272,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   }
 
   function maybePromptOtaUpdate() {
-    if (!shellMounted || !store.getState().auth.authenticated || otaPromptShown || passwordEmpty) return;
+    if (!shellMounted || !store.getState().auth.authenticated || otaPromptShown || isPasswordEmpty()) return;
     if (!otaEligible(otaInfo)) return;
     const st = store.getState();
     if (st.modal?.open || (st.route?.domain === 'system' && st.route?.subRoute === 'ota')) return;
@@ -316,15 +321,16 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       autocomplete: 'username', required: true, isValid: v => v.trim().length > 0,
     });
     const userInput = user.input;
+    const pwEmpty = isPasswordEmpty();
     const loginPw = renderForgeField({
       icon: 'lock', id: 'ferro-login-pass', type: 'password', autocomplete: 'current-password',
-      placeholder: passwordEmpty ? '未设置密码，可直接留空登录' : '请输入管理密码',
-      isValid: v => passwordEmpty || v.length > 0,
+      placeholder: pwEmpty ? '未设置密码，可直接留空登录' : '请输入管理密码',
+      isValid: v => isPasswordEmpty() || v.length > 0,
     });
     const passInput = loginPw.input;
     const emptyHintBox = h('div', {
       class: 'alert alert-info',
-      style: { display: passwordEmpty ? 'block' : 'none', marginTop: '8px', padding: '8px 12px', fontSize: '12.5px', lineHeight: '1.45' },
+      style: { display: pwEmpty ? 'block' : 'none', marginTop: '8px', padding: '8px 12px', fontSize: '12.5px', lineHeight: '1.45' },
     }, '尚未设置密码，可直接点击登录');
 
     const errBox = h(
@@ -367,8 +373,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
             passInput.value = '';
             loginPw.sync();
             const hasEmptyFlag = typeof resp?.password_empty === 'boolean';
-            const isEmpty = hasEmptyFlag ? resp.password_empty : passwordEmpty;
-            passwordEmpty = isEmpty;
+            const isEmpty = hasEmptyFlag ? resp.password_empty : isPasswordEmpty();
             passwordStatusProbed = hasEmptyFlag;
             passwordPromptShown = false;
             store.setState({
@@ -428,9 +433,9 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       api.authStatus().then((info) => {
         if (probeId !== loginProbeSeq || shellMounted) return;
         if (typeof info?.password_empty !== 'boolean') return;
-        passwordEmpty = info.password_empty;
-        passInput.placeholder = passwordEmpty ? '未设置密码，可直接留空登录' : '请输入管理密码';
-        emptyHintBox.style.display = passwordEmpty ? 'block' : 'none';
+        setPasswordEmpty(info.password_empty);
+        passInput.placeholder = info.password_empty ? '未设置密码，可直接留空登录' : '请输入管理密码';
+        emptyHintBox.style.display = info.password_empty ? 'block' : 'none';
         loginPw.sync();
       }).catch(() => {});
     }
@@ -481,7 +486,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.5';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -510,7 +515,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.5')
+      h('span', { class: 'sb-ver' }, '4.6')
     );
 
     const groups = [
@@ -588,7 +593,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.5');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -690,7 +695,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     const tools = h(
       'div',
       { class: 'tb-tools' },
-      passwordEmpty
+      isPasswordEmpty()
         ? h(
             'button',
             {
@@ -718,7 +723,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
             `新版 v${fmtVer(otaInfo.latest_version)}`
           )
         : null,
-      showSetupPill && !(compactTopbar && passwordEmpty)
+      showSetupPill && !(compactTopbar && isPasswordEmpty())
         ? h(
             'button',
             {
@@ -798,6 +803,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
               class: 'btn btn-sm btn-primary',
               onClick: () => {
                 store.exitReplay();
+                renderActiveView(true);
                 store.toast('已退出回放，恢复实时状态', 'ok');
               },
             }, '退出回放 · 返回实时')
@@ -1159,7 +1165,6 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       setupAuditProbed = false;
       setupDismissedInSession = false;
       showSetupPill = false;
-      passwordEmpty = false;
       passwordStatusProbed = false;
       passwordPromptShown = false;
       otaInfo = null;

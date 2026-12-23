@@ -18,10 +18,92 @@ OSSTMP="${ZTE_MINIOLT_OSSTMP:-/var/osstmp}"
 ETH_SYSFS="${ZTE_MINIOLT_ETH_SYSFS:-/sys/devices/platform/soc/19000000.ethernet}"
 SPI_ROOT="${ZTE_MINIOLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
 NET_ROOT="${ZTE_MINIOLT_NET_ROOT:-/sys/class/net}"
+OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
+OLT_OWNER_FLOCK="${OLT_OWNER_FLOCK:-${OLT_OWNER_LOCK}.flock}"
 
 CHILD_PID=""
 SPI_DIR=""
 CLEANED=0
+LOCK_ACQUIRED=0
+
+release_owner_lock() {
+	[ "$LOCK_ACQUIRED" -eq 1 ] || return 0
+	local my_pid="$$" cur_owner="" cur_pid="" line
+	if command -v flock >/dev/null 2>&1; then
+		mkdir -p "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
+		(
+			flock 9 || exit 1
+			if [ -f "$OLT_OWNER_LOCK" ]; then
+				while IFS= read -r line || [ -n "$line" ]; do
+					case "$line" in
+						owner=*) cur_owner="${line#owner=}" ;;
+						pid=*) cur_pid="${line#pid=}" ;;
+					esac
+				done < "$OLT_OWNER_LOCK"
+				if [ "$cur_owner" = "zte-miniolt" ] && [ "$cur_pid" = "$my_pid" ]; then
+					rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
+				fi
+			fi
+		) 9>"$OLT_OWNER_FLOCK" 2>/dev/null || true
+	elif [ -f "$OLT_OWNER_LOCK" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				owner=*) cur_owner="${line#owner=}" ;;
+				pid=*) cur_pid="${line#pid=}" ;;
+			esac
+		done < "$OLT_OWNER_LOCK"
+		if [ "$cur_owner" = "zte-miniolt" ] && [ "$cur_pid" = "$my_pid" ]; then
+			rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
+		fi
+	fi
+	LOCK_ACQUIRED=0
+}
+
+acquire_owner_lock() {
+	local my_pid="$$" cur_owner="" cur_pid="" line rc=0
+	mkdir -p "$(dirname "$OLT_OWNER_LOCK")" "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
+	if ! command -v flock >/dev/null 2>&1; then
+		log_msg "OLT_LOCK_IO_ERROR: flock unavailable; refusing unlocked lock acquisition on $OLT_OWNER_LOCK"
+		return 1
+	fi
+	(
+		flock 9 || exit 1
+		if [ -f "$OLT_OWNER_LOCK" ]; then
+			cur_owner=""
+			cur_pid=""
+			while IFS= read -r line || [ -n "$line" ]; do
+				case "$line" in
+					owner=*) cur_owner="${line#owner=}" ;;
+					pid=*) cur_pid="${line#pid=}" ;;
+				esac
+			done < "$OLT_OWNER_LOCK"
+			case "$cur_pid" in
+				''|*[!0-9]*)
+					log_msg "OLT_LOCK_IO_ERROR: corrupt $OLT_OWNER_LOCK; refusing start"
+					exit 1
+					;;
+			esac
+			if [ -z "$cur_owner" ]; then
+				log_msg "OLT_LOCK_IO_ERROR: missing owner in $OLT_OWNER_LOCK; refusing start"
+				exit 1
+			fi
+			if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null; then
+				if [ "$cur_owner" != "zte-miniolt" ] || [ "$cur_pid" != "$my_pid" ]; then
+					log_msg "OLT_OWNER_CONFLICT: optical port owned by $cur_owner (pid=$cur_pid); refusing start"
+					exit 1
+				fi
+			fi
+			rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
+		fi
+		if ! ( set -C; printf 'owner=zte-miniolt\npid=%s\nperipheral=/dev/peripheral\nacquired_at=%s\n' "$my_pid" "$(date +%s 2>/dev/null || echo 0)" > "$OLT_OWNER_LOCK" ) 2>/dev/null; then
+			log_msg "OLT_OWNER_CONFLICT: failed to atomically acquire $OLT_OWNER_LOCK"
+			exit 1
+		fi
+	) 9>"$OLT_OWNER_FLOCK" || rc=$?
+	[ "$rc" -eq 0 ] || return "$rc"
+	LOCK_ACQUIRED=1
+	return 0
+}
 
 log_msg() {
 	if command -v logger >/dev/null 2>&1; then
@@ -67,8 +149,10 @@ cleanup() {
 	[ "$CLEANED" -eq 1 ] && return
 	CLEANED=1
 
-	assert_laser_off
-	clear_fttr_runtime
+	if [ "$LOCK_ACQUIRED" = "1" ]; then
+		assert_laser_off
+		clear_fttr_runtime
+	fi
 
 	if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
 		kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -84,12 +168,20 @@ cleanup() {
 		wait "$CHILD_PID" 2>/dev/null || true
 	fi
 
-	# Re-assert laser OFF after child exits so no in-flight register write can undo it.
-	assert_laser_off
-	clear_fttr_runtime
+	if [ "$LOCK_ACQUIRED" = "1" ]; then
+		# Re-assert laser OFF after child exits so no in-flight register write can undo it.
+		assert_laser_off
+		clear_fttr_runtime
+		release_owner_lock
+	fi
 }
 
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 129' HUP
+
+acquire_owner_lock || exit 1
 
 SPI_DIR="$(find_miniolt_sysfs)" || {
 	log_msg "no zx279201 companion hardware found"

@@ -43,8 +43,20 @@ pub(super) fn parse_nl80211_survey_metrics(
     in_use_match: &mut Option<RadioSurveySample>,
     any_match: &mut Option<RadioSurveySample>,
 ) -> bool {
+    parse_nl80211_survey_metrics_seq(buf, band, 0, in_use_match, any_match)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_nl80211_survey_metrics_seq(
+    buf: &[u8],
+    band: &str,
+    expected_seq: u32,
+    in_use_match: &mut Option<RadioSurveySample>,
+    any_match: &mut Option<RadioSurveySample>,
+) -> bool {
     use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
 
+    const NLM_F_DUMP_INTR: u16 = 0x0010;
     const NL80211_CMD_NEW_SURVEY_RESULTS: u8 = 51;
     const NL80211_ATTR_SURVEY_INFO: u16 = 84;
     const NL80211_SURVEY_INFO_FREQUENCY: u16 = 1;
@@ -55,9 +67,25 @@ pub(super) fn parse_nl80211_survey_metrics(
 
     let mut done = false;
     for (hdr, payload) in NlMsgIter::new(buf) {
-        if hdr.nlmsg_type == NLMSG_DONE || hdr.nlmsg_type == NLMSG_ERROR {
+        if expected_seq != 0 && hdr.nlmsg_seq != expected_seq {
+            continue;
+        }
+        if hdr.nlmsg_type == NLMSG_DONE {
             done = true;
             break;
+        }
+        if hdr.nlmsg_type == NLMSG_ERROR {
+            if payload.len() >= 4 {
+                let err = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if err == 0 {
+                    continue;
+                }
+            }
+            done = true;
+            break;
+        }
+        if hdr.nlmsg_flags & NLM_F_DUMP_INTR != 0 {
+            continue;
         }
         if payload.len() < 4 || payload[0] != NL80211_CMD_NEW_SURVEY_RESULTS {
             continue;
@@ -250,7 +278,7 @@ fn query_nl80211_survey_linux(ifname: &str, band: &str) -> Option<RadioSurveySam
     }
     let mut fam_id: Option<u16> = None;
     for (hdr, payload) in NlMsgIter::new(&rx[..n as usize]) {
-        if hdr.nlmsg_type == NLMSG_ERROR || hdr.nlmsg_type == NLMSG_DONE || payload.len() < 4 {
+        if hdr.nlmsg_seq != 1 || hdr.nlmsg_type == NLMSG_ERROR || hdr.nlmsg_type == NLMSG_DONE || payload.len() < 4 {
             continue;
         }
         for (ty, val) in NlAttrIter::new(&payload[4..]) {
@@ -281,7 +309,7 @@ fn query_nl80211_survey_linux(ifname: &str, band: &str) -> Option<RadioSurveySam
         if nr <= 0 {
             break;
         }
-        if parse_nl80211_survey_metrics(&rx[..nr as usize], band, &mut in_use_match, &mut any_match) {
+        if parse_nl80211_survey_metrics_seq(&rx[..nr as usize], band, 2, &mut in_use_match, &mut any_match) {
             break;
         }
     }

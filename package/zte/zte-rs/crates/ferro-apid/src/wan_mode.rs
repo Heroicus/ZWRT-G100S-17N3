@@ -720,12 +720,148 @@ fn inspect_wan_mode(doc: &UciDocument, sysroot: Option<&Path>) -> WanModeState {
     }
 }
 
+fn is_pon_device(dev: &str) -> bool {
+    let t = dev.trim();
+    t == "pon" || t.starts_with("pon.")
+}
+
+fn is_pon_or_macvlan_over_pon(doc: &UciDocument, dev: &str) -> bool {
+    let mut cur = dev.trim();
+    for _ in 0..8 {
+        if cur.is_empty() {
+            return false;
+        }
+        if is_pon_device(cur) {
+            return true;
+        }
+        let next = doc
+            .find_device_by_name(cur)
+            .filter(|d| d.get_option("type") == Some("macvlan"))
+            .and_then(|d| d.get_option("ifname"))
+            .map(str::trim);
+        match next {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn collect_secondary_pon_wans(doc: &UciDocument) -> Vec<String> {
+    let mut paused: Vec<String> = Vec::new();
+    let mut bases: Vec<String> = Vec::new();
+    for s in &doc.sections {
+        if s.stype != "interface" {
+            continue;
+        }
+        let Some(ref name) = s.name else {
+            continue;
+        };
+        if matches!(name.as_str(), "wan" | "wan6" | "lan" | "loopback" | BRIDGE_IFACE_SECTION)
+            || name.starts_with("zte_iptv_")
+        {
+            continue;
+        }
+        if s.get_option("proto") == Some("none") {
+            continue;
+        }
+        if is_truthy(s.get_option("disabled")) || s.get_option("auto") == Some("0") {
+            continue;
+        }
+        let dev = s.get_option("device").or_else(|| s.get_option("ifname")).unwrap_or("");
+        if is_pon_or_macvlan_over_pon(doc, dev) {
+            bases.push(name.clone());
+            paused.push(name.clone());
+        }
+    }
+    for s in &doc.sections {
+        if s.stype != "interface" {
+            continue;
+        }
+        let Some(ref name) = s.name else {
+            continue;
+        };
+        if paused.contains(name)
+            || matches!(name.as_str(), "wan" | "wan6" | "lan" | "loopback" | BRIDGE_IFACE_SECTION)
+            || name.starts_with("zte_iptv_")
+        {
+            continue;
+        }
+        if is_truthy(s.get_option("disabled")) || s.get_option("auto") == Some("0") {
+            continue;
+        }
+        let dev = s.get_option("device").or_else(|| s.get_option("ifname")).unwrap_or("");
+        if let Some(target) = dev.strip_prefix('@') {
+            if bases.iter().any(|b| b == target) {
+                paused.push(name.clone());
+            }
+        }
+    }
+    paused
+}
+
+const L2BR_EPON_PARAM: &str = "/sys/module/npu_pon/parameters/l2br_epon_untagged";
+const L2BR_GPON_PARAM: &str = "/sys/module/npu_pon/parameters/l2br_gpon_untagged";
+
+fn normalize_l2br_param(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "Y" | "y" | "1" => Some("Y"),
+        "N" | "n" | "0" => Some("N"),
+        _ => None,
+    }
+}
+
+fn capture_l2br_baseline_if_missing(sysroot: Option<&Path>) {
+    let tx_dir = net_tx_dir(sysroot);
+    let baseline_p = tx_dir.join("baseline.l2br");
+    if baseline_p.exists() {
+        return;
+    }
+    let mut body = String::new();
+    for (key, abs) in [("epon", L2BR_EPON_PARAM), ("gpon", L2BR_GPON_PARAM)] {
+        let p = resolve_in_sysroot(sysroot, abs);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Some(norm) = normalize_l2br_param(&raw) {
+                body.push_str(&format!("{key}={norm}\n"));
+            }
+        }
+    }
+    if !body.is_empty() {
+        let _ = crate::infra::sys::write_atomic_0600(&baseline_p, &body);
+    }
+}
+
+fn restore_l2br_baseline(sysroot: Option<&Path>, tx_dir: &Path) {
+    let Ok(text) = fs::read_to_string(tx_dir.join("baseline.l2br")) else {
+        return;
+    };
+    for (key, abs) in [("epon", L2BR_EPON_PARAM), ("gpon", L2BR_GPON_PARAM)] {
+        if let Some(val) = parse_kv_line(&text, key).and_then(|v| normalize_l2br_param(&v)) {
+            let p = resolve_in_sysroot(sysroot, abs);
+            if p.exists() {
+                let _ = fs::write(&p, format!("{val}\n"));
+            }
+        }
+    }
+}
+
+fn reset_l2br_untagged_params(sysroot: Option<&Path>) -> (bool, bool) {
+    let reset_one = |abs: &str| -> bool {
+        let p = resolve_in_sysroot(sysroot, abs);
+        if !p.exists() {
+            return false;
+        }
+        fs::write(&p, "N\n").is_ok()
+    };
+    (reset_one(L2BR_EPON_PARAM), reset_one(L2BR_GPON_PARAM))
+}
+
 fn apply_switch_to_bridge(
     doc: &mut UciDocument,
     sysroot: Option<&Path>,
     bridge_port: &str,
     bridge_vlan_mode: &str,
-) -> Result<(), (u16, &'static str, String)> {
+) -> Result<Vec<String>, (u16, &'static str, String)> {
     if !is_allowed_bridge_port(bridge_port) {
         return Err((
             400,
@@ -784,7 +920,23 @@ fn apply_switch_to_bridge(
     }
     br_lan.set_list("ports", &ports);
 
-    // Pause wan and wan6 WITHOUT deleting saved PPPoE credentials, VLAN, ipv6, or keepalive.
+    let mut paused_wans: Vec<String> = doc
+        .find_named("interface", BRIDGE_IFACE_SECTION)
+        .and_then(|s| s.get_option("ferro_paused_wans"))
+        .map(|raw| {
+            raw.split_ascii_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    for extra in collect_secondary_pon_wans(doc) {
+        if !paused_wans.iter().any(|p| p == &extra) {
+            paused_wans.push(extra);
+        }
+    }
+
+    // Pause wan, wan6, and any secondary WANs bound to pon/pon.* WITHOUT deleting saved credentials.
     if let Some(wan) = doc.find_named_mut("interface", "wan") {
         wan.set_option("auto", "0");
         wan.set_option("disabled", "1");
@@ -792,6 +944,12 @@ fn apply_switch_to_bridge(
     if let Some(wan6) = doc.find_named_mut("interface", "wan6") {
         wan6.set_option("auto", "0");
         wan6.set_option("disabled", "1");
+    }
+    for name in &paused_wans {
+        if let Some(sec) = doc.find_named_mut("interface", name) {
+            sec.set_option("auto", "0");
+            sec.set_option("disabled", "1");
+        }
     }
 
     // Replace/create wan_bridge_dev and wan_bridge sections cleanly.
@@ -820,9 +978,12 @@ fn apply_switch_to_bridge(
     if is_bare_pon {
         bridge_iface.set_option("l2br_untagged", "1");
     }
+    if !paused_wans.is_empty() {
+        bridge_iface.set_option("ferro_paused_wans", &paused_wans.join(" "));
+    }
     doc.sections.push(bridge_iface);
 
-    Ok(())
+    Ok(paused_wans)
 }
 
 fn apply_switch_to_router(
@@ -852,6 +1013,17 @@ fn apply_switch_to_router(
             }
         });
 
+    let paused_wans: Vec<String> = doc
+        .find_named("interface", BRIDGE_IFACE_SECTION)
+        .and_then(|s| s.get_option("ferro_paused_wans"))
+        .map(|raw| {
+            raw.split_ascii_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
     doc.sections.retain(|s| {
         !(s.stype == "interface" && s.name.as_deref() == Some(BRIDGE_IFACE_SECTION))
             && !(s.stype == "device"
@@ -878,6 +1050,12 @@ fn apply_switch_to_router(
     if let Some(wan6) = doc.find_named_mut("interface", "wan6") {
         wan6.set_option("auto", "1");
         wan6.set_option("disabled", "0");
+    }
+    for name in &paused_wans {
+        if let Some(sec) = doc.find_named_mut("interface", name) {
+            sec.set_option("auto", "1");
+            sec.set_option("disabled", "0");
+        }
     }
 
     Ok(())
@@ -959,18 +1137,33 @@ fn kill_watchdog(tx_dir: &Path) {
 }
 
 const NET_TX_WATCHDOG_SCRIPT: &str = r#"umask 077
-tx_dir="$1"; tx_id="$2"; net_path="$3"; secs="$4"
-(
-  umask 077
-  sleep "$secs"
+tx_dir="$1"; tx_id="$2"; net_path="$3"; secs="$4"; lock_path="$5"
+rollback_body() {
   cur="$(sed -n 's/^tx_id=//p' "$tx_dir/active.tx" 2>/dev/null | head -n 1)"
   [ "$cur" = "$tx_id" ] || exit 0
   [ -s "$tx_dir/baseline.network" ] || exit 1
   tmp="${net_path}.txrb.$$"
   cp -f "$tx_dir/baseline.network" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$net_path" || { rm -f "$tmp"; exit 1; }
+  if [ -f "$tx_dir/baseline.l2br" ]; then
+    epon_val="$(sed -n 's/^epon=//p' "$tx_dir/baseline.l2br" 2>/dev/null | head -n 1)"
+    gpon_val="$(sed -n 's/^gpon=//p' "$tx_dir/baseline.l2br" 2>/dev/null | head -n 1)"
+    case "$epon_val" in Y|y|1) epon_val=Y ;; N|n|0) epon_val=N ;; *) epon_val="" ;; esac
+    case "$gpon_val" in Y|y|1) gpon_val=Y ;; N|n|0) gpon_val=N ;; *) gpon_val="" ;; esac
+    [ -n "$epon_val" ] && [ -w /sys/module/npu_pon/parameters/l2br_epon_untagged ] && printf '%s\n' "$epon_val" > /sys/module/npu_pon/parameters/l2br_epon_untagged 2>/dev/null || true
+    [ -n "$gpon_val" ] && [ -w /sys/module/npu_pon/parameters/l2br_gpon_untagged ] && printf '%s\n' "$gpon_val" > /sys/module/npu_pon/parameters/l2br_gpon_untagged 2>/dev/null || true
+  fi
   rm -rf "$tx_dir"
   uci revert network >/dev/null 2>&1 || true
   /etc/init.d/network reload >/dev/null 2>&1 || true
+}
+(
+  umask 077
+  sleep "$secs"
+  if command -v flock >/dev/null 2>&1; then
+    ( flock -x 9 || exit 1; rollback_body ) 9>"$lock_path"
+  else
+    rollback_body
+  fi
 ) </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > "$tx_dir/watchdog.pid"
 "#;
@@ -1029,22 +1222,35 @@ pub(crate) fn spawn_net_tx_watchdog(
     let net_path = read_active_tx(&tx_dir)
         .and_then(|(_, _, t)| t)
         .unwrap_or_else(|| network_uci_path(sysroot));
+    let lock_path = resolve_in_sysroot(sysroot, NET_TX_LOCK_PATH);
     kill_watchdog(&tx_dir);
     let secs = tx.remaining_sec.max(1).to_string();
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            NET_TX_WATCHDOG_SCRIPT,
-            "ferro-net-wd",
-            &tx_dir.to_string_lossy(),
-            &tx.tx_id,
-            &net_path.to_string_lossy(),
-            &secs,
-        ])
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        NET_TX_WATCHDOG_SCRIPT,
+        "ferro-net-wd",
+        &tx_dir.to_string_lossy(),
+        &tx.tx_id,
+        &net_path.to_string_lossy(),
+        &secs,
+        &lock_path.to_string_lossy(),
+    ])
+    .env_remove("LD_PRELOAD")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                crate::infra::sys::setsid_current();
+                Ok(())
+            });
+        }
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn net rollback watchdog: {e}"))?;
     if status.success() {
@@ -1144,6 +1350,7 @@ pub(crate) fn rollback_net_tx(
     let target = saved_target.unwrap_or_else(|| network_uci_path(sysroot));
     write_atomic_preserve_mode(&target, &baseline_raw)
         .map_err(|e| (500, "UCI_APPLY_ERROR", format!("网络回滚写盘失败: {e}")))?;
+    restore_l2br_baseline(sysroot, &tx_dir);
     kill_watchdog(&tx_dir);
     let _ = fs::remove_dir_all(&tx_dir);
     if live {
@@ -1209,37 +1416,50 @@ pub(crate) fn run_uci_commit_network() -> Result<(), String> {
     run_uci_network_cmd("commit")
 }
 
-fn flush_wan_npu_flows_live(board: &BoardCapabilities) -> String {
+fn flush_wan_npu_flows_live(board: &BoardCapabilities, extra_wans: &[String]) -> String {
     let fs_ops = RealTopologyFs::new();
-    match resolve_wan_binding_with_sid(&fs_ops, "wan", None) {
-        Ok(binding) => {
-            let mut identity = WanLineIdentity {
-                logical_wan_id: "wan".to_string(),
-                board_id: board.board_id.clone(),
-                lower_device: "wan".to_string(),
-                lower_ifindex: binding.ifindex,
-                vlan_id: binding.vlan_id,
-                pppoe_session_id: binding.pppoe_sid,
-                connection_generation: 1,
-                routing_table: 100,
-                policy_generation: 1,
-                observed_wanid_mask: 0,
-            };
-            let ctl = LinuxNpuCtl::new();
-            match flush_wan_binding(&mut identity, &ctl, true) {
-                Ok(outcome) => match outcome.convergence {
-                    FlushConvergenceState::NoActiveFlows => "no_active_flows".to_string(),
-                    FlushConvergenceState::FlushedResyncPending => "flushed".to_string(),
-                    other => other.as_str().to_string(),
-                },
-                Err(_) => "failed".to_string(),
-            }
+    let ctl = LinuxNpuCtl::new();
+    let mut targets: Vec<&str> = vec!["wan"];
+    for w in extra_wans {
+        if w != "wan" && !w.ends_with('6') && !targets.contains(&w.as_str()) {
+            targets.push(w.as_str());
         }
-        Err(WanBindingResolveError::AmbiguousSharedBindingNeedsSid { .. }) => {
-            "ambiguous_skipped".to_string()
-        }
-        Err(_) => "unavailable".to_string(),
     }
+    let mut overall = "no_active_flows".to_string();
+    for wan_id in targets {
+        let res = match resolve_wan_binding_with_sid(&fs_ops, wan_id, None) {
+            Ok(binding) => {
+                let mut identity = WanLineIdentity {
+                    logical_wan_id: wan_id.to_string(),
+                    board_id: board.board_id.clone(),
+                    lower_device: wan_id.to_string(),
+                    lower_ifindex: binding.ifindex,
+                    vlan_id: binding.vlan_id,
+                    pppoe_session_id: binding.pppoe_sid,
+                    connection_generation: 1,
+                    routing_table: 100,
+                    policy_generation: 1,
+                    observed_wanid_mask: 0,
+                };
+                match flush_wan_binding(&mut identity, &ctl, true) {
+                    Ok(outcome) => match outcome.convergence {
+                        FlushConvergenceState::NoActiveFlows => "no_active_flows",
+                        FlushConvergenceState::FlushedResyncPending => "flushed",
+                        other => other.as_str(),
+                    },
+                    Err(_) => "failed",
+                }
+            }
+            Err(WanBindingResolveError::AmbiguousSharedBindingNeedsSid { .. }) => {
+                "ambiguous_skipped"
+            }
+            Err(_) => "unavailable",
+        };
+        if wan_id == "wan" || (res == "flushed" && overall == "no_active_flows") || res == "failed" {
+            overall = res.to_string();
+        }
+    }
+    overall
 }
 
 pub(crate) fn schedule_live_network_reload(live: bool) {
@@ -1413,14 +1633,17 @@ pub fn handle_wan_mode_post(
         }
     };
 
-    let mutate_res = if target_mode == "bridge" {
-        apply_switch_to_bridge(&mut doc, sysroot, &bridge_port, &bridge_vlan_mode)
+    let paused_secondary = if target_mode == "bridge" {
+        match apply_switch_to_bridge(&mut doc, sysroot, &bridge_port, &bridge_vlan_mode) {
+            Ok(list) => list,
+            Err((status, code, msg)) => return HttpResponse::error_json(status, code, &msg, request_id),
+        }
     } else {
-        apply_switch_to_router(&mut doc, sysroot)
+        if let Err((status, code, msg)) = apply_switch_to_router(&mut doc, sysroot) {
+            return HttpResponse::error_json(status, code, &msg, request_id);
+        }
+        Vec::new()
     };
-    if let Err((status, code, msg)) = mutate_res {
-        return HttpResponse::error_json(status, code, &msg, request_id);
-    }
     if let Err((status, code, msg)) =
         crate::domains_net::validate_mgmt_bridge_candidate(&doc, sysroot)
     {
@@ -1442,6 +1665,7 @@ pub fn handle_wan_mode_post(
     }
 
     let new_state = inspect_wan_mode(&doc, sysroot);
+    let mut l2br_warn: Option<&'static str> = None;
     let (applied_live, npu_flush) = if live {
         if let Err(e) = run_uci_commit_network() {
             let _ = restore_network_with_errors(&net_path, &raw, true);
@@ -1449,10 +1673,18 @@ pub fn handle_wan_mode_post(
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
         if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
-            let _ = crate::live_hw::enable_l2br_untagged_params(None);
+            capture_l2br_baseline_if_missing(None);
+            let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(None);
+            if !epon_ok && !gpon_ok {
+                l2br_warn = Some("；警告：未能开启 l2br_epon_untagged/l2br_gpon_untagged，硬件桥接可能回退软桥接");
+            }
+        } else if new_state.mode == "router" {
+            capture_l2br_baseline_if_missing(None);
+            let _ = reset_l2br_untagged_params(None);
         }
-        let fl = flush_wan_npu_flows_live(board);
+        let fl = flush_wan_npu_flows_live(board, &paused_secondary);
         if let Err(e) = spawn_net_tx_watchdog(sysroot, &tx, true) {
+            restore_l2br_baseline(sysroot, &net_tx_dir(sysroot));
             let _ = restore_network_with_errors(&net_path, &raw, true);
             abort_net_tx(sysroot, &tx.tx_id);
             return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
@@ -1461,12 +1693,16 @@ pub fn handle_wan_mode_post(
         (false, fl)
     } else {
         if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
+            capture_l2br_baseline_if_missing(sysroot);
             let _ = crate::live_hw::enable_l2br_untagged_params(sysroot);
+        } else if new_state.mode == "router" {
+            capture_l2br_baseline_if_missing(sysroot);
+            let _ = reset_l2br_untagged_params(sysroot);
         }
         (false, "skipped_sysroot".to_string())
     };
 
-    let msg = if new_state.mode == "bridge" {
+    let mut msg = if new_state.mode == "bridge" {
         format!(
             "已切换至光猫桥接模式（{} ↔ {}），请在 {} 秒内确认连通性，超时自动回滚",
             new_state.bridge_upstream,
@@ -1479,6 +1715,9 @@ pub fn handle_wan_mode_post(
             new_state.wan_device, tx.remaining_sec
         )
     };
+    if let Some(w) = l2br_warn {
+        msg.push_str(w);
+    }
 
     HttpResponse::json(
         200,
@@ -1823,6 +2062,7 @@ config device
         assert!(NET_TX_WATCHDOG_SCRIPT.contains("umask 077"));
         assert!(NET_TX_WATCHDOG_SCRIPT.contains("chmod 600"));
         assert!(!NET_TX_WATCHDOG_SCRIPT.contains("chmod 644"));
+        assert!(NET_TX_WATCHDOG_SCRIPT.contains("flock -x"));
         let t_live = begin_net_tx(Some(&dir), &net_path, &orig, true).unwrap();
         assert_eq!(confirm_net_tx(Some(&dir), Some(&t_live.tx_id)).unwrap_err().1, "TX_RELOADING");
         assert!(net_tx_dir(Some(&dir)).join("baseline.network").exists());
@@ -1904,6 +2144,133 @@ config device
         let br_lan_ports = doc_after.find_device_by_name("br-lan").unwrap().get_list("ports");
         assert!(!br_lan_ports.contains(&"lan2".to_string()), "{br_lan_ports:?}");
         assert!(!br_lan_ports.contains(&"lan4".to_string()), "{br_lan_ports:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_mode_bridge_pauses_secondary_pon_wans_and_resets_untagged_on_router() {
+        let dir = setup_dir("sec_pon_untagged");
+        let net_path = dir.join("etc/config/network");
+        let param_dir = dir.join("sys/module/npu_pon/parameters");
+        fs::create_dir_all(&param_dir).unwrap();
+        fs::write(param_dir.join("l2br_epon_untagged"), "N\n").unwrap();
+        fs::write(param_dir.join("l2br_gpon_untagged"), "N\n").unwrap();
+        let uci = format!(
+            "{SAMPLE_NETWORK_UCI}\nconfig interface 'wan2'\n\toption device 'pon.42'\n\toption proto 'pppoe'\n\nconfig interface 'wan2_6'\n\toption device '@wan2'\n\toption proto 'dhcpv6'\n\nconfig device\n\toption name 'mv_pon43'\n\toption type 'macvlan'\n\toption ifname 'pon.43'\n\nconfig interface 'wan3'\n\toption device 'mv_pon43'\n\toption proto 'pppoe'\n\nconfig interface 'zte_iptv_wan'\n\toption device 'pon.45'\n\toption proto 'dhcp'\n\nconfig interface 'zte_iptv_mcast'\n\toption device 'pon.51'\n\toption proto 'static'\n\nconfig interface 'wan_eth'\n\toption device 'lan5'\n\toption proto 'dhcp'\n"
+        );
+        fs::write(&net_path, uci).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        let p1 = handle_wan_mode_post(
+            &make_req(r#"{"mode":"bridge","bridge_port":"lan1","bridge_vlan_mode":"passthrough"}"#),
+            Some(&dir),
+            &board,
+            "bp-1",
+        );
+        assert_eq!(p1.status, 200);
+        let tx_id = extract_json_string(&String::from_utf8_lossy(&p1.body), "tx_id").unwrap();
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "Y");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "Y");
+        let d_br = UciDocument::parse(&fs::read_to_string(&net_path).unwrap());
+        assert_eq!(d_br.find_named("interface", "wan2").unwrap().get_option("disabled"), Some("1"));
+        assert_eq!(d_br.find_named("interface", "wan2_6").unwrap().get_option("disabled"), Some("1"));
+        assert_eq!(d_br.find_named("interface", "wan3").unwrap().get_option("disabled"), Some("1"));
+        assert_ne!(d_br.find_named("interface", "zte_iptv_wan").unwrap().get_option("disabled"), Some("1"));
+        assert_ne!(d_br.find_named("interface", "zte_iptv_mcast").unwrap().get_option("disabled"), Some("1"));
+        assert_ne!(d_br.find_named("interface", "wan_eth").unwrap().get_option("disabled"), Some("1"));
+
+        // Manual rollback restores captured l2br_epon_untagged/l2br_gpon_untagged values.
+        let rb = handle_wan_mode_post(
+            &make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{tx_id}"}}"#)),
+            Some(&dir),
+            &board,
+            "bp-rb",
+        );
+        assert_eq!(rb.status, 200);
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "N");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "N");
+
+        // Re-apply bridge then switch back to router cleanly restores wan2/wan2_6/wan3.
+        assert_eq!(
+            handle_wan_mode_post(
+                &make_req(r#"{"mode":"bridge","bridge_port":"lan1","bridge_vlan_mode":"passthrough"}"#),
+                Some(&dir),
+                &board,
+                "bp-1b",
+            )
+            .status,
+            200
+        );
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "Y");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "Y");
+
+        let p2 = handle_wan_mode_post(
+            &make_req(r#"{"mode":"router"}"#),
+            Some(&dir),
+            &board,
+            "bp-2",
+        );
+        assert_eq!(p2.status, 200);
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "N");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "N");
+        let d_rt = UciDocument::parse(&fs::read_to_string(&net_path).unwrap());
+        assert_eq!(d_rt.find_named("interface", "wan2").unwrap().get_option("disabled"), Some("0"));
+        assert_eq!(d_rt.find_named("interface", "wan2_6").unwrap().get_option("disabled"), Some("0"));
+        assert_eq!(d_rt.find_named("interface", "wan3").unwrap().get_option("disabled"), Some("0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_tx_watchdog_script_restores_l2br_baseline_before_cleanup() {
+        let restore_pos = NET_TX_WATCHDOG_SCRIPT
+            .find("baseline.l2br")
+            .expect("watchdog must inspect baseline.l2br");
+        let rm_pos = NET_TX_WATCHDOG_SCRIPT
+            .find("rm -rf \"$tx_dir\"")
+            .expect("watchdog must clean tx_dir");
+        assert!(restore_pos < rm_pos, "baseline.l2br must be restored before rm -rf \"$tx_dir\"");
+
+        let dir = setup_dir("wd_l2br");
+        let tx_dir = dir.join("tx");
+        let param_dir = dir.join("npu_params");
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::create_dir_all(&param_dir).unwrap();
+        let net_path = dir.join("etc/config/network");
+        fs::write(&net_path, "config interface 'lan'\n\toption proto 'static'\n").unwrap();
+        fs::write(tx_dir.join("baseline.network"), SAMPLE_NETWORK_UCI).unwrap();
+        fs::write(tx_dir.join("baseline.l2br"), "epon=N\ngpon=Y\n").unwrap();
+        fs::write(tx_dir.join("active.tx"), "tx_id=tx-wd-1\n").unwrap();
+        fs::write(param_dir.join("l2br_epon_untagged"), "Y\n").unwrap();
+        fs::write(param_dir.join("l2br_gpon_untagged"), "N\n").unwrap();
+
+        let patched = NET_TX_WATCHDOG_SCRIPT
+            .replace(
+                "/sys/module/npu_pon/parameters",
+                &param_dir.to_string_lossy(),
+            )
+            .replace(
+                "/etc/init.d/network reload",
+                "true",
+            );
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("{patched}\nwait"),
+                "ferro-net-wd",
+                &tx_dir.to_string_lossy(),
+                "tx-wd-1",
+                &net_path.to_string_lossy(),
+                "0",
+                &dir.join("wd.lock").to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&net_path).unwrap(), SAMPLE_NETWORK_UCI);
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "N");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "Y");
+        assert!(!tx_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

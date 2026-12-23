@@ -125,6 +125,7 @@ async function bootstrap() {
   // Check existing cookie session
   try {
     const st = await api.authStatus();
+    const hasEmptyFlag = typeof st?.password_empty === 'boolean';
     if (st && st.authenticated) {
       store.setState({
         auth: {
@@ -132,10 +133,17 @@ async function bootstrap() {
           authenticated: true,
           username: st.username || 'root',
           csrfToken: st.csrf_token || api.getCsrf(),
+          passwordEmpty: hasEmptyFlag ? st.password_empty : Boolean(store.getState().auth?.passwordEmpty),
           error: '',
         },
       });
       await loadAuthenticatedBootstrap();
+      return;
+    }
+    if (hasEmptyFlag) {
+      store.setState((cur) => ({
+        auth: { ...cur.auth, checked: true, authenticated: false, passwordEmpty: st.password_empty },
+      }));
       return;
     }
   } catch (_) {}

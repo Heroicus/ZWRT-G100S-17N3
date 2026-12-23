@@ -74,11 +74,11 @@ function openWanModeModal(ctx, target, wm, onReload) {
     const s = String(p || '').trim().toLowerCase();
     return /^lan\d+$/.test(s) && s !== upBase;
   };
-  const srcP = Array.isArray(wm.bridge_port_candidates) && wm.bridge_port_candidates.length
-    ? wm.bridge_port_candidates
-    : Array.isArray(wm.br_lan_ports) && wm.br_lan_ports.length
-      ? wm.br_lan_ports
-      : (Array.isArray(wm.available_ports) ? wm.available_ports : []);
+  const srcP = Array.isArray(wm.available_ports)
+    ? wm.available_ports
+    : Array.isArray(wm.bridge_port_candidates) && wm.bridge_port_candidates.length
+      ? wm.bridge_port_candidates
+      : (Array.isArray(wm.br_lan_ports) ? wm.br_lan_ports : []);
   const filtered = [...new Set(srcP.filter(isBridgeLan))];
   const avail = wm.mode === 'bridge' && wm.bridge_port && isBridgeLan(wm.bridge_port) && !filtered.includes(wm.bridge_port)
     ? [wm.bridge_port, ...filtered]
@@ -514,7 +514,9 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       return b;
     }));
     const saveB = renderButton('保存并应用', 'btn-sm btn-primary', () => {
-      postPolicy(ctx, { action: 'save', enabled: enChk.checked, mode: curMode, sticky_hash: stickyChk.checked, weights: Object.fromEntries(wVals), isp_routes: Object.fromEntries(ispVals) },
+      const payload = { action: 'save', enabled: enChk.checked, mode: curMode, sticky_hash: stickyChk.checked, weights: Object.fromEntries(wVals) };
+      if (curMode === 'isp_routing') payload.isp_routes = Object.fromEntries(ispVals);
+      postPolicy(ctx, payload,
         enChk.checked ? '多线分流策略已应用' : '多线分流已关闭', loadAll, saveB);
     }, { disabled: dis });
     drawMode();

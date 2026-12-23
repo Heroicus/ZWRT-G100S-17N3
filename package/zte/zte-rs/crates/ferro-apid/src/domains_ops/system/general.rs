@@ -8,13 +8,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::monotonic_ms;
+use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 use zwrt_txcfg::{tx_status, write_file_atomic, HeadManifest, ZwrtConfig};
 
 use super::super::shared::{
-    extract_json_bool_flex, extract_json_u64_flex, find_live_uci_section_ref,
-    is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value, read_sys_str,
-    run_uci_cmd, spawn_detached_shell_cmd, uci_add_section, uci_commit_and_reload, uci_set,
+    extract_json_bool_flex, extract_json_string_list, extract_json_u64_flex,
+    find_live_uci_section_ref, is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value,
+    read_sys_str, run_uci_cmd, spawn_detached_shell_cmd, uci_add_list, uci_add_section,
+    uci_commit_and_reload, uci_delete_quiet, uci_set,
 };
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, load_tsv_map, parse_uci_file, save_tsv_map,
@@ -207,12 +208,149 @@ fn write_cpufreq_json(w: &mut JsonWriter, cf: &CpufreqSnapshot) {
     w.end_obj();
 }
 
+/// Format UNIX epoch seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) without external crates.
+fn format_utc_iso8601(epoch_sec: u64) -> String {
+    let days = (epoch_sec / 86_400) as i64;
+    let secs_of_day = epoch_sec % 86_400;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Redact secret values (`password=`, `passwd=`, `secret`, `token=`, `feat_password=`,
+/// `--authkey`, `tskey-`) in syslog/dmesg lines before serving them over HTTP.
+pub(super) fn redact_log_line(line: &str) -> String {
+    let mut out = line.to_string();
+    let kv_keys = [
+        "feat_password=",
+        "password=",
+        "passwd=",
+        "token=",
+        "secret=",
+        "secret:",
+        "--authkey=",
+    ];
+    for key in kv_keys {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel_pos) = lower[search_from..].find(key) else {
+                break;
+            };
+            let pos = search_from + rel_pos;
+            let ws_len = if key == "secret:" {
+                out[pos + key.len()..]
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count()
+            } else {
+                0
+            };
+            let val_start = pos + key.len() + ws_len;
+            let rest = &out[val_start..];
+            if rest.starts_with("[REDACTED]") {
+                search_from = val_start + "[REDACTED]".len();
+                continue;
+            }
+            let val_end = if let Some(after_q) = rest.strip_prefix('"') {
+                after_q.find('"').map(|i| val_start + 1 + i + 1).unwrap_or(out.len())
+            } else if let Some(after_q) = rest.strip_prefix('\'') {
+                after_q.find('\'').map(|i| val_start + 1 + i + 1).unwrap_or(out.len())
+            } else {
+                rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | ',' | ';' | '"' | '\''))
+                    .map(|i| val_start + i)
+                    .unwrap_or(out.len())
+            };
+            let repl = "[REDACTED]";
+            out.replace_range(val_start..val_end, repl);
+            search_from = val_start + repl.len();
+        }
+    }
+    // `--authkey <value>` (space-separated)
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let lower = out.to_ascii_lowercase();
+        let Some(rel_pos) = lower[search_from..].find("--authkey ") else {
+            break;
+        };
+        let pos = search_from + rel_pos;
+        let val_start = pos + "--authkey ".len();
+        let trimmed_skip = out[val_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        let vs = val_start + trimmed_skip;
+        if out[vs..].starts_with("[REDACTED]") {
+            search_from = vs + "[REDACTED]".len();
+            continue;
+        }
+        let ve = out[vs..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '"' | '\''))
+            .map(|i| vs + i)
+            .unwrap_or(out.len());
+        let repl = "--authkey [REDACTED]";
+        out.replace_range(pos..ve, repl);
+        search_from = pos + repl.len();
+    }
+    // `tskey-...` tokens anywhere on the line
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let lower = out.to_ascii_lowercase();
+        let Some(rel_pos) = lower[search_from..].find("tskey-") else {
+            break;
+        };
+        let pos = search_from + rel_pos;
+        if out[pos..].starts_with("tskey-[REDACTED]") {
+            search_from = pos + "tskey-[REDACTED]".len();
+            continue;
+        }
+        let ve = out[pos..]
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&'))
+            .map(|i| pos + i)
+            .unwrap_or(out.len());
+        let repl = "tskey-[REDACTED]";
+        out.replace_range(pos..ve, repl);
+        search_from = pos + repl.len();
+    }
+    out
+}
+
 pub fn handle_system_general_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
     let sys_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/system"));
     let sys_sec = sys_uci.iter().find(|s| s.stype == "system");
+    let ntp_sec = sys_uci
+        .iter()
+        .find(|s| s.stype == "timeserver" && (s.name == "ntp" || s.name.is_empty()))
+        .or_else(|| sys_uci.iter().find(|s| s.stype == "timeserver"));
+    let ntp_enabled = ntp_sec.map(|s| s.opt_bool("enabled", true)).unwrap_or(false);
+    let mut ntp_servers: Vec<String> = Vec::new();
+    if let Some(ns) = ntp_sec {
+        if let Some(list) = ns.lists.get("server") {
+            ntp_servers = list.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+        } else if let Some(single) = ns.opt("server") {
+            ntp_servers = single
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string())
+                .collect();
+        }
+    }
+    let current_time_utc = format_utc_iso8601(realtime_sec());
     let uptime_raw = read_sys_str(&resolve_in_sysroot(sysroot, "/proc/uptime")).unwrap_or_default();
     let uptime_sec = uptime_raw
         .split_ascii_whitespace()
@@ -234,15 +372,22 @@ pub fn handle_system_general_get(
         board,
         !sys_uci.is_empty() || !mem.is_empty(),
         HwProgrammed::NotApplicable,
-        "system hostname, timezone, uptime, memory, thermal & 1200 MHz CPU OPP ceiling",
+        "system hostname, timezone, NTP, uptime, memory, thermal & 1200 MHz CPU OPP ceiling",
     );
 
-    let mut w = JsonWriter::with_capacity(1280);
+    let mut w = JsonWriter::with_capacity(1536);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("hostname", sys_sec.and_then(|s| s.opt("hostname")).unwrap_or("FerroOS"));
     w.kv_str("timezone", sys_sec.and_then(|s| s.opt("timezone")).unwrap_or("CST-8"));
     w.kv_str("zonename", sys_sec.and_then(|s| s.opt("zonename")).unwrap_or("Asia/Shanghai"));
+    w.kv_str("current_time_utc", &current_time_utc);
+    w.kv_bool("ntp_enabled", ntp_enabled);
+    w.key_arr("ntp_servers");
+    for srv in &ntp_servers {
+        w.val_str(srv);
+    }
+    w.end_arr();
     w.kv_u64("uptime_sec", uptime_sec);
     w.kv_str("loadavg", &loadavg);
     w.kv_u64("mem_total_kib", *mem.get("MemTotal").unwrap_or(&0));
@@ -378,13 +523,19 @@ fn handle_system_set_cpufreq(
             uci_set(&format!("{sec_ref}.governor"), &governor)?;
             uci_set(&format!("{sec_ref}.minfreq"), &min_khz.to_string())?;
             uci_set(&format!("{sec_ref}.maxfreq"), &max_khz.to_string())?;
-            uci_set(&format!("{sec_ref}.ferro40_gov_migrated"), "1")?;
+            uci_set(&format!("{sec_ref}.zwrt_gov_migrated"), "1")?;
+            uci_set(&format!("{sec_ref}.zwrt_maxfreq_migrated"), "1")?;
             if governor == "userspace" {
                 uci_set(&format!("{sec_ref}.speed"), &max_khz.to_string())?;
             }
             run_uci_cmd(&["commit", "cpufreq"])?;
 
             if Path::new("/etc/init.d/cpufreq").exists() {
+                let _ = crate::live_hw::run_cmd_capture_timeout(
+                    "/etc/init.d/cpufreq",
+                    &["enable"],
+                    4000,
+                );
                 let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
                     "/etc/init.d/cpufreq",
                     &["restart"],
@@ -412,7 +563,8 @@ fn handle_system_set_cpufreq(
         map.insert("governor".to_string(), governor.clone());
         map.insert("minfreq".to_string(), min_khz.to_string());
         map.insert("maxfreq".to_string(), max_khz.to_string());
-        map.insert("ferro40_gov_migrated".to_string(), "1".to_string());
+        map.insert("zwrt_gov_migrated".to_string(), "1".to_string());
+        map.insert("zwrt_maxfreq_migrated".to_string(), "1".to_string());
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
@@ -469,6 +621,15 @@ pub fn handle_system_general_post(
     let hostname = extract_json_string(body, "hostname");
     let timezone = extract_json_string(body, "timezone");
     let zonename = extract_json_string(body, "zonename");
+    let ntp_enabled = extract_json_bool_flex(body, "ntp_enabled");
+    let ntp_servers = extract_json_string_list(body, "ntp_servers").or_else(|| {
+        extract_json_string(body, "ntp_servers").map(|s| {
+            s.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect()
+        })
+    });
 
     if let Some(ref h) = hostname {
         if !is_valid_rfc1123_hostname(h) {
@@ -502,6 +663,27 @@ pub fn handle_system_general_post(
             );
         }
     }
+    if let Some(ref servers) = ntp_servers {
+        if servers.len() > 8 {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "NTP 服务器数量不能超过 8 个",
+                request_id,
+            );
+        }
+        for srv in servers {
+            let t = srv.trim();
+            if t.is_empty() || !is_safe_uci_value(t) || t.contains(char::is_whitespace) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("invalid NTP server address: {t}"),
+                    request_id,
+                );
+            }
+        }
+    }
 
     let live = is_live_openwrt_for_tx(tx_state_dir);
     if live {
@@ -523,7 +705,33 @@ pub fn handle_system_general_post(
                     uci_set(&format!("{sec_ref}.zonename"), zn.trim())?;
                 }
             }
-            uci_commit_and_reload("system", &[("/etc/init.d/system", &["reload"])])
+            let touch_ntp = ntp_enabled.is_some() || ntp_servers.is_some();
+            if touch_ntp {
+                let ntp_ref = find_live_uci_section_ref("system", "timeserver", |s| s.name == "ntp")
+                    .or_else(|| find_live_uci_section_ref("system", "timeserver", |_| true))
+                    .map(Ok)
+                    .unwrap_or_else(|| uci_set("system.ntp", "timeserver").map(|_| "system.ntp".to_string()))?;
+                if let Some(en) = ntp_enabled {
+                    uci_set(&format!("{ntp_ref}.enabled"), if en { "1" } else { "0" })?;
+                }
+                if let Some(ref servers) = ntp_servers {
+                    uci_delete_quiet(&format!("{ntp_ref}.server"));
+                    for srv in servers {
+                        uci_add_list(&format!("{ntp_ref}.server"), srv.trim())?;
+                    }
+                }
+            }
+            if touch_ntp && Path::new("/etc/init.d/sysntpd").exists() {
+                uci_commit_and_reload(
+                    "system",
+                    &[
+                        ("/etc/init.d/system", &["reload"]),
+                        ("/etc/init.d/sysntpd", &["restart"]),
+                    ],
+                )
+            } else {
+                uci_commit_and_reload("system", &[("/etc/init.d/system", &["reload"])])
+            }
         })();
         if let Err(e) = apply {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -539,6 +747,12 @@ pub fn handle_system_general_post(
         }
         if let Some(v) = zonename {
             map.insert("zonename".to_string(), v);
+        }
+        if let Some(en) = ntp_enabled {
+            map.insert("ntp_enabled".to_string(), if en { "1" } else { "0" }.to_string());
+        }
+        if let Some(servers) = ntp_servers {
+            map.insert("ntp_servers".to_string(), servers.join(","));
         }
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -577,12 +791,12 @@ fn strip_managed_reboot_cron_lines(existing: &str) -> Vec<String> {
     for raw_line in existing.lines() {
         let t = raw_line.trim();
         let lower = t.to_ascii_lowercase();
-        if lower.contains("# ferro-auto-reboot") || lower.contains("# ferro-scheduled-reboot") {
-            drop_next_legacy_reboot = false;
-            continue;
-        }
         if t == "# FerroOS 定时重启" || lower == "# ferro-auto-reboot" || lower == "# ferro-scheduled-reboot" {
             drop_next_legacy_reboot = true;
+            continue;
+        }
+        if lower.contains("# ferro-auto-reboot") || lower.contains("# ferro-scheduled-reboot") {
+            drop_next_legacy_reboot = false;
             continue;
         }
         if drop_next_legacy_reboot {
@@ -879,7 +1093,7 @@ pub fn handle_system_logs(
     write_board_header(&mut w, board);
     w.key_arr("lines");
     for l in &lines[tail_start..] {
-        w.val_str(l);
+        w.val_str(&redact_log_line(l));
     }
     w.end_arr();
     w.key("receipt");
