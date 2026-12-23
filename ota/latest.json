@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-23T05:50:36Z",
+  "generated_at": "2026-12-23T11:44:16Z",
   "channels": {
     "stable": {
-      "version": "4.6.1",
-      "published_at": "2026-12-23T05:50:36Z",
-      "notes": "FerroOS v4.6.1 (seq 461, Linux 7.3.10 r30): 根治 nftables-json 1.1.6-r4 在 add/delete element 时跨表全量 dump 大型 GeoIP 集合导致 dnsmasq 写 SQM nftset 单次打满 CPU ~1 秒的问题（netlink 拉取降 99.76%、dnsmasq 写入提速 ~70×，SQM 314 条域名识别与 ipsec-gw/代理大 GeoIP 表 <1% CPU 零开销共存）；完整包含 v4.6 全站 40 项审计清零、G100P PON 多拨、通用软件商店托管与 IPTV IPoE 全协议拨号。",
+      "version": "4.6.2",
+      "published_at": "2026-12-23T11:44:16Z",
+      "notes": "FerroOS v4.6.2（seq=462，Linux 7.3.10 r31）：\n- 移除 zwrt-txcfg 双轨中间层与 10 个已退役旧 crate（净删 5.8 万行），全面直连 OpenWrt 原生 UCI 与 .tar.gz 备份/恢复，根治备份页配置脱节；\n- Wi-Fi 7 MLO 体验与吞吐优化：修复 MLO 终端信号强度缺失（ACK_SIGNAL 回退），放行静态声明 EMLSR 能力终端进入硬件 WOE，内核补丁 760（IDM 锁合并、23 个 MLD vport、就地更新免全表 reset、惰性读 CPU_DMAD_RD），冷启动等待 MLD 入桥再重载 fw4，按硬件能力启用 EHT Beamforming；\n- ZMesh 拓扑发现与 WDS 4addr 桥接修复（zmesh r14 / hostapd r12 / wifi-scripts r6），统一概览与终端列表统计口径；\n- FTTR 停服务与仅关激光语义分离（zte-fttrd r20）；17N6 专用用户态 JFFS2 preinit 校准提取，消除启动 ENOENT 与内核 JFFS2 CRC 告警。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-4.6.1-256M-ota-bridge.bin",
-          "size": 31826241,
-          "sha256": "fb1aad0710d08a85f70613ea2b50c8cb0edb30942eba0a5d9c35c896648505a2",
+          "filename": "FerroOS-G100-17N3-4.6.2-256M-ota-bridge.bin",
+          "size": 31775041,
+          "sha256": "fd4712c45d3758ea0f8f2cd8601c1eaca59c42d9d2745a51c6876bfb82cff0d7",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.1/FerroOS-G100-17N3-4.6.1-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N3-4.6.2-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-4.6.1.bin",
-          "size": 31826545,
-          "sha256": "dd00b7a355f6cc65f9a51740d31f67b1f5fb360beda0a85f87c1e18f101be7f9",
+          "filename": "FerroOS-G100-17N6-4.6.2.bin",
+          "size": 31775345,
+          "sha256": "6841b5a3a0570731449c4093b186f9ce95e7e2a7cc7c1bef05140d56c7f52ccc",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.1/FerroOS-G100-17N6-4.6.1.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N6-4.6.2.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-4.6.1.bin",
-          "size": 31826587,
-          "sha256": "e81ec2e99970279245524e97296ab2309ff25ac675e042d460876d9b9532d0e2",
+          "filename": "FerroOS-G100-17N3-4.6.2.bin",
+          "size": 31775387,
+          "sha256": "a23f13812ca83093006e5c1d08909425228a964e2d1883e4918f4d8154c69be8",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.1/FerroOS-G100-17N3-4.6.1.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.2/FerroOS-G100-17N3-4.6.2.bin"
         }
       },
-      "build_id": "c08f3a7fe4000b11fe03a18e54f8e6b2f2d0c367",
-      "release_sequence": 461,
-      "expires_at": 1829541036
+      "build_id": "6e2c7d1ee48acab6c0b4cac8c084fd7d42734280",
+      "release_sequence": 462,
+      "expires_at": 1829562256
     },
     "beta": null
   }
