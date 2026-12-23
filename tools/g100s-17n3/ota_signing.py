@@ -22,7 +22,7 @@ LAYOUTS = {
     "zte,g100p-17n3-256m": "1.0",
     "zte,g100p-17n6": "2.0",
 }
-DEFAULT_RELEASE_VERSION = "4.4"
+DEFAULT_RELEASE_VERSION = "4.5"
 ASSET_BASES = {
     "zte,g100s-17n3": ("FerroOS-G100-17N3", ""),
     "zte,g100p-17n6": ("FerroOS-G100-17N6", ""),

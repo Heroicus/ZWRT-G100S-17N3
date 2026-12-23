@@ -9,8 +9,9 @@
 
 use crate::crypto::secure_zero;
 use crate::epon_oam::proto::{
-    epon_auth_is_mac_only, epon_auth_skip_loid, epon_maybe_mark_service_ready, pad_fixed_ascii,
-    put_be16, put_be32, rd_be16, rd_be32, send_oam_pdu, OamTransport,
+    epon_auth_is_mac_only, epon_auth_skip_loid, epon_maybe_mark_service_ready,
+    oam_profile_is_ieee_only, pad_fixed_ascii, put_be16, put_be32, rd_be16, rd_be32, send_oam_pdu,
+    OamTransport,
 };
 use crate::types::{auth_meaning_str, PonRuntimeState, LOG_ERR, LOG_NOTICE, LOG_WARNING};
 use std::cell::RefCell;
@@ -1181,6 +1182,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
     let mut roff = 4usize;
     let mut pos = 4usize;
     let mut port_ctx = PortContext::Default;
+    let mut reset_onu_requested = false;
     let ge_ports = if ctx.cfg.ge_ports != 0 {
         ctx.cfg.ge_ports
     } else {
@@ -1225,7 +1227,10 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 };
                 if act_status == CTC_VAR_IND_OK {
                     if branch == CTC_BRANCH_EXT_ACTION && leaf == CTC_ACTION_RESET_ONU {
-                        ctx.log_event("oam", "CTC ResetONU action acknowledged");
+                        // Stock eponoam restarts the unit here (CmDevRestart);
+                        // the OLT only needs a new MPCP/OAM registration.
+                        // Commit pending intent only after the Set response is transmitted.
+                        reset_onu_requested = true;
                     } else {
                         ctx.log_event("oam", "IEEE acAutoNegRestartAutoConfig acknowledged");
                     }
@@ -1723,7 +1728,7 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
                 }
             }
             (CTC_BRANCH_EXT_ACTION, CTC_ACTION_RESET_ONU) => {
-                ctx.log_event("oam", "CTC ResetONU action acknowledged");
+                reset_onu_requested = true;
             }
             (CTC_BRANCH_EXT_ACTION, CTC_ACTION_SLEEP_CTRL) => {
                 ctx.log_event("oam", "CTC SleepControl action acknowledged");
@@ -1740,7 +1745,10 @@ fn handle_ctc_set<T: OamTransport>(ctx: &mut PonRuntimeState, tx: &mut T, p: &[u
 
     resp[roff] = 0x00;
     roff += 1;
-    send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..roff]);
+    if send_oam_pdu(ctx, tx, 0x0050, 0xfe, &resp[..roff]) && reset_onu_requested {
+        ctx.oam_reset_onu_pending = true;
+        ctx.log_event("oam", "CTC ResetONU action acknowledged");
+    }
 }
 
 pub(crate) fn handle_ctc_ext_oam<T: OamTransport>(
@@ -1755,7 +1763,11 @@ pub(crate) fn handle_ctc_ext_oam<T: OamTransport>(
         CTC_OPCODE_CHURNING => handle_ctc_churning(ctx, tx, p),
         CTC_OPCODE_ONU_AUTH => handle_ctc_auth(ctx, tx, p),
         CTC_OPCODE_EXT_VAR_REQ => handle_ctc_get(ctx, tx, p),
-        CTC_OPCODE_EXT_SET_REQ => handle_ctc_set(ctx, tx, p),
+        CTC_OPCODE_EXT_SET_REQ => {
+            if p[..3] == ctx.cfg.ctc_oui && !oam_profile_is_ieee_only(ctx) {
+                handle_ctc_set(ctx, tx, p);
+            }
+        }
         _ => {}
     }
 }

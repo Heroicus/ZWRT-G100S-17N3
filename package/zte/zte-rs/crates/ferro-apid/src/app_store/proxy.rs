@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -15,13 +16,14 @@ use zte_sys::json::JsonWriter;
 
 use crate::crypto::random_hex_token;
 use crate::http::HttpResponse;
+use crate::infra::sys::setsid_current;
 
+use super::npu_tun;
 use super::shared::{
     collect_app_logs, first_existing_path, lock_proxy_ctl, lock_store, redact_sub_url,
     resolve_path, run_capture_clean, run_clean_status_timeout, run_nft_stdin,
-    scan_proc_for_names, spawn_detached_logged, split_url_scheme_authority,
-    stop_by_pidfile_or_proc, write_atomic_0600, AppDetailReply, JVal, JsonParser, UciDoc,
-    PROXY_ENGINES,
+    scan_proc_for_names, split_url_scheme_authority, stop_by_pidfile_or_proc,
+    write_atomic_0600, AppDetailReply, JVal, JsonParser, UciDoc, PROXY_ENGINES,
 };
 
 pub(super) const MAX_PROXY_CONFIG_BYTES: usize = 512 * 1024;
@@ -47,6 +49,9 @@ pub(super) struct ProxyEngineMeta {
     pub(super) tproxy_port: u16,
     pub(super) sub_url: String,
     pub(super) sub_updated_at: u64,
+    pub(super) npu_offload: bool,
+    pub(super) fakeip4: Option<String>,
+    pub(super) fakeip6: Option<String>,
 }
 
 fn unix_now_sec() -> u64 {
@@ -998,6 +1003,9 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
         tproxy_port: def_tproxy,
         sub_url: String::new(),
         sub_updated_at: 0,
+        npu_offload: true,
+        fakeip4: None,
+        fakeip6: None,
     };
     let path = resolve_path(sysroot, &format!("/etc/ferro/proxy-{app}.json"));
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -1033,6 +1041,21 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
     if let Some(ts) = root.get("sub_updated_at").and_then(|v| v.as_u64_flex()) {
         meta.sub_updated_at = ts;
     }
+    if let Some(b) = root.get("npu_offload").and_then(|v| v.as_bool_flex()) {
+        meta.npu_offload = b;
+    }
+    if let Some(s) = root.get("fakeip4").and_then(|v| v.as_str()) {
+        let t = s.trim();
+        if npu_tun::parse_cidr4(t).is_some_and(|x| x.3 >= 1) {
+            meta.fakeip4 = Some(t.to_string());
+        }
+    }
+    if let Some(s) = root.get("fakeip6").and_then(|v| v.as_str()) {
+        let t = s.trim();
+        if npu_tun::parse_cidr6(t).is_some_and(|x| x.4 >= 1) {
+            meta.fakeip6 = Some(t.to_string());
+        }
+    }
     meta
 }
 
@@ -1043,6 +1066,13 @@ fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) ->
     w.kv_str("mode", &meta.mode);
     w.kv_u64("webui_port", meta.webui_port as u64);
     w.kv_u64("tproxy_port", meta.tproxy_port as u64);
+    w.kv_bool("npu_offload", meta.npu_offload);
+    if let Some(ref f4) = meta.fakeip4 {
+        w.kv_str("fakeip4", f4);
+    }
+    if let Some(ref f6) = meta.fakeip6 {
+        w.kv_str("fakeip6", f6);
+    }
     if !meta.sub_url.is_empty() {
         w.kv_str("sub_url", &meta.sub_url);
     }
@@ -1305,11 +1335,287 @@ fn verify_proxy_started_and_stable(proc_names: &[&str]) -> bool {
     scan_proc_for_names(Path::new("/proc"), proc_names).is_some()
 }
 
+fn spawn_proxy_detached_logged(
+    app: &str,
+    bin: &str,
+    args: &[&str],
+    log_path: &str,
+    pid_path: &str,
+) -> Result<u32, String> {
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > 256 * 1024 {
+            let _ = fs::write(log_path, "");
+        }
+    }
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("failed opening log file {log_path}: {e}"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("failed cloning log handle: {e}"))?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    if matches!(app, "mihomo" | "sing-box") {
+        cmd.env("QUIC_GO_DISABLE_GSO", "1");
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid_current();
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed launching {bin}: {e}"))?;
+    let pid = child.id();
+    let _ = write_atomic_0600(Path::new(pid_path), &format!("{pid}\n"));
+    let _ = thread::Builder::new()
+        .name("ferro-app-reap".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
+fn is_engine_preferred_tun_name(app: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match app {
+        "mihomo" => name == "Meta" || lower.starts_with("mihomo") || lower.starts_with("clash"),
+        "sing-box" => lower.starts_with("sing-box") || lower.starts_with("singbox"),
+        "xray-core" => lower.starts_with("xray"),
+        _ => false,
+    }
+}
+
+fn unique_tun_match<'a>(
+    candidates: &'a [zwrt_netd::turbo::TunInterfaceInfo],
+    pred: impl Fn(&zwrt_netd::turbo::TunInterfaceInfo) -> bool,
+) -> Option<&'a str> {
+    let mut iter = candidates.iter().filter(|t| pred(t));
+    let first = iter.next()?;
+    iter.next().is_none().then_some(first.name.as_str())
+}
+
+/// Select a confirmed proxy-owned TUN device on fresh start, requiring an unambiguous match
+/// and never matching VPN interfaces or unrelated pre-existing generic `tun*` devices.
+fn select_proxy_tun_dev<'a>(
+    candidates: &'a [zwrt_netd::turbo::TunInterfaceInfo],
+    pre_existing: &[String],
+    app: &str,
+) -> Option<&'a str> {
+    let eligible = |t: &zwrt_netd::turbo::TunInterfaceInfo| {
+        t.xdp_fastpath_eligible && npu_tun::is_allowed_proxy_tun_name(&t.name)
+    };
+    let is_new = |t: &zwrt_netd::turbo::TunInterfaceInfo| !pre_existing.iter().any(|p| p == &t.name);
+    unique_tun_match(candidates, |t| {
+        eligible(t) && is_new(t) && is_engine_preferred_tun_name(app, &t.name)
+    })
+    .or_else(|| unique_tun_match(candidates, |t| eligible(t) && is_new(t)))
+    .or_else(|| {
+        unique_tun_match(candidates, |t| {
+            eligible(t) && is_engine_preferred_tun_name(app, &t.name)
+        })
+    })
+}
+
+/// Select the bound TUN interface during reconcile/refresh without any first-eligible fallback.
+/// When `recorded_tun` is present, ONLY that exact device is accepted; when absent (legacy 1-line
+/// owner file or post-IPsec reconcile), only an unambiguous engine-preferred name is accepted.
+fn select_existing_proxy_tun_dev<'a>(
+    candidates: &'a [zwrt_netd::turbo::TunInterfaceInfo],
+    app: &str,
+    recorded_tun: Option<&str>,
+) -> Option<&'a str> {
+    let eligible = |t: &zwrt_netd::turbo::TunInterfaceInfo| {
+        t.xdp_fastpath_eligible && npu_tun::is_allowed_proxy_tun_name(&t.name)
+    };
+    if let Some(bound) = recorded_tun {
+        return candidates
+            .iter()
+            .find(|t| eligible(t) && t.name == bound)
+            .map(|t| t.name.as_str());
+    }
+    unique_tun_match(candidates, |t| {
+        eligible(t) && is_engine_preferred_tun_name(app, &t.name)
+    })
+}
+
+fn poll_proxy_tun_dev(pre_existing: &[String], app: &str) -> Option<String> {
+    for attempt in 0..6 {
+        let tuns = zwrt_netd::turbo::discover_tun_interfaces();
+        if let Some(dev) = select_proxy_tun_dev(&tuns, pre_existing, app) {
+            return Some(dev.to_string());
+        }
+        if attempt < 5 {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    None
+}
+
+fn can_disarm_npu_owner(current_owner: Option<&str>, app: &str) -> bool {
+    current_owner == Some(app)
+}
+
+fn disarm_if_npu_owner(app: &str) -> Option<String> {
+    let owner = npu_tun::read_npu_tun_owner(None);
+    if !can_disarm_npu_owner(owner.as_deref(), app) {
+        return None;
+    }
+    match npu_tun::disarm_npu_tun_offload() {
+        Ok(()) => {
+            npu_tun::clear_npu_tun_owner(None);
+            None
+        }
+        Err(e) => Some(format!("NPU TUN 卸载撤销失败：{e}")),
+    }
+}
+
+fn activate_and_record_npu_offload(
+    app: &str,
+    mode: &str,
+    dev: &str,
+    fakeip4: Option<&str>,
+    fakeip6: Option<&str>,
+    bypass_ports: &[u16],
+) -> Result<npu_tun::NpuArmOutcome, String> {
+    let outcome = npu_tun::arm_npu_tun_offload(mode, Some(dev), fakeip4, fakeip6, bypass_ports)?;
+    if !outcome.active {
+        return match npu_tun::disarm_npu_tun_offload() {
+            Ok(()) => Err(format!("NPU TUN 卸载未激活（{dev}），已保持软件转发")),
+            Err(de) => Err(format!("NPU TUN 卸载未激活（{dev}），且回滚失败：{de}")),
+        };
+    }
+    if let Err(we) = npu_tun::write_npu_tun_owner(None, app, Some(dev)) {
+        return match npu_tun::disarm_npu_tun_offload() {
+            Ok(()) => Err(format!("NPU 归属记录写入失败，已回滚至软件转发：{we}")),
+            Err(de) => Err(format!("NPU 归属记录写入失败（{we}），且回滚失败：{de}")),
+        };
+    }
+    Ok(outcome)
+}
+
+/// Run a closure while holding `PROXY_CTL_LOCK` so IPsec GW and proxy transitions serialize cleanly.
+/// Callers holding `IPSEC_GW_LOCK` must preserve strict lock order: `IPSEC_GW_LOCK → PROXY_CTL_LOCK`.
+pub(crate) fn with_proxy_ctl_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _ctl_guard = lock_proxy_ctl();
+    f()
+}
+
+/// Disarm any active proxy NPU TUN offload (caller must already hold `PROXY_CTL_LOCK`).
+/// Preserves the owner file when disarm fails so subsequent recovery remains possible.
+pub(crate) fn disarm_active_proxy_npu_locked() -> Result<(), String> {
+    npu_tun::disarm_npu_tun_offload()?;
+    npu_tun::clear_npu_tun_owner(None);
+    Ok(())
+}
+
+fn choose_reconcile_proxy_owner(sysroot: Option<&Path>) -> Option<(&'static str, ProxyEngineMeta)> {
+    if npu_tun::is_ipsec_gw_enabled(sysroot) {
+        return None;
+    }
+    let proc_root = resolve_path(sysroot, "/proc");
+    let eligible = |core: &'static str| -> Option<ProxyEngineMeta> {
+        let (_, _, procs, _, _) = proxy_engine_defaults(core);
+        if scan_proc_for_names(&proc_root, procs).is_none() {
+            return None;
+        }
+        let meta = load_proxy_meta(sysroot, core);
+        (meta.npu_offload && matches!(meta.mode.as_str(), "tun" | "mixed")).then_some(meta)
+    };
+    if let Some((owner, _)) = npu_tun::read_npu_tun_binding(sysroot) {
+        if let Some(&core) = PROXY_ENGINES.iter().find(|&&c| c == owner) {
+            if let Some(meta) = eligible(core) {
+                return Some((core, meta));
+            }
+        }
+        return None;
+    }
+    for &core in &PROXY_ENGINES {
+        if let Some(meta) = eligible(core) {
+            return Some((core, meta));
+        }
+    }
+    None
+}
+
+/// Re-arm an eligible running proxy's NPU TUN offload after IPsec GW shuts down
+/// (caller must already hold `PROXY_CTL_LOCK`).
+pub(crate) fn reconcile_proxy_npu_offload_locked() -> Result<(), String> {
+    if npu_tun::is_ipsec_gw_enabled(None) {
+        return Ok(());
+    }
+    let binding = npu_tun::read_npu_tun_binding(None);
+    let Some((app, meta)) = choose_reconcile_proxy_owner(None) else {
+        return Ok(());
+    };
+    let recorded_tun = binding
+        .as_ref()
+        .filter(|(owner, _)| owner == app)
+        .and_then(|(_, dev)| dev.as_deref());
+    let tuns = zwrt_netd::turbo::discover_tun_interfaces();
+    let Some(dev) = select_existing_proxy_tun_dev(&tuns, app, recorded_tun) else {
+        return Ok(());
+    };
+    activate_and_record_npu_offload(
+        app,
+        &meta.mode,
+        dev,
+        meta.fakeip4.as_deref(),
+        meta.fakeip6.as_deref(),
+        &[],
+    )?;
+    npu_tun::apply_proxy_sys_tuning(Some(dev));
+    Ok(())
+}
+
+/// Refresh CN bypass ranges for the currently active proxy NPU offload owner after rule updates
+/// (caller must already hold `PROXY_CTL_LOCK`). Preserves owner state on any failure.
+pub(crate) fn refresh_proxy_npu_cn_ranges_locked() -> Result<(), String> {
+    if npu_tun::is_ipsec_gw_enabled(None) {
+        return Ok(());
+    }
+    let Some((owner, recorded_tun)) = npu_tun::read_npu_tun_binding(None) else {
+        return Ok(());
+    };
+    let Some(&app) = PROXY_ENGINES.iter().find(|&&c| c == owner) else {
+        return Ok(());
+    };
+    let (_, _, procs, _, _) = proxy_engine_defaults(app);
+    if scan_proc_for_names(Path::new("/proc"), procs).is_none() {
+        return Ok(());
+    }
+    let meta = load_proxy_meta(None, app);
+    if !meta.npu_offload || !matches!(meta.mode.as_str(), "tun" | "mixed") {
+        return Ok(());
+    }
+    let tuns = zwrt_netd::turbo::discover_tun_interfaces();
+    let Some(dev) = select_existing_proxy_tun_dev(&tuns, app, recorded_tun.as_deref()) else {
+        return Err(format!("NPU 归属接口已不存在或无法唯一确认（{app}），保持当前状态未刷新"));
+    };
+    activate_and_record_npu_offload(
+        app,
+        &meta.mode,
+        dev,
+        meta.fakeip4.as_deref(),
+        meta.fakeip6.as_deref(),
+        &[],
+    )?;
+    Ok(())
+}
+
 fn control_proxy_engine_live(
     app: &str,
     action: &str,
     meta: &ProxyEngineMeta,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let _ctl_guard = lock_proxy_ctl();
     let (cfg_path, bins, proc_names, _, _) = proxy_engine_defaults(app);
     let init_opt = proxy_init_script(app);
@@ -1318,11 +1624,12 @@ fn control_proxy_engine_live(
 
     match action {
         "stop" => {
+            let npu_note = disarm_if_npu_owner(app);
             stop_single_proxy_process_live(app);
             if should_teardown_tproxy(None, app) {
                 let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
             }
-            Ok(())
+            Ok(npu_note)
         }
         "start" | "restart" => {
             let Some(bin) = first_existing_path(None, bins) else {
@@ -1333,12 +1640,20 @@ fn control_proxy_engine_live(
                 if should_teardown_tproxy(None, app) {
                     let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
                 }
+                if action == "restart" {
+                    if let Some(note) = disarm_if_npu_owner(app) {
+                        return Err(format!("{e}（{note}）"));
+                    }
+                }
                 return Err(e);
             }
 
             // Enforce single-active proxy core in tproxy mode: stop any other running tproxy core cleanly.
             if meta.mode == "tproxy" {
                 for other in other_active_tproxy_cores(None, app) {
+                    if let Some(note) = disarm_if_npu_owner(other) {
+                        return Err(note);
+                    }
                     stop_single_proxy_process_live(other);
                     let _g = lock_store();
                     let mut other_meta = load_proxy_meta(None, other);
@@ -1349,10 +1664,23 @@ fn control_proxy_engine_live(
                 }
             }
 
-            // Always cleanly stop any existing instance of `app` (and wait up to 1.5s) to prevent EADDRINUSE.
+            // Always disarm owned offload and stop any existing instance before launching replacement.
+            if let Some(note) = disarm_if_npu_owner(app) {
+                return Err(note);
+            }
             if action == "restart" || scan_proc_for_names(Path::new("/proc"), proc_names).is_some() {
                 stop_single_proxy_process_live(app);
             }
+
+            // Snapshot existing TUN devices after stopping `app` so unrelated VPNs are never hijacked.
+            let pre_existing_tuns: Vec<String> = if matches!(meta.mode.as_str(), "tun" | "mixed") {
+                zwrt_netd::turbo::discover_tun_interfaces()
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             // Ensure UCI enabled='1' (especially for OpenWrt `/etc/init.d/sing-box`).
             let _ = ensure_proxy_uci_enabled(None, app, cfg_path, true);
@@ -1379,16 +1707,22 @@ fn control_proxy_engine_live(
                     "xray-core" => vec!["run", "-c", cfg_path],
                     _ => vec!["-d", "/etc/mihomo", "-f", cfg_path],
                 };
-                if let Err(e) = spawn_detached_logged(&bin, &args, &log_path, &pid_path) {
+                if let Err(e) = spawn_proxy_detached_logged(app, &bin, &args, &log_path, &pid_path) {
+                    let note = disarm_if_npu_owner(app)
+                        .map(|n| format!("（{n}）"))
+                        .unwrap_or_default();
                     if should_teardown_tproxy(None, app) {
                         let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
                     }
-                    return Err(e);
+                    return Err(format!("{e}{note}"));
                 }
             }
 
             // Verify proxy process ACTUALLY started and stays alive BEFORE mounting `ferro_tproxy`!
             if !verify_proxy_started_and_stable(proc_names) {
+                let npu_err = disarm_if_npu_owner(app)
+                    .map(|n| format!("（{n}）"))
+                    .unwrap_or_default();
                 if should_teardown_tproxy(None, app) {
                     let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
                 }
@@ -1406,20 +1740,76 @@ fn control_proxy_engine_live(
                     .collect::<Vec<_>>()
                     .join(" | ");
                 return Err(if hint.is_empty() {
-                    format!("{app} 进程启动失败或立即退出，已撤回透明代理规则防止断网")
+                    format!("{app} 进程启动失败或立即退出，已撤回透明代理规则防止断网{npu_err}")
                 } else {
-                    format!("{app} 进程启动失败（已撤回透明代理防断网）：{hint}")
+                    format!("{app} 进程启动失败（已撤回透明代理防断网）：{hint}{npu_err}")
                 });
             }
 
             if meta.mode == "tproxy" {
-                apply_tproxy_hooks_live(true, meta.tproxy_port, Some(app))?;
+                if let Err(e) = apply_tproxy_hooks_live(true, meta.tproxy_port, Some(app)) {
+                    let note = disarm_if_npu_owner(app)
+                        .map(|n| format!("（{n}）"))
+                        .unwrap_or_default();
+                    return Err(format!("{e}{note}"));
+                }
             } else if should_teardown_tproxy(None, app) {
                 let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None);
             }
-            Ok(())
+
+            let mut npu_note: Option<String> = None;
+            if meta.npu_offload && matches!(meta.mode.as_str(), "tun" | "mixed") {
+                if npu_tun::is_ipsec_gw_enabled(None) {
+                    npu_note = Some("IPsec 网关运行中，已暂缓 NPU TUN 卸载".to_string());
+                } else {
+                    let cur_owner = npu_tun::read_npu_tun_owner(None);
+                    let other_live_owner = cur_owner.as_deref().filter(|&o| {
+                        o != app
+                            && PROXY_ENGINES.iter().any(|&c| {
+                                c == o
+                                    && scan_proc_for_names(
+                                        Path::new("/proc"),
+                                        proxy_engine_defaults(c).2,
+                                    )
+                                    .is_some()
+                            })
+                    });
+                    if let Some(other) = other_live_owner {
+                        npu_note = Some(format!(
+                            "NPU TUN 卸载正由运行中的 {other} 持有，{app} 保持软件转发"
+                        ));
+                    } else if let Some(dev) = poll_proxy_tun_dev(&pre_existing_tuns, app) {
+                        match activate_and_record_npu_offload(
+                            app,
+                            &meta.mode,
+                            &dev,
+                            meta.fakeip4.as_deref(),
+                            meta.fakeip6.as_deref(),
+                            &[],
+                        ) {
+                            Ok(outcome) => {
+                                npu_tun::apply_proxy_sys_tuning(Some(&dev));
+                                if !outcome.ppu_dport_armed && outcome.api_version >= 2 {
+                                    npu_note = Some(
+                                        "NPU TUN 已启用（硬件 DPORT 未就绪，端口排除由内核软件位图执行）"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                npu_note = Some(format!("NPU TUN 卸载未启用，已保持软件转发：{e}"));
+                            }
+                        }
+                    } else {
+                        npu_note = Some(
+                            "未检测到归属该核心的新建 TUN 接口，已保持软件转发".to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(npu_note)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -1588,16 +1978,24 @@ pub(super) fn handle_proxy_engine_post(
         };
 
         let was_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
-        if was_running {
-            if let Err(e) = control_proxy_engine_live(app, "restart", &updated_meta) {
-                return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
+        let npu_note = if was_running {
+            match control_proxy_engine_live(app, "restart", &updated_meta) {
+                Ok(note) => note,
+                Err(e) => {
+                    return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
+                }
             }
-        }
-        let msg = if was_running {
+        } else {
+            None
+        };
+        let mut msg = if was_running {
             format!("订阅已拉取（{kb} KB · {preview}），并已自动重载运行中的 {app}")
         } else {
             format!("订阅已拉取（{kb} KB · {preview}）并写入 {cfg_path}，点击「启动核心」生效")
         };
+        if let Some(note) = npu_note {
+            msg.push_str(&format!("（{note}）"));
+        }
         return Ok(AppDetailReply {
             action: "fetch_sub".to_string(),
             applied_live: true,
@@ -1673,6 +2071,65 @@ pub(super) fn handle_proxy_engine_post(
                             req_id,
                         ));
                     }
+                }
+            }
+            if root.has_key("npu_offload") {
+                match root.get("npu_offload").and_then(|v| v.as_bool_flex()) {
+                    Some(b) => meta.npu_offload = b,
+                    None => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "invalid npu_offload value",
+                            req_id,
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = root.get("fakeip4") {
+                let Some(s) = v.as_str() else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "fakeip4 must be a CIDR string",
+                        req_id,
+                    ));
+                };
+                let t = s.trim();
+                if t.is_empty() {
+                    meta.fakeip4 = None;
+                } else if npu_tun::parse_cidr4(t).is_some_and(|x| x.3 >= 1) {
+                    meta.fakeip4 = Some(t.to_string());
+                } else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid fakeip4 CIDR",
+                        req_id,
+                    ));
+                }
+            }
+            if let Some(v) = root.get("fakeip6") {
+                let Some(s) = v.as_str() else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "fakeip6 must be a CIDR string",
+                        req_id,
+                    ));
+                };
+                let t = s.trim();
+                if t.is_empty() {
+                    meta.fakeip6 = None;
+                } else if npu_tun::parse_cidr6(t).is_some_and(|x| x.4 >= 1) {
+                    meta.fakeip6 = Some(t.to_string());
+                } else {
+                    return Err(HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid fakeip6 CIDR",
+                        req_id,
+                    ));
                 }
             }
             let clear_sub = root
@@ -1772,7 +2229,7 @@ pub(super) fn handle_proxy_engine_post(
         (meta, prev_enabled)
     };
 
-    let applied_live = if sysroot.is_none() {
+    let (applied_live, npu_note) = if sysroot.is_none() {
         let ctl_act_opt: Option<&str> = match action {
             "stop" => Some("stop"),
             "start" => Some("start"),
@@ -1791,29 +2248,34 @@ pub(super) fn handle_proxy_engine_post(
             },
         };
         if let Some(ctl_act) = ctl_act_opt {
-            if let Err(e) = control_proxy_engine_live(app, ctl_act, &meta) {
-                if action == "start" {
-                    let _g = lock_store();
-                    let mut reverted = meta.clone();
-                    reverted.enabled = prev_enabled;
-                    let _ = save_proxy_meta(None, app, &reverted);
+            match control_proxy_engine_live(app, ctl_act, &meta) {
+                Ok(note) => (true, note),
+                Err(e) => {
+                    if action == "start" {
+                        let _g = lock_store();
+                        let mut reverted = meta.clone();
+                        reverted.enabled = prev_enabled;
+                        let _ = save_proxy_meta(None, app, &reverted);
+                    }
+                    return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
                 }
-                return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
             }
-            true
         } else {
-            false
+            (false, None)
         }
     } else {
-        false
+        (false, None)
     };
 
-    let msg = match action {
+    let mut msg = match action {
         "stop" => format!("{app} 代理核心已停止"),
         "start" => format!("{app} 代理核心已启动"),
         "restart" => format!("{app} 代理核心已重启"),
         _ => format!("{app} 配置已保存"),
     };
+    if let Some(note) = npu_note {
+        msg.push_str(&format!("（{note}）"));
+    }
     Ok(AppDetailReply {
         action: action.to_string(),
         applied_live,
@@ -1924,5 +2386,86 @@ mod tests {
         assert_eq!(tag, "v1.19.15");
         assert!(urls[0].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
         assert!(urls[1].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
+    }
+
+    #[test]
+    fn npu_tun_selection_ownership_and_ipsec_gw_reconcile() {
+        use zwrt_netd::turbo::TunInterfaceInfo;
+        let mk_tun = |name: &str, eligible: bool| TunInterfaceInfo {
+            name: name.to_string(),
+            tun_flags: 0x1001,
+            is_tun: true,
+            no_pi: eligible,
+            vnet_hdr: false,
+            xdp_fastpath_eligible: eligible,
+            operstate: "up".to_string(),
+            tx_queue_len: 500,
+        };
+        let cands = vec![
+            mk_tun("tailscale0", true),
+            mk_tun("wg0", true),
+            mk_tun("xfrm0", true),
+            mk_tun("zt0", true),
+            mk_tun("tun0", true),
+            mk_tun("Meta", true),
+        ];
+        // Pre-existing generic tun0 and VPN devices are never hijacked by unrelated engine.
+        let pre = vec!["tun0".to_string(), "Meta".to_string(), "tailscale0".to_string()];
+        assert_eq!(select_proxy_tun_dev(&cands, &pre, "sing-box"), None);
+        // Owner engine still matches its own engine-named device (`Meta`).
+        assert_eq!(select_proxy_tun_dev(&cands, &pre, "mihomo"), Some("Meta"));
+        // Newly created generic `utun0` is picked while VPN prefixes remain excluded.
+        let cands_new = vec![mk_tun("tailscale0", true), mk_tun("utun0", true)];
+        assert_eq!(select_proxy_tun_dev(&cands_new, &pre, "sing-box"), Some("utun0"));
+        // Multiple ambiguous new generic TUNs return None instead of picking first eligible.
+        let cands_ambig = vec![mk_tun("utun0", true), mk_tun("tun1", true)];
+        assert_eq!(select_proxy_tun_dev(&cands_ambig, &pre, "sing-box"), None);
+        // Reconcile/refresh strictly respects recorded bound device and never falls back to first eligible.
+        let multi = vec![mk_tun("tun0", true), mk_tun("utun0", true), mk_tun("Meta", true)];
+        assert_eq!(select_existing_proxy_tun_dev(&multi, "mihomo", Some("utun0")), Some("utun0"));
+        assert_eq!(select_existing_proxy_tun_dev(&multi, "mihomo", Some("utun9")), None);
+        assert_eq!(select_existing_proxy_tun_dev(&[mk_tun("tun0", true), mk_tun("utun0", true)], "mihomo", None), None);
+        assert_eq!(select_existing_proxy_tun_dev(&multi, "mihomo", None), Some("Meta"));
+        assert_eq!(select_existing_proxy_tun_dev(&[mk_tun("wg0", true), mk_tun("xfrm0", true)], "mihomo", None), None);
+
+        // Independent NPU ownership: engine B never disarms engine A.
+        assert!(can_disarm_npu_owner(Some("mihomo"), "mihomo"));
+        assert!(!can_disarm_npu_owner(Some("mihomo"), "xray-core"));
+        assert!(!can_disarm_npu_owner(None, "xray-core"));
+
+        // IPsec GW enabled suppresses reconcile; removing flag re-selects eligible running owner.
+        let dir = super::super::shared::make_sysroot("npu_reconcile");
+        fs::create_dir_all(dir.join("proc/4100")).unwrap();
+        fs::write(dir.join("proc/4100/comm"), "mihomo\n").unwrap();
+        fs::create_dir_all(dir.join("proc/4101")).unwrap();
+        fs::write(dir.join("proc/4101/comm"), "sing-box\n").unwrap();
+        let m_tun = ProxyEngineMeta {
+            enabled: true,
+            mode: "tun".to_string(),
+            webui_port: 9090,
+            tproxy_port: 7893,
+            sub_url: String::new(),
+            sub_updated_at: 0,
+            npu_offload: true,
+            fakeip4: None,
+            fakeip6: None,
+        };
+        let m_tp = ProxyEngineMeta {
+            mode: "tproxy".to_string(),
+            ..m_tun.clone()
+        };
+        save_proxy_meta(Some(&dir), "mihomo", &m_tun).unwrap();
+        save_proxy_meta(Some(&dir), "sing-box", &m_tp).unwrap();
+        npu_tun::write_npu_tun_owner(Some(&dir), "mihomo", Some("Meta")).unwrap();
+        fs::create_dir_all(dir.join("etc/ipsec-gw")).unwrap();
+        fs::write(dir.join("etc/ipsec-gw/enabled"), "").unwrap();
+        assert!(choose_reconcile_proxy_owner(Some(&dir)).is_none());
+
+        fs::remove_file(dir.join("etc/ipsec-gw/enabled")).unwrap();
+        let (owner, meta) = choose_reconcile_proxy_owner(Some(&dir)).expect("eligible owner");
+        assert_eq!(owner, "mihomo");
+        assert_eq!(meta.mode, "tun");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

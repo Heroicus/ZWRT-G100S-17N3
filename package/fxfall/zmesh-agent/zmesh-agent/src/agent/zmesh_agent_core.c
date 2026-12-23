@@ -256,6 +256,7 @@ zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 		ag->intents_applied++;
 		ag->configured = true;
 		ag->controller_new = false;
+		ag->config_due = false;
 		(void)zmesh_agent_refresh_telemetry(ag);
 	}
 	return rc;
@@ -403,6 +404,12 @@ zmesh_err_t zmesh_agent_rollback(struct zmesh_agent_ctx *ag, uint32_t tx_id,
  * replacement that started before the timeout was rejected and is not
  * repeated. After a takeover it goes on until the new controller has sent a
  * config, since its WSC gate may refuse the M1 until a pairing window opens.
+ *
+ * The same controller coming back may have changed its config meanwhile, and
+ * the M1 or M2 that follows a Renew may get lost: config_due keeps the Search
+ * going until a config arrived, for ZMESH_AGENT_CONFIG_DUE_MS at most, so a
+ * controller that hands out none is not asked forever. A config equal to the
+ * running one changes nothing (the backends skip it).
  */
 static bool pin_blocks(const struct zmesh_agent_ctx *ag, const uint8_t src_mac[6])
 {
@@ -421,10 +428,18 @@ static void pin_controller(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 	ag->controller_seen_ms   = now_ms;
 }
 
+static void set_config_due(struct zmesh_agent_ctx *ag, uint64_t now_ms)
+{
+	ag->config_due    = true;
+	ag->config_due_ms = now_ms;
+}
+
 static void note_controller_alive(struct zmesh_agent_ctx *ag,
 				  const uint8_t src_mac[6], uint64_t now_ms)
 {
 	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) == 0) {
+		if (ag->controller_pin_stale)
+			set_config_due(ag, now_ms);
 		ag->controller_pin_stale = false;
 		ag->controller_seen_ms   = now_ms;
 	}
@@ -450,8 +465,18 @@ void zmesh_agent_release_controller(struct zmesh_agent_ctx *ag)
 
 bool zmesh_agent_needs_search(const struct zmesh_agent_ctx *ag)
 {
-	return ag && (!ag->configured || ag->controller_new ||
+	return ag && (!ag->configured || ag->controller_new || ag->config_due ||
 		      (ag->controller_pinned && ag->controller_pin_stale));
+}
+
+/*
+ * A Renew is answered with an M1 and sets config_due. A Search sent before the
+ * M2 is here would bring a Response after it, and with that a second WSC run
+ * for the same config.
+ */
+bool zmesh_agent_search_due(const struct zmesh_agent_ctx *ag, uint64_t now_ms)
+{
+	return zmesh_agent_needs_search(ag) && now_ms >= ag->wsc_inflight_until_ms;
 }
 
 void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
@@ -468,6 +493,9 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 			 now_ms - ag->controller_seen_ms >= ZMESH_AGENT_CTRL_PIN_TIMEOUT_MS)
 			zmesh_agent_expire_controller_pin(ag);
 	}
+	if (ag->config_due && now_ms > ag->config_due_ms &&
+	    now_ms - ag->config_due_ms >= ZMESH_AGENT_CONFIG_DUE_MS)
+		ag->config_due = false;
 	/* Auto-expire 0x8016 temporary deny-ACL entries (FG-MIR-029 <= 30s safety) */
 	for (i = 0U; i < ZMESH_AGENT_MAX_ACL_BLOCKS; ++i) {
 		struct zmesh_acl_block_slot *s = &ag->acl_blocks[i];
@@ -779,6 +807,9 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			ag->current_intent.mdid     = ftc.mdid;
 			if (changed && ag->configured && ag->current_intent.ssid[0]) {
 				char cbuf[64] = "";
+				/* The names and keys applied here are the ones we had */
+				bool was_new = ag->controller_new, was_due = ag->config_due;
+
 				ag->current_intent.tx_id++;
 				log_buf[0] = '\0';
 				if (zmesh_agent_apply_intent(ag, &ag->current_intent,
@@ -787,6 +818,8 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 					(void)zmesh_agent_confirm_2pc(ag, ag->current_intent.tx_id,
 								      cbuf, sizeof(cbuf));
 				}
+				ag->controller_new = was_new;
+				ag->config_due     = was_due;
 			}
 			return ZMESH_OK;
 		}
@@ -961,6 +994,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		/* Reject spoofed Renew from non-controller peers once pinned */
 		if (pin_blocks(ag, src_mac))
 			return ZMESH_ERR_AUTH;
+
+		set_config_due(ag, now_ms);
 
 		/* Debounce back-to-back Renews so in-flight WSC DH keypair is not overwritten */
 		if (ag->controller_pinned &&

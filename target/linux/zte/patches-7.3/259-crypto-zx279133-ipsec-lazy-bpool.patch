@@ -19,15 +19,15 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  #include <uapi/crypto/cryptodev.h>
  #include <uapi/linux/zx279133_sec.h>
  
-@@ -274,16 +276,24 @@ static unsigned int coal_ticks = 16;
- static unsigned int sec_spin_us = 15;
+@@ -278,17 +280,25 @@
+ 		 "Use WB cached /dev/zx279133-sec arena with explicit cache-line-isolated DMA sync (default: N)");
  static unsigned int sec_arena_kb = 1024;
  static unsigned int bounce_slots = ZX_BOUNCE_POOL_DEF_SLOTS;
 +static unsigned int bpool_idle_timeout_ms = 120000;
  static bool force_mux_pd0;
  
  module_param_named(spin_us, sec_spin_us, uint, 0644);
- MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
+ MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 150)");
  module_param(sec_arena_kb, uint, 0644);
  MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
 -module_param(bounce_slots, uint, 0444);
@@ -37,17 +37,18 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  module_param(force_mux_pd0, bool, 0444);
 -MODULE_PARM_DESC(force_mux_pd0, "Force userspace /dev/crypto & /dev/zx279133-sec onto shared PD0 1Q-Mux at boot (default: false)");
 +MODULE_PARM_DESC(force_mux_pd0, "启动时强制使用共享加密队列（默认关闭）");
-+
+ 
 +enum zx_bpool_state {
 +	ZX_BPOOL_UNINIT = 0,
 +	ZX_BPOOL_ALLOCATING,
 +	ZX_BPOOL_READY,
 +	ZX_BPOOL_RELEASING,
 +};
- 
++
  enum zx_req_kind {
  	ZX_REQ_SKCIPHER = 0,
-@@ -497,8 +507,13 @@ struct zx279133_ipsec_dev {
+ 	ZX_REQ_AEAD_AUTHENC,
+@@ -506,8 +516,13 @@
  	struct zx_slot_state drain_st[ZX_DRAIN_BATCH];
  	int drain_err[ZX_DRAIN_BATCH];
  
@@ -62,7 +63,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	u8 *bpool_src_cpu;
  	dma_addr_t bpool_src_dma;
  	size_t bpool_src_bytes;
-@@ -508,7 +523,14 @@ struct zx279133_ipsec_dev {
+@@ -517,7 +532,14 @@
  	u32 bpool_free_head;
  	u32 bpool_free_tail;
  	u32 bpool_free_count;
@@ -77,13 +78,15 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  	/* Userspace /dev/zx279133-sec queue state (PD1..PD3 dedicated or PD0 mux) */
  	spinlock_t pd1_lock;
-@@ -1567,14 +1589,39 @@ static inline bool zx_pd0_mux_active(const struct zx279133_ipsec_dev *priv)
+@@ -1626,14 +1648,39 @@
  			 READ_ONCE(priv->pd0_mux_count) > 0));
  }
  
 -static void zx_bpool_destroy(struct zx279133_ipsec_dev *priv)
+-{
+-	u32 i, n = priv->bpool_total_slots;
 +#define ZX_BPOOL_OOM_RETRY_JIFFIES	(5UL * HZ)
-+
+ 
 +static const char *zx_bpool_state_name(int state)
 +{
 +	switch (state) {
@@ -101,11 +104,10 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +}
 +
 +static void zx_bpool_destroy_locked(struct zx279133_ipsec_dev *priv)
- {
--	u32 i, n = priv->bpool_total_slots;
++{
 +	unsigned long flags;
 +	u32 i, n;
- 
++
 +	lockdep_assert_held(&priv->bpool_mutex);
 +	spin_lock_irqsave(&priv->bpool_lock, flags);
 +	n = priv->bpool_total_slots;
@@ -119,7 +121,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  	if (priv->bpool_dst_cpu) {
  		for (i = 0; i < n; i++) {
-@@ -1611,13 +1658,68 @@ static void zx_bpool_destroy(struct zx279133_ipsec_dev *priv)
+@@ -1670,13 +1717,68 @@
  	}
  }
  
@@ -132,7 +134,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 + * pending timer on every packet: the worker rechecks the idle deadline.
 + */
 +static void zx_bpool_mark_idle_locked(struct zx279133_ipsec_dev *priv)
-+{
+ {
 +	unsigned int ms = READ_ONCE(bpool_idle_timeout_ms);
 +
 +	lockdep_assert_held(&priv->bpool_lock);
@@ -177,20 +179,20 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +MODULE_PARM_DESC(bpool_idle_timeout_ms, "加密缓存空闲回收间隔（毫秒），设为 0 关闭");
 +
 +static int zx_bpool_init_locked(struct zx279133_ipsec_dev *priv)
- {
++{
  	unsigned int want = READ_ONCE(bounce_slots);
  	unsigned int n, i, built = 0;
 +	unsigned long flags;
-+
-+	lockdep_assert_held(&priv->bpool_mutex);
  
++	lockdep_assert_held(&priv->bpool_mutex);
++
  	if (!want || !priv->gcm_dual_dma_ok)
 -		return;
 +		return -ENODEV;
  
  	want = clamp_val(want, 16U, ZX_BOUNCE_POOL_MAX_SLOTS);
  
-@@ -1640,8 +1742,8 @@ static void zx_bpool_init(struct zx279133_ipsec_dev *priv)
+@@ -1699,8 +1801,8 @@
  	}
  	if (!priv->bpool_src_cpu) {
  		dev_warn(priv->dev,
@@ -201,7 +203,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	}
  
  	priv->bpool_dst_cpu = kcalloc(n, sizeof(*priv->bpool_dst_cpu),
-@@ -1652,8 +1754,8 @@ static void zx_bpool_init(struct zx279133_ipsec_dev *priv)
+@@ -1711,8 +1813,8 @@
  					GFP_KERNEL);
  	if (!priv->bpool_dst_cpu || !priv->bpool_dst_dma ||
  	    !priv->bpool_free_ring) {
@@ -212,7 +214,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	}
  
  	for (i = 0; i < n; i++) {
-@@ -1682,30 +1784,188 @@ static void zx_bpool_init(struct zx279133_ipsec_dev *priv)
+@@ -1741,30 +1843,188 @@
  	}
  
  	if (built < 16U) {
@@ -237,15 +239,18 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +	spin_unlock_irqrestore(&priv->bpool_lock, flags);
 +
 +	atomic64_inc(&priv->bpool_lazy_inits);
-+	dev_info(priv->dev,
+ 	dev_info(priv->dev,
+-		 "PD0 split DMA bounce pool ready (%u x %u KiB WC-src + cached-dst)\n",
+-		 built, ZX_BOUNCE_SLOT_SIZE >> 10);
 +		 "已分配加密缓存（%u 组，每侧 %u KiB，共 %zu KiB）\n",
 +		 built, ZX_BOUNCE_SLOT_SIZE >> 10,
 +		 (priv->bpool_src_bytes + (size_t)built * ZX_BOUNCE_SLOT_SIZE) >> 10);
 +	return 0;
-+}
-+
+ }
+ 
+-static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv)
 +static int zx_bpool_ensure(struct zx279133_ipsec_dev *priv, bool ignore_cooldown)
-+{
+ {
 +	int ret = 0;
 +
 +	mutex_lock(&priv->bpool_mutex);
@@ -289,7 +294,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +
 +static int zx_bpool_release_idle(struct zx279133_ipsec_dev *priv, bool automatic)
 +{
-+	unsigned long flags;
+ 	unsigned long flags;
 +	size_t freed_bytes;
 +
 +	mutex_lock(&priv->bpool_mutex);
@@ -331,9 +336,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +	atomic64_inc(&priv->bpool_releases);
 +	mutex_unlock(&priv->bpool_mutex);
 +
- 	dev_info(priv->dev,
--		 "PD0 split DMA bounce pool ready (%u x %u KiB WC-src + cached-dst)\n",
--		 built, ZX_BOUNCE_SLOT_SIZE >> 10);
++	dev_info(priv->dev,
 +		 "已回收加密缓存（%zu KiB）\n",
 +		 freed_bytes >> 10);
 +	return 0;
@@ -346,12 +349,11 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +			     bpool_idle_work);
 +
 +	zx_bpool_release_idle(priv, true);
- }
- 
--static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv)
++}
++
 +static void zx_bpool_shutdown(struct zx279133_ipsec_dev *priv)
- {
- 	unsigned long flags;
++{
++	unsigned long flags;
 +
 +	mutex_lock(&zx_bpool_param_lock);
 +	zx_bpool_online = NULL;
@@ -382,7 +384,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +		if (state == ZX_BPOOL_UNINIT && READ_ONCE(bounce_slots) &&
 +		    priv->gcm_dual_dma_ok && !READ_ONCE(priv->bpool_removing)) {
 +			unsigned long fail_j = READ_ONCE(priv->bpool_fail_jiffies);
-+
+ 
 +			if (!fail_j ||
 +			    time_after_eq(jiffies,
 +					  fail_j + ZX_BPOOL_OOM_RETRY_JIFFIES)) {
@@ -401,7 +403,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +			     ZX_BPOOL_READY))
 +			return -ENOSPC;
 +	}
- 
++
  	spin_lock_irqsave(&priv->bpool_lock, flags);
 -	if (unlikely(!priv->bpool_free_count)) {
 +	if (unlikely(atomic_read(&priv->bpool_state) != ZX_BPOOL_READY ||
@@ -409,7 +411,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  		spin_unlock_irqrestore(&priv->bpool_lock, flags);
  		return -ENOSPC;
  	}
-@@ -1714,50 +1974,50 @@ static int zx_bpool_alloc(struct zx279133_ipsec_dev *priv)
+@@ -1773,25 +2033,35 @@
  	if (priv->bpool_free_head >= priv->bpool_total_slots)
  		priv->bpool_free_head = 0;
  	priv->bpool_free_count--;
@@ -419,49 +421,40 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	return (int)idx;
  }
  
+-static void zx_bpool_free(struct zx279133_ipsec_dev *priv, u16 idx)
 +static void zx_bpool_put_locked(struct zx279133_ipsec_dev *priv, u16 idx)
-+{
+ {
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&priv->bpool_lock, flags);
 +	lockdep_assert_held(&priv->bpool_lock);
-+	if (WARN_ON_ONCE(idx >= priv->bpool_total_slots ||
+ 	if (WARN_ON_ONCE(idx >= priv->bpool_total_slots ||
+-			 priv->bpool_free_count >= priv->bpool_total_slots)) {
+-		spin_unlock_irqrestore(&priv->bpool_lock, flags);
 +			 priv->bpool_free_count >= priv->bpool_total_slots ||
 +			 !priv->bpool_in_use ||
 +			 !test_and_clear_bit(idx, priv->bpool_slot_in_use)))
-+		return;
-+	priv->bpool_free_ring[priv->bpool_free_tail] = idx;
-+	priv->bpool_free_tail++;
-+	if (priv->bpool_free_tail >= priv->bpool_total_slots)
-+		priv->bpool_free_tail = 0;
-+	priv->bpool_free_count++;
+ 		return;
+-	}
+ 	priv->bpool_free_ring[priv->bpool_free_tail] = idx;
+ 	priv->bpool_free_tail++;
+ 	if (priv->bpool_free_tail >= priv->bpool_total_slots)
+ 		priv->bpool_free_tail = 0;
+ 	priv->bpool_free_count++;
 +	if (!--priv->bpool_in_use)
 +		zx_bpool_mark_idle_locked(priv);
 +}
 +
- static void zx_bpool_free(struct zx279133_ipsec_dev *priv, u16 idx)
- {
- 	unsigned long flags;
- 
- 	spin_lock_irqsave(&priv->bpool_lock, flags);
--	if (WARN_ON_ONCE(idx >= priv->bpool_total_slots ||
--			 priv->bpool_free_count >= priv->bpool_total_slots)) {
--		spin_unlock_irqrestore(&priv->bpool_lock, flags);
--		return;
--	}
--	priv->bpool_free_ring[priv->bpool_free_tail] = idx;
--	priv->bpool_free_tail++;
--	if (priv->bpool_free_tail >= priv->bpool_total_slots)
--		priv->bpool_free_tail = 0;
--	priv->bpool_free_count++;
++static void zx_bpool_free(struct zx279133_ipsec_dev *priv, u16 idx)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->bpool_lock, flags);
 +	zx_bpool_put_locked(priv, idx);
  	spin_unlock_irqrestore(&priv->bpool_lock, flags);
  }
  
- static void zx_bpool_free_batch(struct zx279133_ipsec_dev *priv,
- 				const u16 *ids, u32 cnt)
- {
- 	unsigned long flags;
- 	u32 i;
- 
- 	if (!cnt)
+@@ -1805,18 +2075,8 @@
  		return;
  
  	spin_lock_irqsave(&priv->bpool_lock, flags);
@@ -482,7 +475,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	spin_unlock_irqrestore(&priv->bpool_lock, flags);
  }
  
-@@ -3904,7 +4164,7 @@ static int zx_gcm_aes_crypt_common(struct aead_request *req, u8 dir,
+@@ -4004,7 +4264,7 @@
  				 * disjoint 64B-aligned bpool_dst_dma[bidx] so
  				 * DC CIVAC never clobbers skb_shared_info.
  				 */
@@ -491,7 +484,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  				if (bidx >= 0) {
  					size_t dst_sync = ALIGN(
-@@ -4006,7 +4266,7 @@ static int zx_gcm_aes_crypt_common(struct aead_request *req, u8 dir,
+@@ -4106,7 +4366,7 @@
  				 * sk_msg_alloc order-3 page frag): stream src
  				 * into WC pool, DMA output directly to dst.
  				 */
@@ -500,7 +493,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  				if (bidx >= 0) {
  					u8 *wc_src = priv->bpool_src_cpu +
-@@ -4041,7 +4301,7 @@ static int zx_gcm_aes_crypt_common(struct aead_request *req, u8 dir,
+@@ -4141,7 +4401,7 @@
  				 * into multi-page fragmented dst): DMA src
  				 * directly, write output to cached dst pool.
  				 */
@@ -509,7 +502,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  				if (bidx >= 0) {
  					size_t dst_sync = ALIGN(
-@@ -4080,7 +4340,7 @@ static int zx_gcm_aes_crypt_common(struct aead_request *req, u8 dir,
+@@ -4180,7 +4440,7 @@
  		if (!zc_mapped && priv->gcm_dual_dma_ok &&
  		    pay_in_len <= ZX_BOUNCE_SLOT_SIZE &&
  		    pay_out_len <= ZX_BOUNCE_SLOT_SIZE) {
@@ -518,7 +511,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  			if (bidx >= 0) {
  				u8 *wc_src = priv->bpool_src_cpu +
-@@ -8018,9 +8278,9 @@ static void zx_sec_autoselect_queue(struct zx279133_ipsec_dev *priv,
+@@ -8455,9 +8715,9 @@
  				       false)) {
  			selected = true;
  			dev_info(priv->dev,
@@ -531,7 +524,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  				 ZX_SEC_DEV_NAME);
  		} else {
  			priv->sec_mux_pd0 = false;
-@@ -9193,9 +9453,28 @@ static int zx_dbg_stats_show(struct seq_file *s, void *unused)
+@@ -9630,9 +9890,28 @@
  		   READ_ONCE(force_mux_pd0));
  	seq_printf(s, "  pd0_slots_free : %u / %u (sw_enc=%u sw_dec=%u)\n",
  		   free_cnt, ZX_PD0_SLOTS, inf_enc, inf_dec);
@@ -563,7 +556,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	seq_printf(s, "  gcm_dma_paths  : zc_full=%lld zc_inpl=%lld zc_dual=%lld half_dst=%lld half_src=%lld pool=%lld kmalloc=%lld\n",
  		   atomic64_read(&priv->gcm_zc_full),
  		   atomic64_read(&priv->gcm_zc_inplace),
-@@ -9383,6 +9662,108 @@ static int zx_dbg_bench_show(struct seq_file *s, void *unused)
+@@ -9822,6 +10101,108 @@
  }
  DEFINE_SHOW_ATTRIBUTE(zx_dbg_bench);
  
@@ -672,7 +665,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  /* ========================== Platform Probe/Remove ========================= */
  
  static bool zx_skcipher_alg_enabled(const struct zx279133_ipsec_dev *priv,
-@@ -9555,7 +9936,7 @@ static int zx279133_ipsec_probe(struct platform_device *pdev)
+@@ -9994,7 +10375,7 @@
  		"pd0", "pd1", "pd2", "pd3"
  	};
  	unsigned int i, n_sk = 0, n_aead = 0, n_ahash = 0;
@@ -681,7 +674,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  	int ret;
  
  	if (READ_ONCE(zx_global_dev))
-@@ -9590,6 +9971,10 @@ static int zx279133_ipsec_probe(struct platform_device *pdev)
+@@ -10029,6 +10410,10 @@
  	spin_lock_init(&priv->ring_lock);
  	spin_lock_init(&priv->fifo0_lock);
  	spin_lock_init(&priv->bpool_lock);
@@ -691,8 +684,8 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +	atomic_set(&priv->bpool_state, ZX_BPOOL_UNINIT);
  	spin_lock_init(&priv->pd1_lock);
  	spin_lock_init(&priv->pd1_sess_lock);
- 	spin_lock_init(&priv->irq_mask_lock);
-@@ -9769,13 +10154,12 @@ static int zx279133_ipsec_probe(struct platform_device *pdev)
+ 	spin_lock_init(&priv->cdev_life_lock);
+@@ -10210,13 +10595,12 @@
  			dev_warn(dev, "failed to register TRNG: %d\n", ret);
  	}
  
@@ -708,7 +701,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  		if (priv->sec_irq > 0) {
  			devm_free_irq(dev, priv->sec_irq, priv);
  			priv->sec_irq = -1;
-@@ -9804,7 +10188,14 @@ static int zx279133_ipsec_probe(struct platform_device *pdev)
+@@ -10245,7 +10629,14 @@
  				    &zx_dbg_stats_fops);
  		debugfs_create_file("bench", 0444, priv->dbg_dir, priv,
  				    &zx_dbg_bench_fops);
@@ -723,7 +716,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  	if (priv->pd1_hw_ok) {
  		priv->sec_miscdev.minor = MISC_DYNAMIC_MINOR;
-@@ -9855,12 +10246,12 @@ static int zx279133_ipsec_probe(struct platform_device *pdev)
+@@ -10296,12 +10687,12 @@
  	}
  
  	if (priv->sec_dedicated_q)
@@ -739,7 +732,7 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
  
  	dev_info(dev,
  		 "BTTL SEC %s + TRNG ready (sec_wclk %lu MHz, ring %pa, %u+%u+%u algs, sm4=0x%02x/0x%02x/0x%02x%s%s%s)\n",
-@@ -9887,11 +10278,15 @@ static void zx279133_ipsec_remove(struct platform_device *pdev)
+@@ -10333,6 +10724,10 @@
  		misc_deregister(&priv->sec_miscdev);
  		priv->sec_dev_registered = false;
  	}
@@ -749,8 +742,11 @@ Subject: [PATCH] crypto: zx279133-ipsec: lazy bounce pool allocation, idle recla
 +	}
  	debugfs_remove_recursive(priv->dbg_dir);
  	zx279133_ipsec_unregister_algs(priv);
- 	WRITE_ONCE(zx_global_dev, NULL);
+ 	wake_up_all(&priv->pd1_wq);
+@@ -10366,7 +10761,7 @@
+ 	down_write(&priv->hw_reset_sem);
  	zx_ipsec_quiesce_sec(priv);
+ 	up_write(&priv->hw_reset_sem);
 -	zx_bpool_destroy(priv);
 +	zx_bpool_shutdown(priv);
  }

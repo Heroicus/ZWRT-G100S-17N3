@@ -21,8 +21,12 @@
 extern "C" {
 #endif
 
+#include <sys/types.h>
+#include <time.h>
+
 #define ZMESHD_LOCAL_MAX_VAPS   ZMESH_MAX_RADIOS
 #define ZMESHD_LOCAL_MAX_STAS   64U
+#define ZMESHD_LOCAL_SOCK_NAME  36U
 
 typedef void (*zmeshd_hapd_sta_ev_fn)(const uint8_t sta_mac[6],
 				      const uint8_t bssid[6],
@@ -40,7 +44,8 @@ struct zmeshd_hapd_vap {
 	bool     active;
 	bool     attached;
 	bool     is_twin;
-	char     ifname[16];
+	char     ifname[16];     /* Linux netdev (trailing _link[0-9]+ stripped) */
+	char     sock_name[ZMESHD_LOCAL_SOCK_NAME]; /* Full ctrl socket basename */
 	int      cmd_fd;
 	int      ev_fd;
 	char     cmd_sock_path[108];
@@ -50,6 +55,14 @@ struct zmeshd_hapd_vap {
 	uint32_t last_nr_hash;
 };
 
+struct zmeshd_suppressed_alias {
+	char     sock_name[ZMESHD_LOCAL_SOCK_NAME];
+	dev_t    dev;
+	ino_t    ino;
+	time_t   mtime_sec;
+	uint8_t  canonical_bssid[6];
+};
+
 struct zmeshd_local_hapd {
 	char                    ctrl_dir[96];    /* Default: /var/run/hostapd */
 	char                    client_dir[96];  /* Default: /var/run/zmesh */
@@ -57,7 +70,10 @@ struct zmeshd_local_hapd {
 	struct zmesh_radio_ir   radios[ZMESHD_LOCAL_MAX_VAPS];
 	uint8_t                 radio_count;
 	struct zmesh_client_ir  clients[ZMESHD_LOCAL_MAX_STAS];
+	struct zmesh_client_ir  sta_scratch[ZMESHD_LOCAL_MAX_STAS];
 	uint8_t                 client_count;
+	struct zmeshd_suppressed_alias suppressed_aliases[ZMESHD_LOCAL_MAX_VAPS];
+	uint8_t                 suppressed_count;
 	uint64_t                last_scan_ms;
 	uint64_t                last_poll_ms;
 
@@ -82,6 +98,11 @@ void zmeshd_local_hapd_init(struct zmeshd_local_hapd *lh,
 			    const char *ctrl_dir,
 			    const char *client_dir);
 void zmeshd_local_hapd_close(struct zmeshd_local_hapd *lh);
+
+/* True iff both BSSIDs belong to active, present, verified local radios sharing one non-zero unicast mld_addr */
+bool zmeshd_local_hapd_same_mld_bssid(const struct zmeshd_local_hapd *lh,
+				      const uint8_t bssid_a[6],
+				      const uint8_t bssid_b[6]);
 
 /* Inject pre-connected AF_UNIX socketpair() fds for sandbox-safe unit tests (FG-ZRM-38) */
 int  zmeshd_local_hapd_inject_twin_vap(struct zmeshd_local_hapd *lh,

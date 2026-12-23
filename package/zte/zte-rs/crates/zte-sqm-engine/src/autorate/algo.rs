@@ -151,7 +151,56 @@ pub fn calc_q0_kbps(target_kbps: u32, base_kbps: u32, q0_pct: u32) -> u32 {
     }
 }
 
-/// Write shaper rate across all interfaces in `ifnames` with hysteresis + 10 Gbps clamp + Q0 sync.
+#[allow(clippy::too_many_arguments)]
+fn write_npu_qos_rate_inner(
+    act: &mut dyn QosActuator,
+    ifnames: &[&str],
+    target_kbps: u32,
+    current_kbps: u32,
+    base_kbps: u32,
+    min_kbps: u32,
+    max_kbps: u32,
+    q_caps: Option<&[u32; 8]>,
+    force: bool,
+) -> i32 {
+    if ifnames.is_empty() || target_kbps == 0 || !act.is_ready() {
+        return -1;
+    }
+    let target = clamp_target_rate(target_kbps);
+    if !force && !should_apply_rate(target, current_kbps, base_kbps, min_kbps, max_kbps) {
+        return 0;
+    }
+    let mut any_ok = false;
+    let mut any_err = false;
+    for &ifn in ifnames {
+        if ifn.is_empty() {
+            continue;
+        }
+        if act.set_shaper(ifn, 8, target) {
+            let mut iface_ok = true;
+            if let Some(caps) = q_caps {
+                if base_kbps > 0 {
+                    for (q, &raw_pct) in caps.iter().enumerate() {
+                        let pct = raw_pct.min(100);
+                        let cap_kbps = calc_q0_kbps(target, base_kbps, pct);
+                        if cap_kbps >= 64 && !act.set_shaper(ifn, q as u8, cap_kbps) {
+                            iface_ok = false;
+                            any_err = true;
+                        }
+                    }
+                }
+            }
+            if iface_ok {
+                any_ok = true;
+            }
+        } else {
+            any_err = true;
+        }
+    }
+    if any_ok && !any_err { 1 } else { -1 }
+}
+
+/// Write shaper rate across all interfaces in `ifnames` with hysteresis + 10 Gbps clamp + per-queue caps sync.
 /// Returns `1` if hardware was updated, `0` if suppressed by hysteresis, `-1` on error/unavailable.
 #[allow(clippy::too_many_arguments)]
 pub fn write_npu_qos_rate(
@@ -162,29 +211,46 @@ pub fn write_npu_qos_rate(
     base_kbps: u32,
     min_kbps: u32,
     max_kbps: u32,
-    q0_pct: u32,
+    q_caps: Option<&[u32; 8]>,
 ) -> i32 {
-    if ifnames.is_empty() || target_kbps == 0 || !act.is_ready() {
+    write_npu_qos_rate_inner(
+        act,
+        ifnames,
+        target_kbps,
+        current_kbps,
+        base_kbps,
+        min_kbps,
+        max_kbps,
+        q_caps,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_npu_dl_pipe_rate_inner(
+    act: &mut dyn QosActuator,
+    target_kbps: u32,
+    current_kbps: u32,
+    base_kbps: u32,
+    min_kbps: u32,
+    max_kbps: u32,
+    ecn_ce_mark: bool,
+    ecn_cir_pct: u32,
+    force: bool,
+) -> i32 {
+    if target_kbps == 0 || !act.is_ready() {
         return -1;
     }
     let target = clamp_target_rate(target_kbps);
-    if !should_apply_rate(target, current_kbps, base_kbps, min_kbps, max_kbps) {
+    if !force && !should_apply_rate(target, current_kbps, base_kbps, min_kbps, max_kbps) {
         return 0;
     }
-    let q0_kbps = calc_q0_kbps(target, base_kbps, q0_pct);
-    let mut any_ok = false;
-    for &ifn in ifnames {
-        if ifn.is_empty() {
-            continue;
-        }
-        if act.set_shaper(ifn, 8, target) {
-            any_ok = true;
-            if q0_kbps >= 64 {
-                let _ = act.set_shaper(ifn, 0, q0_kbps);
-            }
-        }
+    let cir_kbps = crate::qos_v6::calc_dl_pipe_cir_kbps(target, ecn_ce_mark, ecn_cir_pct);
+    if act.set_dl_pipe(target, cir_kbps, ecn_ce_mark) {
+        1
+    } else {
+        -1
     }
-    if any_ok { 1 } else { -1 }
 }
 
 /// Write WAN-DL PLCR 4095 trTCM pipe rate (with L4S ECT(1) yellow CE marking) with hysteresis.
@@ -200,19 +266,17 @@ pub fn write_npu_dl_pipe_rate(
     ecn_ce_mark: bool,
     ecn_cir_pct: u32,
 ) -> i32 {
-    if target_kbps == 0 || !act.is_ready() {
-        return -1;
-    }
-    let target = clamp_target_rate(target_kbps);
-    if !should_apply_rate(target, current_kbps, base_kbps, min_kbps, max_kbps) {
-        return 0;
-    }
-    let cir_kbps = crate::qos_v6::calc_dl_pipe_cir_kbps(target, ecn_ce_mark, ecn_cir_pct);
-    if act.set_dl_pipe(target, cir_kbps, ecn_ce_mark) {
-        1
-    } else {
-        -1
-    }
+    write_npu_dl_pipe_rate_inner(
+        act,
+        target_kbps,
+        current_kbps,
+        base_kbps,
+        min_kbps,
+        max_kbps,
+        ecn_ce_mark,
+        ecn_cir_pct,
+        false,
+    )
 }
 
 /// Compute downstream BT/bulk PLCR cap update (15% diff & 15s throttle, 64 kbps floor).
@@ -350,6 +414,7 @@ pub struct AutorateConfig {
     pub ds_bt_pct: u32,
     pub ds_bulk_pct: u32,
     pub q0_pct: u32,
+    pub q_caps: [u32; 8],
     pub dl_use_plcr: bool,
     pub ecn_ce_mark: bool,
     pub ecn_cir_pct: u32,
@@ -414,10 +479,22 @@ impl AutorateConfig {
             ds_bt_pct,
             ds_bulk_pct,
             q0_pct,
+            q_caps: [q0_pct, 0, 0, 0, 0, 0, 0, 0],
             dl_use_plcr: false,
             ecn_ce_mark: true,
             ecn_cir_pct: 85,
         }
+    }
+
+    /// Configure per-queue WAN UL shaper percentage caps Q0..Q7 (clamped to 0..=100).
+    pub fn with_q_caps(mut self, raw_q_caps: [u32; 8]) -> Self {
+        let mut caps = [0u32; 8];
+        for (slot, &v) in caps.iter_mut().zip(raw_q_caps.iter()) {
+            *slot = v.min(100);
+        }
+        self.q_caps = caps;
+        self.q0_pct = caps[0];
+        self
     }
 
     /// Configure v6.1 WAN-DL PLCR 4095 trTCM pipe and L4S ECN CE marking parameters.
@@ -465,7 +542,7 @@ impl AutorateConfig {
         };
         let ds_bt_pct = parse_uci_u32(wan.get("ds_bt_percent"), 65);
         let ds_bulk_pct = parse_uci_u32(wan.get("ds_bulk_percent"), 85);
-        let q0_pct = resolve_q0_cap_pct_uci(wan.get("q0_cap_percent"), wan.get("wan_q_caps_pct"));
+        let q_caps = resolve_q_caps_pct_uci(wan.get("q0_cap_percent"), wan.get("wan_q_caps_pct"));
         let dl_use_plcr = wan.get("dl_pipe_mode").unwrap_or("plcr") != "ssch";
         let ecn_ce_mark = match wan.get("ecn_ce_mark") {
             Some("0") | Some("false") | Some("no") | Some("off") => false,
@@ -476,8 +553,9 @@ impl AutorateConfig {
         Some(
             Self::build(
                 wan_if, lan_if, base_up, base_down, refl, inc_ms, dec_ms, min_pct, max_pct,
-                ds_mode, ds_bt_pct, ds_bulk_pct, q0_pct,
+                ds_mode, ds_bt_pct, ds_bulk_pct, q_caps[0],
             )
+            .with_q_caps(q_caps)
             .with_dl_pipe(dl_use_plcr, ecn_ce_mark, ecn_cir_pct),
         )
     }
@@ -489,23 +567,68 @@ impl AutorateConfig {
     }
 }
 
-fn resolve_q0_cap_pct_uci(q0_cap_opt: Option<&str>, wan_q_caps_opt: Option<&str>) -> u32 {
-    let mut q0_pct = parse_uci_u32(q0_cap_opt, 25).min(100);
+/// Parse space/comma/semicolon-separated per-queue cap percentages (up to 8 entries, clamped 0..=100).
+/// Preserves empty comma/semicolon-delimited positions as `0` instead of shifting subsequent queues.
+pub fn parse_q_caps_csv(raw: &str) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    let mut idx = 0usize;
+    if raw.contains(',') || raw.contains(';') {
+        for field in raw.split(|c: char| c == ',' || c == ';') {
+            if idx >= 8 {
+                break;
+            }
+            let t = field.trim();
+            if t.is_empty() {
+                idx += 1;
+                continue;
+            }
+            for tok in t.split(|c: char| c == ' ' || c == '\t') {
+                if tok.is_empty() {
+                    continue;
+                }
+                if idx >= 8 {
+                    break;
+                }
+                if let Ok(pv) = tok.parse::<u32>() {
+                    out[idx] = pv.min(100);
+                }
+                idx += 1;
+            }
+        }
+    } else {
+        for tok in raw.split(|c: char| c == ' ' || c == '\t').filter(|t| !t.is_empty()) {
+            if idx >= 8 {
+                break;
+            }
+            if let Ok(pv) = tok.parse::<u32>() {
+                out[idx] = pv.min(100);
+            }
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn resolve_q_caps_pct_uci(q0_cap_opt: Option<&str>, wan_q_caps_opt: Option<&str>) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    out[0] = parse_uci_u32(q0_cap_opt, 25).min(100);
     if let Some(raw) = wan_q_caps_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(first) = raw
+        for (idx, tok) in raw
             .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
-            .find(|t| !t.is_empty())
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .enumerate()
         {
-            if first.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(pv) = first.parse::<u32>() {
+            if tok.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(pv) = tok.parse::<u32>() {
                     if pv <= 100 {
-                        q0_pct = pv;
+                        out[idx] = pv;
                     }
                 }
             }
         }
     }
-    q0_pct
+    out
 }
 
 /// Core autorate loop state — fixed-size struct, zero heap allocations per tick.
@@ -515,6 +638,8 @@ pub struct AutorateController {
     pub cur_down: u32,
     pub applied_up: u32,
     pub applied_down: u32,
+    pub ul_dirty: bool,
+    pub dl_dirty: bool,
     pub last_plcr_down: u32,
     pub last_plcr_ns: u64,
     pub refl_base_rtt_us: [u32; MAX_REFLECTORS],
@@ -556,6 +681,8 @@ impl AutorateController {
             cur_down: cfg.base_down,
             applied_up: cfg.base_up,
             applied_down: cfg.base_down,
+            ul_dirty: false,
+            dl_dirty: false,
             last_plcr_down: cfg.base_down,
             last_plcr_ns: 0,
             refl_base_rtt_us: [0; MAX_REFLECTORS],
@@ -641,6 +768,78 @@ impl AutorateController {
         })
     }
 
+    fn apply_ul_rate(
+        &mut self,
+        cfg: &AutorateConfig,
+        act: &mut dyn QosActuator,
+        wan_ifs: &[&str],
+        next_up: u32,
+    ) {
+        let wr = write_npu_qos_rate_inner(
+            act,
+            wan_ifs,
+            next_up,
+            self.applied_up,
+            cfg.base_up,
+            cfg.min_up,
+            cfg.max_up,
+            Some(&cfg.q_caps),
+            self.ul_dirty,
+        );
+        if wr > 0 {
+            self.cur_up = next_up;
+            self.applied_up = next_up;
+            self.ul_dirty = false;
+        } else if wr == 0 {
+            self.cur_up = next_up;
+        } else {
+            self.ul_dirty = true;
+        }
+    }
+
+    fn apply_dl_rate(
+        &mut self,
+        cfg: &AutorateConfig,
+        act: &mut dyn QosActuator,
+        lan_ifs: &[&str],
+        next_down: u32,
+    ) {
+        let wr = if cfg.dl_use_plcr {
+            write_npu_dl_pipe_rate_inner(
+                act,
+                next_down,
+                self.applied_down,
+                cfg.base_down,
+                cfg.min_down,
+                cfg.max_down,
+                cfg.ecn_ce_mark,
+                cfg.ecn_cir_pct,
+                self.dl_dirty,
+            )
+        } else {
+            write_npu_qos_rate_inner(
+                act,
+                lan_ifs,
+                next_down,
+                self.applied_down,
+                cfg.base_down,
+                cfg.min_down,
+                cfg.max_down,
+                None,
+                self.dl_dirty,
+            )
+        };
+        if wr > 0 {
+            self.cur_down = next_down;
+            self.applied_down = next_down;
+            self.dl_dirty = false;
+        } else if wr == 0 {
+            self.cur_down = next_down;
+        } else {
+            self.dl_dirty = true;
+        }
+    }
+
     /// Idle recovery step toward configured `base_up` / `base_down`.
     pub fn idle_recover_step(
         &mut self,
@@ -649,66 +848,27 @@ impl AutorateController {
         wan_ifs: &[&str],
         lan_ifs: &[&str],
     ) {
-        if cfg.base_up > 0 && (self.cur_up != cfg.base_up || self.applied_up != cfg.base_up) {
+        if cfg.base_up > 0
+            && (self.cur_up != cfg.base_up || self.applied_up != cfg.base_up || self.ul_dirty)
+        {
             let next_up = if self.cur_up < cfg.base_up {
                 (self.cur_up + (cfg.base_up - self.cur_up + 3) / 4).min(cfg.base_up)
             } else {
                 cfg.base_up
             };
-            let wr = write_npu_qos_rate(
-                act,
-                wan_ifs,
-                next_up,
-                self.applied_up,
-                cfg.base_up,
-                cfg.min_up,
-                cfg.max_up,
-                cfg.q0_pct,
-            );
-            if wr >= 0 {
-                self.cur_up = next_up;
-                if wr > 0 {
-                    self.applied_up = next_up;
-                }
-            }
+            self.apply_ul_rate(cfg, act, wan_ifs, next_up);
         }
         if cfg.base_down > 0
-            && (self.cur_down != cfg.base_down || self.applied_down != cfg.base_down)
+            && (self.cur_down != cfg.base_down
+                || self.applied_down != cfg.base_down
+                || self.dl_dirty)
         {
             let next_down = if self.cur_down < cfg.base_down {
                 (self.cur_down + (cfg.base_down - self.cur_down + 3) / 4).min(cfg.base_down)
             } else {
                 cfg.base_down
             };
-            let wr = if cfg.dl_use_plcr {
-                write_npu_dl_pipe_rate(
-                    act,
-                    next_down,
-                    self.applied_down,
-                    cfg.base_down,
-                    cfg.min_down,
-                    cfg.max_down,
-                    cfg.ecn_ce_mark,
-                    cfg.ecn_cir_pct,
-                )
-            } else {
-                write_npu_qos_rate(
-                    act,
-                    lan_ifs,
-                    next_down,
-                    self.applied_down,
-                    cfg.base_down,
-                    cfg.min_down,
-                    cfg.max_down,
-                    0,
-                )
-            };
-            if wr >= 0 {
-                self.cur_down = next_down;
-                if wr > 0 {
-                    self.applied_down = next_down;
-                }
-            }
+            self.apply_dl_rate(cfg, act, lan_ifs, next_down);
         }
     }
 
@@ -833,55 +993,12 @@ impl AutorateController {
                 if ul_busy {
                     let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
                     let next_up = next_up.max(cfg.min_up);
-                    let wr = write_npu_qos_rate(
-                        act,
-                        wan_ifs,
-                        next_up,
-                        self.applied_up,
-                        cfg.base_up,
-                        cfg.min_up,
-                        cfg.max_up,
-                        cfg.q0_pct,
-                    );
-                    if wr >= 0 {
-                        self.cur_up = next_up;
-                        if wr > 0 {
-                            self.applied_up = next_up;
-                        }
-                    }
+                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
                 }
                 if dl_busy {
                     let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
                     let next_down = next_down.max(cfg.min_down);
-                    let wr = if cfg.dl_use_plcr {
-                        write_npu_dl_pipe_rate(
-                            act,
-                            next_down,
-                            self.applied_down,
-                            cfg.base_down,
-                            cfg.min_down,
-                            cfg.max_down,
-                            cfg.ecn_ce_mark,
-                            cfg.ecn_cir_pct,
-                        )
-                    } else {
-                        write_npu_qos_rate(
-                            act,
-                            lan_ifs,
-                            next_down,
-                            self.applied_down,
-                            cfg.base_down,
-                            cfg.min_down,
-                            cfg.max_down,
-                            0,
-                        )
-                    };
-                    if wr >= 0 {
-                        self.cur_down = next_down;
-                        if wr > 0 {
-                            self.applied_down = next_down;
-                        }
-                    }
+                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
                 }
                 self.last_cut_ns = now_ns;
                 self.alarm_score = 0;
@@ -893,7 +1010,9 @@ impl AutorateController {
                 let (cap_up, step_num) = if rtt_clean && ul_load_pct >= 65 {
                     zone = "safe";
                     (cfg.max_up, 105u64)
-                } else if (self.cur_up < cfg.base_up || self.applied_up < cfg.base_up)
+                } else if (self.cur_up < cfg.base_up
+                    || self.applied_up < cfg.base_up
+                    || self.ul_dirty)
                     && (rtt_clean || ul_load_pct < 55)
                 {
                     zone = "safe";
@@ -901,7 +1020,9 @@ impl AutorateController {
                 } else {
                     (0, 100)
                 };
-                if cap_up > 0 && (self.cur_up < cap_up || self.applied_up < cap_up) {
+                if cap_up > 0
+                    && (self.cur_up < cap_up || self.applied_up < cap_up || self.ul_dirty)
+                {
                     let mut next_up = (((self.cur_up as u64) * step_num) / 100) as u32;
                     if next_up <= self.cur_up {
                         next_up = self.cur_up.saturating_add(1);
@@ -909,22 +1030,7 @@ impl AutorateController {
                     if next_up > cap_up {
                         next_up = cap_up;
                     }
-                    let wr = write_npu_qos_rate(
-                        act,
-                        wan_ifs,
-                        next_up,
-                        self.applied_up,
-                        cfg.base_up,
-                        cfg.min_up,
-                        cfg.max_up,
-                        cfg.q0_pct,
-                    );
-                    if wr >= 0 {
-                        self.cur_up = next_up;
-                        if wr > 0 {
-                            self.applied_up = next_up;
-                        }
-                    }
+                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
                 }
             }
 
@@ -932,7 +1038,9 @@ impl AutorateController {
                 let (cap_down, step_num) = if rtt_clean && dl_load_pct >= 65 {
                     zone = "safe";
                     (cfg.max_down, 105u64)
-                } else if (self.cur_down < cfg.base_down || self.applied_down < cfg.base_down)
+                } else if (self.cur_down < cfg.base_down
+                    || self.applied_down < cfg.base_down
+                    || self.dl_dirty)
                     && (rtt_clean || dl_load_pct < 55)
                 {
                     zone = "safe";
@@ -940,7 +1048,9 @@ impl AutorateController {
                 } else {
                     (0, 100)
                 };
-                if cap_down > 0 && (self.cur_down < cap_down || self.applied_down < cap_down) {
+                if cap_down > 0
+                    && (self.cur_down < cap_down || self.applied_down < cap_down || self.dl_dirty)
+                {
                     let mut next_down = (((self.cur_down as u64) * step_num) / 100) as u32;
                     if next_down <= self.cur_down {
                         next_down = self.cur_down.saturating_add(1);
@@ -948,35 +1058,7 @@ impl AutorateController {
                     if next_down > cap_down {
                         next_down = cap_down;
                     }
-                    let wr = if cfg.dl_use_plcr {
-                        write_npu_dl_pipe_rate(
-                            act,
-                            next_down,
-                            self.applied_down,
-                            cfg.base_down,
-                            cfg.min_down,
-                            cfg.max_down,
-                            cfg.ecn_ce_mark,
-                            cfg.ecn_cir_pct,
-                        )
-                    } else {
-                        write_npu_qos_rate(
-                            act,
-                            lan_ifs,
-                            next_down,
-                            self.applied_down,
-                            cfg.base_down,
-                            cfg.min_down,
-                            cfg.max_down,
-                            0,
-                        )
-                    };
-                    if wr >= 0 {
-                        self.cur_down = next_down;
-                        if wr > 0 {
-                            self.applied_down = next_down;
-                        }
-                    }
+                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
                 }
             }
         }
@@ -1086,4 +1168,146 @@ pub fn format_state_json(st: &AutorateStateSnapshot) -> String {
     jw.kv_bool("seddr", st.seddr);
     jw.end_obj();
     jw.into_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlakyQueueAct {
+        fail_queue: Option<u8>,
+        writes: Vec<(String, u8, u32)>,
+    }
+
+    impl QosActuator for FlakyQueueAct {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn set_shaper(&mut self, ifname: &str, queue: u8, rate_kbps: u32) -> bool {
+            if self.fail_queue == Some(queue) {
+                return false;
+            }
+            self.writes.push((ifname.to_string(), queue, rate_kbps));
+            true
+        }
+        fn send_sqm_cmd(&mut self, _cmd: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn partial_ul_write_failure_marks_dirty_and_idle_recovery_rewrites() {
+        let cfg = AutorateConfig::build(
+            "pon",
+            "lan1",
+            100_000,
+            200_000,
+            "223.5.5.5",
+            5,
+            12,
+            35,
+            105,
+            0,
+            65,
+            85,
+            25,
+        )
+        .with_q_caps([25, 40, 0, 0, 0, 0, 0, 0])
+        .with_dl_pipe(false, false, 85);
+        let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
+        ctrl.refl_base_rtt_us[0] = 10_000;
+        ctrl.alarm_score = 1;
+
+        let mut act = FlakyQueueAct {
+            fail_queue: Some(1),
+            writes: Vec::new(),
+        };
+        let (zone, _, _) = ctrl.step_loaded(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            4_000_000_000,
+            0,
+            80,
+            80,
+            10,
+            8,
+            0,
+            30_000,
+            true,
+        );
+        assert_eq!(zone, "alarm_ul");
+        assert!(ctrl.ul_dirty);
+        assert_eq!(ctrl.cur_up, 100_000);
+        assert_eq!(ctrl.applied_up, 100_000);
+        // Hardware port Q8 was cut to 85_000 before Q1 failed.
+        assert!(act.writes.contains(&("pon".to_string(), 8, 85_000)));
+
+        // Next tick is idle with Q1 healthy again; dirty flag forces rewrite of base_up + Q0 + Q1.
+        act.fail_queue = None;
+        act.writes.clear();
+        ctrl.idle_recover_step(&cfg, &mut act, &["pon"], &["lan1"]);
+        assert!(!ctrl.ul_dirty);
+        assert_eq!(ctrl.cur_up, 100_000);
+        assert_eq!(ctrl.applied_up, 100_000);
+        assert_eq!(
+            act.writes,
+            vec![
+                ("pon".to_string(), 8, 100_000),
+                ("pon".to_string(), 0, 25_000),
+                ("pon".to_string(), 1, 40_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_ul_write_failure_retries_on_safe_loaded_tick_even_at_base_rate() {
+        let cfg = AutorateConfig::build(
+            "pon",
+            "lan1",
+            100_000,
+            200_000,
+            "223.5.5.5",
+            5,
+            12,
+            35,
+            105,
+            0,
+            65,
+            85,
+            25,
+        )
+        .with_q_caps([25, 40, 0, 0, 0, 0, 0, 0])
+        .with_dl_pipe(false, false, 85);
+        let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
+        ctrl.refl_base_rtt_us[0] = 10_000;
+        ctrl.ul_dirty = true;
+        ctrl.dl_dirty = true;
+
+        let mut act = FlakyQueueAct {
+            fail_queue: None,
+            writes: Vec::new(),
+        };
+        let (zone, _, _) = ctrl.step_loaded(
+            &cfg,
+            &mut act,
+            &["pon"],
+            &["lan1"],
+            2_000_000_000,
+            0,
+            40,
+            40,
+            40,
+            0,
+            0,
+            10_000,
+            true,
+        );
+        assert_eq!(zone, "safe");
+        assert!(!ctrl.ul_dirty);
+        assert!(!ctrl.dl_dirty);
+        assert!(act.writes.contains(&("pon".to_string(), 8, 100_000)));
+        assert!(act.writes.contains(&("lan1".to_string(), 8, 200_000)));
+    }
 }

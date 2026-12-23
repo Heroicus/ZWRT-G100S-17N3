@@ -1058,29 +1058,64 @@ pub fn resolve_strict_mask_uci(wan: Option<&UciSec>, is_smart: bool) -> u8 {
     }
 }
 
-pub fn parse_q_caps_pct_uci(wan: Option<&UciSec>) -> [u32; 8] {
+pub fn parse_q_caps_pct_uci_checked(wan: Option<&UciSec>) -> Result<[u32; 8], String> {
     let mut out = [0u32; 8];
     let Some(w) = wan else {
-        return out;
+        return Ok(out);
     };
-    out[0] = w.get_u32("q0_cap_percent", 25).min(100);
-    let raw = w.get("wan_q_caps_pct", "");
-    if !raw.is_empty() {
-        for (idx, tok) in raw
-            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
-            .filter(|t| !t.is_empty())
-            .take(8)
-            .enumerate()
-        {
-            if let Some(pv) = crate::parse::parse_u32_strict(tok, 0, 100) {
-                out[idx] = pv;
-            }
-        }
+    let q0_def = match w
+        .get_opt("q0_cap_percent")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => crate::parse::parse_u32_strict(raw, 0, 100)
+            .ok_or_else(|| format!("q0_cap_percent '{raw}' (expected 0..=100)"))?,
+        None => 25,
+    };
+    out[0] = q0_def;
+    let raw = w.get("wan_q_caps_pct", "").trim();
+    if raw.is_empty() {
+        return Ok(out);
     }
-    out
+    let mut parsed = [0u32; 8];
+    let mut idx = 0usize;
+    for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if tok.is_empty() {
+            continue;
+        }
+        if idx >= 8 {
+            return Err(format!("wan_q_caps_pct '{raw}' has more than 8 entries"));
+        }
+        let Some(pv) = crate::parse::parse_u32_strict(tok, 0, 100) else {
+            return Err(format!(
+                "wan_q_caps_pct entry '{tok}' (expected integer 0..=100)"
+            ));
+        };
+        parsed[idx] = pv;
+        idx += 1;
+    }
+    if idx == 0 {
+        return Err(format!(
+            "wan_q_caps_pct '{raw}' must contain 1..=8 entries (got 0)"
+        ));
+    }
+    Ok(parsed)
 }
 
-pub fn parse_pon_wrr_weights_uci(s: Option<&str>, sp_mask: u8) -> [u32; 8] {
+pub fn parse_q_caps_pct_uci(wan: Option<&UciSec>) -> [u32; 8] {
+    match parse_q_caps_pct_uci_checked(wan) {
+        Ok(caps) => caps,
+        Err(_) => {
+            let mut out = [0u32; 8];
+            if let Some(w) = wan {
+                out[0] = w.get_u32("q0_cap_percent", 25).min(100);
+            }
+            out
+        }
+    }
+}
+
+fn default_pon_wrr_weights(sp_mask: u8) -> [u32; 8] {
     const DEF_W: [u32; 8] = [64, 64, 64, 32, 16, 16, 8, 4];
     let mut out = [0u32; 8];
     for q in 0..8 {
@@ -1090,17 +1125,34 @@ pub fn parse_pon_wrr_weights_uci(s: Option<&str>, sp_mask: u8) -> [u32; 8] {
             DEF_W[q]
         };
     }
-    if let Some(raw) = s {
-        for (idx, tok) in raw
-            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
-            .filter(|t| !t.is_empty())
-            .take(8)
-            .enumerate()
-        {
-            if let Some(wv) = crate::parse::parse_u32_strict(tok, 0, 127) {
-                out[idx] = wv;
-            }
+    out
+}
+
+pub fn parse_pon_wrr_weights_uci_checked(s: Option<&str>, sp_mask: u8) -> Result<[u32; 8], String> {
+    let Some(raw) = s.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(default_pon_wrr_weights(sp_mask));
+    };
+    let mut out = default_pon_wrr_weights(sp_mask);
+    let mut idx = 0usize;
+    for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if tok.is_empty() {
+            continue;
         }
+        if idx >= 8 {
+            return Err(format!("pon_wrr_weights '{raw}' has more than 8 entries"));
+        }
+        let Some(wv) = crate::parse::parse_u32_strict(tok, 0, 127) else {
+            return Err(format!(
+                "pon_wrr_weights entry '{tok}' (expected integer 0..=127)"
+            ));
+        };
+        out[idx] = wv;
+        idx += 1;
+    }
+    if idx == 0 {
+        return Err(format!(
+            "pon_wrr_weights '{raw}' must contain 1..=8 entries (got 0)"
+        ));
     }
     // FG-SQM6-25: enforce disjoint SP/WRR covering all 8 T-CONT queues
     for q in 0..8 {
@@ -1108,11 +1160,40 @@ pub fn parse_pon_wrr_weights_uci(s: Option<&str>, sp_mask: u8) -> [u32; 8] {
             out[q] = 0;
         } else if out[q] == 0 {
             out[q] = 1;
-        } else if out[q] > 127 {
-            out[q] = 127;
         }
     }
-    out
+    Ok(out)
+}
+
+pub fn parse_pon_wrr_weights_uci(s: Option<&str>, sp_mask: u8) -> [u32; 8] {
+    parse_pon_wrr_weights_uci_checked(s, sp_mask).unwrap_or_else(|_| default_pon_wrr_weights(sp_mask))
+}
+
+pub const MIN_PCQ_RATE_KBPS: u32 = 64;
+pub const MAX_PCQ_RATE_KBPS: u32 = 10_000_000;
+
+pub fn validate_pcq_pair(dir: &str, cir: u32, pir: u32) -> Result<(), String> {
+    if cir != 0 && !(MIN_PCQ_RATE_KBPS..=MAX_PCQ_RATE_KBPS).contains(&cir) {
+        return Err(format!(
+            "pcq_{dir}_cir_kbps ({cir}) must be 0 or {MIN_PCQ_RATE_KBPS}..={MAX_PCQ_RATE_KBPS}"
+        ));
+    }
+    if pir != 0 && !(MIN_PCQ_RATE_KBPS..=MAX_PCQ_RATE_KBPS).contains(&pir) {
+        return Err(format!(
+            "pcq_{dir}_pir_kbps ({pir}) must be 0 or {MIN_PCQ_RATE_KBPS}..={MAX_PCQ_RATE_KBPS}"
+        ));
+    }
+    if cir > 0 && pir == 0 {
+        return Err(format!(
+            "pcq_{dir}_pir_kbps must be > 0 when pcq_{dir}_cir_kbps={cir} > 0"
+        ));
+    }
+    if pir > 0 && cir > pir {
+        return Err(format!(
+            "pcq_{dir}_cir_kbps ({cir}) must be <= pcq_{dir}_pir_kbps ({pir})"
+        ));
+    }
+    Ok(())
 }
 
 /// Encode an 8-queue SP/WRR split across the 4 hardware stage-2 SECSCH groups (0x28340).
@@ -1184,10 +1265,18 @@ pub fn build_apply_kcmd_prefix(
     };
 
     let enabled_clause = if stage_enabled_zero { " enabled=0" } else { "" };
-    let pcq_up_cir = wan.get_u32("pcq_up_cir_kbps", 0);
-    let pcq_up_pir = wan.get_u32("pcq_up_pir_kbps", 0);
-    let pcq_dn_cir = wan.get_u32("pcq_down_cir_kbps", 0);
-    let pcq_dn_pir = wan.get_u32("pcq_down_pir_kbps", 0);
+    let mut pcq_up_cir = wan.get_u32("pcq_up_cir_kbps", 0).min(MAX_PCQ_RATE_KBPS);
+    let pcq_up_pir = wan.get_u32("pcq_up_pir_kbps", 0).min(MAX_PCQ_RATE_KBPS);
+    let mut pcq_dn_cir = wan.get_u32("pcq_down_cir_kbps", 0).min(MAX_PCQ_RATE_KBPS);
+    let pcq_dn_pir = wan.get_u32("pcq_down_pir_kbps", 0).min(MAX_PCQ_RATE_KBPS);
+    if let Err(msg) = validate_pcq_pair("up", pcq_up_cir, pcq_up_pir) {
+        stderr_cb(&format!("sqm-npu-ctl: invalid {msg}, clamping CIR\n"));
+        pcq_up_cir = pcq_up_pir;
+    }
+    if let Err(msg) = validate_pcq_pair("down", pcq_dn_cir, pcq_dn_pir) {
+        stderr_cb(&format!("sqm-npu-ctl: invalid {msg}, clamping CIR\n"));
+        pcq_dn_cir = pcq_dn_pir;
+    }
     let _ = write!(
         kcmd,
         "config wan_dev={}{} sensitivity={} obs_pkts={} \
@@ -1280,6 +1369,30 @@ pub fn build_autorate_args_content_v6(
     ecn_ce_mark: bool,
     ecn_cir_pct: u32,
 ) -> Option<String> {
+    let q_caps = parse_q_caps_pct_uci(Some(wan));
+    build_autorate_args_content_v6_with_caps(
+        wan,
+        params,
+        wan_phys,
+        lan_ports,
+        dl_use_plcr,
+        ecn_ce_mark,
+        ecn_cir_pct,
+        &q_caps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_autorate_args_content_v6_with_caps(
+    wan: &UciSec,
+    params: &ApplyParams,
+    wan_phys: &str,
+    lan_ports: &[String],
+    dl_use_plcr: bool,
+    ecn_ce_mark: bool,
+    ecn_cir_pct: u32,
+    q_caps_pct: &[u32; 8],
+) -> Option<String> {
     if !params.is_smart || !wan.get_bool("autorate", false) || (params.upload == 0 && params.download == 0) {
         return None;
     }
@@ -1336,11 +1449,16 @@ pub fn build_autorate_args_content_v6(
     } else {
         "none"
     };
-    let ar_q0_pct = parse_q_caps_pct_uci(Some(wan))[0];
+    let ar_q0_pct = q_caps_pct[0].min(100);
+    let ar_caps_csv = q_caps_pct
+        .iter()
+        .map(|p| p.min(&100).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let ecn_pct = ecn_cir_pct.clamp(50, 100);
 
     Some(format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         safe_wan_phys,
         safe_lan_csv,
         params.upload,
@@ -1356,7 +1474,8 @@ pub fn build_autorate_args_content_v6(
         ar_q0_pct,
         if dl_use_plcr { 1 } else { 0 },
         if ecn_ce_mark { 1 } else { 0 },
-        ecn_pct
+        ecn_pct,
+        ar_caps_csv
     ))
 }
 
@@ -1461,5 +1580,54 @@ mod pass3_policy_tests {
         let wan_s = doc_smart.find_named(Some("wan"), Some("wan"));
         assert!(is_smart_profile(wan_s));
         assert_eq!(resolve_strict_mask_uci(wan_s, is_smart_profile(wan_s)), 1);
+    }
+
+    #[test]
+    fn legacy_short_caps_and_wrr_and_pcq_floor() {
+        let doc_caps = UciDoc::parse(
+            "config wan 'wan'\n\toption q0_cap_percent '25'\n\toption wan_q_caps_pct '0, 40'\n",
+        );
+        assert_eq!(
+            parse_q_caps_pct_uci_checked(doc_caps.find_named(Some("wan"), Some("wan"))).unwrap(),
+            [0, 40, 0, 0, 0, 0, 0, 0]
+        );
+        let doc_caps_one = UciDoc::parse("config wan 'wan'\n\toption wan_q_caps_pct '35'\n");
+        assert_eq!(
+            parse_q_caps_pct_uci_checked(doc_caps_one.find_named(Some("wan"), Some("wan"))).unwrap(),
+            [35, 0, 0, 0, 0, 0, 0, 0]
+        );
+        for bad in ["1 2 3 4 5 6 7 8 9", "-1, 40", "abc, 40", "101, 40", ",,,"] {
+            let d = UciDoc::parse(&format!("config wan 'wan'\n\toption wan_q_caps_pct '{bad}'\n"));
+            assert!(
+                parse_q_caps_pct_uci_checked(d.find_named(Some("wan"), Some("wan"))).is_err(),
+                "expected error for wan_q_caps_pct='{bad}'"
+            );
+        }
+
+        // Short legacy pon_wrr_weights tail-pads from default_pon_wrr_weights(sp_mask).
+        assert_eq!(
+            parse_pon_wrr_weights_uci_checked(Some("0, 0, 50"), 0x03).unwrap(),
+            [0, 0, 50, 32, 16, 16, 8, 4]
+        );
+        assert_eq!(
+            parse_pon_wrr_weights_uci_checked(Some("10, 20, 0"), 0x03).unwrap(),
+            [0, 0, 1, 32, 16, 16, 8, 4]
+        );
+        for bad in ["1 2 3 4 5 6 7 8 9", "1, -2", "1, abc", "1, 128", ",,,"] {
+            assert!(
+                parse_pon_wrr_weights_uci_checked(Some(bad), 0x03).is_err(),
+                "expected error for pon_wrr_weights='{bad}'"
+            );
+        }
+
+        // PCQ floor matches kernel 64 kbps minimum (0 allowed, 1..=63 rejected).
+        assert!(validate_pcq_pair("up", 0, 0).is_ok());
+        assert!(validate_pcq_pair("up", 64, 64).is_ok());
+        assert!(validate_pcq_pair("up", 0, 64).is_ok());
+        assert!(validate_pcq_pair("up", 10_000_000, 10_000_000).is_ok());
+        assert!(validate_pcq_pair("up", 10, 30).is_err());
+        assert!(validate_pcq_pair("up", 63, 100).is_err());
+        assert!(validate_pcq_pair("down", 0, 63).is_err());
+        assert!(validate_pcq_pair("down", 64, 10_000_001).is_err());
     }
 }

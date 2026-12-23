@@ -891,3 +891,132 @@ fn test_ctc30_hardening_mcast_dirty_tag_oper_autoneg_ddm_floor_and_64b_offer() {
     assert!(d_trunc.summary.contains("CTC(offer=[0x30])"));
     ctc_reset_state();
 }
+
+#[test]
+fn test_ctc_reset_onu_schedules_and_oam_reset_clears() {
+    let mut ctx = make_ctx(0x30);
+    let mut tr = TestOamTransport::new(None);
+    ctx.oam_remote_seen = true;
+    ctx.oam_remote_stable = true;
+    ctx.channel_available = true;
+
+    // 1. Parameterless ResetONU (0xC9/0x0001 width 0x80) raises pending flag & replies Set_OK.
+    let reset_paramless = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ACTION, 0x00, 0x01, 0x80,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &reset_paramless));
+    let dec = decode_epon_oam(&tr.pop_tx()).expect("decode ResetONU resp");
+    assert!(dec.variables.iter().any(|v| v.branch == CTC_BRANCH_EXT_ACTION
+        && v.leaf == CTC_ACTION_RESET_ONU
+        && v.indication == Some(CTC_VAR_IND_OK)));
+    assert!(ctx.oam_reset_onu_pending);
+
+    // 2. OAM discovery restart (rx_flags=0x0008, Local Evaluating) preserves pending ResetONU.
+    let mut local_info = [0u8; 17];
+    local_info[0] = 0x01;
+    local_info[1] = 16;
+    local_info[2] = 0x01;
+    let seq_before = ctx.oam_reset_seq;
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0008, 0x00, &local_info));
+    let _ = tr.pop_tx();
+    assert!(!ctx.channel_available);
+    assert!(ctx.oam_reset_onu_pending);
+    assert_eq!(ctx.oam_reset_seq, seq_before);
+
+    // 3. oam_reset_state() clears pending ResetONU and bumps oam_reset_seq.
+    oam_reset_state(&mut ctx);
+    assert!(!ctx.oam_reset_onu_pending);
+    assert_eq!(ctx.oam_reset_seq, seq_before.wrapping_add(1));
+
+    // 4. Zero-length parameterized ResetONU (0xC9/0x0001 width 0x00) also raises pending flag.
+    let reset_zero = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ACTION, 0x00, 0x01, 0x00,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &reset_zero));
+    let _ = tr.pop_tx();
+    assert!(ctx.oam_reset_onu_pending);
+
+    // 5. IEEE 802.3ah lost_link_timer expiry (5s silence) resets OAM and cancels ResetONU.
+    let seq_before_ll = ctx.oam_reset_seq;
+    ctx.oam_remote_seen = true;
+    ctx.oam_last_rx_ms = 1_000;
+    crate::epon_oam::oam_periodic_with(&mut ctx, &mut tr, 6_000);
+    assert!(!ctx.oam_reset_onu_pending);
+    assert_eq!(ctx.oam_reset_seq, seq_before_ll.wrapping_add(1));
+
+    // 6. Unrelated actions (SleepControl, AutoNegRestart) do not raise ResetONU.
+    let other_actions = [
+        0x11, 0x11, 0x11, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ACTION, 0x00, 0x02, 0x00,
+        IEEE_BRANCH_ACTION, 0x00, 0x0b, 0x80,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &other_actions));
+    let _ = tr.pop_tx();
+    assert!(!ctx.oam_reset_onu_pending);
+
+    // 7. Non-CTC OUI and IEEE-only profile must NEVER trigger ResetONU or reply to Set_Req.
+    let non_ctc_reset = [
+        0x00, 0x0c, 0xe7, CTC_OPCODE_EXT_SET_REQ,
+        CTC_BRANCH_EXT_ACTION, 0x00, 0x01, 0x80,
+        0x00,
+    ];
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &non_ctc_reset));
+    assert!(!ctx.oam_reset_onu_pending);
+    assert!(tr.tx_frames.is_empty(), "non-CTC OUI Set_Req must be ignored");
+
+    ctx.cfg.oam_profile = String::from("ieee");
+    oam_process_frame_with(&mut ctx, &mut tr, &make_olt_frame(0x0050, 0xfe, &reset_paramless));
+    assert!(!ctx.oam_reset_onu_pending);
+    assert!(tr.tx_frames.is_empty(), "IEEE-only profile must ignore CTC Set_Req");
+    ctx.cfg.oam_profile = String::from("ctc");
+
+    // 8. ResetONU must NOT commit pending flag when response TX fails (-EBUSY),
+    //    and must preserve an already-accepted pending ResetONU.
+    struct FailingTx;
+    impl OamTransport for FailingTx {
+        fn send_frame(&mut self, _ctx: &mut PonRuntimeState, _frame: &[u8]) -> Result<(), i32> {
+            Err(-16)
+        }
+        fn set_churning(
+            &mut self,
+            _ctx: &PonRuntimeState,
+            _ch: &zte_pon_epon_churning,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+        fn set_epon_ctrl(
+            &mut self,
+            _ctx: &PonRuntimeState,
+            _ctrl: &zte_pon_epon_ctrl,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+        fn get_epon_info(&mut self, _ctx: &PonRuntimeState) -> Option<zte_pon_epon_info> {
+            None
+        }
+        fn trigger_reregister(&mut self, _ctx: &PonRuntimeState) -> Result<(), i32> {
+            Ok(())
+        }
+        fn fill_random(&mut self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+        fn mono_ms(&self) -> u64 {
+            10_000
+        }
+    }
+    let mut fail_tx = FailingTx;
+    oam_process_frame_with(&mut ctx, &mut fail_tx, &make_olt_frame(0x0050, 0xfe, &reset_paramless));
+    assert!(!ctx.oam_reset_onu_pending);
+    oam_process_frame_with(&mut ctx, &mut fail_tx, &make_olt_frame(0x0050, 0xfe, &reset_zero));
+    assert!(!ctx.oam_reset_onu_pending);
+
+    ctx.oam_reset_onu_pending = true;
+    oam_process_frame_with(&mut ctx, &mut fail_tx, &make_olt_frame(0x0050, 0xfe, &reset_paramless));
+    assert!(ctx.oam_reset_onu_pending, "existing accepted ResetONU must remain set");
+    ctc_reset_state();
+}

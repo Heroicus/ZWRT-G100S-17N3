@@ -1612,10 +1612,10 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
                 && c.download_bps == 125_000));
     }
 
-    // Verify autorate args (16 lines in v6.1) & runtime flags written
+    // Verify autorate args (17 lines in v6.1 + PR #433 q_caps_csv) & runtime flags written
     let ar_args = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args")).unwrap();
     let ar_lines: Vec<&str> = ar_args.lines().collect();
-    assert_eq!(ar_lines.len(), 16);
+    assert_eq!(ar_lines.len(), 17);
     assert_eq!(ar_lines[0], "pon");
     assert_eq!(ar_lines[1], "lan1");
     assert_eq!(ar_lines[2], "50000");
@@ -1624,6 +1624,7 @@ fn test_end_to_end_apply_sync_stop_and_cli_commands() {
     assert_eq!(ar_lines[13], "1"); // dl_use_plcr
     assert_eq!(ar_lines[14], "1"); // ecn_ce_mark
     assert_eq!(ar_lines[15], "85"); // ecn_cir_pct
+    assert_eq!(ar_lines[16], "25,0,0,0,0,0,0,0"); // q_caps_csv
     assert!(tmp.path("/var/run/sqm-npu-mac-guard.enable").exists());
     assert!(tmp.path(SQM_HIST_FLAG_PATH).exists());
 
@@ -2200,7 +2201,8 @@ fn test_queue_split_flag_lifecycle_smart_balanced_failure_and_stop() {
         assert_eq!(last_fl.flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT, 0);
     }
 
-    // 6. Smart mode with corrupted OAF DB (classifier build fails at Step 0) -> rollback clears QUEUE_SPLIT
+    // 6. Smart mode with corrupted OAF DB (classifier build fails at Step 0, mutated=false)
+    //    must reject cleanly WITHOUT tearing down / issuing SET_FLAGS.
     let mut corrupt_db = valid_db.clone();
     *corrupt_db.last_mut().unwrap() ^= 0xff;
     tmp.write(ZTE_OAF_DB_DEFAULT_PATH, &corrupt_db);
@@ -2208,20 +2210,16 @@ fn test_queue_split_flag_lifecycle_smart_balanced_failure_and_stop() {
         let mut st = io.state.lock().unwrap();
         st.qos_ops.clear();
         st.fail_sqm_enable = false;
-        st.qos_status = Some(zte_npu_qos_status::default()); // cold start -> rollback
+        st.qos_status = Some(zte_npu_qos_status::default()); // even if GET_QOS_STATUS says disabled
         st.sqm_snap = Some(zte_npu_sqm_snap_req::default());
     }
     assert_ne!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0);
     {
         let st = io.state.lock().unwrap();
-        let last_fl = st
-            .qos_ops
-            .iter()
-            .rev()
-            .find(|o| o.op == ZTE_NPU_QOS_OP_SET_FLAGS)
-            .expect("Step 0 OAF failure rollback must clear flags");
-        assert_ne!(last_fl.flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT, 0);
-        assert_eq!(last_fl.flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT, 0);
+        assert!(
+            st.qos_ops.iter().all(|o| o.op != ZTE_NPU_QOS_OP_SET_FLAGS),
+            "Step 0 non-mutating OAF failure must not clear flags or tear down state"
+        );
     }
 
     // 7. Stop command explicitly includes QUEUE_SPLIT in flags_mask and clears it to 0
@@ -2353,7 +2351,8 @@ fn test_apply_releases_policy_lock_before_procd_even_when_disabling() {
     fs::remove_file(tmp.path("/etc/config/sqm-npu")).unwrap();
     assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0);
     assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "reload"])), 0);
-    assert_eq!(io.state.lock().unwrap().procd_checks, 4);
+    // PR #433: apply/start/reload/stop all notify procd when SQM_NPU_FROM_INIT != 1.
+    assert_eq!(io.state.lock().unwrap().procd_checks, 5);
 }
 
 #[test]
@@ -2381,7 +2380,8 @@ fn test_failed_fallback_does_not_claim_disabled() {
         let errors = io.take_stderr();
         assert!(errors.contains("fallback shutdown failed"));
         assert!(!errors.contains("placed in disabled state"));
-        assert_eq!(io.state.lock().unwrap().procd_checks, 0);
+        // PR #433: procd reload still fires on failed apply so stale daemon instances exit cleanly.
+        assert_eq!(io.state.lock().unwrap().procd_checks, 1);
     }
 }
 
@@ -2474,7 +2474,8 @@ fn test_warm_reapply_failure_restores_previous_policy_and_skips_supervisor_refre
     // Supervisor autorate args must NOT have been removed/overwritten by failed reapply
     let ar_after = fs::read_to_string(tmp.path("/var/run/sqm-npu-autorate.args")).unwrap();
     assert_eq!(ar_after, ar_before);
-    assert_eq!(io.state.lock().unwrap().procd_checks, 1);
+    // PR #433: procd notify fires even when reapply fails (SQM_NPU_FROM_INIT != 1).
+    assert_eq!(io.state.lock().unwrap().procd_checks, 2);
 
     // Neither a timer tick nor an explicit resync may install rejected MAC B.
     fs::remove_file(tmp.path("/var/run/sqm-npu-mac-pol.state")).unwrap();
@@ -3112,9 +3113,12 @@ fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() 
 
 #[test]
 fn test_sqm_v6_policy_secsch_encoding_and_uci_helpers() {
+    use crate::parse::parse_weights_str;
     use crate::policy::{
-        encode_pon_secsch_op, parse_pon_wrr_weights_uci, parse_q_caps_pct_uci, parse_u8_mask_str,
-        resolve_strict_mask_uci,
+        build_apply_kcmd_prefix, compute_apply_params, encode_pon_secsch_op,
+        parse_pon_wrr_weights_uci, parse_pon_wrr_weights_uci_checked, parse_q_caps_pct_uci,
+        parse_q_caps_pct_uci_checked, parse_u8_mask_str, resolve_strict_mask_uci,
+        validate_pcq_pair,
     };
     use zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6;
 
@@ -3130,8 +3134,69 @@ fn test_sqm_v6_policy_secsch_encoding_and_uci_helpers() {
     let w = d_smart.find_named(Some("wan"), Some("wan"));
     assert_eq!(resolve_strict_mask_uci(w, true), 0x01);
     assert_eq!(resolve_strict_mask_uci(w, false), 0x00);
-    // Out-of-range 150 is ignored, q0 overridden by first token 20
-    assert_eq!(parse_q_caps_pct_uci(w), [20, 40, 0, 0, 0, 0, 80, 0]);
+    // Strict validation rejects the entire invalid wan_q_caps_pct string instead of silently skipping token 150.
+    assert!(parse_q_caps_pct_uci_checked(w).is_err());
+    assert_eq!(parse_q_caps_pct_uci(w), [30, 0, 0, 0, 0, 0, 0, 0]);
+    let d_caps_ok = UciDoc::parse(
+        "config wan 'wan'\n\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '20,40;0 0\t0 0 80 50'\n",
+    );
+    assert_eq!(
+        parse_q_caps_pct_uci_checked(d_caps_ok.find_named(Some("wan"), Some("wan"))).unwrap(),
+        [20, 40, 0, 0, 0, 0, 80, 50]
+    );
+    let d_caps_extra = UciDoc::parse(
+        "config wan 'wan'\n\toption wan_q_caps_pct '20 40 0 0 0 0 80 50 10'\n",
+    );
+    assert!(parse_q_caps_pct_uci_checked(d_caps_extra.find_named(Some("wan"), Some("wan"))).is_err());
+    let d_caps_short = UciDoc::parse("config wan 'wan'\n\toption wan_q_caps_pct '20 40'\n");
+    assert_eq!(
+        parse_q_caps_pct_uci_checked(d_caps_short.find_named(Some("wan"), Some("wan"))).unwrap(),
+        [20, 40, 0, 0, 0, 0, 0, 0]
+    );
+
+    // parse_weights_str accepts comma/semicolon/whitespace and rejects >8 weights or signed tokens.
+    let (w_sep, w_sep_ok) = parse_weights_str(Some("1,2;3 4\t5\n6 7 8"));
+    assert!(w_sep_ok && w_sep == [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(!parse_weights_str(Some("1 2 3 4 5 6 7 8 9")).1);
+    assert!(!parse_weights_str(Some("+1 2 3 4 5 6 7 8")).1);
+
+    // parse_pon_wrr_weights_uci_checked validates separators, count, and range 0..=127.
+    assert_eq!(
+        parse_pon_wrr_weights_uci_checked(Some("99,88;0 120\t10 20 30 40"), 0x03).unwrap(),
+        [0, 0, 1, 120, 10, 20, 30, 40]
+    );
+    assert!(parse_pon_wrr_weights_uci_checked(Some("1 2 3 4 5 6 7 8 9"), 0x03).is_err());
+    assert!(parse_pon_wrr_weights_uci_checked(Some("1 2 3 4 5 6 7 128"), 0x03).is_err());
+    assert_eq!(
+        parse_pon_wrr_weights_uci_checked(Some("1 2 3"), 0x03).unwrap(),
+        [0, 0, 3, 32, 16, 16, 8, 4]
+    );
+
+    // PCQ CIR<=PIR and CIR>0 => PIR>0 validation + build_apply_kcmd_prefix clamping.
+    assert!(validate_pcq_pair("up", 0, 0).is_ok());
+    assert!(validate_pcq_pair("up", 0, 5000).is_ok());
+    assert!(validate_pcq_pair("up", 5000, 5000).is_ok());
+    assert!(validate_pcq_pair("up", 1000, 0).is_err());
+    assert!(validate_pcq_pair("up", 6000, 5000).is_err());
+    let d_bad_pcq = UciDoc::parse(
+        "config wan 'wan'\n\toption pcq_up_cir_kbps '1000'\n\toption pcq_up_pir_kbps '0'\n\
+         \toption pcq_down_cir_kbps '8000'\n\toption pcq_down_pir_kbps '5000'\n",
+    );
+    let w_pcq = d_bad_pcq.find_named(Some("wan"), Some("wan")).unwrap();
+    let mut pcq_err = String::new();
+    let kcmd = build_apply_kcmd_prefix(
+        &d_bad_pcq,
+        w_pcq,
+        &compute_apply_params(w_pcq),
+        "pon",
+        0,
+        &[],
+        false,
+        &mut |s| pcq_err.push_str(s),
+    );
+    assert!(kcmd.contains("pcq_up_cir_kbps=0 pcq_up_pir_kbps=0"), "{kcmd}");
+    assert!(kcmd.contains("pcq_down_cir_kbps=5000 pcq_down_pir_kbps=5000"), "{kcmd}");
+    assert!(!pcq_err.is_empty());
 
     let d_mask = UciDoc::parse("config wan 'wan'\n\toption strict_mask '0x07'\n\toption strict_q0 '0'\n");
     assert_eq!(
@@ -3342,8 +3407,8 @@ fn test_sqm_v6_apply_dl_pipe_order_fallback_secsch_and_stop() {
         .lines()
         .map(String::from)
         .collect();
-    assert_eq!(ar1.len(), 16);
-    assert_eq!(&ar1[13..16], &["1", "1", "80"]);
+    assert_eq!(ar1.len(), 17);
+    assert_eq!(&ar1[13..17], &["1", "1", "80", "25,40,0,0,0,0,80,50"]);
 
     // 2. Fallback: EINVAL on WAN_DL_PIPE_SET & EOPNOTSUPP on SECSCH_SET -> legacy LAN SSCH succeeds
     //    before final GET_QOS_STATUS readback.
@@ -3591,6 +3656,7 @@ fn test_sqm_v6_autorate_q0_cap_and_set_weights_errors() {
     .map(String::from)
     .collect();
     assert_eq!(ar_def[12], "25");
+    assert_eq!(ar_def[16], "25,0,0,0,0,0,0,0");
 
     let d_custom = UciDoc::parse(&format!(
         "{base_uci}\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '42 50 0 0 0 0 80 60'\n"
@@ -3610,6 +3676,7 @@ fn test_sqm_v6_autorate_q0_cap_and_set_weights_errors() {
     .map(String::from)
     .collect();
     assert_eq!(ar_custom[12], "42");
+    assert_eq!(ar_custom[16], "42,50,0,0,0,0,80,60");
 
     let d_bad_tok = UciDoc::parse(&format!(
         "{base_uci}\toption q0_cap_percent '30'\n\toption wan_q_caps_pct '150 50'\n"
@@ -3629,6 +3696,7 @@ fn test_sqm_v6_autorate_q0_cap_and_set_weights_errors() {
     .map(String::from)
     .collect();
     assert_eq!(ar_bad[12], "30");
+    assert_eq!(ar_bad[16], "30,0,0,0,0,0,0,0");
 
     // set-weights must propagate GET_QOS_STATUS, SET_SCHED, UCI load, and UCI save failures.
     let tmp = TempRoot::new("sqm_set_weights_err");

@@ -39,6 +39,7 @@ use crate::limits_cmd::{
 /// `args[1]` is the subcommand (defaulting to `"status"` when omitted).
 pub fn run_sqm_npu_ctl(io: &dyn CtlIo, args: &[String]) -> i32 {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+    let notify_procd = std::env::var("SQM_NPU_FROM_INIT").as_deref() != Ok("1");
 
     match sub {
         "status" => cmd_status_json(io),
@@ -65,9 +66,8 @@ pub fn run_sqm_npu_ctl(io: &dyn CtlIo, args: &[String]) -> i32 {
             sync_mac_policy_runtime(io, None, force)
         }
         "connections" => cmd_connections_json(io),
-        "apply" => cmd_apply_policy(io, true),
-        "start" | "reload" => cmd_apply_policy(io, false),
-        "stop" => cmd_stop_policy(io),
+        "apply" | "start" | "reload" => cmd_apply_policy(io, notify_procd),
+        "stop" => cmd_stop_policy(io, notify_procd),
         "oaf-reload" => cmd_oaf_reload(io),
         "set-weights" => cmd_set_weights(io, args),
         "flow-limit" => cmd_flow_limit(io, args),

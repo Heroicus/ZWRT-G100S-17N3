@@ -101,6 +101,9 @@ pub fn oam_reset_state(ctx: &mut PonRuntimeState) {
     ctx.vlan_rule_count = 0;
     ctx.unicast_vids.clear();
     ctx.mcast_vids.clear();
+    // A ResetONU belongs to the session which is over now.
+    ctx.oam_reset_onu_pending = false;
+    ctx.oam_reset_seq = ctx.oam_reset_seq.wrapping_add(1);
     ctc_reset_state();
 }
 
@@ -202,11 +205,13 @@ pub(crate) fn send_oam_pdu<T: OamTransport>(
     flags: u16,
     code: u8,
     payload: &[u8],
-) {
+) -> bool {
     if let Some(mut frame) = build_oam_frame(&ctx.local_mac, flags, code, payload) {
-        let _ = tx.send_frame(ctx, &frame);
+        let ok = tx.send_frame(ctx, &frame).is_ok();
         secure_zero(&mut frame);
+        return ok;
     }
+    false
 }
 
 fn send_info_pdu<T: OamTransport>(

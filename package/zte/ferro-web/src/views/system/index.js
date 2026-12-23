@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.4 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 4.5 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,

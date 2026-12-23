@@ -326,6 +326,8 @@ const methods = {
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
 
+			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
+
 			uci.set('zte_fttr', 'global', 'enabled', p.enabled ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
 			uci.set('zte_fttr', 'global', 'auto_bridge', p.auto_bridge ? '1' : '0');
@@ -369,7 +371,14 @@ const methods = {
 			const svc_cmd = p.enabled ?
 				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
 				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
-			system(['/bin/sh', '-c', svc_cmd]);
+			/*
+			 * FTTR switched on or off: emit a scoped zte_fttr config.change
+			 * event instead of global /sbin/reload_config so unrelated staged
+			 * wireless/network changes are never accidentally applied.
+			 */
+			const notify_cmd = 'ubus call service event \'{"type":"config.change","data":{"package":"zte_fttr"}}\' >/dev/null 2>&1; ';
+			system(['/bin/sh', '-c', switched ?
+				'(' + notify_cmd + substr(svc_cmd, 1) : svc_cmd]);
 			return { ok: true };
 		}
 	},

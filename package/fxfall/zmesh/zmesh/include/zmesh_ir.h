@@ -99,6 +99,8 @@ struct zmesh_port_ir {
 struct zmesh_radio_ir {
 	uint8_t         ruid[6];
 	uint8_t         bssid[6];
+	uint8_t         mld_addr[6];    /* Non-zero iff AP radio belongs to a Wi-Fi 7 MLD */
+	int8_t          mld_link_id;    /* -1 if non-MLD or unknown; 0..15 valid link ID */
 	bool            bssid_verified; /* FG-ZRM-10: true only when verified unicast AP MAC */
 	uint8_t         band;           /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t         channel;
@@ -166,6 +168,7 @@ struct zmesh_node_ir {
 struct zmesh_client_ir {
 	uint8_t  mac[6];
 	uint8_t  bssid[6];
+	uint8_t  mld_addr[6];     /* Non-zero for Wi-Fi 7 MLD STA */
 	char     ip[46];
 	char     hostname[64];
 	char     conn_type[12];   /* "wifi" or "wired" */

@@ -76,6 +76,7 @@ find_or_alloc_sta_lru(struct zmeshd_roam_engine *eng, const uint8_t sta_mac[6], 
 	e->used = true;
 	memcpy(e->mac, sta_mac, 6U);
 	e->last_norm_dbm = ZMESH_RSSI_INVALID;
+	memset(e->assoc_bands, 0xFF, sizeof(e->assoc_bands));
 	e->assoc_since_ms = now_ms;
 	e->last_seen_ms = now_ms;
 	return e;
@@ -90,6 +91,83 @@ static uint8_t parse_band_idx(const char *band_s)
 	if (strstr(band_s, "2") != NULL)
 		return 0U;
 	return 1U;
+}
+
+static bool sta_has_assoc_bssid(const struct zmesh_sta_track_entry *e,
+				const uint8_t bssid[6])
+{
+	uint8_t i;
+
+	if (!e || !bssid || zmesh_mac_is_zero(bssid))
+		return false;
+	for (i = 0U; i < e->assoc_bssid_cnt && i < ZMESH_STA_MAX_ASSOC_BSSIDS; ++i) {
+		if (memcmp(e->assoc_bssids[i], bssid, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void sta_assoc_bssid_clear(struct zmesh_sta_track_entry *e)
+{
+	memset(e->assoc_bssids, 0, sizeof(e->assoc_bssids));
+	memset(e->assoc_bands, 0xFF, sizeof(e->assoc_bands));
+	e->assoc_bssid_cnt = 0U;
+}
+
+static void sta_assoc_bssid_add(struct zmesh_sta_track_entry *e,
+				const uint8_t bssid[6], uint8_t band_opt)
+{
+	uint8_t i;
+
+	if (!e || !bssid || zmesh_mac_is_zero(bssid))
+		return;
+	for (i = 0U; i < e->assoc_bssid_cnt && i < ZMESH_STA_MAX_ASSOC_BSSIDS; ++i) {
+		if (memcmp(e->assoc_bssids[i], bssid, 6U) == 0) {
+			if (band_opt <= 2U)
+				e->assoc_bands[i] = band_opt;
+			return;
+		}
+	}
+	if (e->assoc_bssid_cnt < ZMESH_STA_MAX_ASSOC_BSSIDS) {
+		memcpy(e->assoc_bssids[e->assoc_bssid_cnt], bssid, 6U);
+		e->assoc_bands[e->assoc_bssid_cnt] = band_opt;
+		e->assoc_bssid_cnt++;
+		return;
+	}
+	memmove(e->assoc_bssids[0], e->assoc_bssids[1],
+		(size_t)(ZMESH_STA_MAX_ASSOC_BSSIDS - 1U) * 6U);
+	memmove(&e->assoc_bands[0], &e->assoc_bands[1],
+		ZMESH_STA_MAX_ASSOC_BSSIDS - 1U);
+	memcpy(e->assoc_bssids[ZMESH_STA_MAX_ASSOC_BSSIDS - 1U], bssid, 6U);
+	e->assoc_bands[ZMESH_STA_MAX_ASSOC_BSSIDS - 1U] = band_opt;
+}
+
+static void sta_assoc_bssid_remove(struct zmesh_sta_track_entry *e,
+				   const uint8_t left_bssid[6])
+{
+	uint8_t i = 0U;
+
+	if (!e)
+		return;
+	if (!left_bssid || zmesh_mac_is_zero(left_bssid)) {
+		sta_assoc_bssid_clear(e);
+		return;
+	}
+	while (i < e->assoc_bssid_cnt && i < ZMESH_STA_MAX_ASSOC_BSSIDS) {
+		if (memcmp(e->assoc_bssids[i], left_bssid, 6U) == 0) {
+			uint8_t rem = (uint8_t)(e->assoc_bssid_cnt - i - 1U);
+			if (rem > 0U) {
+				memmove(e->assoc_bssids[i], e->assoc_bssids[i + 1U],
+					(size_t)rem * 6U);
+				memmove(&e->assoc_bands[i], &e->assoc_bands[i + 1U], rem);
+			}
+			e->assoc_bssid_cnt--;
+			memset(e->assoc_bssids[e->assoc_bssid_cnt], 0, 6U);
+			e->assoc_bands[e->assoc_bssid_cnt] = 0xFFU;
+		} else {
+			i++;
+		}
+	}
 }
 
 int8_t zmeshd_roam_smoothed_dbm(const struct zmesh_sta_track_entry *e)
@@ -138,8 +216,8 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 			uint64_t now_ms)
 {
 	struct zmesh_sta_track_entry *e;
-	bool is_wired, owner_changed, bssid_changed;
-	uint8_t band, active_bands = 0U, b;
+	bool is_wired, owner_changed, bssid_changed, has_band, is_auth_assoc;
+	uint8_t band, band_opt, active_bands = 0U, b;
 	int8_t norm;
 
 	if (!eng || !owner_al || !cli || zmesh_mac_is_zero(cli->mac))
@@ -154,13 +232,20 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 	if (is_wired) {
 		memcpy(e->owner_al, owner_al, 6U);
 		memset(e->bssid, 0, 6U);
+		sta_assoc_bssid_clear(e);
 		e->is_mlo_active = false;
 		e->consecutive_weak_samples = 0U;
 		return e;
 	}
 
+	has_band = (cli->band[0] != '\0');
 	band = parse_band_idx(cli->band);
-	if (band >= 1U)
+	band_opt = has_band ? band : 0xFFU;
+	is_auth_assoc = (cli->source_bit == 0U) ||
+			((cli->source_bit & (ZMESH_CLI_SRC_1905_ASSOC |
+					     ZMESH_CLI_SRC_OEM_WIFI |
+					     ZMESH_CLI_SRC_LOCAL_HAPD)) != 0U);
+	if (has_band && band >= 1U)
 		e->cap_flags |= ZMESH_STA_CAP_DUAL_BAND;
 	if (cli->btm_capable)
 		e->cap_flags |= ZMESH_STA_CAP_BTM;
@@ -180,11 +265,17 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 			return e;
 		}
 	}
-	if (owner_changed || zmesh_mac_is_zero(e->owner_al)) {
+	if (owner_changed || zmesh_mac_is_zero(e->owner_al) ||
+	    e->assoc_since_ms == 0ULL ||
+	    (zmesh_mac_is_zero(e->bssid) && !zmesh_mac_is_zero(cli->bssid))) {
+		bool reset_links = owner_changed || zmesh_mac_is_zero(e->owner_al);
 		memcpy(e->owner_al, owner_al, 6U);
-		memset(e->band_bssid_on_owner, 0, sizeof(e->band_bssid_on_owner));
-		memset(e->band_seen_ms_on_owner, 0, sizeof(e->band_seen_ms_on_owner));
-		e->is_mlo_active = false;
+		if (reset_links) {
+			memset(e->band_bssid_on_owner, 0, sizeof(e->band_bssid_on_owner));
+			memset(e->band_seen_ms_on_owner, 0, sizeof(e->band_seen_ms_on_owner));
+			sta_assoc_bssid_clear(e);
+			e->is_mlo_active = false;
+		}
 		e->assoc_since_ms = now_ms;
 		e->has_rssi = false;
 		e->consecutive_weak_samples = 0U;
@@ -197,8 +288,11 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 		}
 	}
 
+	/* Track authoritative link membership independently of the 4.5s telemetry window */
+	if (is_auth_assoc && !zmesh_mac_is_zero(cli->bssid))
+		sta_assoc_bssid_add(e, cli->bssid, band_opt);
 	/* Track per-band activity on this owner node to detect Wi-Fi 7 MLO (R-RM103) */
-	if (band < 3U && !zmesh_mac_is_zero(cli->bssid)) {
+	if (has_band && band < 3U && !zmesh_mac_is_zero(cli->bssid)) {
 		memcpy(e->band_bssid_on_owner[band], cli->bssid, 6U);
 		e->band_seen_ms_on_owner[band] = now_ms;
 	}
@@ -215,11 +309,14 @@ zmeshd_roam_observe_sta(struct zmeshd_roam_engine *eng,
 			 !zmesh_mac_is_zero(e->bssid) &&
 			 memcmp(e->bssid, cli->bssid, 6U) != 0);
 	if (!zmesh_mac_is_zero(cli->bssid)) {
-		if (!e->is_mlo_active || band >= e->band || zmesh_mac_is_zero(e->bssid)) {
+		bool multi_known = e->is_mlo_active ||
+				   (e->assoc_bssid_cnt >= 2U &&
+				    sta_has_assoc_bssid(e, cli->bssid));
+		if (!multi_known || band >= e->band || zmesh_mac_is_zero(e->bssid)) {
 			memcpy(e->bssid, cli->bssid, 6U);
 			e->band = band;
 		}
-		if (bssid_changed && !e->is_mlo_active) {
+		if (bssid_changed && !multi_known) {
 			e->assoc_since_ms = now_ms;
 			e->has_rssi = false;
 			e->consecutive_weak_samples = 0U;
@@ -312,20 +409,101 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 {
 	struct zmesh_sta_track_entry *e;
 	uint8_t b, active_bands = 0U;
+	uint64_t ref_ms;
+	int best_band = -1;
+	bool cur_left, had_assoc_tracking;
 
 	e = zmeshd_roam_find_sta(eng, sta_mac);
 	if (!e || (owner_al && memcmp(e->owner_al, owner_al, 6U) != 0))
 		return;
+	had_assoc_tracking = (e->assoc_bssid_cnt > 0U);
+	if (had_assoc_tracking)
+		sta_assoc_bssid_remove(e, left_bssid);
+
+	ref_ms = e->last_seen_ms;
+	for (b = 0U; b < 3U; ++b) {
+		if (!zmesh_mac_is_zero(e->band_bssid_on_owner[b]) &&
+		    e->band_seen_ms_on_owner[b] > ref_ms)
+			ref_ms = e->band_seen_ms_on_owner[b];
+	}
+	cur_left = zmesh_mac_is_zero(left_bssid) ||
+		   memcmp(e->bssid, left_bssid, 6U) == 0;
 	for (b = 0U; b < 3U; ++b) {
 		if (zmesh_mac_is_zero(left_bssid) ||
 		    memcmp(e->band_bssid_on_owner[b], left_bssid, 6U) == 0) {
 			memset(e->band_bssid_on_owner[b], 0, 6U);
 			e->band_seen_ms_on_owner[b] = 0ULL;
-		} else if (!zmesh_mac_is_zero(e->band_bssid_on_owner[b])) {
+		} else if (!zmesh_mac_is_zero(e->band_bssid_on_owner[b]) &&
+			   ref_ms >= e->band_seen_ms_on_owner[b] &&
+			   ref_ms - e->band_seen_ms_on_owner[b] <= ZMESH_ROAM_MLO_WINDOW_MS) {
 			active_bands++;
+			best_band = (int)b;
 		}
 	}
 	e->is_mlo_active = (active_bands >= 2U);
+
+	if (had_assoc_tracking) {
+		if (e->assoc_bssid_cnt == 0U) {
+			memset(e->band_bssid_on_owner, 0, sizeof(e->band_bssid_on_owner));
+			memset(e->band_seen_ms_on_owner, 0, sizeof(e->band_seen_ms_on_owner));
+			memset(e->owner_al, 0, 6U);
+			memset(e->bssid, 0, 6U);
+			e->has_rssi = false;
+			e->rssi_q4 = 0;
+			e->last_norm_dbm = ZMESH_RSSI_INVALID;
+			e->consecutive_weak_samples = 0U;
+			e->critical_low_since_ms = 0ULL;
+			e->assoc_since_ms = 0ULL;
+			e->btm_inflight = false;
+			e->btm_was_hard = false;
+			e->btm_sent_ms = 0ULL;
+			memset(e->btm_target_bssid, 0, 6U);
+			e->is_mlo_active = false;
+		} else if (cur_left) {
+			uint8_t i, best_i = 0U;
+			int best_rank = -1;
+			for (i = 0U; i < e->assoc_bssid_cnt && i < ZMESH_STA_MAX_ASSOC_BSSIDS; ++i) {
+				int rk = (e->assoc_bands[i] <= 2U) ? (int)e->assoc_bands[i] + 1 : 0;
+				if (rk > best_rank) {
+					best_rank = rk;
+					best_i = i;
+				}
+			}
+			memcpy(e->bssid, e->assoc_bssids[best_i], 6U);
+			if (e->assoc_bands[best_i] <= 2U)
+				e->band = e->assoc_bands[best_i];
+			e->has_rssi = false;
+			e->rssi_q4 = 0;
+			e->last_norm_dbm = ZMESH_RSSI_INVALID;
+			e->consecutive_weak_samples = 0U;
+			e->critical_low_since_ms = 0ULL;
+		}
+		return;
+	}
+
+	if (active_bands == 0U) {
+		memset(e->owner_al, 0, 6U);
+		memset(e->bssid, 0, 6U);
+		e->has_rssi = false;
+		e->rssi_q4 = 0;
+		e->last_norm_dbm = ZMESH_RSSI_INVALID;
+		e->consecutive_weak_samples = 0U;
+		e->critical_low_since_ms = 0ULL;
+		e->assoc_since_ms = 0ULL;
+		e->btm_inflight = false;
+		e->btm_was_hard = false;
+		e->btm_sent_ms = 0ULL;
+		memset(e->btm_target_bssid, 0, 6U);
+		e->is_mlo_active = false;
+	} else if (cur_left && best_band >= 0) {
+		memcpy(e->bssid, e->band_bssid_on_owner[best_band], 6U);
+		e->band = (uint8_t)best_band;
+		e->has_rssi = false;
+		e->rssi_q4 = 0;
+		e->last_norm_dbm = ZMESH_RSSI_INVALID;
+		e->consecutive_weak_samples = 0U;
+		e->critical_low_since_ms = 0ULL;
+	}
 }
 
 bool zmeshd_roam_is_sta_weak_ready(const struct zmesh_sta_track_entry *e,
@@ -684,6 +862,9 @@ static bool evaluate_one_sta_plan(const struct zmeshd_roam_engine *eng,
 		if (cj->band >= 1U && (e->cap_flags & ZMESH_STA_CAP_DUAL_BAND) == 0U)
 			continue;
 		if (cj->slot == cur->slot) {
+			if (!zmesh_mac_is_zero(cur->mld_addr) &&
+			    memcmp(cj->mld_addr, cur->mld_addr, 6U) == 0)
+				continue;
 			if (!band_steering || e->band != 0U || cj->band < 1U ||
 			    cj->chan_util_pct >= 65U ||
 			    !zmeshd_roam_can_band_steer_up(e, cur->proto_id, now_ms))

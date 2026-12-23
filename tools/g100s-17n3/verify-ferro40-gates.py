@@ -246,6 +246,62 @@ def gate_1_frontend_budget(require_dist: bool) -> tuple[bool, dict[str, Any]]:
     }
 
 
+def mask_easymesh_openapi_role_enum(text: str) -> str:
+    """Mask only the two canonical EasyMesh role enum literals in api/openapi.yaml."""
+    allowed = {
+        "WirelessMeshGetResponse": re.compile(
+            r'^(\s*role:\s*\{type:\s*string,\s*enum:\s*\[\s*"controller"\s*,\s*)"agent"(\s*\]\}\s*)$'
+        ),
+        "WirelessMeshPostRequest": re.compile(
+            r'^(\s*role:\s*\{type:\s*string,\s*enum:\s*\[\s*"controller"\s*,\s*)"agent"(\s*,\s*"auto"\s*\]\}\s*)$'
+        ),
+    }
+    in_components = False
+    in_schemas = False
+    current_schema: str | None = None
+    in_properties = False
+    masked_schemas: set[str] = set()
+    out_lines: list[str] = []
+
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                in_components = stripped == "components:"
+                in_schemas = False
+                current_schema = None
+                in_properties = False
+            elif indent <= 2:
+                in_schemas = in_components and indent == 2 and stripped == "schemas:"
+                current_schema = None
+                in_properties = False
+            elif indent <= 4:
+                current_schema = (
+                    stripped[:-1].strip()
+                    if in_schemas and indent == 4 and stripped.endswith(":")
+                    else None
+                )
+                in_properties = False
+            elif indent <= 6:
+                in_properties = current_schema is not None and indent == 6 and stripped == "properties:"
+            elif (
+                indent == 8
+                and in_properties
+                and current_schema in allowed
+                and current_schema not in masked_schemas
+            ):
+                ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                core = line[: -len(ending)] if ending else line
+                m = allowed[current_schema].match(core)
+                if m:
+                    masked_schemas.add(current_schema)
+                    out_lines.append(f'{m.group(1)}""{m.group(2)}{ending}')
+                    continue
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
 def gate_2_zero_ai_mcp() -> tuple[bool, dict[str, Any]]:
     errors: list[str] = []
     scanned_files = 0
@@ -257,7 +313,11 @@ def gate_2_zero_ai_mcp() -> tuple[bool, dict[str, Any]]:
         scanned_files += 1
         text = path.read_text(encoding="utf-8")
         for pat in FORBIDDEN_AI_DOC_PATTERNS:
-            m = pat.search(text)
+            scan_text = text
+            if pat.pattern == r"\bAgent\b" and path.relative_to(DOCS_FERROOS).as_posix() == "api/openapi.yaml":
+                # Exempt EasyMesh controller/agent role enum literals strictly by schema path and enum set.
+                scan_text = mask_easymesh_openapi_role_enum(text)
+            m = pat.search(scan_text)
             if m:
                 errors.append(f"docs/ferroos banned term {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {m.group(0)}")
 
@@ -565,7 +625,8 @@ def main() -> int:
                     f"assets={details['asset_count']})"
                 )
             elif name == "gate_2_zero_ai_mcp":
-                extra = f" (scanned={details['scanned_files']} files, 0 violations)"
+                violations = len(details.get("errors", []))
+                extra = f" (scanned={details['scanned_files']} files, {violations} violations)"
             elif name == "gate_3_exec_decoupling":
                 extra = (
                     f" (subpackages={len(details['headless_subpackages'])}, "

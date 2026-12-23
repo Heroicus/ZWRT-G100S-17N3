@@ -195,6 +195,105 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  /* Hardware QoS & RED queue telemetry snapshot (0x0d) */
  #define ZTE_NPU_QOS_TELEM_F_HW_READY	(1U << 0)
  #define ZTE_NPU_QOS_TELEM_F_RED_VALID	(1U << 1)
+@@ -437,4 +542,98 @@
+ #define ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY \
+ 	_IOR(ZTE_NPU_CTL_IOC_MAGIC, 0x0d, struct zte_npu_qos_telemetry)
+ 
++/*
++ * Prism v3.0 (ZFP4) binary NPU TUN control, SDT 0x4e 16 KiB port bitmap,
++ * O(log N) dual-stack CN/ACL ranges & RCU direct_ht offload (0x0e).
++ * Legacy 0x0a (struct zte_npu_tun_op_req == 608 B) remains 100% intact.
++ */
++#define ZTE_NPU_TUN_V2_OP_APPLY_FULL	1U
++#define ZTE_NPU_TUN_V2_OP_UPDATE_PORTS	2U
++#define ZTE_NPU_TUN_V2_OP_DIRECT_BATCH	3U
++#define ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH	4U
++#define ZTE_NPU_TUN_V2_OP_GET_STATS	5U
++#define ZTE_NPU_TUN_V2_OP_DISABLE	6U
++
++#define ZTE_NPU_TUN_V2_F_ENABLED	(1U << 0)
++#define ZTE_NPU_TUN_V2_F_ROUTE_FIB	(1U << 1)
++#define ZTE_NPU_TUN_V2_F_PPU_DPORT	(1U << 2)
++#define ZTE_NPU_TUN_V2_F_DL_DIRECT	(1U << 3)
++#define ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST	(1U << 4)
++#define ZTE_NPU_TUN_V2_F_LAN_MAC_ACL	(1U << 5)
++
++#define ZTE_NPU_TUN_V2_S_ACTIVE		(1U << 0)
++#define ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED	(1U << 1)
++#define ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED (1U << 2)
++#define ZTE_NPU_TUN_V2_S_DL_DIRECT_READY (1U << 3)
++#define ZTE_NPU_TUN_V2_S_IS_ZX279132	(1U << 4)
++
++#define ZTE_NPU_TUN_V2_MAX_V4_RANGES	16384U
++#define ZTE_NPU_TUN_V2_MAX_V6_RANGES	16384U
++#define ZTE_NPU_TUN_V2_MAX_MACS		256U
++#define ZTE_NPU_TUN_V2_PORT_WORDS	4096U
++#define ZTE_NPU_TUN_V2_PORT_BYTES	(ZTE_NPU_TUN_V2_PORT_WORDS * 4U)
++#define ZTE_NPU_TUN_V2_DIRECT_BATCH_MAX	256U
++
++struct zte_npu_ip4_range {
++	__u32 start_host;
++	__u32 end_host;
++};
++
++struct zte_npu_ip6_range {
++	__be64 start_hi;
++	__be64 start_lo;
++	__be64 end_hi;
++	__be64 end_lo;
++};
++
++struct zte_npu_direct_ip_item {
++	__u8  family;     /* AF_INET (2) or AF_INET6 (10) */
++	__u8  is_del;     /* 0 = insert/refresh TTL, 1 = delete */
++	__u16 ttl_sec;    /* seconds (0 -> default 600s) */
++	__u8  addr[16];   /* network-byte-order IPv4 (first 4B) or IPv6 (16B) */
++};
++
++struct zte_npu_tun_v2_req {
++	__u32 version;
++	__u32 op;
++	__u32 flags;
++	__u32 route_fwmark;
++	char  tun_name[16];
++	char  lan_name[16];
++	__be32 fakeip4_net;
++	__u8   fakeip4_plen;
++	__u8   fakeip6_plen;
++	__u16  lan_mac_count;
++	__be64 fakeip6_hi;
++	__be64 fakeip6_lo;
++
++	__u32 bypass_v4_count;
++	__u32 bypass_v6_count;
++	__u32 lan_acl_v4_count;
++	__u32 lan_acl_v6_count;
++	__u32 direct_batch_count;
++	__u32 port_bitmap_bytes;
++
++	__u64 bypass_v4_ptr;
++	__u64 bypass_v6_ptr;
++	__u64 lan_acl_v4_ptr;
++	__u64 lan_acl_v6_ptr;
++	__u64 lan_macs_ptr;
++	__u64 port_bitmap_ptr;
++	__u64 direct_batch_ptr;
++
++	__u32 status_flags;
++	__u32 direct_ht_entries;
++	__u64 rx_fakeip_hits;
++	__u64 rx_route_hits;
++	__u64 rx_dport_bypasses;
++	__u64 rx_cn_acl_bypasses;
++	__u64 rx_direct_ht_hits;
++	__u64 tx_dl_direct_pkts;
++	__u64 tx_dl_sqm_punts;
++};
++
++#define ZTE_NPU_CTL_IOC_TUN_CFG_V2 \
++	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0e, struct zte_npu_tun_v2_req)
++
+ #endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */
 --- a/drivers/net/ethernet/zte/zx279133-lan.h
 +++ b/drivers/net/ethernet/zte/zx279133-lan.h
 @@ -70,23 +70,23 @@
@@ -1317,7 +1416,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
 --- a/drivers/net/ethernet/zte/zx279133-ge.c
 +++ b/drivers/net/ethernet/zte/zx279133-ge.c
-@@ -1,6 +1,6 @@
+@@ -1,12 +1,13 @@
  // SPDX-License-Identifier: GPL-2.0-only
  /*
 - * ZTE ZX279133 direct SMAC Gigabit Ethernet port driver (STAR SG350H & peers).
@@ -1325,7 +1424,14 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
   *
   * Exposes physical 1G RJ45 ports (lan1..lan4 on SMAC3..SMAC0) over the shared
   * NPPT IDM/SE/SSCH hardware datapath service.
-@@ -19,8 +19,9 @@
+  */
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
++#include <linux/if_vlan.h>
+ #include <linux/mii.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -19,8 +20,9 @@
  #include "zx279133-lan.h"
  
  #define ZX279133_DIRECT_GE_PORTS	4
@@ -1337,7 +1443,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	struct device *dev;
  	struct net_device *ndev;
  	struct zx279133_lan_service *service;
-@@ -34,24 +35,24 @@
+@@ -34,24 +36,24 @@
  	bool phy_started;
  };
  
@@ -1372,7 +1478,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		netif_carrier_on(ndev);
  		netif_tx_wake_all_queues(ndev);
  		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
-@@ -59,29 +60,62 @@
+@@ -59,29 +61,62 @@
  			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
  	} else {
  		netif_carrier_off(ndev);
@@ -1452,7 +1558,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  {
  	struct phy_device *phydev;
  	int ret;
-@@ -93,7 +127,7 @@
+@@ -93,7 +128,7 @@
  	if (!phydev)
  		return -EPROBE_DEFER;
  
@@ -1461,7 +1567,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				 port->interface);
  	put_device(&phydev->mdio.dev);
  	if (ret)
-@@ -103,29 +137,29 @@
+@@ -103,29 +138,29 @@
  	return 0;
  }
  
@@ -1499,7 +1605,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		phy_start(port->phydev);
  		phy_start_aneg(port->phydev);
  		port->phy_started = true;
-@@ -135,9 +169,9 @@
+@@ -135,9 +170,9 @@
  	return 0;
  }
  
@@ -1512,7 +1618,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	netif_tx_stop_all_queues(ndev);
  	if (port->phydev && port->phy_started) {
-@@ -147,30 +181,30 @@
+@@ -147,30 +182,30 @@
  	netif_carrier_off(ndev);
  
  	if (port->service && port->service->ops &&
@@ -1557,7 +1663,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (port->service && port->service->ops &&
  	    port->service->ops->netdev_tx_timeout)
-@@ -178,10 +212,10 @@
+@@ -178,10 +213,10 @@
  						      txqueue);
  }
  
@@ -1572,7 +1678,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (port->service && port->service->ops &&
  	    port->service->ops->netdev_get_stats64)
-@@ -191,7 +225,7 @@
+@@ -191,7 +226,7 @@
  		dev_get_tstats64(ndev, stats);
  }
  
@@ -1581,7 +1687,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  {
  	if (new_mtu < ETH_MIN_MTU || new_mtu > ZX279133_LAN_USER_MAX_MTU)
  		return -EINVAL;
-@@ -200,27 +234,27 @@
+@@ -200,27 +235,27 @@
  	return 0;
  }
  
@@ -1624,7 +1730,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (!zx279133_lan_service_valid(port->service))
  		return -EOPNOTSUPP;
-@@ -228,80 +262,87 @@
+@@ -228,80 +263,109 @@
  						    type, type_data);
  }
  
@@ -1673,10 +1779,32 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +						   vid, false);
 +}
 +
++static netdev_features_t
++zx279133_ge_features_check(struct sk_buff *skb, struct net_device *dev,
++			   netdev_features_t features)
++{
++	features = vlan_features_check(skb, features);
++	/*
++	 * IDM TX is strictly 1 BD = 1 contiguous linear frame (N-16). Keep
++	 * NETIF_F_SG on dev->features for Linux GSO & br-lan propagation, then
++	 * clear it here so skb_segment() emits single-shot linear segments.
++	 */
++	features &= ~NETIF_F_SG;
++	if (skb_is_gso(skb) &&
++	    (skb->encapsulation ||
++	     !(skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4) ||
++	     (skb_shinfo(skb)->gso_type & ~(SKB_GSO_TCPV4 | SKB_GSO_TCP_ECN |
++					    SKB_GSO_TCP_FIXEDID |
++					    SKB_GSO_DODGY))))
++		features &= ~NETIF_F_HW_CSUM;
++	return features;
++}
++
 +static const struct net_device_ops zx279133_ge_netdev_ops = {
 +	.ndo_open = zx279133_ge_open,
 +	.ndo_stop = zx279133_ge_stop,
 +	.ndo_start_xmit = zx279133_ge_xmit,
++	.ndo_features_check = zx279133_ge_features_check,
 +	.ndo_tx_timeout = zx279133_ge_tx_timeout,
 +	.ndo_get_stats64 = zx279133_ge_get_stats64,
 +	.ndo_change_mtu = zx279133_ge_change_mtu,
@@ -1763,7 +1891,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (port->phydev) {
  		if (port->phy_started) {
-@@ -317,15 +358,15 @@
+@@ -317,15 +381,15 @@
  	}
  }
  
@@ -1784,7 +1912,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	struct net_device *ndev;
  	phy_interface_t iface;
  	u32 reg;
-@@ -384,7 +425,6 @@
+@@ -384,7 +448,6 @@
  	if (!phy_np)
  		return -EINVAL;
  
@@ -1792,7 +1920,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	phy_probe = of_phy_find_device(phy_np);
  	if (!phy_probe) {
  		of_node_put(phy_np);
-@@ -403,8 +443,8 @@
+@@ -403,16 +466,17 @@
  	SET_NETDEV_DEV(ndev, dev);
  	strscpy(ndev->name, name, IFNAMSIZ);
  	eth_hw_addr_random(ndev);
@@ -1803,7 +1931,18 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ndev->watchdog_timeo = HZ;
  	ndev->min_mtu = ETH_MIN_MTU;
  	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
-@@ -440,9 +480,9 @@
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+-	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_RXHASH |
++	ndev->hw_features |= NETIF_F_SG | NETIF_F_HW_TC | NETIF_F_RXHASH |
+ 			     NETIF_F_HW_VLAN_CTAG_FILTER;
+-	ndev->features |= NETIF_F_HW_TC | NETIF_F_RXHASH |
++	ndev->features |= NETIF_F_SG | NETIF_F_HW_TC | NETIF_F_RXHASH |
+ 			  NETIF_F_HW_VLAN_CTAG_FILTER;
++	ndev->vlan_features |= NETIF_F_SG;
+ 	if (!of_machine_is_compatible("zte,zx279132")) {
+ 		ndev->hw_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
+ 		ndev->features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
+@@ -440,9 +504,9 @@
  
  	ctx->ports[port_idx] = port;
  
@@ -1816,7 +1955,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (ret) {
  			of_node_put(port->phy_np);
  			port->phy_np = NULL;
-@@ -450,14 +490,7 @@
+@@ -450,14 +514,7 @@
  		}
  	}
  
@@ -1832,7 +1971,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (ret)
  		return ret;
  
-@@ -465,7 +498,7 @@
+@@ -465,7 +522,7 @@
  	if (ret)
  		return ret;
  
@@ -1841,7 +1980,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (ret)
  		return dev_err_probe(dev, ret, "%s: failed to bind PHY\n", name);
  
-@@ -474,11 +507,11 @@
+@@ -474,11 +531,11 @@
  	return 0;
  }
  
@@ -1855,7 +1994,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	int ret;
  
  	service = dev_get_drvdata(pdev->dev.parent);
-@@ -493,7 +526,7 @@
+@@ -493,7 +550,7 @@
  	for_each_available_child_of_node(pdev->dev.of_node, child) {
  		if (!of_node_name_eq(child, "port"))
  			continue;
@@ -1864,7 +2003,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (ret) {
  			of_node_put(child);
  			return ret;
-@@ -502,30 +535,25 @@
+@@ -502,30 +559,25 @@
  	return 0;
  }
  
@@ -4290,7 +4429,49 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  						   ndev, 6);
  }
  
-@@ -8950,6 +8234,8 @@
+@@ -6770,10 +6054,20 @@
+ 		schedule_work(&pon->eth->rx_mode_work);
+ }
+ 
++static netdev_features_t
++zx279133_pon_features_check(struct sk_buff *skb, struct net_device *dev,
++			    netdev_features_t features)
++{
++	features = vlan_features_check(skb, features);
++	/* IDM TX is strictly 1 BD = 1 linear frame (N-16); strip SG before GSO. */
++	return features & ~NETIF_F_SG;
++}
++
+ static const struct net_device_ops zx279133_pon_netdev_ops = {
+ 	.ndo_open = zx279133_pon_open,
+ 	.ndo_stop = zx279133_pon_stop,
+ 	.ndo_start_xmit = zx279133_pon_xmit,
++	.ndo_features_check = zx279133_pon_features_check,
+ 	.ndo_get_stats64 = zx279133_pon_get_stats64,
+ 	.ndo_setup_tc = zx279133_pon_setup_tc,
+ 	.ndo_vlan_rx_add_vid = zx279133_pon_vlan_rx_add_vid,
+@@ -8933,12 +8227,17 @@
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
+-	/* IDM TX is 1-BD linear only and disables HW TX csum on PON TX. */
+-	ndev->hw_features = NETIF_F_HW_TC | NETIF_F_RXHASH |
++	/*
++	 * IDM TX is 1-BD linear only (N-16) and disables HW TX csum on PON TX.
++	 * Advertise NETIF_F_SG so Linux retains GSO / bridge propagation while
++	 * ndo_features_check strips SG before skb_segment() emits linear frames.
++	 */
++	ndev->hw_features = NETIF_F_SG | NETIF_F_HW_TC | NETIF_F_RXHASH |
+ 			    NETIF_F_HW_VLAN_CTAG_FILTER |
+ 			    (pon->eth->is_zx279132 ? 0 : NETIF_F_RXCSUM);
+ 	ndev->features = ndev->hw_features;
+-	ndev->vlan_features = pon->eth->is_zx279132 ? 0 : NETIF_F_RXCSUM;
++	ndev->vlan_features = NETIF_F_SG |
++			      (pon->eth->is_zx279132 ? 0 : NETIF_F_RXCSUM);
+ 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 	netif_carrier_off(ndev);
+ 
+@@ -8950,6 +8249,8 @@
  	WRITE_ONCE(zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
  	WRITE_ONCE(zx279133_pon_tx_ctrl_hook, zx279133_pon_select_tx_ctrl);
  	WRITE_ONCE(zx279133_pon_flow_gem_hook, zx279133_pon_lookup_flow_gem);
@@ -4299,7 +4480,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	WRITE_ONCE(zx279133_pon_l2br_info_hook, zx279133_pon_resolve_l2br_info);
  	WRITE_ONCE(zx279133_pon_rx_fixup_hook, NULL);
  	WRITE_ONCE(zx279133_pon_rx_omci_hook, zx279133_pon_rx_omci_cb);
-@@ -8964,6 +8250,7 @@
+@@ -8964,6 +8265,7 @@
  		WRITE_ONCE(zx279133_pon_rx_omci_hook, NULL);
  		WRITE_ONCE(zx279133_pon_rx_fixup_hook, NULL);
  		WRITE_ONCE(zx279133_pon_l2br_info_hook, NULL);
@@ -4307,7 +4488,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		WRITE_ONCE(zx279133_pon_flow_gem_hook, NULL);
  		WRITE_ONCE(zx279133_pon_tx_ctrl_hook, NULL);
  		WRITE_ONCE(zx279133_omcc_gem_id, 0x3ff);
-@@ -9013,6 +8300,7 @@
+@@ -9013,6 +8315,7 @@
  		WRITE_ONCE(zx279133_pon_rx_omci_hook, NULL);
  		WRITE_ONCE(zx279133_pon_rx_fixup_hook, NULL);
  		WRITE_ONCE(zx279133_pon_l2br_info_hook, NULL);
@@ -4315,7 +4496,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		WRITE_ONCE(zx279133_pon_flow_gem_hook, NULL);
  		WRITE_ONCE(zx279133_pon_tx_ctrl_hook, NULL);
  		synchronize_net();
-@@ -9073,6 +8361,7 @@
+@@ -9073,6 +8376,7 @@
  	WRITE_ONCE(zx279133_pon_rx_omci_hook, NULL);
  	WRITE_ONCE(zx279133_pon_rx_fixup_hook, NULL);
  	WRITE_ONCE(zx279133_pon_l2br_info_hook, NULL);
@@ -5187,11 +5368,48 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	.get_link = zx279133_companion_lan_get_link,
  	.get_ts_info = ethtool_op_get_ts_info,
  };
-@@ -2437,10 +2578,16 @@
+@@ -2431,16 +2572,53 @@
+ 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+ 
+ 	return zx279133_flow_offload_setup_tc(eth, ndev, type, type_data);
++}
++
++static netdev_features_t
++zx279133_features_check(struct sk_buff *skb, struct net_device *dev,
++			netdev_features_t features)
++{
++	features = vlan_features_check(skb, features);
++	/*
++	 * IDM TX descriptors are strictly 1 BD = 1 contiguous linear frame
++	 * (no hardware SGL / multi-BD chaining; see N-16). Advertise
++	 * NETIF_F_SG on dev->features only so Linux retains NETIF_F_GSO and
++	 * propagates SG/GSO/TSO to stacked uppers (e.g. br-lan), then strip
++	 * NETIF_F_SG here so validate_xmit_skb() / skb_segment() emits
++	 * single-shot linear segments (zero skb_linearize() double-copy in
++	 * ndo_start_xmit) and batches the burst with netdev_xmit_more().
++	 */
++	features &= ~NETIF_F_SG;
++	/*
++	 * IDM hardware TX checksum only handles non-encapsulated IPv4 TCP.
++	 * Stripping NETIF_F_HW_CSUM for other GSO types lets skb_segment()
++	 * fuse copy+checksum in a single pass (skb_copy_and_csum_bits).
++	 */
++	if (skb_is_gso(skb) &&
++	    (skb->encapsulation ||
++	     !(skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4) ||
++	     (skb_shinfo(skb)->gso_type & ~(SKB_GSO_TCPV4 | SKB_GSO_TCP_ECN |
++					    SKB_GSO_TCP_FIXEDID |
++					    SKB_GSO_DODGY))))
++		features &= ~NETIF_F_HW_CSUM;
++	return features;
+ }
+ 
+ static const struct net_device_ops zx279133_companion_lan_ops = {
  	.ndo_open = zx279133_companion_lan_open,
  	.ndo_stop = zx279133_companion_lan_stop,
  	.ndo_start_xmit = zx279133_companion_lan_xmit,
 -	.ndo_set_mac_address = eth_mac_addr,
++	.ndo_features_check = zx279133_features_check,
 +	.ndo_tx_timeout = zx279133_companion_lan_tx_timeout,
 +	.ndo_set_mac_address = zx279133_companion_lan_set_mac_address,
 +	.ndo_set_rx_mode = zx279133_companion_lan_set_rx_mode,
@@ -5206,7 +5424,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  };
  
  static void zx279133_companion_lan_unregister(void *data)
-@@ -2450,6 +2597,9 @@
+@@ -2450,6 +2628,9 @@
  
  	if (!ndev)
  		return;
@@ -5216,7 +5434,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	RCU_INIT_POINTER(eth->companion_lan_ndev, NULL);
  	synchronize_net();
  	unregister_netdev(ndev);
-@@ -2487,9 +2637,11 @@
+@@ -2487,21 +2668,23 @@
  	SET_NETDEV_DEV(ndev, eth->dev);
  	ndev->netdev_ops = &zx279133_companion_lan_ops;
  	ndev->ethtool_ops = &zx279133_companion_lan_ethtool_ops;
@@ -5229,16 +5447,30 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
  						    struct pcpu_sw_netstats);
  	if (!ndev->tstats)
-@@ -2497,7 +2649,7 @@
+ 		return -ENOMEM;
  	eth_hw_addr_set(ndev, eth->ndev->dev_addr);
  	ndev->hw_features |= eth->ndev->hw_features &
- 			     (NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
+-			     (NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
 -			      NETIF_F_RXHASH);
++			     (NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
 +			      NETIF_F_RXHASH | NETIF_F_HW_VLAN_CTAG_FILTER);
  	ndev->hw_features |= NETIF_F_HW_TC;
  	ndev->features |= ndev->hw_features;
  	ndev->vlan_features |= eth->ndev->vlan_features &
-@@ -2915,12 +3067,12 @@
+-			       (NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
++			       (NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_RXCSUM);
+ 	netif_carrier_off(ndev);
+ 
+ 	ret = register_netdev(ndev);
+@@ -2519,6 +2702,7 @@
+ 	.ndo_open		= zx279133_open,
+ 	.ndo_stop		= zx279133_stop,
+ 	.ndo_start_xmit		= zx279133_start_xmit,
++	.ndo_features_check	= zx279133_features_check,
+ 	.ndo_tx_timeout		= zx279133_tx_timeout,
+ 	.ndo_set_mac_address	= zx279133_set_mac_address,
+ 	.ndo_set_rx_mode	= zx279133_set_rx_mode,
+@@ -2915,12 +3099,12 @@
  	return zx279133_vlan_config_sync(zx279133_lan_service_to_eth(service), vids);
  }
  
@@ -5253,7 +5485,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				      u8 port_idx, u8 mac_idx, u8 hw_port,
  				      struct net_device *ndev)
  {
-@@ -2942,7 +3094,7 @@
+@@ -2942,7 +3126,7 @@
  	return 0;
  }
  
@@ -5262,7 +5494,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					u8 port_idx)
  {
  	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
-@@ -2974,7 +3126,7 @@
+@@ -2974,7 +3158,7 @@
  	synchronize_net();
  }
  
@@ -5271,7 +5503,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				  u8 port_idx)
  {
  	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
-@@ -3056,7 +3208,7 @@
+@@ -3056,7 +3240,7 @@
  	return ret;
  }
  
@@ -5280,7 +5512,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				   u8 port_idx)
  {
  	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
-@@ -3070,7 +3222,7 @@
+@@ -3070,7 +3254,7 @@
  	mutex_unlock(&eth->datapath_lock);
  }
  
@@ -5289,7 +5521,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				      u8 mac_idx, int speed, int duplex)
  {
  	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
-@@ -3091,7 +3243,7 @@
+@@ -3091,7 +3275,7 @@
  	zx279133_wan_port_schedule_sync(eth);
  }
  
@@ -5298,7 +5530,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					u8 mac_idx)
  {
  	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
-@@ -3109,7 +3261,7 @@
+@@ -3109,7 +3293,7 @@
  	zx279133_wan_port_schedule_sync(eth);
  }
  
@@ -5307,7 +5539,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					  struct sk_buff *skb,
  					  struct net_device *ndev, u8 hw_port)
  {
-@@ -3123,21 +3275,21 @@
+@@ -3123,21 +3307,21 @@
  	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
  }
  
@@ -5332,7 +5564,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
  {
  	int ret;
-@@ -3230,14 +3382,14 @@
+@@ -3230,14 +3414,14 @@
  	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
  	.port_wan_set = zx279133_lan_port_wan_set,
  	.vlan_sync = zx279133_lan_vlan_sync,

@@ -70,8 +70,8 @@ extern "C" {
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
 #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
-#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xA2U
 #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
+#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
 
 /* Sentinel for invalid / unavailable RSSI or RCPI (FG-ZRM-13, M3-R1) */
 #define ZMESH_RSSI_INVALID              ((int8_t)-127)
@@ -287,6 +287,18 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * TLV stream (no CMDU header, EOM included) for an M2 CMDU carrying one
+ * WSC TLV per entry of intents[0..n), all with RF Bands rf_bands: the
+ * agent learns intents[i] as SSID index i of that band. Long streams go
+ * out through a fragmenting sender; each WSC TLV is at most 768 bytes.
+ * manufacturer: WSC Manufacturer of every M2, NULL or "" for "ZWRT".
+ */
+zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
+				    const uint8_t ruid[6],
+				    const struct zmesh_intent_ir *intents, size_t n,
+				    uint8_t rf_bands, const char *manufacturer,
+				    uint8_t *buf, size_t cap, size_t *out_len);
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out);
@@ -356,7 +368,7 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 						 size_t local_client_count,
 						 const struct zmesh_ext_caps_msg *opt_ext);
 
-/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xA2 Telemetry */
+/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xC8 Telemetry */
 int8_t      zmesh_rcpi_to_dbm(uint8_t rcpi);
 int8_t      zmesh_sanitize_rssi_dbm(int raw_dbm, int offset_db);
 bool        zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,

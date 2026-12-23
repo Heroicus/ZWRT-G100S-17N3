@@ -200,6 +200,7 @@ struct fttr_onu {
 	bool online;
 	bool whitelisted;
 	bool blocked;
+	bool enable_sn;		/* let in again, not heard since: repeat the message */
 	uint8_t onu_id;
 	enum fttr_onu_state state;
 	uint8_t raw_sn[8];

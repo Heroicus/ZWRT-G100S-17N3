@@ -16,9 +16,9 @@ TOOLS = ROOT / "tools/g100s-17n3"
 THERMAL = runpy.run_path(str(ROOT / "tests/dataplane/test_thermal.py"))
 fwtool = runpy.run_path(str(ROOT / "tests/ota/test_ota_manifest.py"))["make_fwtool_image"]
 PROFILES = (
-    ("FerroOS-G100-17N3-4.4", "zte_g100s-17n3", "2.0", "g100s-migrate-464m.sh"),
-    ("FerroOS-G100-17N3-4.4", "zte_g100s-17n3", "2.0", "g100p-migrate-256m.sh"),
-    ("FerroOS-G100-17N6-4.4", "zte_g100p-17n6", "2.0", "g100p-17n6-migrate.sh"),
+    ("FerroOS-G100-17N3-4.5", "zte_g100s-17n3", "2.0", "g100s-migrate-464m.sh"),
+    ("FerroOS-G100-17N3-4.5", "zte_g100s-17n3", "2.0", "g100p-migrate-256m.sh"),
+    ("FerroOS-G100-17N6-4.5", "zte_g100p-17n6", "2.0", "g100p-17n6-migrate.sh"),
 )
 
 

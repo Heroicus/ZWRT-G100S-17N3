@@ -11,9 +11,9 @@ cleanly onto the FerroOS G100S/P MT7993 MLO + TCF/PS + FTTR UNI56 kernel stack:
 
 Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
 ---
---- a/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.891079778 +0800
-+++ b/drivers/net/ethernet/zte/zx279133.h	2026-12-20 23:57:15.916079849 +0800
-@@ -1638,7 +1638,12 @@
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1713,7 +1713,12 @@
  	struct delayed_work wifi_sta_work;
  #ifdef CONFIG_DEBUG_FS
  	struct dentry *wifi_debugfs;
@@ -26,8 +26,8 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  #endif
  	int irqs[ZX279133_NUM_IRQS];
  };
---- a/drivers/net/ethernet/zte/zx279133-wifi.h	2026-12-20 23:57:15.894079786 +0800
-+++ b/drivers/net/ethernet/zte/zx279133-wifi.h	2026-12-20 23:57:15.916079849 +0800
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
 @@ -244,6 +244,23 @@
  int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *eth, u8 baid,
  					 u16 wcid, u8 vport, u8 tid,
@@ -80,8 +80,8 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable);
  void zx279133_tm_woe_red_stats(struct zx279133_eth *eth, u32 woe_id,
  			       u32 *enq, u32 *prob, u32 *pass, u32 *tail);
---- a/drivers/net/ethernet/zte/zx279133-wifi.c	2026-12-20 23:57:15.896079792 +0800
-+++ b/drivers/net/ethernet/zte/zx279133-wifi.c	2026-12-20 23:57:15.917079852 +0800
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -4176,7 +4176,7 @@
  	struct zx279133_eth *eth;
  	unsigned long flags;
@@ -196,9 +196,9 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  	if (of_machine_is_compatible("zte,g100s-17n3"))
  		eth->tcf_debugfs = debugfs_create_file(
  			"zx279133_tcf", 0400, NULL, eth, &zx279133_tcf_debugfs_fops);
---- a/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.897079795 +0800
-+++ b/drivers/net/ethernet/zte/zx279133-np.c	2026-12-20 23:57:15.918079855 +0800
-@@ -7692,18 +7692,18 @@
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -7772,18 +7772,18 @@
  
  static inline u32 zx279133_reorder_win_code(u16 win_size)
  {
@@ -208,9 +208,10 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
 +	case 8U:
  		return 0U;
 -	case 16:
-+	case 16U:
- 		return 1U;
+-		return 1U;
 -	case 32:
++	case 16U:
++		return 1U;
 +	case 32U:
  		return 2U;
 -	case 64:
@@ -224,10 +225,12 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
  		return 5U;
  	default:
  		return 3U;
-@@ -7931,6 +7931,80 @@
+@@ -8009,7 +8009,81 @@
+ 	zx279133_reorder_gate_exit(eth, saved_gate);
+ 	spin_unlock_bh(&eth->wifi_reorder_lock);
  	return ret;
- }
- 
++}
++
 +#ifdef CONFIG_DEBUG_FS
 +static int __zx279133_np_reorder_ind_read_atomic(struct zx279133_eth *eth,
 +						 u8 table_sel, u16 idx,
@@ -299,15 +302,14 @@ Signed-off-by: FerroOS Maintainers <maintainers@ferroos.org>
 +	}
 +	zx279133_reorder_gate_exit(eth, saved_gate);
 +	spin_unlock_bh(&eth->wifi_reorder_lock);
-+}
+ }
 +#endif
-+
+ 
  int zx279133_np_reorder_ba_cmd_locked(struct zx279133_eth *eth, u8 baid,
  				      u8 cmd, u16 win_size, u16 ssn,
- 				      u8 max_amsdu)
---- a/drivers/net/ethernet/zte/zx279133-idm.c	2026-12-20 23:57:15.899079801 +0800
-+++ b/drivers/net/ethernet/zte/zx279133-idm.c	2026-12-20 23:57:15.918079855 +0800
-@@ -1811,6 +1811,23 @@
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1965,6 +1965,23 @@
  							   trap_type);
  					} else {
  						atomic64_inc(&eth->wifi_trap63_rx_packets);

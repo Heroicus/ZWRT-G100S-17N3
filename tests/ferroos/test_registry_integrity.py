@@ -11,8 +11,10 @@ Covers:
 
 from pathlib import Path
 import hashlib
+import importlib.util
 import re
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -117,6 +119,71 @@ def load_manifest_luci_packages():
                 pkgs.add(name)
         return pkgs, True
     return set(CANONICAL_64_LUCI_PACKAGES), False
+
+
+def mask_easymesh_openapi_role_enum(text: str) -> str:
+    """Mask only the two canonical EasyMesh role enum literals in api/openapi.yaml."""
+    allowed = {
+        "WirelessMeshGetResponse": re.compile(
+            r'^(\s*role:\s*\{type:\s*string,\s*enum:\s*\[\s*"controller"\s*,\s*)"agent"(\s*\]\}\s*)$'
+        ),
+        "WirelessMeshPostRequest": re.compile(
+            r'^(\s*role:\s*\{type:\s*string,\s*enum:\s*\[\s*"controller"\s*,\s*)"agent"(\s*,\s*"auto"\s*\]\}\s*)$'
+        ),
+    }
+    in_components = False
+    in_schemas = False
+    current_schema = None
+    in_properties = False
+    masked_schemas = set()
+    out_lines = []
+
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                in_components = stripped == "components:"
+                in_schemas = False
+                current_schema = None
+                in_properties = False
+            elif indent <= 2:
+                in_schemas = in_components and indent == 2 and stripped == "schemas:"
+                current_schema = None
+                in_properties = False
+            elif indent <= 4:
+                current_schema = (
+                    stripped[:-1].strip()
+                    if in_schemas and indent == 4 and stripped.endswith(":")
+                    else None
+                )
+                in_properties = False
+            elif indent <= 6:
+                in_properties = current_schema is not None and indent == 6 and stripped == "properties:"
+            elif (
+                indent == 8
+                and in_properties
+                and current_schema in allowed
+                and current_schema not in masked_schemas
+            ):
+                ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                core = line[: -len(ending)] if ending else line
+                m = allowed[current_schema].match(core)
+                if m:
+                    masked_schemas.add(current_schema)
+                    out_lines.append(f'{m.group(1)}""{m.group(2)}{ending}')
+                    continue
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
+def load_ferro40_gates_module():
+    gate_path = REPO_ROOT / "tools" / "g100s-17n3" / "verify-ferro40-gates.py"
+    spec = importlib.util.spec_from_file_location("verify_ferro40_gates", gate_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class FerroRegistryIntegrityTest(unittest.TestCase):
@@ -706,11 +773,50 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
                 continue
             text = path.read_text(encoding="utf-8")
             for pat in banned_patterns:
-                hit = pat.search(text)
+                scan_text = text
+                if pat.pattern == r"\bAgent\b" and path.relative_to(FERRO_DOCS).as_posix() == "api/openapi.yaml":
+                    # Exempt EasyMesh controller/agent role enum literals strictly by schema path and enum set.
+                    scan_text = mask_easymesh_openapi_role_enum(text)
+                hit = pat.search(scan_text)
                 self.assertIsNone(
                     hit,
                     f"forbidden term matched {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {hit.group(0) if hit else ''}",
                 )
+
+    def test_12b_easymesh_agent_exemption_rejects_non_mesh_schemas(self):
+        openapi_path = (FERRO_DOCS / "api" / "openapi.yaml").resolve()
+        orig_lines = openapi_path.read_text(encoding="utf-8").splitlines()
+        insert_idx = next(
+            i for i, ln in enumerate(orig_lines) if ln.strip() == "WirelessRoamingPostRequest:"
+        )
+        # Advance to the properties block inside WirelessRoamingPostRequest
+        while orig_lines[insert_idx].strip() != "properties:":
+            insert_idx += 1
+        bad_cases = [
+            '        role: {type: string, enum: ["user", "agent"]}',
+            '        role: {type: string, enum: ["controller", "agent"]}',
+            '        description: agent',
+        ]
+        agent_re = re.compile(r"\bAgent\b", re.IGNORECASE)
+        gates = load_ferro40_gates_module()
+        orig_read_text = Path.read_text
+
+        for bad_line in bad_cases:
+            mutated = "\n".join(orig_lines[: insert_idx + 1] + [bad_line] + orig_lines[insert_idx + 1 :]) + "\n"
+            self.assertIsNotNone(
+                agent_re.search(mask_easymesh_openapi_role_enum(mutated)),
+                f"registry masker must reject non-Mesh line: {bad_line}",
+            )
+
+            def fake_read_text(self, *args, _mut=mutated, **kwargs):
+                if self.resolve() == openapi_path:
+                    return _mut
+                return orig_read_text(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", fake_read_text):
+                ok, details = gates.gate_2_zero_ai_mcp()
+            self.assertFalse(ok, f"gate_2_zero_ai_mcp must reject non-Mesh line: {bad_line}")
+            self.assertTrue(details["errors"], f"expected violation details for: {bad_line}")
 
     def test_13_p002_headless_makefile_decoupling_and_ferro_api_wiring(self):
         dec = load_yaml("exec-decoupling.yaml")

@@ -571,6 +571,7 @@ pub fn handle_security_ipsec_gw_post(
 
     if let Some(ref action) = action_opt {
         if matches!(action.as_str(), "up" | "down" | "restart" | "update_rules") {
+            let mut msg_override: Option<String> = None;
             let applied_live = if sysroot.is_none() {
                 if action == "update_rules" {
                     if !update_path.exists() {
@@ -581,8 +582,28 @@ pub fn handle_security_ipsec_gw_post(
                             request_id,
                         );
                     }
-                    if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-update", &[]) {
-                        return HttpResponse::error_json(500, "RULE_UPDATE_ERROR", &e, request_id);
+                    // Strict lock order: IPSEC_GW_LOCK -> PROXY_CTL_LOCK.
+                    let res = crate::app_store::with_proxy_ctl_lock(|| {
+                        if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-update", &[]) {
+                            return Err(HttpResponse::error_json(
+                                500,
+                                "RULE_UPDATE_ERROR",
+                                &e,
+                                request_id,
+                            ));
+                        }
+                        if let Err(e) = crate::app_store::refresh_proxy_npu_cn_ranges_locked() {
+                            return Err(HttpResponse::error_json(
+                                500,
+                                "NPU_REFRESH_ERROR",
+                                &e,
+                                request_id,
+                            ));
+                        }
+                        Ok(())
+                    });
+                    if let Err(resp) = res {
+                        return resp;
                     }
                 } else {
                     if !ctl_path.exists() {
@@ -593,39 +614,87 @@ pub fn handle_security_ipsec_gw_post(
                             request_id,
                         );
                     }
-                    match action.as_str() {
+                    // Strict lock order: IPSEC_GW_LOCK -> PROXY_CTL_LOCK.
+                    let res = crate::app_store::with_proxy_ctl_lock(|| match action.as_str() {
                         "up" => {
+                            if let Err(e) = crate::app_store::disarm_active_proxy_npu_locked() {
+                                return Err(HttpResponse::error_json(
+                                    500,
+                                    "NPU_DISARM_ERROR",
+                                    &format!("无法撤销现有 NPU TUN 卸载，已阻止启动 IPsec 网关：{e}"),
+                                    request_id,
+                                ));
+                            }
                             if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["up"]) {
-                                return HttpResponse::error_json(
+                                let reconcile_note =
+                                    crate::app_store::reconcile_proxy_npu_offload_locked()
+                                        .err()
+                                        .map(|re| format!("（代理 NPU 卸载恢复失败：{re}）"))
+                                        .unwrap_or_default();
+                                return Err(HttpResponse::error_json(
                                     500,
                                     "SERVICE_CONTROL_ERROR",
-                                    &e,
+                                    &format!("{e}{reconcile_note}"),
                                     request_id,
-                                );
+                                ));
                             }
+                            crate::app_store::apply_sec_tuning(None, false);
+                            Ok(None)
                         }
                         "down" => {
                             if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["down"]) {
-                                return HttpResponse::error_json(
+                                return Err(HttpResponse::error_json(
                                     500,
                                     "SERVICE_CONTROL_ERROR",
                                     &e,
                                     request_id,
-                                );
+                                ));
                             }
+                            if let Err(e) = crate::app_store::reconcile_proxy_npu_offload_locked() {
+                                return Ok(Some(format!(
+                                    "硬件加速 IPsec 分流网关已关闭（代理 NPU 卸载恢复失败，保持软件转发：{e}）"
+                                )));
+                            }
+                            Ok(None)
                         }
                         "restart" => {
-                            let _ = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["down"]);
-                            if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["up"]) {
-                                return HttpResponse::error_json(
+                            if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["down"]) {
+                                return Err(HttpResponse::error_json(
                                     500,
                                     "SERVICE_CONTROL_ERROR",
                                     &e,
                                     request_id,
-                                );
+                                ));
                             }
+                            if let Err(e) = crate::app_store::disarm_active_proxy_npu_locked() {
+                                return Err(HttpResponse::error_json(
+                                    500,
+                                    "NPU_DISARM_ERROR",
+                                    &format!("无法撤销现有 NPU TUN 卸载，已中止 IPsec 网关重启：{e}"),
+                                    request_id,
+                                ));
+                            }
+                            if let Err(e) = run_clean_status("/usr/sbin/ipsec-gw-ctl", &["up"]) {
+                                let reconcile_note =
+                                    crate::app_store::reconcile_proxy_npu_offload_locked()
+                                        .err()
+                                        .map(|re| format!("（代理 NPU 卸载恢复失败：{re}）"))
+                                        .unwrap_or_default();
+                                return Err(HttpResponse::error_json(
+                                    500,
+                                    "SERVICE_CONTROL_ERROR",
+                                    &format!("{e}{reconcile_note}"),
+                                    request_id,
+                                ));
+                            }
+                            crate::app_store::apply_sec_tuning(None, false);
+                            Ok(None)
                         }
-                        _ => {}
+                        _ => Ok(None),
+                    });
+                    match res {
+                        Ok(note) => msg_override = note,
+                        Err(resp) => return resp,
                     }
                 }
                 true
@@ -647,12 +716,13 @@ pub fn handle_security_ipsec_gw_post(
                 false
             };
 
-            let msg = match action.as_str() {
+            let default_msg = match action.as_str() {
                 "up" => "硬件加速 IPsec 分流网关已开启",
                 "down" => "硬件加速 IPsec 分流网关已关闭",
                 "restart" => "IPsec 隧道已重连",
                 _ => "GeoIP 与国内域名分流规则已更新",
             };
+            let msg = msg_override.as_deref().unwrap_or(default_msg);
             return HttpResponse::json(
                 200,
                 collect_ipsec_gw_json(sysroot, board, Some(action), Some(applied_live), Some(msg)),

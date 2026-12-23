@@ -52,7 +52,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  #include <linux/limits.h>
  #include <linux/mdio.h>
  #include <linux/miscdevice.h>
-@@ -155,6 +157,15 @@ module_param(fttr_ctrl_en, bool, 0444);
+@@ -155,6 +157,15 @@
  MODULE_PARM_DESC(fttr_ctrl_en,
  		 "Allow opt-in FTTR laser enable and UX3326S reset via fttr_ctrl (default false; tx_disable=1 always allowed)");
  
@@ -68,10 +68,12 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  #define ZX201_IOC_READ	0x35
  #define ZX201_IOC_WRITE	0x36
  /*
-@@ -1801,10 +1812,380 @@ static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
+@@ -1799,12 +1810,382 @@
+ 	mutex_unlock(&phydev->lock);
+ 	put_device(&phydev->mdio.dev);
  	return ret;
- }
- 
++}
++
 +struct zx201_bus {
 +	struct spi_device *spi;
 +	struct regmap *regmap;
@@ -438,9 +440,9 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
 +	cancel_delayed_work_sync(&bus->sfp_poll_work);
 +	schedule_delayed_work(&bus->sfp_poll_work, 0);
 +	return count;
-+}
+ }
 +static DEVICE_ATTR_RW(sfp_combo);
-+
+ 
  static ssize_t ethernet_links_show(struct device *dev,
  				   struct device_attribute *attr, char *buf)
  {
@@ -449,7 +451,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	unsigned int cpu_pll, cpu_rx, rj45_pll, pcs_ctrl2 = 0, speed = 0;
  	bool full_duplex = false, is_2500x;
  	u32 rj45_lock_mask;
-@@ -1836,6 +2217,18 @@ static ssize_t ethernet_links_show(struct device *dev,
+@@ -1836,6 +2217,18 @@
  		"innerport_status=%#x innerport_xmac0_link=%u rj45_xmac3_link=%u\n",
  		cpu_pll, !!(cpu_pll & BIT(0)), !!(cpu_pll & BIT(1)));
  
@@ -468,7 +470,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
  	if (ret < 0)
  		return len + sysfs_emit_at(buf, len, "rj45_phy_error=%d\n", ret);
-@@ -1877,6 +2270,7 @@ static DEVICE_ATTR_RO(ethernet_counters);
+@@ -1877,6 +2270,7 @@
  static struct attribute *zx201_status_attrs[] = {
  	&dev_attr_ethernet_links.attr,
  	&dev_attr_ethernet_counters.attr,
@@ -476,10 +478,12 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	&dev_attr_miniolt_power.attr,
  	&dev_attr_miniolt_serdes.attr,
  	&dev_attr_miniolt_gpon.attr,
-@@ -1892,22 +2286,6 @@ static const struct attribute_group zx201_status_group = {
- 	.attrs = zx201_status_attrs,
- };
+@@ -1890,22 +2284,6 @@
  
+ static const struct attribute_group zx201_status_group = {
+ 	.attrs = zx201_status_attrs,
+-};
+-
 -struct zx201_bus {
 -	struct spi_device *spi;
 -	struct regmap *regmap;
@@ -494,12 +498,10 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
 -	atomic_t rj45_link_dropped;
 -	u32 frame_gap_us;
 -	bool split_write;
--};
--
+ };
+ 
  /* The address and read data phases require separate chip-select cycles. */
- static int zx201_reg_read(void *context, unsigned int reg, unsigned int *value)
- {
-@@ -2139,7 +2517,7 @@ static void zx201_rj45_sync_work_fn(struct work_struct *work)
+@@ -2139,7 +2517,7 @@
  	int speed, duplex, target_speed, target_duplex, ret;
  	bool link, sgmii_an, changed, dropped;
  
@@ -508,7 +510,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  		return;
  
  	phydev = of_phy_find_device(bus->rj45_phy_np);
-@@ -2184,6 +2562,10 @@ static void zx201_rj45_sync_work_fn(struct work_struct *work)
+@@ -2184,6 +2562,10 @@
  	}
  
  	mutex_lock(&bus->rj45_lock);
@@ -519,7 +521,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	changed = (target_iface != bus->rj45_cur_iface ||
  		   target_speed != bus->rj45_cur_speed ||
  		   target_duplex != bus->rj45_cur_duplex ||
-@@ -2273,11 +2655,33 @@ static void zx201_cleanup_rj45_notifier(void *context)
+@@ -2273,11 +2655,33 @@
  	bus->rj45_phy_np = NULL;
  }
  
@@ -553,7 +555,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	unsigned int id;
  	bool dt_miniolt, en_serdes, en_compat;
  	int ret;
-@@ -2288,6 +2692,7 @@ static int zx201_probe(struct spi_device *spi)
+@@ -2288,6 +2692,7 @@
  	bus->spi = spi;
  	mutex_init(&bus->rj45_lock);
  	INIT_WORK(&bus->rj45_sync_work, zx201_rj45_sync_work_fn);
@@ -561,7 +563,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	bus->split_write = of_property_read_bool(spi->dev.of_node, "zte,split-write");
  	of_property_read_u32(spi->dev.of_node, "zte,frame-gap-us", &bus->frame_gap_us);
  	if (bus->frame_gap_us > 1000)
-@@ -2390,10 +2795,61 @@ static int zx201_probe(struct spi_device *spi)
+@@ -2390,10 +2795,61 @@
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "GPIO controller setup failed\n");
  
@@ -625,10 +627,11 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -33,6 +33,19 @@ module_param(companion_miniolt_netdev, bool, 0444);
+@@ -32,6 +32,19 @@
+ module_param(companion_miniolt_netdev, bool, 0444);
  MODULE_PARM_DESC(companion_miniolt_netdev,
  		 "Expose the companion 0x0701 mini-OLT management netdev");
- 
++
 +/*
 + * 2.5G SFP/RJ45 combo state, pushed by the ZX279201 MFD driver (zx279201.ko)
 + * via symbol_get(zx279133_companion_lan_set_sfp_state). While the combo mux
@@ -641,11 +644,10 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
 +static int zx279133_sfp_speed = SPEED_2500;
 +
 +void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed);
-+
+ 
  u32 zx279133_tx_pon_control = 0x080003ff;
  EXPORT_SYMBOL_GPL(zx279133_tx_pon_control);
- module_param_named(tx_pon_control, zx279133_tx_pon_control, uint, 0644);
-@@ -2365,8 +2378,27 @@ static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
+@@ -2365,8 +2378,27 @@
  {
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	struct phy_device *phydev = ndev->phydev;
@@ -674,10 +676,13 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	if (!phydev)
  		return;
  
-@@ -2393,6 +2425,57 @@ static void zx279133_companion_lan_adjust_link(struct net_device *ndev)
- 		zx279133_wan_port_schedule_sync(eth);
- }
- 
+@@ -2390,8 +2422,59 @@
+ 			netdev_info(ndev, "Link is Down\n");
+ 	}
+ 	if (was_up != !!phydev->link || respeed)
++		zx279133_wan_port_schedule_sync(eth);
++}
++
 +void zx279133_companion_lan_set_sfp_state(bool active, bool link, int speed)
 +{
 +	struct net_device *ndev;
@@ -722,17 +727,16 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
 +	if (phydev)
 +		mutex_unlock(&phydev->lock);
 +	if (was_up != now_up)
-+		zx279133_wan_port_schedule_sync(eth);
+ 		zx279133_wan_port_schedule_sync(eth);
 +
 +out_unlock:
 +	rtnl_unlock();
-+}
+ }
 +EXPORT_SYMBOL_GPL(zx279133_companion_lan_set_sfp_state);
-+
+ 
  static int zx279133_companion_lan_bind_phy(struct net_device *ndev)
  {
- 	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
-@@ -2448,6 +2531,10 @@ static int zx279133_companion_lan_open(struct net_device *ndev)
+@@ -2448,6 +2531,10 @@
  	phy_start(ndev->phydev);
  	phy_start_aneg(ndev->phydev);
  	netif_tx_start_all_queues(ndev);
@@ -743,7 +747,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	return 0;
  }
  
-@@ -2575,6 +2662,23 @@ static int zx279133_companion_lan_vlan_rx_kill_vid(struct net_device *ndev,
+@@ -2575,6 +2662,23 @@
  static int zx279133_companion_lan_get_link_ksettings(struct net_device *ndev,
  						     struct ethtool_link_ksettings *cmd)
  {
@@ -767,7 +771,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	if (!ndev->phydev)
  		return -ENODEV;
  	return phy_ethtool_get_link_ksettings(ndev, cmd);
-@@ -2583,6 +2687,8 @@ static int zx279133_companion_lan_get_link_ksettings(struct net_device *ndev,
+@@ -2583,6 +2687,8 @@
  static int zx279133_companion_lan_set_link_ksettings(struct net_device *ndev,
  						     const struct ethtool_link_ksettings *cmd)
  {
@@ -776,7 +780,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	if (!ndev->phydev)
  		return -ENODEV;
  	return phy_ethtool_set_link_ksettings(ndev, cmd);
-@@ -2590,6 +2696,8 @@ static int zx279133_companion_lan_set_link_ksettings(struct net_device *ndev,
+@@ -2590,6 +2696,8 @@
  
  static int zx279133_companion_lan_nway_reset(struct net_device *ndev)
  {
@@ -785,7 +789,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	if (!ndev->phydev)
  		return -ENODEV;
  	return phy_ethtool_nway_reset(ndev);
-@@ -2597,6 +2705,8 @@ static int zx279133_companion_lan_nway_reset(struct net_device *ndev)
+@@ -2597,6 +2705,8 @@
  
  static u32 zx279133_companion_lan_get_link(struct net_device *ndev)
  {
@@ -794,7 +798,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	return ndev->phydev ? ndev->phydev->link : 0;
  }
  
-@@ -2644,6 +2754,7 @@ static void zx279133_companion_lan_unregister(void *data)
+@@ -2675,6 +2785,7 @@
  	mutex_lock(&eth->datapath_lock);
  	zx279133_qos_forget_dev(eth, ndev);
  	mutex_unlock(&eth->datapath_lock);
@@ -802,7 +806,7 @@ parameter is dropped because upstream 739 gates fttr0 on DT zte,companion-fttr.
  	RCU_INIT_POINTER(eth->companion_lan_ndev, NULL);
  	synchronize_net();
  	unregister_netdev(ndev);
-@@ -2703,6 +2814,7 @@ int zx279133_companion_lan_register(struct zx279133_eth *eth)
+@@ -2734,6 +2845,7 @@
  	ret = register_netdev(ndev);
  	if (ret)
  		return ret;

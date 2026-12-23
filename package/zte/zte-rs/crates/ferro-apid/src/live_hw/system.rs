@@ -49,7 +49,7 @@ pub(super) fn read_os_desc() -> String {
             }
         }
     }
-    "FerroOS 4.0".to_string()
+    "FerroOS 4.5".to_string()
 }
 
 /// Query available bytes on the filesystem containing `path` via Linux `statvfs` (zero fork).

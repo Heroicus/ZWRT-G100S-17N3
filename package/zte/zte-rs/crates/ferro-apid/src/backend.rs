@@ -2508,6 +2508,20 @@ fn execute_fttr_laser_action(
                 }
                 Ok((0, out))
             };
+            // Best-effort scoped notification so zmeshd refreshes fttr0 without
+            // triggering unrelated UCI package reloads.
+            let notify_fttr_config_change = || {
+                let _ = crate::live_hw::run_cmd_capture_timeout(
+                    "ubus",
+                    &[
+                        "call",
+                        "service",
+                        "event",
+                        r#"{"type":"config.change","data":{"package":"zte_fttr"}}"#,
+                    ],
+                    3000,
+                );
+            };
             match action {
                 "laser_on" => {
                     // Prefer hot-control via ubus (zero service restart); fall back to starting
@@ -2527,12 +2541,16 @@ fn execute_fttr_laser_action(
                                 &["commit", "zte_fttr"],
                                 3000,
                             );
-                            crate::live_hw::run_cmd_capture_timeout(
+                            let res = crate::live_hw::run_cmd_capture_timeout(
                                 "/etc/init.d/zte-fttrd",
                                 &["restart"],
                                 8000,
                             )
-                            .map(|(rc, out, err)| (rc, if err.trim().is_empty() { out } else { err }))
+                            .map(|(rc, out, err)| {
+                                (rc, if err.trim().is_empty() { out } else { err })
+                            });
+                            notify_fttr_config_change();
+                            res
                         }
                         other => other,
                     }
@@ -2573,12 +2591,14 @@ fn execute_fttr_laser_action(
                     );
                     let _ =
                         crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
-                    crate::live_hw::run_cmd_capture_timeout(
+                    let res = crate::live_hw::run_cmd_capture_timeout(
                         "/etc/init.d/zte-fttrd",
                         &["restart"],
                         8000,
                     )
-                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }));
+                    notify_fttr_config_change();
+                    res
                 }
                 "stop" => {
                     let _ = crate::live_hw::run_cmd_capture_timeout(
@@ -2588,12 +2608,14 @@ fn execute_fttr_laser_action(
                     );
                     let _ =
                         crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
-                    crate::live_hw::run_cmd_capture_timeout(
+                    let res = crate::live_hw::run_cmd_capture_timeout(
                         "/etc/init.d/zte-fttrd",
                         &["stop"],
                         8000,
                     )
-                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
+                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }));
+                    notify_fttr_config_change();
+                    res
                 }
                 _ => Ok((0, String::new())),
             }

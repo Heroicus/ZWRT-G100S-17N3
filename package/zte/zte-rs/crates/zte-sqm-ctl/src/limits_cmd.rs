@@ -341,10 +341,23 @@ pub fn cmd_set_weights(io: &dyn CtlIo, args: &[String]) -> i32 {
         ))];
         if has_strict {
             ops.push(UciTxOp::Set(format!("sqm-npu.wan.strict_mask={strict_mask}")));
-            ops.push(UciTxOp::Set(format!(
-                "sqm-npu.wan.strict_q0={}",
-                if (strict_mask & 1) != 0 { 1 } else { 0 }
-            )));
+            let has_legacy_strict_q0 = match UciDoc::load(io, SQM_UCI_PATH) {
+                Ok(doc) => doc
+                    .find_named(Some("wan"), Some("wan"))
+                    .and_then(|w| w.get_opt("strict_q0"))
+                    .is_some(),
+                Err(ENOENT) => false,
+                Err(rc) => {
+                    io.write_stderr(&format!(
+                        "sqm-npu-ctl: failed to read {SQM_UCI_PATH}: {}\n",
+                        errno_desc(rc)
+                    ));
+                    return 1;
+                }
+            };
+            if has_legacy_strict_q0 {
+                ops.push(UciTxOp::Delete("sqm-npu.wan.strict_q0".to_string()));
+            }
         }
         if let Err(rc) = uci_run_checked_tx(io, SQM_UCI_PKG, &ops) {
             io.write_stderr(&format!(
@@ -1196,9 +1209,36 @@ mod pass3_limits_tests {
         };
         assert_eq!(cmd_set_weights(&io_commit_fail, &args), 1);
         let calls2 = io_commit_fail.calls.lock().unwrap();
-        assert_eq!(calls2.len(), 5, "{calls2:?}");
-        assert_eq!(calls2[3], vec![UCI_BIN, "commit", SQM_UCI_PKG]);
-        assert_eq!(calls2[4], vec![UCI_BIN, "revert", SQM_UCI_PKG]);
+        assert_eq!(calls2.len(), 4, "{calls2:?}");
+        assert_eq!(calls2[2], vec![UCI_BIN, "commit", SQM_UCI_PKG]);
+        assert_eq!(calls2[3], vec![UCI_BIN, "revert", SQM_UCI_PKG]);
+
+        // Legacy strict_q0 present in UCI must be deleted instead of rewritten.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_legacy_sq0_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption strict_q0 '1'\n\toption strict_mask '0'\n",
+        )
+        .unwrap();
+        let io_legacy = RecordingUciIo {
+            calls: Mutex::new(Vec::new()),
+            fail_match: None,
+            qst: zte_npu_qos_status::default(),
+            config_root: Some(dir.clone()),
+            stderr: Mutex::new(String::new()),
+        };
+        assert_eq!(cmd_set_weights(&io_legacy, &args), 0);
+        let calls3 = io_legacy.calls.lock().unwrap();
+        assert_eq!(calls3.len(), 4, "{calls3:?}");
+        assert_eq!(calls3[1], vec![UCI_BIN, "set", "sqm-npu.wan.strict_mask=3"]);
+        assert_eq!(calls3[2], vec![UCI_BIN, "delete", "sqm-npu.wan.strict_q0"]);
+        assert_eq!(calls3[3], vec![UCI_BIN, "commit", SQM_UCI_PKG]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

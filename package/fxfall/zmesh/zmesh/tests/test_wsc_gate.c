@@ -142,6 +142,41 @@ int main(void)
 	assert(wsc_m1_admit(st, m_unk, m_unk, &reason));
 	assert(strcmp(reason, "gate_off") == 0);
 
+	/* 8b. Trusted-ports-only reload skips intent/FT changes; cfg_changed detects tp-only edits */
+	{
+		bool changed = true;
+		write_file_str(conf_path,
+			       "{\n"
+			       "  \"encryption\": \"psk2\",\n"
+			       "  \"wps_gate_1905\": 0,\n"
+			       "  \"trusted_ports\": [\"fttr0\"]\n"
+			       "}\n");
+		assert(load_json_config_ex(st, conf_path, &changed));
+		assert(changed);
+		assert(st->intent.akm_mask == ZMESH_AKM_PSK2);
+		/* Only trusted_ports changes -> cfg_changed MUST be false */
+		write_file_str(conf_path,
+			       "{\n"
+			       "  \"encryption\": \"psk2\",\n"
+			       "  \"wps_gate_1905\": 0,\n"
+			       "  \"trusted_ports\": [\"fttr0\", \"eth4\"]\n"
+			       "}\n");
+		assert(load_json_config_ex(st, conf_path, &changed));
+		assert(!changed && st->trusted_port_count == 2U);
+		/* Remote-only runtime change to OPEN must NOT be clobbered by trusted-ports-only refresh */
+		st->intent.akm_mask = ZMESH_AKM_OPEN;
+		write_file_str(conf_path,
+			       "{\n"
+			       "  \"encryption\": \"psk2\",\n"
+			       "  \"wps_gate_1905\": 0,\n"
+			       "  \"trusted_ports\": [\"fttr0\"]\n"
+			       "}\n");
+		assert(load_json_trusted_ports_only(st, conf_path));
+		assert(st->trusted_port_count == 1U &&
+		       strcmp(st->trusted_ports[0], "fttr0") == 0 &&
+		       st->intent.akm_mask == ZMESH_AKM_OPEN);
+	}
+
 	/* 9. #386 split-band SIGHUP JSON load + WSC M1->M2 per-band credential verification
 	 *    + #393 global ubus_pass must NOT set has_explicit=true for passive LLDP peers */
 	{

@@ -148,7 +148,7 @@ static void broadcast_onboarding_burst(struct zmesh_agent_ctx *ag,
 		(void)zmesh_agent_net_send_cmdu(net, ag->al_mac, ZMESH_1905_MCAST_MAC,
 						g_tx_cmdu, clen, true);
 	}
-	if (!include_search || !zmesh_agent_needs_search(ag))
+	if (!include_search || !zmesh_agent_search_due(ag, zmesh_mono_ms()))
 		return;
 
 	for (i = 0U; i < ag->radio_count; ++i) {
@@ -517,7 +517,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			broadcast_onboarding_burst(ag, net, false);
 			last_disc_ms = now_ms;
 		}
-		if (zmesh_agent_needs_search(ag) && now_ms >= last_search_ms + 8000ULL) {
+		if (zmesh_agent_search_due(ag, now_ms) && now_ms >= last_search_ms + 8000ULL) {
 			broadcast_onboarding_burst(ag, net, true);
 			last_search_ms = now_ms;
 		}

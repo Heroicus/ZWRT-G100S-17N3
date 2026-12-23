@@ -246,6 +246,12 @@ pub struct PonRuntimeState {
     pub oam_remote_stable_ms: u64,
     pub oam_last_rx_ms: u64,
     pub next_oam_keepalive_ms: u64,
+    /// Pending CTC ResetONU (`0xC9/0x0001`) request raised by `handle_ctc_set`,
+    /// cleared by `oam_reset_state()` and consumed by `zte-pond`.
+    pub oam_reset_onu_pending: bool,
+    /// Monotonic counter bumped by `oam_reset_state()` so `zte-pond` cancels
+    /// any armed EPON `ResetONU` reboot when `oam_reset_state()` runs in core.
+    pub oam_reset_seq: u64,
     pub epon_o5_since_ms: u64,
     pub last_epon_cnt_valid: bool,
     pub last_epon_reg_ack: u32,
@@ -319,6 +325,8 @@ impl Default for PonRuntimeState {
             oam_remote_stable_ms: 0,
             oam_last_rx_ms: 0,
             next_oam_keepalive_ms: 0,
+            oam_reset_onu_pending: false,
+            oam_reset_seq: 0,
             epon_o5_since_ms: 0,
             last_epon_cnt_valid: false,
             last_epon_reg_ack: 0,

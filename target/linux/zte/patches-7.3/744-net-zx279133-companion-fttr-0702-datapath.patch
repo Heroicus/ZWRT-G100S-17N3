@@ -13,10 +13,12 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
 ---
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -1167,6 +1167,137 @@ static struct zx279133_eth *zx279133_fttr_eth_from_dev(struct device *dev)
- 	return svc ? container_of(svc, struct zx279133_eth, lan_service) : NULL;
- }
+@@ -1165,8 +1165,139 @@
+ 	struct zx279133_lan_service *svc = dev_get_drvdata(dev);
  
+ 	return svc ? container_of(svc, struct zx279133_eth, lan_service) : NULL;
++}
++
 +bool zx279133_fttr_gem_allowed(struct zx279133_eth *eth, u16 gemport)
 +{
 +	const struct zx279133_fttr_gems *gems;
@@ -38,8 +40,8 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
 +	}
 +	rcu_read_unlock();
 +	return false;
-+}
-+
+ }
+ 
 +static ssize_t fttr_gem_list_show(struct device *dev,
 +				  struct device_attribute *attr, char *buf)
 +{
@@ -151,7 +153,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  static ssize_t fttr_enable_show(struct device *dev,
  				struct device_attribute *attr, char *buf)
  {
-@@ -1384,6 +1515,8 @@ static struct attribute *zx279133_fttr_attrs[] = {
+@@ -1384,6 +1515,8 @@
  	&dev_attr_fttr_onu_mask.attr,
  	&dev_attr_fttr_flush_onu.attr,
  	&dev_attr_fttr_fdb_count.attr,
@@ -160,7 +162,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  	NULL,
  };
  
-@@ -1429,10 +1562,16 @@ static void zx279133_fttr_cleanup(void *data)
+@@ -1429,10 +1562,16 @@
  {
  	struct zx279133_eth *eth = data;
  	struct zte_nppt *np;
@@ -179,25 +181,26 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  	cancel_work_sync(&eth->fttr_zcam_work);
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -1923,6 +1923,12 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
- 						dev_kfree_skb_any(skb);
- 						goto release_desc;
- 					}
-+					if (in_gem &&
-+					    !zx279133_fttr_gem_allowed(eth, in_gem)) {
+@@ -2073,6 +2073,12 @@
+ 						fvid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
+ 						       VLAN_VID_MASK;
+ 					if (unlikely(zx279133_fttr_rx_check(eth, fndev, skb, fvid))) {
 +						rcu_read_unlock();
 +						dev_kfree_skb_any(skb);
 +						goto release_desc;
 +					}
- 					if (in_gem) {
- 						zx279133_fttr_skb_mark_ingress(skb, in_gem);
- 						zx279133_fttr_learn_rx(eth, skb->data + ETH_ALEN,
++					if (in_gem &&
++					    !zx279133_fttr_gem_allowed(eth, in_gem)) {
+ 						rcu_read_unlock();
+ 						dev_kfree_skb_any(skb);
+ 						goto release_desc;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1578,6 +1578,74 @@ static const struct attribute_group zx279133_accel_group = {
+@@ -2570,7 +2570,75 @@
+ static const struct attribute_group zx279133_accel_group = {
  	.attrs = zx279133_accel_attrs,
  };
- 
++
 +/*
 + * G100S companion mini-OLT runtime compatibility node. The companion
 + * netdevs are created at probe when DTS carries zte,companion-miniolt /
@@ -216,7 +219,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
 +			  (rcu_access_pointer(eth->miniolt_ndev) &&
 +			   rcu_access_pointer(eth->companion_fttr_ndev)) ? 1U : 0U);
 +}
-+
+ 
 +static ssize_t companion_miniolt_enable_store(struct device *dev,
 +					      struct device_attribute *attr,
 +					      const char *buf, size_t count)
@@ -269,7 +272,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  static int zx279133_eth_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -2016,6 +2084,11 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -3016,6 +3084,11 @@
  	ret = devm_device_add_group(dev, &zx279133_accel_group);
  	if (ret)
  		return ret;
@@ -283,7 +286,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  	ret = register_netdevice_notifier(&eth->tun_netdev_nb);
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -302,6 +302,16 @@
+@@ -310,6 +310,16 @@
  #define ZX279133_ZX201_RJ45_RX_PORT	58U
  #define ZX279133_ZX201_FTTR_BC_GEM	0x0ffeU
  #define ZX279133_ZX201_FTTR_MC_GEM	0x0ffdU
@@ -300,7 +303,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  #define ZX279133_L2BR_FTTR_SLOT_BIT	7U
  #define ZX279133_DATAPATH_USER_WAN	BIT(0)
  #define ZX279133_DATAPATH_USER_LAN	BIT(1)
-@@ -1295,6 +1305,7 @@ struct zx279133_eth {
+@@ -1353,6 +1363,7 @@
  	struct net_device __rcu *companion_lan_ndev;
  	int companion_lan_speed;
  	struct net_device __rcu *companion_fttr_ndev;
@@ -308,7 +311,7 @@ G100S userspace ABI relied on by zte-miniolt / zte-miniolt-ctl / zwrt-olt:
  	spinlock_t fttr_fdb_lock;
  	struct mutex fttr_isolate_lock;
  #if IS_ENABLED(CONFIG_NET_SWITCHDEV)
-@@ -2034,6 +2045,7 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+@@ -2141,6 +2152,7 @@
  void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
  void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
  void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);

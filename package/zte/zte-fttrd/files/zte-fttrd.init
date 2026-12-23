@@ -287,6 +287,15 @@ stop_service() {
 	fttr_unlock
 }
 
+# stop takes the service out of procd together with its reload trigger. With
+# FTTR switched off keep it registered, without an instance: switching it on
+# through uci and reload_config alone then starts it again.
+service_stopped() {
+	[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] && return 0
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	procd_close_service
+}
+
 service_triggers() {
 	procd_add_reload_trigger "zte_fttr"
 }

@@ -276,7 +276,7 @@ fn test_autorate_10g_hardware_shaper_clamp_exact_vectors() {
         10_000_000,
         3_500_000,
         10_000_000,
-        25,
+        Some(&[25, 0, 0, 0, 0, 0, 0, 0]),
     );
     assert_eq!(rc, 1);
     assert_eq!(act.shapers[0], ("pon".to_string(), 8, 10_000_000));
@@ -1265,12 +1265,30 @@ fn test_autorate_hysteresis_cooldown_ramp_ipv6_and_cli() {
 
     // Hysteresis suppresses <4% interior delta (80_000 -> 81_000 is 1.25% < 4%)
     assert_eq!(
-        write_npu_qos_rate(&mut act, &["pon"], 81_000, 80_000, 100_000, 35_000, 105_000, 25),
+        write_npu_qos_rate(
+            &mut act,
+            &["pon"],
+            81_000,
+            80_000,
+            100_000,
+            35_000,
+            105_000,
+            Some(&[25, 0, 0, 0, 0, 0, 0, 0]),
+        ),
         0
     );
     // Exact base edge (100_000) bypasses hysteresis even if within 4% (98_000 -> 100_000)
     assert_eq!(
-        write_npu_qos_rate(&mut act, &["pon"], 100_000, 98_000, 100_000, 35_000, 105_000, 25),
+        write_npu_qos_rate(
+            &mut act,
+            &["pon"],
+            100_000,
+            98_000,
+            100_000,
+            35_000,
+            105_000,
+            Some(&[25, 0, 0, 0, 0, 0, 0, 0]),
+        ),
         1
     );
 
@@ -1717,7 +1735,9 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
          \toption q0_cap_percent '30'\n\
          \toption wan_q_caps_pct '42 50 0 0 0 0 80 60'\n",
     );
-    assert_eq!(AutorateConfig::from_uci(&uci_q0).unwrap().q0_pct, 42);
+    let cfg_q0 = AutorateConfig::from_uci(&uci_q0).unwrap();
+    assert_eq!(cfg_q0.q0_pct, 42);
+    assert_eq!(cfg_q0.q_caps, [42, 50, 0, 0, 0, 0, 80, 60]);
 
     let uci_q0_zero = UciPackage::parse(
         "config wan 'wan'\n\
@@ -1726,7 +1746,9 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
          \toption q0_cap_percent '25'\n\
          \toption wan_q_caps_pct '0, 40'\n",
     );
-    assert_eq!(AutorateConfig::from_uci(&uci_q0_zero).unwrap().q0_pct, 0);
+    let cfg_q0_zero = AutorateConfig::from_uci(&uci_q0_zero).unwrap();
+    assert_eq!(cfg_q0_zero.q0_pct, 0);
+    assert_eq!(cfg_q0_zero.q_caps, [0, 40, 0, 0, 0, 0, 0, 0]);
 
     let uci_q0_bad = UciPackage::parse(
         "config wan 'wan'\n\
@@ -1735,7 +1757,15 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
          \toption q0_cap_percent '30'\n\
          \toption wan_q_caps_pct '150 40'\n",
     );
-    assert_eq!(AutorateConfig::from_uci(&uci_q0_bad).unwrap().q0_pct, 30);
+    let cfg_q0_bad = AutorateConfig::from_uci(&uci_q0_bad).unwrap();
+    assert_eq!(cfg_q0_bad.q0_pct, 30);
+    assert_eq!(cfg_q0_bad.q_caps, [30, 40, 0, 0, 0, 0, 0, 0]);
+
+    assert_eq!(
+        parse_q_caps_csv("25,40;0 150\t0 0 80 50 99"),
+        [25, 40, 0, 100, 0, 0, 80, 50]
+    );
+    assert_eq!(parse_q_caps_csv("bad,10"), [0, 10, 0, 0, 0, 0, 0, 0]);
 
     let uci_ssch = UciPackage::parse(
         "config wan 'wan'\n\
@@ -1801,4 +1831,75 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
 
     ctrl.idle_recover_step(&cfg_plcr, &mut act, &["pon"], &[]);
     assert!(ctrl.cur_down > 425_000 && act.dl_pipes.len() == 2);
+
+    // All 8 q_caps applied on WAN UL (skipping 0 and sub-64kbps base caps); None on DL LAN ports
+    act.shapers.clear();
+    let caps = [25, 40, 0, 0, 0, 0, 80, 50];
+    assert_eq!(
+        write_npu_qos_rate(
+            &mut act,
+            &["pon"],
+            100_000,
+            50_000,
+            100_000,
+            35_000,
+            105_000,
+            Some(&caps),
+        ),
+        1
+    );
+    assert_eq!(
+        act.shapers,
+        vec![
+            ("pon".to_string(), 8, 100_000),
+            ("pon".to_string(), 0, 25_000),
+            ("pon".to_string(), 1, 40_000),
+            ("pon".to_string(), 6, 80_000),
+            ("pon".to_string(), 7, 50_000),
+        ]
+    );
+    act.shapers.clear();
+    assert_eq!(
+        write_npu_qos_rate(&mut act, &["lan1"], 200_000, 100_000, 200_000, 70_000, 210_000, None),
+        1
+    );
+    assert_eq!(act.shapers, vec![("lan1".to_string(), 8, 200_000)]);
+
+    // Empty CSV positions remain 0 without shifting subsequent queues.
+    assert_eq!(
+        parse_q_caps_csv("25,,40,0,0,0,0,0"),
+        [25, 0, 40, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(parse_q_caps_csv(",40"), [0, 40, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(parse_q_caps_csv("25, , 40"), [25, 0, 40, 0, 0, 0, 0, 0]);
+
+    // Failed per-queue Q1..Q7 cap write propagates -1 so autorate retries instead of caching stale state.
+    struct FailQueueAct {
+        fail_queue: u8,
+    }
+    impl QosActuator for FailQueueAct {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn set_shaper(&mut self, _ifname: &str, queue: u8, _rate_kbps: u32) -> bool {
+            queue != self.fail_queue
+        }
+        fn send_sqm_cmd(&mut self, _cmd: &str) -> bool {
+            true
+        }
+    }
+    let mut fq = FailQueueAct { fail_queue: 1 };
+    assert_eq!(
+        write_npu_qos_rate(
+            &mut fq,
+            &["pon"],
+            100_000,
+            50_000,
+            100_000,
+            35_000,
+            105_000,
+            Some(&caps),
+        ),
+        -1
+    );
 }

@@ -2148,15 +2148,20 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	dev_info(dev, "NPU probe: shared NP resource manager ready\n");
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
-@@ -672,11 +1909,11 @@
+@@ -670,13 +1907,14 @@
+ 		ndev->features |= NETIF_F_HW_CSUM;
+ 		ndev->vlan_features |= NETIF_F_HW_CSUM;
  	}
- 	ndev->hw_features |= NETIF_F_HW_TC;
- 	ndev->features |= NETIF_F_HW_TC;
+-	ndev->hw_features |= NETIF_F_HW_TC;
+-	ndev->features |= NETIF_F_HW_TC;
 -	/* SDT0 admission must exist before the first tagged WAN packet. */
 -	if (!eth->multi_port_mode) {
 -		ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 -		ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 -	}
++	ndev->hw_features |= NETIF_F_SG | NETIF_F_HW_TC;
++	ndev->features |= NETIF_F_SG | NETIF_F_HW_TC;
++	ndev->vlan_features |= NETIF_F_SG;
 +	/* SDT0 admission must exist before the first tagged WAN/LAN packet. */
 +	if (eth->multi_port_mode && eth->has_pon_port)
 +		set_bit(zx279133_pon_hw_port(eth), &eth->multi_wan_ports);
@@ -2165,7 +2170,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ndev->hw_features |= NETIF_F_RXCSUM;
  	ndev->features |= NETIF_F_RXCSUM;
  	ndev->vlan_features |= NETIF_F_RXCSUM;
-@@ -821,9 +2058,6 @@
+@@ -821,9 +2059,6 @@
  		return dev_err_probe(dev, ret, "failed to register netdev\n");
  	dev_info(dev, "NPU probe: WAN netdev registered\n");
  
@@ -2175,7 +2180,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ret = devm_of_platform_populate(dev);
  	if (ret)
  		return dev_err_probe(dev, ret,
-@@ -845,6 +2079,7 @@
+@@ -845,6 +2080,7 @@
  }
  
  static const struct of_device_id zx279133_eth_of_match[] = {
@@ -2183,7 +2188,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	{ .compatible = "zte,zx279133-nppt" },
  	{ }
  };
-@@ -856,7 +2091,6 @@
+@@ -856,7 +2092,6 @@
  	.driver = {
  		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,

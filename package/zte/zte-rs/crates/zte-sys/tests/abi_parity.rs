@@ -235,26 +235,144 @@ fn extract_new_file_from_patch(patch_path: &Path, target_rel: &str) -> String {
     out
 }
 
-/// Prepare an include directory containing `linux/zte_npu_ctl.h` (including
-/// patch 768 `ZTE_NPU_FLOW_F_STAT_SHARED`) and `linux/zte_pon.h`, verifying
-/// parity against `/tmp/zte-uapi-extract/linux/` and the VM kernel build tree
-/// whenever present.
+/// Extract the unified diff hunks for `+++ b/<target_rel>` from a patch file.
+fn extract_file_diff_from_patch(patch_path: &Path, target_rel: &str) -> String {
+    let content = fs::read_to_string(patch_path)
+        .unwrap_or_else(|e| panic!("failed to read patch {}: {}", patch_path.display(), e));
+    let marker = format!("+++ b/{}", target_rel);
+    let mut out = String::new();
+    let mut in_file = false;
+    for line in content.split_inclusive('\n') {
+        if line.starts_with("+++ b/") {
+            if in_file {
+                break;
+            }
+            in_file = line.trim_end() == marker;
+            continue;
+        }
+        if in_file {
+            if line.starts_with("--- ") || line.starts_with("diff --git") {
+                break;
+            }
+            out.push_str(line);
+        }
+    }
+    assert!(
+        !out.is_empty(),
+        "failed to extract diff for {} from {}",
+        target_rel,
+        patch_path.display()
+    );
+    out
+}
+
+/// Apply unified diff hunks (headerless after `+++ b/...`) strictly against `base`.
+fn apply_unified_diff(base: &str, diff: &str, label: &str) -> String {
+    let src: Vec<&str> = base.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(src.len() + 64);
+    let mut pos = 0usize;
+    let diff_lines: Vec<&str> = diff.lines().collect();
+    let mut i = 0usize;
+    while i < diff_lines.len() {
+        let hdr = diff_lines[i];
+        let Some(rest) = hdr.strip_prefix("@@ -") else {
+            panic!("unexpected line in unified diff {label}: {hdr}");
+        };
+        let (old_spec, _) = rest
+            .split_once(" +")
+            .unwrap_or_else(|| panic!("bad hunk header in {label}: {hdr}"));
+        let old_start = old_spec
+            .split_once(',')
+            .map(|(s, _)| s)
+            .unwrap_or(old_spec)
+            .parse::<usize>()
+            .unwrap_or_else(|e| panic!("bad hunk line in {label} ({hdr}): {e}"));
+        let target_idx = old_start.saturating_sub(1);
+        assert!(
+            target_idx >= pos && target_idx <= src.len(),
+            "hunk out of range in {label}: old_start={old_start}, pos={pos}, len={}",
+            src.len()
+        );
+        while pos < target_idx {
+            out.push(src[pos].to_string());
+            pos += 1;
+        }
+        i += 1;
+        while i < diff_lines.len() && !diff_lines[i].starts_with("@@ ") {
+            let line = diff_lines[i];
+            if let Some(ctx) = line.strip_prefix(' ') {
+                assert_eq!(
+                    src.get(pos).copied(),
+                    Some(ctx),
+                    "context mismatch in {label} at line {}",
+                    pos + 1
+                );
+                out.push(ctx.to_string());
+                pos += 1;
+            } else if let Some(rem) = line.strip_prefix('-') {
+                assert_eq!(
+                    src.get(pos).copied(),
+                    Some(rem),
+                    "removal mismatch in {label} at line {}",
+                    pos + 1
+                );
+                pos += 1;
+            } else if let Some(add) = line.strip_prefix('+') {
+                out.push(add.to_string());
+            } else if line.starts_with("\\ No newline") {
+                // ignore
+            } else {
+                panic!("unexpected diff line in {label}: {line}");
+            }
+            i += 1;
+        }
+    }
+    while pos < src.len() {
+        out.push(src[pos].to_string());
+        pos += 1;
+    }
+    let mut joined = out.join("\n");
+    if base.ends_with('\n') || !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Prepare an include directory containing `linux/zte_npu_ctl.h` reconstructed
+/// strictly in patch order `425 → 737 → 749` and `linux/zte_pon.h`, verifying
+/// parity against `/tmp/zte-uapi-extract/linux/`, the VM kernel build tree, and
+/// `$ZWRT_KERNEL_UAPI` whenever present.
 fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
     let repo = repo_root();
     let inc_root = tmp_root.join("uapi_inc");
     let linux_dir = inc_root.join("linux");
     fs::create_dir_all(&linux_dir).expect("create uapi_inc/linux");
 
-    let patch_npu = repo.join("target/linux/zte/patches-7.3/425-net-zx279133-ctl-ioctl.patch");
-    let patch_pon = repo.join("target/linux/zte/patches-7.3/420-net-zx279133-pon.patch");
+    let patches = repo.join("target/linux/zte/patches-7.3");
+    let patch_425 = patches.join("425-net-zx279133-ctl-ioctl.patch");
+    let patch_737 = patches.join("737-net-zx279133-v3-zfp-debrand-phy-pon-tnl-mesh.patch");
+    let patch_749 = patches.join("749-net-zx279133-dual-wan-binding-and-offload-summary.patch");
+    let patch_pon = patches.join("420-net-zx279133-pon.patch");
 
-    let npu_base = extract_new_file_from_patch(&patch_npu, "include/uapi/linux/zte_npu_ctl.h");
+    let npu_425 = extract_new_file_from_patch(&patch_425, "include/uapi/linux/zte_npu_ctl.h");
     let pon_hdr = extract_new_file_from_patch(&patch_pon, "include/uapi/linux/zte_pon.h");
 
     // Verify patch 425 defines ZTE_NPU_FLOW_F_STAT_SHARED (1U << 5)
     assert!(
-        npu_base.contains("#define ZTE_NPU_FLOW_F_STAT_SHARED\t(1U << 5)"),
+        npu_425.contains("#define ZTE_NPU_FLOW_F_STAT_SHARED\t(1U << 5)"),
         "patch 425 missing expected ZTE_NPU_FLOW_F_STAT_SHARED definition"
+    );
+
+    // Apply UAPI hunks strictly in kernel patch order: 425 -> 737 -> 749.
+    let diff_737 = extract_file_diff_from_patch(&patch_737, "include/uapi/linux/zte_npu_ctl.h");
+    let npu_737 = apply_unified_diff(&npu_425, &diff_737, "737:zte_npu_ctl.h");
+    let diff_749 = extract_file_diff_from_patch(&patch_749, "include/uapi/linux/zte_npu_ctl.h");
+    let npu_patched = apply_unified_diff(&npu_737, &diff_749, "749:zte_npu_ctl.h");
+    assert!(
+        npu_patched.contains("ZTE_NPU_CTL_IOC_TUN_CFG_V2")
+            && npu_patched.contains("ZTE_NPU_CTL_IOC_WAN_BINDING")
+            && npu_patched.contains("struct zte_npu_tun_v2_req"),
+        "reconstructed zte_npu_ctl.h missing V2 or WAN binding definitions"
     );
 
     // Cross-check against /tmp/zte-uapi-extract/linux if present
@@ -263,8 +381,8 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
     if ext_npu.exists() {
         let disk = fs::read_to_string(ext_npu).expect("read /tmp/zte-uapi-extract/linux/zte_npu_ctl.h");
         assert!(
-            disk == npu_base || disk.contains("ZTE_NPU_FLOW_F_STAT_SHARED"),
-            "/tmp/zte-uapi-extract/linux/zte_npu_ctl.h diverged from patch 425"
+            disk == npu_patched || disk == npu_425 || disk.contains("ZTE_NPU_FLOW_F_STAT_SHARED"),
+            "/tmp/zte-uapi-extract/linux/zte_npu_ctl.h diverged from patch series"
         );
     }
     if ext_pon.exists() {
@@ -284,8 +402,8 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
         if vm_npu.exists() {
             let disk = fs::read_to_string(&vm_npu).expect("read VM zte_npu_ctl.h");
             assert!(
-                disk == npu_base || disk.contains("ZTE_NPU_FLOW_F_STAT_SHARED"),
-                "VM kernel zte_npu_ctl.h diverged from patch 425"
+                disk == npu_patched || disk == npu_425 || disk.contains("ZTE_NPU_FLOW_F_STAT_SHARED"),
+                "VM kernel zte_npu_ctl.h diverged from patch series"
             );
         }
         if vm_pon.exists() {
@@ -294,37 +412,10 @@ fn prepare_uapi_headers(tmp_root: &Path) -> PathBuf {
         }
     }
 
-    // Apply patch 768's ZTE_NPU_FLOW_F_STAT_SHARED hunk into our staged zte_npu_ctl.h
-    let anchor = "#define ZTE_NPU_FLOW_F_POLICE_SET\t(1U << 4)\n";
-    let npu_patched = if npu_base.contains("ZTE_NPU_FLOW_F_STAT_SHARED") {
-        npu_base
-    } else {
-        assert!(
-            npu_base.contains(anchor),
-            "anchor ZTE_NPU_FLOW_F_POLICE_SET not found in zte_npu_ctl.h"
-        );
-        npu_base.replacen(
-            anchor,
-            "#define ZTE_NPU_FLOW_F_POLICE_SET\t(1U << 4)\n#define ZTE_NPU_FLOW_F_STAT_SHARED\t(1U << 5)\n",
-            1,
-        )
-    };
-
-    // Include only the additive UAPI hunk; never mirror its definitions in test code.
-    let wan_patch = fs::read_to_string(repo.join(
-        "target/linux/zte/patches-7.3/749-net-zx279133-dual-wan-binding-and-offload-summary.patch"
-    )).expect("read WAN binding patch");
-    let uapi = wan_patch.split_once("+++ b/include/uapi/linux/zte_npu_ctl.h\n")
-        .expect("missing WAN UAPI hunk").1.split("\n--- a/").next().unwrap();
-    let additions: String = uapi.lines().filter_map(|line| line.strip_prefix('+'))
-        .map(|line| format!("{line}\n")).collect();
-    let end = "#endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */";
-    assert!(npu_patched.contains(end) && additions.contains("ZTE_NPU_CTL_IOC_WAN_BINDING"));
-    let npu_patched = npu_patched.replacen(end, &format!("{additions}{end}"), 1);
     if let Some(staged) = env::var_os("ZWRT_KERNEL_UAPI") {
         let installed = fs::read_to_string(PathBuf::from(staged).join("linux/zte_npu_ctl.h"))
             .expect("read explicitly supplied Linux UAPI");
-        assert_eq!(installed, npu_patched, "built WAN UAPI differs from patch series");
+        assert_eq!(installed, npu_patched, "built kernel UAPI differs from 425->737->749 patch series");
     }
     fs::write(linux_dir.join("zte_npu_ctl.h"), npu_patched).expect("write zte_npu_ctl.h");
     fs::write(linux_dir.join("zte_pon.h"), pon_hdr).expect("write zte_pon.h");
@@ -449,19 +540,20 @@ fn build_uapi_spec() -> ParitySpec {
     check_struct!(s, uapi_npu::zte_npu_flows_req, "struct zte_npu_flows_req", [
         version, max_records, count, total_zcam, total_ddr, reserved, records_ptr
     ]);
+    // Patch 737 repurposes the QoS reserved bytes while keeping identical offsets/sizes.
     check_struct!(s, uapi_npu::zte_npu_qos_shaper_entry, "struct zte_npu_qos_shaper_entry", [
-        ifname, port, queue, applied, uncertain, bdp_red, reserved,
+        ifname, port, queue, applied, uncertain, bdp_red, reserved => "ecn_mark",
         rate_kbps, nominal_kbps, fill_time, fill, cap_raw, owner, clock_hz
     ]);
     check_struct!(s, uapi_npu::zte_npu_qos_sched_entry, "struct zte_npu_qos_sched_entry", [
-        ifname, port, strict_queue, applied, uncertain, reserved, owner, weights
+        ifname, port, strict_queue, applied, uncertain, reserved => "strict_mask", owner, weights
     ]);
     check_struct!(s, uapi_npu::zte_npu_qos_status, "struct zte_npu_qos_status", [
         version, flags, seddr_mb, plcr_buckets, shaper_count, sched_count, shapers, scheds
     ]);
     check_struct!(s, uapi_npu::zte_npu_qos_op_req, "struct zte_npu_qos_op_req", [
-        version, op, ifname, queue, strict_queue, reserved,
-        rate_kbps, cap_raw, flags_mask, flags_val, reserved2, weights
+        version, op, ifname, queue, strict_queue, reserved => "strict_mask",
+        rate_kbps, cap_raw, flags_mask, flags_val, reserved2 => "cir_kbps", weights
     ]);
     check_struct!(s, uapi_npu::zte_npu_wan_ports_req, "struct zte_npu_wan_ports_req", [
         version, op, count, active_count, wan_enable, has_pon_port, ifnames, active_ifnames
@@ -530,7 +622,7 @@ fn build_uapi_spec() -> ParitySpec {
         cmd_len, reserved, cmd
     ]);
 
-    // All 10 NPU ioctl numbers
+    // All 12 shared NPU ioctl numbers (including WAN binding 0x0b & ZFP4 V2 0x0e)
     check_u64!(s, "ZTE_NPU_CTL_IOC_GET_CLIENTS", uapi_npu::ZTE_NPU_CTL_IOC_GET_CLIENTS);
     check_u64!(s, "ZTE_NPU_CTL_IOC_SET_CLIENT", uapi_npu::ZTE_NPU_CTL_IOC_SET_CLIENT);
     check_u64!(s, "ZTE_NPU_CTL_IOC_DUMP_FLOWS", uapi_npu::ZTE_NPU_CTL_IOC_DUMP_FLOWS);
@@ -546,6 +638,53 @@ fn build_uapi_spec() -> ParitySpec {
     check_u64!(s, "ZTE_NPU_CTL_IOC_SQM_CMD", uapi_npu::ZTE_NPU_CTL_IOC_SQM_CMD);
     check_u64!(s, "ZTE_NPU_CTL_IOC_SQM_MAC_SNAP", uapi_npu::ZTE_NPU_CTL_IOC_SQM_MAC_SNAP);
     check_u64!(s, "ZTE_NPU_CTL_IOC_TUN_OP", uapi_npu::ZTE_NPU_CTL_IOC_TUN_OP);
+
+    // ZFP4 V2 TUN offload (0x0e): all 23 constants, 4 structs, and ioctl number
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_APPLY_FULL", uapi_npu::ZTE_NPU_TUN_V2_OP_APPLY_FULL);
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_UPDATE_PORTS", uapi_npu::ZTE_NPU_TUN_V2_OP_UPDATE_PORTS);
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_DIRECT_BATCH", uapi_npu::ZTE_NPU_TUN_V2_OP_DIRECT_BATCH);
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH", uapi_npu::ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH);
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_GET_STATS", uapi_npu::ZTE_NPU_TUN_V2_OP_GET_STATS);
+    check_u64!(s, "ZTE_NPU_TUN_V2_OP_DISABLE", uapi_npu::ZTE_NPU_TUN_V2_OP_DISABLE);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_ENABLED", uapi_npu::ZTE_NPU_TUN_V2_F_ENABLED);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_ROUTE_FIB", uapi_npu::ZTE_NPU_TUN_V2_F_ROUTE_FIB);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_PPU_DPORT", uapi_npu::ZTE_NPU_TUN_V2_F_PPU_DPORT);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_DL_DIRECT", uapi_npu::ZTE_NPU_TUN_V2_F_DL_DIRECT);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST", uapi_npu::ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST);
+    check_u64!(s, "ZTE_NPU_TUN_V2_F_LAN_MAC_ACL", uapi_npu::ZTE_NPU_TUN_V2_F_LAN_MAC_ACL);
+    check_u64!(s, "ZTE_NPU_TUN_V2_S_ACTIVE", uapi_npu::ZTE_NPU_TUN_V2_S_ACTIVE);
+    check_u64!(s, "ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED", uapi_npu::ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED);
+    check_u64!(s, "ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED", uapi_npu::ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED);
+    check_u64!(s, "ZTE_NPU_TUN_V2_S_DL_DIRECT_READY", uapi_npu::ZTE_NPU_TUN_V2_S_DL_DIRECT_READY);
+    check_u64!(s, "ZTE_NPU_TUN_V2_S_IS_ZX279132", uapi_npu::ZTE_NPU_TUN_V2_S_IS_ZX279132);
+    check_u64!(s, "ZTE_NPU_TUN_V2_MAX_V4_RANGES", uapi_npu::ZTE_NPU_TUN_V2_MAX_V4_RANGES);
+    check_u64!(s, "ZTE_NPU_TUN_V2_MAX_V6_RANGES", uapi_npu::ZTE_NPU_TUN_V2_MAX_V6_RANGES);
+    check_u64!(s, "ZTE_NPU_TUN_V2_MAX_MACS", uapi_npu::ZTE_NPU_TUN_V2_MAX_MACS);
+    check_u64!(s, "ZTE_NPU_TUN_V2_PORT_WORDS", uapi_npu::ZTE_NPU_TUN_V2_PORT_WORDS);
+    check_u64!(s, "ZTE_NPU_TUN_V2_PORT_BYTES", uapi_npu::ZTE_NPU_TUN_V2_PORT_BYTES);
+    check_u64!(s, "ZTE_NPU_TUN_V2_DIRECT_BATCH_MAX", uapi_npu::ZTE_NPU_TUN_V2_DIRECT_BATCH_MAX);
+    check_struct!(s, uapi_npu::ZteNpuIp4Range, "struct zte_npu_ip4_range", [
+        start_host, end_host
+    ]);
+    check_struct!(s, uapi_npu::ZteNpuIp6Range, "struct zte_npu_ip6_range", [
+        start_hi, start_lo, end_hi, end_lo
+    ]);
+    check_struct!(s, uapi_npu::ZteNpuDirectIpItem, "struct zte_npu_direct_ip_item", [
+        family, is_del, ttl_sec, addr
+    ]);
+    check_struct!(s, uapi_npu::ZteNpuTunV2Req, "struct zte_npu_tun_v2_req", [
+        version, op, flags, route_fwmark, tun_name, lan_name,
+        fakeip4_net, fakeip4_plen, fakeip6_plen, lan_mac_count,
+        fakeip6_hi, fakeip6_lo,
+        bypass_v4_count, bypass_v6_count, lan_acl_v4_count, lan_acl_v6_count,
+        direct_batch_count, port_bitmap_bytes,
+        bypass_v4_ptr, bypass_v6_ptr, lan_acl_v4_ptr, lan_acl_v6_ptr,
+        lan_macs_ptr, port_bitmap_ptr, direct_batch_ptr,
+        status_flags, direct_ht_entries,
+        rx_fakeip_hits, rx_route_hits, rx_dport_bypasses, rx_cn_acl_bypasses,
+        rx_direct_ht_hits, tx_dl_direct_pkts, tx_dl_sqm_punts
+    ]);
+    check_u64!(s, "ZTE_NPU_CTL_IOC_TUN_CFG_V2", uapi_npu::ZTE_NPU_CTL_IOC_TUN_CFG_V2);
 
     // =========================================================================
     // 2. linux/zte_pon.h
@@ -1266,6 +1405,33 @@ fn openwrt_musl_toolchain_static_assert_parity() {
         String::from_utf8_lossy(&out2.stderr)
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn uapi_npu_patch_chain_425_737_749_reconstructs_header_and_v2_spec() {
+    let tmp = make_temp_dir("patch_chain");
+    let uapi_inc = prepare_uapi_headers(&tmp);
+    let hdr = fs::read_to_string(uapi_inc.join("linux/zte_npu_ctl.h")).expect("read hdr");
+    assert_eq!(hdr.lines().count(), 659);
+    assert!(hdr.contains("ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE"));
+    assert!(hdr.contains("ZTE_NPU_CTL_IOC_WAN_BINDING"));
+    assert!(hdr.contains("ZTE_NPU_CTL_IOC_TUN_CFG_V2"));
+    assert!(hdr.contains("struct zte_npu_tun_v2_req"));
+    let spec = build_uapi_spec();
+    for key in [
+        "sizeof(struct zte_npu_ip4_range)",
+        "sizeof(struct zte_npu_ip6_range)",
+        "sizeof(struct zte_npu_direct_ip_item)",
+        "sizeof(struct zte_npu_tun_v2_req)",
+        "ZTE_NPU_CTL_IOC_TUN_CFG_V2",
+        "offsetof(struct zte_npu_qos_shaper_entry.ecn_mark)",
+        "offsetof(struct zte_npu_qos_sched_entry.strict_mask)",
+        "offsetof(struct zte_npu_qos_op_req.strict_mask)",
+        "offsetof(struct zte_npu_qos_op_req.cir_kbps)",
+    ] {
+        assert!(spec.items.iter().any(|it| it.key == key), "missing spec item {key}");
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 

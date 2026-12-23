@@ -16,6 +16,7 @@ start_daemon_instances() {
 		while IFS= read -r arg; do
 			procd_append_param command "$arg"
 		done < "$AUTORATE_ARGS"
+		procd_set_param env SQM_NPU_PROCD_MANAGED=1
 		procd_set_param respawn 3600 5 5
 		procd_close_instance
 	elif [ -f "$GUARD_FLAG" ] || [ -f "$HIST_FLAG" ]; then
@@ -28,20 +29,22 @@ start_daemon_instances() {
 
 start_service() {
 	if [ "${SQM_NPU_SKIP_APPLY:-0}" != "1" ]; then
-		/usr/sbin/sqm-npu-ctl start || return 1
+		SQM_NPU_FROM_INIT=1 /usr/sbin/sqm-npu-ctl start || return 1
 	fi
 	start_daemon_instances
 }
 
 reload_service() {
+	local rc=0
 	if [ "${SQM_NPU_SKIP_APPLY:-0}" != "1" ]; then
-		/usr/sbin/sqm-npu-ctl reload || return 1
+		SQM_NPU_FROM_INIT=1 /usr/sbin/sqm-npu-ctl reload || rc=$?
 	fi
 	rc_procd start_daemon_instances
+	return "$rc"
 }
 
-stop_service() {
-	/usr/sbin/sqm-npu-ctl stop
+service_stopped() {
+	SQM_NPU_FROM_INIT=1 /usr/sbin/sqm-npu-ctl stop
 }
 
 service_triggers() {

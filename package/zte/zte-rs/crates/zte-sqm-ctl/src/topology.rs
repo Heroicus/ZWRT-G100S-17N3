@@ -245,6 +245,16 @@ fn extract_json_string_field(json: &str, key: &str, out: &mut StrSet) {
     }
 }
 
+fn collect_ubus_network_devs(io: &dyn CtlIo, net_name: &str, cand_devs: &mut StrSet) {
+    if io.root_prefix().is_none() && io.path_executable("/bin/ubus") {
+        let obj = format!("network.interface.{net_name}");
+        if let Ok(json) = io.exec_capture(&["/bin/ubus", "call", &obj, "status"]) {
+            extract_json_string_field(&json, "device", cand_devs);
+            extract_json_string_field(&json, "l3_device", cand_devs);
+        }
+    }
+}
+
 fn collect_uci_network_devs(
     io: &dyn CtlIo,
     net_doc: &UciDoc,
@@ -302,13 +312,29 @@ fn collect_uci_network_devs(
         }
     }
 
-    if io.root_prefix().is_none() && io.path_executable("/bin/ubus") {
-        let obj = format!("network.interface.{net_name}");
-        if let Ok(json) = io.exec_capture(&["/bin/ubus", "call", &obj, "status"]) {
-            extract_json_string_field(&json, "device", cand_devs);
-            extract_json_string_field(&json, "l3_device", cand_devs);
-        }
+    collect_ubus_network_devs(io, net_name, cand_devs);
+}
+
+/// Resolve the underlying physical WAN device for an explicit `pppoe-<iface>` L3 interface
+/// using only that specific network section or its `ubus` status (never falling back to
+/// globally preferred `pon`).
+pub fn resolve_wan_phys_for_ifname(io: &dyn CtlIo, ifname: &str) -> Option<String> {
+    let net_name = ifname.strip_prefix("pppoe-")?;
+    if net_name.is_empty() {
+        return None;
     }
+    let is_dsa = detect_dsa_topology(io);
+    let mut cand_devs = StrSet::default();
+    if let Ok(net_doc) = UciDoc::load(io, "/etc/config/network") {
+        collect_uci_network_devs(io, &net_doc, net_name, &mut cand_devs);
+    } else {
+        collect_ubus_network_devs(io, net_name, &mut cand_devs);
+    }
+    let mut phys_ports = StrSet::default();
+    for dev in &cand_devs.items {
+        resolve_phys_ports_recursive(io, dev, is_dsa, false, 0, &mut phys_ports);
+    }
+    phys_ports.items.into_iter().next()
 }
 
 pub fn collect_wan_phys_ports(io: &dyn CtlIo) -> zte_npu_wan_ports_req {

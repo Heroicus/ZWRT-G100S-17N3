@@ -8,7 +8,7 @@
  *           signal = -110, signal = -5 ALL return ZMESH_RSSI_INVALID (-127)
  *           and NEVER corrupt cached STA RSSI or produce +17 dBm!
  *           Also verifies node rssi_offset_db [-12..+12] calibration and
- *           0x8003 (TLV 0x8A) / 0x800B (TLV 0x93) / 0x800D (TLV 0x95) / TLV 0xA2 codecs.
+ *           0x8003 (TLV 0x8A) / 0x800B (TLV 0x93) / 0x800D (TLV 0x95) / TLV 0xC8 codecs.
  *  - M3-R2: Transient body-shadowing single-glitch immunity (R-RM044):
  *           Steady -60 dBm STA injected with 1 transient -82 dBm fade ->
  *           Q4 EWMA (-68 dBm) + consecutive_weak_samples (1 < 2) 100% blocks false roam;
@@ -29,7 +29,7 @@ static void test_m3_r1_rcpi_sanitization_and_1905_telemetry(void)
 	const uint8_t al[6]   = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x30 };
 	const uint8_t bss5[6] = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x35 };
 	const uint8_t sta[6]  = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
-	uint8_t tlv96[26], tlva2[29], cmdu[256];
+	uint8_t tlv96[26], tlvc8[29], cmdu[256];
 	size_t clen = 0U;
 	struct zmesh_client_ir cli;
 	struct zmesh_cmdu_hdr hdr;
@@ -102,7 +102,7 @@ static void test_m3_r1_rcpi_sanitization_and_1905_telemetry(void)
 	assert(st->node_clients[0][0].info.signal_dbm == -63);
 	assert(st->roam.invalid_rssi_dropped == 2ULL);
 
-	/* M3-T2: 0x8003 Policy Config, 0x800B AP Metrics Query, 0x800D STA Query & TLV 0xA2 */
+	/* M3-T2: 0x8003 Policy Config, 0x800B AP Metrics Query, 0x800D STA Query & TLV 0xC8 */
 	assert(zmesh_1905_build_policy_cfg_req(cmdu, sizeof(cmdu), &clen, 11U,
 					       nd.radios, 1U, 10U, -72, 8U) == ZMESH_OK);
 	assert(zmesh_cmdu_parse(cmdu, clen, &hdr, &tlvs) == ZMESH_OK);
@@ -121,16 +121,24 @@ static void test_m3_r1_rcpi_sanitization_and_1905_telemetry(void)
 	assert(hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_Q);
 	assert(zmesh_tlv_find(&tlvs, ZMESH_TLV_STA_MAC_ADDR) != NULL);
 
-	memset(tlva2, 0, sizeof(tlva2));
-	memcpy(tlva2, sta, 6U);
-	tlva2[6] = 1U;
-	memcpy(tlva2 + 7U, bss5, 6U);
+	memset(tlvc8, 0, sizeof(tlvc8));
+	memcpy(tlvc8, sta, 6U);
+	tlvc8[6] = 1U;
+	memcpy(tlvc8 + 7U, bss5, 6U);
 	/* 1200000 kbps = 1200 Mbps DL, 600000 kbps = 600 Mbps UL */
-	tlva2[13] = 0x00U; tlva2[14] = 0x12U; tlva2[15] = 0x4FU; tlva2[16] = 0x80U;
-	tlva2[17] = 0x00U; tlva2[18] = 0x09U; tlva2[19] = 0x27U; tlva2[20] = 0xC0U;
-	assert(zmesh_1905_parse_ext_sta_link_metrics(tlva2, sizeof(tlva2),
+	tlvc8[13] = 0x00U; tlvc8[14] = 0x12U; tlvc8[15] = 0x4FU; tlvc8[16] = 0x80U;
+	tlvc8[17] = 0x00U; tlvc8[18] = 0x09U; tlvc8[19] = 0x27U; tlvc8[20] = 0xC0U;
+	assert(zmesh_1905_parse_ext_sta_link_metrics(tlvc8, sizeof(tlvc8),
 						     smac, bmac, &dlm, &ulm));
 	assert(dlm == 1200U && ulm == 600U);
+	/* 6000 kb/s is 6 Mb/s, and the TLV must hold the BSSs it counts */
+	tlvc8[13] = 0x00U; tlvc8[14] = 0x00U; tlvc8[15] = 0x17U; tlvc8[16] = 0x70U;
+	assert(zmesh_1905_parse_ext_sta_link_metrics(tlvc8, sizeof(tlvc8),
+						     smac, bmac, &dlm, &ulm));
+	assert(dlm == 6U);
+	tlvc8[6] = 2U;
+	assert(!zmesh_1905_parse_ext_sta_link_metrics(tlvc8, sizeof(tlvc8),
+						      smac, bmac, &dlm, &ulm));
 
 	zmeshd_state_free(st);
 }
@@ -277,11 +285,159 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
 	assert(!zmeshd_roam_can_band_steer_up(e_dual, "aimesh", 20000ULL));
 }
 
+/*
+ * Frames laid out as a stock ZTE EasyMesh slave sends them (made-up addresses):
+ * its AP Metrics Response has TLV 0xA2 (Associated STA Traffic Stats, 34 bytes)
+ * in front of 0x96. The byte counters are no BSS count and no BSSID.
+ */
+static void test_m3_r5_stock_metrics_no_false_roam(void)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	const uint8_t ctrl[6]  = { 0x02, 0x5A, 0x4D, 0x00, 0x00, 0x01 };
+	const uint8_t al[6]    = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x30 };
+	const uint8_t bss2[6]  = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31 };
+	const uint8_t guest[6] = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x41 };
+	const uint8_t newb[6]  = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x51 };
+	const uint8_t odd[6]   = { 0x02, 0x5A, 0x4D, 0x10, 0x20, 0x61 };
+	const uint8_t sta[6]   = { 0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
+	/* Media type 0x0108 without media specific information */
+	const uint8_t t03[] = {
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x30, 2U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31, 0x01, 0x08, 0U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x32, 0x01, 0x08, 0U
+	};
+	const uint8_t t83[] = {
+		2U,
+		'M', 'A', 'P', '2', '4', 'G', 2U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31, 4U, 'H', 'o', 'm', 'e',
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x41, 5U, 'G', 'u', 'e', 's', 't',
+		'M', 'A', 'P', '5', 'G', 'L', 1U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x32, 4U, 'H', 'o', 'm', 'e'
+	};
+	uint8_t ta2[34] = {
+		0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01,
+		0x79, 0xCA, 0x20, 0xDF, 0x64, 0xDF, 0x64, 0x21,
+		0x00, 0x25, 0xB4, 0x7D, 0x00, 0x3E, 0x0E, 0x64
+	};
+	uint8_t t96[26] = {
+		0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01, 1U,
+		0x02, 0x5A, 0x4D, 0x10, 0x20, 0x31,
+		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x20,
+		0x00, 0x00, 0x00, 0x78, 0x8C
+	};
+	uint8_t cmdu[512];
+	size_t len = 0U;
+	struct zmesh_cmdu_writer w;
+	const struct zmesh_client_ir *cl;
+	int i;
+
+	assert(st != NULL);
+	zmeshd_ir_register_builtins(&st->ir);
+	cl = &st->node_clients[0][0].info;
+
+	zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_TOPO_RESPONSE, 1U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_DEVICE_INFO, t03, sizeof(t03)) == ZMESH_OK);
+	assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_OPER_BSS, t83, sizeof(t83)) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+	assert(process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL) == ZMESH_OK);
+	assert(st->node_count == 1U && st->node_bss_cnt[0] == 3U);
+
+	uint16_t rx_mid = 2U;
+#define RX_METRICS_MID(mval) do { \
+		zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_AP_METRICS_RESP, (mval), \
+				ZMESH_1905_FLAG_LAST_FRAG); \
+		assert(zmesh_cmdu_put_tlv(&w, 0xA2U, ta2, sizeof(ta2)) == ZMESH_OK); \
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC, \
+					  t96, sizeof(t96)) == ZMESH_OK); \
+		assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK); \
+		assert(process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL) == \
+		       ZMESH_OK); \
+	} while (0)
+#define RX_METRICS() RX_METRICS_MID(rx_mid++)
+
+	/* The client stays where it is, whatever the counters say */
+	for (i = 0; i < 5; ++i) {
+		ta2[9]++;
+		RX_METRICS();
+		assert(st->node_client_cnt[0] == 1U);
+		assert(memcmp(cl->bssid, bss2, 6U) == 0);
+		assert(cl->tx_mbps == 288U && cl->rx_mbps == 120U);
+	}
+	assert(st->roam_events == 0U && cl->roam_count == 0U);
+
+	/* A move to a BSS the node lists (its guest BSS) counts at once */
+	memcpy(t96 + 7U, guest, 6U);
+	RX_METRICS();
+	assert(st->roam_events == 1U && memcmp(cl->bssid, guest, 6U) == 0);
+
+	/* One report with a BSSID the node does not list moves nothing ... */
+	memcpy(t96 + 7U, odd, 6U);
+	RX_METRICS();
+	memcpy(t96 + 7U, guest, 6U);
+	RX_METRICS();
+	memcpy(t96 + 7U, odd, 6U);
+	RX_METRICS_MID(20U);
+	assert(st->roam_events == 1U && memcmp(cl->bssid, guest, 6U) == 0);
+	/* Duplicate delivery of the exact same (sender, msg_type, MID) MUST NOT confirm */
+	RX_METRICS_MID(20U);
+	assert(st->roam_events == 1U && memcmp(cl->bssid, guest, 6U) == 0);
+	/* ... a second report with a distinct MID confirms: the BSS may be newer than the list */
+	RX_METRICS_MID(21U);
+	assert(st->roam_events == 2U && memcmp(cl->bssid, odd, 6U) == 0);
+
+	/* An association event is taken at once, listed or not */
+	assert(zmesh_1905_build_topo_notif_assoc(cmdu, sizeof(cmdu), &len, 3U, al, sta,
+						 newb, true) == ZMESH_OK);
+	(void)process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL);
+	assert(st->roam_events == 3U && memcmp(cl->bssid, newb, 6U) == 0);
+
+	/* No BSS list yet: every report counts, as the topology is not known */
+	st->node_bss_cnt[0] = 0U;
+	memcpy(t96 + 7U, bss2, 6U);
+	RX_METRICS();
+	assert(st->roam_events == 4U && memcmp(cl->bssid, bss2, 6U) == 0);
+	/* Single CMDU containing BOTH 0x96 and 0xC8 for the same unlisted BSSID must NOT confirm */
+	{
+		uint8_t tc8[29];
+		st->node_bss_cnt[0] = 3U;
+		memset(tc8, 0, sizeof(tc8));
+		memcpy(tc8, sta, 6U);
+		tc8[6] = 1U;
+		memcpy(tc8 + 7U, odd, 6U);
+		tc8[13] = 0x00U; tc8[14] = 0x09U; tc8[15] = 0x27U; tc8[16] = 0xC0U;
+		memcpy(t96 + 7U, odd, 6U);
+		zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_AP_METRICS_RESP, 4U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC,
+					  t96, sizeof(t96)) == ZMESH_OK);
+		assert(zmesh_cmdu_put_tlv(&w, ZMESH_TLV_EXT_ASSOC_STA_METRIC,
+					  tc8, sizeof(tc8)) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &len) == ZMESH_OK);
+		assert(process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL) == ZMESH_OK);
+		assert(st->roam_events == 4U && memcmp(cl->bssid, bss2, 6U) == 0);
+
+		/* Intervening authoritative assoc clears pend_bssid, so one more odd report holds */
+		assert(zmesh_1905_build_topo_notif_assoc(cmdu, sizeof(cmdu), &len, 5U, al, sta,
+							 guest, true) == ZMESH_OK);
+		(void)process_rx_cmdu(st, al, ctrl, ZMESH_ETH_P_1905, cmdu, len, NULL);
+		assert(st->roam_events == 5U && memcmp(cl->bssid, guest, 6U) == 0);
+		memcpy(t96 + 7U, odd, 6U);
+		RX_METRICS();
+		assert(st->roam_events == 5U && memcmp(cl->bssid, guest, 6U) == 0);
+	}
+#undef RX_METRICS
+#undef RX_METRICS_MID
+
+	zmeshd_state_free(st);
+}
+
 int main(void)
 {
 	test_m3_r1_rcpi_sanitization_and_1905_telemetry();
 	test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll();
 	test_m3_r3_iot_wired_and_mlo_exemptions();
+	test_m3_r5_stock_metrics_no_false_roam();
 	printf("test_zmesh_roam_m3: ALL M3-R1..R3 POSITIVE & COUNTER-PROOF CHECKS PASSED\n");
 	return 0;
 }

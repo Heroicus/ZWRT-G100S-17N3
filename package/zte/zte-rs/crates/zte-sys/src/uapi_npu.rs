@@ -525,3 +525,114 @@ pub const ZTE_NPU_CTL_IOC_SQM_CMD: c_ulong = iow::<zte_npu_sqm_cmd_req>(ZTE_NPU_
 pub const ZTE_NPU_CTL_IOC_SQM_MAC_SNAP: c_ulong = iowr::<zte_npu_sqm_mac_snap_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x09);
 pub const ZTE_NPU_CTL_IOC_TUN_OP: c_ulong = iowr::<zte_npu_tun_op_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0a);
 pub const ZTE_NPU_CTL_IOC_WAN_BINDING: c_ulong = iowr::<zte_npu_wan_binding_req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0b);
+
+// Prism v3.0 (ZFP4) binary NPU TUN control, SDT 0x4e 16 KiB port bitmap,
+// O(log N) dual-stack CN/ACL ranges & RCU direct_ht offload (ioctl 0x0e).
+pub const ZTE_NPU_TUN_V2_OP_APPLY_FULL: u32 = 1;
+pub const ZTE_NPU_TUN_V2_OP_UPDATE_PORTS: u32 = 2;
+pub const ZTE_NPU_TUN_V2_OP_DIRECT_BATCH: u32 = 3;
+pub const ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH: u32 = 4;
+pub const ZTE_NPU_TUN_V2_OP_GET_STATS: u32 = 5;
+pub const ZTE_NPU_TUN_V2_OP_DISABLE: u32 = 6;
+
+pub const ZTE_NPU_TUN_V2_F_ENABLED: u32 = 1 << 0;
+pub const ZTE_NPU_TUN_V2_F_ROUTE_FIB: u32 = 1 << 1;
+pub const ZTE_NPU_TUN_V2_F_PPU_DPORT: u32 = 1 << 2;
+pub const ZTE_NPU_TUN_V2_F_DL_DIRECT: u32 = 1 << 3;
+pub const ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST: u32 = 1 << 4;
+pub const ZTE_NPU_TUN_V2_F_LAN_MAC_ACL: u32 = 1 << 5;
+
+pub const ZTE_NPU_TUN_V2_S_ACTIVE: u32 = 1 << 0;
+pub const ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED: u32 = 1 << 1;
+pub const ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED: u32 = 1 << 2;
+pub const ZTE_NPU_TUN_V2_S_DL_DIRECT_READY: u32 = 1 << 3;
+pub const ZTE_NPU_TUN_V2_S_IS_ZX279132: u32 = 1 << 4;
+
+pub const ZTE_NPU_TUN_V2_MAX_V4_RANGES: usize = 16384;
+pub const ZTE_NPU_TUN_V2_MAX_V6_RANGES: usize = 16384;
+pub const ZTE_NPU_TUN_V2_MAX_MACS: usize = 256;
+pub const ZTE_NPU_TUN_V2_PORT_WORDS: usize = 4096;
+pub const ZTE_NPU_TUN_V2_PORT_BYTES: u32 = (ZTE_NPU_TUN_V2_PORT_WORDS * 4) as u32;
+pub const ZTE_NPU_TUN_V2_DIRECT_BATCH_MAX: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZteNpuIp4Range {
+    pub start_host: u32,
+    pub end_host: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZteNpuIp6Range {
+    pub start_hi: u64, // __be64 (network byte order)
+    pub start_lo: u64, // __be64 (network byte order)
+    pub end_hi: u64,   // __be64 (network byte order)
+    pub end_lo: u64,   // __be64 (network byte order)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZteNpuDirectIpItem {
+    pub family: u8,    // AF_INET (2) or AF_INET6 (10)
+    pub is_del: u8,    // 0 = insert/refresh TTL, 1 = delete
+    pub ttl_sec: u16,  // seconds (0 -> default 600s)
+    pub addr: [u8; 16], // network-byte-order IPv4 (first 4B) or IPv6 (16B)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ZteNpuTunV2Req {
+    pub version: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub route_fwmark: u32,
+    pub tun_name: [u8; 16],
+    pub lan_name: [u8; 16],
+    pub fakeip4_net: u32, // __be32
+    pub fakeip4_plen: u8,
+    pub fakeip6_plen: u8,
+    pub lan_mac_count: u16,
+    pub fakeip6_hi: u64, // __be64
+    pub fakeip6_lo: u64, // __be64
+
+    pub bypass_v4_count: u32,
+    pub bypass_v6_count: u32,
+    pub lan_acl_v4_count: u32,
+    pub lan_acl_v6_count: u32,
+    pub direct_batch_count: u32,
+    pub port_bitmap_bytes: u32,
+
+    pub bypass_v4_ptr: u64,
+    pub bypass_v6_ptr: u64,
+    pub lan_acl_v4_ptr: u64,
+    pub lan_acl_v6_ptr: u64,
+    pub lan_macs_ptr: u64,
+    pub port_bitmap_ptr: u64,
+    pub direct_batch_ptr: u64,
+
+    pub status_flags: u32,
+    pub direct_ht_entries: u32,
+    pub rx_fakeip_hits: u64,
+    pub rx_route_hits: u64,
+    pub rx_dport_bypasses: u64,
+    pub rx_cn_acl_bypasses: u64,
+    pub rx_direct_ht_hits: u64,
+    pub tx_dl_direct_pkts: u64,
+    pub tx_dl_sqm_punts: u64,
+}
+
+impl Default for ZteNpuTunV2Req {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<ZteNpuIp4Range>() == 8);
+const _: () = assert!(std::mem::size_of::<ZteNpuIp6Range>() == 32);
+const _: () = assert!(std::mem::size_of::<ZteNpuDirectIpItem>() == 20);
+const _: () = assert!(std::mem::size_of::<ZteNpuTunV2Req>() == 216);
+
+pub const ZTE_NPU_CTL_IOC_TUN_CFG_V2: c_ulong =
+    iowr::<ZteNpuTunV2Req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0e);
+const _: () = assert!(ZTE_NPU_CTL_IOC_TUN_CFG_V2 == 0xc0d8_4e0e);

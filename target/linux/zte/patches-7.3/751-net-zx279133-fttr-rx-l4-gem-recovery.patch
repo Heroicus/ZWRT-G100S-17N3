@@ -24,10 +24,12 @@ the GEM, and gate delivery with fttr_gem_list when non-empty.
 ---
 --- a/drivers/net/ethernet/zte/zx279133-fttr.c
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -637,6 +637,46 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+@@ -635,6 +635,46 @@
+ 	}
+ 	rcu_read_unlock();
  	return gem;
- }
- 
++}
++
 +/*
 + * Recover the subscriber GEM for a PPU L4-parsed RX frame from the FTTR
 + * source-MAC learning table.  Returns 0 when the SA is unknown or stale, so
@@ -66,14 +68,12 @@ the GEM, and gate delivery with fttr_gem_list when non-empty.
 +	}
 +	rcu_read_unlock();
 +	return 0;
-+}
-+
+ }
+ 
  static bool zx279133_fttr_fdb_has_mac_rcu(struct zx279133_eth *eth,
- 					  const u8 *mac, u16 vid)
- {
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -1949,6 +1949,15 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+@@ -2103,6 +2103,15 @@
  						dev_kfree_skb_any(skb);
  						goto release_desc;
  					}
@@ -91,7 +91,7 @@ the GEM, and gate delivery with fttr_gem_list when non-empty.
  						rcu_read_unlock();
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -2075,6 +2075,7 @@ void zx279133_fttr_hw_sync_locked(struct zx279133_eth *eth);
+@@ -2182,6 +2182,7 @@
  void zx279133_fttr_hw_clear_locked(struct zx279133_eth *eth);
  void zx279133_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gemport);
  bool zx279133_fttr_gem_allowed(struct zx279133_eth *eth, u16 gemport);

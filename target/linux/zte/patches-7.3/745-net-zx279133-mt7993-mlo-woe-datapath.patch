@@ -9,7 +9,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 ---
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
-@@ -375,7 +375,8 @@ static u8 zx279133_host_lookup_l2_mask(struct zx279133_host_manager *manager,
+@@ -376,7 +376,8 @@
  						     matches[i].is_static,
  						     &r_port, &r_bit))
  			continue;
@@ -19,7 +19,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			return 0;
  		if (!matches[i].aged_in_sw)
  			all_aged = false;
-@@ -823,12 +824,15 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
+@@ -834,12 +835,15 @@
  		for (i = 0; i < snap_cnt; i++) {
  			u16 npu_port = 0;
  			u8 br_bit = 0;
@@ -35,7 +35,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			for (j = 0; j < agg_cnt; j++) {
  				if (ether_addr_equal(agg[j].mac, snap[i].mac))
  					break;
-@@ -839,7 +843,11 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
+@@ -850,7 +854,11 @@
  				agg[j].mask = br_bit;
  				agg[j].aged = snap[i].aged_in_sw;
  				agg_cnt++;
@@ -48,7 +48,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				agg[j].conflict = true;
  				agg[j].mask = 0;
  			} else if (!agg[j].conflict) {
-@@ -1774,6 +1782,11 @@ struct zte_nppt_host *zx279133_host_lookup_get(struct zx279133_host_manager *man
+@@ -1786,6 +1794,11 @@
  			       zx279133_host_mac_hash(mac))
  		if (ether_addr_equal(host->mac, mac) && host->users &&
  		    !host->zombie) {
@@ -62,7 +62,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		}
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -1711,11 +1711,23 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+@@ -1865,11 +1865,23 @@
  				bool reorder_flag = !!(word1 & BIT(29));
  				u32 meta3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  
@@ -88,7 +88,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  					goto release_desc;
  				}
  
-@@ -3470,12 +3482,20 @@ int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
+@@ -3624,12 +3636,20 @@
  	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
  	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
  					((u32)(vport & 0x3fU) << 16));
@@ -112,7 +112,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	slot->ndev = NULL;
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -7140,7 +7140,7 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -7220,7 +7220,7 @@
  
  	/*
  	 * SDT 0x65 (bssid) is 128-bit ERAM: bnode[3..0] -> r36..r39.
@@ -121,7 +121,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	 *       [24] isolate | [23] hairpin_cpu | [22] mc2uc |
  	 *       [17:16]=0 (bypass Intel WAV600 hooks) | [7:0] wifi_bss_idx
  	 *  r37: [30:21] mc_wcid (0x3ff) | [20:12] 132 woe_qid (0x191/0x192) |
-@@ -7153,7 +7153,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -7233,7 +7233,8 @@
  		u32 woe_port = (band_idx & 1U) ? 0x32U : 0x31U;
  		u16 mc_tid_addr = ZX279133_WIFI_MC_TID_SLOT(band_idx) * 8U;
  		u32 policy_flags = extra_flags &
@@ -131,10 +131,12 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				    ZX279133_WIFI_VPORT_F_HAIRPIN_CPU |
  				    ZX279133_WIFI_VPORT_F_MC2UC);
  
-@@ -7185,6 +7186,105 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -7263,8 +7264,107 @@
+ 				   vport) : 0U;
+ 	return zx279133_smmu0_write(eth, sblk << 7, snode, 4,
  				    ZX279133_SMMU0_CMD_WRITE);
- }
- 
++}
++
 +/* Validate the exact AP link used for single-link D-16. Never infer
 + * the frequency from a link ID or the parity of a shared host vport.
 + */
@@ -182,8 +184,8 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +		return ret;
 +	return ssids[idx & 3U] == (BIT(31) | ((u32)band_idx << 24) | vport) ?
 +		0 : -EIO;
-+}
-+
+ }
+ 
 +int zx279133_np_mld_verify_locked(struct zx279133_eth *eth, u8 vport,
 +				 const u8 *addr, u8 bss, u32 policy, u8 band_idx)
 +{
@@ -239,7 +241,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
   * Even idx -> node[1]=r40, node[0]=r41; odd idx -> node[3]=r40, node[2]=r41.
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -474,6 +474,24 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
+@@ -474,6 +474,24 @@
  	 * reaping and resource drain completed. Never from hardware shutdown.
  	 */
  	if (eth->hardware_prepared) {
@@ -264,7 +266,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		if (eth->multi_port_mode && (!ret || ret == -EBUSY))
  			zx279133_l2br_sync_locked(np, ret);
  		if (!ret) {
-@@ -686,7 +704,19 @@ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
+@@ -686,7 +704,19 @@
  {
  	struct zx279133_eth *eth = np ? np->eth : NULL;
  
@@ -285,10 +287,12 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		zx279133_usb_dev_owned(eth, dev) ||
  		(zx279133_usb_is_candidate_dev(dev) &&
  		 !netif_is_bridge_port(dev) &&
-@@ -3280,6 +3310,83 @@ zx279133_br_fdb_find_port_rcu(struct net_device *br_dev,
+@@ -3278,8 +3308,85 @@
+ 	    ether_addr_equal(addr, port_dev->dev_addr))
+ 		return NULL;
  	return port_dev;
- }
- 
++}
++
 +/* The Host key has no VID. Do not steer a peer if the bridge's visible
 + * forwarding domains disagree on its owner. The independent Wi-Fi port
 + * carries only the untagged access network.
@@ -332,8 +336,8 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +			return false;
 +	}
 +	return true;
-+}
-+
+ }
+ 
 +int zte_nppt_wifi_peer_port(struct zte_nppt *np, const u8 *mac, u16 *port)
 +{
 +	struct zx279133_eth *eth = np ? np->eth : NULL;
@@ -369,7 +373,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
  				     u16 br_vid, int port_ifindex,
  				     bool allow_nolearn,
-@@ -5095,6 +5202,13 @@ struct zte_nppt_host *zte_nppt_host_lookup_get(struct zte_nppt *np, const u8 *ma
+@@ -5193,6 +5300,13 @@
  		if (zte_nppt_dev_port(np, port, &candidate) != ZX279133_FLOW_PORT_LAN ||
  		    !zx279133_nppt_host_port_valid(np, candidate))
  			continue;
@@ -385,10 +389,11 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			break;
 --- a/drivers/net/ethernet/zte/zx279133-offload.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload.c
-@@ -2054,6 +2054,28 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+@@ -2053,6 +2053,28 @@
+ 		     !data->vlan.tagged && !data->vlan_push)) {
  			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
  			return -EOPNOTSUPP;
- 		}
++		}
 +		/* Preserve the original same-device, VLAN and WAN checks above.
 +		 * FAST and the Host prerequisite below both use spec->gemport.
 +		 */
@@ -410,10 +415,9 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +						   "unsupported Wi-Fi link egress");
 +				return -EOPNOTSUPP;
 +			}
-+		}
+ 		}
  		/*
  		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
- 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
 @@ -51,6 +51,8 @@
@@ -425,7 +429,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  static atomic_t zx279133_wifi_static_key_refs = ATOMIC_INIT(0);
  static bool wifi_wmm_qos = true;
  static bool wifi_d15_en;
-@@ -408,6 +410,26 @@ zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
+@@ -408,6 +410,26 @@
  	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
  		return NULL;
  	idx = vport - ZX279133_WIFI_VPORT_BASE;
@@ -452,7 +456,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	if (!READ_ONCE(eth->wifi_slots[idx].used) ||
  	    READ_ONCE(eth->wifi_slots[idx].is_usb) ||
  	    !READ_ONCE(eth->wifi_slots[idx].up))
-@@ -696,6 +718,20 @@ void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
+@@ -696,6 +718,20 @@
  		dev_kfree_skb_any(skb);
  		return;
  	}
@@ -473,7 +477,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	{
  		unsigned int hroom = READ_ONCE(wifi_ndev->needed_headroom);
  		unsigned int troom = READ_ONCE(wifi_ndev->needed_tailroom);
-@@ -774,6 +810,11 @@ void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
+@@ -774,6 +810,11 @@
  		}
  	}
  
@@ -485,7 +489,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	rc = dev_queue_xmit(skb);
  	if (likely(!net_xmit_eval(rc))) {
  		atomic64_inc(&slot->dn_xmit_packets);
-@@ -890,6 +931,8 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -890,6 +931,8 @@
  			continue;
  		if (!zx279133_np_wifi_port_setup(eth, s->vport,
  						 READ_ONCE(s->is_wan))) {
@@ -494,7 +498,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			(void)zx279133_np_wltbl_bssid_write_locked(
  				eth, s->vport, s->bssid, s->band_idx,
  				s->bss_idx, zx279133_wifi_slot_policy_flags(s),
-@@ -901,7 +944,12 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -901,7 +944,12 @@
  	/* Re-queue active STAs to refresh SDT 0x6e ZCAM & SDT 0x67 TIDs */
  	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
@@ -508,7 +512,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			eth->wifi_stas[i].dirty = true;
  			any_sta_dirty = true;
  		}
-@@ -958,6 +1006,12 @@ void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth)
+@@ -958,6 +1006,12 @@
  		ops->quiesce_locked(eth);
  }
  
@@ -521,18 +525,18 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  static bool zx279133_mtk_woe_sta_present(const struct zx279133_eth *eth,
  					 const struct net_device *dev,
  					 const u8 *mac)
-@@ -971,10 +1025,17 @@ static bool zx279133_mtk_woe_sta_present(const struct zx279133_eth *eth,
+@@ -971,10 +1025,17 @@
  		return false;
  	if (zx279133_mtk_woe_dev_vport(eth, dev, &vport, NULL))
  		return false;
 +	{
 +		u16 peer = vport;
-+
+ 
 +		if (zx279133_wifi_peer_port((struct zx279133_eth *)eth, mac, &peer))
 +			return false;
 +		vport = peer;
 +	}
- 
++
  	spin_lock_irqsave((spinlock_t *)&eth->wifi_sta_lock, flags);
  	for_each_set_bit(i, eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS) {
 -		if (eth->wifi_stas[i].valid &&
@@ -540,7 +544,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		    eth->wifi_stas[i].vport == vport &&
  		    ether_addr_equal(eth->wifi_stas[i].mac, mac)) {
  			found = true;
-@@ -1083,7 +1144,7 @@ zx279133_mtk_woe_sta_snapshot(const struct zx279133_eth *eth,
+@@ -1083,7 +1144,7 @@
  
  		if (cnt >= max_entries)
  			break;
@@ -549,7 +553,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		    sta->vport < ZX279133_WIFI_VPORT_BASE ||
  		    sta->vport > ZX279133_WIFI_VPORT_MAX)
  			continue;
-@@ -1125,7 +1186,7 @@ bool zx279133_wifi_sta_on_vport(const struct zx279133_eth *eth,
+@@ -1125,7 +1186,7 @@
  			const struct zx279133_wifi_sta_entry *sta =
  				&eth->wifi_stas[i];
  
@@ -558,7 +562,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			    ether_addr_equal(sta->mac, mac)) {
  				found = true;
  				break;
-@@ -1266,6 +1327,35 @@ void zx279133_wifi_notify_woe_mode(bool woe_hw_active)
+@@ -1266,6 +1327,35 @@
  }
  EXPORT_SYMBOL_GPL(zx279133_wifi_notify_woe_mode);
  
@@ -594,7 +598,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
  				  struct net_device *dev,
  				  u8 bss_idx, u8 band_idx, bool explicit_reg)
-@@ -1287,21 +1377,25 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
+@@ -1287,21 +1377,25 @@
  		}
  	}
  
@@ -623,7 +627,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  					slot = &eth->wifi_slots[i];
  					break;
  				}
-@@ -1355,6 +1449,8 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
+@@ -1355,6 +1449,8 @@
  				want_parity = band_idx & 1U;
  				for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
  					if (!eth->wifi_slots[i].used &&
@@ -632,10 +636,12 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  					    (i & 1U) == want_parity) {
  						ns = &eth->wifi_slots[i];
  						break;
-@@ -1409,6 +1505,37 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
- 	return assigned_vport;
- }
+@@ -1407,6 +1503,37 @@
  
+ 	queue_work(system_percpu_wq, &eth->wifi_sync_work);
+ 	return assigned_vport;
++}
++
 +static void zx279133_mld5_retire(struct zx279133_eth *eth,
 +				struct zx279133_wifi_sta_entry *sta);
 +
@@ -665,12 +671,10 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +		changed = true;
 +	}
 +	return changed;
-+}
-+
+ }
+ 
  static void zx279133_wifi_unbind_dev(struct zx279133_eth *eth,
- 				     struct net_device *dev)
- {
-@@ -1434,6 +1561,14 @@ static void zx279133_wifi_unbind_dev(struct zx279133_eth *eth,
+@@ -1434,6 +1561,14 @@
  
  	was_up = slot->up;
  	vport = slot->vport;
@@ -685,7 +689,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	if (slot->gro_disabled) {
  		saved_gro = slot->gro_lro_saved;
  		slot->gro_lro_saved = 0;
-@@ -1771,27 +1906,31 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+@@ -1771,27 +1906,31 @@
  			break;
  		}
  		if (changed) {
@@ -693,9 +697,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 -			if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC) {
 -				unsigned long flags;
 -				bool any_sta = false;
-+			unsigned long flags;
-+			bool any_sta = false;
- 
+-
 -				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 -				for_each_set_bit(i, eth->wifi_wcid_valid,
 -						 ZX279133_WIFI_MAX_WCIDS) {
@@ -711,6 +713,9 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 -				if (any_sta)
 -					mod_delayed_work(system_percpu_wq,
 -							 &eth->wifi_sta_work, 0);
++			unsigned long flags;
++			bool any_sta = false;
++
 +			/* An active test binding must not outlive its bridge policy.
 +			 * Leave regular stations on their existing MC-to-UC path.
 +			 */
@@ -736,7 +741,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		}
  	}
  	rcu_read_unlock();
-@@ -1880,7 +2019,9 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
+@@ -1880,7 +2019,9 @@
  	bss_idx = READ_ONCE(sl->bss_idx);
  	extra_flags = zx279133_wifi_slot_policy_flags(sl);
  	mutex_lock(&eth->datapath_lock);
@@ -747,10 +752,11 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		ret = zx279133_np_wltbl_bssid_write_locked(eth, vport, bssid,
  							   band_idx, bss_idx,
  							   extra_flags, valid);
-@@ -1889,6 +2030,280 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
+@@ -1888,7 +2029,281 @@
+ 	return ret;
  }
  EXPORT_SYMBOL_GPL(zte_wltbl_bssid_update);
- 
++
 +/* Shared by AP link removal and the normal STA retirement path. */
 +static void zx279133_mld5_retire(struct zx279133_eth *eth,
 +				struct zx279133_wifi_sta_entry *sta)
@@ -825,7 +831,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +		live |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
 +	if (br_port_flag_is_set(dev, BR_MULTICAST_TO_UNICAST))
 +		live |= ZX279133_WIFI_VPORT_F_MC2UC;
-+
+ 
 +	ok = cached == live && (!live || READ_ONCE(eth->ppu_wifi_d17_loaded)) &&
 +	     (!READ_ONCE(sl->mld5_pinned) || READ_ONCE(sl->mld5_policy) == live);
 +out:
@@ -1028,10 +1034,11 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  /*
   * Build 256-bit (8-word) SE Hash SDT 0x6e (staid) ZCAM entry:
   *   bytes[31]     = 0xc0 (width=2, age=0, hash_id=0)
-@@ -1965,6 +2380,294 @@ static void zx279133_wifi_mul_zcam_build(u32 words[4], const u8 *mac,
+@@ -1964,7 +2379,295 @@
+ 
  #define ZX279133_WIFI_BA_DEL_MAX_RETRIES	3U
  #define ZX279133_WIFI_BA_SETUP_MAX_RETRIES	5U
- 
++
 +/* All three helpers are called with wifi_sta_lock held. On persistent
 + * hardware errors leave the entry dirty and wait for a real state change.
 + */
@@ -1247,7 +1254,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +	mutex_lock(&zx279133_wifi_reg_lock);
 +	child = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
 +	sta = &eth->wifi_stas[wcid];
-+
+ 
 +	ret = -ESTALE;
 +	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +	if (!zx279133_mld_ps_owned(eth, child, wcid, vport, mac))
@@ -1323,7 +1330,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  {
  	struct zx279133_eth *eth =
-@@ -1972,7 +2675,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -1972,7 +2675,7 @@
  			     wifi_sta_work);
  	struct zte_nppt *np = READ_ONCE(eth->flow_offload);
  	static const u32 zeros[8] = {};
@@ -1332,7 +1339,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	unsigned int i;
  
  	if (!np)
-@@ -2134,11 +2837,20 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2134,11 +2837,20 @@
  					continue;
  				}
  			}
@@ -1353,7 +1360,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			if (snap.valid) {
  				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
  					if (eth->wifi_bas[b].valid &&
-@@ -2155,34 +2867,60 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2155,34 +2867,60 @@
  			}
  			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  
@@ -1398,7 +1405,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				}
 +			}
 +			if (snap.zcam_valid || snap.mul_zcam_valid) {
-+				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +				eth->wifi_stas[i].zcam_valid = snap.zcam_valid;
 +				eth->wifi_stas[i].mul_zcam_valid = snap.mul_zcam_valid;
 +				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
@@ -1421,7 +1428,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +				}
 +				if (!ret && snap.mld5)
 +					ret = zx279133_mld5_program(eth, &snap);
- 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +				if (ret)
 +					retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
 +				/* A second withdrawal can mark the old WCID dirty
@@ -1434,7 +1441,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				if (!eth->wifi_stas[i].valid && !eth->wifi_stas[i].dirty) {
  					if (eth->wifi_stas[i].sta_slot <
  					    ZX279133_WIFI_MAX_STA_SLOTS)
-@@ -2195,6 +2933,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2195,6 +2933,7 @@
  					eth->wifi_stas[i].dl_plcr_en = false;
  					eth->wifi_stas[i].dl_plcr_bucket = 0;
  					eth->wifi_stas[i].hw_programmed = false;
@@ -1442,7 +1449,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				}
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				continue;
-@@ -2222,6 +2961,14 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2222,6 +2961,14 @@
  			    snap.sta_slot >= ZX279133_WIFI_MAX_STA_SLOTS)
  				continue;
  
@@ -1457,7 +1464,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			key16[0] = snap.mac[5];
  			key16[1] = snap.mac[4];
  			key16[2] = snap.mac[3];
-@@ -2231,17 +2978,54 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2231,17 +2978,54 @@
  			ret = zte_nppt_zcam_alloc(np, key16,
  						  ZX279133_WLTBL_STAID_SELECTOR,
  						  &zb, &zc, &za);
@@ -1518,7 +1525,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  
  			/* OEM STA UP order: populate all 8 TIDs in SDT 0x67 BEFORE writing ZCAM */
  			for (t = 0; t < 8U; t++)
-@@ -2257,15 +3041,43 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2257,15 +3041,43 @@
  						       snap.dl_plcr_bucket);
  			ret = zte_nppt_zcam_write(np, zb, zc, za, words, 8);
  			if (ret) {
@@ -1564,7 +1571,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  					snap.vport >= ZX279133_WIFI_VPORT_BASE &&
  					snap.vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
  					READ_ONCE(eth->wifi_slots[snap.vport -
-@@ -2312,6 +3124,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2312,6 +3124,8 @@
  				    eth->wifi_stas[i].dirty) {
  					eth->wifi_stas[i].dirty = true;
  					retry = true;
@@ -1573,7 +1580,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				}
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  			}
-@@ -2483,7 +3297,13 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2483,7 +3297,13 @@
  
  	zte_nppt_end(np);
  
@@ -1588,7 +1595,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		zx279133_nppt_queue_l2_fdb_sync(np);
  		zx279133_flow_offload_resync(eth);
  	}
-@@ -2497,8 +3317,9 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2497,8 +3317,9 @@
   * P0 Guardrail #5: Roaming-safe STA/WCID ownership tracker (SDT 0x6e + 0x67).
   * During 2.4G <-> 5G roaming, the old band frequently fires a delayed sta_del
   * after the client has already associated on the new band. Reject deletes whose
@@ -1600,7 +1607,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
   */
  int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
  {
-@@ -2507,16 +3328,22 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2507,16 +3328,22 @@
  	struct zx279133_wifi_slot *vslot;
  	unsigned long flags;
  	bool need_work = false;
@@ -1624,7 +1631,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		return -ENODEV;
  	}
  
-@@ -2526,6 +3353,15 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2526,6 +3353,15 @@
  	if (valid) {
  		unsigned int j, b;
  
@@ -1640,7 +1647,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		/*
  		 * Cross-band roaming eviction: if this MAC already has an
  		 * active entry under another WCID (e.g. 2.4G <-> 5G roam before
-@@ -2544,6 +3380,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2544,6 +3380,7 @@
  				other->valid = false;
  				__clear_bit(j, eth->wifi_wcid_valid);
  				other->dirty = true;
@@ -1648,7 +1655,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
  					if (eth->wifi_bas[b].valid &&
  					    eth->wifi_bas[b].wcid == j &&
-@@ -2611,14 +3448,17 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2611,14 +3448,17 @@
  		WRITE_ONCE(sta->last_hw_active, jiffies);
  		sta->valid = true;
  		__set_bit(wcid, eth->wifi_wcid_valid);
@@ -1667,7 +1674,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			sta->dirty = true;
  			need_work = true;
  			/* Tear down all HW BA sessions owned by this STA */
-@@ -2632,6 +3472,11 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2632,6 +3472,11 @@
  			}
  		} else if (sta->valid) {
  			atomic64_inc(&eth->wifi_roam_stale_del_ignored);
@@ -1679,7 +1686,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		}
  	}
  out_unlock:
-@@ -2639,7 +3484,19 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -2639,7 +3484,19 @@
  	if (need_work)
  		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
  	rcu_read_unlock();
@@ -1700,10 +1707,13 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  }
  EXPORT_SYMBOL_GPL(zte_wltbl_sta_update);
  
-@@ -3015,6 +3872,42 @@ static void zx279133_mtk_woe_netdev_event(struct zx279133_eth *eth,
- 	}
- }
- 
+@@ -3012,7 +3869,43 @@
+ 		break;
+ 	default:
+ 		break;
++	}
++}
++
 +/* NETDEV_CHANGEUPPER can precede the bridge flag being cleared. Use
 + * the unlink notification itself. Never wait for hardware under RTNL.
 + */
@@ -1723,7 +1733,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +	} else if (event != NETDEV_DOWN &&
 +		   (event != NETDEV_CHANGE || netif_carrier_ok(dev))) {
 +		return;
-+	}
+ 	}
 +
 +	mutex_lock(&zx279133_wifi_reg_lock);
 +	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
@@ -1738,12 +1748,10 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +	mutex_unlock(&zx279133_wifi_reg_lock);
 +	if (retire)
 +		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
-+}
-+
+ }
+ 
  static int zx279133_wifi_netdev_event(struct notifier_block *nb,
- 				      unsigned long event, void *ptr)
- {
-@@ -3028,6 +3921,8 @@ static int zx279133_wifi_netdev_event(struct notifier_block *nb,
+@@ -3028,6 +3921,8 @@
  	if (zx279133_usb_is_candidate_dev(dev) ||
  	    zx279133_usb_dev_owned(eth, dev))
  		return NOTIFY_DONE;
@@ -1752,7 +1760,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	if (ops && ops->netdev_event)
  		ops->netdev_event(eth, event, dev);
  	return NOTIFY_DONE;
-@@ -3181,6 +4076,17 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3181,6 +4076,17 @@
  	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
  		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
  
@@ -1770,7 +1778,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		if (!sl->used || sl->is_usb)
  			continue;
  		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
-@@ -3246,20 +4152,27 @@ const struct zte_woe_ops zx279133_mtk_woe_ops = {
+@@ -3246,20 +4152,27 @@
  #endif
  };
  
@@ -1805,7 +1813,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	rtnl_lock();
  	zx279133_wifi_sync_gro_rtnl(eth, true);
  	rtnl_unlock();
-@@ -3405,7 +4318,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+@@ -3405,7 +4318,7 @@
  
  	ret = zte_wifi_offload_set_rx_hook(zx279133_wifi_offload_rx_cb);
  	if (ret) {
@@ -1814,7 +1822,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		return ret;
  	}
  
-@@ -3413,16 +4326,19 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+@@ -3413,16 +4326,19 @@
  	ret = register_netdevice_notifier(&eth->wifi_netdev_nb);
  	if (ret) {
  		zte_wifi_offload_clear_rx_hook(zx279133_wifi_offload_rx_cb);
@@ -1839,7 +1847,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -51,6 +51,9 @@ struct seq_file;
+@@ -51,6 +51,9 @@
  #define ZX279133_WLTBL_MUL_FOOTER	0xa7U
  #define ZX279133_WLTBL_MUL_SELECTOR	0x07U
  
@@ -1849,7 +1857,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  /* SDT 0x65 (bssid) bnode[3] (r36) Phase C zfp-wmm per-VAP policy bits */
  #define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* zfp-wmm: 0-CPU hairpin DROP -> PC 4256 */
  #define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* zfp-wmm: hairpin CPU 0x65 trap -> PC 4789 */
-@@ -73,6 +76,10 @@ struct zx279133_wifi_sta_entry {
+@@ -73,6 +76,10 @@
  	u8 mul_zcell;
  	u8 mul_zaddr;
  	u8 dl_plcr_bucket;
@@ -1860,7 +1868,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	bool dl_plcr_en;
  	unsigned long last_hw_active;
  	bool valid;
-@@ -127,6 +134,19 @@ struct zx279133_wifi_slot {
+@@ -127,6 +134,19 @@
  	bool hairpin_cpu;
  	bool mc2uc;
  	bool is_mesh_backhaul;
@@ -1880,7 +1888,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	bool gro_disabled;
  	netdev_features_t gro_lro_saved;
  	u8 bssid[ETH_ALEN];
-@@ -151,6 +171,9 @@ void zx279133_wifi_set_usb_slot_up(struct zx279133_eth *eth, bool up);
+@@ -151,6 +171,9 @@
  void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
  				   struct net_device *ndev);
  void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth);
@@ -1890,7 +1898,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
  			    const struct net_device *dev,
  			    u8 *vport, bool *is_wan);
-@@ -169,6 +192,7 @@ void zx279133_wifi_note_tun_xmit(struct zx279133_eth *eth, u8 vport,
+@@ -169,6 +192,7 @@
  void zx279133_wifi_notify_woe_mode(bool woe_hw_active);
  u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
  				 int new_ifindex, bool all_backhaul);
@@ -1898,7 +1906,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  void zx279133_wifi_sync_rls_irq(void);
  void __iomem *zx279133_wifi_get_nppt_base(void);
  bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
-@@ -181,6 +205,13 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -181,6 +205,13 @@
  					 const u8 *bssid, u8 band_idx,
  					 u8 bss_idx, u32 extra_flags,
  					 bool valid);
@@ -1914,7 +1922,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				       u8 band_idx, u8 baid, bool baid_valid,
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -144,6 +144,8 @@ struct zte_woe_port_ctx {
+@@ -144,6 +144,8 @@
  	bool irqs_requested;
  	bool initialized;
  	bool enabled;
@@ -1923,7 +1931,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	bool hw_tx_doorbell;
  	u32 chip_id;
  	u32 bus_type;
-@@ -227,6 +229,8 @@ struct zte_woe_dev {
+@@ -227,6 +229,8 @@
  	size_t ddr_size;
  	void *ddr_virt;
  	bool has_reserved_ddr;
@@ -1932,7 +1940,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  
  	/* ZX279133 shared IRQ, shared RMW reg lock & global TKPLA state */
  	int shared_tx_irq;
-@@ -258,6 +262,7 @@ struct zte_woe_dev {
+@@ -258,6 +262,7 @@
  };
  
  static struct zte_woe_dev *g_zte_woe;
@@ -1940,7 +1948,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  static DEFINE_MUTEX(g_zte_woe_singleton_lock);
  
  static inline u32 zte_woe_readl(struct zte_woe_port_ctx *p, u32 off)
-@@ -637,7 +642,7 @@ static void zte_woe_133_tkpla_tasklet_fn(struct tasklet_struct *t)
+@@ -637,7 +642,7 @@
  			spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
  			continue;
  		}
@@ -1949,7 +1957,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  			writel(readl(w->base + ZX133_WOE_TX_INT_EN) | BIT(12),
  			       w->base + ZX133_WOE_TX_INT_EN);
  		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
-@@ -1422,7 +1427,7 @@ bool zte_woe_available(void)
+@@ -1422,7 +1427,7 @@
  }
  EXPORT_SYMBOL_GPL(zte_woe_available);
  
@@ -1958,10 +1966,11 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  {
  	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
  	unsigned int i;
-@@ -1435,6 +1440,18 @@ bool zte_woe_any_enabled(void)
+@@ -1434,6 +1439,18 @@
+ 			return true;
  	}
  	return false;
- }
++}
 +
 +/* G100 uses a single PPU switch for both radios. Keep the IRQ machinery
 + * live during partial setup without publishing an unusable datapath.
@@ -1973,11 +1982,10 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +	if (w && w->paired_ports)
 +		return smp_load_acquire(&w->pair_ready);
 +	return zte_woe_port_running();
-+}
+ }
  EXPORT_SYMBOL_GPL(zte_woe_any_enabled);
  
- int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
-@@ -1550,7 +1567,7 @@ int zte_woe_register_wifi_ops(u32 woe_id, const struct zte_woe_wifi_ops *ops,
+@@ -1550,7 +1567,7 @@
  			w->rx_133_irq_throttled = false;
  			w->tx_133_irq_disabled = false;
  			w->rx_133_irq_disabled = false;
@@ -1986,7 +1994,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  				writel(0U, w->base + ZX133_WOE_TX_INT_EN);
  				writel(0U, w->base + ZX133_WOE_TX_INT_STATUS);
  				(void)readl(w->base + ZX133_WOE_TX_INT_STATUS);
-@@ -2143,6 +2160,16 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2143,6 +2160,16 @@
  	mutex_lock(&w->lock);
  	p = &w->ports[woe_id];
  	if (p->initialized) {
@@ -2003,7 +2011,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		mutex_unlock(&w->lock);
  		return p;
  	}
-@@ -2187,20 +2214,22 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2187,20 +2214,22 @@
  			tok_depth = buf_depth;
  	}
  
@@ -2032,7 +2040,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	}
  
  	p->tx_ring_depth = tx_depth;
-@@ -2383,6 +2412,18 @@ int woe_enable(u32 woe_id, u32 enable)
+@@ -2383,6 +2412,18 @@
  		mutex_unlock(&w->lock);
  		return -EINVAL;
  	}
@@ -2051,7 +2059,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  
  	if (zte_woe_is_132(w)) {
  		val = zte_woe_readl(p, ZX132_WOE_CTRL);
-@@ -2464,6 +2505,11 @@ int woe_enable(u32 woe_id, u32 enable)
+@@ -2464,6 +2505,11 @@
  			val &= ~(ZTE_WOE_CTRL_ENABLE | ZTE_WOE_CTRL_TX_EN |
  				 ZTE_WOE_CTRL_RX_EN);
  		writel(val, w->base + ZX133_WOE_CTRL);
@@ -2063,7 +2071,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
  	}
  	mutex_unlock(&w->lock);
-@@ -2572,6 +2618,8 @@ int woe_set_ser_mode(u32 woe_id, u32 mode)
+@@ -2572,6 +2618,8 @@
  			       w->base + ZX133_WOE_RX_SER_CTRL);
  			(void)readl(w->base + ZX133_WOE_RX_SER_CTRL);
  		}
@@ -2072,7 +2080,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
  	}
  	return 0;
-@@ -2716,6 +2764,8 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -2716,6 +2764,8 @@
  	p->last_notified_wr = 0;
  	p->last_txd_rd = 0;
  	p->consec_empty_tx_irqs = 0;
@@ -2081,7 +2089,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	spin_unlock_irqrestore(&p->tx_lock, flags);
  	return 0;
  }
-@@ -3980,6 +4030,9 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -3980,6 +4030,9 @@
  
  	w->dev = dev;
  	w->soc = soc;
@@ -2093,7 +2101,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  	spin_lock_init(&w->hw_reg_lock);
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
-@@ -11,7 +11,7 @@ struct zte_nppt_vlan;
+@@ -11,7 +11,7 @@
  struct seq_file;
  
  /* Current fast-flow lease. These are configured resources, not silicon limits. */
@@ -2102,7 +2110,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  #define ZTE_NPPT_FAST_IKEY_DEPTH	4096
  #define ZX279132_FAST_IKEY_DEPTH	8192U
  /* Factory statistics layout. Flowtable endpoint groups share these slots;
-@@ -165,6 +165,8 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon_vid(struct zte_nppt *np,
+@@ -165,6 +165,8 @@
  						       u16 *port, u8 *pon_tcont,
  						       u16 *pon_wire_vid,
  						       int *pon_rc);
@@ -2113,7 +2121,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
  /* VID0 LAN Host format only; no VLAN-aware FDB or automatic learning ABI. */
 --- a/include/linux/zte_woe.h
 +++ b/include/linux/zte_woe.h
-@@ -490,6 +490,15 @@ bool zte_woe_rx_slab_any_active(void);
+@@ -490,6 +490,15 @@
  int zte_wifi_vport_register(struct net_device *dev, u8 bss_idx, u8 band_idx);
  void zte_wifi_vport_unregister(struct net_device *dev);
  int zte_wifi_get_vport(struct net_device *dev);

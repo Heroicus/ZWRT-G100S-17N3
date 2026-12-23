@@ -10,6 +10,5 @@ OLD_IF="${ZMESH_OLD_IFNAME:-$ZMESH_IFNAME}"
 
 if command -v bridge >/dev/null 2>&1; then
 	bridge fdb del "$ZMESH_STA_MAC" dev "$OLD_IF" master 2>/dev/null || true
-	bridge fdb del "$ZMESH_STA_MAC" dev "$OLD_IF" self 2>/dev/null || true
 fi
 exit 0

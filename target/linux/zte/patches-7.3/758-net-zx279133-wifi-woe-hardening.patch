@@ -49,7 +49,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
  #include <linux/interrupt.h>
  #include <linux/mdio.h>
  #include <linux/netdevice.h>
-@@ -1601,8 +1602,11 @@
+@@ -1676,8 +1677,11 @@
  	spinlock_t wifi_reorder_lock;
  	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	DECLARE_BITMAP(wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
@@ -407,7 +407,15 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -					zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
 -							      snap.zaddr);
 -					snap.zcam_valid = false;
--				}
++			if (!snap.valid) {
++				if (snap.zcam_valid) {
++					if (!zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
++								  snap.zaddr, zeros, 8)) {
++						zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
++								      snap.zaddr);
++						snap.zcam_valid = false;
++					}
+ 				}
 -			}
 -			if (snap.mul_zcam_valid) {
 -				if (!zte_nppt_zcam_write(np, snap.mul_zblock,
@@ -416,7 +424,15 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -					zte_nppt_zcam_release(np, snap.mul_zblock,
 -							      snap.mul_zcell, snap.mul_zaddr);
 -					snap.mul_zcam_valid = false;
--				}
++				if (snap.mul_zcam_valid) {
++					if (!zte_nppt_zcam_write(np, snap.mul_zblock,
++								  snap.mul_zcell,
++								  snap.mul_zaddr, zeros, 4)) {
++						zte_nppt_zcam_release(np, snap.mul_zblock,
++								      snap.mul_zcell, snap.mul_zaddr);
++						snap.mul_zcam_valid = false;
++					}
+ 				}
 -			}
 -			if (snap.zcam_valid || snap.mul_zcam_valid) {
 -				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
@@ -427,24 +443,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -				continue;
 -			}
 -
- 			if (!snap.valid) {
-+				if (snap.zcam_valid) {
-+					if (!zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
-+								  snap.zaddr, zeros, 8)) {
-+						zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
-+								      snap.zaddr);
-+						snap.zcam_valid = false;
-+					}
-+				}
-+				if (snap.mul_zcam_valid) {
-+					if (!zte_nppt_zcam_write(np, snap.mul_zblock,
-+								  snap.mul_zcell,
-+								  snap.mul_zaddr, zeros, 4)) {
-+						zte_nppt_zcam_release(np, snap.mul_zblock,
-+								      snap.mul_zcell, snap.mul_zaddr);
-+						snap.mul_zcam_valid = false;
-+					}
-+				}
+-			if (!snap.valid) {
 +				if (snap.zcam_valid || snap.mul_zcam_valid) {
 +					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +					eth->wifi_stas[i].zcam_valid = snap.zcam_valid;
@@ -488,16 +487,11 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
  					eth->wifi_stas[i].dl_plcr_bucket = 0;
 -					eth->wifi_stas[i].hw_programmed = false;
  					eth->wifi_stas[i].sync_retries = 0;
-+				} else if (eth->wifi_stas[i].valid ||
-+					   eth->wifi_stas[i].dirty) {
-+					eth->wifi_stas[i].dirty = true;
-+					retry = true;
-+					retry_fast = true;
- 				}
- 				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
- 				continue;
- 			}
- 
+-				}
+-				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+-				continue;
+-			}
+-
 -			/* Release prior ZCAM slots before reprogramming valid STA */
 -			if (snap.zcam_valid) {
 -				(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
@@ -546,6 +540,59 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 -				continue;
 -			}
+-
+-			/* Reserve the ZCAM slot first, but keep the MAC lookup
+-			 * invisible until all eight SDT 0x67 writes succeed.
+-			 * Reuse existing BAIDs and TCF QID on refresh.
+-			 */
+-			ret = zx279133_tcf_admit_locked(eth, &snap);
+-			stage = ret ? "tcf" : "tid";
+-			for (t = 0; t < 8U && !ret; t++)
+-				ret = zx279133_np_wltbl_tid_write_locked(
+-					eth, snap.sta_slot * 8U + t,
+-					snap.band_idx, tid_baid[t],
+-					tid_ba_valid[t], true);
+-
+-			/* The station owner can change while accessing the NPU.
+-			 * Do not charge a new owner for a stale write failure.
+-			 */
+-			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-			if (snap.mld5 && (ret || !READ_ONCE(eth->wifi_woe_hw_active) ||
+-					  !READ_ONCE(eth->wifi_woe_ppu_armed) ||
+-					  !zx279133_mld5_policy_ready(eth,
+-						&eth->wifi_slots[snap.mld5_parent -
+-							ZX279133_WIFI_VPORT_BASE])))
+-				zx279133_mld5_retire(eth, &eth->wifi_stas[i],
+-						      ret ? stage : "policy", ret ?: -ESTALE);
+-			if (ret || !eth->wifi_stas[i].valid ||
+-			    eth->wifi_stas[i].dirty) {
+-				eth->wifi_stas[i].hw_programmed = false;
+-				if (eth->wifi_stas[i].dirty ||
+-				    !eth->wifi_stas[i].valid) {
++				} else if (eth->wifi_stas[i].valid ||
++					   eth->wifi_stas[i].dirty) {
+ 					eth->wifi_stas[i].dirty = true;
+ 					retry = true;
+-				} else {
+-					retry |= zx279133_wifi_sta_retry(
+-						&eth->wifi_stas[i]);
++					retry_fast = true;
+ 				}
+ 				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+-				/* No ZCAM write was attempted. The TID slot stays
+-				 * owned until reprogrammed or successfully cleared.
+-				 */
+-				zte_nppt_zcam_release(np, zb, zc, za);
+ 				continue;
+ 			}
+-			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 
+-			/* OEM STA UP order: populate all 8 TIDs in SDT 0x67 BEFORE writing ZCAM */
+-			for (t = 0; t < 8U; t++)
+-				(void)zx279133_np_wltbl_tid_write_locked(
+-					eth, snap.sta_slot * 8U + t,
+-					snap.band_idx, tid_baid[t],
+-					tid_ba_valid[t], true);
 +			{
 +				bool valid_target =
 +					is_valid_ether_addr(snap.mac) &&
@@ -558,7 +605,26 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +					snap.zcam_vport != snap.vport ||
 +					snap.zcam_band_idx != snap.band_idx;
 +				bool mul_still_live = snap.mul_zcam_valid;
-+
+ 
+-			zx279133_wifi_staid_zcam_build(words, snap.mac, snap.wcid,
+-						       snap.vport, snap.sta_slot * 8U,
+-						       snap.bss_idx,
+-						       snap.dl_plcr_en,
+-						       snap.dl_plcr_bucket);
+-			ret = zte_nppt_zcam_write(np, zb, zc, za, words, 8);
+-			if (ret) {
+-				/* Completion is uncertain. Erase before reusing. */
+-				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-				eth->wifi_stas[i].zblock = zb;
+-				eth->wifi_stas[i].zcell = zc;
+-				eth->wifi_stas[i].zaddr = za;
+-				eth->wifi_stas[i].zcam_valid = true;
+-				if (snap.mld5)
+-					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "zcam_write", ret);
+-				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
+-				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+-				continue;
+-			}
 +				if (!valid_target) {
 +					if (snap.zcam_valid) {
 +						if (!zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
@@ -600,17 +666,12 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +					continue;
 +				}
  
--			/* Reserve the ZCAM slot first, but keep the MAC lookup
--			 * invisible until all eight SDT 0x67 writes succeed.
--			 * Reuse existing BAIDs and TCF QID on refresh.
+-			/* A withdrawal may have raced the sleeping ZCAM write.
+-			 * Erase a stale result now. If erase is uncertain, retain
+-			 * the address for the next delete pass.
 -			 */
--			ret = zx279133_tcf_admit_locked(eth, &snap);
--			stage = ret ? "tcf" : "tid";
--			for (t = 0; t < 8U && !ret; t++)
--				ret = zx279133_np_wltbl_tid_write_locked(
--					eth, snap.sta_slot * 8U + t,
--					snap.band_idx, tid_baid[t],
--					tid_ba_valid[t], true);
+-			if (snap.mld5) {
+-				bool stale;
 +				if (!same_zcam_key) {
 +					/* Key changed: safely erase & release prior ZCAM slots */
 +					if (snap.zcam_valid) {
@@ -642,29 +703,12 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +					}
 +				}
  
--			/* The station owner can change while accessing the NPU.
--			 * Do not charge a new owner for a stale write failure.
--			 */
--			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
--			if (snap.mld5 && (ret || !READ_ONCE(eth->wifi_woe_hw_active) ||
--					  !READ_ONCE(eth->wifi_woe_ppu_armed) ||
--					  !zx279133_mld5_policy_ready(eth,
--						&eth->wifi_slots[snap.mld5_parent -
--							ZX279133_WIFI_VPORT_BASE])))
--				zx279133_mld5_retire(eth, &eth->wifi_stas[i],
--						      ret ? stage : "policy", ret ?: -ESTALE);
--			if (ret || !eth->wifi_stas[i].valid ||
--			    eth->wifi_stas[i].dirty) {
--				eth->wifi_stas[i].hw_programmed = false;
--				if (eth->wifi_stas[i].dirty ||
--				    !eth->wifi_stas[i].valid) {
--					eth->wifi_stas[i].dirty = true;
 +				ret = snap.mld5 ? zx279133_mld5_program(eth, &snap) : 0;
 +				if (ret) {
 +					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "program", ret);
 +					spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
- 					retry = true;
++					retry = true;
 +					retry_fast = true;
 +					continue;
 +				}
@@ -673,9 +717,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +					zb = snap.zblock;
 +					zc = snap.zcell;
 +					za = snap.zaddr;
- 				} else {
--					retry |= zx279133_wifi_sta_retry(
--						&eth->wifi_stas[i]);
++				} else {
 +					key16[0] = snap.mac[5];
 +					key16[1] = snap.mac[4];
 +					key16[2] = snap.mac[3];
@@ -709,19 +751,12 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +						spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 +						continue;
 +					}
- 				}
--				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
--				/* No ZCAM write was attempted. The TID slot stays
--				 * owned until reprogrammed or successfully cleared.
++				}
 +
 +				/* Reserve the ZCAM slot first, but keep the MAC lookup
 +				 * invisible until all eight SDT 0x67 writes succeed.
 +				 * Reuse existing BAIDs and TCF QID on refresh.
- 				 */
--				zte_nppt_zcam_release(np, zb, zc, za);
--				continue;
--			}
--			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++				 */
 +				ret = zx279133_tcf_admit_locked(eth, &snap);
 +				stage = ret ? "tcf" : "tid";
 +				if (!ret && (!same_zcam_key || !snap.tid_programmed || topo_delta)) {
@@ -731,33 +766,13 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +							snap.band_idx, tid_baid[t],
 +							tid_ba_valid[t], true);
 +				}
- 
--			/* OEM STA UP order: populate all 8 TIDs in SDT 0x67 BEFORE writing ZCAM */
--			for (t = 0; t < 8U; t++)
--				(void)zx279133_np_wltbl_tid_write_locked(
--					eth, snap.sta_slot * 8U + t,
--					snap.band_idx, tid_baid[t],
--					tid_ba_valid[t], true);
--
--			zx279133_wifi_staid_zcam_build(words, snap.mac, snap.wcid,
--						       snap.vport, snap.sta_slot * 8U,
--						       snap.bss_idx,
--						       snap.dl_plcr_en,
--						       snap.dl_plcr_bucket);
--			ret = zte_nppt_zcam_write(np, zb, zc, za, words, 8);
--			if (ret) {
--				/* Completion is uncertain. Erase before reusing. */
++
 +				/* The station owner can change while accessing the NPU.
 +				 * Do not charge a new owner for a stale write failure.
 +				 */
  				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
--				eth->wifi_stas[i].zblock = zb;
--				eth->wifi_stas[i].zcell = zc;
--				eth->wifi_stas[i].zaddr = za;
--				eth->wifi_stas[i].zcam_valid = true;
--				if (snap.mld5)
--					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "zcam_write", ret);
--				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
+-				stale = !eth->wifi_stas[i].valid ||
+-					eth->wifi_stas[i].dirty;
 +				if (snap.mld5 && (ret || !READ_ONCE(eth->wifi_woe_hw_active) ||
 +						  !READ_ONCE(eth->wifi_woe_ppu_armed) ||
 +						  !zx279133_mld5_policy_ready(eth,
@@ -786,24 +801,11 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +					continue;
 +				}
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
--				continue;
--			}
--
--			/* A withdrawal may have raced the sleeping ZCAM write.
--			 * Erase a stale result now. If erase is uncertain, retain
--			 * the address for the next delete pass.
--			 */
--			if (snap.mld5) {
--				bool stale;
- 
--				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
--				stale = !eth->wifi_stas[i].valid ||
--					eth->wifi_stas[i].dirty;
--				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
 -				if (stale && !zte_nppt_zcam_write(np, zb, zc, za,
 -								  zeros, 8)) {
 -					zte_nppt_zcam_release(np, zb, zc, za);
 -					retry = true;
++
 +				zx279133_wifi_staid_zcam_build(words, snap.mac, snap.wcid,
 +							       snap.vport, snap.sta_slot * 8U,
 +							       snap.bss_idx,
@@ -849,17 +851,16 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -					snap.vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
 -					READ_ONCE(eth->wifi_slots[snap.vport -
 -						ZX279133_WIFI_VPORT_BASE].mc2uc);
--
--				if (want_mul) {
--					u8 mkey16[16] = {};
--					u32 mwords[4];
 +				/* A withdrawal may have raced the sleeping ZCAM write.
 +				 * Erase a stale result now. If erase is uncertain, retain
 +				 * the address for the next delete pass.
 +				 */
 +				if (snap.mld5) {
 +					bool stale;
-+
+ 
+-				if (want_mul) {
+-					u8 mkey16[16] = {};
+-					u32 mwords[4];
 +					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
 +					stale = !eth->wifi_stas[i].valid ||
 +						eth->wifi_stas[i].dirty;
@@ -893,9 +894,6 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +						snap.vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
 +						READ_ONCE(eth->wifi_slots[snap.vport -
 +							ZX279133_WIFI_VPORT_BASE].mc2uc);
-+
-+					if (want_mul) {
-+						u32 mwords[4];
  
 -					mkey16[0] = mp & 0xffU;
 -					mkey16[1] = (mp >> 8) & 0xffU;
@@ -905,6 +903,9 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -						    np, mkey16,
 -						    ZX279133_WLTBL_MUL_SELECTOR,
 -						    &mzb, &mzc, &mza)) {
++					if (want_mul) {
++						u32 mwords[4];
++
  						zx279133_wifi_mul_zcam_build(
  							mwords, snap.mac,
  							snap.wcid, snap.vport);
@@ -1058,11 +1059,10 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 -					 ZX279133_WIFI_MAX_WCIDS) {
 -				struct zx279133_wifi_sta_entry *other =
 -					&eth->wifi_stas[j];
--
 +			struct zx279133_wifi_sta_entry *other;
 +			struct hlist_node *tmp;
 +			u32 key = zx279133_wifi_mac_hash(mac);
-+
+ 
 +			hash_for_each_possible_safe(eth->wifi_sta_by_mac, other,
 +						    tmp, mac_node, key) {
 +				j = (unsigned int)(other - eth->wifi_stas);
@@ -1108,7 +1108,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
  			reo_age1 = readl(eth->base + ZTE_REORDER_AGING_63_32);
  		}
  		spin_unlock_bh(&eth->wifi_reorder_lock);
- 
++
 +		if (READ_ONCE(eth->hardware_prepared) && eth->idm_mem) {
 +			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
 +
@@ -1118,7 +1118,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +				rls_cnt2 = readl(idm + ZX_IDM_REORDER_RLS_CNT2) &
 +					   0xffffU;
 +		}
-+
+ 
  		seq_printf(s,
 -			   "soc=%s mode=%s d15=%u d16=%u d17=%u d21=%u wmm_qos=%u woe_present=%u woe_enabled=%u static_key=%u red_relaxed=%u reorder=%u(active=%u,dual=%u/cap=%u,en=%#x,tu=%#x,age=%#x/%#x,bar=%lld/%lld) stas=%u(zcam=%u,mul=%u) trap62=%lld(p49=%lld,p51=%lld,r14=%lld,last_reason=0x%02x,port=%u) trap63=%lld trap_short=%lld trap_lp13b=%lld q16_23=%lld(irqs=%lld) trap64_tx=%lld rls_recycled=%lld roam_stale_del_ignored=%lld tun_xmit=%lld(%lldB) fakeip_bypass=%lld\n",
 +			   "soc=%s mode=%s d15=%u d16=%u d17=%u d21=%u wmm_qos=%u woe_present=%u woe_enabled=%u static_key=%u red_relaxed=%u reorder=%u(active=%u,dual=%u/cap=%u,en=%#x,tu=%#x,sta=%#x/%#x,age=%#x/%#x,bar=%lld/%lld) stas=%u(zcam=%u,mul=%u,inplace=%lld,retry=%lld) trap62=%lld(p49=%lld,p51=%lld,r14=%lld,last_reason=0x%02x,port=%u) trap63=%lld trap_short=%lld trap_lp13b=%lld q16_23=%lld(irqs=%lld) trap64_tx=%lld rls_recycled=%lld(cnt=%u/%u/%u) roam_stale_del_ignored=%lld tun_xmit=%lld(%lldB) fakeip_bypass=%lld\n",
@@ -1244,10 +1244,11 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
  					   &w->irq_133_heal_work,
  					   msecs_to_jiffies(ZTE_WOE_IRQ_HEAL_MS));
  		}
-@@ -4032,6 +4032,62 @@
+@@ -4031,6 +4031,62 @@
+ 	return w && atomic_read(&w->rx_slab_active_cnt) > 0;
  }
  EXPORT_SYMBOL_GPL(zte_woe_rx_slab_any_active);
- 
++
 +bool zte_woe_get_tx_stall_snapshot(u32 woe_id,
 +				   struct zte_woe_tx_stall_snap *snap)
 +{
@@ -1303,16 +1304,16 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +	return snap->valid;
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_get_tx_stall_snapshot);
-+
+ 
  #ifdef CONFIG_DEBUG_FS
  static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
- {
 --- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -2574,6 +2574,40 @@
+@@ -2573,7 +2573,41 @@
+ 	rcu_read_unlock();
  	return found;
  }
- 
++
 +static bool zx279133_qca_backend_sta_on_vport(const struct zx279133_eth *eth,
 +					      u16 vport, const u8 *mac)
 +{
@@ -1320,7 +1321,7 @@ cleanly on top of G100S/P MT7993 MLO and TCF/PS invariants (745/746):
 +	const struct zx279133_woe_sta *cand;
 +	u64 mkey;
 +	bool found = false;
-+
+ 
 +	if (!eth || !mac || !is_valid_ether_addr(mac) ||
 +	    !READ_ONCE(eth->wifi_woe_hw_active) ||
 +	    vport < ZX279133_WIFI_VPORT_BASE ||

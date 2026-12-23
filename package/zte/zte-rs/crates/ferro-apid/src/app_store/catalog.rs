@@ -11,6 +11,7 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::snapshot::BoardCapabilities;
 
 use super::downloads::{handle_aria2_post, handle_lucky_post, load_aria2_config};
+use super::npu_tun;
 use super::proxy::{
     extract_sub_url_host, handle_proxy_engine_post, load_proxy_meta, proxy_engine_defaults,
     proxy_log_secrets,
@@ -630,6 +631,21 @@ fn render_app_detail_json_ex(
             w.kv_str("config_path", cfg_path);
             w.kv_str("config_content", &cfg_content);
             w.kv_u64("config_bytes", cfg_content.len() as u64);
+            w.kv_bool("npu_offload", meta.npu_offload);
+            if let Some(ref f4) = meta.fakeip4 {
+                w.kv_str("fakeip4", f4);
+            }
+            if let Some(ref f6) = meta.fakeip6 {
+                w.kv_str("fakeip6", f6);
+            }
+            if sysroot.is_none() {
+                if let Some(st) = npu_tun::query_npu_tun_status() {
+                    let owner = npu_tun::read_npu_tun_owner(None);
+                    w.key_obj("npu_offload_status");
+                    st.write_json_fields(&mut w, owner.as_deref());
+                    w.end_obj();
+                }
+            }
             write_logs_array(&mut w, &logs);
         }
         "lucky" => {

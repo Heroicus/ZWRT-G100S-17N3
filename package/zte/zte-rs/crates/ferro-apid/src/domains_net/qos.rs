@@ -25,6 +25,9 @@ use super::shared::{
 // ============================================================================
 
 const DEFAULT_QOS_WEIGHTS: [u64; 8] = [0, 64, 48, 32, 24, 16, 8, 4];
+const MAX_QOS_RATE_BIT_S: u64 = 10_000_000_000;
+const MIN_PCQ_RATE_KBPS: u64 = 64;
+const MAX_PCQ_RATE_KBPS: u64 = 10_000_000;
 const QOS_QUEUE_LABELS: [&str; 8] = [
     "Q0 Strict Control/VoIP",
     "Q1 Realtime/Gaming",
@@ -129,12 +132,14 @@ pub fn handle_traffic_qos_get(
         .get("upload_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| parse_uci_rate_bits(global.and_then(|g| g.opt("upload"))))
-        .unwrap_or(50_000_000);
+        .unwrap_or(50_000_000)
+        .min(MAX_QOS_RATE_BIT_S);
     let download_bit_s = persisted
         .get("download_bit_s")
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| parse_uci_rate_bits(global.and_then(|g| g.opt("download"))))
-        .unwrap_or(500_000_000);
+        .unwrap_or(500_000_000)
+        .min(MAX_QOS_RATE_BIT_S);
     let autorate = persisted
         .get("autorate")
         .map(|v| v == "true" || v == "1")
@@ -274,6 +279,41 @@ pub fn handle_traffic_qos_set(
         .or_else(|| extract_json_u64_flex(body, "upload_kbps").map(|k| k.saturating_mul(1000)));
     let dn_bits_opt = extract_json_u64_flex(body, "download_bit_s")
         .or_else(|| extract_json_u64_flex(body, "download_kbps").map(|k| k.saturating_mul(1000)));
+    if up_bits_opt.is_some_and(|v| v > MAX_QOS_RATE_BIT_S) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "upload_bit_s must be 0..=10000000000",
+            request_id,
+        );
+    }
+    if dn_bits_opt.is_some_and(|v| v > MAX_QOS_RATE_BIT_S) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "download_bit_s must be 0..=10000000000",
+            request_id,
+        );
+    }
+    let pcq_up_cir_opt = extract_json_u64_flex(body, "pcq_up_cir_kbps");
+    let pcq_up_pir_opt = extract_json_u64_flex(body, "pcq_up_pir_kbps");
+    let pcq_dn_cir_opt = extract_json_u64_flex(body, "pcq_down_cir_kbps");
+    let pcq_dn_pir_opt = extract_json_u64_flex(body, "pcq_down_pir_kbps");
+    for (name, val) in [
+        ("pcq_up_cir_kbps", pcq_up_cir_opt),
+        ("pcq_up_pir_kbps", pcq_up_pir_opt),
+        ("pcq_down_cir_kbps", pcq_dn_cir_opt),
+        ("pcq_down_pir_kbps", pcq_dn_pir_opt),
+    ] {
+        if val.is_some_and(|v| v != 0 && !(MIN_PCQ_RATE_KBPS..=MAX_PCQ_RATE_KBPS).contains(&v)) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                &format!("{name} must be 0 or {MIN_PCQ_RATE_KBPS}..={MAX_PCQ_RATE_KBPS}"),
+                request_id,
+            );
+        }
+    }
     let autorate_opt = extract_json_bool(body, "autorate");
     let strict_q0_opt = extract_json_bool(body, "strict_q0");
     let strict_mask_opt = match extract_json_u64_flex(body, "strict_mask") {
@@ -323,6 +363,65 @@ pub fn handle_traffic_qos_set(
         None => None,
     };
 
+    let is_live = is_live_openwrt_host(tx_state_dir);
+    let live_uci_opt = (is_live
+        && (strict_mask_opt.is_some()
+            || strict_q0_opt.is_some()
+            || pcq_up_cir_opt.is_some()
+            || pcq_up_pir_opt.is_some()
+            || pcq_dn_cir_opt.is_some()
+            || pcq_dn_pir_opt.is_some()))
+    .then(|| parse_uci_file(Path::new("/etc/config/sqm-npu")));
+    let live_global = live_uci_opt.as_deref().and_then(|secs| {
+        secs.iter().find(|s| {
+            s.name == "wan"
+                || s.stype == "wan"
+                || s.stype == "global"
+                || s.stype == "sqm"
+                || s.stype == "qos"
+        })
+    });
+    for (dir, cir_opt, pir_opt, cir_key, pir_key) in [
+        ("up", pcq_up_cir_opt, pcq_up_pir_opt, "pcq_up_cir_kbps", "pcq_up_pir_kbps"),
+        ("down", pcq_dn_cir_opt, pcq_dn_pir_opt, "pcq_down_cir_kbps", "pcq_down_pir_kbps"),
+    ] {
+        if cir_opt.is_some() || pir_opt.is_some() {
+            let eff_cir = cir_opt
+                .or_else(|| {
+                    if is_live {
+                        live_global.and_then(|g| g.opt(cir_key)?.parse::<u64>().ok())
+                    } else {
+                        map.get(cir_key).and_then(|v| v.parse::<u64>().ok())
+                    }
+                })
+                .unwrap_or(0);
+            let eff_pir = pir_opt
+                .or_else(|| {
+                    if is_live {
+                        live_global.and_then(|g| g.opt(pir_key)?.parse::<u64>().ok())
+                    } else {
+                        map.get(pir_key).and_then(|v| v.parse::<u64>().ok())
+                    }
+                })
+                .unwrap_or(0);
+            if eff_cir > 0 && eff_pir == 0 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("pcq_{dir}_pir_kbps must be > 0 when pcq_{dir}_cir_kbps > 0"),
+                    request_id,
+                );
+            }
+            if eff_pir > 0 && eff_cir > eff_pir {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    &format!("pcq_{dir}_cir_kbps must be <= pcq_{dir}_pir_kbps"),
+                    request_id,
+                );
+            }
+        }
+    }
     if let Some(v) = enabled_opt {
         map.insert("enabled".to_string(), if v { "true" } else { "false" }.to_string());
     }
@@ -335,40 +434,35 @@ pub fn handle_traffic_qos_set(
     if let Some(dn) = dn_bits_opt {
         map.insert("download_bit_s".to_string(), dn.to_string());
     }
+    for (k, v_opt) in [
+        ("pcq_up_cir_kbps", pcq_up_cir_opt),
+        ("pcq_up_pir_kbps", pcq_up_pir_opt),
+        ("pcq_down_cir_kbps", pcq_dn_cir_opt),
+        ("pcq_down_pir_kbps", pcq_dn_pir_opt),
+    ] {
+        if let Some(v) = v_opt {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
     if let Some(v) = autorate_opt {
         map.insert("autorate".to_string(), if v { "true" } else { "false" }.to_string());
     }
     let next_strict_mask_opt = if strict_mask_opt.is_some() || strict_q0_opt.is_some() {
         let base_mask = if let Some(m) = strict_mask_opt {
             m
+        } else if is_live {
+            // Live host treats UCI as authoritative; ignore any stale local TSV state.
+            resolve_effective_strict_mask(live_global, &BTreeMap::new(), true)
         } else {
-            let live_uci = is_live_openwrt_host(tx_state_dir)
-                .then(|| parse_uci_file(Path::new("/etc/config/sqm-npu")));
-            let live_global = live_uci.as_deref().and_then(|secs| {
-                secs.iter().find(|s| {
-                    s.name == "wan"
-                        || s.stype == "wan"
-                        || s.stype == "global"
-                        || s.stype == "sqm"
-                        || s.stype == "qos"
-                })
-            });
-            let effective_is_smart = profile_opt
-                .as_deref()
-                .or_else(|| map.get("profile").map(String::as_str))
-                .map(|p| !p.eq_ignore_ascii_case("balanced"))
-                .unwrap_or(true);
-            resolve_effective_strict_mask(live_global, &map, effective_is_smart)
+            // Preserve Q1..Q7 configured strict bits regardless of runtime profile (off/disabled/balanced).
+            resolve_effective_strict_mask(live_global, &map, true)
         };
         let next_mask = match strict_q0_opt {
             Some(true) => base_mask | 1,
             Some(false) => base_mask & !1,
             None => base_mask,
         };
-        map.insert(
-            "strict_q0".to_string(),
-            if (next_mask & 1) != 0 { "true" } else { "false" }.to_string(),
-        );
+        map.remove("strict_q0");
         map.insert("strict_mask".to_string(), next_mask.to_string());
         Some(next_mask)
     } else {
@@ -380,17 +474,13 @@ pub fn handle_traffic_qos_set(
     if let Some(ref aql) = canonical_aql_opt {
         map.insert("aql_mode".to_string(), aql.clone());
     }
-    if let Err(e) = save_tsv_map(&path, &map) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-    }
 
     let upload_kbps = up_bits_opt.map(|b| b / 1000);
     let download_kbps = dn_bits_opt.map(|b| b / 1000);
     let mut applied_live = false;
 
-    if is_live_openwrt_host(tx_state_dir) {
+    if is_live {
         let mut sets: Vec<(&str, String)> = Vec::new();
-        let _ = run_uci_set_kv("sqm-npu.wan", "wan");
         if let Some(v) = enabled_opt {
             sets.push(("sqm-npu.wan.enabled", if v { "1" } else { "0" }.to_string()));
         }
@@ -408,23 +498,49 @@ pub fn handle_traffic_qos_set(
         if let Some(v) = autorate_opt {
             sets.push(("sqm-npu.wan.autorate", if v { "1" } else { "0" }.to_string()));
         }
+        if let Some(v) = pcq_up_cir_opt {
+            sets.push(("sqm-npu.wan.pcq_up_cir_kbps", v.to_string()));
+        }
+        if let Some(v) = pcq_up_pir_opt {
+            sets.push(("sqm-npu.wan.pcq_up_pir_kbps", v.to_string()));
+        }
+        if let Some(v) = pcq_dn_cir_opt {
+            sets.push(("sqm-npu.wan.pcq_down_cir_kbps", v.to_string()));
+        }
+        if let Some(v) = pcq_dn_pir_opt {
+            sets.push(("sqm-npu.wan.pcq_down_pir_kbps", v.to_string()));
+        }
+        let live_has_strict_q0 = next_strict_mask_opt.is_some()
+            && live_global.and_then(|s| s.opt("strict_q0")).is_some();
         if let Some(next_mask) = next_strict_mask_opt {
-            sets.push((
-                "sqm-npu.wan.strict_q0",
-                if (next_mask & 1) != 0 { "1" } else { "0" }.to_string(),
-            ));
             sets.push(("sqm-npu.wan.strict_mask", next_mask.to_string()));
         }
         if let Some(ref aql) = canonical_aql_opt {
             sets.push(("sqm-npu.wan.aql_mode", aql.clone()));
         }
         if !sets.is_empty() {
+            if let Err(e) = run_uci_set_kv("sqm-npu.wan", "wan") {
+                let _ = run_uci_quiet(&["revert", "sqm-npu"]);
+                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            }
+            if live_has_strict_q0 {
+                if !run_uci_quiet(&["delete", "sqm-npu.wan.strict_q0"]) {
+                    let _ = run_uci_quiet(&["revert", "sqm-npu"]);
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_APPLY_ERROR",
+                        "failed to delete legacy sqm-npu.wan.strict_q0",
+                        request_id,
+                    );
+                }
+            }
             let reload = if enabled_opt == Some(false) {
                 Some(("/usr/sbin/sqm-npu-ctl", &["stop"][..]))
             } else {
                 Some(("/usr/sbin/sqm-npu-ctl", &["apply"][..]))
             };
             if let Err(e) = crate::live_hw::apply_uci_live(None, "sqm-npu", &sets, reload) {
+                let _ = run_uci_quiet(&["revert", "sqm-npu"]);
                 return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
             }
         }
@@ -438,8 +554,11 @@ pub fn handle_traffic_qos_set(
                 let _ = fs::write("/proc/sys/net/ipv4/tcp_congestion_control", format!("{cc}\n"));
             }
         }
+        // Only clear local staging TSV after live UCI commit succeeds (never write TSV beforehand).
         let _ = fs::remove_file(&path);
         applied_live = true;
+    } else if let Err(e) = save_tsv_map(&path, &map) {
+        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
 
     let receipt = build_write_receipt(
@@ -1199,6 +1318,162 @@ mod tests {
         );
         assert_eq!(r_ov.status, 200, "{}", resp_body(&r_ov));
         assert!(resp_body(&r_ov).contains(r#""app_id":"5002""#), "{}", resp_body(&r_ov));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr433_qos_validation_pcq_rate_clamp_and_strict_mask_only_write() {
+        let dir = temp_dir("pr433_qos");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Rate > 10 Gbps rejected with 400
+        let r_over_up = handle_traffic_qos_set(
+            &make_req(r#"{"upload_bit_s":10000000001}"#),
+            &tx,
+            &board,
+            "r-up",
+        );
+        assert_eq!(r_over_up.status, 400, "{}", resp_body(&r_over_up));
+        let r_over_dn = handle_traffic_qos_set(
+            &make_req(r#"{"download_kbps":10000001}"#),
+            &tx,
+            &board,
+            "r-dn",
+        );
+        assert_eq!(r_over_dn.status, 400, "{}", resp_body(&r_over_dn));
+
+        // PCQ CIR>0 with PIR==0 and CIR>PIR rejected with 400
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"pcq_up_cir_kbps":1000,"pcq_up_pir_kbps":0}"#), &tx, &board, "p1").status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"pcq_up_cir_kbps":6000,"pcq_up_pir_kbps":5000}"#), &tx, &board, "p2").status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"pcq_down_cir_kbps":1000}"#), &tx, &board, "p3").status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(
+                &make_req(r#"{"pcq_up_cir_kbps":1000,"pcq_up_pir_kbps":5000,"pcq_down_cir_kbps":2000,"pcq_down_pir_kbps":10000}"#),
+                &tx,
+                &board,
+                "p4"
+            ).status,
+            200
+        );
+
+        // Partial update violating persisted PIR rejected with 400
+        assert_eq!(
+            handle_traffic_qos_set(&make_req(r#"{"pcq_down_cir_kbps":20000}"#), &tx, &board, "p5").status,
+            400
+        );
+
+        // strict_q0 write persists strict_mask only (never writes strict_q0 back) and clears legacy strict_q0
+        let tsv_path = tx.join("qos_state.tsv");
+        let mut stale = load_tsv_map(&tsv_path);
+        stale.insert("strict_q0".to_string(), "true".to_string());
+        stale.insert("profile".to_string(), "off".to_string());
+        save_tsv_map(&tsv_path, &stale).unwrap();
+        let r_sq = handle_traffic_qos_set(&make_req(r#"{"strict_q0":false}"#), &tx, &board, "sq-1");
+        assert_eq!(r_sq.status, 200, "{}", resp_body(&r_sq));
+        let saved = load_tsv_map(&tsv_path);
+        assert!(!saved.contains_key("strict_q0"), "{saved:?}");
+        assert_eq!(saved.get("strict_mask").map(String::as_str), Some("0"));
+
+        // GET clamps corrupted >10 Gbps values in UCI/TSV
+        let mut big = load_tsv_map(&tsv_path);
+        big.insert("upload_bit_s".to_string(), "25000000000".to_string());
+        big.insert("download_bit_s".to_string(), "99000000000".to_string());
+        save_tsv_map(&tsv_path, &big).unwrap();
+        let got = resp_body(&handle_traffic_qos_get(Some(&sys), &tx, &board));
+        assert!(got.contains(r#""upload_bit_s":10000000000"#), "{got}");
+        assert!(got.contains(r#""download_bit_s":10000000000"#), "{got}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex3_area3_strict_mask_preserved_on_disable_and_pcq_floor() {
+        let dir = temp_dir("codex3_a3_qos");
+        let tx = dir.join("tx");
+        fs::create_dir_all(&tx).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let tsv_path = tx.join("qos_state.tsv");
+
+        // Existing strict_mask=6 (Q1|Q2); submitting {"profile":"off","strict_q0":false}
+        // must preserve bits 1..=7 (strict_mask=6).
+        let mut init = BTreeMap::new();
+        init.insert("profile".to_string(), "smart".to_string());
+        init.insert("strict_mask".to_string(), "6".to_string());
+        save_tsv_map(&tsv_path, &init).unwrap();
+        let r1 = handle_traffic_qos_set(
+            &make_req(r#"{"profile":"off","strict_q0":false}"#),
+            &tx,
+            &board,
+            "sm-1",
+        );
+        assert_eq!(r1.status, 200, "{}", resp_body(&r1));
+        assert_eq!(load_tsv_map(&tsv_path).get("strict_mask").map(String::as_str), Some("6"));
+
+        // Toggling strict_q0=true while profile=disabled flips only bit 0 (6 -> 7).
+        let r2 = handle_traffic_qos_set(
+            &make_req(r#"{"profile":"disabled","strict_q0":true}"#),
+            &tx,
+            &board,
+            "sm-2",
+        );
+        assert_eq!(r2.status, 200, "{}", resp_body(&r2));
+        assert_eq!(load_tsv_map(&tsv_path).get("strict_mask").map(String::as_str), Some("7"));
+
+        // Clearing strict_q0 while profile=balanced flips only bit 0 (7 -> 6).
+        let r3 = handle_traffic_qos_set(
+            &make_req(r#"{"profile":"balanced","strict_q0":false}"#),
+            &tx,
+            &board,
+            "sm-3",
+        );
+        assert_eq!(r3.status, 200, "{}", resp_body(&r3));
+        assert_eq!(load_tsv_map(&tsv_path).get("strict_mask").map(String::as_str), Some("6"));
+
+        // PCQ floor enforces 0 or 64..=10_000_000 kbps.
+        assert_eq!(
+            handle_traffic_qos_set(
+                &make_req(r#"{"pcq_up_cir_kbps":10,"pcq_up_pir_kbps":30}"#),
+                &tx,
+                &board,
+                "pf-1",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(
+                &make_req(r#"{"pcq_down_cir_kbps":0,"pcq_down_pir_kbps":63}"#),
+                &tx,
+                &board,
+                "pf-2",
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_traffic_qos_set(
+                &make_req(r#"{"pcq_up_cir_kbps":64,"pcq_up_pir_kbps":64}"#),
+                &tx,
+                &board,
+                "pf-3",
+            )
+            .status,
+            200
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

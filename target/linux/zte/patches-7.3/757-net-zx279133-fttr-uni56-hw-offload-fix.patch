@@ -31,7 +31,7 @@ NPU hardware datapath:
 ---
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1303,6 +1303,7 @@
+@@ -1361,6 +1361,7 @@
  	u64 zfp_x2g5_orig_588[4];
  	u64 zfp_x2g5_orig_344[4];
  	u64 zfp_x2g5_orig_920[4];
@@ -39,7 +39,7 @@ NPU hardware datapath:
  	struct net_device __rcu *miniolt_ndev;
  	struct net_device __rcu *companion_lan_ndev;
  	int companion_lan_speed;
-@@ -2068,6 +2069,8 @@
+@@ -2175,6 +2176,8 @@
  	return zx279133_fttr_rx_isolate_drop(eth, fndev, skb, vid);
  }
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid);
@@ -61,7 +61,7 @@ NPU hardware datapath:
  					     unsigned int max_entries);
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -4611,13 +4611,14 @@
+@@ -4625,13 +4625,14 @@
  
  				/* 16-bit entries indexed by tag TPID & 7: BIT(15) valid,
  				 * BIT(14) punt to the CPU with the tag kept, BIT(6)
@@ -81,7 +81,7 @@ NPU hardware datapath:
  
  				ret = zx279133_smmu0_write(eth, base << 7,
  							   tag_map,
-@@ -8513,6 +8514,9 @@
+@@ -8593,6 +8594,9 @@
  #define ZX279133_PPU_PC344_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_A_PC, 344U)
  #define ZX279133_PPU_PC921_ORIG		0x0298967800055607ULL
  #define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
@@ -91,7 +91,7 @@ NPU hardware datapath:
  
  /*
   * zfp-x2g5 + zfp-mesh Zone E2 blocks (0 golden slots):
-@@ -8578,13 +8582,18 @@
+@@ -8658,13 +8662,18 @@
  };
  
  static const u64 zx279133_zfp_x2g5_in_fttr_prog[ZFP_X2G5_IN_WORDS] = {
@@ -115,7 +115,7 @@ NPU hardware datapath:
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
  };
-@@ -8631,7 +8640,7 @@
+@@ -8711,7 +8720,7 @@
  	0x050081c7c0008520ULL, /* 11319: copy r2[0] <- r56[31], clr=1 (1=MISS) */
  	0x0300000038100189ULL, /* 11320: st_pkt16 [h1+12] <- 0x0702 (RAW guard) */
  	ZX279133_PPU_BR_INSN(ZFP_FTTR_TX_PC + 9U, ZFP_FTTR_TX_PC + 6U, 0x1000U),
@@ -124,7 +124,7 @@ NPU hardware datapath:
  	0x050421c580000522ULL, /* 11323: copy r16[18:16] <- r56[24:22] (Q4) */
  	0x0508000800000520ULL, /* 11324: ret */
  	0x030000007ff001c9ULL, /* 11325: st_pkt16 [h1+14] <- 0x0ffe (MISS BC/MC) */
-@@ -8682,8 +8691,9 @@
+@@ -8762,8 +8771,9 @@
  	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_CORE_PC,
  					  ZFP_X2G5_CORE_WORDS + ZFP_X2G5_STUB_C_WORDS) ||
  	    (eth->companion_fttr &&
@@ -136,7 +136,7 @@ NPU hardware datapath:
  		return -ESTALE;
  
  	if (eth->companion_fttr) {
-@@ -8727,7 +8737,17 @@
+@@ -8807,7 +8817,17 @@
  			get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
  		eth->zfp_x2g5_orig_920[i] =
  			get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
@@ -154,7 +154,7 @@ NPU hardware datapath:
  	memcpy(blk, eth->zfp_x2g5_orig_588, sizeof(blk));
  	blk[2] = ZX279133_PPU_PC590_D19_HOOK;
  	ret = zx279133_ppu_hash_write(eth, 588, blk);
-@@ -10522,6 +10542,10 @@
+@@ -10826,6 +10846,10 @@
  		if (eth->zfp_x2g5_orig_920[1] == ZX279133_PPU_PC921_ORIG)
  			(void)zx279133_ppu_hash_write(eth, 920,
  						      eth->zfp_x2g5_orig_920);
@@ -183,7 +183,7 @@ NPU hardware datapath:
  			rcu_read_unlock();
  			return gem;
  		}
-@@ -629,12 +631,36 @@
+@@ -629,6 +631,7 @@
  		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
  			if (e->vid == 0 && ether_addr_equal(e->addr, da)) {
  				gem = READ_ONCE(e->gemport);
@@ -191,11 +191,10 @@ NPU hardware datapath:
  				break;
  			}
  		}
- 	}
- 	rcu_read_unlock();
+@@ -637,6 +640,29 @@
  	return gem;
-+}
-+
+ }
+ 
 +void zx279133_fttr_touch_mac(struct zx279133_eth *eth, const u8 *mac)
 +{
 +	struct zx279133_fttr_fdb_entry *e;
@@ -217,9 +216,11 @@ NPU hardware datapath:
 +		}
 +	}
 +	rcu_read_unlock();
- }
- 
++}
++
  /*
+  * Recover the subscriber GEM for a PPU L4-parsed RX frame from the FTTR
+  * source-MAC learning table.  Returns 0 when the SA is unknown or stale, so
 @@ -803,7 +829,6 @@
  	return ret;
  }
@@ -228,10 +229,12 @@ NPU hardware datapath:
  static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  				      const struct net_device *fndev)
  {
-@@ -823,6 +848,104 @@
+@@ -821,8 +846,106 @@
+ 			break;
+ 	}
  	return false;
- }
- 
++}
++
 +static bool zx279133_fttr_br_has_mac_rcu(struct net_device *fndev,
 +					 const u8 *mac, u16 vid)
 +{
@@ -326,8 +329,8 @@ NPU hardware datapath:
 +
 +	if (need_gc && !READ_ONCE(eth->fttr_stopping))
 +		schedule_work(&eth->fttr_zcam_work);
-+}
-+
+ }
+ 
 +#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 +
  /*
@@ -343,7 +346,7 @@ NPU hardware datapath:
  	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
-@@ -1009,6 +1009,12 @@
+@@ -1020,6 +1020,12 @@
  		hash_add(manager->host_by_mac, &host->mac_node,
  			 zx279133_host_mac_hash(host->mac));
  		spin_unlock_bh(&manager->event_lock);
@@ -356,7 +359,7 @@ NPU hardware datapath:
  	}
  
  	kfree(wifi_snaps);
-@@ -1041,6 +1047,8 @@
+@@ -1052,6 +1058,8 @@
  		if (host->wifi_sta)
  			zx279133_nppt_wifi_note_sta_active(manager->np,
  							   host->mac);
@@ -399,7 +402,7 @@ NPU hardware datapath:
  	mutex_unlock(&np->access);
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -1919,7 +1919,7 @@
+@@ -2073,7 +2073,7 @@
  				      ZX279133_ZX201_OMCI_TPID)) {
  					struct net_device *fndev;
  					u16 in_gem = 0, fvid = 0;
@@ -408,7 +411,7 @@ NPU hardware datapath:
  
  					rcu_read_lock();
  					fndev = rcu_dereference(eth->companion_fttr_ndev);
-@@ -1937,8 +1937,11 @@
+@@ -2091,8 +2091,11 @@
  							skb->data, 2 * ETH_ALEN);
  						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
  						zx201_sw_stripped = true;

@@ -431,6 +431,64 @@ static void test_controller_pin_timeout(void)
 	printf("[PASS] Controller pin: live pin rejects others, silent controller can be replaced\n");
 }
 
+#ifndef ZMESH_NO_WSC
+/* A Renew and its M2: one WSC run, and no Search during or after it */
+static void test_renew_one_wsc(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_wsc_session *reg = calloc(1U, sizeof(*reg));
+	const uint8_t ctrl[6] = { 0x02, 0x00, 0x5E, 0x00, 0x00, 0x0A };
+	uint8_t tx[1536], reply[1536];
+	size_t tx_len = 0U, rep_len = 0U;
+	struct zmesh_intent_ir in;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *wsc;
+	uint64_t applied;
+	char log_buf[128];
+
+	assert(ag != NULL && reg != NULL);
+	memset(&in, 0, sizeof(in));
+	(void)snprintf(in.ssid, sizeof(in.ssid), "Mesh-Test");
+	(void)snprintf(in.passphrase, sizeof(in.passphrase), "mesh-test-key");
+	in.akm_mask = ZMESH_AKM_PSK2;
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_mock_backend) == ZMESH_OK);
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	applied = ag->intents_applied;
+
+	/* The first Renew of the pair gets the M1, the second one nothing */
+	assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, 30U, ctrl,
+					      ZMESH_1905_BAND_24G) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(reply, rep_len, &hdr, &tlvs) == ZMESH_OK);
+	assert(hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC);
+	wsc = zmesh_tlv_find(&tlvs, ZMESH_TLV_WSC);
+	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms()));
+	assert(zmesh_1905_build_autocfg_renew(tx, sizeof(tx), &tx_len, 31U, ctrl,
+					      ZMESH_1905_BAND_5G) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK && rep_len == 0U);
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms()));
+
+	(void)snprintf(in.ssid, sizeof(in.ssid), "Mesh-New");
+	assert(zmesh_wsc_build_m2_cmdu(reg, ctrl, &in, 32U, NULL, tx, sizeof(tx),
+				       &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl, tx, tx_len, reply, sizeof(reply),
+				       &rep_len) == ZMESH_OK && rep_len == 0U);
+	assert(ag->intents_applied == applied + 1U && strcmp(g_last_ssid, "Mesh-New") == 0);
+	assert(!zmesh_agent_needs_search(ag));
+	assert(!zmesh_agent_search_due(ag, zmesh_mono_ms() + 60000ULL));
+
+	zmesh_wsc_session_clear(reg);
+	free(reg);
+	free(ag);
+	printf("[PASS] Renew: one WSC run, no Search next to it\n");
+}
+#endif
+
 /*
  * Search goes on until a config arrived from the pinned controller. A
  * replacement that sent its only Renew while the old pin was live would never
@@ -467,8 +525,62 @@ static void test_needs_search(void)
 	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
 	assert(zmesh_agent_needs_search(ag));
 
-	/* A back before anybody answered: nothing to ask for */
+	/* A back: its config may have changed meanwhile, ask until one arrived */
 	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!ag->controller_pin_stale && zmesh_agent_needs_search(ag));
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(zmesh_agent_needs_search(ag));
+	assert_only_pinned(ag, ctrl_a, ctrl_b);
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* The same, but A never hands out a config: given up after a while */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	zmesh_agent_tick(ag, ag->config_due_ms + ZMESH_AGENT_CONFIG_DUE_MS - 1ULL);
+	assert(zmesh_agent_needs_search(ag));
+	zmesh_agent_tick(ag, ag->config_due_ms + ZMESH_AGENT_CONFIG_DUE_MS);
+	assert(!ag->controller_pin_stale && !zmesh_agent_needs_search(ag));
+
+	/* A short gap (pin never stale) leaves nothing to ask for */
+	zmesh_agent_tick(ag, ag->controller_seen_ms + T - 1ULL);
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_TOPO_DISCOVERY) == ZMESH_OK);
+	assert(!zmesh_agent_needs_search(ag));
+
+	/* A Renew of A: the M1 or M2 after it may get lost */
+	assert(feed_cmdu(ag, ctrl_a, ZMESH_CMDU_AP_AUTOCFG_RENEW) == ZMESH_OK);
+	assert(zmesh_agent_needs_search(ag));
+#ifndef ZMESH_NO_WSC
+	/* ... but no Search while the M2 may still come */
+	assert(ag->wsc.active && ag->wsc_inflight_until_ms != 0ULL);
+	assert(!zmesh_agent_search_due(ag, ag->wsc_inflight_until_ms - 1ULL));
+	assert(zmesh_agent_search_due(ag, ag->wsc_inflight_until_ms));
+#else
+	assert(zmesh_agent_search_due(ag, zmesh_mono_ms()));
+#endif
+
+	/* An FT change re-applies the names we had: still waiting */
+	{
+		uint8_t tx[256], reply[256];
+		size_t tx_len = 0U, rep_len = 0U;
+		uint64_t applied = ag->intents_applied;
+		struct zmesh_ext_ft_config_msg ftc;
+		struct zmesh_cmdu_writer w;
+
+		(void)snprintf(ag->current_intent.ssid, sizeof(ag->current_intent.ssid), "Old");
+		memset(&ftc, 0, sizeof(ftc));
+		ftc.enable = true;
+		ftc.mdid = 0x1234U;
+		zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 900U,
+				ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_ext_put_ft_config(&w, &ftc, 0U) == ZMESH_OK);
+		assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(ag, ctrl_a, tx, tx_len, reply,
+					       sizeof(reply), &rep_len) == ZMESH_OK);
+		assert(ag->intents_applied == applied + 1U);
+		assert(zmesh_agent_needs_search(ag));
+	}
+	assert(zmesh_agent_apply_intent(ag, &in, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(!zmesh_agent_needs_search(ag));
 
 	/* B answers the Search: until its config is applied, go on asking */
@@ -498,6 +610,9 @@ int main(void)
 	test_zmesh_ext_auto_upgrade_and_2pc();
 	test_controller_pin_timeout();
 	test_needs_search();
+#ifndef ZMESH_NO_WSC
+	test_renew_one_wsc();
+#endif
 	printf("[PASS] All zmesh-agent tests passed!\n");
 	return 0;
 }

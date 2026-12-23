@@ -34,7 +34,7 @@ strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
  	bool vid_key_active;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -2003,9 +2003,12 @@
+@@ -2004,9 +2004,12 @@
  		set_bit(zx279133_pon_hw_port(eth), &eth->multi_wan_ports);
  	ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
  	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
@@ -77,10 +77,11 @@ strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
  	if (!ndev->tstats) {
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -481,11 +481,49 @@
+@@ -480,12 +480,50 @@
+ 			      eth->pps_agclk_ref, acquired);
  }
  EXPORT_SYMBOL_GPL(zx279133_pps_agclk_put);
- 
++
 +#define ZX279132_PPU_PROLOG_SUB_PC	7936U
 +#define ZX279132_PPU_PROLOG_STUB_PC	7952U
 +
@@ -92,7 +93,7 @@ strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
 +static u16 zx279132_ppu_entry_remap(const struct zx279133_eth *eth, u16 pc)
 +{
 +	unsigned int i;
-+
+ 
 +	if (!eth->ppu_prolog_active)
 +		return pc;
 +	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
@@ -237,18 +238,18 @@ strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
  	eth->ppu_usb_d22_loaded = false;
  	WRITE_ONCE(eth->vid_key_active, false);
  	WRITE_ONCE(eth->ipv6_vid_key_active, false);
-@@ -8383,6 +8506,11 @@
- 			goto out_gate;
- 		if (eth->zx201_tagging) {
- 			ret = zx279133_ppu_companion_prepare(eth, fw);
-+			if (ret)
-+				goto out_gate;
-+		}
-+		if (eth->is_zx279132) {
-+			ret = zx279132_ppu_prolog_prepare(eth, fw);
+@@ -8386,6 +8509,11 @@
  			if (ret)
  				goto out_gate;
  		}
++		if (eth->is_zx279132) {
++			ret = zx279132_ppu_prolog_prepare(eth, fw);
++			if (ret)
++				goto out_gate;
++		}
+ 	}
+ 	p = fw->data + 8 * inst_num + 16;
+ 	end = fw->data + fw->size;
 @@ -8486,6 +8614,8 @@
  	}
  

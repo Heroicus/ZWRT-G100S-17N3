@@ -37,15 +37,17 @@ use crate::limits_cmd::cmd_hist_flush;
 use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
-    append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content_v6,
+    append_mac_nft_set_elements, build_apply_kcmd_prefix, build_autorate_args_content_v6_with_caps,
     build_mac_guard_sig, build_nft_table, collect_uci_mac_policies_with_leases,
     compute_apply_params, compute_blocked_neigh_sig, dedup_effective_mac_policies,
     doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, encode_pon_secsch_op,
-    find_client_limit_entry, find_static_host_limit, parse_pon_wrr_weights_uci,
-    parse_q_caps_pct_uci, parse_u8_mask_str, resolve_strict_mask_uci, EffMacPol,
+    find_client_limit_entry, find_static_host_limit, parse_pon_wrr_weights_uci_checked,
+    parse_q_caps_pct_uci_checked, parse_u8_mask_str, resolve_strict_mask_uci, validate_pcq_pair,
+    EffMacPol,
 };
 use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
+    resolve_wan_phys_for_ifname,
 };
 use crate::uci::UciDoc;
 
@@ -951,8 +953,18 @@ fn reapply_saved_host_limits(io: &dyn CtlIo, doc: &UciDoc) {
     }
 }
 
-pub fn cmd_stop_policy(io: &dyn CtlIo) -> i32 {
-    let _lock = match acquire_policy_lock(io) {
+fn maybe_notify_procd(io: &dyn CtlIo, notify_procd: bool) {
+    if notify_procd && io.path_executable("/etc/init.d/sqm-npu") && io.root_prefix().is_none() {
+        let _ = io.exec_capture_env(
+            &["/etc/init.d/sqm-npu", "reload"],
+            "SQM_NPU_SKIP_APPLY",
+            "1",
+        );
+    }
+}
+
+pub fn cmd_stop_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
+    let policy_lock = match acquire_policy_lock(io) {
         Ok(g) => g,
         Err(e) => {
             io.write_stderr(&format!(
@@ -962,7 +974,10 @@ pub fn cmd_stop_policy(io: &dyn CtlIo) -> i32 {
             return 1;
         }
     };
-    cmd_stop_policy_locked(io)
+    let rc = cmd_stop_policy_locked(io);
+    drop(policy_lock);
+    maybe_notify_procd(io, notify_procd);
+    rc
 }
 
 fn cmd_stop_policy_locked(io: &dyn CtlIo) -> i32 {
@@ -1164,8 +1179,8 @@ fn apply_enabled_policy_once(
         let l3 = cfg_wan.to_string();
         let mut phys = cfg_wan.split('.').next().unwrap_or(cfg_wan).to_string();
         if phys.starts_with("pppoe-") {
-            if let Some(ref fw) = first_wreq {
-                phys = fw.clone();
+            if let Some(resolved) = resolve_wan_phys_for_ifname(io, &phys) {
+                phys = resolved;
             }
         }
         (l3, phys)
@@ -1180,8 +1195,68 @@ fn apply_enabled_policy_once(
     let mut dl_use_plcr = wan.get("dl_pipe_mode", "plcr") != "ssch";
     let ecn_ce_mark = wan.get_bool("ecn_ce_mark", true);
     let ecn_cir_pct = wan.get_u32("ecn_cir_pct", 85).clamp(50, 100);
-    let (weights, _) = parse_weights_str(wan.get_opt("wan_weights"));
+    let (weights, weights_ok) = parse_weights_str(wan.get_opt("wan_weights"));
     let lan_ports = collect_lan_shaper_ports(io, &wan_phys, &wreq);
+    if !weights_ok {
+        io.write_stderr("sqm-npu-ctl: invalid wan_weights (expected 8 integers in 1..=262143)\n");
+        return ApplyOutcome {
+            ok: false,
+            mutated: false,
+            wan_phys,
+            lan_ports,
+            autorate_args: None,
+        };
+    }
+    let q_caps_pct = match parse_q_caps_pct_uci_checked(Some(wan)) {
+        Ok(caps) => caps,
+        Err(msg) => {
+            io.write_stderr(&format!("sqm-npu-ctl: invalid {msg}\n"));
+            return ApplyOutcome {
+                ok: false,
+                mutated: false,
+                wan_phys,
+                lan_ports,
+                autorate_args: None,
+            };
+        }
+    };
+    let pon_secsch_cfg = if params.is_smart
+        && wan_phys == "pon"
+        && wan.get_bool("pon_secsch_enable", false)
+    {
+        let sp_m = parse_u8_mask_str(wan.get_opt("pon_sp_qmask"), 0x03);
+        match parse_pon_wrr_weights_uci_checked(wan.get_opt("pon_wrr_weights"), sp_m) {
+            Ok(q_w) => Some((sp_m, q_w)),
+            Err(msg) => {
+                io.write_stderr(&format!("sqm-npu-ctl: invalid {msg}\n"));
+                return ApplyOutcome {
+                    ok: false,
+                    mutated: false,
+                    wan_phys,
+                    lan_ports,
+                    autorate_args: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let pcq_up_cir = wan.get_u32("pcq_up_cir_kbps", 0);
+    let pcq_up_pir = wan.get_u32("pcq_up_pir_kbps", 0);
+    let pcq_dn_cir = wan.get_u32("pcq_down_cir_kbps", 0);
+    let pcq_dn_pir = wan.get_u32("pcq_down_pir_kbps", 0);
+    if let Err(msg) = validate_pcq_pair("up", pcq_up_cir, pcq_up_pir)
+        .and_then(|()| validate_pcq_pair("down", pcq_dn_cir, pcq_dn_pir))
+    {
+        io.write_stderr(&format!("sqm-npu-ctl: invalid {msg}\n"));
+        return ApplyOutcome {
+            ok: false,
+            mutated: false,
+            wan_phys,
+            lan_ports,
+            autorate_args: None,
+        };
+    }
 
     // 0. Pure preparation BEFORE mutating hardware shapers, kernel classifier, or nftables
     let (tz_min, lt) = io.tz_offset_minutes();
@@ -1294,7 +1369,6 @@ fn apply_enabled_policy_once(
     );
 
     if !wan_phys.is_empty() {
-        let q_caps_pct = parse_q_caps_pct_uci(Some(wan));
         let mut op = zte_npu_qos_op_req {
             version: ZTE_NPU_CTL_VERSION,
             queue: 8,
@@ -1430,18 +1504,16 @@ fn apply_enabled_policy_once(
         }
 
         if err == 0 {
-            if params.is_smart && wan.get_bool("pon_secsch_enable", false) {
-                let sp_m = parse_u8_mask_str(wan.get_opt("pon_sp_qmask"), 0x03);
-                let q_w = parse_pon_wrr_weights_uci(wan.get_opt("pon_wrr_weights"), sp_m);
+            if let Some((sp_m, ref q_w)) = pon_secsch_cfg {
                 let mut sec_op = ZteNpuQosOpReqV6 {
                     version: ZTE_NPU_CTL_VERSION,
                     op: ZTE_NPU_QOS_OP_SECSCH_SET,
                     ..ZteNpuQosOpReqV6::default()
                 };
                 copy_str_to_buf(&mut sec_op.ifname, &wan_phys);
-                encode_pon_secsch_op(sp_m, &q_w, &mut sec_op);
+                encode_pon_secsch_op(sp_m, q_w, &mut sec_op);
                 let mut base = sec_op.into_base();
-                // Ignore -EOPNOTSUPP gracefully when WAN is Ethernet/USB
+                // Ignore -EOPNOTSUPP gracefully when PON USCH is absent/unprepared
                 if let Err(rc) = io.ctl_call(
                     ZTE_NPU_CTL_IOC_QOS_OP,
                     &mut base as *mut _ as *mut c_void,
@@ -1459,8 +1531,13 @@ fn apply_enabled_policy_once(
             } else {
                 match read_qos_status(io) {
                     Ok(qst) => {
-                        for ifn in qos_secsch_ifnames(&qst) {
-                            if let Err(rc) = reset_pon_secsch(io, &ifn) {
+                        let active_secsch = qos_secsch_ifnames(&qst);
+                        let mut reset_pon = false;
+                        for ifn in &active_secsch {
+                            if ifn == "pon" {
+                                reset_pon = true;
+                            }
+                            if let Err(rc) = reset_pon_secsch(io, ifn) {
                                 io.write_stderr(&format!(
                                     "sqm-npu-ctl: reset pon secsch {} failed: {}\n",
                                     ifn,
@@ -1469,6 +1546,9 @@ fn apply_enabled_policy_once(
                                 err = 1;
                                 break;
                             }
+                        }
+                        if err == 0 && !reset_pon {
+                            let _ = reset_pon_secsch(io, "pon");
                         }
                     }
                     Err(rc) => {
@@ -1768,7 +1848,7 @@ fn apply_enabled_policy_once(
         let _ = fs::remove_file(&hf_path);
     }
 
-    let autorate_args = build_autorate_args_content_v6(
+    let autorate_args = build_autorate_args_content_v6_with_caps(
         wan,
         &params,
         &wan_phys,
@@ -1776,6 +1856,7 @@ fn apply_enabled_policy_once(
         dl_use_plcr,
         ecn_ce_mark,
         ecn_cir_pct,
+        &q_caps_pct,
     );
 
     ApplyOutcome {
@@ -1801,17 +1882,7 @@ pub fn cmd_apply_policy(io: &dyn CtlIo, notify_procd: bool) -> i32 {
     let rc = cmd_apply_policy_locked(io);
     // A concurrent procd reload holds its service lock while waiting for this one.
     drop(policy_lock);
-    if rc == 0
-        && notify_procd
-        && io.path_executable("/etc/init.d/sqm-npu")
-        && io.root_prefix().is_none()
-    {
-        let _ = io.exec_capture_env(
-            &["/etc/init.d/sqm-npu", "reload"],
-            "SQM_NPU_SKIP_APPLY",
-            "1",
-        );
-    }
+    maybe_notify_procd(io, notify_procd);
     rc
 }
 
@@ -1881,8 +1952,8 @@ fn cmd_apply_policy_locked(io: &dyn CtlIo) -> i32 {
         }
     }
     if !outcome.ok {
-        if was_sqm_enabled && !outcome.mutated {
-            // Failed before any hardware/kernel/nft mutation: previous policy remains untouched.
+        if !outcome.mutated {
+            // Failed before any hardware/kernel/nft mutation: active policy remains untouched.
             return 1;
         }
         if was_sqm_enabled {
@@ -2361,6 +2432,351 @@ mod pass3_actions_tests {
         let outcome = apply_enabled_policy_once(&io_clr, &doc, true);
         assert!(!outcome.ok);
         assert!(io_clr.stderr.lock().unwrap().contains("clear lan shaper"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr433_pon_secsch_guard_validation_and_procd_notify() {
+        struct NotifyAndTraceIo {
+            root: String,
+            qst: Mutex<zte_npu_qos_status>,
+            snap: Mutex<zte_npu_sqm_snap_req>,
+            secsch_ops: Mutex<Vec<(String, u32, u8)>>,
+            procd_calls: Mutex<Vec<(Vec<String>, String, String)>>,
+            stderr: Mutex<String>,
+            simulate_live_procd: bool,
+        }
+
+        impl CtlIo for NotifyAndTraceIo {
+            fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+                if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                    unsafe { *(arg as *mut zte_npu_qos_status) = *self.qst.lock().unwrap() };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_SQM_SNAP {
+                    unsafe { *(arg as *mut zte_npu_sqm_snap_req) = *self.snap.lock().unwrap() };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_QOS_OP {
+                    let base = unsafe { *(arg as *const zte_npu_qos_op_req) };
+                    let v6 = ZteNpuQosOpReqV6::from_base(base);
+                    if v6.op == ZTE_NPU_QOS_OP_SECSCH_SET {
+                        self.secsch_ops.lock().unwrap().push((
+                            cstr_from_buf(&v6.ifname).to_string(),
+                            v6.cap_raw,
+                            v6.strict_mask,
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn exec_capture(&self, _argv: &[&str]) -> Result<String, i32> {
+                Ok(String::new())
+            }
+            fn exec_capture_env(&self, argv: &[&str], k: &str, v: &str) -> Result<String, i32> {
+                self.procd_calls.lock().unwrap().push((
+                    argv.iter().map(|s| (*s).to_string()).collect(),
+                    k.to_string(),
+                    v.to_string(),
+                ));
+                Ok(String::new())
+            }
+            fn path_executable(&self, abs_path: &str) -> bool {
+                self.simulate_live_procd && abs_path == "/etc/init.d/sqm-npu"
+            }
+            fn root_prefix(&self) -> Option<&str> {
+                if self.simulate_live_procd {
+                    None
+                } else {
+                    Some(&self.root)
+                }
+            }
+            fn resolve_path(&self, abs_path: &str) -> std::path::PathBuf {
+                crate::io_adapter::resolve_rel(Some(&self.root), abs_path)
+            }
+            fn now_epoch(&self) -> i64 {
+                0
+            }
+            fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+                None
+            }
+            fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+                (0, LocalTime::default())
+            }
+            fn mono_ns(&self) -> u64 {
+                0
+            }
+            fn clock_synced(&self) -> bool {
+                false
+            }
+            fn write_stdout(&self, _s: &str) {}
+            fn write_stderr(&self, s: &str) {
+                self.stderr.lock().unwrap().push_str(s);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_pr433_act_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        let mut qst = zte_npu_qos_status::default();
+        qst.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED;
+        let mut snap = zte_npu_sqm_snap_req::default();
+        snap.enabled = 1;
+
+        let io = NotifyAndTraceIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(qst),
+            snap: Mutex::new(snap),
+            secsch_ops: Mutex::new(Vec::new()),
+            procd_calls: Mutex::new(Vec::new()),
+            stderr: Mutex::new(String::new()),
+            simulate_live_procd: false,
+        };
+
+        // 1. wan_phys="eth1" with pon_secsch_enable=1 must NOT apply SECSCH_SET to eth1;
+        //    instead it resets "pon" secsch cleanly.
+        let doc_eth = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption wan_ifname 'eth1'\n\toption upload '100000'\n\toption download '0'\n\
+             \toption pon_secsch_enable '1'\n\toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        let out_eth = apply_enabled_policy_once(&io, &doc_eth, true);
+        assert!(out_eth.ok, "{}", io.stderr.lock().unwrap());
+        let ops = io.secsch_ops.lock().unwrap().clone();
+        assert!(
+            ops.iter().all(|(ifn, _, _)| ifn == "pon"),
+            "must never configure secsch on non-pon WAN: {ops:?}"
+        );
+        assert_eq!(ops, vec![("pon".to_string(), 0x0000_00ff, 0)]);
+
+        // 2. Pure validation failures abort BEFORE mutating hardware (mutated == false).
+        let bad_cases = [
+            ("wan_weights", "\toption wan_weights '1 2 3 4 5 6 7 8 9'\n"),
+            ("wan_q_caps_pct", "\toption wan_q_caps_pct '20 40 0 0 0 0 80 150'\n"),
+            ("pon_wrr_weights", "\toption wan_ifname 'pon'\n\toption pon_secsch_enable '1'\n\toption pon_wrr_weights '1 2 3 4 5 6 7 128'\n"),
+            ("pcq_up", "\toption pcq_up_cir_kbps '1000'\n\toption pcq_up_pir_kbps '0'\n"),
+            ("pcq_down", "\toption pcq_down_cir_kbps '8000'\n\toption pcq_down_pir_kbps '5000'\n"),
+        ];
+        for (label, extra) in bad_cases {
+            io.stderr.lock().unwrap().clear();
+            let doc_bad = UciDoc::parse(&format!(
+                "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption upload '100000'\n{extra}"
+            ));
+            let res = apply_enabled_policy_once(&io, &doc_bad, true);
+            assert!(!res.ok && !res.mutated, "{label} should fail cleanly without mutating");
+        }
+
+        // 3. procd notification fires even on failed apply and on stop when notify_procd=true,
+        //    and is suppressed when notify_procd=false (SQM_NPU_FROM_INIT=1).
+        let io_live = NotifyAndTraceIo {
+            root: dir.to_string_lossy().into_owned(),
+            qst: Mutex::new(qst),
+            snap: Mutex::new(snap),
+            secsch_ops: Mutex::new(Vec::new()),
+            procd_calls: Mutex::new(Vec::new()),
+            stderr: Mutex::new(String::new()),
+            simulate_live_procd: true,
+        };
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption pcq_up_cir_kbps '1000'\n\toption pcq_up_pir_kbps '0'\n",
+        )
+        .unwrap();
+        assert_eq!(cmd_apply_policy(&io_live, true), 1);
+        assert_eq!(io_live.procd_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            io_live.procd_calls.lock().unwrap()[0],
+            (
+                vec!["/etc/init.d/sqm-npu".to_string(), "reload".to_string()],
+                "SQM_NPU_SKIP_APPLY".to_string(),
+                "1".to_string()
+            )
+        );
+        assert_eq!(cmd_apply_policy(&io_live, false), 1);
+        assert_eq!(io_live.procd_calls.lock().unwrap().len(), 1);
+        let _ = cmd_stop_policy(&io_live, true);
+        assert_eq!(io_live.procd_calls.lock().unwrap().len(), 2);
+        let _ = cmd_stop_policy(&io_live, false);
+        assert_eq!(io_live.procd_calls.lock().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex3_area3_explicit_pppoe_wan_and_preflight_no_teardown() {
+        struct TraceIo {
+            root: String,
+            fail_get_status: bool,
+            secsch_ops: Mutex<Vec<(String, u32, u8)>>,
+            set_flags_calls: Mutex<u32>,
+            stderr: Mutex<String>,
+        }
+
+        impl CtlIo for TraceIo {
+            fn ctl_call(&self, req: c_ulong, arg: *mut c_void, _writable: bool) -> Result<(), i32> {
+                if req == ZTE_NPU_CTL_IOC_GET_QOS_STATUS {
+                    if self.fail_get_status {
+                        return Err(EIO);
+                    }
+                    let mut qst = zte_npu_qos_status::default();
+                    qst.flags = ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_POLICE_ENABLED;
+                    unsafe { *(arg as *mut zte_npu_qos_status) = qst };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_SQM_SNAP {
+                    let mut snap = zte_npu_sqm_snap_req::default();
+                    snap.enabled = 1;
+                    unsafe { *(arg as *mut zte_npu_sqm_snap_req) = snap };
+                    return Ok(());
+                }
+                if req == ZTE_NPU_CTL_IOC_QOS_OP {
+                    let base = unsafe { *(arg as *const zte_npu_qos_op_req) };
+                    let v6 = ZteNpuQosOpReqV6::from_base(base);
+                    if v6.op == ZTE_NPU_QOS_OP_SECSCH_SET {
+                        self.secsch_ops.lock().unwrap().push((
+                            cstr_from_buf(&v6.ifname).to_string(),
+                            v6.cap_raw,
+                            v6.strict_mask,
+                        ));
+                    } else if v6.op == ZTE_NPU_QOS_OP_SET_FLAGS {
+                        *self.set_flags_calls.lock().unwrap() += 1;
+                    }
+                }
+                Ok(())
+            }
+            fn exec_pipe_stdin(&self, _argv: &[&str], _input: &[u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn exec_capture(&self, _argv: &[&str]) -> Result<String, i32> {
+                Ok(String::new())
+            }
+            fn exec_capture_env(&self, _argv: &[&str], _k: &str, _v: &str) -> Result<String, i32> {
+                Ok(String::new())
+            }
+            fn path_executable(&self, _abs_path: &str) -> bool {
+                false
+            }
+            fn root_prefix(&self) -> Option<&str> {
+                Some(&self.root)
+            }
+            fn resolve_path(&self, abs_path: &str) -> std::path::PathBuf {
+                crate::io_adapter::resolve_rel(Some(&self.root), abs_path)
+            }
+            fn now_epoch(&self) -> i64 {
+                0
+            }
+            fn local_tm(&self, _epoch: i64) -> Option<LocalTime> {
+                None
+            }
+            fn tz_offset_minutes(&self) -> (i32, LocalTime) {
+                (0, LocalTime::default())
+            }
+            fn mono_ns(&self) -> u64 {
+                0
+            }
+            fn clock_synced(&self) -> bool {
+                false
+            }
+            fn write_stdout(&self, _s: &str) {}
+            fn write_stderr(&self, s: &str) {
+                self.stderr.lock().unwrap().push_str(s);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sqm_codex3_a3_{nanos}"));
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/pon/device")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/eth1/device")).unwrap();
+        fs::create_dir_all(dir.join("drivers/zx279133-pon")).unwrap();
+        fs::create_dir_all(dir.join("drivers/zx279133-eth")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.join("drivers/zx279133-pon"),
+                dir.join("sys/class/net/pon/device/driver"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                dir.join("drivers/zx279133-eth"),
+                dir.join("sys/class/net/eth1/device/driver"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join("etc/config/firewall"),
+            "config zone\n\toption name 'wan'\n\toption network 'wan wan2'\n\toption masq '1'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\n\
+             config interface 'wan2'\n\toption proto 'pppoe'\n\toption device 'eth1.100'\n",
+        )
+        .unwrap();
+
+        let io = TraceIo {
+            root: dir.to_string_lossy().into_owned(),
+            fail_get_status: false,
+            secsch_ops: Mutex::new(Vec::new()),
+            set_flags_calls: Mutex::new(0),
+            stderr: Mutex::new(String::new()),
+        };
+
+        // 1. Explicit pppoe-wan2 must resolve to eth1 (NOT globally preferred pon) and never set PON SECSCH.
+        let doc_wan2 = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption wan_ifname 'pppoe-wan2'\n\toption upload '100000'\n\toption download '0'\n\
+             \toption pon_secsch_enable '1'\n\toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        let out_wan2 = apply_enabled_policy_once(&io, &doc_wan2, true);
+        assert!(out_wan2.ok, "{}", io.stderr.lock().unwrap());
+        assert_eq!(out_wan2.wan_phys, "eth1");
+        assert_eq!(
+            *io.secsch_ops.lock().unwrap(),
+            vec![("pon".to_string(), 0x0000_00ff, 0)]
+        );
+
+        // 2. Explicit pppoe-wan on pon.41 resolves to pon and programs custom PON SECSCH.
+        io.secsch_ops.lock().unwrap().clear();
+        let doc_wan1 = UciDoc::parse(
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption wan_ifname 'pppoe-wan'\n\toption upload '100000'\n\toption download '0'\n\
+             \toption pon_secsch_enable '1'\n\toption pon_sp_qmask '0x03'\n\
+             \toption enable_oaf_sigs '0'\n\toption enable_custom_oaf '0'\n",
+        );
+        let out_wan1 = apply_enabled_policy_once(&io, &doc_wan1, true);
+        assert!(out_wan1.ok, "{}", io.stderr.lock().unwrap());
+        assert_eq!(out_wan1.wan_phys, "pon");
+        assert_ne!(io.secsch_ops.lock().unwrap()[0].1, 0x0000_00ff);
+
+        // 3. Preflight validation failure with failed GET_QOS_STATUS (was_sqm_enabled=false)
+        //    must return 1 WITHOUT calling SET_FLAGS / tearing down the active policy.
+        let io_fail_status = TraceIo {
+            root: dir.to_string_lossy().into_owned(),
+            fail_get_status: true,
+            secsch_ops: Mutex::new(Vec::new()),
+            set_flags_calls: Mutex::new(0),
+            stderr: Mutex::new(String::new()),
+        };
+        fs::write(
+            dir.join("etc/config/sqm-npu"),
+            "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\
+             \toption pcq_up_cir_kbps '10'\n\toption pcq_up_pir_kbps '30'\n",
+        )
+        .unwrap();
+        assert_eq!(cmd_apply_policy_locked(&io_fail_status), 1);
+        assert_eq!(*io_fail_status.set_flags_calls.lock().unwrap(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

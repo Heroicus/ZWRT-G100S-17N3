@@ -282,11 +282,12 @@ pub struct PondCtx {
     pub fttr_evt: crate::fttr_event::FttrEventState,
     /* Whether `last_state_seq` / `cfg.pon_mode` / `last_onu_id` reflect a valid initialized GET_INFO */
     pub kernel_info_valid: bool,
-    /* OMCI Reboot of ONU-G (ME 256, inst 0), answered but not carried out yet */
+    /* OMCI Reboot of ONU-G (ME 256, inst 0) or EPON CTC ResetONU, answered but not carried out yet */
     pub olt_reboot_due_ms: u64,
     pub olt_reboot_pending_tx: bool,
     pub olt_reboot_snapshot: Option<PonSessionSnapshot>,
     pub olt_reboot_guard: OltRebootGuard,
+    pub epon_oam_reset_seq_seen: u64,
 
     pub log_to_stderr: bool,
 }
@@ -350,6 +351,7 @@ impl PondCtx {
             olt_reboot_pending_tx: false,
             olt_reboot_snapshot: None,
             olt_reboot_guard: OltRebootGuard::default(),
+            epon_oam_reset_seq_seen: 0,
             log_to_stderr: true,
         })
     }

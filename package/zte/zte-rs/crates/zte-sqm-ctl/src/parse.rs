@@ -596,25 +596,22 @@ pub fn parse_weights_str(s: Option<&str>) -> ([u32; 8], bool) {
     let Some(raw) = s else {
         return (DEFAULT_WEIGHTS, true);
     };
-    if raw.is_empty() {
+    if raw.trim().is_empty() {
         return (DEFAULT_WEIGHTS, true);
     }
     let mut out = [0u32; 8];
     let mut idx = 0usize;
-    for tok in raw.split(|c: char| matches!(c, ' ' | ',' | '\t')) {
+    for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
         if tok.is_empty() {
             continue;
         }
         if idx >= 8 {
-            break;
+            return (DEFAULT_WEIGHTS, false);
         }
-        let Ok(v) = tok.parse::<u64>() else {
+        let Some(v) = parse_u32_strict(tok, 1, 262_143) else {
             return (DEFAULT_WEIGHTS, false);
         };
-        if !(1..=262_143).contains(&v) {
-            return (DEFAULT_WEIGHTS, false);
-        }
-        out[idx] = v as u32;
+        out[idx] = v;
         idx += 1;
     }
     if idx != 8 {

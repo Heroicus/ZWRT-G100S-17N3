@@ -20,6 +20,7 @@ extern "C" {
 #endif
 
 #define ZMESH_STA_CACHE_SLOTS        256U
+#define ZMESH_STA_MAX_ASSOC_BSSIDS   3U
 #define ZMESH_ROAM_POLL_FAST_MS      1000ULL
 #define ZMESH_ROAM_POLL_STEADY_MS    2000ULL
 #define ZMESH_ROAM_ASSOC_GRACE_MS    8000ULL
@@ -58,6 +59,9 @@ struct zmesh_sta_track_entry {
 
 	uint8_t  band_bssid_on_owner[3][6];
 	uint64_t band_seen_ms_on_owner[3];
+	uint8_t  assoc_bssids[ZMESH_STA_MAX_ASSOC_BSSIDS][6];
+	uint8_t  assoc_bands[ZMESH_STA_MAX_ASSOC_BSSIDS]; /* 0=2.4G, 1=5G, 2=6G, 0xFF=unknown */
+	uint8_t  assoc_bssid_cnt;
 
 	uint64_t assoc_since_ms;
 	uint64_t last_seen_ms;
@@ -94,6 +98,7 @@ struct zmesh_roam_cand_bss {
 	uint8_t               slot;            /* 0 = controller local_hapd, 1..16 = nodes[0..15] */
 	uint8_t               owner_al[6];
 	uint8_t               bssid[6];
+	uint8_t               mld_addr[6];
 	char                  ssid[33];
 	char                  proto_id[20];
 	uint8_t               band;            /* 0=2.4G, 1=5G, 2=6G */

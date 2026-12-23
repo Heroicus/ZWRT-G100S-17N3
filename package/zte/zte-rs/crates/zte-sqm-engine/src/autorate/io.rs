@@ -25,6 +25,7 @@ use zte_sys::uapi_npu::{
 };
 
 pub const SEDDR_DEV_PATH: &str = "/dev/zx279133-seddr";
+pub const AUTORATE_ARGS_PATH: &str = "/var/run/sqm-npu-autorate.args";
 pub const STATE_OUT_PATH: &str = "/var/run/sqm-npu-autorate.state";
 pub const STATE_TMP_PATH: &str = "/var/run/sqm-npu-autorate.state.tmp";
 pub const GUARD_FLAG_PATH: &str = "/var/run/sqm-npu-mac-guard.enable";

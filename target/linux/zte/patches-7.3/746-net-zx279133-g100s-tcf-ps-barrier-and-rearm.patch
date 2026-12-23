@@ -3,10 +3,12 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 ---
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -57,6 +57,20 @@ static u32 zx279133_idm_rx_count(struct zx279133_eth *eth,
+@@ -56,6 +56,20 @@
+ 	if (queue & 1)
+ 		return (second & GENMASK(31, 16)) | (first >> 16);
  	return (second << 16) | (first & GENMASK(15, 0));
- }
- 
++}
++
 +void zx279133_idm_q11_epoch(struct zx279133_eth *eth, u64 *started,
 +			    u64 *done, u32 *pending)
 +{
@@ -19,12 +21,10 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +		*started = (u64)atomic64_read(&eth->idm_q11_started);
 +	if (done)
 +		*done = (u64)atomic64_read(&eth->idm_q11_done);
-+}
-+
+ }
+ 
  static u32 zx279133_idm_rx_page_key(dma_addr_t dma)
- {
- 	return lower_32_bits(dma);
-@@ -2133,8 +2147,14 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+@@ -2287,8 +2301,14 @@
  	}
  
  	if (rx_work) {
@@ -41,7 +41,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		u64_stats_add(&stats->rx_refill_published,
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -2287,12 +2287,19 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -3302,12 +3302,19 @@
  	 */
  	irq_set_affinity_and_hint(eth->irqs[1],
  				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
@@ -65,7 +65,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		return ret;
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -7315,6 +7315,12 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7395,6 +7395,12 @@
  		if (!eth->is_zx279132) {
  			u32 woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
  
@@ -78,7 +78,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			r41 = (0x300U << 22) | (woe_qid_133 << 13);
  		}
  	}
-@@ -7327,8 +7333,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7407,8 +7413,26 @@
  		node[0] = r41;
  	}
  
@@ -109,7 +109,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  /*
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -488,7 +488,8 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
+@@ -488,7 +488,8 @@
  			for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
  				if (!READ_ONCE(eth->wifi_slots[i].mld5_draining))
  					continue;
@@ -121,7 +121,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		}
 --- a/drivers/net/ethernet/zte/zx279133-tm.c
 +++ b/drivers/net/ethernet/zte/zx279133-tm.c
-@@ -721,6 +721,8 @@ int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable)
+@@ -721,6 +721,8 @@
  				readl(eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
  			eth->wifi_red_saved[2] =
  				readl(eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
@@ -130,7 +130,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  
  			val = (eth->wifi_red_saved[0] & ~ZX279133_RED_SHARE14_MASK) |
  			      0x1000U;
-@@ -731,6 +733,12 @@ int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable)
+@@ -731,6 +733,12 @@
  			/* OEM f7005mv3 woeOtherSetting sets [31:16]=0xffff on 133 */
  			val = 0xffff1000U;
  			writel(val, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
@@ -143,7 +143,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  
  			for (r = 0; r < 6U; r++)
  				zx279133_tm_red_set_queue_limits(
-@@ -765,6 +773,8 @@ int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable)
+@@ -765,6 +773,8 @@
  		       eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
  		writel(eth->wifi_red_saved[2],
  		       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
@@ -170,7 +170,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #include <linux/moduleparam.h>
  #include <linux/netdevice.h>
  #include <linux/rcupdate.h>
-@@ -855,7 +857,10 @@ static void zx279133_mtk_woe_sync_global_locked(struct zx279133_eth *eth)
+@@ -855,7 +857,10 @@
  		return;
  	lockdep_assert_held(&eth->datapath_lock);
  	woe_hw = zte_woe_any_enabled();
@@ -182,7 +182,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		return;
  	wmm_en = zx279133_wifi_wmm_qos_enabled();
  	mc2uc_en = zx279133_wifi_any_mc2uc(eth);
-@@ -883,6 +888,27 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -883,6 +888,27 @@
  		return;
  
  	lockdep_assert_held(&eth->datapath_lock);
@@ -210,7 +210,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	WRITE_ONCE(eth->wifi_woe_hw_active, woe_hw);
  	/*
  	 * Zero-touch fast exit on non-Wi-Fi boards (SR1010 / SG350H / F7005MV3
-@@ -915,8 +941,8 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -915,8 +941,8 @@
  		(void)zx279133_np_wltbl_init_locked(eth, true, wmm_en, mc2uc_en);
  	(void)zx279133_tm_woe_red_relax_locked(eth, woe_hw);
  
@@ -221,7 +221,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		u16 base = ZX279133_WIFI_MC_TID_SLOT(b) * 8U;
  
  		for (t = 0; t < 8U; t++)
-@@ -1506,7 +1532,8 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
+@@ -1506,7 +1532,8 @@
  }
  
  static void zx279133_mld5_retire(struct zx279133_eth *eth,
@@ -231,7 +231,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  
  static bool zx279133_mld5_retire_parent(struct zx279133_eth *eth, u8 parent,
  					 int bss_idx, const u8 *bssid)
-@@ -1530,7 +1557,7 @@ static bool zx279133_mld5_retire_parent(struct zx279133_eth *eth, u8 parent,
+@@ -1530,7 +1557,7 @@
  			if (!ether_addr_equal(output->mld5_bssid, bssid))
  				continue;
  		}
@@ -240,7 +240,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		changed = true;
  	}
  	return changed;
-@@ -1920,7 +1947,7 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
+@@ -1920,7 +1947,7 @@
  				    (!sta->mld5 || sta->mld5_parent != target_vport)))
  					continue;
  				if (sta->mld5)
@@ -249,7 +249,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				else if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC)
  					sta->dirty = true;
  				else
-@@ -2032,10 +2059,25 @@ EXPORT_SYMBOL_GPL(zte_wltbl_bssid_update);
+@@ -2032,10 +2059,25 @@
  
  /* Shared by AP link removal and the normal STA retirement path. */
  static void zx279133_mld5_retire(struct zx279133_eth *eth,
@@ -276,7 +276,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	sta->valid = false;
  	sta->dirty = true;
  	sta->sync_retries = 0;
-@@ -2293,12 +2335,27 @@ void zx279133_mld5_drain_complete(struct zx279133_eth *eth)
+@@ -2293,12 +2335,27 @@
  	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
  		struct zx279133_wifi_slot *s = &eth->wifi_slots[i];
@@ -304,7 +304,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	}
  	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  	mutex_unlock(&zx279133_wifi_reg_lock);
-@@ -2415,8 +2472,9 @@ static bool zx279133_wifi_sta_retiring(struct zx279133_eth *eth, const u8 *mac)
+@@ -2415,8 +2472,9 @@
  /* Admission and ownership are one transaction. Eligibility-only mode
   * does not reserve a slot, schedule work or issue any hardware writes.
   */
@@ -316,7 +316,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  {
  	struct zx279133_wifi_sta_entry *sta;
  	struct zx279133_wifi_slot *sl, *child;
-@@ -2505,6 +2563,10 @@ int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+@@ -2505,6 +2563,10 @@
  	if (!direct)
  		goto release;
  
@@ -327,7 +327,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	child->mld_ps_active = false;
  	child->mld_ps_errno = 0;
  	child->mld5_reserved = true;
-@@ -2521,7 +2583,7 @@ int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+@@ -2521,7 +2583,7 @@
  	*sta = (struct zx279133_wifi_sta_entry) {
  		.wcid = wcid, .vport = ret, .mld5_parent = sl->vport, .sta_slot = slot,
  		.band_idx = band_idx, .bss_idx = bss_idx, .last_hw_active = jiffies,
@@ -336,21 +336,21 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	};
  	ether_addr_copy(sta->mac, mac);
  release:
-@@ -2535,6 +2597,13 @@ int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+@@ -2534,6 +2596,13 @@
+ out:
  	mutex_unlock(&zx279133_wifi_retire_lock);
  	return ret;
- }
++}
 +EXPORT_SYMBOL_GPL(zte_wifi_mld_add_ps);
 +
 +int zte_wifi_mld_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
 +		     u16 wcid, const u8 *mac, bool direct, u8 band_idx)
 +{
 +	return zte_wifi_mld_add_ps(dev, bssid, bss_idx, wcid, mac, direct, band_idx, false);
-+}
+ }
  EXPORT_SYMBOL_GPL(zte_wifi_mld_add);
  
- int zte_wifi_mld5_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
-@@ -2567,7 +2636,51 @@ static bool zx279133_mld_ps_owned(struct zx279133_eth *eth,
+@@ -2567,8 +2636,52 @@
  	       child->bss_idx == sta->bss_idx;
  }
  
@@ -360,7 +360,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 + * race. A recycled WCID or output is never evidence of a successful drain.
 + */
 +int zte_wifi_mld_generation(u16 wcid, u8 vport, const u8 *mac, u32 *gen)
-+{
+ {
 +	const struct zx279133_wifi_sta_entry *sta;
 +	const struct zx279133_wifi_slot *child;
 +	struct zx279133_eth *eth;
@@ -400,10 +400,11 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +EXPORT_SYMBOL_GPL(zte_wifi_mld_generation);
 +
 +static int zx279133_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep, u32 gen)
- {
++{
  	struct zx279133_wifi_slot *child, *parent;
  	struct zx279133_wifi_sta_entry *sta;
-@@ -2598,7 +2711,8 @@ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
+ 	struct zx279133_eth *eth;
+@@ -2598,7 +2711,8 @@
  
  	ret = -ESTALE;
  	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
@@ -413,7 +414,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		goto release;
  	parent = &eth->wifi_slots[sta->mld5_parent - ZX279133_WIFI_VPORT_BASE];
  	if (!parent->mld5_pinned || parent->vport != sta->mld5_parent ||
-@@ -2634,10 +2748,15 @@ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
+@@ -2634,10 +2748,15 @@
  		ret = -ESTALE;
  		goto release;
  	}
@@ -432,7 +433,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	child->mld_ps_errno = ret;
  	if (ret) {
  		/* The row could have changed even on a timed-out write. Do
-@@ -2645,7 +2764,6 @@ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
+@@ -2645,7 +2764,6 @@
  		 */
  		child->mld_ps_errors++;
  		WRITE_ONCE(child->hw_programmed, false);
@@ -440,7 +441,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		retire = true;
  	} else {
  		/* An -EAGAIN must not change what a future reset replays. */
-@@ -2666,8 +2784,175 @@ int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep)
+@@ -2666,8 +2784,175 @@
  	mutex_unlock(&zx279133_wifi_retire_lock);
  	return ret;
  }
@@ -458,7 +459,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +	return zx279133_mld_ps_set(wcid, vport, mac, asleep, 0);
 +}
  EXPORT_SYMBOL_GPL(zte_wifi_mld_ps_set);
- 
++
 +void zte_wifi_idm_q11_epoch(u64 *started, u64 *done, u32 *pending)
 +{
 +	struct zx279133_eth *eth;
@@ -564,7 +565,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +	}
 +	return done;
 +}
-+
+ 
 +/* Keep a slot fenced after a failed erase, pending descriptors or an
 + * uncertain read. A subsequent delete pass can retry. Never retire from
 + * the RX path; table mutation is serialized with datapath_lock.
@@ -616,7 +617,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  {
  	struct zx279133_eth *eth =
-@@ -2722,6 +3007,16 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2722,6 +3007,16 @@
  			sta_alive = eth->wifi_stas[bsnap.wcid].valid;
  			sta_has_slot = true;
  		}
@@ -633,7 +634,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		if (sta_alive) {
  			unsigned int k;
  
-@@ -2741,10 +3036,20 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2741,10 +3036,20 @@
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  
  		if (bsnap.hw_programmed) {
@@ -658,7 +659,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			(void)zx279133_np_wltbl_baid_update_locked(
  				eth, (u8)b, bsnap.wcid,
  				bsnap.vport, bsnap.tid, false);
-@@ -2800,6 +3105,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2800,6 +3105,7 @@
  	for (unsigned int pass = 0; pass < 2U; pass++) {
  		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
  			struct zx279133_wifi_sta_entry snap;
@@ -666,7 +667,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			u8 tid_baid[8] = {};
  			bool tid_ba_valid[8] = {};
  			unsigned long flags;
-@@ -2909,9 +3215,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2909,9 +3215,12 @@
  							eth, base + t, snap.band_idx,
  							0, false, false);
  				}
@@ -679,7 +680,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				if (ret)
  					retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
  				/* A second withdrawal can mark the old WCID dirty
-@@ -2961,9 +3270,10 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2961,9 +3270,10 @@
  			    snap.sta_slot >= ZX279133_WIFI_MAX_STA_SLOTS)
  				continue;
  
@@ -692,7 +693,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				retry = true;
  				continue;
-@@ -2981,7 +3291,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2981,7 +3291,7 @@
  			if (ret) {
  				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  				if (snap.mld5)
@@ -701,7 +702,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				continue;
-@@ -2989,8 +3299,10 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2989,8 +3299,10 @@
  
  			/* Reserve the ZCAM slot first, but keep the MAC lookup
  			 * invisible until all eight SDT 0x67 writes succeed.
@@ -713,7 +714,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			for (t = 0; t < 8U && !ret; t++)
  				ret = zx279133_np_wltbl_tid_write_locked(
  					eth, snap.sta_slot * 8U + t,
-@@ -3006,7 +3318,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3006,7 +3318,8 @@
  					  !zx279133_mld5_policy_ready(eth,
  						&eth->wifi_slots[snap.mld5_parent -
  							ZX279133_WIFI_VPORT_BASE])))
@@ -723,7 +724,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			if (ret || !eth->wifi_stas[i].valid ||
  			    eth->wifi_stas[i].dirty) {
  				eth->wifi_stas[i].hw_programmed = false;
-@@ -3048,7 +3361,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3048,7 +3361,7 @@
  				eth->wifi_stas[i].zaddr = za;
  				eth->wifi_stas[i].zcam_valid = true;
  				if (snap.mld5)
@@ -732,7 +733,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				retry |= zx279133_wifi_sta_retry(&eth->wifi_stas[i]);
  				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  				continue;
-@@ -3163,6 +3476,16 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3163,6 +3476,16 @@
  			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
  			sta_owned = true;
  		}
@@ -749,7 +750,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  
  		if (!eth->wifi_reorder_enabled ||
-@@ -3178,9 +3501,19 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3178,9 +3501,19 @@
  			if (bsnap.hw_programmed) {
  				int del_ret;
  
@@ -772,7 +773,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				(void)zx279133_np_wltbl_baid_update_locked(
  					eth, (u8)b, bsnap.wcid,
  					bsnap.vport, bsnap.tid, false);
-@@ -3226,12 +3559,30 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3226,12 +3559,30 @@
  				eth, (u8)b, ZTE_REORDER_CMD_SETUP,
  				bsnap.win_size, bsnap.ssn, bsnap.max_amsdu);
  			if (!setup_ret) {
@@ -807,7 +808,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				if (bsnap.bar_dirty)
  					(void)zx279133_np_reorder_ba_cmd_locked(
  						eth, (u8)b,
-@@ -3241,6 +3592,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3241,6 +3592,7 @@
  				if (eth->wifi_bas[b].valid &&
  				    eth->wifi_bas[b].gen == bsnap.gen) {
  					eth->wifi_bas[b].hw_programmed = true;
@@ -815,7 +816,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  					eth->wifi_bas[b].setup_pending = false;
  					eth->wifi_bas[b].setup_retries = 0;
  					eth->wifi_bas[b].del_retries = 0;
-@@ -3300,6 +3652,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -3300,6 +3652,8 @@
  	/* A resync alone reuses stale fast specs and policy references.
  	 * Reset outside the NP access/datapath locks. Failed invalidation
  	 * quarantines private ports rather than recycling them. */
@@ -824,7 +825,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	if (peer_changed) {
  		(void)zx279133_nppt_topology_reset(np);
  		zx279133_nppt_queue_l2_fdb_sync(np);
-@@ -3356,7 +3710,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -3356,7 +3710,8 @@
  		/* A generic add may neither replace a reserved WCID nor
  		 * borrow a reserved link output or its parent.
  		 */
@@ -834,10 +835,12 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  			rcu_read_unlock();
  			return -EBUSY;
-@@ -3393,6 +3748,22 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -3391,6 +3746,22 @@
+ 				}
+ 				need_work = true;
  			}
- 		}
- 
++		}
++
 +		if (READ_ONCE(eth->tcf.enabled) &&
 +		    sta->sta_slot < ZX279133_WIFI_MAX_STA_SLOTS &&
 +		    (!sta->valid || sta->vport != vport ||
@@ -852,12 +855,10 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +			mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
 +			rcu_read_unlock();
 +			return -EBUSY;
-+		}
-+
+ 		}
+ 
  		/* Tear down stale BAs if same WCID is reassigned without sta_del */
- 		if (sta->valid &&
- 		    (sta->vport != vport ||
-@@ -3485,8 +3856,15 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
+@@ -3485,8 +3856,15 @@
  		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
  	rcu_read_unlock();
  	if (!valid) {
@@ -874,7 +875,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  		if (sta->valid)
  			ret = -ESTALE;
-@@ -3520,6 +3898,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+@@ -3520,6 +3898,7 @@
  	if (!eth)
  		return -ENODEV;
  
@@ -882,7 +883,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	if (wcid < ZX279133_WIFI_MAX_WCIDS) {
  		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  		if (eth->wifi_stas[wcid].valid &&
-@@ -3528,16 +3907,23 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+@@ -3528,16 +3907,23 @@
  			sta_slot = eth->wifi_stas[wcid].sta_slot;
  			band_idx = eth->wifi_stas[wcid].band_idx;
  			sta_owned = true;
@@ -910,7 +911,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				eth, sta_slot * 8U + (tid & 7U), band_idx,
  				baid, valid, true);
  	}
-@@ -3662,6 +4048,7 @@ int zte_woe_ba_alloc_and_setup(u16 wcid, u8 vport, u8 tid, u16 win_size,
+@@ -3662,6 +4048,7 @@
  		e->win_size = eff_win;
  		e->ssn = ssn & 0xfffU;
  		e->max_amsdu = max_amsdu ? max_amsdu : 0xb1U;
@@ -918,7 +919,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		e->del_retries = 0;
  		e->setup_retries = 0;
  		e->valid = true;
-@@ -3733,7 +4120,8 @@ void zte_woe_ba_bar_ssn_update(u16 wcid, u8 vport, u8 tid, u16 ssn)
+@@ -3733,7 +4120,8 @@
  		    eth->wifi_bas[b].tid == tid) {
  			if (eth->wifi_bas[b].hw_programmed &&
  			    !eth->wifi_bas[b].setup_pending &&
@@ -928,7 +929,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  				eth->wifi_bas[b].bar_ssn = new_ssn;
  				eth->wifi_bas[b].bar_dirty = false;
  				ba_gen = eth->wifi_bas[b].gen;
-@@ -4077,14 +4465,22 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -4077,14 +4465,22 @@
  		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
  
  		if (sl->mld5_reserved) {
@@ -953,10 +954,12 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			continue;
  		}
  		if (!sl->used || sl->is_usb)
-@@ -4109,6 +4505,38 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -4107,7 +4503,39 @@
+ 			   (long long)atomic64_read(&sl->dn_drop_packets));
+ 	}
  	mutex_unlock(&zx279133_wifi_reg_lock);
- }
- 
++}
++
 +/* Do not wait for datapath teardown while holding a debugfs reference. */
 +static int zx279133_tcf_debugfs_show(struct seq_file *s, void *unused)
 +{
@@ -986,13 +989,12 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +	}
 +	mutex_unlock(&eth->datapath_lock);
 +	return 0;
-+}
+ }
 +DEFINE_SHOW_ATTRIBUTE(zx279133_tcf_debugfs);
-+
+ 
  static int zx279133_wifi_debugfs_show(struct seq_file *s, void *unused)
  {
- 	struct zx279133_eth *eth = s->private;
-@@ -4224,6 +4652,7 @@ static void zx279133_wifi_cleanup_action(void *data)
+@@ -4224,6 +4652,7 @@
  	}
  #ifdef CONFIG_DEBUG_FS
  	debugfs_remove(eth->wifi_debugfs);
@@ -1000,7 +1002,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #endif
  }
  
-@@ -4345,6 +4774,9 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+@@ -4345,6 +4774,9 @@
  #ifdef CONFIG_DEBUG_FS
  	eth->wifi_debugfs = debugfs_create_file(
  		"zx279133_wifi", 0400, NULL, eth, &zx279133_wifi_debugfs_fops);
@@ -1012,7 +1014,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	return devm_add_action_or_reset(eth->dev, zx279133_wifi_cleanup_action,
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -79,6 +79,7 @@ struct zx279133_wifi_sta_entry {
+@@ -79,6 +79,7 @@
  	u8 sync_retries;
  	bool mld5;
  	bool mld_ps; /* Requested state, replayed before publishing STAID. */
@@ -1020,7 +1022,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	u8 mld5_parent;
  	bool dl_plcr_en;
  	unsigned long last_hw_active;
-@@ -91,6 +92,7 @@ struct zx279133_wifi_sta_entry {
+@@ -91,6 +92,7 @@
  
  struct zx279133_wifi_ba_entry {
  	u32 gen;
@@ -1028,21 +1030,21 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	u16 wcid;
  	u8 vport;
  	u8 tid;
-@@ -118,6 +120,13 @@ struct zx279133_wifi_ba_entry {
+@@ -117,6 +119,13 @@
+ #define ZX279133_WLTBL_BAID_BASE_BLK	27412U	/* SDT 0x66: 64x 32b (16 blks) */
  #define ZX279133_WLTBL_TID_BASE_BLK	27428U	/* SDT 0x67: 1200x 64b (600 blks) */
  #define ZX279133_WLTBL_SSID_BASE_BLK	28028U	/* SDT 0x68: 64x 32b (16 blks) */
- 
++
 +struct zx279133_mld_retire {
 +	const char *stage;
 +	int error;
 +	u32 gen;
 +	u16 wcid;
 +};
-+
+ 
  struct zx279133_wifi_slot {
  	struct net_device __rcu *ndev;
- 	int ifindex;
-@@ -145,6 +154,8 @@ struct zx279133_wifi_slot {
+@@ -145,6 +154,8 @@
  	u32 mld_ps_changes;
  	u32 mld_ps_errors;
  	int mld_ps_errno;
@@ -1051,7 +1053,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	u32 mld5_policy;
  	u8 mld5_bssid[ETH_ALEN];
  	bool gro_disabled;
-@@ -172,6 +183,8 @@ void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
+@@ -172,6 +183,8 @@
  				   struct net_device *ndev);
  void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth);
  void zx279133_mld5_drain_complete(struct zx279133_eth *eth);
@@ -1060,7 +1062,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  int zx279133_wifi_peer_port(struct zx279133_eth *eth, const u8 *mac,
  			    u16 *port);
  int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
-@@ -195,6 +208,11 @@ u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+@@ -195,6 +208,11 @@
  bool zx279133_wifi_woe_tables_empty(void);
  void zx279133_wifi_sync_rls_irq(void);
  void __iomem *zx279133_wifi_get_nppt_base(void);
@@ -1085,7 +1087,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #include "zx279133-wifi.h"
  
  /* Unified 32 MiB woe_ddr layout */
-@@ -168,6 +172,8 @@ struct zte_woe_port_ctx {
+@@ -168,6 +172,8 @@
  	u32 cpu_dmad_wr;
  	u32 cpu_dmad_ready_wr;
  	u32 cpu_dmad_rd;
@@ -1094,7 +1096,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	u32 tx_dmad_rd;
  	u32 woe_txd_rd;
  	u32 last_notified_wr;
-@@ -231,6 +237,11 @@ struct zte_woe_dev {
+@@ -231,6 +237,11 @@
  	bool has_reserved_ddr;
  	bool paired_ports;
  	bool pair_ready;
@@ -1106,7 +1108,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  
  	/* ZX279133 shared IRQ, shared RMW reg lock & global TKPLA state */
  	int shared_tx_irq;
-@@ -1037,6 +1048,9 @@ static irqreturn_t zx132_woe_tx_irq(int irq, void *dev_id)
+@@ -1037,6 +1048,9 @@
  	cpu_rd = zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD);
  	if (likely(cpu_rd < ZTE_WOE_CPU_RING_DEPTH) &&
  	    ((status & ZX132_WOE_TX_INT_CPU_DMAD) || cpu_rd != p->cpu_dmad_rd)) {
@@ -1116,7 +1118,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  		p->cpu_dmad_rd = cpu_rd;
  		zte_woe_writel(p, ZX132_WOE_TX_CPU_DMAD_RD_UPD, cpu_rd);
  		if (cpu_rd == zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_WR) &&
-@@ -1211,6 +1225,9 @@ static irqreturn_t zx133_woe_tx_irq(int irq, void *dev_id)
+@@ -1211,6 +1225,9 @@
  		if (likely(rd < ZTE_WOE_CPU_RING_DEPTH) &&
  		    ((status & BIT(6U + band)) || rd != p->cpu_dmad_rd)) {
  			atomic64_inc(&p->tx_irq_count);
@@ -1126,10 +1128,11 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  			p->cpu_dmad_rd = rd;
  			writel(rd, w->base + ZX133_WOE_TX_CPU_DMAD_RD_UPD(band));
  			any_progressed = true;
-@@ -1694,6 +1711,29 @@ void zte_woe_unregister_wifi_ops(u32 woe_id)
+@@ -1693,6 +1710,29 @@
+ 	mutex_unlock(&w->lock);
  }
  EXPORT_SYMBOL_GPL(zte_woe_unregister_wifi_ops);
- 
++
 +/* Protect both the singleton lifetime and the callback/priv pair. The
 + * unregister path clears both pointers under the same port lock.
 + */
@@ -1152,11 +1155,10 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +	}
 +	mutex_unlock(&g_zte_woe_singleton_lock);
 +}
-+
+ 
  /*
   * Advance TXD_RING_RD and TX_DMAD_RING_RD up to MT7916 WFDMA hw_didx,
-  * tracking CPU-TXD vs WOE-TXD completions accurately.
-@@ -2239,9 +2279,10 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2239,9 +2279,10 @@
  	p->rx_ring_depth = rx_depth;
  	p->cpu_txd_wr = 0;
  	p->cpu_txd_rd = 0;
@@ -1168,10 +1170,11 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	p->tx_dmad_rd = 0;
  	p->woe_txd_rd = 0;
  	p->last_notified_wr = 0;
-@@ -2412,6 +2453,18 @@ int woe_enable(u32 woe_id, u32 enable)
+@@ -2411,6 +2452,18 @@
+ 	if (!p->initialized) {
  		mutex_unlock(&w->lock);
  		return -EINVAL;
- 	}
++	}
 +	if (enable && w->tcf_fenced) {
 +		mutex_unlock(&w->lock);
 +		return -EUCLEAN;
@@ -1183,11 +1186,10 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +			mutex_unlock(&w->lock);
 +			return -EIO;
 +		}
-+	}
+ 	}
  	if (w->paired_ports) {
  		if (enable && (!p->wifi_ops || !p->irqs_requested ||
- 		    READ_ONCE(p->ser_held) ||
-@@ -2756,9 +2809,10 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -2756,9 +2809,10 @@
  	p->deferred_free_cnt = 0;
  	p->cpu_txd_wr = 0;
  	p->cpu_txd_rd = 0;
@@ -1199,7 +1201,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	p->tx_dmad_rd = 0;
  	p->woe_txd_rd = 0;
  	p->last_notified_wr = 0;
-@@ -3212,8 +3266,12 @@ u32 woe_get_num_of_ept_cpu_dmad(u32 woe_id)
+@@ -3212,8 +3266,12 @@
  	rd = zte_woe_is_132(w) ?
  	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
  	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
@@ -1213,7 +1215,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	empty = zte_woe_ring_empty(p->cpu_dmad_wr, p->cpu_dmad_rd,
  				   ZTE_WOE_CPU_RING_DEPTH);
  	spin_unlock_irqrestore(&p->tx_lock, flags);
-@@ -3221,6 +3279,38 @@ u32 woe_get_num_of_ept_cpu_dmad(u32 woe_id)
+@@ -3221,6 +3279,38 @@
  }
  EXPORT_SYMBOL_GPL(woe_get_num_of_ept_cpu_dmad);
  
@@ -1252,7 +1254,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
  {
  	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
-@@ -3238,15 +3328,20 @@ void *zte_woe_alloc_cpu_dmad(u32 woe_id, u32 *idx, dma_addr_t *pa)
+@@ -3238,15 +3328,20 @@
  	rd = zte_woe_is_132(w) ?
  	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
  	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
@@ -1275,10 +1277,11 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	spin_unlock_irqrestore(&p->tx_lock, flags);
  
  	if (idx)
-@@ -3999,6 +4094,312 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -3998,7 +4093,313 @@
+ }
  DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debugfs);
  #endif
- 
++
 +/* The second G100S phandle is an independent no-map DMA arena. The first
 + * region belongs to both rings, TKPLA and existing BA reservations.
 + * Never derive this address from spare bytes or from /proc/iomem.
@@ -1288,7 +1291,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
 +	struct device_node *np = w->dev->of_node, *mem;
 +	struct reserved_mem *r;
 +	bool secure_pool;
-+
+ 
 +	if (!of_property_read_bool(np, "zte,g100s-tcf"))
 +		return 0;
 +	if (!w->paired_ports || zte_woe_is_132(w) ||
@@ -1588,7 +1591,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  static int zx279133_woe_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -4032,7 +4433,8 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4032,7 +4433,8 @@
  	w->soc = soc;
  	w->paired_ports = !zte_woe_is_132(w) && soc->num_ports == 2 &&
  		(of_machine_is_compatible("zte,g100s-17n3") ||
@@ -1598,7 +1601,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	mutex_init(&w->lock);
  	spin_lock_init(&w->tkpla_lock);
  	spin_lock_init(&w->hw_reg_lock);
-@@ -4080,6 +4482,9 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -4080,6 +4482,9 @@
  		w->has_reserved_ddr = false;
  	}
  
@@ -1626,7 +1629,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #include "zx279133-usb.h"
  #include "zx279133-qos.h"
  
-@@ -1441,6 +1443,8 @@ struct zx279133_eth {
+@@ -1499,6 +1501,8 @@
  	u64 tx_sw_csum_packets;
  	atomic64_t rx_irq_count;
  	atomic64_t idm_local_irq_count;
@@ -1635,7 +1638,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	struct zx279133_rx_stats rx_stats[2];
  	atomic64_t rx_refill_retry_work_runs;
  	u16 rx_refill_deficit;
-@@ -1581,10 +1585,11 @@ struct zx279133_eth {
+@@ -1656,10 +1660,11 @@
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;
@@ -1648,7 +1651,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  	spinlock_t wifi_reorder_lock;
  	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	DECLARE_BITMAP(wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
-@@ -1621,6 +1626,7 @@ struct zx279133_eth {
+@@ -1696,6 +1701,7 @@
  	struct delayed_work wifi_sta_work;
  #ifdef CONFIG_DEBUG_FS
  	struct dentry *wifi_debugfs;
@@ -1656,7 +1659,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  #endif
  	int irqs[ZX279133_NUM_IRQS];
  };
-@@ -1956,6 +1962,8 @@ irqreturn_t zx279133_idm_wifi_irq(int irq, void *data);
+@@ -2063,6 +2069,8 @@
  irqreturn_t zx279133_idm_rls_irq(int irq, void *data);
  bool zx279133_idm_rls_wanted(const struct zx279133_eth *eth);
  void zx279133_idm_sync_rls_irq(struct zx279133_eth *eth);
@@ -1667,7 +1670,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  void zx279133_idm_tx_flush_locked(struct zx279133_eth *eth);
 --- a/include/linux/zte_woe.h
 +++ b/include/linux/zte_woe.h
-@@ -449,6 +449,10 @@ struct zte_woe_wifi_ops {
+@@ -449,6 +449,10 @@
  	void (*notify_tx_dmad_wr)(void *priv, u32 woe_id, u32 wr_idx);
  	void (*notify_cpu_dmad_done)(void *priv, u32 woe_id);
  	void (*notify_rx_ready)(void *priv, u32 woe_id);
@@ -1678,7 +1681,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  };
  
  bool zte_woe_available(void);
-@@ -498,6 +502,16 @@ int zte_wifi_mld5_add(struct net_device *dev, const u8 *bssid, u8 bss_idx,
+@@ -498,6 +502,16 @@
   * Only an existing MLD link output owned by this WCID and MAC may change.
   */
  int zte_wifi_mld_ps_set(u16 wcid, u8 vport, const u8 *mac, bool asleep);
@@ -1695,7 +1698,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  void zte_wifi_mld5_remove(struct net_device *dev, const u8 *bssid, u8 bss_idx);
  int zte_wifi_vport_set_isolate(struct net_device *dev, bool isolate);
  int zte_wifi_vport_set_hairpin_cpu(struct net_device *dev, bool cpu_punt);
-@@ -523,6 +537,9 @@ int woeSetTxWrPtrAddr(u32 woe_id, u32 pci_cidx_pa);
+@@ -523,6 +537,9 @@
  phys_addr_t get_woe_reserved_base(void);
  size_t get_woe_reserved_size(void);
  void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type);
@@ -1705,7 +1708,7 @@ Subject: [PATCH] net: zx279133: G100S TCF queue ownership, PS wake barrier, MLD 
  int woe_enable(u32 woe_id, u32 enable);
  int woe_soft_reset_enable(u32 woe_id, u32 enable);
  int woe_set_ser_mode(u32 woe_id, u32 mode);
-@@ -540,6 +557,7 @@ int woe_set_rx_wr_index(u32 woe_id, u32 ring_idx, u32 wr_idx);
+@@ -540,6 +557,7 @@
  u32 woe_get_num_of_ept_cpu_txd(u32 woe_id);
  void *woe_get_cpu_txd(u32 woe_id, u32 *idx);
  u32 woe_get_num_of_ept_cpu_dmad(u32 woe_id);

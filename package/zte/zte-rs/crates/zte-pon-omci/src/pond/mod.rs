@@ -59,6 +59,41 @@ fn clear_olt_reboot_state(ctx: &mut PondCtx) {
     ctx.olt_reboot_snapshot = None;
 }
 
+/// Consume EPON CTC `ResetONU` (`0xC9/0x0001`) requests and `oam_reset_state()`
+/// cancellations raised inside `zte-pon-core`.
+fn sync_epon_reset_request(ctx: &mut PondCtx, now_ms: u64) {
+    if ctx.rt.oam_reset_seq != ctx.epon_oam_reset_seq_seen {
+        ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
+        if mode_is_epon(ctx.cfg.pon_mode) {
+            clear_olt_reboot_state(ctx);
+        }
+    }
+    if !ctx.rt.oam_reset_onu_pending {
+        return;
+    }
+    ctx.rt.oam_reset_onu_pending = false;
+    if !mode_is_epon(ctx.cfg.pon_mode) {
+        return;
+    }
+    if !ctx.kernel_info_valid {
+        ctx.log_event(
+            "oam",
+            "Reboot from the OLT not scheduled: missing valid initial PON session snapshot",
+        );
+        return;
+    }
+    let current = PonSessionSnapshot {
+        state_seq: ctx.last_state_seq,
+        pon_mode: ctx.cfg.pon_mode,
+        onu_id: ctx.last_onu_id,
+    };
+    if ctx.olt_reboot_due_ms != 0 && ctx.olt_reboot_snapshot == Some(current) {
+        return;
+    }
+    ctx.olt_reboot_due_ms = now_ms.saturating_add(ZTE_OLT_REBOOT_DELAY_MS);
+    ctx.olt_reboot_snapshot = Some(current);
+}
+
 extern "C" fn on_signal(sig: c_int) {
     let byte: u8 = if sig == SIGHUP {
         RELOAD_FLAG.store(true, Ordering::Relaxed);
@@ -336,6 +371,7 @@ fn reset_on_pon_mode_change(ctx: &mut PondCtx, new_mode: u8) {
     ctx.last_epon_cnt_valid = false;
     ctx.epon_o5_since_ms = 0;
     epon_oam::oam_reset_state(&mut ctx.rt);
+    ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
     if had_dp && ctx.pon_fd >= 0 {
         let mut dp = zte_pon_datapath::default();
         let _ = ioctl_ptr(ctx.pon_fd, ZTE_PON_IOC_SET_DATAPATH, &mut dp);
@@ -633,6 +669,8 @@ fn sync_kernel_state(
                 ctx.service_ready = false;
                 ctx.flows.clear();
                 epon_oam::oam_reset_state(&mut ctx.rt);
+                clear_olt_reboot_state(ctx);
+                ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
                 ctx.epon_o5_since_ms = monotonic_ms();
                 ctx.auth_status = -1;
                 ctx.auth_status_dirty = false;
@@ -652,6 +690,8 @@ fn sync_kernel_state(
                 ctx.auth_status = -1;
                 ctx.auth_status_dirty = false;
                 epon_oam::oam_reset_state(&mut ctx.rt);
+                clear_olt_reboot_state(ctx);
+                ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
                 ctx.epon_o5_since_ms = monotonic_ms();
                 push_datapath_to_kernel(ctx, shm);
                 ctx.backend_state = String::from("oam_discovery");
@@ -686,6 +726,8 @@ fn sync_kernel_state(
                 ctx.auth_status = -1;
                 ctx.auth_status_dirty = false;
                 epon_oam::oam_reset_state(&mut ctx.rt);
+                clear_olt_reboot_state(ctx);
+                ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
                 push_datapath_to_kernel(ctx, shm);
                 ctx.log_event("state", "EPON MPCP link down");
                 state_changed = true;
@@ -801,35 +843,70 @@ where
     full_tx
 }
 
-/// Core OMCI ONU-G Reboot executor with fail-closed kernel state sync and rate-limiting.
+fn build_guarded_reregister_config(pon_mode: u8) -> zte_pon_config {
+    zte_pon_config {
+        flags: ZTE_PON_CFG_F_REREGISTER
+            | ZTE_PON_CFG_F_MATCH_STATE_SEQ
+            | ZTE_PON_CFG_F_MATCH_MODE,
+        pon_mode,
+        ..zte_pon_config::default()
+    }
+}
+
+/// Core OLT-requested reboot executor (OMCI ONU-G Reboot or EPON CTC ResetONU)
+/// with fail-closed kernel state sync and shared rate-limiting.
 /// Injectable closures enable deterministic unit tests without `/dev/zte-pon`.
-fn execute_olt_reboot_with<F, R>(
+fn execute_olt_reboot_with<F, E, R>(
     ctx: &mut PondCtx,
     now_ms: u64,
     mut sync_state: F,
+    mut get_epon_info: E,
     mut do_reregister: R,
 ) -> bool
 where
     F: FnMut(&mut PondCtx) -> bool,
+    E: FnMut(&mut PondCtx) -> Option<zte_pon_epon_info>,
     R: FnMut(&mut PondCtx) -> Result<(), i32>,
 {
     let expected = ctx.olt_reboot_snapshot;
+    let initial_kind = if mode_is_epon(ctx.cfg.pon_mode) {
+        "oam"
+    } else {
+        "omci"
+    };
     clear_olt_reboot_state(ctx);
     if ctx.pon_fd < 0 {
         return false;
     }
     let Some(expected) = expected else {
         ctx.log_event(
-            "omci",
+            initial_kind,
             "Reboot from the OLT aborted: missing valid PON session snapshot",
         );
         return false;
     };
     // Fail closed: REREGISTER would undo a "laser off" issued while waiting.
+    let reset_seq_before = ctx.rt.oam_reset_seq;
     if !sync_state(ctx) {
         return false;
     }
-    if !ctx.channel_available || mode_is_epon(ctx.cfg.pon_mode) {
+    if ctx.rt.oam_reset_seq != reset_seq_before
+        || ctx.rt.oam_reset_seq != ctx.epon_oam_reset_seq_seen
+    {
+        ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
+        if mode_is_epon(ctx.cfg.pon_mode) {
+            return false;
+        }
+    }
+    let epon = mode_is_epon(ctx.cfg.pon_mode);
+    let log_kind = if epon { "oam" } else { "omci" };
+    // An EPON OLT may restart OAM discovery right after ResetONU, which clears
+    // channel_available: there MPCP registration (state == 5) plus live GET_EPON_INFO count.
+    if if epon {
+        ctx.last_onu_state != 5
+    } else {
+        !ctx.channel_available
+    } {
         return false;
     }
     if !ctx.kernel_info_valid
@@ -838,7 +915,7 @@ where
         || ctx.last_onu_id != expected.onu_id
     {
         ctx.log_event(
-            "omci",
+            log_kind,
             format!(
                 "Reboot from the OLT aborted: session changed (valid={}, seq {}->{}, mode {}->{}, onu_id {}->{})",
                 ctx.kernel_info_valid,
@@ -852,9 +929,31 @@ where
         );
         return false;
     }
+    if epon {
+        match get_epon_info(ctx) {
+            Some(ei) if ei.registered != 0 && u16::from(ei.llid_idx) == expected.onu_id => {}
+            Some(ei) => {
+                ctx.log_event(
+                    log_kind,
+                    format!(
+                        "Reboot from the OLT aborted: live EPON link not registered or LLID mismatch (registered={}, llid_idx={}, expected_onu_id={})",
+                        ei.registered, ei.llid_idx, expected.onu_id
+                    ),
+                );
+                return false;
+            }
+            None => {
+                ctx.log_event(
+                    log_kind,
+                    "Reboot from the OLT aborted: failed to read live EPON info",
+                );
+                return false;
+            }
+        }
+    }
     if !ctx.olt_reboot_guard.allow(now_ms) {
         ctx.log_event(
-            "omci",
+            log_kind,
             format!(
                 "Reboot from the OLT not carried out: {} already within {} min",
                 ZTE_OLT_REBOOT_MAX,
@@ -865,12 +964,12 @@ where
     }
     if let Err(errno) = do_reregister(ctx) {
         ctx.log_event(
-            "omci",
+            log_kind,
             format!("Reboot from the OLT: re-registration failed (errno={errno})"),
         );
         return false;
     }
-    ctx.log_event("omci", "Reboot from the OLT: registering the PON link again");
+    ctx.log_event(log_kind, "Reboot from the OLT: registering the PON link again");
     // Leave the old session even if ranging finishes before the next poll tick.
     let _ = sync_state(ctx);
     true
@@ -887,13 +986,13 @@ fn run_olt_reboot(
         now_ms,
         |c| sync_kernel_state(c, shm, carrier_wd),
         |c| {
-            let mut rcfg = zte_pon_config {
-                flags: ZTE_PON_CFG_F_REREGISTER
-                    | ZTE_PON_CFG_F_MATCH_STATE_SEQ
-                    | ZTE_PON_CFG_F_MATCH_MODE,
-                pon_mode: c.cfg.pon_mode,
-                ..zte_pon_config::default()
-            };
+            let mut ei = zte_pon_epon_info::default();
+            ioctl_ptr(c.pon_fd, ZTE_PON_IOC_GET_EPON_INFO, &mut ei)
+                .ok()
+                .map(|_| ei)
+        },
+        |c| {
+            let mut rcfg = build_guarded_reregister_config(c.cfg.pon_mode);
             ioctl_ptr(c.pon_fd, ZTE_PON_IOC_SET_CONFIG, &mut rcfg)
                 .map(|_| ())
                 .map_err(|e| e.raw_os_error().unwrap_or(5))
@@ -927,6 +1026,7 @@ fn drain_omci_channel(
         /* EPON Slow Protocol 0x8809 OAMPDUs share /dev/zte-pon RX ring with OMCI */
         if mode_is_epon(ctx.cfg.pon_mode) {
             epon_oam::oam_process_frame(&mut ctx.rt, rx_slice);
+            sync_epon_reset_request(ctx, monotonic_ms());
             push_auth_state_to_kernel(ctx, shm);
             continue;
         }
@@ -1179,6 +1279,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
     pon_leds_init(&mut ctx);
     omci_mib::mib_reset(&mut ctx);
     epon_oam::oam_reset_state(&mut ctx.rt);
+    ctx.epon_oam_reset_seq_seen = ctx.rt.oam_reset_seq;
     ctx.subif_vlan_hash = scan_subif_hash(&ctx.cfg.netdev);
     ctx.backend_state = String::from(if ctx.cfg.enabled { "starting" } else { "disabled" });
 
@@ -1439,6 +1540,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
                 if epon_oam::oam_handle_rx(&mut ctx.rt).is_err() {
                     rx_err = true;
                 }
+                sync_epon_reset_request(&mut ctx, monotonic_ms());
                 push_auth_state_to_kernel(&mut ctx, &mut shm);
             }
             if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 || rx_err {
@@ -1502,7 +1604,9 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         }
 
         if mode_is_epon(ctx.cfg.pon_mode) {
-            epon_oam::oam_periodic(&mut ctx.rt, monotonic_ms());
+            let now = monotonic_ms();
+            epon_oam::oam_periodic(&mut ctx.rt, now);
+            sync_epon_reset_request(&mut ctx, now);
         }
         sync_fttr_event(&mut ctx);
     }
@@ -1664,6 +1768,7 @@ mod tests {
             &mut ctx,
             100_000,
             |_| false,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1681,6 +1786,7 @@ mod tests {
             &mut ctx,
             100_500,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1697,6 +1803,7 @@ mod tests {
                 &mut ctx,
                 200_000 + i * 1_000,
                 |_| true,
+                |_| None,
                 |_| {
                     rereg_calls += 1;
                     Ok(())
@@ -1710,6 +1817,7 @@ mod tests {
             &mut ctx,
             205_000,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1726,9 +1834,10 @@ mod tests {
         assert_eq!(ctx.olt_reboot_snapshot, None);
         assert!(!ctx.kernel_info_valid);
 
-        // 5. EPON mode never runs OMCI Reboot re-registration
+        // 5. EPON mode with MPCP state < 5 never runs re-registration
         ctx.pon_fd = 42;
         ctx.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_10GEPON_SYM;
+        ctx.last_onu_state = 1;
         ctx.channel_available = true;
         ctx.kernel_info_valid = true;
         ctx.olt_reboot_snapshot = Some(PonSessionSnapshot {
@@ -1740,6 +1849,7 @@ mod tests {
             &mut ctx,
             900_000,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1770,6 +1880,7 @@ mod tests {
                 c.last_state_seq = 11;
                 true
             },
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1787,6 +1898,7 @@ mod tests {
             &mut ctx,
             2_000_500,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1821,6 +1933,7 @@ mod tests {
             &mut ctx,
             10_500,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1852,6 +1965,7 @@ mod tests {
                 c.last_state_seq = 1;
                 true
             },
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1872,6 +1986,7 @@ mod tests {
                 c.cfg.pon_mode = zte_sys::uapi_pon::ZTE_PON_MODE_XGPON;
                 true
             },
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1892,6 +2007,7 @@ mod tests {
                 c.last_onu_id = 5;
                 true
             },
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1912,6 +2028,7 @@ mod tests {
                 c.kernel_info_valid = false;
                 true
             },
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -1930,6 +2047,7 @@ mod tests {
             &mut ctx,
             60_500,
             |_| true,
+            |_| None,
             |_| {
                 rereg_calls += 1;
                 Ok(())
@@ -2025,5 +2143,331 @@ mod tests {
         ctx.olt_reboot_pending_tx = true;
         assert!(omci_mib::handle_pdu(&mut ctx, &[1, 2, 3], &mut tx).is_err());
         assert!(!ctx.olt_reboot_pending_tx);
+    }
+
+    #[test]
+    fn epon_reset_onu_scheduling_oam_reset_state5_and_rate_limit() {
+        use zte_pon_core::epon_oam::{oam_process_frame_with, oam_reset_state, OamTransport};
+        use zte_sys::uapi_pon::{
+            zte_pon_epon_churning, zte_pon_epon_ctrl, zte_pon_epon_info, ZTE_PON_MODE_10GEPON_ASYM,
+            ZTE_PON_MODE_10GEPON_SYM, ZTE_PON_MODE_EPON,
+        };
+
+        struct DummyOamTx(u64);
+        impl OamTransport for DummyOamTx {
+            fn send_frame(
+                &mut self,
+                _ctx: &mut zte_pon_core::types::PonRuntimeState,
+                _frame: &[u8],
+            ) -> Result<(), i32> {
+                Ok(())
+            }
+            fn set_churning(
+                &mut self,
+                _ctx: &zte_pon_core::types::PonRuntimeState,
+                _ch: &zte_pon_epon_churning,
+            ) -> Result<(), i32> {
+                Ok(())
+            }
+            fn set_epon_ctrl(
+                &mut self,
+                _ctx: &zte_pon_core::types::PonRuntimeState,
+                _ctrl: &zte_pon_epon_ctrl,
+            ) -> Result<(), i32> {
+                Ok(())
+            }
+            fn get_epon_info(
+                &mut self,
+                _ctx: &zte_pon_core::types::PonRuntimeState,
+            ) -> Option<zte_pon_epon_info> {
+                None
+            }
+            fn trigger_reregister(
+                &mut self,
+                _ctx: &zte_pon_core::types::PonRuntimeState,
+            ) -> Result<(), i32> {
+                Ok(())
+            }
+            fn fill_random(&mut self, buf: &mut [u8]) {
+                buf.fill(0x5a);
+            }
+            fn mono_ms(&self) -> u64 {
+                self.0
+            }
+        }
+
+        fn make_ctc_set(branch: u8, leaf: u16, width: u8) -> Vec<u8> {
+            let mut f = vec![0u8; 64];
+            f[0..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x02]);
+            f[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            f[12..15].copy_from_slice(&[0x88, 0x09, 0x03]);
+            f[15..17].copy_from_slice(&0x0050u16.to_be_bytes());
+            f[17] = 0xfe;
+            f[18..22].copy_from_slice(&[0x11, 0x11, 0x11, 0x03]);
+            f[22] = branch;
+            f[23..25].copy_from_slice(&leaf.to_be_bytes());
+            f[25] = width;
+            f
+        }
+
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        ctx.pon_fd = 42;
+        ctx.local_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        ctx.kernel_info_valid = true;
+        ctx.last_state_seq = 7;
+        ctx.last_onu_id = 0;
+
+        let mut now = 1_000_000u64;
+        let mut rereg_calls = 0usize;
+
+        // 1. All three EPON modes schedule 500ms reboot, deduplicate repeat,
+        //    execute even if OAM discovery cleared channel_available (state >= 5).
+        for (idx, &mode) in [
+            ZTE_PON_MODE_EPON,
+            ZTE_PON_MODE_10GEPON_ASYM,
+            ZTE_PON_MODE_10GEPON_SYM,
+        ]
+        .iter()
+        .enumerate()
+        {
+            ctx.cfg.pon_mode = mode;
+            ctx.last_onu_state = 5;
+            ctx.channel_available = idx != 1; // simulate OAM restart clearing channel_available
+            let width = if idx == 0 { 0x00 } else { 0x80 };
+            let mut tr = DummyOamTx(now);
+            oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, width));
+            assert!(ctx.rt.oam_reset_onu_pending);
+            sync_epon_reset_request(&mut ctx, now);
+            assert!(!ctx.rt.oam_reset_onu_pending);
+            let due = ctx.olt_reboot_due_ms;
+            assert_eq!(due, now + ZTE_OLT_REBOOT_DELAY_MS);
+
+            // Repeated ResetONU must not push due_ms forward.
+            let mut tr2 = DummyOamTx(now + 200);
+            oam_process_frame_with(&mut ctx.rt, &mut tr2, &make_ctc_set(0xc9, 0x0001, 0x80));
+            sync_epon_reset_request(&mut ctx, now + 200);
+            assert_eq!(ctx.olt_reboot_due_ms, due);
+
+            assert!(execute_olt_reboot_with(
+                &mut ctx,
+                due,
+                |_| true,
+                |c| {
+                    Some(zte_pon_epon_info {
+                        registered: 1,
+                        llid_idx: c.last_onu_id as u8,
+                        ..zte_pon_epon_info::default()
+                    })
+                },
+                |_| {
+                    rereg_calls += 1;
+                    Ok(())
+                }
+            ));
+            assert_eq!(ctx.olt_reboot_due_ms, 0);
+            now += 1_000;
+        }
+        assert_eq!(rereg_calls, 3);
+
+        // 2. Shared rate limit guard blocks 4th request across EPON -> GPON OMCI.
+        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.last_onu_state = 5;
+        ctx.channel_available = true;
+        let mut tr = DummyOamTx(now);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now);
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            now + ZTE_OLT_REBOOT_DELAY_MS,
+            |_| true,
+            |c| {
+                Some(zte_pon_epon_info {
+                    registered: 1,
+                    llid_idx: c.last_onu_id as u8,
+                    ..zte_pon_epon_info::default()
+                })
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        ctx.cfg.pon_mode = ZTE_PON_MODE_GPON;
+        ctx.olt_reboot_due_ms = now + 1_000;
+        ctx.olt_reboot_snapshot = Some(PonSessionSnapshot {
+            state_seq: ctx.last_state_seq,
+            pon_mode: ZTE_PON_MODE_GPON,
+            onu_id: ctx.last_onu_id,
+        });
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            now + 1_000,
+            |_| true,
+            |_| None,
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 3);
+
+        // 3. After rate-limit window expires, EPON ResetONU is allowed again.
+        now += ZTE_OLT_REBOOT_WINDOW_MS;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.last_onu_state = 5;
+        let mut tr = DummyOamTx(now);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now);
+        assert!(execute_olt_reboot_with(
+            &mut ctx,
+            now + ZTE_OLT_REBOOT_DELAY_MS,
+            |_| true,
+            |c| {
+                Some(zte_pon_epon_info {
+                    registered: 1,
+                    llid_idx: c.last_onu_id as u8,
+                    ..zte_pon_epon_info::default()
+                })
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 4);
+
+        // 4. State-5 gate: dropping below state 5 before execution aborts cleanly.
+        let mut tr = DummyOamTx(now + 2_000);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 2_000);
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            now + 2_500,
+            |c| {
+                c.last_onu_state = 1;
+                true
+            },
+            |_| {
+                Some(zte_pon_epon_info {
+                    registered: 1,
+                    llid_idx: 0,
+                    ..zte_pon_epon_info::default()
+                })
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 4);
+
+        // 5. OAM reset (before or during sync_state, e.g. lost_link / rx_los) cancels.
+        ctx.last_onu_state = 5;
+        let mut tr = DummyOamTx(now + 3_000);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 3_000);
+        assert_ne!(ctx.olt_reboot_due_ms, 0);
+        oam_reset_state(&mut ctx.rt);
+        sync_epon_reset_request(&mut ctx, now + 3_100);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+
+        let mut tr = DummyOamTx(now + 4_000);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 4_000);
+        assert!(!execute_olt_reboot_with(
+            &mut ctx,
+            now + 4_500,
+            |c| {
+                oam_reset_state(&mut c.rt);
+                c.epon_oam_reset_seq_seen = c.rt.oam_reset_seq;
+                true
+            },
+            |c| {
+                Some(zte_pon_epon_info {
+                    registered: 1,
+                    llid_idx: c.last_onu_id as u8,
+                    ..zte_pon_epon_info::default()
+                })
+            },
+            |_| {
+                rereg_calls += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(rereg_calls, 4);
+
+        // 6. Mode change clears pending EPON ResetONU.
+        let mut tr = DummyOamTx(now + 5_000);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 5_000);
+        assert_ne!(ctx.olt_reboot_due_ms, 0);
+        ctx.pon_fd = -1;
+        reset_on_pon_mode_change(&mut ctx, ZTE_PON_MODE_GPON);
+        assert_eq!(ctx.olt_reboot_due_ms, 0);
+        assert_eq!(ctx.olt_reboot_snapshot, None);
+
+        // 7. Guarded atomic ioctl config applies MATCH_STATE_SEQ | MATCH_MODE to BOTH GPON/XG-PON and EPON.
+        let want_flags =
+            ZTE_PON_CFG_F_REREGISTER | ZTE_PON_CFG_F_MATCH_STATE_SEQ | ZTE_PON_CFG_F_MATCH_MODE;
+        for &mode in &[
+            ZTE_PON_MODE_GPON,
+            zte_sys::uapi_pon::ZTE_PON_MODE_XGPON,
+            ZTE_PON_MODE_EPON,
+            ZTE_PON_MODE_10GEPON_ASYM,
+            ZTE_PON_MODE_10GEPON_SYM,
+        ] {
+            let cfg = build_guarded_reregister_config(mode);
+            assert_eq!(cfg.flags, want_flags);
+            assert_eq!(cfg.pon_mode, mode);
+        }
+
+        // 8. Live GET_EPON_INFO (registered != 0 and matching llid_idx) is required BEFORE consuming allow().
+        ctx.pon_fd = 42;
+        ctx.cfg.pon_mode = ZTE_PON_MODE_EPON;
+        ctx.kernel_info_valid = true;
+        ctx.last_onu_state = 5;
+        ctx.last_state_seq = 9;
+        ctx.last_onu_id = 2;
+        ctx.olt_reboot_guard = crate::ctx::OltRebootGuard::default();
+        let bad_cases = [
+            ("unregistered", Some(zte_pon_epon_info { registered: 0, llid_idx: 2, ..Default::default() })),
+            ("llid_mismatch", Some(zte_pon_epon_info { registered: 1, llid_idx: 1, ..Default::default() })),
+            ("ioctl_failed", None),
+        ];
+        for (label, live_ei) in bad_cases {
+            let mut tr = DummyOamTx(now + 10_000);
+            oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+            sync_epon_reset_request(&mut ctx, now + 10_000);
+            assert!(
+                !execute_olt_reboot_with(
+                    &mut ctx,
+                    now + 10_500,
+                    |_| true,
+                    |_| live_ei,
+                    |_| {
+                        rereg_calls += 1;
+                        Ok(())
+                    }
+                ),
+                "{label} must abort"
+            );
+            assert_eq!(ctx.olt_reboot_guard.count, 0, "{label} must not consume rate-limit slot");
+        }
+
+        // 9. Stale deadline from an earlier session is replaced by a fresh 500ms deadline on new session ResetONU.
+        let mut tr = DummyOamTx(now + 20_000);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 20_000);
+        assert_eq!(ctx.olt_reboot_due_ms, now + 20_500);
+        assert_eq!(ctx.olt_reboot_snapshot.unwrap().state_seq, 9);
+
+        // Simulate missed transition: state_seq moved 9 -> 10 while due_ms != 0.
+        ctx.last_state_seq = 10;
+        let mut tr = DummyOamTx(now + 20_200);
+        oam_process_frame_with(&mut ctx.rt, &mut tr, &make_ctc_set(0xc9, 0x0001, 0x80));
+        sync_epon_reset_request(&mut ctx, now + 20_200);
+        assert_eq!(ctx.olt_reboot_due_ms, now + 20_700);
+        assert_eq!(ctx.olt_reboot_snapshot.unwrap().state_seq, 10);
     }
 }
