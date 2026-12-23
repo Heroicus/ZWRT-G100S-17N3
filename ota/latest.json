@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-23T14:28:26Z",
+  "generated_at": "2026-12-23T16:41:26Z",
   "channels": {
     "stable": {
-      "version": "4.6.5",
-      "published_at": "2026-12-23T14:28:26Z",
-      "notes": "FerroOS v4.6.5（seq=465，Linux 7.3.10 r31）：\n- 修复纯 IPv6 远端 IPsec-GW 开机抢跑与多前缀选源（ferro-ipsec-gw r7）：local_addrs 自动锁定 pppoe-wan 当前全局单播 IPv6（不再盲改 %any 或误选 br-lan 地址），wan6 就绪前暂缓发起 IKE，就绪后自动踢掉卡在 ::[500] 重传的旧 SA 秒连；\n- 完整包含 v4.6.4 全部修复（FTTR r21、ZMesh r15、Mesh IP/网口、Issue #43）。",
+      "version": "5.0.0",
+      "published_at": "2026-12-23T16:41:26Z",
+      "notes": "FerroOS v5.0（seq=500，Linux 7.3.10 r31）里程碑正式版：\n- FTTR/EasyMesh 从光猫 5 标签居中大弹窗全控台（zte-fttrd r22 + zmesh r16）：免从猫刷机，一页掌控 OMCI 软重启/MIB 复位与全量浏览、单口 UNI 锁定·速率·VLAN、单从猫限速、EasyMesh 0x8003/0x8004/0x8006/0x8016 射频/漫游/拒连与 1905.1 实时报文诊断，Mesh 页面同步开放 ZTE ACD 访客/IoT/隐藏 SSID/ACL/功率扩展；\n- 上行 OLT OMCI 零 Get miss 兼容：修正 zte-pond ME 425/426 映射并补齐 ME 292/344/345 及华为单例 ME 350/373；\n- 全站 ESM ?v= 内容哈希 + ETag/304 零缓存错乱升级，补齐终端实时速率、从光猫专属标识、服务运行态与深浅色对比度打磨。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-4.6.5-256M-ota-bridge.bin",
-          "size": 31795521,
-          "sha256": "147e9949f927887f251b5184ee068a042794323509de5132acc156ec398ec1f4",
+          "filename": "FerroOS-G100-17N3-5.0-256M-ota-bridge.bin",
+          "size": 31897921,
+          "sha256": "ddab1db2854159c57f1ccd3a436f1a7169346673436eeb189b06d5bb6ce9d33a",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.5/FerroOS-G100-17N3-4.6.5-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N3-5.0-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-4.6.5.bin",
-          "size": 31795825,
-          "sha256": "ff3afa8d77559f84ea437a8915ddff308bca1e7b5c3c6ff5bedac326fc84f2d8",
+          "filename": "FerroOS-G100-17N6-5.0.bin",
+          "size": 31898225,
+          "sha256": "831ef53dab13ef3f4be0d9bbb0a2cee874a4376840f11e0227c5ab09acf8f2ec",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.5/FerroOS-G100-17N6-4.6.5.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N6-5.0.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-4.6.5.bin",
-          "size": 31795867,
-          "sha256": "d43c9dc2a7e20224758b4933bfb7114570c619da9a7c211549f9fec960984e67",
+          "filename": "FerroOS-G100-17N3-5.0.bin",
+          "size": 31898267,
+          "sha256": "913bab4be133ddbe94ba7c83290bf6565069c7db7bcafc1c5bfa25c972e27449",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v4.6.5/FerroOS-G100-17N3-4.6.5.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N3-5.0.bin"
         }
       },
-      "build_id": "d3cd4d05ed99fd72bf786f15a0710ad454b4659a",
-      "release_sequence": 465,
-      "expires_at": 1829572069
+      "build_id": "e73f9b44899ed2a8bb6a087de487b430d9944e21",
+      "release_sequence": 500,
+      "expires_at": 1829580086
     },
     "beta": null
   }
