@@ -626,6 +626,18 @@ pub static ME_SPECS: &[MeSpec] = &[
             a_rw(7, 2),
         ],
     },
+    /* ME 292: Dot1X performance monitoring history data (ITU-T G.988 §9.3.29) */
+    MeSpec {
+        class_id: 292,
+        origin: MeOrigin::Olt,
+        actions: ACTS_PM,
+        attrs: &[
+            a_ro(1, 1), a_rw_req(2, 2, 0), a_ro_rt(3, 4), a_ro_rt(4, 4), a_ro_rt(5, 4),
+            a_ro_rt(6, 4), a_ro_rt(7, 4), a_ro_rt(8, 4), a_ro_rt(9, 4), a_ro_rt(10, 4),
+            a_ro_rt(11, 4), a_ro_rt(12, 4), a_ro_rt(13, 4), a_ro_rt(14, 4), a_ro_rt(15, 4),
+            a_ro_rt(16, 4),
+        ],
+    },
     MeSpec {
         class_id: 296,
         origin: MeOrigin::Olt,
@@ -729,6 +741,7 @@ pub static ME_SPECS: &[MeSpec] = &[
             a_ro_rt(5, 8), a_ro_rt(6, 8), a_ro_rt(7, 4),
         ],
     },
+    /* ME 344: XG-PON TC performance monitoring history data (ITU-T G.988 §9.2.2) */
     MeSpec {
         class_id: 344,
         origin: MeOrigin::Olt,
@@ -736,9 +749,10 @@ pub static ME_SPECS: &[MeSpec] = &[
         attrs: &[
             a_ro(1, 1), a_rw_req(2, 2, 0), a_ro_rt(3, 4), a_ro_rt(4, 4), a_ro_rt(5, 4),
             a_ro_rt(6, 4), a_ro_rt(7, 4), a_ro_rt(8, 4), a_ro_rt(9, 4), a_ro_rt(10, 4),
-            a_ro_rt(11, 4), a_ro_rt(12, 4),
+            a_ro_rt(11, 8), a_ro_rt(12, 8), a_ro_rt(13, 4), a_ro_rt(14, 4), a_ro_rt(15, 4),
         ],
     },
+    /* ME 345: XG-PON downstream management PMHD (ITU-T G.988 §9.2.3) */
     MeSpec {
         class_id: 345,
         origin: MeOrigin::Olt,
@@ -746,7 +760,8 @@ pub static ME_SPECS: &[MeSpec] = &[
         attrs: &[
             a_ro(1, 1), a_rw_req(2, 2, 0), a_ro_rt(3, 4), a_ro_rt(4, 4), a_ro_rt(5, 4),
             a_ro_rt(6, 4), a_ro_rt(7, 4), a_ro_rt(8, 4), a_ro_rt(9, 4), a_ro_rt(10, 4),
-            a_ro_rt(11, 4), a_ro_rt(12, 4), a_ro_rt(13, 4), a_ro_rt(14, 4),
+            a_ro_rt(11, 4), a_ro_rt(12, 4), a_ro_rt(13, 4), a_ro_rt(14, 4), a_ro_rt(15, 4),
+            a_ro_rt(16, 4),
         ],
     },
     MeSpec {
@@ -758,14 +773,36 @@ pub static ME_SPECS: &[MeSpec] = &[
             a_ro_rt(5, 4), a_ro_rt(6, 4), a_ro_rt(7, 4),
         ],
     },
+    /* ME 350: Huawei vendor ONT Image Mode (non-upload singleton, on-demand Get/Set) */
+    MeSpec {
+        class_id: 350,
+        origin: MeOrigin::Onu,
+        actions: ACTS_ONU_RW,
+        attrs: &[
+            a_rw_noupload(1, 1), a_ro_rt(2, 1), a_rw_noupload(3, 1), a_rw_noupload(4, 1),
+            a_ro_rt(5, 2), a_rw_noupload(6, 4), a_ro_rt(7, 1), a_rw_noupload(8, 4),
+        ],
+    },
     MeSpec {
         class_id: 351,
         origin: MeOrigin::Olt,
         actions: ACTS_PM,
         attrs: &[a_ro(1, 1), a_rw_req(2, 2, 0)],
     },
+    /* ME 373: Huawei vendor Extended ONT2 Ability (non-upload singleton, on-demand Get) */
     MeSpec {
-        class_id: 426,
+        class_id: 373,
+        origin: MeOrigin::Onu,
+        actions: ACTS_GET,
+        attrs: &[
+            a_ro_rt(1, 1), a_ro_rt(2, 1), a_ro_rt(3, 1), a_ro_rt(4, 1), a_ro_rt(5, 1),
+            a_ro_rt(6, 1), a_ro_rt(7, 1), a_ro_rt(8, 1), a_ro_rt(9, 1), a_ro_rt(10, 1),
+            a_ro_rt(11, 1), a_ro_rt(12, 1), a_ro_rt(13, 1), a_ro_rt(14, 4),
+        ],
+    },
+    /* ME 425: Ethernet frame extended PM 64-Bit (ITU-T G.988 §9.3.34) */
+    MeSpec {
+        class_id: 425,
         origin: MeOrigin::Olt,
         actions: ACTS_PM,
         attrs: &[
@@ -773,6 +810,15 @@ pub static ME_SPECS: &[MeSpec] = &[
             a_ro_rt(6, 8), a_ro_rt(7, 8), a_ro_rt(8, 8), a_ro_rt(9, 8), a_ro_rt(10, 8),
             a_ro_rt(11, 8), a_ro_rt(12, 8), a_ro_rt(13, 8), a_ro_rt(14, 8), a_ro_rt(15, 8),
             a_ro_rt(16, 8),
+        ],
+    },
+    /* ME 426: Threshold data 64-Bit (ITU-T G.988 §9.12.17) */
+    MeSpec {
+        class_id: 426,
+        origin: MeOrigin::Olt,
+        actions: ACTS_OLT_RW,
+        attrs: &[
+            a_rw_req(1, 8, 0), a_rw_req(2, 8, 8), a_rw_req(3, 8, 16), a_rw_req(4, 8, 24),
         ],
     },
     MeSpec {

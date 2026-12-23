@@ -361,7 +361,7 @@ static int s_program_blob(struct fttr_ctx *ctx, int fd, const uint8_t *blob)
 
 	/* Never upload LUTs while the 1490nm laser can still be on. */
 	if (zx201_olt_set_laser(ctx, false) < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s laser-off guard failed\n");
+		fttr_log_err("ux3326s laser-off guard failed\n");
 		return -EIO;
 	}
 
@@ -392,21 +392,21 @@ static int s_program_blob(struct fttr_ctx *ctx, int fd, const uint8_t *blob)
 		rc = s_write_seq(fd, 0x00U, blob + S_OFF_LOWER_A2,
 				 S_LEN_LOWER_A2);
 	if (rc < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s LUT upload failed (%d)\n", rc);
+		fttr_log_err("ux3326s LUT upload failed (%d)\n", rc);
 		return rc;
 	}
 
 	if (s_select_page(fd, 0x80U) < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s latch page select failed\n");
+		fttr_log_err("ux3326s latch page select failed\n");
 		return -EIO;
 	}
 	if (s_i2c_read_reg(fd, S_REG_P80_LATCH, &reg90) < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s latch read failed\n");
+		fttr_log_err("ux3326s latch read failed\n");
 		return -EIO;
 	}
 	if (s_i2c_write_reg(fd, S_REG_P80_LATCH, (uint8_t)(reg90 | 0x08U), 5U) < 0 ||
 	    s_i2c_write_reg(fd, S_REG_P80_LATCH, (uint8_t)(reg90 & 0xf7U), 5U) < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s latch write failed\n");
+		fttr_log_err("ux3326s latch write failed\n");
 		return -EIO;
 	}
 	return 0;
@@ -458,11 +458,11 @@ int ux3326s_try_init(struct fttr_ctx *ctx)
 	if (b->i2c_bus < 0)
 		return 0;
 	if (s_load_blob(blob) != 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s stock 5744B blob not found\n");
+		fttr_log_info("ux3326s stock 5744B blob not found\n");
 		return 0;
 	}
 	s_blob_valid(blob, &crc);
-	fprintf(stderr, "zte-fttrd: ux3326s blob loaded, crc32=0x%08x\n", crc);
+	fttr_log_info("ux3326s blob loaded, crc32=0x%08x\n", crc);
 
 	/*
 	 * UX3326S RST_N is ZX279201 GPIO6 (active low).  The MFD driver clears
@@ -483,17 +483,16 @@ int ux3326s_try_init(struct fttr_ctx *ctx)
 	snprintf(dev, sizeof(dev), "/dev/i2c-%d", b->i2c_bus);
 	fd = open(dev, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s open %s failed: %s\n",
-			dev, strerror(errno));
+		fttr_log_err("ux3326s open %s failed: %s\n",
+			     dev, strerror(errno));
 		return -errno;
 	}
 
 	for (size_t i = 0U; i < sizeof(s_unlock); i++) {
 		if (s_i2c_write_reg(fd, (uint8_t)(S_REG_PASSWD0 + i),
 				    s_unlock[i], 1U) < 0) {
-			fprintf(stderr,
-				"zte-fttrd: ux3326s unlock write %u failed: %s\n",
-				(unsigned int)i, strerror(errno));
+			fttr_log_err("ux3326s unlock write %u failed: %s\n",
+				     (unsigned int)i, strerror(errno));
 			close(fd);
 			return -EIO;
 		}
@@ -501,7 +500,7 @@ int ux3326s_try_init(struct fttr_ctx *ctx)
 	if (s_select_page(fd, 0x80U) < 0 ||
 	    s_i2c_read_block(fd, S_REG_P80_CHIP_ID, chip, sizeof(chip)) < 0 ||
 	    memcmp(chip, "UX3326S", sizeof(chip)) != 0) {
-		fprintf(stderr, "zte-fttrd: ux3326s chip probe mismatch\n");
+		fttr_log_info("ux3326s chip probe mismatch\n");
 		close(fd);
 		return 0;	/* not an S part: let the legacy path try */
 	}
@@ -515,12 +514,12 @@ int ux3326s_try_init(struct fttr_ctx *ctx)
 	b->is_ux3326s = true;
 	b->cal_loaded = true;
 	b->calibrated = true;
+	b->olt_rx_supported = false;
 	b->cal_crc32 = crc;
 	b->last_lut_idx = -1;
 	b->tx_power_dbm = -40.0;
 	s_sample_ddm(ctx);
-	fprintf(stderr,
-		"zte-fttrd: ux3326s calibrated from 5744B stock blob on %s (crc32=0x%08x)\n",
-		dev, b->cal_crc32);
+	fttr_log_info("ux3326s calibrated from 5744B stock blob on %s (crc32=0x%08x)\n",
+		      dev, b->cal_crc32);
 	return 1;
 }

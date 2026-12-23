@@ -21,7 +21,7 @@ import {
   renderSwitchRow as swRow,
   renderTabs as tabs,
 } from '../../lib/ui-kit.js';
-import { renderDeviceIconSvg as devIcon } from '../../lib/icons.js';
+import { renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
 
 const RATE_PRESETS = [2, 5, 10, 20, 50, 100];
 const CONN_PRESETS = [100, 200, 500, 1000];
@@ -61,19 +61,41 @@ const isWifi = (c) => {
     || c.access === 'MLO' || Boolean(c.mld_sta || c.wifi_standard || c.band) || Number(c.signal_dbm) < 0;
 };
 const isMlo = (c) => Boolean(c?.mld_sta) || c?.access === 'MLO' || String(c?.wifi_standard || '').toUpperCase().includes('MLO');
+const isMeshNode = (c) => Boolean(c?.is_mesh_node);
+const isFttrNode = (c) => isMeshNode(c) && (
+  String(c?.interface || '').toLowerCase() === 'fttr0'
+  || /fttr/i.test(String(c?.port_label || ''))
+  || /fttr/i.test(String(c?.connection || ''))
+);
 const isLim = (c) => (+c?.upload_bit_s || +c?.up_kbps || 0) > 0 || (+c?.download_bit_s || +c?.down_kbps || 0) > 0;
 const accLbl = (c) => {
+  if (isMeshNode(c)) return isFttrNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点';
   if (!isWifi(c)) return c?.via_mesh || String(c?.connection || '').toLowerCase() === 'mesh_eth' ? 'Mesh 有线' : '有线网口';
   if (c.wifi_standard) return c.wifi_standard;
   if (isMlo(c)) return 'Wi-Fi 7 MLO';
   if (c.band) return c.via_mesh ? `Mesh ${c.band}` : `Wi-Fi ${c.band}`;
   return c.via_mesh ? 'Mesh Wi-Fi' : 'Wi-Fi';
 };
+const accTone = (c) => (isMeshNode(c) ? (isFttrNode(c) ? 'info' : 'ok') : isMlo(c) ? 'info' : isWifi(c) ? 'ok' : 'muted');
+const nodeMeta = (c) => {
+  if (!isMeshNode(c)) return '';
+  const rawHost = String(c.raw_hostname || c.hostname || '').trim();
+  const inferredModel = rawHost.match(/^FTTR(?:Sub)?[_-]([A-Za-z0-9-]+)$/i)?.[1] || '';
+  const model = String(c.model || c.device_model || c.mesh_node || inferredModel || '').trim();
+  const port = String(c.port_label || c.interface || '').trim();
+  const parts = [];
+  if (model && model !== c.display_name) parts.push(model);
+  if (port && !parts.includes(port)) parts.push(port);
+  if (!parts.length && rawHost && rawHost !== c.display_name) parts.push(rawHost);
+  return parts.join(' · ');
+};
 const findGrp = (gs, id, nm) => arr(gs).find((g) => (id && g.id === id) || (nm && (g.name === nm || g.id === nm)));
 const isBlkPol = (p) => p?.action_kind === 'block' || p?.mode === 'block' || /^ferro_blk_/i.test(String(p?.name || ''));
 const cliAct = (ctx, mac, body) => ctx.api.post(`/api/clients/${encodeURIComponent(lMac(mac))}/action`, body);
 const postGrp = (ctx, body) => ctx.api.post('/api/clients/groups', body);
-const cliIco = (c) => devIcon(c.display_name || c.hostname, isWifi(c) ? 'wifi' : 'wired', isMlo(c));
+const cliIco = (c) => isMeshNode(c)
+  ? h('span', { class: `cli-node-ic${isFttrNode(c) ? ' is-fttr' : ''}`, title: accLbl(c) }, renderTopoNodeSvg('router'))
+  : devIcon(c.display_name || c.hostname, isWifi(c) ? 'wifi' : 'wired', isMlo(c));
 const cliDot = (c) => dot(c.blocked ? 'danger' : c.online === false ? '' : 'ok');
 const isMg = (c) => Boolean(c.blocked || isLim(c) || c.conn_limit_rule || c.schedule_count > 0);
 const badGrpSc = (x) => Boolean((x.group_id || x.group_name) && x.target_mac === 'all' && !arr(x.target_macs).length);
@@ -91,7 +113,14 @@ const ratePair = (o) => {
 const fmtRate = (bps) => { const n = +bps || 0; if (!(n > 0)) return '不限'; if (n < 1e6) return `${Math.max(1, Math.round(n / 1000))} Kbps`; const m = n / 1e6; return `${Math.abs(m - Math.round(m)) < 0.05 ? Math.round(m) : m.toFixed(1).replace(/\.0$/, '')} Mbps`; };
 const fmtPair = (u, d) => { const uu = +u || 0, dd = +d || 0; return uu <= 0 && dd <= 0 ? '不限速' : dd > 0 && uu <= 0 ? `↓${fmtRate(dd)}` : uu > 0 && dd <= 0 ? `↑${fmtRate(uu)}` : `↓${fmtRate(dd)} / ↑${fmtRate(uu)}`; };
 const fmtLive = (c) => { const rx = +c?.rx_bit_s || 0, tx = +c?.tx_bit_s || 0; if (rx > 0 || tx > 0) return `↓${fmtBitRate(rx)} / ↑${fmtBitRate(tx)}`; const tot = (+c?.rx_bytes || 0) + (+c?.tx_bytes || 0); return tot > 0 ? `累计 ${fmtBytes(tot)}` : c?.online === false ? '--' : '空闲'; };
-const fmtPhy = (c) => { if (!isWifi(c)) return ''; const r = c.rx_rate_mbps != null ? `${Math.round(+c.rx_rate_mbps)}M` : '', t = c.tx_rate_mbps != null ? `${Math.round(+c.tx_rate_mbps)}M` : ''; return r || t ? `协商 ↓${r || '--'} / ↑${t || '--'}` : ''; };
+const fmtPhy = (c) => {
+  if (!isWifi(c)) return '';
+  const rv = c.rx_rate_mbps != null && c.rx_rate_mbps !== '' ? +c.rx_rate_mbps : NaN;
+  const tv = c.tx_rate_mbps != null && c.tx_rate_mbps !== '' ? +c.tx_rate_mbps : NaN;
+  const hr = Number.isFinite(rv) && rv > 0, ht = Number.isFinite(tv) && tv > 0;
+  const f = (n) => (n < 1 ? '<1M' : `${Math.round(n)}M`);
+  return hr && ht ? `协商 ↓${f(rv)} / ↑${f(tv)}` : ht ? `协商 ↑${f(tv)}` : hr ? `协商 ↓${f(rv)}` : '';
+};
 const fmtDays = (ds) => { const a = [...new Set(arr(ds).map(Number).filter((d) => d >= 1 && d <= 7))].sort((x, y) => x - y); return a.length === 7 ? '每天' : a.length === 5 && a[0] === 1 && a[4] === 5 ? '工作日' : a.length === 2 && a[0] === 6 && a[1] === 7 ? '周末' : a.map((d) => `周${DAYS[d - 1]}`).join('、') || '--'; };
 const limBdg = (c) => (+c?.limit_error ? bdg('danger', '限速异常') : isLim(c) ? bdg(c.limit_programmed === false ? 'info' : 'warn', `限速 ${fmtPair(c.upload_bit_s || (+c.up_kbps || 0) * 1000, c.download_bit_s || (+c.down_kbps || 0) * 1000)}`) : null);
 const schedWin = (r) => two(fmtDays(r.days), r.start && r.start === r.end ? '全天' : `${r.start || '00:00'}–${r.end || '23:59'}`);
@@ -459,7 +488,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         el('div', 'row', c.blocked ? bdg('danger', '已拉黑') : bdg(c.online === false ? 'muted' : 'ok', c.online === false ? '离线' : '在线'), limBdg(c))
       ),
       el('div', 'grid-3',
-        el('div', 'res-pill', el('span', 0, '接入'), el('strong', 0, accLbl(c)), phy ? el('div', 'mono hint', phy) : null),
+        el('div', 'res-pill', el('span', 0, '接入'), el('strong', 0, accLbl(c)), (nodeMeta(c) || phy) ? el('div', 'mono hint', nodeMeta(c) || phy) : null),
         el('div', 'res-pill', el('span', 0, '实时流量'), el('strong', 'mono', fmtLive(c)), Number(c.signal_dbm) < 0 ? renderSignalBars(c.signal_dbm) : null),
         el('div', 'res-pill', el('span', 0, '连接 / 加速'), el('strong', 'mono', `${c.active_conns || 0} / ${c.hw_offload_conns || 0}`), c.conn_limit_rule ? el('div', 'mono hint', `上限 ${c.conn_limit_rule.max_conns}`) : null)
       )
@@ -505,6 +534,8 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
 
       const kvs = [
         ['DHCP 主机名', c.dhcp_hostname || c.raw_hostname || '--', 1], ['接口', c.interface || '--', 1],
+        ...(isMeshNode(c) ? [['节点类型', isFttrNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点', 0]] : []),
+        ...(c.port_label ? [['端口 / 链路', c.port_label, 1]] : []),
         ...(c.band ? [['频段', c.band, 1]] : []),
         ...(c.via_mesh && c.mesh_node ? [['所属 Mesh 节点', c.mesh_node, 1]] : []),
         ['无线信号', Number(c.signal_dbm) < 0 ? `${c.signal_dbm} dBm${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : '有线直连', 0],
@@ -794,7 +825,7 @@ export async function renderView(ctx, subRoute) {
         if (flt === 'wifi' && !isWifi(c)) return false;
         if (flt === 'wired' && isWifi(c)) return false;
         if (flt === 'managed' && !isMg(c)) return false;
-        return !q || `${c.display_name} ${c.raw_hostname} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
+        return !q || `${c.display_name} ${c.raw_hostname} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${accLbl(c)} ${c.port_label || ''} ${c.interface || ''} ${c.model || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
       }).sort(cmp);
 
       clearEl(tHost);
@@ -805,7 +836,8 @@ export async function renderView(ctx, subRoute) {
         )),
         col('access', '接入与信号', (r) => {
           const phy = fmtPhy(r);
-          return el('div', 'stack', el('div', 'row', bdg(isMlo(r) ? 'info' : isWifi(r) ? 'ok' : 'muted', accLbl(r)), isWifi(r) && Number(r.signal_dbm) < 0 ? renderSignalBars(r.signal_dbm) : null), phy || r.interface ? el('div', 'mono hint', phy || r.interface) : null);
+          const sub = nodeMeta(r) || phy || r.port_label || r.interface;
+          return el('div', 'stack', el('div', 'row', bdg(accTone(r), accLbl(r)), isWifi(r) && Number(r.signal_dbm) < 0 ? renderSignalBars(r.signal_dbm) : null), sub ? el('div', 'mono hint', sub) : null);
         }),
         col('rate', '实时速率 / 连接', (r) => h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, 'conns') }, el('div', 'mono', fmtLive(r)), el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`))),
         col('status', '管控状态', (r) => {

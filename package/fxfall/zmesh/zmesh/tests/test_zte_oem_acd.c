@@ -238,7 +238,39 @@ static void test_band(void)
 	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x19U, &sl)) && sl == 4U && be32(v) == 4U);
 	assert(!sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x05U, &sl));
 	assert(!sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x55U, &sl));
-	printf("[PASS] msgtype 0: beacon + max hop, band/MID echoed\n");
+
+	/* With txpower_pct set in 1..100 and custom max_hop, 0x05 is emitted & max_hop applied */
+	g_fh.txpower_pct[0] = 75U;
+	g_fh.txpower_pct[1] = 100U;
+	g_fh.max_hop = 6U;
+	g_cap.sends = 0U;
+	n = mk_query(q, 0U, 0U, NULL, 0U);
+	assert(feed(AGENT, q, n, 0x1235U) == 0);
+	assert(check_reply(0U, 0U, 0x1235U) == 1U);
+	assert(((g_cap.buf[1] << 8) | g_cap.buf[2]) == 6 + 7 + 7 + 7);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x05U, &sl)) && sl == 4U && be32(v) == 75U);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x07U, &sl)) && sl == 4U && be32(v) == 200U);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x19U, &sl)) && sl == 4U && be32(v) == 6U);
+
+	/* 5G band uses txpower_pct[1]; max_hop > 8 clamps to 8 */
+	g_fh.max_hop = 12U;
+	g_cap.sends = 0U;
+	n = mk_query(q, 1U, 0U, NULL, 0U);
+	assert(feed(AGENT, q, n, 0x1236U) == 0);
+	assert(check_reply(1U, 0U, 0x1236U) == 1U);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x05U, &sl)) && sl == 4U && be32(v) == 100U);
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x19U, &sl)) && sl == 4U && be32(v) == 8U);
+
+	/* Reset txpower_pct to 0 -> 0x05 omitted again; max_hop 0 -> default 4 */
+	g_fh.txpower_pct[1] = 0U;
+	g_fh.max_hop = 0U;
+	g_cap.sends = 0U;
+	n = mk_query(q, 1U, 0U, NULL, 0U);
+	assert(feed(AGENT, q, n, 0x1237U) == 0);
+	assert(check_reply(1U, 0U, 0x1237U) == 1U);
+	assert(!sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x05U, &sl));
+	assert((v = sub_find(g_cap.buf + 3U, g_cap.len - 3U, 0x19U, &sl)) && sl == 4U && be32(v) == 4U);
+	printf("[PASS] msgtype 0: beacon + max hop + optional txpower, band/MID echoed\n");
 }
 
 static void ssid_q(uint8_t band, uint8_t idx, uint8_t bssn, uint16_t mid)

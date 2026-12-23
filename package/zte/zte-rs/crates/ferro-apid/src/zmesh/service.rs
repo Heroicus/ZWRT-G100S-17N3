@@ -22,8 +22,8 @@ use super::creds::{
     write_primary_creds_to_zmesh_uci, CoherentCredDecision, PrimaryWifiCreds,
 };
 use super::rpc::{
-    chmod_0600_quiet, is_proc_running, with_wifi_lock_best_effort, zmesh_rpc_call,
-    ZMESH_SOCK_PATH,
+    chmod_0600_quiet, extract_opt_i64_in_range, is_proc_running, parse_and_validate_acl_macs,
+    with_wifi_lock_best_effort, zmesh_rpc_call, ZMESH_SOCK_PATH,
 };
 
 pub(crate) fn is_zmeshd_active_engine() -> bool {
@@ -386,6 +386,46 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
         .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"));
     let rssi_2g_opt = extract_json_i64_flex(body, "roam_rssi_2g");
 
+    let guest_ssid_opt = extract_json_string(body, "guest_ssid");
+    if let Some(ref gs) = guest_ssid_opt {
+        let t = gs.trim();
+        if !t.is_empty() && (t.len() > 32 || !is_valid_uci_value(t)) {
+            return Err("guest_ssid must be <= 32 bytes with no control characters".to_string());
+        }
+    }
+    let guest_key_opt = extract_json_string(body, "guest_key")
+        .or_else(|| extract_json_string(body, "guest_passphrase"));
+    if let Some(ref gk) = guest_key_opt {
+        if !gk.is_empty() && (gk.len() < 8 || gk.len() > 63 || !is_valid_uci_value(gk)) {
+            return Err("访客 Wi-Fi 密码长度必须为 8 至 63 字节".to_string());
+        }
+    }
+    let iot_ssid_opt = extract_json_string(body, "iot_ssid");
+    if let Some(ref is) = iot_ssid_opt {
+        let t = is.trim();
+        if !t.is_empty() && (t.len() > 32 || !is_valid_uci_value(t)) {
+            return Err("iot_ssid must be <= 32 bytes with no control characters".to_string());
+        }
+    }
+    let iot_key_opt = extract_json_string(body, "iot_key")
+        .or_else(|| extract_json_string(body, "iot_passphrase"));
+    if let Some(ref ik) = iot_key_opt {
+        if !ik.is_empty() && (ik.len() < 8 || ik.len() > 63 || !is_valid_uci_value(ik)) {
+            return Err("IoT Wi-Fi 密码长度必须为 8 至 63 字节".to_string());
+        }
+    }
+    let acl_mode_opt = extract_json_string(body, "acl_mode");
+    if let Some(ref am) = acl_mode_opt {
+        if !matches!(am.as_str(), "disabled" | "allow" | "deny") {
+            return Err(format!("invalid acl_mode: {am}"));
+        }
+    }
+    let acl_macs_opt = parse_and_validate_acl_macs(body)?;
+    let beacon_interval_opt = extract_opt_i64_in_range(body, "beacon_interval", 20, 1000)?;
+    let max_hop_opt = extract_opt_i64_in_range(body, "max_hop", 1, 8)?;
+    let txpower_2g_opt = extract_opt_i64_in_range(body, "txpower_2g", 0, 100)?;
+    let txpower_5g_opt = extract_opt_i64_in_range(body, "txpower_5g", 0, 100)?;
+
     let uci_res = (|| -> Result<(), String> {
         run_uci_set_kv("zmesh.global", "zmesh")?;
         if let Some(en) = enabled_opt {
@@ -416,10 +456,61 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
             ("roam_11k", "zmesh.global.roam_11k"),
             ("roam_11v", "zmesh.global.roam_11v"),
             ("roam_11r", "zmesh.global.roam_11r"),
+            ("zte_acd", "zmesh.global.zte_acd"),
+            ("guest_enabled", "zmesh.global.guest_enabled"),
+            ("iot_enabled", "zmesh.global.iot_enabled"),
+            ("hidden", "zmesh.global.hidden"),
         ] {
             if let Some(v) = extract_json_bool(body, json_k) {
                 run_uci_set_kv(uci_k, if v { "1" } else { "0" })?;
             }
+        }
+        if let Some(ref gs) = guest_ssid_opt {
+            run_uci_set_kv("zmesh.global.guest_ssid", gs.trim())?;
+        }
+        if extract_json_bool(body, "clear_guest_key") == Some(true) {
+            uci_delete_optional("zmesh.global.guest_key")?;
+            uci_delete_optional("zmesh.global.guest_passphrase")?;
+        } else if let Some(ref gk) = guest_key_opt {
+            if !gk.is_empty() {
+                run_uci_set_kv("zmesh.global.guest_key", gk)?;
+                uci_delete_optional("zmesh.global.guest_passphrase")?;
+            }
+        }
+        if let Some(ref is) = iot_ssid_opt {
+            run_uci_set_kv("zmesh.global.iot_ssid", is.trim())?;
+        }
+        if extract_json_bool(body, "clear_iot_key") == Some(true) {
+            uci_delete_optional("zmesh.global.iot_key")?;
+            uci_delete_optional("zmesh.global.iot_passphrase")?;
+        } else if let Some(ref ik) = iot_key_opt {
+            if !ik.is_empty() {
+                run_uci_set_kv("zmesh.global.iot_key", ik)?;
+                uci_delete_optional("zmesh.global.iot_passphrase")?;
+            }
+        }
+        if let Some(ref am) = acl_mode_opt {
+            run_uci_set_kv("zmesh.global.acl_mode", am)?;
+        }
+        if let Some(ref macs) = acl_macs_opt {
+            uci_delete_optional("zmesh.global.acl_mac")?;
+            uci_delete_optional("zmesh.global.acl_macs")?;
+            for mac in macs {
+                let arg = format!("zmesh.global.acl_mac={mac}");
+                run_uci(&["add_list", &arg])?;
+            }
+        }
+        if let Some(bi) = beacon_interval_opt {
+            run_uci_set_kv("zmesh.global.beacon_interval", &bi.to_string())?;
+        }
+        if let Some(mh) = max_hop_opt {
+            run_uci_set_kv("zmesh.global.max_hop", &mh.to_string())?;
+        }
+        if let Some(tp2) = txpower_2g_opt {
+            run_uci_set_kv("zmesh.global.txpower_2g", &tp2.to_string())?;
+        }
+        if let Some(tp5) = txpower_5g_opt {
+            run_uci_set_kv("zmesh.global.txpower_5g", &tp5.to_string())?;
         }
         if let Some(m11r) = extract_json_string(body, "roam_11r_mode")
             .or_else(|| extract_json_string(body, "roam_11r"))

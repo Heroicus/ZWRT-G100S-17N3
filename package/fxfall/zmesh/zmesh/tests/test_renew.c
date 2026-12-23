@@ -501,7 +501,7 @@ static void test_not_asked(void)
 	assert(run(st, &t, 10500U, 0x41U) == 1U);
 
 	/* Role, no socket, a profile nobody has set */
-	st->role = ZMESH_ROLE_AUTO;
+	st->role = ZMESH_ROLE_AGENT;
 	assert(run(st, &t, 600000U, 0x41U) == 0U);
 	st->role = ZMESH_ROLE_CONTROLLER;
 	st->net.l2_active = false;

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
@@ -29,10 +29,11 @@ use crate::auth::{
     CSRF_HEADER_NAME,
 };
 use crate::backend::{
-    handle_fttr_laser_req, handle_fttr_status, handle_ota_apply_guard, handle_ota_status_req,
-    handle_policy_metadata, handle_traffic_limits_delete, handle_traffic_limits_get,
-    handle_traffic_limits_set, handle_tx_confirm, handle_tx_rollback, handle_tx_status,
-    handle_wan_flush, handle_wan_multiwan, handle_wan_multiwan_redial, init_hw_slot_manager,
+    handle_fttr_laser_req, handle_fttr_mib_get, handle_fttr_onu_action, handle_fttr_status,
+    handle_ota_apply_guard, handle_ota_status_req, handle_policy_metadata,
+    handle_traffic_limits_delete, handle_traffic_limits_get, handle_traffic_limits_set,
+    handle_tx_confirm, handle_tx_rollback, handle_tx_status, handle_wan_flush,
+    handle_wan_multiwan, handle_wan_multiwan_redial, init_hw_slot_manager,
     publish_tx_state_event, read_tx_health,
 };
 use crate::domains_net::{
@@ -1236,7 +1237,53 @@ fn ferro_redirect_location(target: &str) -> String {
     "/ferro/".to_string()
 }
 
+fn compute_static_etag(meta: &fs::Metadata, is_gzip: bool) -> String {
+    let (mtime_s, mtime_ns) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    if is_gzip {
+        format!("W/\"{}-{}-{}-gz\"", meta.len(), mtime_s, mtime_ns)
+    } else {
+        format!("W/\"{}-{}-{}\"", meta.len(), mtime_s, mtime_ns)
+    }
+}
+
+fn etag_opaque(tag: &str) -> Option<&str> {
+    let t = tag.trim();
+    let t = t
+        .strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim();
+    t.strip_prefix('"')?.strip_suffix('"')
+}
+
+fn if_none_match_matches(header: Option<&str>, current_etag: &str) -> bool {
+    let Some(val) = header else {
+        return false;
+    };
+    let Some(cur_opaque) = etag_opaque(current_etag) else {
+        return false;
+    };
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        if let Some(cand) = etag_opaque(trimmed) {
+            if cand == cur_opaque {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_static_file_response(
+    req: &HttpRequest,
     canon_file: &Path,
     content_type: &'static str,
     is_html: bool,
@@ -1250,16 +1297,29 @@ fn read_static_file_response(
     if meta.len() > MAX_STATIC_FILE_BYTES {
         return HttpResponse::error_json(413, "PAYLOAD_TOO_LARGE", "static file exceeds limit", req_id);
     }
+    let has_version_query = req
+        .query_param("v")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let cache_ctrl = if !is_html && has_version_query {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let etag = compute_static_etag(&meta, is_gzip);
+    if if_none_match_matches(req.header("if-none-match"), &etag) {
+        return HttpResponse::binary_with_type(304, content_type, Vec::new())
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", cache_ctrl)
+            .with_header("Vary", "Accept-Encoding")
+            .with_header("X-Content-Type-Options", "nosniff");
+    }
     let bytes = match fs::read(canon_file) {
         Ok(b) => b,
         Err(_) => return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id),
     };
-    let cache_ctrl = if is_html {
-        "no-cache"
-    } else {
-        "public, max-age=300"
-    };
     let mut resp = HttpResponse::binary_with_type(200, content_type, bytes)
+        .with_header("ETag", etag)
         .with_header("Cache-Control", cache_ctrl)
         .with_header("Vary", "Accept-Encoding")
         .with_header("X-Content-Type-Options", "nosniff");
@@ -1364,7 +1424,14 @@ fn serve_static_www(req: &HttpRequest, www_root: &Path, req_id: &str) -> HttpRes
                     );
                 }
                 if canon_gz.is_file() {
-                    return read_static_file_response(&canon_gz, content_type, is_html, true, req_id);
+                    return read_static_file_response(
+                        req,
+                        &canon_gz,
+                        content_type,
+                        is_html,
+                        true,
+                        req_id,
+                    );
                 }
             }
         }
@@ -1386,7 +1453,7 @@ fn serve_static_www(req: &HttpRequest, www_root: &Path, req_id: &str) -> HttpRes
     if !canon.is_file() {
         return HttpResponse::error_json(404, "NOT_FOUND", "resource not found", req_id);
     }
-    read_static_file_response(&canon, content_type, is_html, false, req_id)
+    read_static_file_response(req, &canon, content_type, is_html, false, req_id)
 }
 
 /// Streaming wrapper around `ConnStream` that inspects only the HTTP request line
@@ -2321,6 +2388,8 @@ fn dispatch_rest(
         ("GET", "/api/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
         ("GET", "/api/wireless/fttr") => handle_fttr_status(sysroot, &board),
         ("POST", "/api/wireless/fttr/laser") => handle_fttr_laser_req(req, sysroot, &board, req_id),
+        ("POST", "/api/wireless/fttr/onu") => handle_fttr_onu_action(req, sysroot, &board, req_id),
+        ("GET", "/api/wireless/fttr/mib") => handle_fttr_mib_get(req, sysroot, &board, req_id),
 
         // --- M6 Security & VPN ---
         ("GET", "/api/security/firewall") => {
@@ -3372,6 +3441,174 @@ mod tests {
         ));
         assert!(seal_resp.starts_with("HTTP/1.1 200 OK"), "{seal_resp}");
         assert!(seal_resp.contains(r#""sealed":true"#), "{seal_resp}");
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_etag_if_none_match_and_versioned_cache_control() {
+        // Pure If-None-Match parsing checks (weak/strong/quoted/comma-separated/wildcard)
+        assert!(if_none_match_matches(Some("W/\"21-100-5\""), "W/\"21-100-5\""));
+        assert!(if_none_match_matches(Some("\"21-100-5\""), "W/\"21-100-5\""));
+        assert!(if_none_match_matches(
+            Some("\"stale-1\", W/\"21-100-5\", \"stale-2\""),
+            "W/\"21-100-5\""
+        ));
+        assert!(if_none_match_matches(Some("*"), "W/\"21-100-5\""));
+        assert!(!if_none_match_matches(Some("W/\"99-100-5\""), "W/\"21-100-5\""));
+        assert!(!if_none_match_matches(Some("21-100-5"), "W/\"21-100-5\""));
+        assert!(!if_none_match_matches(None, "W/\"21-100-5\""));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_apid_etag_test_{}_{}",
+            std::process::id(),
+            monotonic_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sys = dir.join("sys");
+        let www = dir.join("www");
+        let ferro = www.join("ferro");
+        fs::create_dir_all(sys.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(sys.join("proc/sys/kernel/random")).unwrap();
+        fs::create_dir_all(&ferro).unwrap();
+        fs::write(sys.join("proc/device-tree/compatible"), b"zte,g100s-17n3\0").unwrap();
+        fs::write(sys.join("proc/sys/kernel/random/boot_id"), "boot-etag-test\n").unwrap();
+        fs::write(ferro.join("index.html"), "<!doctype html><title>ETag</title>").unwrap();
+        fs::write(ferro.join("app.js"), "export const v=1;").unwrap();
+        fs::write(ferro.join("app.js.gz"), b"\x1f\x8b\x08\x00FAKEGZ").unwrap();
+        fs::write(ferro.join("app.css"), "body{margin:0}").unwrap();
+
+        let mut auth = AuthConfig::for_test_only("root", "EtagPass1!");
+        auth.secure_cookie = false;
+        let cfg = ApidConfig {
+            socket_path: dir.join("apid.sock"),
+            listen_http: Some("127.0.0.1:0".to_string()),
+            www_root: www,
+            sysroot: Some(sys),
+            auth,
+            blackbox_interval_ms: 100,
+            ..ApidConfig::default()
+        };
+        let handle = ApidServer::start(cfg).expect("start server");
+        let tcp_addr = handle.tcp_local_addr().expect("tcp addr");
+
+        let send_tcp = |raw_req: &str| -> (String, Vec<u8>) {
+            let mut s = TcpStream::connect(tcp_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&resp[..pos]).into_owned();
+            let body = resp[pos + 4..].to_vec();
+            (head, body)
+        };
+        let header_val = |head: &str, name: &str| -> Option<String> {
+            let prefix = format!("{}:", name.to_ascii_lowercase());
+            head.lines().find_map(|line| {
+                if line.to_ascii_lowercase().starts_with(&prefix) {
+                    line.split_once(':').map(|(_, v)| v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+
+        // 1. Unversioned `.js` returns `Cache-Control: no-cache` + weak `ETag`
+        let (h1, b1) = send_tcp("GET /ferro/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(h1.starts_with("HTTP/1.1 200 OK"), "{h1}");
+        assert_eq!(header_val(&h1, "Cache-Control").as_deref(), Some("no-cache"));
+        let etag = header_val(&h1, "ETag").expect("missing ETag header");
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
+        assert_eq!(b1, b"export const v=1;");
+
+        // Empty `?v=` still treated as unversioned (`no-cache`)
+        let (h_empty_v, _) = send_tcp("GET /ferro/app.js?v= HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(h_empty_v.starts_with("HTTP/1.1 200 OK"), "{h_empty_v}");
+        assert_eq!(
+            header_val(&h_empty_v, "Cache-Control").as_deref(),
+            Some("no-cache")
+        );
+
+        // 2. Matching `If-None-Match` (exact weak, quoted without W/, comma list) -> 304 + empty body
+        let strong_etag = etag.strip_prefix("W/").unwrap();
+        for inm in [
+            etag.clone(),
+            strong_etag.to_string(),
+            format!("\"stale-0\", {etag}, \"stale-1\""),
+        ] {
+            let (h304, b304) = send_tcp(&format!(
+                "GET /ferro/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {inm}\r\n\r\n"
+            ));
+            assert!(h304.starts_with("HTTP/1.1 304 Not Modified"), "{inm}: {h304}");
+            assert_eq!(header_val(&h304, "ETag").as_deref(), Some(etag.as_str()));
+            assert_eq!(header_val(&h304, "Cache-Control").as_deref(), Some("no-cache"));
+            assert!(b304.is_empty(), "304 body must be empty for {inm}");
+        }
+
+        // Non-matching `If-None-Match` returns 200 with full body
+        let (h_miss, b_miss) = send_tcp(
+            "GET /ferro/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: W/\"0-0-0\"\r\n\r\n",
+        );
+        assert!(h_miss.starts_with("HTTP/1.1 200 OK"), "{h_miss}");
+        assert_eq!(b_miss, b"export const v=1;");
+
+        // Gzipped representation has distinct ETag and honors 304 without Content-Encoding
+        let (h_gz, b_gz) = send_tcp(
+            "GET /ferro/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\n\r\n",
+        );
+        assert!(h_gz.starts_with("HTTP/1.1 200 OK"), "{h_gz}");
+        assert_eq!(header_val(&h_gz, "Cache-Control").as_deref(), Some("no-cache"));
+        let gz_etag = header_val(&h_gz, "ETag").expect("gzip ETag");
+        assert_ne!(gz_etag, etag);
+        assert_eq!(b_gz, b"\x1f\x8b\x08\x00FAKEGZ");
+        let (h_gz304, b_gz304) = send_tcp(&format!(
+            "GET /ferro/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nIf-None-Match: {gz_etag}\r\n\r\n"
+        ));
+        assert!(h_gz304.starts_with("HTTP/1.1 304 Not Modified"), "{h_gz304}");
+        assert!(header_val(&h_gz304, "Content-Encoding").is_none());
+        assert!(b_gz304.is_empty());
+
+        // 3. Versioned `.js?v=abc12345` & `.css?v=abc12345` return immutable Cache-Control + ETag
+        let (hv, bv) =
+            send_tcp("GET /ferro/app.js?v=abc12345 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(hv.starts_with("HTTP/1.1 200 OK"), "{hv}");
+        assert_eq!(
+            header_val(&hv, "Cache-Control").as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        let v_etag = header_val(&hv, "ETag").expect("versioned ETag");
+        assert_eq!(v_etag, etag);
+        assert_eq!(bv, b"export const v=1;");
+
+        let (hv304, bv304) = send_tcp(&format!(
+            "GET /ferro/app.js?v=abc12345 HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {v_etag}\r\n\r\n"
+        ));
+        assert!(hv304.starts_with("HTTP/1.1 304 Not Modified"), "{hv304}");
+        assert_eq!(
+            header_val(&hv304, "Cache-Control").as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(bv304.is_empty());
+
+        let (hcss, _) =
+            send_tcp("GET /ferro/app.css?v=abc12345 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(hcss.starts_with("HTTP/1.1 200 OK"), "{hcss}");
+        assert_eq!(
+            header_val(&hcss, "Cache-Control").as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 4. HTML stays `no-cache` even if `?v=` is appended
+        let (hhtml, _) =
+            send_tcp("GET /ferro/index.html?v=abc12345 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(hhtml.starts_with("HTTP/1.1 200 OK"), "{hhtml}");
+        assert_eq!(
+            header_val(&hhtml, "Cache-Control").as_deref(),
+            Some("no-cache")
+        );
+        assert!(header_val(&hhtml, "ETag").is_some());
 
         handle.stop();
         let _ = fs::remove_dir_all(&dir);

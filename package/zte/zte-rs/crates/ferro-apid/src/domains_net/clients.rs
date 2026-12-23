@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! M3 Clients (`/api/clients{,/list,/policy,/groups,/{mac}/detail,/{mac}/woe,/{mac}/action}`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
-use std::sync::Mutex;
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use zte_sqm_ctl::hw_slots::{kbps_to_bit_s, HwRateSlotManager};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str, parse_weekdays_mask};
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::monotonic_ms;
 
 use crate::backend::handle_traffic_limits_set;
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
-use crate::infra::json::parse_json_str_map_with;
+use crate::infra::json::{extract_json_value_raw, parse_json_str_map_with};
 use crate::infra::sys::write_file_atomic;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
@@ -50,6 +53,9 @@ pub(super) struct ClientEntry {
     pub(super) connection: String,
     pub(super) via_mesh: bool,
     pub(super) mesh_node: String,
+    pub(super) is_mesh_node: bool,
+    pub(super) mesh_node_model: String,
+    pub(super) mesh_node_role: String,
     pub(super) ap_mac: String,
     pub(super) parent_mac: String,
     pub(super) port_label: String,
@@ -59,6 +65,10 @@ pub(super) struct ClientEntry {
     hw_offload_conns: u64,
     upload_bit_s: u64,
     download_bit_s: u64,
+    rx_bit_s: u64,
+    tx_bit_s: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
     hw_slot_index: Option<u8>,
     blocked: bool,
     static_bound: bool,
@@ -391,6 +401,9 @@ fn new_client_entry(mac: String, ip: String, hostname: String, interface: String
         connection: String::new(),
         via_mesh: false,
         mesh_node: String::new(),
+        is_mesh_node: false,
+        mesh_node_model: String::new(),
+        mesh_node_role: String::new(),
         ap_mac: String::new(),
         parent_mac: String::new(),
         port_label: String::new(),
@@ -400,6 +413,10 @@ fn new_client_entry(mac: String, ip: String, hostname: String, interface: String
         hw_offload_conns: 0,
         upload_bit_s: 0,
         download_bit_s: 0,
+        rx_bit_s: 0,
+        tx_bit_s: 0,
+        rx_bytes: 0,
+        tx_bytes: 0,
         hw_slot_index: None,
         blocked: false,
         static_bound: false,
@@ -411,6 +428,493 @@ fn new_client_entry(mac: String, ip: String, hostname: String, interface: String
         tx_rate_mbps: None,
         wifi_standard: String::new(),
         mld_sta: false,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ManagedMeshNodeInfo {
+    model: String,
+    role: String,
+    backhaul_port: String,
+    backhaul_type: String,
+}
+
+fn extract_top_json_string(obj: &str, key: &str) -> Option<String> {
+    let raw = extract_json_value_raw(obj, key)?;
+    let mut chars = raw.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_top_json_bool(obj: &str, key: &str) -> Option<bool> {
+    match extract_json_value_raw(obj, key)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_managed_mesh_nodes_json(raw_nodes_result: &str) -> BTreeMap<String, ManagedMeshNodeInfo> {
+    let mut out = BTreeMap::new();
+    let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
+        return out;
+    };
+    for obj in split_json_array_objects(arr_body) {
+        let explicit_managed = extract_top_json_bool(obj, "managed");
+        let is_managed = match explicit_managed {
+            Some(b) => b,
+            None => {
+                extract_top_json_bool(obj, "enrolled").unwrap_or(false)
+                    || extract_top_json_bool(obj, "wsc_m2_sent").unwrap_or(false)
+                    || extract_top_json_bool(obj, "ssh_managed").unwrap_or(false)
+                    || extract_top_json_bool(obj, "encrypted_ready").unwrap_or(false)
+            }
+        };
+        if !is_managed {
+            continue;
+        }
+        let mac_raw = extract_top_json_string(obj, "al_mac")
+            .or_else(|| extract_top_json_string(obj, "mac"))
+            .unwrap_or_default();
+        let Some(mb) = parse_mac_str(&mac_raw) else {
+            continue;
+        };
+        if mb == [0u8; 6] || mb == [0xff; 6] {
+            continue;
+        }
+        let mac = format_mac_str(&mb);
+        let model = extract_top_json_string(obj, "model")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let role = extract_top_json_string(obj, "role")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "agent".to_string());
+        let backhaul_port = extract_top_json_string(obj, "backhaul_port")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let backhaul_type = extract_top_json_string(obj, "backhaul_type")
+            .or_else(|| extract_top_json_string(obj, "backhaul"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        out.insert(
+            mac,
+            ManagedMeshNodeInfo {
+                model,
+                role,
+                backhaul_port,
+                backhaul_type,
+            },
+        );
+    }
+    out
+}
+
+fn fetch_managed_mesh_nodes(sysroot: Option<&Path>) -> BTreeMap<String, ManagedMeshNodeInfo> {
+    if let Some(root) = sysroot {
+        let raw = crate::zmesh::zmesh_rpc_call(Some(root), "zmesh.nodes.list", None, 400)
+            .ok()
+            .or_else(|| {
+                let s = fs::read_to_string(root.join("tmp/zmesh_nodes.json")).ok()?;
+                let t = s.trim();
+                (t.starts_with('{') && t.ends_with('}')).then(|| t.to_string())
+            });
+        return raw
+            .as_deref()
+            .map(parse_managed_mesh_nodes_json)
+            .unwrap_or_default();
+    }
+    static CACHE: OnceLock<Mutex<(u64, BTreeMap<String, ManagedMeshNodeInfo>)>> = OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new((0, BTreeMap::new())));
+    let now = monotonic_ms();
+    {
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != 0 && now.saturating_sub(g.0) < 3000 {
+            return g.1.clone();
+        }
+    }
+    let fresh = if Path::new(crate::zmesh::ZMESH_SOCK_PATH).exists() {
+        crate::zmesh::zmesh_rpc_call(None, "zmesh.nodes.list", None, 400)
+            .ok()
+            .as_deref()
+            .map(parse_managed_mesh_nodes_json)
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = monotonic_ms().max(1);
+    g.1 = fresh.clone();
+    fresh
+}
+
+const MAX_CLIENT_CT_SCAN_LINES: usize = 4096;
+const MAX_TRACKED_CLIENT_FLOWS: usize = 4096;
+const MAX_TRACKED_CLIENT_MACS: usize = 256;
+const MAX_SYSROOT_RATE_TRACKERS: usize = 16;
+const MIN_CLIENT_RATE_WINDOW_MS: u64 = 500;
+const MAX_CLIENT_RATE_WINDOW_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum ClientFlowAddr {
+    V4(u32),
+    V6(u128),
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct ClientFlowKey {
+    proto: u8,
+    src_ip: ClientFlowAddr,
+    sport: u16,
+    dst_ip: ClientFlowAddr,
+    dport: u16,
+}
+
+#[derive(Default)]
+struct ClientRateTracker {
+    last_sample_ms: u64,
+    ct_baselined: bool,
+    prev_ft: HashMap<String, (u64, u64)>,
+    prev_ct: HashMap<ClientFlowKey, (u64, u64)>,
+    last_rates: HashMap<String, (u64, u64)>,
+}
+
+fn parse_client_ip_addr(raw: &str) -> Option<ClientFlowAddr> {
+    let s = raw.trim();
+    if let Ok(v4) = s.parse::<Ipv4Addr>() {
+        Some(ClientFlowAddr::V4(u32::from(v4)))
+    } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
+        Some(ClientFlowAddr::V6(u128::from(v6)))
+    } else {
+        None
+    }
+}
+
+fn parse_client_flowtable_line(line: &str) -> Option<(String, u64, u64)> {
+    let mut mac_opt: Option<String> = None;
+    let mut tx_bytes = 0u64;
+    let mut rx_bytes = 0u64;
+    let mut has_totals = false;
+    let mut record_kind: Option<&str> = None;
+    for tok in line.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("client_mac=") {
+            if let Some(mb) = parse_mac_str(v) {
+                if mb != [0u8; 6] {
+                    mac_opt = Some(format_mac_str(&mb));
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("total_upload_bytes=") {
+            tx_bytes = v.parse::<u64>().unwrap_or(0);
+            has_totals = true;
+        } else if let Some(v) = tok.strip_prefix("total_download_bytes=") {
+            rx_bytes = v.parse::<u64>().unwrap_or(0);
+            has_totals = true;
+        } else if let Some(v) = tok.strip_prefix("record=") {
+            record_kind = Some(v);
+        }
+    }
+    if record_kind.is_some_and(|r| r != "mac") || !has_totals {
+        return None;
+    }
+    Some((mac_opt?, rx_bytes, tx_bytes))
+}
+
+fn parse_client_conntrack_line(
+    line: &str,
+    skip_offloaded: bool,
+) -> Option<(ClientFlowKey, Option<ClientFlowAddr>, Option<ClientFlowAddr>, u64, u64)> {
+    if skip_offloaded && (line.contains("[OFFLOAD]") || line.contains("[HW_OFFLOAD]")) {
+        return None;
+    }
+    let mut toks = line.split_ascii_whitespace();
+    let family = toks.next()?;
+    let is_v6 = match family {
+        "ipv4" => false,
+        "ipv6" => true,
+        _ => return None,
+    };
+    let _fam_num = toks.next()?;
+    let proto_name = toks.next()?;
+    let proto = match proto_name {
+        "tcp" => 6u8,
+        "udp" => 17u8,
+        "icmp" => 1u8,
+        "icmpv6" => 58u8,
+        _ => toks.next()?.parse::<u8>().unwrap_or(0),
+    };
+
+    let mut src_ip: Option<ClientFlowAddr> = None;
+    let mut dst_ip: Option<ClientFlowAddr> = None;
+    let mut reply_src_ip: Option<ClientFlowAddr> = None;
+    let mut reply_dst_ip: Option<ClientFlowAddr> = None;
+    let mut sport = 0u16;
+    let mut dport = 0u16;
+    let mut have_sport = false;
+    let mut have_dport = false;
+    let mut orig_bytes: Option<u64> = None;
+    let mut reply_bytes = 0u64;
+    let mut in_reply = false;
+
+    let parse_addr = |v: &str| -> Option<ClientFlowAddr> {
+        if is_v6 {
+            v.parse::<Ipv6Addr>()
+                .ok()
+                .map(|ip| ClientFlowAddr::V6(u128::from(ip)))
+        } else {
+            v.parse::<Ipv4Addr>()
+                .ok()
+                .map(|ip| ClientFlowAddr::V4(u32::from(ip)))
+        }
+    };
+
+    for tok in line.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("src=") {
+            if src_ip.is_none() {
+                src_ip = parse_addr(v);
+            } else {
+                in_reply = true;
+                if reply_src_ip.is_none() {
+                    reply_src_ip = parse_addr(v);
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("dst=") {
+            if !in_reply && dst_ip.is_none() {
+                dst_ip = parse_addr(v);
+            } else if in_reply && reply_dst_ip.is_none() {
+                reply_dst_ip = parse_addr(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("sport=") {
+            if !in_reply && !have_sport {
+                sport = v.parse::<u16>().unwrap_or(0);
+                have_sport = true;
+            }
+        } else if let Some(v) = tok.strip_prefix("dport=") {
+            if !in_reply && !have_dport {
+                dport = v.parse::<u16>().unwrap_or(0);
+                have_dport = true;
+            }
+        } else if let Some(v) = tok.strip_prefix("bytes=") {
+            let b = v.parse::<u64>().unwrap_or(0);
+            if !in_reply && orig_bytes.is_none() {
+                orig_bytes = Some(b);
+            } else if in_reply {
+                reply_bytes = b;
+            }
+        }
+    }
+
+    Some((
+        ClientFlowKey {
+            proto,
+            src_ip: src_ip?,
+            sport,
+            dst_ip: dst_ip?,
+            dport,
+        },
+        reply_src_ip,
+        reply_dst_ip,
+        orig_bytes.unwrap_or(0),
+        reply_bytes,
+    ))
+}
+
+impl ClientRateTracker {
+    fn sample_at(
+        &mut self,
+        sysroot: Option<&Path>,
+        by_mac: &mut BTreeMap<String, ClientEntry>,
+        now_ms: u64,
+    ) {
+        let mut ip_to_mac: HashMap<ClientFlowAddr, String> = HashMap::new();
+        for (mac, entry) in by_mac.iter() {
+            if let Some(addr) = parse_client_ip_addr(&entry.ip) {
+                ip_to_mac.insert(addr, mac.clone());
+            }
+        }
+
+        // 1. Read per-MAC offloaded byte totals from `/proc/net/nf_flowtable_clients` when available
+        let ft_path = resolve_in_sysroot(sysroot, "/proc/net/nf_flowtable_clients");
+        let mut cur_ft: HashMap<String, (u64, u64)> = HashMap::new();
+        let ft_present = match fs::read_to_string(&ft_path) {
+            Ok(raw) => {
+                for line in raw.lines() {
+                    if cur_ft.len() >= MAX_TRACKED_CLIENT_MACS {
+                        break;
+                    }
+                    if let Some((mac, rx_b, tx_b)) = parse_client_flowtable_line(line) {
+                        cur_ft.insert(mac, (rx_b, tx_b));
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        // 2. Read bounded `/proc/net/nf_conntrack` byte counters (skipping offloaded flows when
+        //    `nf_flowtable_clients` is present so offloaded bytes are never double-counted)
+        let mut cur_ct: HashMap<ClientFlowKey, (u64, u64)> = HashMap::new();
+        let mut ct_totals_by_mac: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut ct_flow_owners: Vec<(ClientFlowKey, String, bool, u64, u64)> = Vec::new();
+        if !ip_to_mac.is_empty() {
+            let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
+            if let Ok(file) = fs::File::open(&ct_path) {
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                let mut scanned = 0usize;
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line) else {
+                        break;
+                    };
+                    if n == 0 || scanned >= MAX_CLIENT_CT_SCAN_LINES {
+                        break;
+                    }
+                    scanned += 1;
+                    if n > 4096 {
+                        continue;
+                    }
+                    let Some((key, reply_src, reply_dst, orig_b, reply_b)) =
+                        parse_client_conntrack_line(&line, ft_present)
+                    else {
+                        continue;
+                    };
+                    let src_m = ip_to_mac.get(&key.src_ip);
+                    let dst_m = ip_to_mac.get(&key.dst_ip);
+                    let (client_mac, client_is_orig) = match (src_m, dst_m) {
+                        (Some(_), Some(_)) => continue, // intra-LAN client-to-client
+                        (Some(m), None) => (m, true),
+                        (None, Some(m)) => (m, false),
+                        (None, None) => {
+                            let rs = reply_src.and_then(|a| ip_to_mac.get(&a));
+                            let rd = reply_dst.and_then(|a| ip_to_mac.get(&a));
+                            match (rs, rd) {
+                                (Some(_), Some(_)) => continue,
+                                (Some(m), None) => (m, false),
+                                (None, Some(m)) => (m, true),
+                                (None, None) => continue,
+                            }
+                        }
+                    };
+                    let (rx_b, tx_b) = if client_is_orig {
+                        (reply_b, orig_b)
+                    } else {
+                        (orig_b, reply_b)
+                    };
+                    let tot = ct_totals_by_mac.entry(client_mac.clone()).or_insert((0, 0));
+                    tot.0 = tot.0.saturating_add(rx_b);
+                    tot.1 = tot.1.saturating_add(tx_b);
+                    if cur_ct.len() < MAX_TRACKED_CLIENT_FLOWS {
+                        cur_ct.insert(key, (orig_b, reply_b));
+                        ct_flow_owners.push((key, client_mac.clone(), client_is_orig, orig_b, reply_b));
+                    }
+                }
+            }
+        }
+
+        // 3. Compute windowed live bit/s across polls (preserving cached rates if polled < 500ms apart)
+        let elapsed_ms = now_ms.saturating_sub(self.last_sample_ms);
+        if self.last_sample_ms == 0 || elapsed_ms >= MIN_CLIENT_RATE_WINDOW_MS {
+            if self.last_sample_ms != 0 && elapsed_ms <= MAX_CLIENT_RATE_WINDOW_MS {
+                let mut deltas: HashMap<String, (u64, u64)> = HashMap::new();
+                for (mac, &(rx_b, tx_b)) in &cur_ft {
+                    if let Some(&(prx, ptx)) = self.prev_ft.get(mac) {
+                        let drx = if rx_b >= prx { rx_b - prx } else { rx_b };
+                        let dtx = if tx_b >= ptx { tx_b - ptx } else { tx_b };
+                        if drx > 0 || dtx > 0 {
+                            let d = deltas.entry(mac.clone()).or_insert((0, 0));
+                            d.0 = d.0.saturating_add(drx);
+                            d.1 = d.1.saturating_add(dtx);
+                        }
+                    }
+                }
+                if self.ct_baselined {
+                    for (key, mac, client_is_orig, orig_b, reply_b) in &ct_flow_owners {
+                        let (d_orig, d_reply) = match self.prev_ct.get(key) {
+                            Some(&(po, pr)) => (
+                                if *orig_b >= po { *orig_b - po } else { *orig_b },
+                                if *reply_b >= pr { *reply_b - pr } else { *reply_b },
+                            ),
+                            None => (*orig_b, *reply_b),
+                        };
+                        let (drx, dtx) = if *client_is_orig {
+                            (d_reply, d_orig)
+                        } else {
+                            (d_orig, d_reply)
+                        };
+                        if drx > 0 || dtx > 0 {
+                            let d = deltas.entry(mac.clone()).or_insert((0, 0));
+                            d.0 = d.0.saturating_add(drx);
+                            d.1 = d.1.saturating_add(dtx);
+                        }
+                    }
+                }
+                self.last_rates.clear();
+                for (mac, (drx, dtx)) in deltas.into_iter().take(MAX_TRACKED_CLIENT_MACS) {
+                    let rx_bps = drx.saturating_mul(8_000) / elapsed_ms;
+                    let tx_bps = dtx.saturating_mul(8_000) / elapsed_ms;
+                    self.last_rates.insert(mac, (rx_bps, tx_bps));
+                }
+            } else {
+                self.last_rates.clear();
+            }
+            self.prev_ft = cur_ft.clone();
+            self.prev_ct = cur_ct;
+            self.ct_baselined = true;
+            self.last_sample_ms = now_ms.max(1);
+        }
+
+        // 4. Populate observed byte totals & live bitrates onto each ClientEntry
+        for (mac, entry) in by_mac.iter_mut() {
+            let (ft_rx, ft_tx) = cur_ft.get(mac).copied().unwrap_or((0, 0));
+            let (ct_rx, ct_tx) = ct_totals_by_mac.get(mac).copied().unwrap_or((0, 0));
+            entry.rx_bytes = ft_rx.saturating_add(ct_rx);
+            entry.tx_bytes = ft_tx.saturating_add(ct_tx);
+            if let Some(&(rx_bps, tx_bps)) = self.last_rates.get(mac) {
+                entry.rx_bit_s = rx_bps;
+                entry.tx_bit_s = tx_bps;
+            }
+        }
+    }
+}
+
+fn populate_client_live_throughput(
+    sysroot: Option<&Path>,
+    by_mac: &mut BTreeMap<String, ClientEntry>,
+    now_ms: u64,
+) {
+    match sysroot {
+        None => {
+            static LIVE_TRACKER: OnceLock<Mutex<ClientRateTracker>> = OnceLock::new();
+            let mtx = LIVE_TRACKER.get_or_init(|| Mutex::new(ClientRateTracker::default()));
+            let mut tracker = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.sample_at(None, by_mac, now_ms);
+        }
+        Some(root) => {
+            static SYSROOT_TRACKERS: OnceLock<Mutex<BTreeMap<PathBuf, ClientRateTracker>>> =
+                OnceLock::new();
+            let mtx = SYSROOT_TRACKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+            let mut map = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_SYSROOT_RATE_TRACKERS && !map.contains_key(root) {
+                map.clear();
+            }
+            let tracker = map.entry(root.to_path_buf()).or_default();
+            tracker.sample_at(Some(root), by_mac, now_ms);
+        }
     }
 }
 
@@ -765,6 +1269,31 @@ pub(super) fn collect_clients(
         any_source = true;
     }
 
+    // 6c. Tag managed Mesh / FTTR sub-nodes whose MAC appears in the LAN client table
+    let managed_nodes = fetch_managed_mesh_nodes(sysroot);
+    for (mac, node) in &managed_nodes {
+        if let Some(e) = by_mac.get_mut(mac) {
+            e.is_mesh_node = true;
+            e.mesh_node_model = node.model.clone();
+            e.mesh_node_role = node.role.clone();
+            e.access_type = "wired".to_string();
+            let bh_port = node.backhaul_port.trim();
+            if bh_port.len() >= 4 && bh_port[..4].eq_ignore_ascii_case("fttr") {
+                e.interface = bh_port.to_string();
+                if e.port_label.is_empty() {
+                    e.port_label = "FTTR 光口".to_string();
+                }
+            } else if node.backhaul_type.eq_ignore_ascii_case("fttr") {
+                e.interface = "fttr0".to_string();
+                if e.port_label.is_empty() {
+                    e.port_label = "FTTR 光口".to_string();
+                }
+            } else if e.port_label.is_empty() {
+                e.port_label = "Mesh 节点".to_string();
+            }
+        }
+    }
+
     let sqm_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/sqm-npu"));
     for sec in sqm_uci.iter().filter(|s| s.stype == "mac_policy") {
         if !sec.opt_bool("enabled", true) {
@@ -893,6 +1422,10 @@ pub(super) fn collect_clients(
         }
     }
 
+    // 7. Compute live per-client throughput (`rx_bit_s` / `tx_bit_s`) & byte totals (`rx_bytes` / `tx_bytes`)
+    //    without altering `upload_bit_s` / `download_bit_s` (configured 32-slot HW rate limits).
+    populate_client_live_throughput(sysroot, &mut by_mac, monotonic_ms());
+
     (by_mac.into_values().collect(), any_source)
 }
 
@@ -915,6 +1448,9 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
     w.kv_str("connection", &c.connection);
     w.kv_bool("via_mesh", c.via_mesh);
     w.kv_str("mesh_node", &c.mesh_node);
+    w.kv_bool("is_mesh_node", c.is_mesh_node);
+    w.kv_str("mesh_node_model", &c.mesh_node_model);
+    w.kv_str("mesh_node_role", &c.mesh_node_role);
     w.kv_str("ap_mac", &c.ap_mac);
     w.kv_str("parent_mac", &c.parent_mac);
     w.kv_str("port_label", &c.port_label);
@@ -924,6 +1460,10 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
     w.kv_u64("hw_offload_conns", c.hw_offload_conns);
     w.kv_u64("upload_bit_s", c.upload_bit_s);
     w.kv_u64("download_bit_s", c.download_bit_s);
+    w.kv_u64("rx_bit_s", c.rx_bit_s);
+    w.kv_u64("tx_bit_s", c.tx_bit_s);
+    w.kv_u64("rx_bytes", c.rx_bytes);
+    w.kv_u64("tx_bytes", c.tx_bytes);
     match c.hw_slot_index {
         Some(idx) => {
             w.kv_u64("hw_slot_index", idx as u64);
@@ -2965,6 +3505,166 @@ mod tests {
         assert!(scrub_dhcp_lease_hostname(&leases, "02:aa:bb:cc:dd:ee", &stale).unwrap());
         assert_eq!(fs::read_to_string(&leases).unwrap(), expected);
         assert!(!scrub_dhcp_lease_hostname(&leases, "02:aa:bb:cc:dd:ee", &stale).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_fttr_and_mesh_subnodes_are_tagged_preserving_wired_counts() {
+        let dir = temp_dir("fttr_subnode_tag");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1798059986 90:b9:42:a6:d8:8e 192.168.10.20 FTTRSub_G2760 *\n\
+             1798059986 aa:bb:cc:dd:ee:22 192.168.10.21 MeshSub_AP *\n\
+             1798059986 00:11:22:33:44:55 192.168.10.50 Mac *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.10.20    0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n\
+             192.168.10.21    0x1         0x2         aa:bb:cc:dd:ee:22     *        br-lan\n\
+             192.168.10.50    0x1         0x2         00:11:22:33:44:55     *        br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("tmp/zmesh_nodes.json"),
+            r#"{"count":3,"nodes":[
+              {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","role":"agent","enrolled":true,"online":true,"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"192.168.10.60","conn_type":"wifi","band":"5G","signal":-51}]},
+              {"node_id":"eth-mesh","al_mac":"aa:bb:cc:dd:ee:22","model":"G1612-C","proto_id":"easymesh","backhaul_port":"lan2","role":"agent","managed":true,"online":true,"clients":[]},
+              {"node_id":"unmanaged-peer","al_mac":"00:11:22:33:44:55","model":"ForeignAP","proto_id":"easymesh","backhaul_port":"lan1","role":"agent","managed":false,"online":true,"clients":[]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100p_17n6();
+        let hw = Mutex::new(HwRateSlotManager::new());
+        let (clients, _) = collect_clients(Some(&sys), &tx, &hw);
+
+        let fttr = clients.iter().find(|c| c.mac == "90:b9:42:a6:d8:8e").unwrap();
+        assert!(fttr.is_mesh_node);
+        assert_eq!(fttr.mesh_node_model, "ZXEN G2760");
+        assert_eq!(fttr.mesh_node_role, "agent");
+        assert_eq!(fttr.interface, "fttr0");
+        assert_eq!(fttr.port_label, "FTTR 光口");
+        assert_eq!(fttr.access_type, "wired");
+
+        let mesh_eth = clients.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:22").unwrap();
+        assert!(mesh_eth.is_mesh_node);
+        assert_eq!(mesh_eth.mesh_node_model, "G1612-C");
+        assert_eq!(mesh_eth.mesh_node_role, "agent");
+        assert_eq!(mesh_eth.interface, "br-lan");
+        assert_eq!(mesh_eth.port_label, "Mesh 节点");
+        assert_eq!(mesh_eth.access_type, "wired");
+
+        // Unmanaged neighbor must NOT be tagged as managed mesh node
+        let mac = clients.iter().find(|c| c.mac == "00:11:22:33:44:55").unwrap();
+        assert!(!mac.is_mesh_node);
+        assert_eq!(mac.mesh_node_model, "");
+        assert_eq!(mac.mesh_node_role, "");
+        assert_eq!(mac.port_label, "");
+
+        let body = resp_body(&handle_clients_list(Some(&sys), &tx, &hw, &board));
+        assert!(body.contains(r#""wired":3"#), "{body}");
+        assert!(body.contains(r#""wireless":1"#), "{body}");
+        assert!(body.contains(r#""is_mesh_node":true"#), "{body}");
+        assert!(body.contains(r#""mesh_node_model":"ZXEN G2760""#), "{body}");
+        assert!(body.contains(r#""mesh_node_role":"agent""#), "{body}");
+        assert!(body.contains(r#""port_label":"FTTR 光口""#), "{body}");
+        assert!(body.contains(r#""port_label":"Mesh 节点""#), "{body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_client_throughput_computes_rx_tx_bitrate_without_altering_hw_rate_limits() {
+        let dir = temp_dir("client_live_rate");
+        let sys = dir.join("sys");
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+
+        let mac = "00:11:22:33:44:55".to_string();
+        let mut by_mac = BTreeMap::new();
+        by_mac.insert(
+            mac.clone(),
+            new_client_entry(
+                mac.clone(),
+                "192.168.10.50".to_string(),
+                "Mac".to_string(),
+                "br-lan".to_string(),
+                "wired",
+                true,
+                0,
+            ),
+        );
+
+        // Poll 1: conntrack baseline (non-offloaded)
+        fs::write(
+            sys.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51000 dport=443 packets=10 bytes=10000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51000 packets=50 bytes=100000 [ASSURED]\n",
+        )
+        .unwrap();
+        let mut tracker = ClientRateTracker::default();
+        tracker.sample_at(Some(&sys), &mut by_mac, 10_000);
+        assert_eq!(by_mac[&mac].rx_bytes, 100_000);
+        assert_eq!(by_mac[&mac].tx_bytes, 10_000);
+        assert_eq!(by_mac[&mac].rx_bit_s, 0);
+        assert_eq!(by_mac[&mac].tx_bit_s, 0);
+        // Configured HW rate limits remain 0 (unthrottled)
+        assert_eq!(by_mac[&mac].upload_bit_s, 0);
+        assert_eq!(by_mac[&mac].download_bit_s, 0);
+
+        // Poll 2 (+2000ms): +500_000 RX bytes -> 2_000_000 bit/s, +100_000 TX bytes -> 400_000 bit/s
+        fs::write(
+            sys.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51000 dport=443 packets=20 bytes=110000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51000 packets=500 bytes=600000 [ASSURED]\n",
+        )
+        .unwrap();
+        tracker.sample_at(Some(&sys), &mut by_mac, 12_000);
+        assert_eq!(by_mac[&mac].rx_bytes, 600_000);
+        assert_eq!(by_mac[&mac].tx_bytes, 110_000);
+        assert_eq!(by_mac[&mac].rx_bit_s, 2_000_000);
+        assert_eq!(by_mac[&mac].tx_bit_s, 400_000);
+        assert_eq!(by_mac[&mac].upload_bit_s, 0);
+        assert_eq!(by_mac[&mac].download_bit_s, 0);
+
+        // Poll 3 (+100ms, below MIN_CLIENT_RATE_WINDOW_MS): preserves previous computed rate
+        tracker.sample_at(Some(&sys), &mut by_mac, 12_100);
+        assert_eq!(by_mac[&mac].rx_bit_s, 2_000_000);
+        assert_eq!(by_mac[&mac].tx_bit_s, 400_000);
+
+        // Also test nf_flowtable_clients offloaded byte deltas (skips record=ip and HW_OFFLOAD conntrack double-count)
+        let mut ft_tracker = ClientRateTracker::default();
+        fs::write(
+            sys.join("proc/net/nf_flowtable_clients"),
+            "record=mac client_mac=00:11:22:33:44:55 total_upload_bytes=10000 total_download_bytes=200000\n\
+             record=ip client_mac=00:11:22:33:44:55 total_upload_bytes=999999 total_download_bytes=999999\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.10.50 dst=1.1.1.1 sport=51000 dport=443 packets=10 bytes=10000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51000 packets=50 bytes=200000 [HW_OFFLOAD]\n",
+        )
+        .unwrap();
+        ft_tracker.sample_at(Some(&sys), &mut by_mac, 20_000);
+        assert_eq!(by_mac[&mac].rx_bytes, 200_000);
+        assert_eq!(by_mac[&mac].tx_bytes, 10_000);
+
+        fs::write(
+            sys.join("proc/net/nf_flowtable_clients"),
+            "record=mac client_mac=00:11:22:33:44:55 total_upload_bytes=60000 total_download_bytes=1200000\n",
+        )
+        .unwrap();
+        ft_tracker.sample_at(Some(&sys), &mut by_mac, 21_000);
+        assert_eq!(by_mac[&mac].rx_bytes, 1_200_000);
+        assert_eq!(by_mac[&mac].tx_bytes, 60_000);
+        assert_eq!(by_mac[&mac].rx_bit_s, 8_000_000);
+        assert_eq!(by_mac[&mac].tx_bit_s, 400_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

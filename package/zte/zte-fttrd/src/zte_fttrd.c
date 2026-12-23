@@ -19,6 +19,13 @@ static struct fttr_ctx g_ctx;
 static struct ubus_context *g_ubus;
 static struct uloop_fd g_omci_ufd;
 static struct uloop_timeout g_poll_timer;
+static struct uloop_timeout g_prov_timer;
+
+void fttr_arm_prov_timer(void)
+{
+	if (!g_prov_timer.pending)
+		uloop_timeout_set(&g_prov_timer, 250);
+}
 
 static void write_sysfs_str(const char *path, const char *val)
 {
@@ -157,6 +164,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 							o->omci_gem = (uint16_t)i;
 							o->data_gem = (uint16_t)(0x0100U + i);
 							o->alloc_id = (uint16_t)(0x0100U + i);
+							o->omci_anig = 0x8001U;
 							snprintf(o->sn, sizeof(o->sn), "%s", sn);
 							zx201_parse_gpon_sn(o->sn, o->raw_sn);
 							snprintf(o->model, sizeof(o->model), "ZTE-FTTR-ONU");
@@ -201,6 +209,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_string(&b, "laser_guard_error", strerror(-g_ctx.lease_err));
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
+	blobmsg_add_u8(&b, "olt_rx_supported", g_ctx.bosa.olt_rx_supported);
 	blobmsg_add_double(&b, "olt_tx_dbm", g_ctx.bosa.tx_power_dbm);
 	blobmsg_add_double(&b, "olt_bias_ma", g_ctx.bosa.bias_ma);
 	blobmsg_add_double(&b, "olt_temp_c", g_ctx.bosa.temp_c);
@@ -228,24 +237,62 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_string(&b, "sn", o->sn);
 		blobmsg_add_string(&b, "alias", o->alias[0] ? o->alias : o->sn);
 		blobmsg_add_string(&b, "model", o->model);
+		blobmsg_add_string(&b, "vendor_id", o->vendor_id);
+		blobmsg_add_string(&b, "hw_ver", o->hw_ver);
+		blobmsg_add_u32(&b, "omcc_ver", o->omcc_ver);
+		blobmsg_add_string(&b, "fw_ver", o->fw_ver);
+		blobmsg_add_string(&b, "fw_ver_active", o->fw_ver_active);
+		blobmsg_add_string(&b, "fw_ver_standby", o->fw_ver_standby);
 		blobmsg_add_u8(&b, "online", o->online);
 		blobmsg_add_u8(&b, "blocked", o->blocked);
 		blobmsg_add_u8(&b, "whitelisted", o->whitelisted);
 		blobmsg_add_string(&b, "state", onu_state_name(o->state));
 		blobmsg_add_double(&b, "distance_m", o->distance_m);
-		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
+		blobmsg_add_u8(&b, "olt_rx_supported", o->olt_rx_supported);
+		if (o->olt_rx_supported)
+			blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);
+		blobmsg_add_u32(&b, "mib_me_count", o->mib_count);
+		blobmsg_add_u32(&b, "mib_vendor_me_count", o->mib_vendor_count);
+		blobmsg_add_u32(&b, "rate_limit_us_kbps", o->rate_limit_us_kbps);
+		blobmsg_add_u32(&b, "rate_limit_ds_kbps", o->rate_limit_ds_kbps);
+
+		void *aarr = blobmsg_open_array(&b, "alarms");
+		for (uint8_t a = 0U; a < o->alarm_count && a < FTTR_MAX_ALARMS; a++) {
+			char bhex[57];
+			for (size_t k = 0U; k < sizeof(o->alarms[a].bitmap); k++)
+				snprintf(&bhex[k * 2U], 3U, "%02x",
+					 o->alarms[a].bitmap[k]);
+			void *at = blobmsg_open_table(&b, NULL);
+			blobmsg_add_u32(&b, "me_class", o->alarms[a].me_class);
+			blobmsg_add_u32(&b, "me_inst", o->alarms[a].me_inst);
+			blobmsg_add_string(&b, "bitmap_hex", bhex);
+			blobmsg_close_table(&b, at);
+		}
+		blobmsg_close_array(&b, aarr);
+
 		void *uarr = blobmsg_open_array(&b, "unis");
 		for (int p = 0; p < o->uni_count && p < FTTR_MAX_UNIS; p++) {
+			const struct fttr_uni_port *u = &o->unis[p];
 			void *ut = blobmsg_open_table(&b, NULL);
 			blobmsg_add_u32(&b, "port", (uint32_t)(p + 1));
-			blobmsg_add_u8(&b, "link", o->unis[p].link_up);
-			blobmsg_add_u32(&b, "speed_mbps", o->unis[p].speed_mbps);
-			blobmsg_add_u32(&b, "max_speed_mbps", o->unis[p].max_speed_mbps ? o->unis[p].max_speed_mbps : 1000U);
-			blobmsg_add_u32(&b, "vlan_id", o->unis[p].vlan_id);
+			blobmsg_add_u32(&b, "me_inst", u->me_inst);
+			blobmsg_add_u8(&b, "link", u->link_up);
+			blobmsg_add_u8(&b, "admin_locked", u->admin_locked);
+			blobmsg_add_u32(&b, "speed_mbps", u->speed_mbps);
+			blobmsg_add_u32(&b, "max_speed_mbps", u->max_speed_mbps ? u->max_speed_mbps : 1000U);
+			blobmsg_add_string(&b, "duplex", u->duplex);
+			blobmsg_add_string(&b, "speed_mode", u->speed_mode[0] ? u->speed_mode : "auto");
+			blobmsg_add_u32(&b, "vlan_id", u->vlan_id);
+			blobmsg_add_u64(&b, "rx_bytes", u->rx_bytes);
+			blobmsg_add_u64(&b, "tx_bytes", u->tx_bytes);
+			blobmsg_add_u64(&b, "rx_packets", u->rx_packets);
+			blobmsg_add_u64(&b, "tx_packets", u->tx_packets);
+			blobmsg_add_u64(&b, "crc_errors", u->crc_errors);
+			blobmsg_add_u64(&b, "drop_events", u->drop_events);
 			blobmsg_close_table(&b, ut);
 		}
 		blobmsg_close_array(&b, uarr);
@@ -258,14 +305,116 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 }
 
 enum {
+	MIB_DUMP_ONU_ID,
+	__MIB_DUMP_MAX,
+};
+
+static const struct blobmsg_policy mib_dump_policy[__MIB_DUMP_MAX] = {
+	[MIB_DUMP_ONU_ID] = { .name = "onu_id", .type = BLOBMSG_TYPE_INT32 },
+};
+
+static void mib_dump_emit_entry(struct blob_buf *b,
+				const struct fttr_mib_entry *e)
+{
+	char mask_str[8];
+	char data_hex[53];
+
+	snprintf(mask_str, sizeof(mask_str), "0x%04x",
+		 (unsigned int)e->attr_mask);
+	for (size_t k = 0U; k < sizeof(e->data); k++)
+		snprintf(&data_hex[k * 2U], 3U, "%02x", e->data[k]);
+
+	void *et = blobmsg_open_table(b, NULL);
+	blobmsg_add_u32(b, "me_class", e->me_class);
+	blobmsg_add_u32(b, "me_inst", e->me_inst);
+	blobmsg_add_string(b, "attr_mask", mask_str);
+	blobmsg_add_string(b, "data_hex", data_hex);
+	blobmsg_add_u8(b, "vendor", e->me_class >= 65280U);
+	blobmsg_close_table(b, et);
+}
+
+static int ubus_fttr_mib_dump(struct ubus_context *ctx, struct ubus_object *obj,
+			      struct ubus_request_data *req, const char *method,
+			      struct blob_attr *msg)
+{
+	struct blob_attr *tb[__MIB_DUMP_MAX];
+	static struct blob_buf b;
+	int32_t onu_id = 0;
+
+	(void)obj;
+	(void)method;
+	blobmsg_parse(mib_dump_policy, __MIB_DUMP_MAX, tb,
+		      blob_data(msg), blob_len(msg));
+	if (tb[MIB_DUMP_ONU_ID])
+		onu_id = (int32_t)blobmsg_get_u32(tb[MIB_DUMP_ONU_ID]);
+	if (onu_id < 0 || onu_id >= FTTR_MAX_ONUS)
+		return UBUS_STATUS_INVALID_ARGUMENT;
+
+	const struct fttr_onu *o = &g_ctx.onus[onu_id];
+	uint32_t emitted = 0U;
+	bool truncated = o->mib_count > FTTR_MIB_UBUS_MAX;
+
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "onu_id", (uint32_t)onu_id);
+	blobmsg_add_string(&b, "sn", o->present ? o->sn : "");
+	blobmsg_add_string(&b, "model", o->present ? o->model : "");
+	blobmsg_add_u32(&b, "total_entries", o->mib_count);
+	blobmsg_add_u32(&b, "vendor_count", o->mib_vendor_count);
+	blobmsg_add_string(&b, "snapshot_path", o->mib_snapshot_path);
+	blobmsg_add_u8(&b, "truncated", truncated);
+	blobmsg_add_u8(&b, "uploading", o->prov_phase != 0U);
+
+	void *arr = blobmsg_open_array(&b, "entries");
+	if (o->mib_entries && o->mib_count > 0U) {
+		if (!truncated) {
+			for (uint32_t i = 0U; i < o->mib_count; i++) {
+				mib_dump_emit_entry(&b, &o->mib_entries[i]);
+				emitted++;
+			}
+		} else {
+			/* Pass 0: vendor MEs (>= 65280), Pass 1: key standard MEs,
+			 * Pass 2: remaining standard MEs, up to FTTR_MIB_UBUS_MAX.
+			 */
+			for (int pass = 0; pass < 3 && emitted < FTTR_MIB_UBUS_MAX; pass++) {
+				for (uint32_t i = 0U; i < o->mib_count && emitted < FTTR_MIB_UBUS_MAX; i++) {
+					uint16_t mc = o->mib_entries[i].me_class;
+					int bucket = (mc >= 65280U) ? 0 :
+						     omci_mib_is_priority_std(mc) ? 1 : 2;
+					if (bucket != pass)
+						continue;
+					mib_dump_emit_entry(&b, &o->mib_entries[i]);
+					emitted++;
+				}
+			}
+		}
+	}
+	blobmsg_close_array(&b, arr);
+	blobmsg_add_u32(&b, "returned_entries", emitted);
+
+	return ubus_send_reply(ctx, req, b.head);
+}
+
+enum {
 	ACT_ONU_ID,
 	ACT_CMD,
+	ACT_PORT,
+	ACT_ENABLE,
+	ACT_VLAN_ID,
+	ACT_SPEED_MODE,
+	ACT_RATE_US_KBPS,
+	ACT_RATE_DS_KBPS,
 	__ACT_MAX,
 };
 
 static const struct blobmsg_policy act_policy[__ACT_MAX] = {
-	[ACT_ONU_ID] = { .name = "onu_id", .type = BLOBMSG_TYPE_INT32 },
-	[ACT_CMD]    = { .name = "cmd",    .type = BLOBMSG_TYPE_STRING },
+	[ACT_ONU_ID]       = { .name = "onu_id",       .type = BLOBMSG_TYPE_INT32 },
+	[ACT_CMD]          = { .name = "cmd",          .type = BLOBMSG_TYPE_STRING },
+	[ACT_PORT]         = { .name = "port",         .type = BLOBMSG_TYPE_INT32 },
+	[ACT_ENABLE]       = { .name = "enable",       .type = BLOBMSG_TYPE_BOOL },
+	[ACT_VLAN_ID]      = { .name = "vlan_id",      .type = BLOBMSG_TYPE_INT32 },
+	[ACT_SPEED_MODE]   = { .name = "speed_mode",   .type = BLOBMSG_TYPE_STRING },
+	[ACT_RATE_US_KBPS] = { .name = "rate_us_kbps", .type = BLOBMSG_TYPE_INT32 },
+	[ACT_RATE_DS_KBPS] = { .name = "rate_ds_kbps", .type = BLOBMSG_TYPE_INT32 },
 };
 
 static struct uloop_timeout g_relight_timer;
@@ -316,7 +465,7 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)method;
 	blobmsg_parse(act_policy, __ACT_MAX, tb, blob_data(msg), blob_len(msg));
 	const char *cmd = tb[ACT_CMD] ? blobmsg_get_string(tb[ACT_CMD]) : "";
-	int onu_id = tb[ACT_ONU_ID] ? (int)blobmsg_get_u32(tb[ACT_ONU_ID]) : -1;
+	int32_t onu_id = tb[ACT_ONU_ID] ? (int32_t)blobmsg_get_u32(tb[ACT_ONU_ID]) : -1;
 
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
@@ -338,13 +487,69 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		g_ctx.discovery_boost_until_mono = fttr_mono_sec() + FTTR_DISCOVERY_BOOST_SEC;
 		(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
 		uloop_timeout_set(&g_poll_timer, 1000);
-	} else if (strcmp(cmd, "reboot_onu") == 0 && onu_id >= 0) {
+	} else if (strcmp(cmd, "reboot_onu") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
 		rc = zx201_olt_reboot_onu(&g_ctx, (uint8_t)onu_id);
-	} else if (strcmp(cmd, "isolate_onu") == 0 && onu_id >= 0) {
+	} else if (strcmp(cmd, "isolate_onu") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
 		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, true);
-	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0) {
+	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
 		g_ctx.rogue_alarm = false;
 		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false);
+	} else if (strcmp(cmd, "omci_reboot") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		rc = omci_olt_reboot_onu(&g_ctx, &g_ctx.onus[onu_id]);
+	} else if (strcmp(cmd, "mib_reset") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		struct fttr_onu *o = &g_ctx.onus[onu_id];
+		if (!o->present || !o->online) {
+			rc = -ENOLINK;
+		} else if (g_ctx.omci_sock < 0) {
+			rc = -EBADF;
+		} else {
+			o->state = ONU_STATE_O5_OPERATION;
+			o->prov_tries = 0U;
+			rc = omci_olt_provision_onu(&g_ctx, o);
+		}
+	} else if (strcmp(cmd, "mib_upload_ro") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		rc = omci_olt_mib_upload_ro(&g_ctx, &g_ctx.onus[onu_id]);
+	} else if (strcmp(cmd, "uni_admin") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		if (!tb[ACT_PORT] || !tb[ACT_ENABLE]) {
+			rc = -EINVAL;
+		} else {
+			int32_t port = (int32_t)blobmsg_get_u32(tb[ACT_PORT]);
+			bool enable = blobmsg_get_bool(tb[ACT_ENABLE]);
+			rc = (port >= 1 && port <= FTTR_MAX_UNIS) ?
+			     omci_olt_set_uni_admin(&g_ctx, &g_ctx.onus[onu_id],
+						    (uint8_t)port, enable) :
+			     -EINVAL;
+		}
+	} else if (strcmp(cmd, "uni_config") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		if (!tb[ACT_PORT]) {
+			rc = -EINVAL;
+		} else {
+			int32_t port = (int32_t)blobmsg_get_u32(tb[ACT_PORT]);
+			const char *spd = tb[ACT_SPEED_MODE] ?
+					  blobmsg_get_string(tb[ACT_SPEED_MODE]) : NULL;
+			int vlan = tb[ACT_VLAN_ID] ?
+				   (int)(int32_t)blobmsg_get_u32(tb[ACT_VLAN_ID]) : -1;
+			if (tb[ACT_VLAN_ID] && vlan < 0)
+				rc = -EINVAL;
+			else if (port >= 1 && port <= FTTR_MAX_UNIS)
+				rc = omci_olt_config_uni(&g_ctx, &g_ctx.onus[onu_id],
+							 (uint8_t)port, spd, vlan);
+			else
+				rc = -EINVAL;
+		}
+	} else if (strcmp(cmd, "onu_rate_limit") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		int32_t us = tb[ACT_RATE_US_KBPS] ?
+			     (int32_t)blobmsg_get_u32(tb[ACT_RATE_US_KBPS]) : -1;
+		int32_t ds = tb[ACT_RATE_DS_KBPS] ?
+			     (int32_t)blobmsg_get_u32(tb[ACT_RATE_DS_KBPS]) : -1;
+		if ((tb[ACT_RATE_US_KBPS] && us < 0) ||
+		    (tb[ACT_RATE_DS_KBPS] && ds < 0))
+			rc = -EINVAL;
+		else
+			rc = omci_olt_set_rate_limit(&g_ctx, &g_ctx.onus[onu_id],
+						     us, ds);
+	} else if (strcmp(cmd, "refresh_alarms") == 0 && onu_id >= 0 && onu_id < FTTR_MAX_ONUS) {
+		rc = omci_olt_refresh_alarms(&g_ctx, &g_ctx.onus[onu_id]);
 	} else {
 		rc = -EINVAL;
 	}
@@ -389,6 +594,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 
 static const struct ubus_method fttr_methods[] = {
 	UBUS_METHOD_NOARG("status", ubus_fttr_status),
+	UBUS_METHOD("mib_dump", ubus_fttr_mib_dump, mib_dump_policy),
 	UBUS_METHOD("action", ubus_fttr_action, act_policy),
 	UBUS_METHOD_NOARG("reload", ubus_fttr_reload),
 };
@@ -474,8 +680,8 @@ int main(int argc, char **argv)
 		memset(&tmp, 0, sizeof(tmp));
 		tmp.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
 		if (tmp.periph_fd < 0) {
-			fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n",
-				strerror(errno));
+			fttr_log_err("open /dev/peripheral failed: %s\n",
+				     strerror(errno));
 			return 1;
 		}
 		uint32_t addr = (uint32_t)strtoul(argv[2], NULL, 0);
@@ -507,8 +713,8 @@ int main(int argc, char **argv)
 
 	int omci_rc = omci_olt_open(&g_ctx);
 	if (omci_rc < 0)
-		fprintf(stderr, "zte-fttrd: omci_olt_open(mini-olt) failed (%d); OMCI disabled\n",
-			omci_rc);
+		fttr_log_err("omci_olt_open(mini-olt) failed (%d); OMCI disabled\n",
+			     omci_rc);
 	int olt_rc = zx201_olt_hw_init(&g_ctx);
 	int bosa_rc = ux3326_init(&g_ctx);
 	if (olt_rc == 0 && bosa_rc == 0 && g_ctx.cfg.enabled && g_ctx.bosa.calibrated) {
@@ -543,6 +749,7 @@ int main(int argc, char **argv)
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);
+	omci_olt_cleanup(&g_ctx);
 	ux3326_close(&g_ctx);
 	if (g_ctx.periph_fd >= 0)
 		close(g_ctx.periph_fd);

@@ -119,15 +119,14 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 	(void)zx201_reg_read(ctx, reg, &before);
 	rc = zx201_reg_write(ctx, reg, val);
 	if (rc < 0) {
-		fprintf(stderr, "zte-fttrd: write FAILED reg=0x%06x (%s) val=0x%08x rc=%d\n",
-			reg, name, val, rc);
+		fttr_log_err("write FAILED reg=0x%06x (%s) val=0x%08x rc=%d\n",
+			     reg, name, val, rc);
 		return rc;
 	}
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_now) < 0 ||
 	    !zx201_chip_id_ok(ctx, expected_id, id_now)) {
-		fprintf(stderr,
-			"zte-fttrd: SPI WEDGE CAUSED BY reg=0x%06x (%s) before=0x%08x wrote=0x%08x chip_id=0x%08x->0x%08x\n",
-			reg, name, before, val, expected_id, id_now);
+		fttr_log_err("SPI WEDGE CAUSED BY reg=0x%06x (%s) before=0x%08x wrote=0x%08x chip_id=0x%08x->0x%08x\n",
+			     reg, name, before, val, expected_id, id_now);
 		return -EIO;
 	}
 	return 0;
@@ -352,8 +351,8 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 
 	ctx->urx_2x = !(rate & (1U << 25));
 	if (!ctx->urx_2x) {
-		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",
-			rate);
+		fttr_log_info("upstream RX 1.244G native (serdes=0x%08x)\n",
+			      rate);
 		if (zx201_write_checked(ctx, ZX201_REG_URX_WIN_CFG, 0x2f29ffffU, id, "wincfg") < 0 ||
 		    zx201_write_checked(ctx, ZX201_REG_URX_PONRST, 0x90228300U, id, "ponrst") < 0)
 			return -EIO;
@@ -370,8 +369,8 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 					id, oversampled[i].name) < 0)
 			return -EIO;
 	}
-	fprintf(stderr, "zte-fttrd: upstream RX 1.244G, 2x oversampled (serdes=0x%08x xgpon_sel=0x%08x)\n",
-		rate, sel);
+	fttr_log_info("upstream RX 1.244G, 2x oversampled (serdes=0x%08x xgpon_sel=0x%08x)\n",
+		      rate, sel);
 	return 0;
 }
 
@@ -387,13 +386,13 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	}
 	ctx->periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
 	if (ctx->periph_fd < 0) {
-		fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n",
-			strerror(errno));
+		fttr_log_err("open /dev/peripheral failed: %s\n",
+			     strerror(errno));
 		return -errno;
 	}
 
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id) < 0) {
-		fprintf(stderr, "zte-fttrd: chip_id read failed\n");
+		fttr_log_err("chip_id read failed\n");
 		close(ctx->periph_fd);
 		ctx->periph_fd = -1;
 		return -EIO;
@@ -402,32 +401,32 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	 * read-path verification instead of rejecting valid hardware outright. */
 	if (id == 0U || id == 0xffffffffU) {
 		if (!zx201_verify_read_path(ctx, id)) {
-			fprintf(stderr, "zte-fttrd: invalid chip_id=0x%08x (read path not verified)\n", id);
+			fttr_log_err("invalid chip_id=0x%08x (read path not verified)\n", id);
 			close(ctx->periph_fd);
 			ctx->periph_fd = -1;
 			return -EIO;
 		}
-		fprintf(stderr, "zte-fttrd: chip_id=0x%08x non-standard but read-path verified, proceeding (G7615V2 non-A batch)\n", id);
+		fttr_log_info("chip_id=0x%08x non-standard but read-path verified, proceeding (G7615V2 non-A batch)\n", id);
 	}
 	if (zx201_reg_read(ctx, ZX201_REG_INNER_LINK, &link) < 0 || !(link & 1U)) {
-		fprintf(stderr, "zte-fttrd: inner_link=0x%08x not ready (chip_id=0x%08x)\n",
-			link, id);
+		fttr_log_err("inner_link=0x%08x not ready (chip_id=0x%08x)\n",
+			     link, id);
 		close(ctx->periph_fd);
 		ctx->periph_fd = -1;
 		return -ENOLINK;
 	}
 	(void)zx201_reg_read(ctx, ZX201_REG_PON_SERDES_PLL, &pon_pll);
 	(void)zx201_reg_read(ctx, ZX201_REG_URX_INIT_DONE, &urx_init);
-	fprintf(stderr, "zte-fttrd: zx201 chip_id=0x%08x inner_link=0x%x pon_pll=0x%x urx_init=0x%x\n",
-		id, link, pon_pll, urx_init);
+	fttr_log_info("zx201 chip_id=0x%08x inner_link=0x%x pon_pll=0x%x urx_init=0x%x\n",
+		      id, link, pon_pll, urx_init);
 
 	/* Always start with downstream 1490nm laser safely disabled (RMW BIT0 only) */
 	if (zx201_olt_set_laser(ctx, false) < 0)
 		goto fail_wedge;
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_after) < 0 ||
 	    !zx201_chip_id_ok(ctx, id, id_after)) {
-		fprintf(stderr, "zte-fttrd: SPI WEDGE CAUSED BY set_laser(0x004400) chip_id=0x%08x->0x%08x\n",
-			id, id_after);
+		fttr_log_err("SPI WEDGE CAUSED BY set_laser(0x004400) chip_id=0x%08x->0x%08x\n",
+			     id, id_after);
 		goto fail_wedge;
 	}
 
@@ -506,14 +505,14 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	if (zx201_reg_read(ctx, ZX201_REG_CHIP_ID, &id_after) < 0 ||
 	    zx201_reg_read(ctx, ZX201_REG_INNER_LINK, &link_after) < 0 ||
 	    !zx201_chip_id_ok(ctx, id, id_after) || !(link_after & 1U)) {
-		fprintf(stderr, "zte-fttrd: SPI health check FAILED after init (id=0x%08x->0x%08x link=0x%x->0x%x)\n",
-			id, id_after, link, link_after);
+		fttr_log_err("SPI health check FAILED after init (id=0x%08x->0x%08x link=0x%x->0x%x)\n",
+			     id, id_after, link, link_after);
 		goto fail_wedge;
 	}
 
 	ctx->hw_ready = true;
-	fprintf(stderr, "zte-fttrd: zx201 OLT init OK (chip_id=0x%08x link=0x%x)\n",
-		id_after, link_after);
+	fttr_log_info("zx201 OLT init OK (chip_id=0x%08x link=0x%x)\n",
+		      id_after, link_after);
 	return 0;
 
 fail_wedge:
@@ -538,8 +537,8 @@ static bool zx201_lease_unsupported(struct fttr_ctx *ctx, int rc)
 	if (rc != -ENOTTY)
 		return false;
 	ctx->lease_state = FTTR_LEASE_UNSUPPORTED;
-	fprintf(stderr, "zte-fttrd: kernel has no laser lease (zx279201 driver without failsafe); "
-		"the laser is only switched off when this process exits\n");
+	fttr_log_err("kernel has no laser lease (zx279201 driver without failsafe); "
+		     "the laser is only switched off when this process exits\n");
 	return true;
 }
 
@@ -548,7 +547,7 @@ static void zx201_lease_result(struct fttr_ctx *ctx, int rc)
 	ctx->lease_fed_ms = fttr_mono_ms();
 	if (rc == 0) {
 		if (ctx->lease_state == FTTR_LEASE_ERROR)
-			fprintf(stderr, "zte-fttrd: laser lease armed again\n");
+			fttr_log_info("laser lease armed again\n");
 		ctx->lease_state = FTTR_LEASE_ARMED;
 		ctx->lease_err = 0;
 		return;
@@ -559,12 +558,12 @@ static void zx201_lease_result(struct fttr_ctx *ctx, int rc)
 		if (!ctx->lease_lost) {
 			ctx->lease_lost = true;
 			ctx->lease_forced++;
-			fprintf(stderr, "zte-fttrd: the kernel switched the 1490nm laser off (lease not renewed in time)\n");
+			fttr_log_err("the kernel switched the 1490nm laser off (lease not renewed in time)\n");
 		}
 		return;
 	}
 	if (ctx->lease_state != FTTR_LEASE_ERROR || ctx->lease_err != rc)
-		fprintf(stderr, "zte-fttrd: laser lease refused: %s\n", strerror(-rc));
+		fttr_log_err("laser lease refused: %s\n", strerror(-rc));
 	ctx->lease_state = FTTR_LEASE_ERROR;
 	ctx->lease_err = rc;
 }
@@ -738,9 +737,9 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 		} else {
 			g_lease_expire_ctx = ctx;
 			ctx->laser_on = true;
-			fprintf(stderr, "zte-fttrd: laser-on rollback off failed "
-				"(fttr_ctrl=%d dtx=%d); leaving kernel lease to expire\n",
-				rb_ctrl_rc, rb_reg_rc);
+			fttr_log_err("laser-on rollback off failed "
+				     "(fttr_ctrl=%d dtx=%d); leaving kernel lease to expire\n",
+				     rb_ctrl_rc, rb_reg_rc);
 		}
 		zx201_led_update(ctx);
 		return rc;
@@ -760,11 +759,11 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 				      (off_reg_rc < 0 ? off_reg_rc : -EIO);
 			ctx->laser_on = true;
 			g_lease_expire_ctx = ctx;
-			fprintf(stderr, "zte-fttrd: laser off failed "
-				"(fttr_ctrl=%d dtx=%d read_ok=%d confirmed=%d); "
-				"leaving kernel lease to expire\n",
-				off_ctrl_rc, off_reg_rc,
-				dtx_read_ok ? 1 : 0, dtx_off_confirmed ? 1 : 0);
+			fttr_log_err("laser off failed "
+				     "(fttr_ctrl=%d dtx=%d read_ok=%d confirmed=%d); "
+				     "leaving kernel lease to expire\n",
+				     off_ctrl_rc, off_reg_rc,
+				     dtx_read_ok ? 1 : 0, dtx_off_confirmed ? 1 : 0);
 			zx201_led_update(ctx);
 			return fail_rc;
 		}
@@ -817,12 +816,14 @@ static struct fttr_onu *alloc_or_find_onu(struct fttr_ctx *ctx, const char *sn,
 		return NULL;
 
 	struct fttr_onu *o = &ctx->onus[free_slot];
+	omci_olt_free_onu(o);
 	memset(o, 0, sizeof(*o));
 	o->present = true;
 	o->onu_id = (uint8_t)free_slot;
 	o->omci_gem = (uint16_t)free_slot;
 	o->data_gem = (uint16_t)(0x0100U + free_slot);
 	o->alloc_id = (uint16_t)(0x0100U + free_slot);
+	o->omci_anig = 0x8001U;
 	memcpy(o->raw_sn, raw_sn, 8);
 	snprintf(o->sn, sizeof(o->sn), "%s", sn);
 	snprintf(o->alias, sizeof(o->alias), "FTTR-ONU-%d", free_slot + 1);
@@ -1007,7 +1008,7 @@ release:
 	/* Release BWmap bus back to hardware DTX (tdmdba_bwm_opt_done: 0x030aca=0) */
 	(void)zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, 0x00000000U);
 	if (rc < 0)
-		fprintf(stderr, "zte-fttrd: BWmap commit failed (%d)\n", rc);
+		fttr_log_err("BWmap commit failed (%d)\n", rc);
 	return rc;
 }
 
@@ -1032,7 +1033,7 @@ static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id)
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CYCMAPB_G, 0U, id, "dba_cycmapb_g") < 0)
 		return -EIO;
 	if (!zx201_dba_wait(ctx, ZX201_REG_DBA_CBAC, 1U << 16, 1U << 16))
-		fprintf(stderr, "zte-fttrd: BWmap engine not ready, enabling anyway\n");
+		fttr_log_err("BWmap engine not ready, enabling anyway\n");
 	if (zx201_write_checked(ctx, ZX201_REG_DBA_CBAC, 0x00010001U, id, "dba_cbac_on") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0U, id, "dba_force_off") < 0)
 		return -EIO;
@@ -1065,18 +1066,33 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 	 * ONU sends one burst holding two adjacent allocations: OMCI + PLOAM
 	 * (alloc_id = onu_id) and data (alloc_id = 0x100 + onu_id). As separate
 	 * bursts the second one would need its own preamble gap.
+	 * When an ONU has rate_limit_us_kbps > 0, cap its data grant ceiling
+	 * (1 byte per 125us frame = 64 kbps); 0 restores the full default grant.
 	 */
 	const uint16_t omci_len = 256;
 	const uint16_t share = (uint16_t)((19300U - 64U) / (uint32_t)n_on);
-	ctx->us_data_grant_bytes = (share > (uint16_t)(omci_len + FTTR_BURST_GAP)) ?
-				   (uint16_t)(share - omci_len - FTTR_BURST_GAP) : 0U;
+	const uint16_t max_data_bytes = (share > (uint16_t)(omci_len + FTTR_BURST_GAP)) ?
+					(uint16_t)(share - omci_len - FTTR_BURST_GAP) : 8U;
+	uint32_t total_data_bytes = 0U;
 	int idx = 0;
 
 	for (int k = 0; k < n_on; k++) {
 		struct fttr_onu *o = &ctx->onus[online_slots[k]];
+		uint16_t data_bytes = max_data_bytes;
+
+		if (o->rate_limit_us_kbps > 0U) {
+			uint32_t cap = (o->rate_limit_us_kbps + 63U) / 64U;
+
+			if (cap < 8U)
+				cap = 8U;
+			if (cap < (uint32_t)data_bytes)
+				data_bytes = (uint16_t)cap;
+		}
+		total_data_bytes += data_bytes;
+
 		uint16_t s1 = (uint16_t)(64U + (uint32_t)k * share);
 		uint16_t s2 = (uint16_t)(s1 + omci_len);
-		uint16_t e2 = (uint16_t)(s1 + share - FTTR_BURST_GAP - 1U);
+		uint16_t e2 = (uint16_t)(s2 + data_bytes - 1U);
 		uint32_t f2 = ZX201_BWM_LAST_OF_BURST;
 
 		if (k == n_on - 1)
@@ -1086,7 +1102,15 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 					    ZX201_BWM_PLOAM_EN);
 		map[idx++] = zx201_make_bwm(o->alloc_id, s2, e2, f2);
 	}
+	ctx->us_data_grant_bytes = (uint16_t)(total_data_bytes / (uint32_t)n_on);
 	(void)zx201_dba_commit_bwmap(ctx, map, idx, 0);
+}
+
+void zx201_olt_refresh_dba(struct fttr_ctx *ctx)
+{
+	if (!ctx || !ctx->hw_ready || !ctx->laser_on)
+		return;
+	zx201_dba_rebuild_steady_map(ctx);
 }
 
 /* alt: listen with the second reset lead; ONUs in O5 may lose a few frames */
@@ -1244,8 +1268,8 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->eqd_adj = adj;
 	zx201_send_burst_length(ctx, o->onu_id, t3);
 	zx201_send_ranging_time(ctx, o);
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s receiver tuned, errors %u -> %u (preamble %u, EqD +%u)\n",
-		o->onu_id, o->sn, before, best, t3, adj);
+	fttr_log_info("onu=%u SN=%s receiver tuned, errors %u -> %u (preamble %u, EqD +%u)\n",
+		      o->onu_id, o->sn, before, best, t3, adj);
 	return best <= FTTR_TUNE_MAX_ERRORS;
 }
 
@@ -1275,8 +1299,8 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 	if (wait > FTTR_RELOCK_MAX_SEC)
 		wait = FTTR_RELOCK_MAX_SEC;
 	ctx->relock_wait = wait;
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u, next backoff %llds)\n",
-		o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS, (long long)wait);
+	fttr_log_err("onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u, next backoff %llds)\n",
+		     o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS, (long long)wait);
 	zx201_onu_offline(ctx, o);
 	(void)zx201_olt_set_laser(ctx, false);
 	ctx->relight_pending = true;
@@ -1305,7 +1329,7 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
 	(void)zx201_olt_set_laser(ctx, false);
 	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
 		return;
-	fprintf(stderr, "zte-fttrd: switching the 1490nm laser on again\n");
+	fttr_log_info("switching the 1490nm laser on again\n");
 	ctx->relight_pending = true;
 	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
 }
@@ -1392,8 +1416,8 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	 */
 	if (online == 1U && single && ctx->tune_mono > 0 &&
 	    (mono_now - ctx->tune_mono) <= FTTR_RELOCK_CLEAN_SEC) {
-		fprintf(stderr, "zte-fttrd: onu=%u SN=%s BIP errors recurred (%u) after retune, relocking\n",
-			single->onu_id, single->sn, delta);
+		fttr_log_err("onu=%u SN=%s BIP errors recurred (%u) after retune, relocking\n",
+			     single->onu_id, single->sn, delta);
 		if (zx201_relock(ctx, single, mono_now, true)) {
 			ctx->bip_watch_valid = false;
 			ctx->us_bad_ticks = 0;
@@ -1538,8 +1562,8 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_ploamd_repeat(ctx, 0xffU, 0x03U, assign_pl, 3);
 			/* Enable default Alloc-ID (= onu_id) in GURX T-CONT table */
 			(void)zx201_set_tcont_entry(ctx, o->onu_id, o->onu_id, true);
-			fprintf(stderr, "zte-fttrd: O3->O4 discovered SN=%s -> Assign_ONU-ID=%u\n",
-				o->sn, o->onu_id);
+			fttr_log_info("O3->O4 discovered SN=%s -> Assign_ONU-ID=%u\n",
+				      o->sn, o->onu_id);
 		} else if (msg_id == 0x01U && is_rg && onu_id < FTTR_MAX_ONUS) {
 			/* O4->O5: Ranging response received -> compute EqD & activate ONU */
 			struct fttr_onu *o = &ctx->onus[onu_id];
@@ -1606,9 +1630,9 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			(void)omci_olt_provision_onu(ctx, o);
 			zx201_boost_discovery(ctx, mono_now);
 			*mask_changed = true;
-			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
-				o->onu_id, o->sn, eqd, o->distance_m,
-				o->omci_gem, o->data_gem);
+			fttr_log_info("O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
+				      o->onu_id, o->sn, eqd, o->distance_m,
+				      o->omci_gem, o->data_gem);
 		} else if (onu_id < FTTR_MAX_ONUS && ctx->onus[onu_id].present) {
 			/* Keepalive PLOAMu from active ONU (e.g. Acknowledge 0x09, REI 0x08) */
 			ctx->onus[onu_id].last_seen_mono = mono_now;
@@ -1630,6 +1654,11 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->online = false;
 	o->state = ONU_STATE_OFFLINE;
 	o->online_since_mono = 0;
+	o->prov_phase = 0;
+	o->ctrl_head = 0;
+	o->ctrl_count = 0;
+	o->ctrl_inflight = false;
+	o->alarm_fetching = false;
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)zx201_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)zx201_set_gem_dest(ctx, o->data_gem, 0U);
@@ -1718,8 +1747,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			continue;
 		/* One ONU lost during ranging must not stop discovery of the others */
 		if (mono_now - o->assign_mono > FTTR_ONU_RANGING_SEC) {
-			fprintf(stderr, "zte-fttrd: ranging timeout onu=%u SN=%s\n",
-				o->onu_id, o->sn);
+			fttr_log_err("ranging timeout onu=%u SN=%s\n",
+				     o->onu_id, o->sn);
 			zx201_onu_offline(ctx, o);
 			mask_changed = true;
 			continue;
@@ -1800,25 +1829,30 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			continue;
 		if (o->last_seen_mono > 0 &&
 		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
-			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
-				o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
+			fttr_log_err("onu=%u SN=%s silent for %llds, offline\n",
+				     o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
 			zx201_onu_offline(ctx, o);
 			mask_changed = true;
 			continue;
 		}
 		active = true;
-		(void)zx201_reg_write(ctx, ZX201_REG_RSSI_TRIG,
-				      0xc100002bU | ((uint32_t)o->onu_id << 8));
-		usleep(1000);
-		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
+		{
+			double rssi_dbm = 0.0;
+			if (ux3326_sample_burst_rssi_dbm(ctx, &rssi_dbm)) {
+				o->olt_rx_supported = true;
+				o->olt_rx_dbm = rssi_dbm;
+			} else {
+				o->olt_rx_supported = false;
+			}
+		}
 		/* Each attempt starts with a MIB Reset, so back off and give up */
 		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
 		    o->prov_tries < FTTR_OMCI_MAX_TRIES &&
 		    mono_now - o->provision_mono >=
 		    (FTTR_OMCI_RETRY_SEC << (o->prov_tries ? o->prov_tries - 1U : 0U))) {
 			(void)omci_olt_provision_onu(ctx, o);
-			fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI provisioning retry, attempt %u\n",
-				o->onu_id, o->sn, o->prov_tries);
+			fttr_log_err("onu=%u SN=%s OMCI provisioning retry, attempt %u\n",
+				     o->onu_id, o->sn, o->prov_tries);
 		}
 		(void)omci_olt_poll_onu_telemetry(ctx, o);
 	}

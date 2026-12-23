@@ -90,6 +90,13 @@ function isWifiClient(c) {
     || c.access === 'MLO' || Boolean(c.mld_sta || c.wifi_standard || c.band) || c.signal_dbm != null;
 }
 const isMloClient = (c) => Boolean(c?.mld_sta || c?.access === 'MLO' || /mlo/i.test(String(c?.wifi_standard || '')));
+const isFttrSubNode = (c) => Boolean(c?.is_mesh_node) && (String(c?.interface || '').toLowerCase() === 'fttr0' || /fttr/i.test(String(c?.port_label || '')));
+const fmtMbpsVal = (n) => (n > 0 && n < 1 ? '<1' : String(Math.round(n)));
+const parsePosMbps = (v) => {
+  if (v === null || v === undefined || v === '') return NaN;
+  const n = +v;
+  return Number.isFinite(n) && n > 0 ? n : NaN;
+};
 const fmtEndpoint = (ip, port) => { const a = String(ip || '').trim(), p = String(port ?? '').trim(); return !a ? '--' : !p ? a : a.includes(':') ? `[${a}]:${p}` : `${a}:${p}`; };
 const bandLabel = (b, i) => { const s = String(b?.band ?? '').toLowerCase(), ch = +(b?.channel || 0); return s === '0' || s.includes('2') ? '2.4G' : s === '1' || s.includes('5') ? '5G' : ch > 0 && ch <= 14 ? '2.4G' : ch >= 36 ? '5G' : i === 0 ? '2.4G' : '5G'; };
 
@@ -374,11 +381,19 @@ function openAppModal(ctx, a) {
 function openClientModal(ctx, c) {
   const n = c.hostname && c.hostname !== '*' ? c.hostname : c.mac || '在线终端';
   const w = isWifiClient(c), m = isMloClient(c), lim = +(c.download_bit_s || 0) > 0 || +(c.upload_bit_s || 0) > 0;
-  const link = c.rx_rate_mbps != null || c.tx_rate_mbps != null ? `↓${c.rx_rate_mbps ?? '--'} / ↑${c.tx_rate_mbps ?? '--'} Mbps` : (c.rx_bit_s || c.tx_bit_s ? `${fmtBitRate(c.rx_bit_s)} / ${fmtBitRate(c.tx_bit_s)}` : '--');
+  const rx = parsePosMbps(c.rx_rate_mbps), tx = parsePosMbps(c.tx_rate_mbps);
+  const link = !Number.isNaN(rx) && !Number.isNaN(tx)
+    ? `↓${fmtMbpsVal(rx)} / ↑${fmtMbpsVal(tx)} Mbps`
+    : !Number.isNaN(tx) ? `↑${fmtMbpsVal(tx)} Mbps`
+    : !Number.isNaN(rx) ? `↓${fmtMbpsVal(rx)} Mbps`
+    : (c.rx_bit_s || c.tx_bit_s ? `${fmtBitRate(c.rx_bit_s)} / ${fmtBitRate(c.tx_bit_s)}` : '--');
+  const accessText = c.is_mesh_node
+    ? (isFttrSubNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点')
+    : c.wifi_standard || (m ? 'Wi-Fi 7 MLO' : w ? (c.band ? `${c.via_mesh ? 'Mesh' : 'Wi-Fi'} ${c.band}` : c.via_mesh ? 'Mesh Wi-Fi' : '无线 Wi-Fi') : (c.via_mesh || String(c.connection || '').toLowerCase() === 'mesh_eth' ? 'Mesh 有线' : '有线网口'));
   ctx.store.openModal(`设备 · ${n}`, el('div', 'stack',
     modalHero(renderDeviceIconSvg(n, w ? 'wifi' : 'wired', m), n, `${c.ip || '--'} · ${c.mac || '--'}`, renderBadge(c.blocked ? 'danger' : 'ok', c.blocked ? '已断网' : '在线')),
     kvDl([
-      ['接入', c.wifi_standard || (m ? 'Wi-Fi 7 MLO' : w ? (c.band ? `${c.via_mesh ? 'Mesh' : 'Wi-Fi'} ${c.band}` : c.via_mesh ? 'Mesh Wi-Fi' : '无线 Wi-Fi') : (c.via_mesh || String(c.connection || '').toLowerCase() === 'mesh_eth' ? 'Mesh 有线' : '有线网口'))],
+      ['接入', accessText],
       ['信号', c.signal_dbm != null ? `${c.signal_dbm} dBm${c.snr != null ? ` (SNR ${c.snr})` : ''}` : w ? '已关联' : '有线直连', 1],
       ['速率', link, 1], ['连接 / 硬解', `${c.active_conns ?? 0} · 硬解 ${c.hw_offload_conns ?? 0}`, 1],
       ['限速', lim ? `↓${fmtBitRate(c.download_bit_s)} / ↑${fmtBitRate(c.upload_bit_s)}` : '未限速', 1],
@@ -720,7 +735,7 @@ function createClientsCtrl(ctx) {
       return;
     }
     const list = [...on].sort((a, b) => (+(b.active_conns || 0) - +(a.active_conns || 0)) || (+(b.rx_bit_s || 0) - +(a.rx_bit_s || 0))).slice(0, 8);
-    const nk = `${on.length}|` + list.map((c) => [c.mac, c.ip, c.hostname, c.access_type || c.kind, c.signal_dbm, c.rx_rate_mbps, c.tx_rate_mbps, c.active_conns, c.hw_offload_conns, c.download_bit_s, c.blocked].join()).join(';');
+    const nk = `${on.length}|` + list.map((c) => [c.mac, c.ip, c.hostname, c.access_type || c.kind, c.is_mesh_node, c.interface, c.port_label, c.signal_dbm, c.rx_rate_mbps, c.tx_rate_mbps, c.active_conns, c.hw_offload_conns, c.download_bit_s, c.blocked].join()).join(';');
     if (nk === key) return;
     key = nk; clearEl(host);
     if (!list.length) { host.appendChild(el('div', 'empty-box', '暂无在线终端')); return; }
@@ -740,6 +755,9 @@ function createClientsCtrl(ctx) {
       {
         key: 'access_type', label: '接入',
         render: (c) => {
+          if (c.is_mesh_node) {
+            return renderBadge(isFttrSubNode(c) ? 'info' : 'ok', isFttrSubNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点');
+          }
           const s = String(c.wifi_standard || '');
           const w = isWifiClient(c);
           return isMloClient(c) || s.includes('Wi-Fi 7') ? renderBadge('info', s || 'Wi-Fi 7 MLO')
@@ -750,11 +768,15 @@ function createClientsCtrl(ctx) {
       },
       {
         key: 'signal_dbm', label: '信号 / 速率',
-        render: (c) => c.signal_dbm != null ? renderSignalBars(c.signal_dbm) : c.rx_rate_mbps != null || c.tx_rate_mbps != null
-          ? el('span', 'mono hint', c.rx_rate_mbps != null && c.tx_rate_mbps != null
-            ? `${Math.round(+c.rx_rate_mbps)}/${Math.round(+c.tx_rate_mbps)}M`
-            : c.tx_rate_mbps != null ? `↑${Math.round(+c.tx_rate_mbps)}M` : `↓${Math.round(+c.rx_rate_mbps)}M`)
-          : el('span', 'hint', isWifiClient(c) ? '已关联' : '有线直连'),
+        render: (c) => {
+          if (c.signal_dbm != null) return renderSignalBars(c.signal_dbm);
+          const rx = parsePosMbps(c.rx_rate_mbps);
+          const tx = parsePosMbps(c.tx_rate_mbps);
+          if (!Number.isNaN(rx) && !Number.isNaN(tx)) return el('span', 'mono hint', `${fmtMbpsVal(rx)}/${fmtMbpsVal(tx)}M`);
+          if (!Number.isNaN(tx)) return el('span', 'mono hint', `↑${fmtMbpsVal(tx)}M`);
+          if (!Number.isNaN(rx)) return el('span', 'mono hint', `↓${fmtMbpsVal(rx)}M`);
+          return el('span', 'hint', isWifiClient(c) ? '已关联' : '有线直连');
+        },
       },
       { key: 'conns', label: '连接', render: (c) => h('div', { class: 'row', style: 'gap:6px' }, el('span', 'mono', `${c.active_conns ?? 0}`), +(c.hw_offload_conns || 0) > 0 ? renderBadge('ok', `硬解 ${c.hw_offload_conns}`) : null) },
       { key: 'actions', label: '操作', align: 'right', render: (c) => btn('btn btn-sm btn-ghost', '详情', () => openClientModal(ctx, c)) },

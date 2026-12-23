@@ -11,7 +11,7 @@ import { renderPortalTab, renderPppoeServerTab } from '../security/gateway.js';
 
 const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools']);
 const S = '/api/services/';
-const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
+const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, np: `${S}netports`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里', '223.5.5.5'], ['腾讯', '119.29.29.29'], ['114DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
 const DDNS_BUILT_IN = new Set(['duckdns.org', 'dynv6.com', '3322.org', 'oray.com']);
 const DDNS_SVCS = [
@@ -368,11 +368,35 @@ async function renderDns(c, rel) {
   );
 }
 
+const isVirtPort = (p) => {
+  if (typeof p?.is_virtual === 'boolean') return p.is_virtual;
+  const n = lo(p?.name);
+  return n === 'lo' || /^(br-|ip6?tnl|gre|gretap|erspan|sit|tun|tap|wg|veth|docker|ifb|teql|dummy|ip_vti|ip6_vti|xfrm|miireg|bond|pppoe-|ppp\d|zte-mld)/.test(n);
+};
+const fmtPortSpeed = (p) => {
+  const raw = tr(p?.speed);
+  const n = raw !== '' && !Number.isNaN(Number(raw)) ? Number(raw) : NaN;
+  const upSt = lo(p?.operstate) === 'up';
+  if (Number.isFinite(n) && n > 0 && n < 1000000) {
+    return n >= 10000 ? `${(n / 1000).toFixed(0)} Gbps` : n >= 2500 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')} Gbps` : n >= 1000 ? '1 Gbps' : `${n} Mbps`;
+  }
+  if (raw && raw !== '-1' && !/^-\d+/.test(raw) && !Number.isFinite(n)) return raw;
+  return upSt ? '--' : '未连接';
+};
+const portStateBdg = (p) => {
+  const s = lo(p?.operstate);
+  if (s === 'up') return bg('ok', '已连接');
+  if (s === 'down') return bg('muted', '未连接');
+  if (s === 'dormant') return bg('warn', '休眠');
+  if (s === 'unknown' && isVirtPort(p)) return bg('info', '虚拟就绪');
+  return bg('muted', p?.operstate || '未知');
+};
+
 // ============================================================================
 // 3. LAN Addressing & Static / Kernel Routes
 // ============================================================================
-async function renderLan(c, rel, vs) {
-  const [[lOk, lanV], [rOk, rtV], [iOk, ifV]] = await getAll(c, API.lan, API.rt, API.ifs);
+async function renderLan(c, rel, vs, openPorts = false) {
+  const [[lOk, lanV], [rOk, rtV], [iOk, ifV], [nOk, npV]] = await getAll(c, API.lan, API.rt, API.ifs, API.np);
   const lan = lOk && isV4(lanV.ipaddr) ? lanV : null, rt = rOk ? rtV : {};
   const ifs = iOk ? arr(ifV.interfaces).filter((i) => i?.name && i.name !== 'loopback') : [];
   const raw6 = lan && Object.prototype.hasOwnProperty.call(lan, 'ip6assign') ? tr(lan.ip6assign) : tr(ifs.find((i) => i.name === 'lan')?.ip6assign);
@@ -380,6 +404,33 @@ async function renderLan(c, rel, vs) {
   const k4 = arr(rt.routes), k6 = arr(rt.kernel_routes6 || rt.routes6_kernel), allS = arr(rt.static_routes);
   const isV6R = (r) => lo(r.family) === 'ipv6' || tr(r.target || r.destination).includes(':');
   const s4 = allS.filter((r) => !isV6R(r)), s6 = Array.isArray(rt.static_routes6 || rt.routes6 || lan?.routes6) ? (rt.static_routes6 || rt.routes6 || lan?.routes6) : allS.filter(isV6R);
+  const netPorts = nOk ? arr(npV.ports) : [];
+  const physPorts = netPorts.filter((p) => !isVirtPort(p));
+  const virtPorts = netPorts.filter((p) => isVirtPort(p));
+  if (!['phys', 'virt', 'all'].includes(vs.pGrp)) vs.pGrp = physPorts.length ? 'phys' : 'all';
+  if (vs.pGrp === 'phys' && !physPorts.length && netPorts.length) vs.pGrp = 'all';
+  const pF = h('div'), pTb = h('div');
+  function paintPorts() {
+    clearEl(pF);
+    if (netPorts.length) {
+      pF.appendChild(pills([
+        [`物理端口 (${physPorts.length})`, 'phys', vs.pGrp === 'phys'],
+        [`虚拟 / 隧道 (${virtPorts.length})`, 'virt', vs.pGrp === 'virt'],
+        [`全部 (${netPorts.length})`, 'all', vs.pGrp === 'all'],
+      ], (k) => { vs.pGrp = k; paintPorts(); }));
+    }
+    const rows = vs.pGrp === 'phys' ? physPorts : vs.pGrp === 'virt' ? virtPorts : netPorts;
+    clearEl(pTb);
+    pTb.appendChild(tbl([
+      ['name', '接口', (r) => rw(mn(r.name || '--', 1), isVirtPort(r) ? bg('muted', '虚拟') : null)],
+      ['operstate', '状态', (r) => portStateBdg(r)],
+      ['speed', '速率', 1, (r) => fmtPortSpeed(r)],
+      ['mtu', 'MTU', 1, (r) => r.mtu || '--'],
+      ['address', 'MAC 地址', 1, (r) => up(r.address) || '--'],
+    ], rows, vs.pGrp === 'virt' ? '暂无虚拟 / 隧道接口' : '暂无网口设备'));
+  }
+  if (nOk) paintPorts();
+  const physUp = physPorts.filter((p) => lo(p.operstate) === 'up').length;
 
   function openLan() {
     if (!gW(c) || !lan) return;
@@ -455,7 +506,12 @@ async function renderLan(c, rel, vs) {
         ['target', 'IPv6 目标', 1, (r) => { const t = r.target || r.destination || '::/0'; return t === '::/0' ? '默认路由 (::/0)' : t; }],
         ['gateway', '下一跳', 1, (r) => r.gateway || '直连'], ['interface', '接口', 1], ['metric', '跃点', 1, (r) => String(r.metric ?? 0)],
       ], k6) : mt('暂无内核 IPv6 路由记录。')
-    )) : null
+    )) : null,
+    nOk ? det(
+      rw(h('span', null, '网口与网络设备'), bg(physUp ? 'ok' : 'muted', `物理 ${physUp}/${physPorts.length}`), virtPorts.length ? bg('muted', `虚拟 ${virtPorts.length}`) : null),
+      st(pF, pTb),
+      openPorts
+    ) : (openPorts ? errC('网口与网络设备', npV, rel) : null)
   );
 }
 
@@ -862,12 +918,12 @@ export async function renderView(c, sub) {
   else if (sub === 'terminal') act = 'tools';
   if (!SUBS.has(act)) act = 'dhcp';
 
-  const vs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', aTab: acc, sTab: 'local' }, host = st();
+  const vs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, sTab: 'local' }, host = st();
   let pG = 0;
   async function paint() {
     const g = ++pG;
     try {
-      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint) : act === 'lan' ? await renderLan(c, paint, vs)
+      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint) : act === 'lan' ? await renderLan(c, paint, vs, sub === 'devices')
         : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
       if (g === pG) { clearEl(host); host.appendChild(n); }
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }

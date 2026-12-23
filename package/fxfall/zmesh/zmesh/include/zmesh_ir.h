@@ -118,8 +118,9 @@ struct zmesh_radio_ir {
 	char            ifname[16];
 	char            htmode[12];
 	char            ssid[33];
-	char            power_level[16];   /* "high", "middle", "low", "" */
-	char            txpower_label[16]; /* human-readable level or "" */
+	char            power_level[16];       /* "high", "middle", "low", "" */
+	char            txpower_label[16];     /* human-readable level or "" */
+	char            chan_pref_summary[64]; /* Summary parsed from 0x8005 Channel Preference Report */
 };
 
 struct zmesh_node_ir {
@@ -181,6 +182,8 @@ struct zmesh_client_ir {
 	int8_t   signal_dbm;      /* negative dBm (-100..-10), 0=unknown */
 	uint16_t tx_mbps;
 	uint16_t rx_mbps;
+	uint32_t raw_dl_rate;     /* Exact raw TLV 0x96 DL rate field (Mbps or vendor units) */
+	uint32_t raw_ul_rate;     /* Exact raw TLV 0x96 UL rate field (Mbps or vendor units) */
 	uint32_t online_sec;
 	uint8_t  source_bit;      /* ZMESH_CLI_SRC_* */
 	bool     btm_capable;

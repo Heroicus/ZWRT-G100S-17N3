@@ -414,9 +414,8 @@ static bool ux3326_try_read_ini(const char *path, struct ux3326_ctx *b,
 	b->cal_loaded = true;
 	if (cache_tmp)
 		ux3326_cache_cal_tmp(b);
-	fprintf(stderr,
-		"zte-fttrd: ux3326 loaded static init from %s (ini, crc32=0x%08x)\n",
-		path, crc);
+	fttr_log_info("ux3326 loaded static init from %s (ini, crc32=0x%08x)\n",
+		      path, crc);
 	return true;
 }
 
@@ -492,8 +491,8 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 				char fp[256];
 				snprintf(fp, sizeof(fp), "%s/%s", mnt_dir, rel_names[r]);
 				if (ux3326_try_read_blob(fp, b, true)) {
-					fprintf(stderr, "zte-fttrd: ux3326 loaded cal from %s (%s) crc32=0x%08x\n",
-						blk_dev, rel_names[r], b->cal_crc32);
+					fttr_log_info("ux3326 loaded cal from %s (%s) crc32=0x%08x\n",
+						      blk_dev, rel_names[r], b->cal_crc32);
 					found = true;
 					break;
 				}
@@ -520,7 +519,7 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 		if (ux3326_try_read_ini(local_ini_cands[i], b, true))
 			return 0;
 	}
-	fprintf(stderr, "zte-fttrd: ux3326 calibration file not found\n");
+	fttr_log_err("ux3326 calibration file not found\n");
 	return -ENOENT;
 }
 
@@ -680,9 +679,10 @@ int ux3326_init(struct fttr_ctx *ctx)
 	b->last_lut_idx = -1;
 	b->tx_power_dbm = -40.0;
 	b->is_ux3326s = false;
+	b->olt_rx_supported = false;
 	b->i2c_bus = ux3326_find_i2c_bus();
 	if (b->i2c_bus < 0) {
-		fprintf(stderr, "zte-fttrd: ux3326_find_i2c_bus failed (%d)\n", b->i2c_bus);
+		fttr_log_err("ux3326_find_i2c_bus failed (%d)\n", b->i2c_bus);
 		return b->i2c_bus;
 	}
 
@@ -698,7 +698,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 		if (s_rc > 0)
 			return 0;
 		if (s_rc < 0) {
-			fprintf(stderr, "zte-fttrd: ux3326s init failed (%d)\n", s_rc);
+			fttr_log_err("ux3326s init failed (%d)\n", s_rc);
 			return s_rc;
 		}
 	}
@@ -728,14 +728,14 @@ int ux3326_init(struct fttr_ctx *ctx)
 		if (ux3326_init_block_matches(b->i2c_fd, b->cal_buf)) {
 			b->calibrated = true;
 			ux3326_poll_ddm_and_lut(ctx);
-			fprintf(stderr, "zte-fttrd: ux3326 already calibrated on %s (crc32=0x%08x)\n",
-				devpath, b->cal_crc32);
+			fttr_log_info("ux3326 already calibrated on %s (crc32=0x%08x)\n",
+				      devpath, b->cal_crc32);
 			return 0;
 		}
 		if (ux3326_program_static_init(b) == 0) {
 			ux3326_poll_ddm_and_lut(ctx);
-			fprintf(stderr, "zte-fttrd: ux3326 programmed 0x00..0x27 on %s (crc32=0x%08x)\n",
-				devpath, b->cal_crc32);
+			fttr_log_info("ux3326 programmed 0x00..0x27 on %s (crc32=0x%08x)\n",
+				      devpath, b->cal_crc32);
 			return 0;
 		}
 	}
@@ -745,28 +745,28 @@ int ux3326_init(struct fttr_ctx *ctx)
 
 	b->i2c_fd = open(devpath, O_RDWR | O_CLOEXEC);
 	if (b->i2c_fd < 0) {
-		fprintf(stderr, "zte-fttrd: open %s failed: %s\n", devpath, strerror(errno));
+		fttr_log_err("open %s failed: %s\n", devpath, strerror(errno));
 		return -errno;
 	}
 
 	if (ux3326_i2c_read_reg(b->i2c_fd, 0x00, &id0) < 0 || id0 == 0xff) {
-		fprintf(stderr, "zte-fttrd: ux3326 not responding on %s (id0=0x%02x)\n",
-			devpath, id0);
+		fttr_log_err("ux3326 not responding on %s (id0=0x%02x)\n",
+			     devpath, id0);
 		ux3326_close(ctx);
 		return -ENODEV;
 	}
 
 	if (b->cal_loaded) {
 		if (ux3326_program_static_init(b) < 0) {
-			fprintf(stderr, "zte-fttrd: ux3326_program_static_init failed on %s\n",
-				devpath);
+			fttr_log_err("ux3326_program_static_init failed on %s\n",
+				     devpath);
 			ux3326_close(ctx);
 			return -EIO;
 		}
 	}
 	ux3326_poll_ddm_and_lut(ctx);
-	fprintf(stderr, "zte-fttrd: ux3326 init OK on %s (cal=%d crc32=0x%08x)\n",
-		devpath, b->calibrated ? 1 : 0, b->cal_crc32);
+	fttr_log_info("ux3326 init OK on %s (cal=%d crc32=0x%08x)\n",
+		      devpath, b->calibrated ? 1 : 0, b->cal_crc32);
 	return 0;
 }
 
@@ -794,10 +794,17 @@ void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx)
 	}
 }
 
-double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx)
+/*
+ * Burst-mode OLT RSSI sampling is not yet implemented for UX3326/UX3326S;
+ * report unsupported honestly instead of emitting a synthetic -40.0 dBm.
+ */
+bool ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx, double *out_dbm)
 {
-	(void)ctx;
-	return -40.0;
+	if (ctx)
+		ctx->bosa.olt_rx_supported = false;
+	if (out_dbm)
+		*out_dbm = 0.0;
+	return false;
 }
 
 void ux3326_close(struct fttr_ctx *ctx)

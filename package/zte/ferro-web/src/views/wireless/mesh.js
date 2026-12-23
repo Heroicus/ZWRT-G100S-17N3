@@ -7,6 +7,7 @@ import {
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 import { UI_ICONS } from '../../lib/icons.js';
+import { openSubOntConsole } from './subont-drawer.js';
 
 const API = '/api/wireless/mesh';
 const ARCH = [['zmesh_hybrid', 'ZMesh 混合模式'], ['prplmesh', 'prplMesh EasyMesh']];
@@ -212,9 +213,23 @@ function adoptDlg(ctx, item, cfg, ro, reload) {
   );
 }
 
-function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, localIsAgent = false, ctrlIp = '') {
+function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, localIsAgent = false, ctrlIp = '', meshData = null, allNodes = null) {
   const mac = macOf(node), vMac = MAC_RE.test(mac), ctrl = Boolean(isRoot && !localIsAgent), bh = bhOf(node, ctrl);
   const isUpCtrl = Boolean(localIsAgent && !isRoot && (isCtrl(node) || (ctrlIp && node?.ip && String(node.ip).trim() === String(ctrlIp).trim())));
+
+  // Managed sub-nodes open the unified 5-tab Sub-ONT Full Control Console
+  if (!isRoot && !disc && !isUpCtrl) {
+    return openSubOntConsole(ctx, {
+      node,
+      allNodes: Array.isArray(allNodes) ? allNodes : (Array.isArray(meshData?.nodes) ? meshData.nodes : []),
+      meshData,
+      clients: clis,
+      isReplay: ro,
+      reload,
+      from: 'mesh',
+    });
+  }
+
   const roNode = ro || isUpCtrl;
   const name = node.name || node.model || node.ip || mac || 'Mesh 节点', curRm = String(node.room || '').trim();
   const cTotal = Math.max(Array.isArray(clis) ? clis.length : 0, cliOf(node) ?? 0);
@@ -227,11 +242,11 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
   });
 
   const protoId = String(node.proto_id || node.protocol || '').toLowerCase();
-  const noDirectSyncOrReboot = protoId === 'easymesh' || protoId === 'zte_oem';
+  const isL2DirectAdopt = protoId === 'easymesh' || protoId === 'zte_oem';
   const acts = [];
   if (disc) {
     if (!localIsAgent && !isUpCtrl) {
-      if (noDirectSyncOrReboot && vMac) {
+      if (isL2DirectAdopt && vMac) {
         const directB = btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () =>
           mPost(ctx, { action: 'adopt', proto: protoId, al_mac: mac }, `已下发二层 WSC 纳管并同步 Wi-Fi（${name}）`, closeR, directB, '纳管中…', ro || arch === 'prplmesh'));
         acts.push(directB);
@@ -240,23 +255,20 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
       }
     }
   } else if (!isRoot && !isUpCtrl && vMac && arch !== 'prplmesh') {
-    const addA = (l, body, ok, busy, cb = reload, dis = ro, tip = undefined) => {
+    const addA = (l, body, ok, busy, cb = reload, dis = ro) => {
       const b = btn(l, '', dis, () => mPost(ctx, body, ok, cb, b, busy, dis));
-      if (tip) b.title = tip;
       acts.push(b);
     };
-    const addC = (l, c, t, w, okL, busy, body, ok, dis = ro, tip = undefined) => {
+    const addC = (l, c, t, w, okL, busy, body, ok, dis = ro) => {
       const b = btn(l, c, dis, () => {
         const okB = btn(okL, 'btn-danger', dis, () => mPost(ctx, body, ok, closeR, okB, busy, dis, true));
         ctx.store.openModal(t, alrt('warn', `确定${t.slice(0, 2)}「${name}」？`, w), cls('row', btn('取消', '', false, () => ctx.store.closeModal()), okB));
       });
-      if (tip) b.title = tip;
       acts.push(b);
     };
-    const unSupTip = noDirectSyncOrReboot ? 'EasyMesh / ZTE FTTR 节点不支持单节点直下发，请使用全网同步或原厂管理' : undefined;
-    addA('同步 Wi-Fi 配置', { action: 'node_action', al_mac: mac, node_action: 'wireless_sync' }, `已向「${name}」下发 Wi-Fi 同步`, '同步中…', reload, ro || noDirectSyncOrReboot, unSupTip);
+    addA('同步 Wi-Fi 配置', { action: 'node_action', al_mac: mac, node_action: 'wireless_sync' }, `已向「${name}」下发 Wi-Fi 同步`, '同步中…', reload, ro);
     if (node.capabilities?.locate) addA('指示灯定位', { action: 'node_action', al_mac: mac, node_action: 'locate' }, `已触发「${name}」闪烁定位`, '触发中…', null);
-    addC('重启子节点', '', '重启子节点', '重启期间连接到该节点的终端将短暂漫游至其他节点。', '确认重启', '重启中…', { action: 'node_action', al_mac: mac, node_action: 'reboot' }, `已向「${name}」发送重启指令`, ro || noDirectSyncOrReboot, unSupTip);
+    addC('重启子节点', '', '重启子节点', '重启期间连接到该节点的终端将短暂漫游至其他节点。', '确认重启', '重启中…', { action: 'node_action', al_mac: mac, node_action: 'reboot' }, `已向「${name}」发送重启指令`, ro);
     addC('解绑移除', 'btn-danger', '解绑子节点', `将移除 ${mac} 并停止 Wi-Fi 同步。`, '确认解绑', '解绑中…', { action: 'unpair', al_mac: mac }, `已解绑「${name}」`);
   }
 
@@ -474,6 +486,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
   }
 
   const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
+  const allNodes = [root.node, ...kids.filter((k) => !k.disc).map((k) => k.node)];
   for (const it of items) {
     const cx = Math.round(it.x + it.w / 2);
     if (it.k === 'r') {
@@ -490,7 +503,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       const foot = isR ? [kids.length ? `节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : (localIsAgent ? '本机节点在线' : '主路由在线')].filter(Boolean).join(' · ')
         : disc ? (localIsAgent ? '待纳管 · Agent 只读' : '待纳管 · 点击纳管') : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
       const tx = it.x + 56, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
-      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || ''),
+      hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || '', d, allNodes),
         sr(it.x, it.y, it.w, it.h, 12, BG, acc, isR ? 2.2 : 1.8, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
         ...ic(it.x + 11, it.cy - 18, 36, 10, tBg, tBd, tFg, UI_ICONS.router, 1, 0.14),
         on ? sc(it.x + it.w - 14, it.y + 15, 7.5, dc, 0.18) : null,
@@ -504,7 +517,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
-      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root, localIsAgent, d.controller_ip || '')),
+      hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root, localIsAgent, d.controller_ip || '', d, allNodes)),
         svgEl('title', {}, `${nm} (${c.ip || c.mac || '--'}) · ${lm.label}`),
         sr(it.x, it.y, it.w, it.h, 9, BG, c.blocked ? 'var(--red-dot)' : BD, 1.15, { class: 'mb' }),
         ...ic(it.x + 8, it.cy - 13, 26, 7, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
@@ -531,7 +544,8 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
   );
 }
 
-function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp = '') {
+function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp = '', meshData = null) {
+  const allNodes = [topo.root.node, ...topo.kids.filter((k) => !k.disc).map((k) => k.node)];
   return tbl([
     { label: '节点 / 房间标签', render: (e) => {
       const n = e.node, isR = e === topo.root, isNodeCtrl = isR ? !localIsAgent : (localIsAgent && isCtrl(n));
@@ -542,9 +556,11 @@ function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp
     { label: 'IP / MAC', mono: true, render: (e) => h('div', null, h('div', null, e.node.ip || '--'), h('div', { class: 'hint' }, macOf(e.node) || '--')) },
     { label: '终端', mono: true, align: 'right', render: (e) => `${Math.max(e.clis.length, cliOf(e.node) ?? 0)} 台` },
     { label: '操作', align: 'right', render: (e) => {
-      const isUpCtrl = localIsAgent && e !== topo.root && (isCtrl(e.node) || Boolean(ctrlIp && e.node?.ip && String(e.node.ip).trim() === String(ctrlIp).trim()));
-      const lbl = localIsAgent && (e.disc || isUpCtrl) ? '查看' : (e.disc ? '纳管' : '管理');
-      return btn(lbl, 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload, e === topo.root, localIsAgent, ctrlIp));
+      const isR = e === topo.root;
+      const isUpCtrl = localIsAgent && !isR && (isCtrl(e.node) || Boolean(ctrlIp && e.node?.ip && String(e.node.ip).trim() === String(ctrlIp).trim()));
+      const isSub = !isR && !e.disc && !isUpCtrl;
+      const lbl = localIsAgent && (e.disc || isUpCtrl) ? '查看' : (e.disc ? '纳管' : isSub ? '全控台' : '管理');
+      return btn(lbl, isSub ? 'btn-sm btn-primary' : 'btn-sm', false, () => nodeDrw(ctx, e.node, e.disc, e.clis, arch, aCfg, ro, reload, isR, localIsAgent, ctrlIp, meshData, allNodes));
     } },
   ], [topo.root, ...topo.kids], '暂无 Mesh 节点');
 }
@@ -598,7 +614,7 @@ export async function renderMeshTab(ctx) {
       clearEl(topoSlot);
       topoSlot.appendChild(topoView === 'graph'
         ? svgTopo(ctx, topo, expCli, (k) => { expCli.has(k) ? expCli.delete(k) : expCli.add(k); paintTopo(); }, d, arch, aCfg, ro, load, cliErr, openPair)
-        : nodeTbl(ctx, topo, arch, aCfg, ro, load, localIsAgent, d.controller_ip || ''));
+        : nodeTbl(ctx, topo, arch, aCfg, ro, load, localIsAgent, d.controller_ip || '', d));
     };
     paintTopo();
 
@@ -748,6 +764,130 @@ export async function renderMeshTab(ctx) {
       h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'Mesh 引擎与同步配置'), bdg(d.enabled ? 'info' : 'muted', eng))),
       cls('details-body', cfgForm)
     ));
+
+    // ZTE OEM Advanced Sync (zte_acd) Configuration Card (ZMesh only)
+    if (!isPrpl) {
+      const acdC = chk(d.zte_acd, ro);
+      acdC.className = 'apple-switch';
+      const guestEnC = chk(d.guest_enabled, ro);
+      guestEnC.className = 'apple-switch';
+      const guestSsidI = inp({ disabled: ro, maxlength: 32, placeholder: '如 ZMesh-Guest', value: String(d.guest_ssid || '') });
+      const guestKeyI = pwIn(d.has_guest_key ? '已保存，留空不改' : '8–63 位密码（留空为开放网络）', ro);
+      const iotEnC = chk(d.iot_enabled, ro);
+      iotEnC.className = 'apple-switch';
+      const iotSsidI = inp({ disabled: ro, maxlength: 32, placeholder: '如 ZMesh-IoT（仅 2.4G）', value: String(d.iot_ssid || '') });
+      const iotKeyI = pwIn(d.has_iot_key ? '已保存，留空不改' : '8–63 位密码（留空为开放网络）', ro);
+      const hiddenC = chk(d.hidden, ro);
+      hiddenC.className = 'apple-switch';
+      const aclModeS = sel([
+        ['disabled', '关闭 MAC 访问控制'],
+        ['allow', '白名单（仅允许列表内 MAC 接入）'],
+        ['deny', '黑名单（拒绝列表内 MAC 接入）'],
+      ], d.acl_mode || 'disabled', ro);
+      const initMacs = Array.isArray(d.acl_macs) ? d.acl_macs : [];
+      const aclMacsTa = h('textarea', {
+        class: 'textarea mono',
+        disabled: ro,
+        placeholder: '每行一个 MAC 地址（如 aa:bb:cc:dd:ee:ff），支持逗号或空格分隔',
+        rows: 3,
+      });
+      aclMacsTa.value = initMacs.join('\n');
+      const beaconI = inp({ type: 'number', min: 20, max: 1000, disabled: ro, value: String(d.beacon_interval ?? 100) });
+      const maxHopI = inp({ type: 'number', min: 1, max: 8, disabled: ro, value: String(d.max_hop ?? 4) });
+      const txp2gI = inp({ type: 'number', min: 0, max: 100, disabled: ro, value: String(d.txpower_2g ?? 0) });
+      const txp5gI = inp({ type: 'number', min: 0, max: 100, disabled: ro, value: String(d.txpower_5g ?? 0) });
+
+      const guestFields = cls('grid-2', fld('访客 Wi-Fi 名称 (SSID)', guestSsidI), fld('访客 Wi-Fi 密码', guestKeyI, '留空保持原密码不变'));
+      const iotFields = cls('grid-2', fld('IoT Wi-Fi 名称 (SSID)', iotSsidI), fld('IoT Wi-Fi 密码', iotKeyI, '留空保持原密码不变'));
+      const aclListBox = fld('MAC 访问控制列表', aclMacsTa, '中兴原厂从猫单频段最多应用前 32 条（双频合计 64 条）');
+      const syncAcdVis = () => {
+        guestFields.style.display = guestEnC.checked ? '' : 'none';
+        iotFields.style.display = iotEnC.checked ? '' : 'none';
+        aclListBox.style.display = aclModeS.value === 'disabled' ? 'none' : '';
+      };
+      syncAcdVis();
+      guestEnC.addEventListener('change', syncAcdVis);
+      iotEnC.addEventListener('change', syncAcdVis);
+      aclModeS.addEventListener('change', syncAcdVis);
+
+      const acdSaveB = btn('保存并同步到节点', 'btn-primary btn-sm', ro || localIsAgent, async () => {
+        const gSsid = guestSsidI.value.trim(), iSsid = iotSsidI.value.trim();
+        const badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
+        if (gSsid && utf8Len(gSsid) > 32) return ctx.store.toast('访客 SSID 不能超过 32 字节', 'warn');
+        if (iSsid && utf8Len(iSsid) > 32) return ctx.store.toast('IoT SSID 不能超过 32 字节', 'warn');
+        if (badPw(guestKeyI.value)) return ctx.store.toast('访客 Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
+        if (badPw(iotKeyI.value)) return ctx.store.toast('IoT Wi-Fi 密码需为 8–63 字节（留空不改）', 'warn');
+
+        const rawTokens = aclMacsTa.value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+        const aclMacs = [];
+        for (const tok of rawTokens) {
+          const norm = nMac(tok);
+          if (!MAC_RE.test(norm) || norm === '00:00:00:00:00:00' || norm === 'ff:ff:ff:ff:ff:ff') {
+            return ctx.store.toast(`MAC 列表包含无效地址：${tok}`, 'warn');
+          }
+          if (!aclMacs.includes(norm)) aclMacs.push(norm);
+        }
+        if (aclMacs.length > 128) return ctx.store.toast('MAC 列表最多支持 128 条', 'warn');
+
+        const bInt = Math.round(Number(beaconI.value));
+        if (!Number.isFinite(bInt) || bInt < 20 || bInt > 1000) return ctx.store.toast('Beacon 间隔需在 20–1000 ms 之间', 'warn');
+        const mHop = Math.round(Number(maxHopI.value));
+        if (!Number.isFinite(mHop) || mHop < 1 || mHop > 8) return ctx.store.toast('最大跳数需在 1–8 之间', 'warn');
+        const p2 = Math.round(Number(txp2gI.value));
+        const p5 = Math.round(Number(txp5gI.value));
+        if (!Number.isFinite(p2) || p2 < 0 || p2 > 100 || !Number.isFinite(p5) || p5 < 0 || p5 > 100) {
+          return ctx.store.toast('发射功率百分比需在 0–100 之间（0=跟随从猫默认）', 'warn');
+        }
+
+        const payload = {
+          action: 'save',
+          zte_acd: acdC.checked,
+          guest_enabled: guestEnC.checked,
+          guest_ssid: gSsid,
+          iot_enabled: iotEnC.checked,
+          iot_ssid: iSsid,
+          hidden: hiddenC.checked,
+          acl_mode: aclModeS.value,
+          acl_macs: aclMacs,
+          beacon_interval: bInt,
+          max_hop: mHop,
+          txpower_2g: p2,
+          txpower_5g: p5,
+        };
+        if (guestKeyI.value) payload.guest_key = guestKeyI.value;
+        if (iotKeyI.value) payload.iot_key = iotKeyI.value;
+        await mPost(ctx, payload, 'ZTE OEM 高级同步配置已保存并触发下发', load, acdSaveB, '保存并同步中…', ro || localIsAgent);
+      });
+
+      const acdBody = cls('stack',
+        swRow('开启 ZTE OEM 高级同步 (zte_acd)', '开启后向中兴原厂从猫同步多 BSS（访客/IoT）、隐藏 SSID、MAC ACL、Beacon 间隔与发射功率百分比', acdC),
+        h('div', { class: 'rf-band-col' },
+          swRow('访客 Wi-Fi (2.4G + 5G)', '为来访设备提供独立访客网络同步下发至从猫', guestEnC),
+          guestFields
+        ),
+        h('div', { class: 'rf-band-col' },
+          swRow('IoT 物联网专网 (2.4G)', '为智能家居设备下发独立 2.4G IoT SSID', iotEnC),
+          iotFields
+        ),
+        swRow('隐藏主 Wi-Fi 广播 (Hidden SSID)', '主网络不广播 SSID，仅已知设备连接', hiddenC),
+        h('div', { class: 'rf-band-col' },
+          fld('MAC 访问控制模式', aclModeS),
+          aclListBox
+        ),
+        cls('grid-2',
+          fld('Beacon 广播间隔 (ms)', beaconI, '范围 20–1000 ms，默认 100 ms'),
+          fld('Mesh 最大级联跳数', maxHopI, '范围 1–8 跳，默认 4'),
+          fld('2.4G 发射功率百分比 (%)', txp2gI, '0 = 跟随从猫默认，1–100%'),
+          fld('5G 发射功率百分比 (%)', txp5gI, '0 = 跟随从猫默认，1–100%')
+        ),
+        spr(8, h('span', { class: 'hint' }, localIsAgent ? '当前本机为 Agent 模式，仅主路由可修改高级同步策略。' : '保存后将重载 zmeshd 并通过 1905.1 / ZTE 0x0B 自动推送至在线从猫。'), acdSaveB)
+      );
+
+      host.appendChild(h('details', { class: 'details-card', open: d.zte_acd ? true : undefined },
+        h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'ZTE OEM 高级同步 (zte_acd)'), bdg(d.zte_acd ? 'ok' : 'muted', d.zte_acd ? '已开启' : '未开启'))),
+        cls('details-body', acdBody)
+      ));
+    }
   }
 
   await load();

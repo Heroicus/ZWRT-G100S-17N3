@@ -108,7 +108,7 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
-		       "<status|dashboard|roam-status|modules|reload-modules|nodes|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
+		       "<status|dashboard|roam-status|modules|reload-modules|nodes|frames [AL_MAC]|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
 		return 0;
 	}
 	if (strcmp(argv[argi], "--version") == 0) {
@@ -129,6 +129,17 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[argi], "nodes") == 0) {
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.nodes.list\"}\n");
+	}
+	if (strcmp(argv[argi], "frames") == 0) {
+		if (argi + 1 < argc && argv[argi + 1][0]) {
+			char emac[48];
+			zmesh_json_escape(emac, sizeof(emac), argv[argi + 1]);
+			(void)snprintf(req, sizeof(req),
+				       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.debug.frames\","
+				       "\"params\":{\"al_mac\":\"%s\"}}\n", emac);
+			return send_rpc(sock, req);
+		}
+		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.debug.frames\"}\n");
 	}
 	if (strcmp(argv[argi], "sync") == 0) {
 		const char *ssid = (argi + 1 < argc) ? argv[argi + 1] : "";

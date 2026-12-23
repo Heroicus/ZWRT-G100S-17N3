@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.6.5 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
+// FerroOS 5.0 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField } from '../lib/ui-kit.js';
 import {
@@ -357,7 +357,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       'button',
       {
         type: 'submit',
-        class: 'btn btn-primary forge-stagger forge-d3',
+        class: 'btn btn-primary login-submit-btn',
       },
       '登录管理控制台'
     );
@@ -414,7 +414,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       },
       h(
         'div',
-        { class: 'login-brand forge-stagger' },
+        { class: 'login-brand' },
         renderBrandLogoSvg(),
         h('div', null, h('h1', null, 'FerroOS'), (loginSubEl = h('p', null, `${board.model} · 路由器管理中心`))),
         (loginArt = h('div', { class: 'login-art' }, renderGatewayHeroSvg({ model: board.model })))
@@ -422,13 +422,13 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       errBox,
       h(
         'div',
-        { class: 'field forge-stagger forge-d1' },
+        { class: 'field' },
         h('label', { for: 'ferro-login-user' }, '管理员账号'),
         user.shell
       ),
       h(
         'div',
-        { class: 'field forge-stagger forge-d2' },
+        { class: 'field' },
         h('label', { for: 'ferro-login-pass' }, '管理密码'),
         loginPw.shell,
         emptyHintBox
@@ -436,9 +436,9 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       submitBtn,
       h(
         'div',
-        { class: 'login-meta-strip forge-stagger forge-d3' },
-        (loginModelEl = h('span', { class: 'mono' }, board.model)),
-        h('span', null, '本地安全会话 · 离线控制台')
+        { class: 'login-meta-strip' },
+        (loginModelEl = h('span', { class: 'mono login-meta-model' }, board.model)),
+        h('span', { class: 'login-meta-note' }, '本地安全会话 · 离线控制台')
       )
     );
 
@@ -501,7 +501,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.5';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -530,7 +530,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.6.5')
+      h('span', { class: 'sb-ver' }, '5.0')
     );
 
     const groups = [
@@ -608,7 +608,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.5');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -988,6 +988,32 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     clear(drawerHost);
     const d = store.getState().drawer;
     if (!d.open) return;
+    if (d.variant === 'modal') {
+      drawerHost.appendChild(h('div', { class: 'overlay-backdrop console-backdrop', onClick: () => store.closeDrawer() }));
+      drawerHost.appendChild(
+        h(
+          'div',
+          { class: 'modal-wrap console-modal-wrap', onClick: (ev) => { if (ev.target === ev.currentTarget) store.closeDrawer(); } },
+          h(
+            'div',
+            { class: 'modal-card modal-console', role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title },
+            h(
+              'div',
+              { class: 'modal-head console-modal-head' },
+              h(
+                'div',
+                { style: { minWidth: 0 } },
+                h('h3', null, d.title),
+                d.subtitle ? h('p', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, d.subtitle) : null
+              ),
+              h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
+            ),
+            h('div', { class: 'modal-body console-modal-body' }, d.content)
+          )
+        )
+      );
+      return;
+    }
     drawerHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeDrawer() }));
     drawerHost.appendChild(
       h(
@@ -1009,7 +1035,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     clear(modalHost);
     const m = store.getState().modal;
     if (!m.open) return;
-    modalHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.closeModal() }));
+    modalHost.appendChild(h('div', { class: 'overlay-backdrop modal-top-backdrop', onClick: () => store.closeModal() }));
     modalHost.appendChild(
       h(
         'div',

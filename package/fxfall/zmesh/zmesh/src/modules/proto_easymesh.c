@@ -76,7 +76,8 @@ static bool em_is_non_discovery_cmdu(uint16_t msg_type)
 	case 0x800FU: /* Unassociated STA Link Metrics Query */
 	case 0x8011U: /* Beacon Metrics Query */
 	case ZMESH_CMDU_CLIENT_STEER_REQ:
-	case 0x8016U: /* Client Steering Completed */
+	case ZMESH_CMDU_CLIENT_ASSOC_CTRL_REQ: /* Client Association Control Request */
+	case 0x8017U: /* Client Steering Completed */
 	case 0x8019U: /* Backhaul Steering Request */
 		return true;
 	default:
@@ -340,7 +341,7 @@ static zmesh_err_t easymesh_decode(const struct zmesh_rx_frame *rx,
 	} else {
 		ev->node.role = ZMESH_ROLE_AGENT;
 	}
-	ev->node.caps_mask |= ZMESH_CAP_STEER;
+	ev->node.caps_mask |= ZMESH_CAP_STEER | ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_KICK;
 	ev->node.light_state = -1;
 
 	switch (rx->msg_type) {

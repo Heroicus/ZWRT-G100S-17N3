@@ -2,9 +2,35 @@
 #ifndef ZTE_FTTRD_H
 #define ZTE_FTTRD_H
 
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
+
+static inline void __attribute__((format(printf, 1, 2)))
+fttr_log_info(const char *fmt, ...)
+{
+	va_list ap;
+
+	fputs("zte-fttrd: ", stdout);
+	va_start(ap, fmt);
+	vfprintf(stdout, fmt, ap);
+	va_end(ap);
+	fflush(stdout);
+}
+
+static inline void __attribute__((format(printf, 1, 2)))
+fttr_log_err(const char *fmt, ...)
+{
+	va_list ap;
+
+	fputs("zte-fttrd: ", stderr);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fflush(stderr);
+}
 
 #define FTTR_MAX_ONUS		16
 #define FTTR_MAX_UNIS		4
@@ -15,6 +41,11 @@
 #define FTTR_OMCI_RETRY_SEC	6LL	/* doubled after every attempt */
 #define FTTR_OMCI_MAX_TRIES	5U
 #define FTTR_OMCI_MAX_UNIS	8U
+#define FTTR_MAX_ALARMS		32U
+#define FTTR_MIB_MAX_ENTRIES	4096U
+#define FTTR_MIB_UBUS_MAX	512U
+#define FTTR_OMCI_CTRL_Q_SIZE	16U
+#define FTTR_MAX_RATE_KBPS	2500000U
 #define FTTR_OLT_EQUIPMENT_ID	"ZWRT-FTTR"	/* OLT-G, tells a ZWRT slave who its master is */
 #define FTTR_FRAME_BITS		(19440U * 8U)	/* 125 us at 1.24416G upstream */
 /* Pre-assigned delay (Teqd): the receiver expects every burst this many frames
@@ -188,11 +219,49 @@ enum fttr_onu_state {
 	ONU_STATE_ROGUE_ISOLATED,
 };
 
+enum fttr_pm_state {
+	FTTR_PM_UNKNOWN = 0,
+	FTTR_PM_SUPPORTED,
+	FTTR_PM_UNSUPPORTED,
+};
+
+struct fttr_mib_entry {
+	uint16_t me_class;
+	uint16_t me_inst;
+	uint16_t attr_mask;
+	uint8_t data[26];
+};
+
+struct fttr_alarm {
+	uint16_t me_class;
+	uint16_t me_inst;
+	uint8_t bitmap[28];
+};
+
+struct fttr_omci_cmd {
+	uint8_t type;
+	uint16_t me_class;
+	uint16_t me_inst;
+	uint8_t c[32];
+	bool silent_err;
+};
+
 struct fttr_uni_port {
+	uint16_t me_inst;
 	bool link_up;
+	bool admin_locked;
+	bool omci_vlan_created;
 	uint32_t speed_mbps;
 	uint32_t max_speed_mbps;
 	uint16_t vlan_id;
+	char duplex[8];
+	char speed_mode[12];
+	uint64_t rx_bytes;
+	uint64_t tx_bytes;
+	uint64_t rx_packets;
+	uint64_t tx_packets;
+	uint64_t crc_errors;
+	uint64_t drop_events;
 };
 
 struct fttr_onu {
@@ -207,17 +276,34 @@ struct fttr_onu {
 	char sn[17];
 	char alias[64];
 	char model[32];
+	char vendor_id[8];
+	char hw_ver[20];
+	uint8_t omcc_ver;
 	char fw_ver[32];
+	char fw_ver_active[32];
+	char fw_ver_standby[32];
+	char sw_ver[2][16];
+	bool sw_committed[2];
+	bool sw_active[2];
+	bool sw_seen[2];
+	bool got_onu_g;
+	bool got_onu2_g;
+	uint8_t asset_probes;
 	uint32_t eqd_bits;
 	uint8_t eqd_adj;	/* bits added to eqd_bits by the receiver tuning */
 	uint8_t t3_ranged;	/* type 3 preamble length chosen by the receiver tuning */
 	double distance_m;
+	bool olt_rx_supported;	/* true only when real burst RSSI is sampled */
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */
 	uint16_t omci_gem;
 	uint16_t data_gem;
 	uint16_t alloc_id;
+	uint32_t rate_limit_us_kbps;
+	uint32_t rate_limit_ds_kbps;
+	bool omci_td_us_created;
+	bool omci_td_ds_created;
 	uint8_t uni_count;
 	struct fttr_uni_port unis[FTTR_MAX_UNIS];
 	uint32_t client_count;
@@ -236,14 +322,56 @@ struct fttr_onu {
 	uint8_t telemetry_turn;
 	bool omci_has_veip;
 	bool omci_tcont_seen;
+	bool omci_anig_seen;
 	uint8_t omci_uni_cnt;
 	uint16_t omci_uni[FTTR_OMCI_MAX_UNIS];	/* ME 11 instances */
 	uint16_t omci_veip;	/* ME 329 */
 	uint16_t omci_tcont;	/* ME 262 */
+	uint16_t omci_anig;	/* ME 263 */
 	uint16_t omci_us_queue;	/* ME 277 */
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
+	/* Captured MIB upload snapshot (heap-allocated, freed via omci_olt_free_onu) */
+	struct fttr_mib_entry *mib_entries;
+	uint32_t mib_count;
+	uint32_t mib_cap;
+	uint32_t mib_vendor_count;
+	char mib_snapshot_path[64];
+	/* OMCI Get All Alarms state */
+	struct fttr_alarm alarms[FTTR_MAX_ALARMS];
+	uint8_t alarm_count;
+	bool alarm_fetching;
+	bool alarms_polled;
+	bool alarms_dirty;
+	uint16_t alarm_seq;
+	uint16_t alarm_total;
+	uint8_t alarm_stage_count;
+	struct fttr_alarm alarm_stage[FTTR_MAX_ALARMS];
+	int64_t alarm_sent_ms;
+	/* Stop-and-wait OMCI control command queue */
+	struct fttr_omci_cmd ctrl_q[FTTR_OMCI_CTRL_Q_SIZE];
+	uint8_t ctrl_head;
+	uint8_t ctrl_count;
+	bool ctrl_inflight;
+	uint16_t ctrl_tid;
+	int64_t ctrl_sent_ms;
+	uint8_t ctrl_resends;
+	/* Lazy per-UNI Ethernet PMHD discovery state */
+	uint8_t pm24_state[FTTR_MAX_UNIS];
+	uint8_t pm296_state[FTTR_MAX_UNIS];
+	uint8_t pm321_state[FTTR_MAX_UNIS];
+	uint8_t pm322_state[FTTR_MAX_UNIS];
+	uint8_t pm24_probes[FTTR_MAX_UNIS];
+	uint8_t pm296_probes[FTTR_MAX_UNIS];
+	uint8_t pm321_probes[FTTR_MAX_UNIS];
+	uint8_t pm322_probes[FTTR_MAX_UNIS];
+	uint8_t pm24_created_mask;
+	uint8_t pm296_created_mask;
+	uint8_t pm321_created_mask;
+	uint8_t pm322_created_mask;
+	bool pm_use_get;
+	uint8_t pm_cursor;
 };
 
 struct ux3326_ctx {
@@ -252,6 +380,7 @@ struct ux3326_ctx {
 	bool is_ux3326s;
 	bool cal_loaded;
 	bool calibrated;
+	bool olt_rx_supported;
 	int last_lut_idx;
 	uint32_t poll_seq;
 	uint32_t cal_crc32;
@@ -324,7 +453,7 @@ int ux3326_diag(void);
 int ux3326s_try_init(struct fttr_ctx *ctx);
 void ux3326s_poll_ddm(struct fttr_ctx *ctx);
 void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx);
-double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx);
+bool ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx, double *out_dbm);
 void ux3326_close(struct fttr_ctx *ctx);
 
 /* zx201_olt.c */
@@ -339,6 +468,7 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
 void zx201_olt_relight_complete(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
+void zx201_olt_refresh_dba(struct fttr_ctx *ctx);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);
 int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id);
 void zx201_led_update(struct fttr_ctx *ctx);
@@ -347,13 +477,26 @@ void zx201_led_update(struct fttr_ctx *ctx);
 int omci_olt_open(struct fttr_ctx *ctx);
 void omci_olt_handle_rx(struct fttr_ctx *ctx);
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
+int omci_olt_mib_upload_ro(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
+int omci_olt_reboot_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
+int omci_olt_set_uni_admin(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			   uint8_t port, bool enable);
+int omci_olt_config_uni(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			uint8_t port, const char *speed_mode, int vlan_id);
+int omci_olt_set_rate_limit(struct fttr_ctx *ctx, struct fttr_onu *onu,
+			    int32_t rate_us_kbps, int32_t rate_ds_kbps);
+int omci_olt_refresh_alarms(struct fttr_ctx *ctx, struct fttr_onu *onu);
+bool omci_mib_is_priority_std(uint16_t me_class);
+void omci_olt_free_onu(struct fttr_onu *onu);
+void omci_olt_cleanup(struct fttr_ctx *ctx);
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force);
 void fttr_flush_onu_datapath(uint8_t onu_id);
 void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms);
+void fttr_arm_prov_timer(void);
 
 #endif /* ZTE_FTTRD_H */

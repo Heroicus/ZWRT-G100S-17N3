@@ -1748,7 +1748,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("tmp/zmesh_nodes.json"),
         r#"{"count":3,"nodes":[
-            {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[]},
+            {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[],"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"","hostname":"","conn_type":"wifi","band":"5G","signal":-51},{"mac":"aa:bb:cc:dd:ee:77","ip":"192.168.10.77","hostname":"KeepName","conn_type":"wifi","band":"2.4G","signal":-40}]},
             {"node_id":"eth-peer","al_mac":"aa:bb:cc:dd:ee:99","gpon_sn":"","model":"ZXEN G2760","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","ip":"","role":"agent","ssh_managed":true,"online":true,"ports":[],"radios":[{"bssid":"aa:bb:cc:dd:ee:9a","band":"5g","channel":36}]},
             {"node_id":"bad-zero","al_mac":"11:22:33:44:55:00","model":"AP-Zero","proto_id":"easymesh","backhaul_type":"ethernet","backhaul_port":"lan3","ip":"0.0.0.0","role":"agent","wsc_m2_sent":true,"online":true,"ports":[]}
         ]}"#,
@@ -1759,6 +1759,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("tmp/dhcp.leases"),
         "1798072756 90:B9:42:A6:D8:8E 192.168.10.211 FTTRSub_G2760 01:90:b9:42:a6:d8:8e\n\
+         1798072756 ea:08:a1:c2:45:36 192.168.10.168 Mac 01:ea:08:a1:c2:45:36\n\
          1798072756 00:00:00:00:00:00 192.168.10.250 BadZeroMac *\n\
          1798072756 11:22:33:44:55:00 0.0.0.0 BadZeroIp *\n\
          1798072756 aa:bb:cc:dd:ee:9a 192.168.10.188 PeerBssid *\n",
@@ -1810,7 +1811,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     assert!(fttr1.contains(r#""port_count":2"#), "{fttr1}");
     assert!(fttr1.contains(r#""ports_up":0"#), "{fttr1}");
     assert!(
-        fttr1.contains(r#""ports":[{"name":"LAN1","port":1,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}]"#),
+        fttr1.contains(r#""ports":[{"name":"LAN1","port":1,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0,"admin_locked":false,"duplex":"","speed_mode":"","rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0,"me_inst":0},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0,"admin_locked":false,"duplex":"","speed_mode":"","rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0,"me_inst":0}]"#),
         "{fttr1}"
     );
 
@@ -1861,8 +1862,16 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     assert!(fttr2.contains(r#""port_count":2"#), "{fttr2}");
     assert!(fttr2.contains(r#""ports_up":1"#), "{fttr2}");
     assert!(
-        fttr2.contains(r#""ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000,"max_speed_mbps":1000,"vlan_id":10},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}]"#),
+        fttr2.contains(r#""ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000,"max_speed_mbps":1000,"vlan_id":10,"admin_locked":false,"duplex":"","speed_mode":"","rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0,"me_inst":0},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0,"admin_locked":false,"duplex":"","speed_mode":"","rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0,"me_inst":0}]"#),
         "{fttr2}"
+    );
+    assert!(
+        fttr2.contains(r#""mac":"ea:08:a1:c2:45:36","ip":"192.168.10.168","hostname":"Mac""#),
+        "expected enriched client ip/hostname in {fttr2}"
+    );
+    assert!(
+        fttr2.contains(r#""mac":"aa:bb:cc:dd:ee:77","ip":"192.168.10.77","hostname":"KeepName""#),
+        "expected existing client ip/hostname preserved in {fttr2}"
     );
 
     // 4. Test DHCP-only IP enrichment (no ARP entry) + lone non-FTTR node still never gets FTTR ports
@@ -1895,6 +1904,667 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     assert!(non_fttr3.contains(r#""port_count":0"#), "{non_fttr3}");
     assert!(non_fttr3.contains(r#""ports_up":0"#), "{non_fttr3}");
     assert!(non_fttr3.contains(r#""ports":[]"#), "{non_fttr3}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fttr_cross_join_full_telemetry_olt_rx_null_and_capabilities_elevation() {
+    let dir = tmp_dir("fttr_full_telemetry");
+    let sys = dir.join("sys");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n\toption arch_mode 'zmesh_hybrid'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_status.json"),
+        r#"{"version":"1.2.0","role":"controller","al_mac":"aa:bb:cc:dd:ee:01","nodes_total":3,"nodes_online":3}"#,
+    )
+    .unwrap();
+    // FTTR node ALREADY has non-empty stub ports -> FTTR status MUST still load & cross-join!
+    // Second node is zte_oem without FTTR match -> capabilities still elevated.
+    // Third node is non-FTTR owrt_ubus -> capabilities untouched, no fttr_matched.
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":3,"nodes":[
+            {"node_id":"fttr-1","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","fw_ver":"","hw_ver":"","role":"agent","enrolled":true,"online":true,"capabilities":{"led":true,"locate":false,"reboot":false,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false},"ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000}]},
+            {"node_id":"zte-unmatched","al_mac":"78:52:37:00:00:99","model":"G1612-C","proto_id":"zte_oem","backhaul_type":"ethernet","backhaul_port":"lan1","role":"agent","enrolled":true,"online":true,"capabilities":{"led":false,"locate":true,"reboot":false,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false}},
+            {"node_id":"owrt-peer","al_mac":"aa:11:22:33:44:55","model":"AX6000","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","role":"agent","ssh_managed":true,"online":true,"capabilities":{"led":false,"locate":false,"reboot":true,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false}}
+        ]}"#,
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"hw_ready":true,"onus":[{
+            "onu_id":2,
+            "sn":"3930423942A6D88E",
+            "alias":"客厅从光猫",
+            "model":"ZXEN G2760",
+            "online":true,
+            "blocked":false,
+            "state":"O5",
+            "distance_m":128.4,
+            "onu_rx_dbm":-16.25,
+            "onu_tx_dbm":2.35,
+            "olt_rx_dbm":-40.0,
+            "hw_ver":"V2.1",
+            "fw_ver_active":"V6.0.10P1N1",
+            "fw_ver_standby":"V6.0.10P1N0",
+            "omcc_ver":"0xa0",
+            "mib_me_count":142,
+            "mib_vendor_me_count":19,
+            "rate_limit_us_kbps":500000,
+            "rate_limit_ds_kbps":1000000,
+            "alarms":[{"me_class":11,"inst":257,"code":1,"name":"LOS"}],
+            "unis":[
+                {"port":1,"link":true,"speed_mbps":2500,"max_speed_mbps":2500,"vlan_id":100,"admin_locked":false,"duplex":"full","speed_mode":"auto","rx_bytes":987654,"tx_bytes":123456,"rx_packets":1000,"tx_packets":500,"crc_errors":2,"drop_events":1,"me_inst":257},
+                {"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0,"admin_locked":true,"duplex":"half","speed_mode":"100m","rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0,"me_inst":258}
+            ]
+        }]}"#,
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100p_17n6();
+    let resp = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body);
+    let nodes_body = find_json_array_body(&body, "nodes").expect("nodes");
+    let nodes = crate::domains_net::split_json_array_objects(nodes_body);
+    assert_eq!(nodes.len(), 3);
+
+    let fttr = nodes
+        .iter()
+        .find(|n| n.contains(r#""node_id":"fttr-1""#))
+        .expect("fttr-1");
+    assert!(fttr.contains(r#""fttr_matched":true"#), "{fttr}");
+    assert!(fttr.contains(r#""onu_id":2"#), "{fttr}");
+    assert!(fttr.contains(r#""fttr_alias":"客厅从光猫""#), "{fttr}");
+    assert!(fttr.contains(r#""fttr_state":"O5""#), "{fttr}");
+    assert!(fttr.contains(r#""fttr_blocked":false"#), "{fttr}");
+    assert!(fttr.contains(r#""fw_ver":"V6.0.10P1N1""#), "{fttr}");
+    assert!(fttr.contains(r#""hw_ver":"V2.1""#), "{fttr}");
+    assert!(fttr.contains(r#""fw_ver_active":"V6.0.10P1N1""#), "{fttr}");
+    assert!(fttr.contains(r#""fw_ver_standby":"V6.0.10P1N0""#), "{fttr}");
+    assert!(fttr.contains(r#""omcc_ver":"0xa0""#), "{fttr}");
+    assert!(fttr.contains(r#""distance_m":128.4"#), "{fttr}");
+    assert!(fttr.contains(r#""onu_rx_dbm":-16.25"#), "{fttr}");
+    assert!(fttr.contains(r#""onu_tx_dbm":2.35"#), "{fttr}");
+    assert!(fttr.contains(r#""olt_rx_dbm":null"#), "-40.0 must map to null: {fttr}");
+    assert!(fttr.contains(r#""mib_me_count":142"#), "{fttr}");
+    assert!(fttr.contains(r#""mib_vendor_me_count":19"#), "{fttr}");
+    assert!(fttr.contains(r#""rate_limit_us_kbps":500000"#), "{fttr}");
+    assert!(fttr.contains(r#""rate_limit_ds_kbps":1000000"#), "{fttr}");
+    assert!(
+        fttr.contains(r#""alarms":[{"me_class":11,"inst":257,"code":1,"name":"LOS"}]"#),
+        "{fttr}"
+    );
+    assert!(
+        fttr.contains(r#""capabilities":{"led":true,"locate":false,"reboot":true,"radio_cfg":true,"radio_override":true,"upgrade":false,"firmware_upgrade":false,"ports":true,"steer":true,"kick":true,"fttr_control":true}"#),
+        "{fttr}"
+    );
+    assert!(fttr.contains(r#""admin_locked":true"#), "{fttr}");
+    assert!(fttr.contains(r#""duplex":"full""#), "{fttr}");
+    assert!(fttr.contains(r#""speed_mode":"auto""#), "{fttr}");
+    assert!(fttr.contains(r#""rx_bytes":987654"#), "{fttr}");
+    assert!(fttr.contains(r#""tx_bytes":123456"#), "{fttr}");
+    assert!(fttr.contains(r#""rx_packets":1000"#), "{fttr}");
+    assert!(fttr.contains(r#""tx_packets":500"#), "{fttr}");
+    assert!(fttr.contains(r#""crc_errors":2"#), "{fttr}");
+    assert!(fttr.contains(r#""drop_events":1"#), "{fttr}");
+    assert!(fttr.contains(r#""me_inst":257"#), "{fttr}");
+
+    // Unmatched zte_oem still gets elevated capabilities (preserving locate:true)
+    let zte_unmatched = nodes
+        .iter()
+        .find(|n| n.contains(r#""node_id":"zte-unmatched""#))
+        .expect("zte-unmatched");
+    assert!(!zte_unmatched.contains(r#""fttr_matched""#), "{zte_unmatched}");
+    assert!(
+        zte_unmatched.contains(r#""capabilities":{"led":false,"locate":true,"reboot":true,"radio_cfg":true,"radio_override":true,"upgrade":false,"firmware_upgrade":false,"ports":true,"steer":true,"kick":true,"fttr_control":true}"#),
+        "{zte_unmatched}"
+    );
+
+    // Non-FTTR peer keeps original capabilities without fttr_control
+    let owrt = nodes
+        .iter()
+        .find(|n| n.contains(r#""node_id":"owrt-peer""#))
+        .expect("owrt-peer");
+    assert!(!owrt.contains(r#""fttr_matched""#), "{owrt}");
+    assert!(!owrt.contains(r#""fttr_control""#), "{owrt}");
+    assert!(owrt.contains(r#""radio_cfg":false"#), "{owrt}");
+
+    // Top-level olt_rx_supported:false forces olt_rx_dbm to null even when numeric value > -39.9
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"hw_ready":true,"olt_rx_supported":false,"onus":[{"onu_id":2,"sn":"3930423942A6D88E","online":true,"olt_rx_dbm":-18.5,"unis":[]}]}"#,
+    )
+    .unwrap();
+    let resp2 = handle_wireless_mesh_get(Some(&sys), &board);
+    let b2 = String::from_utf8_lossy(&resp2.body);
+    let fttr_b2 = crate::domains_net::split_json_array_objects(
+        find_json_array_body(&b2, "nodes").unwrap(),
+    )
+    .into_iter()
+    .find(|n| n.contains(r#""node_id":"fttr-1""#))
+    .unwrap();
+    assert!(fttr_b2.contains(r#""olt_rx_dbm":null"#), "{fttr_b2}");
+
+    // Valid olt_rx_dbm (> -39.9 and olt_rx_supported != false) is preserved
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"hw_ready":true,"olt_rx_supported":true,"onus":[{"onu_id":2,"sn":"3930423942A6D88E","online":true,"olt_rx_dbm":-19.25,"unis":[]}]}"#,
+    )
+    .unwrap();
+    let resp3 = handle_wireless_mesh_get(Some(&sys), &board);
+    let b3 = String::from_utf8_lossy(&resp3.body);
+    let fttr_b3 = crate::domains_net::split_json_array_objects(
+        find_json_array_body(&b3, "nodes").unwrap(),
+    )
+    .into_iter()
+    .find(|n| n.contains(r#""node_id":"fttr-1""#))
+    .unwrap();
+    assert!(fttr_b3.contains(r#""olt_rx_dbm":-19.25"#), "{fttr_b3}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parent_mac_hop1_managed_agent_fallback_and_guards() {
+    let raw = r#"{"nodes":[
+        {"node_id":"local-ctrl","al_mac":"aa:bb:cc:dd:ee:01","role":"controller","hops":0,"parent_mac":"","online":true},
+        {"node_id":"hop1-empty","al_mac":"11:22:33:44:55:01","role":"agent","hops":1,"parent_mac":"","enrolled":true,"online":true},
+        {"node_id":"hop2-empty","al_mac":"11:22:33:44:55:02","role":"agent","hops":2,"parent_mac":"","enrolled":true,"online":true},
+        {"node_id":"hop1-explicit","al_mac":"11:22:33:44:55:03","role":"agent","hops":1,"parent_mac":"de:ad:be:ef:00:01","enrolled":true,"online":true},
+        {"node_id":"hop1-unmanaged","al_mac":"11:22:33:44:55:04","role":"agent","hops":1,"parent_mac":"","managed":false,"online":true}
+    ]}"#;
+    let rooms = BTreeMap::new();
+    let ctrl_part = super::topology::normalize_and_partition_nodes_for_role(
+        raw,
+        &rooms,
+        Some("AA:BB:CC:DD:EE:01"),
+        "controller",
+    );
+    let find_m = |id: &str| {
+        ctrl_part
+            .managed_json
+            .iter()
+            .find(|n| n.contains(&format!(r#""node_id":"{id}""#)))
+            .cloned()
+            .unwrap()
+    };
+    assert!(find_m("local-ctrl").contains(r#""parent_mac":"""#));
+    assert!(find_m("hop1-empty").contains(r#""parent_mac":"aa:bb:cc:dd:ee:01""#));
+    assert!(find_m("hop2-empty").contains(r#""parent_mac":"""#));
+    assert!(find_m("hop1-explicit").contains(r#""parent_mac":"de:ad:be:ef:00:01""#));
+    assert_eq!(ctrl_part.discovered_json.len(), 1);
+    assert!(ctrl_part.discovered_json[0].contains(r#""parent_mac":"""#));
+
+    // When local role is "agent", never fill parent_mac with local_al_mac
+    let agent_part = super::topology::normalize_and_partition_nodes_for_role(
+        raw,
+        &rooms,
+        Some("aa:bb:cc:dd:ee:02"),
+        "agent",
+    );
+    let hop1_agent = agent_part
+        .managed_json
+        .iter()
+        .find(|n| n.contains(r#""node_id":"hop1-empty""#))
+        .unwrap();
+    assert!(hop1_agent.contains(r#""parent_mac":"""#), "{hop1_agent}");
+}
+
+#[test]
+fn zte_acd_multi_bss_and_advanced_mesh_config_get_post_and_validation() {
+    let dir = tmp_dir("zte_acd_advanced_cfg");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+
+    // 1. Defaults when options omitted
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n",
+    )
+    .unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+    let r_def = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(r_def.status, 200);
+    let b_def = String::from_utf8_lossy(&r_def.body);
+    assert!(b_def.contains(r#""zte_acd":false"#), "{b_def}");
+    assert!(b_def.contains(r#""guest_enabled":false"#), "{b_def}");
+    assert!(b_def.contains(r#""guest_ssid":"""#), "{b_def}");
+    assert!(b_def.contains(r#""has_guest_key":false"#), "{b_def}");
+    assert!(b_def.contains(r#""iot_enabled":false"#), "{b_def}");
+    assert!(b_def.contains(r#""iot_ssid":"""#), "{b_def}");
+    assert!(b_def.contains(r#""has_iot_key":false"#), "{b_def}");
+    assert!(b_def.contains(r#""hidden":false"#), "{b_def}");
+    assert!(b_def.contains(r#""acl_mode":"disabled""#), "{b_def}");
+    assert!(b_def.contains(r#""acl_macs":[]"#), "{b_def}");
+    assert!(b_def.contains(r#""beacon_interval":100"#), "{b_def}");
+    assert!(b_def.contains(r#""max_hop":4"#), "{b_def}");
+    assert!(b_def.contains(r#""txpower_2g":0"#), "{b_def}");
+    assert!(b_def.contains(r#""txpower_5g":0"#), "{b_def}");
+
+    // 2. Populated UCI config: GET emits all fields and never leaks guest_key / iot_key
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\
+         \toption enabled '1'\n\
+         \toption arch_mode 'zmesh_hybrid'\n\
+         \toption zte_acd '1'\n\
+         \toption guest_enabled '1'\n\
+         \toption guest_ssid 'Ferro-Guest'\n\
+         \toption guest_key 'GuestSecret99!'\n\
+         \toption iot_enabled '1'\n\
+         \toption iot_ssid 'Ferro-IoT'\n\
+         \toption iot_key 'IoTSecret88!'\n\
+         \toption hidden '1'\n\
+         \toption acl_mode 'allow'\n\
+         \tlist acl_mac 'AA:BB:CC:DD:EE:01'\n\
+         \tlist acl_mac '11-22-33-44-55-66'\n\
+         \toption beacon_interval '120'\n\
+         \toption max_hop '3'\n\
+         \toption txpower_2g '75'\n\
+         \toption txpower_5g '100'\n",
+    )
+    .unwrap();
+    let r_get = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(r_get.status, 200);
+    let b_get = String::from_utf8_lossy(&r_get.body);
+    assert!(b_get.contains(r#""zte_acd":true"#), "{b_get}");
+    assert!(b_get.contains(r#""guest_enabled":true"#), "{b_get}");
+    assert!(b_get.contains(r#""guest_ssid":"Ferro-Guest""#), "{b_get}");
+    assert!(b_get.contains(r#""has_guest_key":true"#), "{b_get}");
+    assert!(b_get.contains(r#""iot_enabled":true"#), "{b_get}");
+    assert!(b_get.contains(r#""iot_ssid":"Ferro-IoT""#), "{b_get}");
+    assert!(b_get.contains(r#""has_iot_key":true"#), "{b_get}");
+    assert!(b_get.contains(r#""hidden":true"#), "{b_get}");
+    assert!(b_get.contains(r#""acl_mode":"allow""#), "{b_get}");
+    assert!(
+        b_get.contains(r#""acl_macs":["aa:bb:cc:dd:ee:01","11:22:33:44:55:66"]"#),
+        "{b_get}"
+    );
+    assert!(b_get.contains(r#""beacon_interval":120"#), "{b_get}");
+    assert!(b_get.contains(r#""max_hop":3"#), "{b_get}");
+    assert!(b_get.contains(r#""txpower_2g":75"#), "{b_get}");
+    assert!(b_get.contains(r#""txpower_5g":100"#), "{b_get}");
+    assert!(!b_get.contains("GuestSecret99!"), "guest_key leaked in GET!");
+    assert!(!b_get.contains("IoTSecret88!"), "iot_key leaked in GET!");
+
+    // 3. Valid POST save stages non-secret fields and NEVER echoes/persists guest_key / iot_key
+    let r_ok = handle_wireless_mesh_post(
+        &make_req(
+            r#"{"action":"save","zte_acd":true,"guest_enabled":true,"guest_ssid":"MyGuest","guest_key":"TopSecretGuestKey1","iot_enabled":true,"iot_ssid":"MyIoT","iot_key":"TopSecretIoTKey2","hidden":true,"acl_mode":"deny","acl_macs":["AA-BB-CC-DD-EE-01","11:22:33:44:55:66"],"beacon_interval":200,"max_hop":6,"txpower_2g":60,"txpower_5g":85}"#,
+        ),
+        Some(&sys),
+        &tx,
+        &board,
+        "acd-save-ok",
+    );
+    assert_eq!(r_ok.status, 200, "{}", String::from_utf8_lossy(&r_ok.body));
+    let ok_body = String::from_utf8_lossy(&r_ok.body);
+    assert!(!ok_body.contains("TopSecretGuestKey1"), "guest_key leaked in POST resp!");
+    assert!(!ok_body.contains("TopSecretIoTKey2"), "iot_key leaked in POST resp!");
+    let tsv = fs::read_to_string(tx.join("wireless_mesh.tsv")).unwrap();
+    assert!(tsv.contains("zte_acd\ttrue"), "{tsv}");
+    assert!(tsv.contains("guest_enabled\ttrue"), "{tsv}");
+    assert!(tsv.contains("guest_ssid\tMyGuest"), "{tsv}");
+    assert!(tsv.contains("iot_enabled\ttrue"), "{tsv}");
+    assert!(tsv.contains("iot_ssid\tMyIoT"), "{tsv}");
+    assert!(tsv.contains("hidden\ttrue"), "{tsv}");
+    assert!(tsv.contains("acl_mode\tdeny"), "{tsv}");
+    assert!(
+        tsv.contains("acl_macs\taa:bb:cc:dd:ee:01,11:22:33:44:55:66"),
+        "{tsv}"
+    );
+    assert!(tsv.contains("beacon_interval\t200"), "{tsv}");
+    assert!(tsv.contains("max_hop\t6"), "{tsv}");
+    assert!(tsv.contains("txpower_2g\t60"), "{tsv}");
+    assert!(tsv.contains("txpower_5g\t85"), "{tsv}");
+    assert!(!tsv.contains("TopSecretGuestKey1"), "guest_key leaked in TSV!");
+    assert!(!tsv.contains("TopSecretIoTKey2"), "iot_key leaked in TSV!");
+
+    // 4. Strict validation guards (all must reject with 400)
+    for bad in [
+        r#"{"action":"save","beacon_interval":19}"#,
+        r#"{"action":"save","beacon_interval":1001}"#,
+        r#"{"action":"save","beacon_interval":-10}"#,
+        r#"{"action":"save","max_hop":0}"#,
+        r#"{"action":"save","max_hop":9}"#,
+        r#"{"action":"save","txpower_2g":101}"#,
+        r#"{"action":"save","txpower_2g":-1}"#,
+        r#"{"action":"save","txpower_5g":101}"#,
+        r#"{"action":"save","acl_mode":"block_all"}"#,
+        r#"{"action":"save","acl_macs":["not-a-mac"]}"#,
+        r#"{"action":"save","acl_macs":["00:00:00:00:00:00"]}"#,
+        r#"{"action":"save","acl_macs":["ff:ff:ff:ff:ff:ff"]}"#,
+        r#"{"action":"save","guest_key":"short"}"#,
+        r#"{"action":"save","iot_key":"1234567"}"#,
+    ] {
+        let r = handle_wireless_mesh_post(&make_req(bad), Some(&sys), &tx, &board, "acd-bad");
+        assert_eq!(r.status, 400, "{bad} -> {}", String::from_utf8_lossy(&r.body));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_action_zmesh_rpc_validation_and_frames_dump() {
+    let dir = tmp_dir("node_action_rpc_frames");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n",
+    )
+    .unwrap();
+
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_srv = Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        for _ in 0..10 {
+            let Ok((mut conn, _)) = listener.accept() else {
+                break;
+            };
+            let mut rdr = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = rdr.read_line(&mut line);
+            cap_srv.lock().unwrap().push(line.clone());
+            let resp = if line.contains("zmesh.debug.frames") {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"count":2,"frames":[{"ts_ms":1001,"dir":"rx","ethertype":"0x893a","msg_type":"0x000b","al_mac":"90:b9:42:a6:d8:8e","hex":"0000000b00010080"},{"ts_ms":1002,"dir":"tx","ethertype":"0x893a","msg_type":"0x8003","al_mac":"90:b9:42:a6:d8:8e","hex":"0000800300020080"}]}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"action":"dispatched"}}"#
+            };
+            let _ = writeln!(conn, "{resp}");
+            let _ = conn.flush();
+        }
+    });
+
+    let board = BoardCapabilities::g100p_17n6();
+
+    // 1. Valid set_radio, channel_pref_query, map_policy, assoc_ctrl, steer, wireless_sync, led, frames_dump,
+    //    plus UI aliases util_threshold_pct and validity_s
+    let valid_reqs = [
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"5G","channel":36,"bw_mhz":80,"txpower":90}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"channel_pref_query","band":"5g"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_2g":-78,"rssi_5g":-70,"report_interval_s":30,"chan_util_thresh":80}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","bssid":"90:b9:42:a6:d8:8f","block":true,"validity_sec":60}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":true}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"wireless_sync"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"led","enabled":false}"#,
+        r#"{"action":"frames_dump","al_mac":"90:b9:42:a6:d8:8e"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_2g":-76,"rssi_5g":-72,"report_interval_s":30,"util_threshold_pct":75}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_s":180}"#,
+    ];
+    for (idx, body) in valid_reqs.iter().enumerate() {
+        let r = handle_wireless_mesh_post(&make_req(body), Some(&sys), &tx, &board, "na-ok");
+        assert_eq!(
+            r.status,
+            200,
+            "case {idx} ({body}) -> {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        if idx == 7 {
+            let rb = String::from_utf8_lossy(&r.body);
+            assert!(rb.contains(r#""count":2"#), "{rb}");
+            assert!(rb.contains(r#""msg_type":"0x000b""#), "{rb}");
+            assert!(rb.contains(r#""frames":[{"#), "{rb}");
+        }
+    }
+
+    // 2. Strict validation rejects malformed inputs before touching the socket
+    for bad in [
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"7g","channel":36}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"2g","channel":36}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"2g","bw_mhz":80}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"5g","txpower":101}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_5g":10}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","report_interval_s":300}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","chan_util_thresh":256}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"bad-mac","block":true}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_sec":70000}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":"yes"}"#,
+        r#"{"action":"frames_dump","al_mac":"not-a-mac"}"#,
+    ] {
+        let r = handle_wireless_mesh_post(&make_req(bad), Some(&sys), &tx, &board, "na-bad");
+        assert_eq!(r.status, 400, "{bad} -> {}", String::from_utf8_lossy(&r.body));
+    }
+
+    srv.join().unwrap();
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 10);
+    assert!(reqs[0].contains(r#""action":"set_radio""#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""band":"5g""#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""channel":36"#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""bw_mhz":80"#), "{}", reqs[0]);
+    assert!(reqs[0].contains(r#""txpower":90"#), "{}", reqs[0]);
+    assert!(reqs[1].contains(r#""action":"channel_pref_query""#), "{}", reqs[1]);
+    assert!(reqs[2].contains(r#""action":"map_policy""#), "{}", reqs[2]);
+    assert!(reqs[2].contains(r#""rssi_2g":-78"#), "{}", reqs[2]);
+    assert!(reqs[2].contains(r#""rssi_5g":-70"#), "{}", reqs[2]);
+    assert!(reqs[2].contains(r#""report_interval_s":30"#), "{}", reqs[2]);
+    assert!(reqs[2].contains(r#""chan_util_thresh":80"#), "{}", reqs[2]);
+    assert!(reqs[3].contains(r#""action":"assoc_ctrl""#), "{}", reqs[3]);
+    assert!(reqs[3].contains(r#""block":true"#), "{}", reqs[3]);
+    assert!(reqs[3].contains(r#""validity_sec":60"#), "{}", reqs[3]);
+    assert!(reqs[4].contains(r#""action":"steer""#), "{}", reqs[4]);
+    assert!(reqs[4].contains(r#""dst_bssid":"aa:bb:cc:dd:ee:11""#), "{}", reqs[4]);
+    assert!(reqs[4].contains(r#""disassoc_imminent":true"#), "{}", reqs[4]);
+    assert!(reqs[5].contains(r#""action":"wireless_sync""#), "{}", reqs[5]);
+    assert!(reqs[6].contains(r#""action":"led_off""#), "{}", reqs[6]);
+    assert!(reqs[7].contains(r#""method":"zmesh.debug.frames""#), "{}", reqs[7]);
+    assert!(reqs[7].contains(r#""al_mac":"90:b9:42:a6:d8:8e""#), "{}", reqs[7]);
+    assert!(reqs[8].contains(r#""chan_util_thresh":75"#), "{}", reqs[8]);
+    assert!(reqs[9].contains(r#""validity_sec":180"#), "{}", reqs[9]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
+    let dir = tmp_dir("fttr_node_action_routing");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption arch_mode 'zmesh_hybrid'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"hw_ready":true,"onus":[{"onu_id":3,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[]}]}"#,
+    )
+    .unwrap();
+
+    // Mock zmeshd socket serves nodes.list (for non-FTTR lookup) + node.action reboot fallback
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured_rpc = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_srv = Arc::clone(&captured_rpc);
+    let srv = thread::spawn(move || {
+        // Expect 3 RPC calls:
+        // 1. zmesh.nodes.list during non-FTTR reboot ONU lookup
+        // 2. zmesh.node.action reboot fallback for non-FTTR node
+        // 3. zmesh.nodes.list during non-FTTR isolate ONU lookup (which returns 404)
+        for _ in 0..3 {
+            let Ok((mut conn, _)) = listener.accept() else {
+                break;
+            };
+            let mut rdr = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = rdr.read_line(&mut line);
+            cap_srv.lock().unwrap().push(line.clone());
+            let resp = if line.contains("zmesh.nodes.list") {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"count":2,"nodes":[
+                    {"node_id":"fttr-3","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","online":true},
+                    {"node_id":"owrt-1","al_mac":"aa:bb:cc:dd:ee:99","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","online":true}
+                ]}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"al_mac":"aa:bb:cc:dd:ee:99","action":"reboot"}}"#
+            };
+            let _ = writeln!(conn, "{resp}");
+            let _ = conn.flush();
+        }
+    });
+
+    let board = BoardCapabilities::g100p_17n6();
+
+    // 1. All FTTR actions resolved by al_mac -> routed to zte.fttr (NOT zmeshd.sock!)
+    let fttr_cases = [
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"reboot"}"#,
+            "omci_reboot",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"re_register"}"#,
+            "reboot_onu",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"isolate"}"#,
+            "isolate_onu",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"unisolate"}"#,
+            "unisolate_onu",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"mib_reset"}"#,
+            "mib_reset",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"mib_upload_ro"}"#,
+            "mib_upload_ro",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"refresh_alarms"}"#,
+            "refresh_alarms",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":1,"admin_locked":true}"#,
+            "uni_admin",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":2,"speed_mode":"1000m","duplex":"full","vlan_id":20}"#,
+            "uni_config",
+            3u64,
+        ),
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit","us_kbps":200000,"ds_kbps":500000}"#,
+            "onu_rate_limit",
+            3u64,
+        ),
+        // Explicit onu_id overrides lookup
+        (
+            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"refresh_alarms","onu_id":7}"#,
+            "refresh_alarms",
+            7u64,
+        ),
+    ];
+
+    for (body, expected_cmd, expected_oid) in fttr_cases {
+        let r = handle_wireless_mesh_post(&make_req(body), Some(&sys), &tx, &board, "fttr-act");
+        assert_eq!(r.status, 200, "{body} -> {}", String::from_utf8_lossy(&r.body));
+        let rb = String::from_utf8_lossy(&r.body);
+        assert!(rb.contains(r#""via":"zte.fttr""#), "{rb}");
+        assert!(rb.contains(&format!(r#""cmd":"{expected_cmd}""#)), "{rb}");
+        assert!(rb.contains(&format!(r#""onu_id":{expected_oid}"#)), "{rb}");
+    }
+
+    // Verify exact logged ubus payloads matching zte_fttrd.c act_policy
+    let log = fs::read_to_string(sys.join("tmp/zte-fttr-actions.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), fttr_cases.len(), "{log}");
+    assert_eq!(lines[0], r#"{"cmd":"omci_reboot","onu_id":3}"#);
+    assert_eq!(lines[1], r#"{"cmd":"reboot_onu","onu_id":3}"#);
+    assert_eq!(lines[7], r#"{"cmd":"uni_admin","onu_id":3,"port":1,"enable":false}"#);
+    assert_eq!(
+        lines[8],
+        r#"{"cmd":"uni_config","onu_id":3,"port":2,"speed_mode":"1000f","vlan_id":20}"#
+    );
+    assert_eq!(
+        lines[9],
+        r#"{"cmd":"onu_rate_limit","onu_id":3,"rate_us_kbps":200000,"rate_ds_kbps":500000}"#
+    );
+    assert_eq!(lines[10], r#"{"cmd":"refresh_alarms","onu_id":7}"#);
+
+    // 2. Non-FTTR node `reboot` falls back cleanly to `zmesh.node.action` JSON-RPC
+    let r_fallback = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"node_action","al_mac":"aa:bb:cc:dd:ee:99","node_action":"reboot"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "non-fttr-reboot",
+    );
+    assert_eq!(
+        r_fallback.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_fallback.body)
+    );
+    assert!(
+        !String::from_utf8_lossy(&r_fallback.body).contains(r#""via":"zte.fttr""#),
+        "{}",
+        String::from_utf8_lossy(&r_fallback.body)
+    );
+
+    // 3. Pure FTTR action on non-FTTR node without explicit onu_id returns 404 FTTR_ONU_NOT_FOUND
+    let r_nf = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"node_action","al_mac":"aa:bb:cc:dd:ee:99","node_action":"isolate"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "non-fttr-isolate",
+    );
+    assert_eq!(r_nf.status, 404, "{}", String::from_utf8_lossy(&r_nf.body));
+    assert!(String::from_utf8_lossy(&r_nf.body).contains("FTTR_ONU_NOT_FOUND"));
+
+    // 4. FTTR action parameter validation guards (400)
+    for bad in [
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":0,"admin_locked":true}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":1}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1,"duplex":"invalid"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1,"vlan_id":5000}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit"}"#,
+        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit","us_kbps":-5}"#,
+    ] {
+        let r = handle_wireless_mesh_post(&make_req(bad), Some(&sys), &tx, &board, "fttr-bad");
+        assert_eq!(r.status, 400, "{bad} -> {}", String::from_utf8_lossy(&r.body));
+    }
+
+    srv.join().unwrap();
+    let rpcs = captured_rpc.lock().unwrap();
+    assert_eq!(rpcs.len(), 3, "{rpcs:?}");
+    assert!(rpcs[0].contains(r#""method":"zmesh.nodes.list""#));
+    assert!(rpcs[1].contains(r#""method":"zmesh.node.action""#));
+    assert!(rpcs[1].contains(r#""al_mac":"aa:bb:cc:dd:ee:99""#));
+    assert!(rpcs[1].contains(r#""action":"reboot""#));
+    assert!(rpcs[2].contains(r#""method":"zmesh.nodes.list""#));
 
     let _ = fs::remove_dir_all(&dir);
 }

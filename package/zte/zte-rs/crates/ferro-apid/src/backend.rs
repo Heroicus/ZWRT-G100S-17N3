@@ -1529,37 +1529,269 @@ pub fn handle_policy_metadata(policy_gen: u64, board: &BoardCapabilities) -> Htt
 }
 
 // ---------------------------------------------------------------------------
-// FTTR Capability Truth & Laser Safety (`/api/wireless/fttr`, `/api/wireless/fttr/laser`)
+// FTTR Capability Truth, Sub-ONT Control & OMCI MIB Browser
+// (`/api/wireless/fttr`, `/api/wireless/fttr/laser`,
+//  `/api/wireless/fttr/onu`, `/api/wireless/fttr/mib`)
 // backed by real `zte-npu-ctl::fttr` + `zte-fttrd` ubus live telemetry fusion
 // ---------------------------------------------------------------------------
 
-fn extract_json_f64_field(json: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{key}\"");
-    let mut pos = 0usize;
-    while let Some(idx) = json[pos..].find(&needle) {
-        let after = &json[pos + idx + needle.len()..];
-        let after_ws = after.trim_start();
-        if let Some(val_start) = after_ws.strip_prefix(':') {
-            let v = val_start.trim_start();
-            let bytes = v.as_bytes();
-            let mut end = 0usize;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_digit()
-                    || matches!(bytes[end], b'-' | b'+' | b'.' | b'e' | b'E'))
-            {
-                end += 1;
-            }
-            if end > 0 {
-                if let Ok(num) = v[..end].parse::<f64>() {
-                    if num.is_finite() {
-                        return Some(num);
+fn unescape_json_quoted(quoted: &str) -> Option<String> {
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let mut chars = inner.chars();
+    let mut out = String::with_capacity(inner.len());
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
                     }
                 }
+                other => out.push(other),
             }
+        } else {
+            out.push(ch);
         }
-        pos += idx + needle.len();
     }
-    None
+    Some(out)
+}
+
+fn extract_top_json_string(obj: &str, key: &str) -> Option<String> {
+    let raw = crate::infra::json::extract_json_value_raw(obj, key)?;
+    unescape_json_quoted(raw)
+}
+
+fn extract_top_json_u64(obj: &str, key: &str) -> Option<u64> {
+    let raw = crate::infra::json::extract_json_value_raw(obj, key)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn extract_top_json_u64_or_hex(obj: &str, key: &str) -> Option<u64> {
+    if let Some(v) = extract_top_json_u64(obj, key) {
+        return Some(v);
+    }
+    let s = extract_top_json_string(obj, key)?;
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn extract_top_json_bool(obj: &str, key: &str) -> Option<bool> {
+    match crate::infra::json::extract_json_value_raw(obj, key)? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn extract_top_json_bool_flex(obj: &str, key: &str) -> Option<bool> {
+    match crate::infra::json::extract_json_value_raw(obj, key)? {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn extract_top_json_f64(obj: &str, key: &str) -> Option<f64> {
+    let raw = crate::infra::json::extract_json_value_raw(obj, key)?;
+    if raw.is_empty()
+        || raw.starts_with('"')
+        || matches!(raw, "null" | "true" | "false")
+        || raw.starts_with('{')
+        || raw.starts_with('[')
+    {
+        return None;
+    }
+    raw.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn slice_balanced_val_at(s: &str, start: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    match bytes[start] {
+        b'"' => {
+            let mut i = start + 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    return Some(&s[start..=i]);
+                }
+                i += 1;
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let close = if bytes[start] == b'{' { b'}' } else { b']' };
+            let mut i = start;
+            let mut d = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => d += 1,
+                        b'}' | b']' => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                return (b == close).then_some(&s[start..=i]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
+            {
+                i += 1;
+            }
+            (i > start).then_some(&s[start..i])
+        }
+    }
+}
+
+/// Extract all top-level `(key, raw_json_value)` pairs from a JSON `{ ... }` object slice.
+fn iter_json_object_fields(obj: &str) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    let trimmed = obj.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return out;
+    };
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        let Some(key_quoted) = slice_balanced_val_at(inner, i) else {
+            break;
+        };
+        i += key_quoted.len();
+        let Some(key) = unescape_json_quoted(key_quoted) else {
+            break;
+        };
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(val) = slice_balanced_val_at(inner, i) else {
+            break;
+        };
+        out.push((key, val));
+        i += val.len();
+    }
+    out
+}
+
+/// Map an ITU-T G.988 OMCI Managed Entity class ID to a human-readable label.
+fn omci_me_class_name(me_class: u64) -> &'static str {
+    match me_class {
+        2 => "ONU Data",
+        5 => "Cardholder",
+        6 => "Circuit Pack",
+        7 => "Software Image",
+        11 => "PPTP Ethernet UNI",
+        24 => "Ethernet PMHD",
+        45 => "MAC Bridge Service Profile",
+        47 => "MAC Bridge Port Config",
+        84 => "VLAN Tagging Filter",
+        89 => "Ethernet PMHD 2",
+        91 => "PPTP 802.11 UNI",
+        92 => "802.11 站点管理 1",
+        93 => "802.11 站点管理 2",
+        94 => "802.11 通用配置",
+        95 => "802.11 MAC/PHY 运维",
+        131 => "OLT-G",
+        134 => "IPv4 主机配置",
+        171 => "Extended VLAN Tagging",
+        247 => "ZTE 设备能力",
+        253 => "UNI 扩展 / 环路检测",
+        256 => "ONU-G",
+        257 => "ONU2-G",
+        262 => "T-CONT",
+        263 => "ANI-G",
+        264 => "UNI-G",
+        266 => "GEM Interworking TP",
+        268 => "GEM Port Network CTP",
+        272 => "GAL Ethernet Profile",
+        277 => "Priority Queue",
+        278 => "流量调度器 (Traffic Scheduler)",
+        280 => "Traffic Descriptor",
+        281 => "Multicast GEM Interworking TP",
+        296 => "Ethernet Frame Extended PM",
+        309 => "Multicast Ops Profile",
+        312 => "FEC PMHD",
+        329 => "VEIP",
+        332 => "增强安全控制 (OMCI Sec)",
+        340 => "BBF TR-069 管理服务器",
+        347 => "IPv6 主机配置",
+        65307 => "ZTE 射频私有 ME",
+        65314 => "ZTE Wi-Fi VAP 私有配置",
+        65315 => "ZTE Wi-Fi VAP 私有策略",
+        65320 => "ZTE PON/ANI 扩展 ME",
+        65529 => "CTC 扩展能力 ME",
+        65530 => "CTC LOID 认证 ME",
+        65280..=65535 => "ZTE 私有 ME",
+        _ => "OMCI ME",
+    }
 }
 
 /// Fuse raw `ubus call zte.fttr status` JSON into canonical `olt_live` object carrying
@@ -1571,57 +1803,123 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
     }
-    let hw_ready = extract_json_bool(trimmed, "hw_ready")?;
-    let laser_on_opt = extract_json_bool(trimmed, "laser_on");
-    let laser_guard_bool = extract_json_bool(trimmed, "laser_guard")
-        .or_else(|| extract_json_u64(trimmed, "laser_guard").map(|v| v != 0));
+    let hw_ready = extract_top_json_bool_flex(trimmed, "hw_ready")?;
+    let laser_on_opt = extract_top_json_bool_flex(trimmed, "laser_on");
+    let laser_guard_bool = extract_top_json_bool_flex(trimmed, "laser_guard");
     let laser_guard_str = if laser_guard_bool.is_none() {
-        extract_json_string(trimmed, "laser_guard")
+        extract_top_json_string(trimmed, "laser_guard")
     } else {
         None
     };
-    let laser_forced_off = extract_json_bool(trimmed, "laser_forced_off")
-        .or_else(|| extract_json_u64(trimmed, "laser_forced_off").map(|v| v != 0));
-    let calibrated = extract_json_bool(trimmed, "calibrated").unwrap_or(false);
-    let rogue_alarm = extract_json_bool(trimmed, "rogue_alarm").unwrap_or(false);
-    let bip_errors = extract_json_u64(trimmed, "bip_errors").unwrap_or(0);
-    let us_data_grant_bytes = extract_json_u64(trimmed, "us_data_grant_bytes");
-    let us_data_grant_mbps = extract_json_f64_field(trimmed, "us_data_grant_mbps");
-    let qw_period_s = extract_json_u64(trimmed, "qw_period_s");
-    let olt_tx_dbm = extract_json_f64_field(trimmed, "olt_tx_dbm");
-    let olt_bias_ma = extract_json_f64_field(trimmed, "olt_bias_ma");
-    let olt_temp_c = extract_json_f64_field(trimmed, "olt_temp_c");
-    let olt_vcc_v = extract_json_f64_field(trimmed, "olt_vcc_v");
+    let laser_forced_off = extract_top_json_bool_flex(trimmed, "laser_forced_off");
+    let calibrated = extract_top_json_bool_flex(trimmed, "calibrated").unwrap_or(false);
+    let rogue_alarm = extract_top_json_bool_flex(trimmed, "rogue_alarm").unwrap_or(false);
+    let bip_errors = extract_top_json_u64(trimmed, "bip_errors").unwrap_or(0);
+    let us_data_grant_bytes = extract_top_json_u64(trimmed, "us_data_grant_bytes");
+    let us_data_grant_mbps = extract_top_json_f64(trimmed, "us_data_grant_mbps");
+    let qw_period_s = extract_top_json_u64(trimmed, "qw_period_s");
+    let olt_tx_dbm = extract_top_json_f64(trimmed, "olt_tx_dbm");
+    let olt_bias_ma = extract_top_json_f64(trimmed, "olt_bias_ma");
+    let olt_temp_c = extract_top_json_f64(trimmed, "olt_temp_c");
+    let olt_vcc_v = extract_top_json_f64(trimmed, "olt_vcc_v");
+    let top_olt_rx_supported = extract_top_json_bool_flex(trimmed, "olt_rx_supported");
+
+    enum OmccVer {
+        None,
+        Num(u64),
+        Str(String),
+    }
+
+    struct ParsedFttrAlarm {
+        me_class: u64,
+        me_inst: u64,
+        bitmap_hex: String,
+    }
+
+    struct ParsedFttrUni {
+        port: u64,
+        me_inst: u64,
+        link: bool,
+        admin_locked: bool,
+        speed_mbps: u64,
+        max_speed_mbps: u64,
+        duplex: String,
+        speed_mode: String,
+        vlan_id: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        rx_packets: u64,
+        tx_packets: u64,
+        crc_errors: u64,
+        drop_events: u64,
+    }
 
     struct ParsedFttrOnu {
         onu_id: u64,
         sn: String,
         alias: String,
         model: String,
+        vendor_id: String,
+        hw_ver: String,
+        fw_ver_active: String,
+        fw_ver_standby: String,
+        fw_ver: String,
+        omcc_ver: OmccVer,
+        mib_me_count: u64,
+        mib_vendor_me_count: u64,
+        rate_limit_us_kbps: u64,
+        rate_limit_ds_kbps: u64,
         online: bool,
         blocked: bool,
         state: String,
         distance_m: Option<f64>,
         olt_rx_dbm: Option<f64>,
+        olt_rx_supported: bool,
         onu_rx_dbm: Option<f64>,
         onu_tx_dbm: Option<f64>,
         data_gem: u64,
         uptime_s: u64,
-        uni_count: usize,
         first_vlan: Option<u64>,
-        raw_unis: Option<String>,
+        unis: Vec<ParsedFttrUni>,
+        alarms: Vec<ParsedFttrAlarm>,
     }
 
     let mut onus: Vec<ParsedFttrOnu> = Vec::new();
     if let Some(arr_body) = crate::domains_net::find_json_array_body(trimmed, "onus") {
         for obj in crate::domains_net::split_json_array_objects(arr_body) {
-            let onu_id = extract_json_u64(obj, "onu_id").unwrap_or(0);
-            let sn = extract_json_string(obj, "sn").unwrap_or_default();
-            let alias = extract_json_string(obj, "alias").unwrap_or_else(|| sn.clone());
-            let model = extract_json_string(obj, "model").unwrap_or_default();
-            let online = extract_json_bool(obj, "online").unwrap_or(false);
-            let blocked = extract_json_bool(obj, "blocked").unwrap_or(false);
-            let state = extract_json_string(obj, "state").unwrap_or_else(|| {
+            let onu_id = extract_top_json_u64(obj, "onu_id").unwrap_or(0);
+            let sn = extract_top_json_string(obj, "sn").unwrap_or_default();
+            let alias = extract_top_json_string(obj, "alias").unwrap_or_else(|| sn.clone());
+            let model = extract_top_json_string(obj, "model").unwrap_or_default();
+            let vendor_id = extract_top_json_string(obj, "vendor_id")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if sn.len() >= 4 {
+                        sn[..4].to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            let hw_ver = extract_top_json_string(obj, "hw_ver").unwrap_or_default();
+            let fw_ver_active = extract_top_json_string(obj, "fw_ver_active").unwrap_or_default();
+            let fw_ver_standby = extract_top_json_string(obj, "fw_ver_standby").unwrap_or_default();
+            let fw_ver = extract_top_json_string(obj, "fw_ver")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fw_ver_active.clone());
+            let omcc_ver = if let Some(n) = extract_top_json_u64(obj, "omcc_ver") {
+                OmccVer::Num(n)
+            } else if let Some(s) = extract_top_json_string(obj, "omcc_ver") {
+                OmccVer::Str(s)
+            } else {
+                OmccVer::None
+            };
+            let mib_me_count = extract_top_json_u64(obj, "mib_me_count").unwrap_or(0);
+            let mib_vendor_me_count = extract_top_json_u64(obj, "mib_vendor_me_count").unwrap_or(0);
+            let rate_limit_us_kbps = extract_top_json_u64(obj, "rate_limit_us_kbps").unwrap_or(0);
+            let rate_limit_ds_kbps = extract_top_json_u64(obj, "rate_limit_ds_kbps").unwrap_or(0);
+            let online = extract_top_json_bool_flex(obj, "online").unwrap_or(false);
+            let blocked = extract_top_json_bool_flex(obj, "blocked").unwrap_or(false);
+            let state = extract_top_json_string(obj, "state").unwrap_or_else(|| {
                 if blocked {
                     "blocked".to_string()
                 } else if online {
@@ -1630,54 +1928,132 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
                     "offline".to_string()
                 }
             });
-            let distance_m = extract_json_f64_field(obj, "distance_m");
-            let olt_rx_dbm = extract_json_f64_field(obj, "olt_rx_dbm");
-            let onu_rx_dbm = extract_json_f64_field(obj, "onu_rx_dbm");
-            let onu_tx_dbm = extract_json_f64_field(obj, "onu_tx_dbm");
-            let data_gem = extract_json_u64(obj, "data_gem").unwrap_or(0);
-            let uptime_s = extract_json_u64(obj, "uptime_s").unwrap_or(0);
-            let (uni_count, first_vlan, raw_unis) =
-                if let Some(u_body) = crate::domains_net::find_json_array_body(obj, "unis") {
-                    let u_objs = crate::domains_net::split_json_array_objects(u_body);
-                    let fv = u_objs
-                        .iter()
-                        .find_map(|u| extract_json_u64(u, "vlan_id").filter(|&v| v > 0));
-                    (u_objs.len(), fv, Some(format!("[{u_body}]")))
-                } else {
-                    (0, None, None)
-                };
+            let distance_m = extract_top_json_f64(obj, "distance_m");
+            let raw_olt_rx_supported =
+                extract_top_json_bool_flex(obj, "olt_rx_supported").or(top_olt_rx_supported);
+            let raw_olt_rx = extract_top_json_f64(obj, "olt_rx_dbm");
+            let (olt_rx_dbm, olt_rx_supported) = match (raw_olt_rx_supported, raw_olt_rx) {
+                (Some(false), _) => (None, false),
+                (_, Some(v)) if v <= -39.9 => (None, false),
+                (Some(true), Some(v)) => (Some(v), true),
+                (Some(true), None) => (None, true),
+                (None, Some(v)) => (Some(v), true),
+                (None, None) => (None, false),
+            };
+            let onu_rx_dbm = extract_top_json_f64(obj, "onu_rx_dbm");
+            let onu_tx_dbm = extract_top_json_f64(obj, "onu_tx_dbm");
+            let data_gem = extract_top_json_u64(obj, "data_gem").unwrap_or(0);
+            let uptime_s = extract_top_json_u64(obj, "uptime_s").unwrap_or(0);
+
+            let mut unis = Vec::new();
+            if let Some(u_body) = crate::domains_net::find_json_array_body(obj, "unis") {
+                for (idx, u) in crate::domains_net::split_json_array_objects(u_body)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let port = extract_top_json_u64(u, "port").unwrap_or((idx + 1) as u64);
+                    let me_inst = extract_top_json_u64_or_hex(u, "me_inst").unwrap_or(0);
+                    let link = extract_top_json_bool_flex(u, "link")
+                        .or_else(|| extract_top_json_bool_flex(u, "link_up"))
+                        .unwrap_or(false);
+                    let admin_locked =
+                        extract_top_json_bool_flex(u, "admin_locked").unwrap_or(false);
+                    let speed_mbps = extract_top_json_u64(u, "speed_mbps").unwrap_or(0);
+                    let max_speed_mbps = extract_top_json_u64(u, "max_speed_mbps").unwrap_or(1000);
+                    let duplex = extract_top_json_string(u, "duplex").unwrap_or_default();
+                    let speed_mode = extract_top_json_string(u, "speed_mode").unwrap_or_default();
+                    let vlan_id = extract_top_json_u64(u, "vlan_id").unwrap_or(0);
+                    let rx_bytes = extract_top_json_u64(u, "rx_bytes").unwrap_or(0);
+                    let tx_bytes = extract_top_json_u64(u, "tx_bytes").unwrap_or(0);
+                    let rx_packets = extract_top_json_u64(u, "rx_packets").unwrap_or(0);
+                    let tx_packets = extract_top_json_u64(u, "tx_packets").unwrap_or(0);
+                    let crc_errors = extract_top_json_u64(u, "crc_errors").unwrap_or(0);
+                    let drop_events = extract_top_json_u64(u, "drop_events").unwrap_or(0);
+                    unis.push(ParsedFttrUni {
+                        port,
+                        me_inst,
+                        link,
+                        admin_locked,
+                        speed_mbps,
+                        max_speed_mbps,
+                        duplex,
+                        speed_mode,
+                        vlan_id,
+                        rx_bytes,
+                        tx_bytes,
+                        rx_packets,
+                        tx_packets,
+                        crc_errors,
+                        drop_events,
+                    });
+                }
+            }
+            let first_vlan = unis.iter().find_map(|u| (u.vlan_id > 0).then_some(u.vlan_id));
+
+            let mut alarms = Vec::new();
+            if let Some(a_body) = crate::domains_net::find_json_array_body(obj, "alarms") {
+                for a in crate::domains_net::split_json_array_objects(a_body) {
+                    let me_class = extract_top_json_u64_or_hex(a, "me_class").unwrap_or(0);
+                    let me_inst = extract_top_json_u64_or_hex(a, "me_inst").unwrap_or(0);
+                    let bitmap_hex = extract_top_json_string(a, "bitmap_hex").unwrap_or_default();
+                    alarms.push(ParsedFttrAlarm {
+                        me_class,
+                        me_inst,
+                        bitmap_hex,
+                    });
+                }
+            }
+
             onus.push(ParsedFttrOnu {
                 onu_id,
                 sn,
                 alias,
                 model,
+                vendor_id,
+                hw_ver,
+                fw_ver_active,
+                fw_ver_standby,
+                fw_ver,
+                omcc_ver,
+                mib_me_count,
+                mib_vendor_me_count,
+                rate_limit_us_kbps,
+                rate_limit_ds_kbps,
                 online,
                 blocked,
                 state,
                 distance_m,
                 olt_rx_dbm,
+                olt_rx_supported,
                 onu_rx_dbm,
                 onu_tx_dbm,
                 data_gem,
                 uptime_s,
-                uni_count,
                 first_vlan,
-                raw_unis,
+                unis,
+                alarms,
             });
         }
     }
 
-    let online_count = extract_json_u64(trimmed, "online_count")
+    let online_count = extract_top_json_u64(trimmed, "online_count")
         .unwrap_or_else(|| onus.iter().filter(|o| o.online && !o.blocked).count() as u64);
     let bridged_count = onus
         .iter()
-        .filter(|o| o.online && !o.blocked && (o.data_gem > 0 || o.uni_count > 0 || o.state == "online"))
+        .filter(|o| {
+            o.online && !o.blocked && (o.data_gem > 0 || !o.unis.is_empty() || o.state == "online")
+        })
         .count() as u64;
     let first_olt_rx = onus
         .iter()
-        .find(|o| o.online)
-        .and_then(|o| o.olt_rx_dbm)
-        .filter(|&v| v < -0.5);
+        .filter(|o| o.online && o.olt_rx_supported)
+        .find_map(|o| o.olt_rx_dbm.filter(|&v| v < -0.5 && v > -39.9));
+    let any_olt_rx_supported = if onus.is_empty() {
+        top_olt_rx_supported.unwrap_or(false)
+    } else {
+        onus.iter().any(|o| o.olt_rx_supported)
+    };
+    let total_onu_alarms: u64 = onus.iter().map(|o| o.alarms.len() as u64).sum();
 
     let run_state = if hw_ready || laser_on_opt == Some(true) {
         "running"
@@ -1697,7 +2073,9 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     };
 
     let write_onu_entry = |w: &mut JsonWriter, o: &ParsedFttrOnu| {
-        let vendor = if o.sn.len() >= 4 {
+        let vendor = if !o.vendor_id.is_empty() {
+            o.vendor_id.as_str()
+        } else if o.sn.len() >= 4 {
             &o.sn[..4]
         } else {
             ""
@@ -1728,7 +2106,21 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         w.kv_str("序列号", &o.sn);
         w.kv_str("alias", &o.alias);
         w.kv_str("model", &o.model);
+        w.kv_str("vendor_id", &o.vendor_id);
         w.kv_str("厂商识别码", vendor);
+        w.kv_str("hw_ver", &o.hw_ver);
+        w.kv_str("fw_ver_active", &o.fw_ver_active);
+        w.kv_str("fw_ver_standby", &o.fw_ver_standby);
+        w.kv_str("fw_ver", &o.fw_ver);
+        match &o.omcc_ver {
+            OmccVer::Num(n) => w.kv_u64("omcc_ver", *n),
+            OmccVer::Str(s) => w.kv_str("omcc_ver", s),
+            OmccVer::None => w.kv_null("omcc_ver"),
+        }
+        w.kv_u64("mib_me_count", o.mib_me_count);
+        w.kv_u64("mib_vendor_me_count", o.mib_vendor_me_count);
+        w.kv_u64("rate_limit_us_kbps", o.rate_limit_us_kbps);
+        w.kv_u64("rate_limit_ds_kbps", o.rate_limit_ds_kbps);
         w.kv_bool("online", o.online);
         w.kv_bool("blocked", o.blocked);
         w.kv_str("state", &o.state);
@@ -1741,6 +2133,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
             Some(v) => w.kv_f64("olt_rx_dbm", v, 2),
             None => w.kv_null("olt_rx_dbm"),
         }
+        w.kv_bool("olt_rx_supported", o.olt_rx_supported);
         match o.onu_rx_dbm {
             Some(v) => {
                 w.kv_f64("onu_rx_dbm", v, 2);
@@ -1764,14 +2157,41 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         w.kv_str("光链路健康", link_health);
         w.kv_u64("data_gem", o.data_gem);
         w.kv_u64("业务GEM通道", o.data_gem);
-        w.kv_u64("已桥接网口数", o.uni_count as u64);
+        w.kv_u64("已桥接网口数", o.unis.len() as u64);
         if let Some(vid) = o.first_vlan {
             w.kv_u64("隔离VLAN", vid);
         }
         w.kv_u64("uptime_s", o.uptime_s);
-        if let Some(ref ru) = o.raw_unis {
-            w.kv_raw("unis", ru);
+        w.key_arr("alarms");
+        for a in &o.alarms {
+            w.begin_obj();
+            w.kv_u64("me_class", a.me_class);
+            w.kv_u64("me_inst", a.me_inst);
+            w.kv_str("bitmap_hex", &a.bitmap_hex);
+            w.end_obj();
         }
+        w.end_arr();
+        w.key_arr("unis");
+        for u in &o.unis {
+            w.begin_obj();
+            w.kv_u64("port", u.port);
+            w.kv_u64("me_inst", u.me_inst);
+            w.kv_bool("link", u.link);
+            w.kv_bool("admin_locked", u.admin_locked);
+            w.kv_u64("speed_mbps", u.speed_mbps);
+            w.kv_u64("max_speed_mbps", u.max_speed_mbps);
+            w.kv_str("duplex", &u.duplex);
+            w.kv_str("speed_mode", &u.speed_mode);
+            w.kv_u64("vlan_id", u.vlan_id);
+            w.kv_u64("rx_bytes", u.rx_bytes);
+            w.kv_u64("tx_bytes", u.tx_bytes);
+            w.kv_u64("rx_packets", u.rx_packets);
+            w.kv_u64("tx_packets", u.tx_packets);
+            w.kv_u64("crc_errors", u.crc_errors);
+            w.kv_u64("drop_events", u.drop_events);
+            w.end_obj();
+        }
+        w.end_arr();
         w.end_obj();
     };
 
@@ -1802,7 +2222,10 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     w.kv_u64("已登记从光猫总数", onus.len() as u64);
     w.kv_u64("在线从光猫数", online_count);
     w.kv_u64("已完成桥接下发数", bridged_count);
-    w.kv_u64("当前活跃告警数", if rogue_alarm { 1 } else { 0 });
+    w.kv_u64(
+        "当前活跃告警数",
+        (if rogue_alarm { 1 } else { 0 }) + total_onu_alarms,
+    );
     // Direct zte-fttrd English telemetry fields
     w.kv_bool("hw_ready", hw_ready);
     match laser_on_opt {
@@ -1822,6 +2245,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         Some(v) => w.kv_f64("olt_tx_dbm", v, 2),
         None => w.kv_null("olt_tx_dbm"),
     }
+    w.kv_bool("olt_rx_supported", any_olt_rx_supported);
     match olt_bias_ma {
         Some(v) => w.kv_f64("olt_bias_ma", v, 2),
         None => w.kv_null("olt_bias_ma"),
@@ -1862,8 +2286,14 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         None => w.kv_null("发射光功率dBm"),
     }
     match first_olt_rx {
-        Some(v) => w.kv_f64("接收光功率dBm", v, 2),
-        None => w.kv_null("接收光功率dBm"),
+        Some(v) => {
+            w.kv_f64("接收光功率dBm", v, 2);
+            w.kv_bool("接收光功率已采样", true);
+        }
+        None => {
+            w.kv_null("接收光功率dBm");
+            w.kv_bool("接收光功率已采样", false);
+        }
     }
     match olt_bias_ma {
         Some(v) => w.kv_f64("偏置电流mA", v, 2),
@@ -2730,6 +3160,569 @@ fn execute_fttr_laser_action(
     w.kv_str("message", &detail);
     w.kv_bool("optical_safety_decoupled_from_web", true);
     w.kv_raw("ownership", &ownership.to_json());
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+/// Execute FTTR sub-ONT control actions (`POST /api/wireless/fttr/onu`) via `ubus call zte.fttr action`.
+pub fn handle_fttr_onu_action(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    if board.fttr_matrix.support_tier == FttrSupportTier::Unsupported {
+        return HttpResponse::error_json_reason(
+            409,
+            "BOARD_CAPABILITY_UNSUPPORTED",
+            &board.fttr_matrix.user_facing_note,
+            request_id,
+            "fttr_unsupported_on_board",
+        );
+    }
+
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "request body must be valid UTF-8 JSON",
+            request_id,
+        );
+    };
+    let body = body_str.trim();
+    if !body.starts_with('{') || !body.ends_with('}') {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "request body must be a JSON object",
+            request_id,
+        );
+    }
+
+    let Some(onu_id) = extract_top_json_u64(body, "onu_id") else {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "onu_id is required and must be an integer in 0..=63",
+            request_id,
+        );
+    };
+    if onu_id > 63 {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "onu_id must be in range 0..=63",
+            request_id,
+        );
+    }
+
+    let Some(action) = extract_top_json_string(body, "action") else {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "action is required and must be a string",
+            request_id,
+        );
+    };
+    let action_str = action.as_str();
+    if !matches!(
+        action_str,
+        "omci_reboot"
+            | "reboot_onu"
+            | "mib_reset"
+            | "mib_upload_ro"
+            | "isolate_onu"
+            | "unisolate_onu"
+            | "uni_admin"
+            | "uni_config"
+            | "onu_rate_limit"
+            | "refresh_alarms"
+    ) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "unsupported FTTR ONU action",
+            request_id,
+        );
+    }
+
+    let requires_confirm = matches!(
+        action_str,
+        "omci_reboot" | "reboot_onu" | "mib_reset" | "isolate_onu"
+    );
+    if requires_confirm && extract_top_json_bool(body, "confirm") != Some(true) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            &format!("action '{action_str}' is disruptive and requires confirm: true"),
+            request_id,
+        );
+    }
+
+    let mut opt_port: Option<u64> = None;
+    let mut opt_enable: Option<bool> = None;
+    let mut opt_speed_mode: Option<String> = None;
+    let mut opt_vlan_id: Option<u64> = None;
+    let mut opt_rate_us_kbps: Option<u64> = None;
+    let mut opt_rate_ds_kbps: Option<u64> = None;
+
+    match action_str {
+        "uni_admin" => {
+            let Some(port) = extract_top_json_u64(body, "port") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "uni_admin requires integer port in 1..=8",
+                    request_id,
+                );
+            };
+            if !(1..=8).contains(&port) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "port must be in range 1..=8",
+                    request_id,
+                );
+            }
+            let Some(enable) = extract_top_json_bool(body, "enable") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "uni_admin requires boolean enable",
+                    request_id,
+                );
+            };
+            opt_port = Some(port);
+            opt_enable = Some(enable);
+        }
+        "uni_config" => {
+            let Some(port) = extract_top_json_u64(body, "port") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "uni_config requires integer port in 1..=8",
+                    request_id,
+                );
+            };
+            if !(1..=8).contains(&port) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "port must be in range 1..=8",
+                    request_id,
+                );
+            }
+            let raw_sm_opt = crate::infra::json::extract_json_value_raw(body, "speed_mode")
+                .or_else(|| crate::infra::json::extract_json_value_raw(body, "speed_duplex"));
+            if let Some(raw_sm) = raw_sm_opt {
+                if raw_sm != "null" {
+                    let Some(sm) = unescape_json_quoted(raw_sm) else {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "speed_mode must be a string",
+                            request_id,
+                        );
+                    };
+                    if !matches!(
+                        sm.as_str(),
+                        "auto" | "1000f" | "100f" | "100h" | "10f" | "10h"
+                    ) {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "speed_mode must be one of auto, 1000f, 100f, 100h, 10f, 10h",
+                            request_id,
+                        );
+                    }
+                    opt_speed_mode = Some(sm);
+                }
+            }
+            if let Some(raw_vid) = crate::infra::json::extract_json_value_raw(body, "vlan_id") {
+                if raw_vid != "null" {
+                    let Some(vid) = extract_top_json_u64(body, "vlan_id") else {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "vlan_id must be an integer in 0..=4094",
+                            request_id,
+                        );
+                    };
+                    if vid > 4094 {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "vlan_id must be in range 0..=4094",
+                            request_id,
+                        );
+                    }
+                    opt_vlan_id = Some(vid);
+                }
+            }
+            if opt_speed_mode.is_none() && opt_vlan_id.is_none() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "uni_config requires at least one of speed_mode or vlan_id",
+                    request_id,
+                );
+            }
+            opt_port = Some(port);
+        }
+        "onu_rate_limit" => {
+            let Some(us) = extract_top_json_u64(body, "rate_us_kbps") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "onu_rate_limit requires integer rate_us_kbps in 0..=2500000",
+                    request_id,
+                );
+            };
+            let Some(ds) = extract_top_json_u64(body, "rate_ds_kbps") else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "onu_rate_limit requires integer rate_ds_kbps in 0..=2500000",
+                    request_id,
+                );
+            };
+            if us > 2_500_000 || ds > 2_500_000 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "rate_us_kbps and rate_ds_kbps must be in range 0..=2500000",
+                    request_id,
+                );
+            }
+            opt_rate_us_kbps = Some(us);
+            opt_rate_ds_kbps = Some(ds);
+        }
+        _ => {}
+    }
+
+    // Serialize ubus JSON payload strictly through JsonWriter (zero shell interpolation).
+    let mut pw = JsonWriter::with_capacity(192);
+    pw.begin_obj();
+    pw.kv_str("cmd", action_str);
+    pw.kv_u64("onu_id", onu_id);
+    if let Some(p) = opt_port {
+        pw.kv_u64("port", p);
+    }
+    if let Some(en) = opt_enable {
+        pw.kv_bool("enable", en);
+    }
+    if let Some(ref sm) = opt_speed_mode {
+        pw.kv_str("speed_mode", sm);
+    }
+    if let Some(vid) = opt_vlan_id {
+        pw.kv_u64("vlan_id", vid);
+    }
+    if let Some(us) = opt_rate_us_kbps {
+        pw.kv_u64("rate_us_kbps", us);
+    }
+    if let Some(ds) = opt_rate_ds_kbps {
+        pw.kv_u64("rate_ds_kbps", ds);
+    }
+    pw.end_obj();
+    let ubus_payload = pw.into_string();
+
+    let live = is_live_openwrt_sysroot(sysroot);
+    let ubus_result_json = if live {
+        match crate::live_hw::run_cmd_capture_timeout(
+            "ubus",
+            &["call", "zte.fttr", "action", &ubus_payload],
+            10_000,
+        ) {
+            Ok((code, stdout, stderr)) => {
+                if code != 0 {
+                    let msg = if stderr.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        stderr.trim()
+                    };
+                    return HttpResponse::error_json(
+                        502,
+                        "FTTR_ACTION_FAILED",
+                        &format!(
+                            "ubus call zte.fttr action '{action_str}' failed (exit={code}): {msg}"
+                        ),
+                        request_id,
+                    );
+                }
+                let trimmed_out = stdout.trim();
+                if trimmed_out.starts_with('{') && trimmed_out.ends_with('}') {
+                    if extract_top_json_bool(trimmed_out, "ok") == Some(false) {
+                        let err_msg = extract_top_json_string(trimmed_out, "error")
+                            .unwrap_or_else(|| {
+                                format!("zte.fttr action '{action_str}' rejected: {trimmed_out}")
+                            });
+                        return HttpResponse::error_json(
+                            502,
+                            "FTTR_ACTION_FAILED",
+                            &err_msg,
+                            request_id,
+                        );
+                    }
+                    trimmed_out.to_string()
+                } else {
+                    let mut rw = JsonWriter::with_capacity(96);
+                    rw.begin_obj();
+                    rw.kv_bool("ok", true);
+                    if !trimmed_out.is_empty() {
+                        rw.kv_str("raw", trimmed_out);
+                    }
+                    rw.end_obj();
+                    rw.into_string()
+                }
+            }
+            Err(e) => {
+                return HttpResponse::error_json(502, "FTTR_ACTION_FAILED", &e, request_id);
+            }
+        }
+    } else {
+        if let Some(root) = sysroot {
+            let tmp_dir = root.join("tmp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let _ = write_file_atomic(
+                &tmp_dir.join("zte_fttr_last_action.json"),
+                &ubus_payload,
+            );
+            let mock_resp_path = tmp_dir.join("zte_fttr_action_resp.json");
+            if let Ok(mock_raw) = fs::read_to_string(&mock_resp_path) {
+                let m = mock_raw.trim();
+                if m.starts_with('{') && m.ends_with('}') {
+                    if extract_top_json_bool(m, "ok") == Some(false) {
+                        let err_msg = extract_top_json_string(m, "error")
+                            .unwrap_or_else(|| format!("zte.fttr action '{action_str}' rejected"));
+                        return HttpResponse::error_json(
+                            502,
+                            "FTTR_ACTION_FAILED",
+                            &err_msg,
+                            request_id,
+                        );
+                    }
+                    m.to_string()
+                } else {
+                    r#"{"ok":true,"code":0,"mock":true}"#.to_string()
+                }
+            } else {
+                r#"{"ok":true,"code":0,"mock":true}"#.to_string()
+            }
+        } else {
+            r#"{"ok":true,"code":0,"mock":true}"#.to_string()
+        }
+    };
+
+    let read_only = matches!(action_str, "mib_upload_ro" | "refresh_alarms");
+    let now_ms = monotonic_ms();
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: true,
+        hw_programmed: if read_only {
+            HwProgrammed::NotApplicable
+        } else if live {
+            HwProgrammed::True
+        } else {
+            HwProgrammed::Unknown
+        },
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: if live {
+            ExecutionStage::Proven
+        } else {
+            ExecutionStage::Accepted
+        },
+        health: HealthStatus::Healthy,
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: board.fttr_uni56,
+        sampled_mono_ms: now_ms,
+        ttl_ms: 2000,
+        summary: format!("FTTR ONU #{onu_id} action '{action_str}' dispatched"),
+    };
+
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_bool("ok", true);
+    w.kv_u64("onu_id", onu_id);
+    w.kv_str("action", action_str);
+    w.kv_bool("executed", live);
+    w.kv_raw("ubus_payload", &ubus_payload);
+    w.kv_raw("ubus_result", &ubus_result_json);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+/// Inspect cached or live OMCI MIB upload table for a FTTR sub-ONT (`GET /api/wireless/fttr/mib?onu_id=<N>`).
+pub fn handle_fttr_mib_get(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let onu_id: u64 = match req.query_param("onu_id") {
+        None => 0,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "onu_id query param must be an integer in 0..=63",
+                    request_id,
+                );
+            }
+            match raw.parse::<u64>() {
+                Ok(v) if v <= 63 => v,
+                _ => {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "onu_id query param must be in range 0..=63",
+                        request_id,
+                    );
+                }
+            }
+        }
+    };
+
+    let live = is_live_openwrt_sysroot(sysroot);
+    let mib_file_path = resolve_in_sysroot(sysroot, &format!("/tmp/fttr-mib-onu{onu_id}.json"));
+
+    let mut raw_mib: Option<String> = None;
+    let mut source = "none";
+
+    if live {
+        let mut arg_w = JsonWriter::with_capacity(32);
+        arg_w.begin_obj();
+        arg_w.kv_u64("onu_id", onu_id);
+        arg_w.end_obj();
+        let arg_json = arg_w.into_string();
+
+        if let Ok((0, stdout, _)) = crate::live_hw::run_cmd_capture_timeout(
+            "ubus",
+            &["call", "zte.fttr", "mib_dump", &arg_json],
+            5000,
+        ) {
+            let trimmed = stdout.trim();
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && extract_top_json_bool(trimmed, "ok") != Some(false)
+                && (crate::domains_net::find_json_array_body(trimmed, "entries").is_some()
+                    || crate::domains_net::find_json_array_body(trimmed, "mib").is_some())
+            {
+                raw_mib = Some(trimmed.to_string());
+                source = "ubus";
+            }
+        }
+    }
+
+    if raw_mib.is_none() {
+        if let Ok(file_raw) = fs::read_to_string(&mib_file_path) {
+            let trimmed = file_raw.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                raw_mib = Some(trimmed.to_string());
+                source = "file";
+            }
+        }
+    }
+
+    let sn = raw_mib
+        .as_deref()
+        .and_then(|r| extract_top_json_string(r, "sn"))
+        .unwrap_or_default();
+    let model = raw_mib
+        .as_deref()
+        .and_then(|r| extract_top_json_string(r, "model"))
+        .unwrap_or_default();
+
+    let mut total_entries: u64 = 0;
+    let mut vendor_count: u64 = 0;
+    let mut entries_w = JsonWriter::with_capacity(2048);
+    entries_w.begin_arr();
+    if let Some(ref raw) = raw_mib {
+        let arr_body = crate::domains_net::find_json_array_body(raw, "entries")
+            .or_else(|| crate::domains_net::find_json_array_body(raw, "mib"));
+        if let Some(body) = arr_body {
+            for entry_obj in crate::domains_net::split_json_array_objects(body) {
+                let me_class = extract_top_json_u64_or_hex(entry_obj, "me_class")
+                    .or_else(|| extract_top_json_u64_or_hex(entry_obj, "class"))
+                    .unwrap_or(0);
+                let me_inst = extract_top_json_u64_or_hex(entry_obj, "me_inst")
+                    .or_else(|| extract_top_json_u64_or_hex(entry_obj, "inst"))
+                    .unwrap_or(0);
+                let me_name = omci_me_class_name(me_class);
+                let vendor = me_class >= 65280;
+                total_entries += 1;
+                if vendor {
+                    vendor_count += 1;
+                }
+                entries_w.begin_obj();
+                entries_w.kv_u64("me_class", me_class);
+                entries_w.kv_u64("me_inst", me_inst);
+                entries_w.kv_str("me_name", me_name);
+                entries_w.kv_bool("vendor", vendor);
+                let mut has_instance_alias = false;
+                for (k, v_raw) in iter_json_object_fields(entry_obj) {
+                    if matches!(
+                        k.as_str(),
+                        "me_class" | "class" | "me_inst" | "inst" | "me_name" | "vendor"
+                    ) {
+                        continue;
+                    }
+                    if k == "instance" {
+                        has_instance_alias = true;
+                    }
+                    entries_w.kv_raw(&k, v_raw);
+                }
+                if !has_instance_alias {
+                    entries_w.kv_u64("instance", me_inst);
+                }
+                entries_w.end_obj();
+            }
+        }
+    }
+    entries_w.end_arr();
+    let entries_json = entries_w.into_string();
+
+    let now_ms = monotonic_ms();
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: true,
+        hw_programmed: HwProgrammed::NotApplicable,
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: ExecutionStage::Observed,
+        health: HealthStatus::Healthy,
+        evidence: EvidenceLevel::Direct,
+        freshness: if raw_mib.is_some() {
+            Freshness::Fresh
+        } else {
+            Freshness::Missing
+        },
+        support: board.fttr_uni56,
+        sampled_mono_ms: now_ms,
+        ttl_ms: 5000,
+        summary: format!(
+            "FTTR ONU #{onu_id} OMCI MIB ({total_entries} MEs, {vendor_count} vendor, source={source})"
+        ),
+    };
+
+    let mut w = JsonWriter::with_capacity(entries_json.len() + 512);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_u64("onu_id", onu_id);
+    w.kv_str("sn", &sn);
+    w.kv_str("model", &model);
+    w.kv_str("source", source);
+    w.kv_u64("total_entries", total_entries);
+    w.kv_u64("vendor_count", vendor_count);
+    w.kv_raw("entries", &entries_json);
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -3989,5 +4982,364 @@ mod tests {
         );
         assert!(rolled_back);
         assert_eq!(res_err.unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn fttr_status_emits_extended_onu_uni_fields_and_sanitizes_fake_olt_rx_dbm() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Fake -40.0 stub (ux3326.c) -> sanitized to olt_rx_dbm: null, olt_rx_supported: false
+        //    AND new ONU + UNI fields emitted accurately.
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"olt_tx_dbm":3.45,"olt_bias_ma":17.5,"olt_temp_c":42.1,"olt_vcc_v":3.30,"rogue_alarm":false,"online_count":1,"onus":[{"onu_id":2,"sn":"ZTEG99887766","alias":"书房从光猫","model":"G1612","vendor_id":"ZTEG","hw_ver":"V2.0","fw_ver_active":"V1.0.2P1N3","fw_ver_standby":"V1.0.1P1N1","fw_ver":"V1.0.2P1N3","omcc_ver":160,"mib_me_count":142,"mib_vendor_me_count":19,"rate_limit_us_kbps":500000,"rate_limit_ds_kbps":1000000,"online":true,"blocked":false,"state":"OMCI_SYNCED","distance_m":24.3,"olt_rx_dbm":-40.0,"onu_rx_dbm":-15.8,"onu_tx_dbm":2.3,"data_gem":258,"uptime_s":7200,"alarms":[{"me_class":11,"me_inst":257,"bitmap_hex":"80000000"}],"unis":[{"port":1,"me_inst":257,"link":true,"admin_locked":false,"speed_mbps":2500,"max_speed_mbps":2500,"duplex":"full","speed_mode":"auto","vlan_id":100,"rx_bytes":123456789,"tx_bytes":987654321,"rx_packets":100000,"tx_packets":200000,"crc_errors":2,"drop_events":1},{"port":2,"me_inst":258,"link":false,"admin_locked":true,"speed_mbps":0,"max_speed_mbps":1000,"duplex":"unknown","speed_mode":"1000f","vlan_id":0,"rx_bytes":0,"tx_bytes":0,"rx_packets":0,"tx_packets":0,"crc_errors":0,"drop_events":0}]}]}"#,
+        )
+        .unwrap();
+
+        let resp_stub = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(resp_stub.status, 200);
+        let b_stub = String::from_utf8_lossy(&resp_stub.body);
+        assert!(b_stub.contains(r#""vendor_id":"ZTEG""#), "{b_stub}");
+        assert!(b_stub.contains(r#""hw_ver":"V2.0""#), "{b_stub}");
+        assert!(b_stub.contains(r#""fw_ver_active":"V1.0.2P1N3""#), "{b_stub}");
+        assert!(b_stub.contains(r#""fw_ver_standby":"V1.0.1P1N1""#), "{b_stub}");
+        assert!(b_stub.contains(r#""fw_ver":"V1.0.2P1N3""#), "{b_stub}");
+        assert!(b_stub.contains(r#""omcc_ver":160"#), "{b_stub}");
+        assert!(b_stub.contains(r#""mib_me_count":142"#), "{b_stub}");
+        assert!(b_stub.contains(r#""mib_vendor_me_count":19"#), "{b_stub}");
+        assert!(b_stub.contains(r#""rate_limit_us_kbps":500000"#), "{b_stub}");
+        assert!(b_stub.contains(r#""rate_limit_ds_kbps":1000000"#), "{b_stub}");
+        assert!(
+            b_stub.contains(r#""alarms":[{"me_class":11,"me_inst":257,"bitmap_hex":"80000000"}]"#),
+            "{b_stub}"
+        );
+        assert!(b_stub.contains(r#""当前活跃告警数":1"#), "{b_stub}");
+        // Fake -40.0 sanitized on ONU and optical module
+        assert!(b_stub.contains(r#""olt_rx_dbm":null,"olt_rx_supported":false"#), "{b_stub}");
+        assert!(b_stub.contains(r#""接收光功率dBm":null,"接收光功率已采样":false"#), "{b_stub}");
+        assert!(!b_stub.contains("-40.0"), "fake -40.0 must not leak: {b_stub}");
+        // Extended UNI fields
+        assert!(b_stub.contains(r#""me_inst":257"#), "{b_stub}");
+        assert!(b_stub.contains(r#""admin_locked":false"#), "{b_stub}");
+        assert!(b_stub.contains(r#""admin_locked":true"#), "{b_stub}");
+        assert!(b_stub.contains(r#""duplex":"full""#), "{b_stub}");
+        assert!(b_stub.contains(r#""speed_mode":"1000f""#), "{b_stub}");
+        assert!(b_stub.contains(r#""rx_bytes":123456789"#), "{b_stub}");
+        assert!(b_stub.contains(r#""tx_bytes":987654321"#), "{b_stub}");
+        assert!(b_stub.contains(r#""rx_packets":100000"#), "{b_stub}");
+        assert!(b_stub.contains(r#""tx_packets":200000"#), "{b_stub}");
+        assert!(b_stub.contains(r#""crc_errors":2"#), "{b_stub}");
+        assert!(b_stub.contains(r#""drop_events":1"#), "{b_stub}");
+
+        // 2. Explicit olt_rx_supported: false suppresses even non-stub olt_rx_dbm
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG11223344","online":true,"olt_rx_supported":false,"olt_rx_dbm":-17.4,"onu_rx_dbm":-16.2,"onu_tx_dbm":2.1}]}"#,
+        )
+        .unwrap();
+        let resp_unsup = handle_fttr_status(Some(&dir), &board);
+        let b_unsup = String::from_utf8_lossy(&resp_unsup.body);
+        assert!(b_unsup.contains(r#""olt_rx_dbm":null,"olt_rx_supported":false"#), "{b_unsup}");
+        assert!(b_unsup.contains(r#""接收光功率dBm":null,"接收光功率已采样":false"#), "{b_unsup}");
+
+        // 3. Real olt_rx_dbm (-17.4) is preserved with olt_rx_supported: true
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":true,"calibrated":true,"online_count":1,"onus":[{"onu_id":1,"sn":"ZTEG11223344","online":true,"olt_rx_dbm":-17.4,"onu_rx_dbm":-16.2,"onu_tx_dbm":2.1}]}"#,
+        )
+        .unwrap();
+        let resp_real = handle_fttr_status(Some(&dir), &board);
+        let b_real = String::from_utf8_lossy(&resp_real.body);
+        assert!(b_real.contains(r#""olt_rx_dbm":-17.40,"olt_rx_supported":true"#), "{b_real}");
+        assert!(b_real.contains(r#""接收光功率dBm":-17.40,"接收光功率已采样":true"#), "{b_real}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fttr_onu_action_validates_inputs_and_records_safe_ubus_payloads() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_onu_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unsupported = BoardCapabilities::unknown_board();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Unsupported board rejected with 409 BOARD_CAPABILITY_UNSUPPORTED
+        let r_unsup = handle_fttr_onu_action(
+            &make_req("POST", "/api/wireless/fttr/onu", "", r#"{"onu_id":1,"action":"mib_upload_ro"}"#),
+            Some(&dir),
+            &unsupported,
+            "onu-unsup",
+        );
+        assert_eq!(r_unsup.status, 409);
+        assert!(String::from_utf8_lossy(&r_unsup.body).contains("BOARD_CAPABILITY_UNSUPPORTED"));
+
+        // Invalid inputs rejected with 400 VALIDATION_ERROR
+        let bad_cases = [
+            r#"{}"#,
+            r#"{"onu_id":64,"action":"mib_upload_ro"}"#,
+            r#"{"onu_id":-1,"action":"mib_upload_ro"}"#,
+            r#"{"onu_id":1,"action":"drop_database"}"#,
+            r#"{"onu_id":1,"action":"omci_reboot"}"#,
+            r#"{"onu_id":1,"action":"omci_reboot","confirm":false}"#,
+            r#"{"onu_id":1,"action":"reboot_onu"}"#,
+            r#"{"onu_id":1,"action":"mib_reset"}"#,
+            r#"{"onu_id":1,"action":"isolate_onu"}"#,
+            r#"{"onu_id":1,"action":"uni_admin","port":0,"enable":true}"#,
+            r#"{"onu_id":1,"action":"uni_admin","port":9,"enable":true}"#,
+            r#"{"onu_id":1,"action":"uni_admin","port":1}"#,
+            r#"{"onu_id":1,"action":"uni_config","port":0,"speed_mode":"auto"}"#,
+            r#"{"onu_id":1,"action":"uni_config","port":1,"speed_mode":"2500f"}"#,
+            r#"{"onu_id":1,"action":"uni_config","port":1,"vlan_id":4095}"#,
+            r#"{"onu_id":1,"action":"uni_config","port":1,"vlan_id":-1}"#,
+            r#"{"onu_id":1,"action":"uni_config","port":1}"#,
+            r#"{"onu_id":1,"action":"onu_rate_limit","rate_us_kbps":2500001,"rate_ds_kbps":1000}"#,
+            r#"{"onu_id":1,"action":"onu_rate_limit","rate_us_kbps":1000,"rate_ds_kbps":2500001}"#,
+            r#"{"onu_id":1,"action":"onu_rate_limit","rate_us_kbps":1000}"#,
+        ];
+        for (idx, payload) in bad_cases.iter().enumerate() {
+            let r = handle_fttr_onu_action(
+                &make_req("POST", "/api/wireless/fttr/onu", "", payload),
+                Some(&dir),
+                &board,
+                &format!("onu-bad-{idx}"),
+            );
+            assert_eq!(
+                r.status, 400,
+                "case #{idx} ({payload}) expected 400, got {}: {}",
+                r.status,
+                String::from_utf8_lossy(&r.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&r.body).contains("VALIDATION_ERROR"),
+                "case #{idx}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+
+        // Valid calls + verify recorded exact ubus payload in sysroot
+        let last_action_file = dir.join("tmp/zte_fttr_last_action.json");
+
+        // 1. omci_reboot with confirm: true
+        let r1 = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":3,"action":"omci_reboot","confirm":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-1",
+        );
+        assert_eq!(r1.status, 200);
+        let b1 = String::from_utf8_lossy(&r1.body);
+        assert!(b1.contains(r#""ok":true"#), "{b1}");
+        assert!(b1.contains(r#""onu_id":3"#), "{b1}");
+        assert!(b1.contains(r#""action":"omci_reboot""#), "{b1}");
+        assert!(b1.contains(r#""ubus_result":{"#), "{b1}");
+        assert!(b1.contains(r#""receipt":{"#), "{b1}");
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"omci_reboot","onu_id":3}"#
+        );
+
+        // 2. uni_admin
+        let r2 = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":1,"action":"uni_admin","port":2,"enable":false}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-2",
+        );
+        assert_eq!(r2.status, 200);
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"uni_admin","onu_id":1,"port":2,"enable":false}"#
+        );
+
+        // 3. uni_config with both speed_mode and vlan_id (plus speed_duplex alias compatibility)
+        let r3 = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":1,"action":"uni_config","port":1,"speed_mode":"1000f","vlan_id":100}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-3",
+        );
+        assert_eq!(r3.status, 200);
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"uni_config","onu_id":1,"port":1,"speed_mode":"1000f","vlan_id":100}"#
+        );
+
+        let r3b = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":1,"action":"uni_config","port":2,"speed_duplex":"100f","vlan_id":0}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-3b",
+        );
+        assert_eq!(r3b.status, 200);
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"uni_config","onu_id":1,"port":2,"speed_mode":"100f","vlan_id":0}"#
+        );
+
+        // 4. onu_rate_limit
+        let r4 = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":0,"action":"onu_rate_limit","rate_us_kbps":500000,"rate_ds_kbps":2500000}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-4",
+        );
+        assert_eq!(r4.status, 200);
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"onu_rate_limit","onu_id":0,"rate_us_kbps":500000,"rate_ds_kbps":2500000}"#
+        );
+
+        // 5. mib_upload_ro (read-only, no confirm required)
+        let r5 = handle_fttr_onu_action(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/onu",
+                "",
+                r#"{"onu_id":2,"action":"mib_upload_ro"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "onu-ok-5",
+        );
+        assert_eq!(r5.status, 200);
+        assert_eq!(
+            fs::read_to_string(&last_action_file).unwrap(),
+            r#"{"cmd":"mib_upload_ro","onu_id":2}"#
+        );
+
+        // 6. unisolate_onu & refresh_alarms (no confirm required) + isolate_onu/reboot_onu/mib_reset with confirm
+        for (act, need_confirm) in [
+            ("unisolate_onu", false),
+            ("refresh_alarms", false),
+            ("isolate_onu", true),
+            ("reboot_onu", true),
+            ("mib_reset", true),
+        ] {
+            let body = if need_confirm {
+                format!(r#"{{"onu_id":0,"action":"{act}","confirm":true}}"#)
+            } else {
+                format!(r#"{{"onu_id":0,"action":"{act}"}}"#)
+            };
+            let r = handle_fttr_onu_action(
+                &make_req("POST", "/api/wireless/fttr/onu", "", &body),
+                Some(&dir),
+                &board,
+                "onu-ok-extra",
+            );
+            assert_eq!(r.status, 200, "action {act} failed");
+            assert_eq!(
+                fs::read_to_string(&last_action_file).unwrap(),
+                format!(r#"{{"cmd":"{act}","onu_id":0}}"#)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fttr_mib_get_annotates_g988_names_flags_vendor_mes_and_validates_query() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_mib_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Invalid onu_id query values -> 400 VALIDATION_ERROR
+        for bad_q in ["onu_id=64", "onu_id=-1", "onu_id=abc", "onu_id="] {
+            let r = handle_fttr_mib_get(
+                &make_req("GET", "/api/wireless/fttr/mib", bad_q, ""),
+                Some(&dir),
+                &board,
+                "mib-bad",
+            );
+            assert_eq!(r.status, 400, "query {bad_q} should fail");
+            assert!(String::from_utf8_lossy(&r.body).contains("VALIDATION_ERROR"));
+        }
+
+        // Missing MIB file -> 200 OK empty with Freshness::Missing
+        let r_empty = handle_fttr_mib_get(
+            &make_req("GET", "/api/wireless/fttr/mib", "", ""),
+            Some(&dir),
+            &board,
+            "mib-empty",
+        );
+        assert_eq!(r_empty.status, 200);
+        let b_empty = String::from_utf8_lossy(&r_empty.body);
+        assert!(b_empty.contains(r#""ok":true"#), "{b_empty}");
+        assert!(b_empty.contains(r#""onu_id":0"#), "{b_empty}");
+        assert!(b_empty.contains(r#""total_entries":0"#), "{b_empty}");
+        assert!(b_empty.contains(r#""vendor_count":0"#), "{b_empty}");
+        assert!(b_empty.contains(r#""entries":[]"#), "{b_empty}");
+
+        // Populated fixture for onu_id=1 covering standard, unknown, and ZTE vendor MEs
+        fs::write(
+            dir.join("tmp/fttr-mib-onu1.json"),
+            r#"{"onu_id":1,"sn":"ZTEG11223344","model":"G7615","entries":[{"me_class":2,"me_inst":0,"attr_mask":"0x8000"},{"me_class":11,"me_inst":257,"attr_mask":"0xffff","data_hex":"010203"},{"me_class":256,"me_inst":0,"data_hex":"5a544547"},{"me_class":263,"me_inst":32769},{"me_class":329,"me_inst":1025},{"me_class":999,"me_inst":1},{"me_class":65280,"me_inst":1,"data_hex":"deadbeef"},{"me_class":65535,"me_inst":2}]}"#,
+        )
+        .unwrap();
+
+        let r_mib = handle_fttr_mib_get(
+            &make_req("GET", "/api/wireless/fttr/mib", "onu_id=1", ""),
+            Some(&dir),
+            &board,
+            "mib-ok",
+        );
+        assert_eq!(r_mib.status, 200);
+        let b_mib = String::from_utf8_lossy(&r_mib.body);
+        assert!(b_mib.contains(r#""ok":true"#), "{b_mib}");
+        assert!(b_mib.contains(r#""onu_id":1"#), "{b_mib}");
+        assert!(b_mib.contains(r#""sn":"ZTEG11223344""#), "{b_mib}");
+        assert!(b_mib.contains(r#""model":"G7615""#), "{b_mib}");
+        assert!(b_mib.contains(r#""total_entries":8"#), "{b_mib}");
+        assert!(b_mib.contains(r#""vendor_count":2"#), "{b_mib}");
+        assert!(b_mib.contains(r#""me_class":2,"me_inst":0,"me_name":"ONU Data","vendor":false"#), "{b_mib}");
+        assert!(
+            b_mib.contains(r#""me_class":11,"me_inst":257,"me_name":"PPTP Ethernet UNI","vendor":false,"attr_mask":"0xffff","data_hex":"010203""#),
+            "{b_mib}"
+        );
+        assert!(b_mib.contains(r#""me_class":256,"me_inst":0,"me_name":"ONU-G","vendor":false"#), "{b_mib}");
+        assert!(b_mib.contains(r#""me_class":263,"me_inst":32769,"me_name":"ANI-G","vendor":false"#), "{b_mib}");
+        assert!(b_mib.contains(r#""me_class":329,"me_inst":1025,"me_name":"VEIP","vendor":false"#), "{b_mib}");
+        assert!(b_mib.contains(r#""me_class":999,"me_inst":1,"me_name":"OMCI ME","vendor":false"#), "{b_mib}");
+        assert!(
+            b_mib.contains(r#""me_class":65280,"me_inst":1,"me_name":"ZTE 私有 ME","vendor":true,"data_hex":"deadbeef""#),
+            "{b_mib}"
+        );
+        assert!(
+            b_mib.contains(r#""me_class":65535,"me_inst":2,"me_name":"ZTE 私有 ME","vendor":true"#),
+            "{b_mib}"
+        );
+        assert!(b_mib.contains(r#""receipt":{"#), "{b_mib}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

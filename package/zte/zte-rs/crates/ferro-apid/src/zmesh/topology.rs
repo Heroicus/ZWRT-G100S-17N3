@@ -479,7 +479,7 @@ pub(crate) fn fetch_mesh_remote_clients(
 }
 
 const UBUS_SOCK_PATH: &str = "/var/run/ubus/ubus.sock";
-const FTTR_STATUS_MOCK_PATH: &str = "/tmp/zte-fttr-status.json";
+pub(super) const FTTR_STATUS_MOCK_PATH: &str = "/tmp/zte-fttr-status.json";
 
 fn is_valid_ipv4(raw: &str) -> bool {
     raw.trim().parse::<Ipv4Addr>().is_ok_and(|ip| {
@@ -515,6 +515,47 @@ fn extract_top_json_bool(obj: &str, key: &str) -> Option<bool> {
         "false" => Some(false),
         _ => None,
     }
+}
+
+fn extract_top_json_bool_flex(obj: &str, key: &str) -> Option<bool> {
+    match extract_json_value_raw(obj, key)? {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_u64_dec_or_hex(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn extract_top_json_u64(obj: &str, key: &str) -> Option<u64> {
+    let raw = extract_json_value_raw(obj, key)?;
+    if raw == "null" {
+        return None;
+    }
+    if raw.starts_with('"') {
+        let s = extract_top_json_string(obj, key)?;
+        return parse_u64_dec_or_hex(&s);
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn extract_top_json_f64(obj: &str, key: &str) -> Option<f64> {
+    let raw = extract_json_value_raw(obj, key)?;
+    if raw == "null" {
+        return None;
+    }
+    if raw.starts_with('"') {
+        let s = extract_top_json_string(obj, key)?;
+        return s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    raw.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Build a normalized lowercase `mac -> ipv4` map from `/tmp/dhcp.leases` and `/proc/net/arp`.
@@ -570,6 +611,95 @@ pub(super) fn load_mac_ip_map(sysroot: Option<&Path>) -> BTreeMap<String, String
 
     for (mac, ip) in reachable_arp {
         out.insert(mac, ip);
+    }
+    out
+}
+
+/// Build a normalized lowercase `mac -> hostname` map from `/tmp/dhcp.leases`.
+/// Ignores placeholder `*`, `-`, and empty hostnames.
+fn load_dhcp_hostname_map(sysroot: Option<&Path>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let leases_path = resolve_in_sysroot(sysroot, "/tmp/dhcp.leases");
+    let Ok(raw) = fs::read_to_string(&leases_path) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+        if toks.len() < 4 {
+            continue;
+        }
+        let mac = normalize_mesh_mac(toks[1]);
+        let host = toks[3].trim();
+        if !mac.is_empty() && !host.is_empty() && host != "*" && host != "-" {
+            out.insert(mac, host.to_string());
+        }
+    }
+    out
+}
+
+fn patch_empty_json_str_field(obj: &mut String, key: &str, new_val: &str) {
+    let mut val_jw = JsonWriter::with_capacity(new_val.len() + 2);
+    val_jw.val_str(new_val);
+    let quoted_val = val_jw.into_string();
+
+    for empty_pat in [
+        format!("\"{key}\":\"\""),
+        format!("\"{key}\": \"\""),
+        format!("\"{key}\":\"0.0.0.0\""),
+        format!("\"{key}\": \"0.0.0.0\""),
+    ] {
+        if let Some(pos) = obj.find(&empty_pat) {
+            let replacement = format!("\"{key}\":{quoted_val}");
+            obj.replace_range(pos..pos + empty_pat.len(), &replacement);
+            return;
+        }
+    }
+    if extract_top_json_string(obj, key).is_none() {
+        if let Some(close_pos) = obj.rfind('}') {
+            let sep = if obj[..close_pos].trim_end().ends_with('{') {
+                ""
+            } else {
+                ","
+            };
+            obj.insert_str(close_pos, &format!("{sep}\"{key}\":{quoted_val}"));
+        }
+    }
+}
+
+fn enrich_client_json_obj(
+    cobj: &str,
+    mac_ip_map: &BTreeMap<String, String>,
+    mac_hostname_map: &BTreeMap<String, String>,
+) -> String {
+    let Some(mac_raw) = extract_top_json_string(cobj, "mac") else {
+        return cobj.to_string();
+    };
+    let mac = normalize_mesh_mac(&mac_raw);
+    if mac.is_empty() {
+        return cobj.to_string();
+    }
+    let cur_ip = extract_top_json_string(cobj, "ip").unwrap_or_default();
+    let need_ip = cur_ip.trim().is_empty() || cur_ip.trim() == "0.0.0.0";
+    let new_ip = if need_ip {
+        mac_ip_map.get(&mac).map(String::as_str)
+    } else {
+        None
+    };
+    let cur_host = extract_top_json_string(cobj, "hostname").unwrap_or_default();
+    let new_host = if cur_host.trim().is_empty() {
+        mac_hostname_map.get(&mac).map(String::as_str)
+    } else {
+        None
+    };
+    if new_ip.is_none() && new_host.is_none() {
+        return cobj.to_string();
+    }
+    let mut out = cobj.to_string();
+    if let Some(ip) = new_ip {
+        patch_empty_json_str_field(&mut out, "ip", ip);
+    }
+    if let Some(host) = new_host {
+        patch_empty_json_str_field(&mut out, "hostname", host);
     }
     out
 }
@@ -670,47 +800,76 @@ fn format_local_lan_ports_json(ports: &[LocalEthPort]) -> (u64, u64, String) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FttrUniPort {
-    port: u64,
-    link: bool,
-    speed_mbps: u64,
-    max_speed_mbps: u64,
-    vlan_id: u64,
+pub(super) struct FttrUniPort {
+    pub(super) port: u64,
+    pub(super) link: bool,
+    pub(super) speed_mbps: u64,
+    pub(super) max_speed_mbps: u64,
+    pub(super) vlan_id: u64,
+    pub(super) admin_locked: bool,
+    pub(super) duplex: String,
+    pub(super) speed_mode: String,
+    pub(super) rx_bytes: u64,
+    pub(super) tx_bytes: u64,
+    pub(super) rx_packets: u64,
+    pub(super) tx_packets: u64,
+    pub(super) crc_errors: u64,
+    pub(super) drop_events: u64,
+    pub(super) me_inst: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FttrOnuPorts {
-    sn: String,
-    model: String,
-    online: bool,
-    unis: Vec<FttrUniPort>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FttrOnuInfo {
+    pub(super) onu_id: u64,
+    pub(super) sn: String,
+    pub(super) alias: String,
+    pub(super) model: String,
+    pub(super) online: bool,
+    pub(super) blocked: bool,
+    pub(super) state: String,
+    pub(super) distance_m: Option<f64>,
+    pub(super) onu_rx_dbm: Option<f64>,
+    pub(super) onu_tx_dbm: Option<f64>,
+    pub(super) olt_rx_dbm: Option<f64>,
+    pub(super) hw_ver: String,
+    pub(super) fw_ver_active: String,
+    pub(super) fw_ver_standby: String,
+    pub(super) fw_ver: String,
+    pub(super) omcc_ver: String,
+    pub(super) mib_me_count: u64,
+    pub(super) mib_vendor_me_count: u64,
+    pub(super) rate_limit_us_kbps: u64,
+    pub(super) rate_limit_ds_kbps: u64,
+    pub(super) alarms_raw_json: String,
+    pub(super) unis: Vec<FttrUniPort>,
 }
 
 #[derive(Default)]
 struct NodeEnrichCtx {
     mac_ip_map: BTreeMap<String, String>,
-    fttr_onus: Vec<FttrOnuPorts>,
+    mac_hostname_map: BTreeMap<String, String>,
+    fttr_onus: Vec<FttrOnuInfo>,
     local_lan_ip: Option<String>,
     local_ports: Vec<LocalEthPort>,
 }
 
-fn is_fttr_node(proto_id: &str, backhaul_type: &str, backhaul_port: &str, gpon_sn: &str) -> bool {
+pub(super) fn is_fttr_node(
+    proto_id: &str,
+    backhaul_type: &str,
+    backhaul_port: &str,
+    gpon_sn: &str,
+) -> bool {
     proto_id.eq_ignore_ascii_case("zte_oem")
         || backhaul_type.eq_ignore_ascii_case("fttr")
         || backhaul_port.trim().to_ascii_lowercase().starts_with("fttr")
         || !gpon_sn.trim().is_empty()
 }
 
-fn has_fttr_node_missing_ports(raw_nodes_result: &str) -> bool {
+fn has_any_fttr_node(raw_nodes_result: &str) -> bool {
     let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
         return false;
     };
     for obj in split_json_array_objects(arr_body) {
-        let has_ports = find_json_array_body(obj, "ports")
-            .is_some_and(|pb| !split_json_array_objects(pb).is_empty());
-        if has_ports {
-            continue;
-        }
         let proto_id = extract_top_json_string(obj, "proto_id")
             .or_else(|| extract_top_json_string(obj, "protocol"))
             .unwrap_or_default();
@@ -726,58 +885,144 @@ fn has_fttr_node_missing_ports(raw_nodes_result: &str) -> bool {
     false
 }
 
-fn parse_fttr_onu_ports_json(raw: &str) -> Vec<FttrOnuPorts> {
+fn parse_fttr_onu_info_json(raw: &str) -> Vec<FttrOnuInfo> {
     let mut out = Vec::new();
+    let global_olt_rx_supported = extract_top_json_bool_flex(raw, "olt_rx_supported");
     let Some(arr_body) = find_json_array_body(raw, "onus") else {
         return out;
     };
     for obj in split_json_array_objects(arr_body) {
+        let onu_id = extract_top_json_u64(obj, "onu_id").unwrap_or(0);
         let sn = extract_top_json_string(obj, "sn").unwrap_or_default();
+        let alias = extract_top_json_string(obj, "alias").unwrap_or_default();
         let model = extract_top_json_string(obj, "model").unwrap_or_default();
         let online = extract_top_json_bool(obj, "online").unwrap_or(false);
+        let blocked = extract_top_json_bool(obj, "blocked").unwrap_or(false);
+        let state = extract_top_json_string(obj, "state").unwrap_or_else(|| {
+            if blocked {
+                "blocked".to_string()
+            } else if online {
+                "online".to_string()
+            } else {
+                "offline".to_string()
+            }
+        });
+        let distance_m = extract_top_json_f64(obj, "distance_m");
+        let onu_rx_dbm = extract_top_json_f64(obj, "onu_rx_dbm");
+        let onu_tx_dbm = extract_top_json_f64(obj, "onu_tx_dbm");
+        let olt_rx_supported = extract_top_json_bool_flex(obj, "olt_rx_supported")
+            .or(global_olt_rx_supported)
+            .unwrap_or(true);
+        let olt_rx_dbm = if !olt_rx_supported {
+            None
+        } else {
+            extract_top_json_f64(obj, "olt_rx_dbm").filter(|&v| v > -39.9)
+        };
+        let hw_ver = extract_top_json_string(obj, "hw_ver").unwrap_or_default();
+        let fw_ver_active = extract_top_json_string(obj, "fw_ver_active").unwrap_or_default();
+        let fw_ver_standby = extract_top_json_string(obj, "fw_ver_standby").unwrap_or_default();
+        let fw_ver = extract_top_json_string(obj, "fw_ver")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fw_ver_active.clone());
+        let omcc_ver = extract_top_json_string(obj, "omcc_ver")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                extract_top_json_u64(obj, "omcc_ver")
+                    .filter(|&v| v > 0)
+                    .map(|v| format!("0x{v:02x}"))
+            })
+            .unwrap_or_default();
+        let mib_me_count = extract_top_json_u64(obj, "mib_me_count").unwrap_or(0);
+        let mib_vendor_me_count = extract_top_json_u64(obj, "mib_vendor_me_count").unwrap_or(0);
+        let rate_limit_us_kbps = extract_top_json_u64(obj, "rate_limit_us_kbps").unwrap_or(0);
+        let rate_limit_ds_kbps = extract_top_json_u64(obj, "rate_limit_ds_kbps").unwrap_or(0);
+        let alarms_raw_json = find_json_array_body(obj, "alarms")
+            .map(|ab| format!("[{ab}]"))
+            .unwrap_or_else(|| "[]".to_string());
+
         let mut unis = Vec::new();
         if let Some(ub) = find_json_array_body(obj, "unis") {
             for (idx, uobj) in split_json_array_objects(ub).into_iter().enumerate() {
-                let port = extract_json_u64(uobj, "port").unwrap_or((idx + 1) as u64);
-                let link = extract_json_bool(uobj, "link")
-                    .or_else(|| extract_json_bool(uobj, "up"))
+                let port = extract_top_json_u64(uobj, "port").unwrap_or((idx + 1) as u64);
+                let link = extract_top_json_bool(uobj, "link")
+                    .or_else(|| extract_top_json_bool(uobj, "up"))
                     .unwrap_or(false);
-                let speed_mbps = extract_json_u64(uobj, "speed_mbps").unwrap_or(0);
-                let max_speed_mbps = extract_json_u64(uobj, "max_speed_mbps").unwrap_or(0);
-                let vlan_id = extract_json_u64(uobj, "vlan_id").unwrap_or(0);
+                let speed_mbps = extract_top_json_u64(uobj, "speed_mbps").unwrap_or(0);
+                let max_speed_mbps = extract_top_json_u64(uobj, "max_speed_mbps").unwrap_or(0);
+                let vlan_id = extract_top_json_u64(uobj, "vlan_id").unwrap_or(0);
+                let admin_locked = extract_top_json_bool(uobj, "admin_locked")
+                    .or_else(|| extract_top_json_bool(uobj, "locked"))
+                    .unwrap_or(false);
+                let duplex = extract_top_json_string(uobj, "duplex").unwrap_or_default();
+                let speed_mode = extract_top_json_string(uobj, "speed_mode").unwrap_or_default();
+                let rx_bytes = extract_top_json_u64(uobj, "rx_bytes").unwrap_or(0);
+                let tx_bytes = extract_top_json_u64(uobj, "tx_bytes").unwrap_or(0);
+                let rx_packets = extract_top_json_u64(uobj, "rx_packets").unwrap_or(0);
+                let tx_packets = extract_top_json_u64(uobj, "tx_packets").unwrap_or(0);
+                let crc_errors = extract_top_json_u64(uobj, "crc_errors").unwrap_or(0);
+                let drop_events = extract_top_json_u64(uobj, "drop_events").unwrap_or(0);
+                let me_inst = extract_top_json_u64(uobj, "me_inst").unwrap_or(0);
                 unis.push(FttrUniPort {
                     port,
                     link,
                     speed_mbps,
                     max_speed_mbps,
                     vlan_id,
+                    admin_locked,
+                    duplex,
+                    speed_mode,
+                    rx_bytes,
+                    tx_bytes,
+                    rx_packets,
+                    tx_packets,
+                    crc_errors,
+                    drop_events,
+                    me_inst,
                 });
             }
         }
         unis.sort_by_key(|u| u.port);
-        out.push(FttrOnuPorts {
+        out.push(FttrOnuInfo {
+            onu_id,
             sn,
+            alias,
             model,
             online,
+            blocked,
+            state,
+            distance_m,
+            onu_rx_dbm,
+            onu_tx_dbm,
+            olt_rx_dbm,
+            hw_ver,
+            fw_ver_active,
+            fw_ver_standby,
+            fw_ver,
+            omcc_ver,
+            mib_me_count,
+            mib_vendor_me_count,
+            rate_limit_us_kbps,
+            rate_limit_ds_kbps,
+            alarms_raw_json,
             unis,
         });
     }
     out
 }
 
-fn load_fttr_onu_ports(sysroot: Option<&Path>) -> Vec<FttrOnuPorts> {
+pub(super) fn load_fttr_onu_info(sysroot: Option<&Path>) -> Vec<FttrOnuInfo> {
     if sysroot.is_some() {
         let path = resolve_in_sysroot(sysroot, FTTR_STATUS_MOCK_PATH);
         return fs::read_to_string(&path)
             .ok()
-            .map(|raw| parse_fttr_onu_ports_json(&raw))
+            .map(|raw| parse_fttr_onu_info_json(&raw))
             .unwrap_or_default();
     }
     if !Path::new(UBUS_SOCK_PATH).exists() {
         return Vec::new();
     }
     match crate::live_hw::run_cmd_capture_timeout("ubus", &["call", "zte.fttr", "status"], 800) {
-        Ok((0, stdout, _)) if !stdout.trim().is_empty() => parse_fttr_onu_ports_json(&stdout),
+        Ok((0, stdout, _)) if !stdout.trim().is_empty() => parse_fttr_onu_info_json(&stdout),
         _ => Vec::new(),
     }
 }
@@ -831,8 +1076,8 @@ fn models_match(a: &str, b: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn match_fttr_onu_for_node<'a>(
-    onus: &'a [FttrOnuPorts],
+pub(super) fn match_fttr_onu_for_node<'a>(
+    onus: &'a [FttrOnuInfo],
     al_mac_norm: &str,
     gpon_sn: &str,
     serial_number: &str,
@@ -843,7 +1088,7 @@ fn match_fttr_onu_for_node<'a>(
     online: bool,
     online_fttr_total: usize,
     online_fttr_same_model: usize,
-) -> Option<&'a FttrOnuPorts> {
+) -> Option<&'a FttrOnuInfo> {
     if onus.is_empty() || !is_fttr_node(proto_id, backhaul_type, backhaul_port, gpon_sn) {
         return None;
     }
@@ -864,7 +1109,7 @@ fn match_fttr_onu_for_node<'a>(
     // (b) Decode 16-hex-char GPON SN (4 ASCII bytes + 8 hex) and match against normalized
     //     al_mac (colon-stripped) or suffix of gpon_sn / serial_number.
     if !al_mac_hex.is_empty() || !gpon_lo.is_empty() || !serial_lo.is_empty() {
-        let mut decoded_hits: Vec<&FttrOnuPorts> = Vec::new();
+        let mut decoded_hits: Vec<&FttrOnuInfo> = Vec::new();
         for onu in onus {
             let decoded = decode_gpon_sn_hex16(&onu.sn).or_else(|| {
                 let s = onu.sn.trim();
@@ -890,7 +1135,7 @@ fn match_fttr_onu_for_node<'a>(
     let node_gpon_tail = last8_hex(&gpon_lo);
     let node_serial_tail = last8_hex(&serial_lo);
     if node_mac_tail.is_some() || node_gpon_tail.is_some() || node_serial_tail.is_some() {
-        let mut tail_hits: Vec<&FttrOnuPorts> = Vec::new();
+        let mut tail_hits: Vec<&FttrOnuInfo> = Vec::new();
         for onu in onus {
             let Some(onu_tail) = last8_hex(&onu.sn) else {
                 continue;
@@ -913,7 +1158,7 @@ fn match_fttr_onu_for_node<'a>(
     let is_explicit_fttr = proto_id.eq_ignore_ascii_case("zte_oem")
         || backhaul_port.trim().to_ascii_lowercase().starts_with("fttr");
     if online && is_explicit_fttr {
-        let online_onus: Vec<&FttrOnuPorts> = onus.iter().filter(|o| o.online).collect();
+        let online_onus: Vec<&FttrOnuInfo> = onus.iter().filter(|o| o.online).collect();
         if online_onus.len() == 1 {
             let onu = online_onus[0];
             let unique_model_match =
@@ -927,8 +1172,107 @@ fn match_fttr_onu_for_node<'a>(
     None
 }
 
+/// Resolve an FTTR `onu_id` for a given `al_mac` using `zte.fttr status` and (when needed)
+/// `zmesh.nodes.list` metadata via `match_fttr_onu_for_node`.
+pub(super) fn resolve_fttr_onu_id_by_al_mac(
+    sysroot: Option<&Path>,
+    al_mac: &str,
+) -> Option<u64> {
+    let al_mac_norm = normalize_mesh_mac(al_mac);
+    if al_mac_norm.is_empty() {
+        return None;
+    }
+    let onus = load_fttr_onu_info(sysroot);
+    if onus.is_empty() {
+        return None;
+    }
+    // First try direct SN/MAC match (rules b & c, with online=false so fallback rule d cannot fire).
+    if let Some(onu) = match_fttr_onu_for_node(
+        &onus,
+        &al_mac_norm,
+        "",
+        "",
+        "",
+        "zte_oem",
+        "fttr",
+        "fttr0",
+        false,
+        0,
+        0,
+    ) {
+        return Some(onu.onu_id);
+    }
+    // Fall back to full node-context lookup from zmesh.nodes.list (rules a/b/c/d).
+    let raw_nodes = fetch_zmesh_nodes_json(sysroot)?;
+    let arr_body = find_json_array_body(&raw_nodes, "nodes")?;
+    let node_objs = split_json_array_objects(arr_body);
+
+    let mut online_fttr_total = 0usize;
+    let mut online_fttr_by_model: BTreeMap<String, usize> = BTreeMap::new();
+    for obj in &node_objs {
+        if !extract_top_json_bool(obj, "online").unwrap_or(false) {
+            continue;
+        }
+        let proto = extract_top_json_string(obj, "proto_id")
+            .or_else(|| extract_top_json_string(obj, "protocol"))
+            .unwrap_or_default();
+        let bh_port = extract_top_json_string(obj, "backhaul_port").unwrap_or_default();
+        if proto.eq_ignore_ascii_case("zte_oem")
+            || bh_port.trim().to_ascii_lowercase().starts_with("fttr")
+        {
+            online_fttr_total += 1;
+            let mk = normalize_model_key(&extract_top_json_string(obj, "model").unwrap_or_default());
+            if !mk.is_empty() {
+                *online_fttr_by_model.entry(mk).or_insert(0) += 1;
+            }
+        }
+    }
+
+    for obj in node_objs {
+        let node_al = extract_top_json_string(obj, "al_mac")
+            .or_else(|| extract_top_json_string(obj, "mac"))
+            .map(|s| normalize_mesh_mac(&s))
+            .unwrap_or_default();
+        if node_al != al_mac_norm {
+            continue;
+        }
+        let gpon_sn = extract_json_string(obj, "gpon_sn").unwrap_or_default();
+        let serial_number = extract_json_string(obj, "serial_number").unwrap_or_default();
+        let model = extract_json_string(obj, "model").unwrap_or_default();
+        let proto_id = extract_json_string(obj, "proto_id")
+            .or_else(|| extract_json_string(obj, "protocol"))
+            .unwrap_or_else(|| "easymesh".to_string());
+        let backhaul_type = extract_json_string(obj, "backhaul_type")
+            .or_else(|| extract_json_string(obj, "backhaul"))
+            .unwrap_or_else(|| "ethernet".to_string());
+        let backhaul_port = extract_json_string(obj, "backhaul_port").unwrap_or_default();
+        let online = extract_top_json_bool(obj, "online").unwrap_or(false);
+        let mk = normalize_model_key(&model);
+        let same_model = if mk.is_empty() {
+            0
+        } else {
+            online_fttr_by_model.get(&mk).copied().unwrap_or(0)
+        };
+        return match_fttr_onu_for_node(
+            &onus,
+            &al_mac_norm,
+            &gpon_sn,
+            &serial_number,
+            &model,
+            &proto_id,
+            &backhaul_type,
+            &backhaul_port,
+            online,
+            online_fttr_total,
+            same_model,
+        )
+        .map(|o| o.onu_id);
+    }
+    None
+}
+
 fn format_fttr_unis_as_ports_json(unis: &[FttrUniPort]) -> (u64, u64, String) {
-    let mut w = JsonWriter::with_capacity(unis.len() * 88 + 4);
+    let mut w = JsonWriter::with_capacity(unis.len() * 192 + 4);
     w.begin_arr();
     let mut up_count = 0u64;
     for (idx, u) in unis.iter().enumerate() {
@@ -944,10 +1288,57 @@ fn format_fttr_unis_as_ports_json(unis: &[FttrUniPort]) -> (u64, u64, String) {
         w.kv_u64("speed_mbps", if u.link { u.speed_mbps } else { 0 });
         w.kv_u64("max_speed_mbps", u.max_speed_mbps);
         w.kv_u64("vlan_id", u.vlan_id);
+        w.kv_bool("admin_locked", u.admin_locked);
+        w.kv_str("duplex", &u.duplex);
+        w.kv_str("speed_mode", &u.speed_mode);
+        w.kv_u64("rx_bytes", u.rx_bytes);
+        w.kv_u64("tx_bytes", u.tx_bytes);
+        w.kv_u64("rx_packets", u.rx_packets);
+        w.kv_u64("tx_packets", u.tx_packets);
+        w.kv_u64("crc_errors", u.crc_errors);
+        w.kv_u64("drop_events", u.drop_events);
+        w.kv_u64("me_inst", u.me_inst);
         w.end_obj();
     }
     w.end_arr();
     (unis.len() as u64, up_count, w.into_string())
+}
+
+fn build_effective_capabilities_json(
+    raw_caps: Option<&str>,
+    elevate_fttr_or_zte: bool,
+) -> Option<String> {
+    if !elevate_fttr_or_zte {
+        return raw_caps.map(str::to_string);
+    }
+    let led = raw_caps
+        .and_then(|c| extract_top_json_bool(c, "led"))
+        .unwrap_or(false);
+    let locate = raw_caps
+        .and_then(|c| extract_top_json_bool(c, "locate"))
+        .unwrap_or(false);
+    let upgrade = raw_caps
+        .and_then(|c| extract_top_json_bool(c, "upgrade"))
+        .unwrap_or(false);
+    let firmware_upgrade = raw_caps
+        .and_then(|c| extract_top_json_bool(c, "firmware_upgrade"))
+        .unwrap_or(upgrade);
+
+    let mut w = JsonWriter::with_capacity(224);
+    w.begin_obj();
+    w.kv_bool("led", led);
+    w.kv_bool("locate", locate);
+    w.kv_bool("reboot", true);
+    w.kv_bool("radio_cfg", true);
+    w.kv_bool("radio_override", true);
+    w.kv_bool("upgrade", upgrade);
+    w.kv_bool("firmware_upgrade", firmware_upgrade);
+    w.kv_bool("ports", true);
+    w.kv_bool("steer", true);
+    w.kv_bool("kick", true);
+    w.kv_bool("fttr_control", true);
+    w.end_obj();
+    Some(w.into_string())
 }
 
 pub(super) struct DiscoveredNodeTarget {
@@ -1063,8 +1454,8 @@ fn normalize_and_partition_nodes_with_ctx(
         if ip == "0.0.0.0" {
             ip.clear();
         }
-        let fw_ver = extract_json_string(obj, "fw_ver").unwrap_or_default();
-        let hw_ver = extract_json_string(obj, "hw_ver").unwrap_or_default();
+        let mut fw_ver = extract_json_string(obj, "fw_ver").unwrap_or_default();
+        let mut hw_ver = extract_json_string(obj, "hw_ver").unwrap_or_default();
         let eth_layout = extract_json_string(obj, "eth_layout").unwrap_or_default();
         let raw_role = extract_json_string(obj, "role").unwrap_or_else(|| "agent".to_string());
         let al_mac_norm = al_mac.trim().to_ascii_lowercase();
@@ -1107,7 +1498,7 @@ fn normalize_and_partition_nodes_with_ctx(
         let backhaul_type = extract_json_string(obj, "backhaul_type")
             .or_else(|| extract_json_string(obj, "backhaul"))
             .unwrap_or_else(|| "ethernet".to_string());
-        let parent_mac = extract_json_string(obj, "parent_mac").unwrap_or_default();
+        let mut parent_mac = extract_json_string(obj, "parent_mac").unwrap_or_default();
         let backhaul_port = extract_json_string(obj, "backhaul_port").unwrap_or_default();
         let hops = extract_json_u64(obj, "hops").unwrap_or(1);
         let link_rssi_dbm = extract_json_i64_flex(obj, "link_rssi_dbm").unwrap_or(0);
@@ -1129,6 +1520,43 @@ fn normalize_and_partition_nodes_with_ctx(
         let rx_packets = extract_json_u64(obj, "rx_packets").unwrap_or(0);
         let last_seen_ms = extract_json_u64(obj, "last_seen_ms").unwrap_or(0);
 
+        let matched_fttr_onu = if !is_local_node && !ctx.fttr_onus.is_empty() {
+            let model_key = normalize_model_key(&model);
+            let same_model = if model_key.is_empty() {
+                0
+            } else {
+                online_fttr_by_model.get(&model_key).copied().unwrap_or(0)
+            };
+            match_fttr_onu_for_node(
+                &ctx.fttr_onus,
+                &al_mac_key,
+                &gpon_sn,
+                &serial_number,
+                &model,
+                &proto_id,
+                &backhaul_type,
+                &backhaul_port,
+                online,
+                online_fttr_total,
+                same_model,
+            )
+        } else {
+            None
+        };
+
+        if let Some(onu) = matched_fttr_onu {
+            if fw_ver.trim().is_empty() {
+                if !onu.fw_ver.trim().is_empty() {
+                    fw_ver = onu.fw_ver.clone();
+                } else if !onu.fw_ver_active.trim().is_empty() {
+                    fw_ver = onu.fw_ver_active.clone();
+                }
+            }
+            if hw_ver.trim().is_empty() && !onu.hw_ver.trim().is_empty() {
+                hw_ver = onu.hw_ver.clone();
+            }
+        }
+
         let (mut port_count, mut ports_up, mut raw_ports) =
             if let Some(pb) = find_json_array_body(obj, "ports") {
                 let items = split_json_array_objects(pb);
@@ -1140,40 +1568,18 @@ fn normalize_and_partition_nodes_with_ctx(
             } else {
                 (0, 0, None)
             };
-        if port_count == 0 {
-            if is_local_node && !ctx.local_ports.is_empty() {
-                let (cnt, up, json) = format_local_lan_ports_json(&ctx.local_ports);
+        if let Some(onu) = matched_fttr_onu {
+            if !onu.unis.is_empty() {
+                let (cnt, up, json) = format_fttr_unis_as_ports_json(&onu.unis);
                 port_count = cnt;
                 ports_up = up;
                 raw_ports = Some(json);
-            } else if !is_local_node && !ctx.fttr_onus.is_empty() {
-                let model_key = normalize_model_key(&model);
-                let same_model = if model_key.is_empty() {
-                    0
-                } else {
-                    online_fttr_by_model.get(&model_key).copied().unwrap_or(0)
-                };
-                if let Some(onu) = match_fttr_onu_for_node(
-                    &ctx.fttr_onus,
-                    &al_mac_key,
-                    &gpon_sn,
-                    &serial_number,
-                    &model,
-                    &proto_id,
-                    &backhaul_type,
-                    &backhaul_port,
-                    online,
-                    online_fttr_total,
-                    same_model,
-                ) {
-                    if !onu.unis.is_empty() {
-                        let (cnt, up, json) = format_fttr_unis_as_ports_json(&onu.unis);
-                        port_count = cnt;
-                        ports_up = up;
-                        raw_ports = Some(json);
-                    }
-                }
             }
+        } else if port_count == 0 && is_local_node && !ctx.local_ports.is_empty() {
+            let (cnt, up, json) = format_local_lan_ports_json(&ctx.local_ports);
+            port_count = cnt;
+            ports_up = up;
+            raw_ports = Some(json);
         }
         let (radio_count, raw_radios) = if let Some(rb) = find_json_array_body(obj, "radios") {
             let items = split_json_array_objects(rb);
@@ -1182,9 +1588,10 @@ fn normalize_and_partition_nodes_with_ctx(
             (0, None)
         };
         let (client_count, raw_clients) = if let Some(cb) = find_json_array_body(obj, "clients") {
-            let fresh_items: Vec<&str> = split_json_array_objects(cb)
+            let fresh_items: Vec<String> = split_json_array_objects(cb)
                 .into_iter()
                 .filter(|cobj| !is_stale_remote_client(cobj))
+                .map(|cobj| enrich_client_json_obj(cobj, &ctx.mac_ip_map, &ctx.mac_hostname_map))
                 .collect();
             let count = fresh_items.len() as u64;
             let filtered = format!("[{}]", fresh_items.join(","));
@@ -1192,7 +1599,10 @@ fn normalize_and_partition_nodes_with_ctx(
         } else {
             (extract_json_u64(obj, "clients").unwrap_or(0), None)
         };
-        let raw_caps = extract_json_object_raw(obj, "capabilities");
+        let raw_caps_orig = extract_json_object_raw(obj, "capabilities");
+        let elevate_caps = !is_local_node
+            && (matched_fttr_onu.is_some() || proto_id.eq_ignore_ascii_case("zte_oem"));
+        let raw_caps = build_effective_capabilities_json(raw_caps_orig.as_deref(), elevate_caps);
 
         let explicit_managed = extract_json_bool(obj, "managed");
         let is_managed = if explicit_managed == Some(false) {
@@ -1205,11 +1615,26 @@ fn normalize_and_partition_nodes_with_ctx(
                 || (is_local_node && role.eq_ignore_ascii_case("controller"))
         };
 
+        // Fix missing parent_mac on hop-1 managed agents when local node is controller.
+        if is_managed
+            && !is_local_node
+            && !role.eq_ignore_ascii_case("controller")
+            && hops <= 1
+            && local_role.eq_ignore_ascii_case("controller")
+            && (parent_mac.trim().is_empty() || parent_mac.trim() == "00:00:00:00:00:00")
+        {
+            if let Some(ref loc) = local_al_norm {
+                if is_valid_mac_colon(loc) {
+                    parent_mac = loc.clone();
+                }
+            }
+        }
+
         let room = rooms
             .get(&al_mac.to_ascii_lowercase())
             .map(String::as_str)
             .unwrap_or("");
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(1024);
         w.begin_obj();
         w.kv_str("node_id", &node_id);
         w.kv_str("al_mac", &al_mac);
@@ -1258,6 +1683,37 @@ fn normalize_and_partition_nodes_with_ctx(
         w.kv_u64("ports_up", ports_up);
         w.kv_u64("radio_count", radio_count);
         w.kv_u64("client_count", client_count);
+        if let Some(onu) = matched_fttr_onu {
+            w.kv_bool("fttr_matched", true);
+            w.kv_u64("onu_id", onu.onu_id);
+            w.kv_str("fttr_alias", &onu.alias);
+            w.kv_str("fttr_state", &onu.state);
+            w.kv_bool("fttr_blocked", onu.blocked);
+            match onu.distance_m {
+                Some(v) => w.kv_f64("distance_m", v, 1),
+                None => w.kv_null("distance_m"),
+            }
+            match onu.onu_rx_dbm {
+                Some(v) => w.kv_f64("onu_rx_dbm", v, 2),
+                None => w.kv_null("onu_rx_dbm"),
+            }
+            match onu.onu_tx_dbm {
+                Some(v) => w.kv_f64("onu_tx_dbm", v, 2),
+                None => w.kv_null("onu_tx_dbm"),
+            }
+            match onu.olt_rx_dbm {
+                Some(v) => w.kv_f64("olt_rx_dbm", v, 2),
+                None => w.kv_null("olt_rx_dbm"),
+            }
+            w.kv_str("fw_ver_active", &onu.fw_ver_active);
+            w.kv_str("fw_ver_standby", &onu.fw_ver_standby);
+            w.kv_str("omcc_ver", &onu.omcc_ver);
+            w.kv_u64("mib_me_count", onu.mib_me_count);
+            w.kv_u64("mib_vendor_me_count", onu.mib_vendor_me_count);
+            w.kv_u64("rate_limit_us_kbps", onu.rate_limit_us_kbps);
+            w.kv_u64("rate_limit_ds_kbps", onu.rate_limit_ds_kbps);
+            w.kv_raw("alarms", &onu.alarms_raw_json);
+        }
         if let Some(ref caps) = raw_caps {
             w.kv_raw("capabilities", caps);
         }
@@ -1533,6 +1989,76 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         .map(|v| !v.is_empty())
         .unwrap_or(false);
 
+    // ZTE OEM ACD + Multi-BSS + Advanced Mesh Config from /etc/config/zmesh
+    let zte_acd = zsec.map(|s| s.opt_bool("zte_acd", false)).unwrap_or(false);
+    let guest_enabled = zsec
+        .map(|s| s.opt_bool("guest_enabled", false))
+        .unwrap_or(false);
+    let guest_ssid = zsec.and_then(|s| s.opt("guest_ssid")).unwrap_or("");
+    let has_guest_key = zsec
+        .and_then(|s| s.opt("guest_key").or_else(|| s.opt("guest_passphrase")))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let iot_enabled = zsec
+        .map(|s| s.opt_bool("iot_enabled", false))
+        .unwrap_or(false);
+    let iot_ssid = zsec.and_then(|s| s.opt("iot_ssid")).unwrap_or("");
+    let has_iot_key = zsec
+        .and_then(|s| s.opt("iot_key").or_else(|| s.opt("iot_passphrase")))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let hidden = zsec.map(|s| s.opt_bool("hidden", false)).unwrap_or(false);
+    let acl_mode = zsec
+        .and_then(|s| s.opt("acl_mode"))
+        .filter(|m| matches!(*m, "disabled" | "allow" | "deny"))
+        .unwrap_or("disabled");
+    let mut acl_macs: Vec<String> = Vec::new();
+    if let Some(sec) = zsec {
+        let mut push_mac = |raw: &str| {
+            let norm = normalize_mesh_mac(raw);
+            if !norm.is_empty() && !acl_macs.contains(&norm) {
+                acl_macs.push(norm);
+            }
+        };
+        if let Some(list) = sec.lists.get("acl_mac") {
+            for item in list {
+                push_mac(item);
+            }
+        }
+        if let Some(list) = sec.lists.get("acl_macs") {
+            for item in list {
+                push_mac(item);
+            }
+        }
+        for key in ["acl_mac", "acl_macs"] {
+            if let Some(val) = sec.opt(key) {
+                for tok in val.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                    push_mac(tok);
+                }
+            }
+        }
+    }
+    let beacon_interval = zsec
+        .and_then(|s| s.opt("beacon_interval"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| (20..=1000).contains(&v))
+        .unwrap_or(100);
+    let max_hop = zsec
+        .and_then(|s| s.opt("max_hop"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| (1..=8).contains(&v))
+        .unwrap_or(4);
+    let txpower_2g = zsec
+        .and_then(|s| s.opt("txpower_2g"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v <= 100)
+        .unwrap_or(0);
+    let txpower_5g = zsec
+        .and_then(|s| s.opt("txpower_5g"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v <= 100)
+        .unwrap_or(0);
+
     let pair_mode = live_zstatus
         .as_deref()
         .and_then(|j| extract_json_string(j, "pair_mode"))
@@ -1562,13 +2088,15 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     let local_ports = load_local_lan_ports(sysroot);
     let enrich_ctx = if let Some(raw_nodes) = live_znodes.as_deref() {
         let mac_ip_map = load_mac_ip_map(sysroot);
-        let fttr_onus = if has_fttr_node_missing_ports(raw_nodes) {
-            load_fttr_onu_ports(sysroot)
+        let mac_hostname_map = load_dhcp_hostname_map(sysroot);
+        let fttr_onus = if has_any_fttr_node(raw_nodes) {
+            load_fttr_onu_info(sysroot)
         } else {
             Vec::new()
         };
         NodeEnrichCtx {
             mac_ip_map,
+            mac_hostname_map,
             fttr_onus,
             local_lan_ip: local_lan_ip.clone(),
             local_ports: local_ports.clone(),
@@ -1680,6 +2208,24 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     w.kv_bool("has_passphrase_5g", has_passphrase_5g);
     w.kv_str("ubus_user", ubus_user);
     w.kv_bool("has_ubus_pass", has_ubus_pass);
+    w.kv_bool("zte_acd", zte_acd);
+    w.kv_bool("guest_enabled", guest_enabled);
+    w.kv_str("guest_ssid", guest_ssid);
+    w.kv_bool("has_guest_key", has_guest_key);
+    w.kv_bool("iot_enabled", iot_enabled);
+    w.kv_str("iot_ssid", iot_ssid);
+    w.kv_bool("has_iot_key", has_iot_key);
+    w.kv_bool("hidden", hidden);
+    w.kv_str("acl_mode", acl_mode);
+    w.key_arr("acl_macs");
+    for mac in &acl_macs {
+        w.val_str(mac);
+    }
+    w.end_arr();
+    w.kv_u64("beacon_interval", beacon_interval);
+    w.kv_u64("max_hop", max_hop);
+    w.kv_u64("txpower_2g", txpower_2g);
+    w.kv_u64("txpower_5g", txpower_5g);
     w.kv_str("pair_mode", &pair_mode);
     w.kv_u64("pair_remaining", pair_remaining);
     w.kv_u64("nodes_total", nodes_total);

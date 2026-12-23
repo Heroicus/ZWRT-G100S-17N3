@@ -11,6 +11,7 @@ import {
   renderDataTable as tbl,
   renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
+import { openSubOntConsole, isOltRxUnsupported, fmtOltRxText } from './subont-drawer.js';
 
 const mkBtn = (label, cls, dis, onClick) => h('button', { type: 'button', class: cls ? `btn ${cls}` : 'btn', disabled: Boolean(dis), onClick }, label);
 const kvList = (rows, cols = 'minmax(118px, 158px) minmax(0, 1fr)') =>
@@ -104,12 +105,20 @@ function assertBackendOk(res, fallbackMsg) {
   }
 }
 
-function buildOpticalGauge(rxDbm, txDbm) {
-  const rxNum = rxDbm !== null && rxDbm !== undefined && !Number.isNaN(Number(rxDbm)) ? Number(rxDbm) : null;
+function fmtOltRxScalar(val, supported) {
+  if (supported === false || val === null || val === undefined || val === '') return '未采样';
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= -39.9) return '未采样';
+  return `${n.toFixed(2)} dBm`;
+}
+
+function buildOpticalGauge(rxDbm, txDbm, rxSupported = true) {
+  const rxRaw = rxSupported !== false && rxDbm !== null && rxDbm !== undefined && rxDbm !== '' && !Number.isNaN(Number(rxDbm)) ? Number(rxDbm) : null;
+  const rxNum = rxRaw != null && rxRaw > -39.9 ? rxRaw : null;
   const pct = rxNum != null ? Math.max(0, Math.min(100, ((rxNum - -32) / (-5 - -32)) * 100)) : null;
   const rxQuality =
     rxNum == null
-      ? { label: '无上行回光 / 未接从光猫', tone: 'muted' }
+      ? { label: rxSupported === false ? '主光口未采样' : '无上行回光 / 未接从光猫', tone: 'muted' }
       : rxNum < -28
         ? { label: '光信号偏低', tone: 'warn' }
         : rxNum > -8
@@ -135,7 +144,9 @@ function buildOpticalGauge(rxDbm, txDbm) {
           'div',
           null,
           h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '回光参考 (RX)'),
-          h('div', { class: 'mono', style: { fontSize: '20px', fontWeight: 700, color: 'var(--blue)' } }, fmtNum(rxDbm, 2, ' dBm'))
+          rxNum != null
+            ? h('div', { class: 'mono', style: { fontSize: '20px', fontWeight: 700, color: 'var(--blue)' } }, `${rxNum.toFixed(2)} dBm`)
+            : h('div', { style: { fontSize: '15px', fontWeight: 600, color: 'var(--muted)', marginTop: '4px' } }, '未采样')
         )
       ),
       bdg(rxQuality.tone, rxQuality.label)
@@ -269,7 +280,7 @@ function openSafetyConfirmModal(ctx, { action, configuredEnabled, runState, lase
       ['配置 / 开机自启', bdg(configuredEnabled ? 'ok' : 'muted', configuredEnabled ? '已启用' : '已停用')],
       ['服务进程状态', bdg(runState.tone, runState.label)],
       ['下行激光状态', bdg(laser.tone, laser.label)],
-      ['实测光功率 (TX / RX)', `${fmtNum(txDbm, 2, ' dBm')} / ${fmtNum(rxDbm, 2, ' dBm')}`, 1],
+      ['实测光功率 (TX / RX)', `${fmtNum(txDbm, 2, ' dBm')} / ${fmtOltRxScalar(rxDbm)}`, 1],
     ], 'minmax(108px, 145px) minmax(0, 1fr)'),
     cfg.requireEyeCheck
       ? swRow('安全护眼二次确认', '我已确认下行光纤跳线连接稳固、无裸露端面，允许发射不可见红外激光', eyeChk)
@@ -279,64 +290,42 @@ function openSafetyConfirmModal(ctx, { action, configuredEnabled, runState, lase
   ctx.store.openModal(cfg.title, body, h('div', { class: 'row', style: { gap: '8px' } }, mkBtn('取消', '', false, () => ctx.store.closeModal()), confirmBtn));
 }
 
-function openOnuDrawer(ctx, row) {
-  const sn = row['序列号'] || row.sn || row.serial || '--';
-  const title = row.alias && row.alias !== sn ? `${row.alias}` : `从光猫 #${row['编号'] ?? row.onu_id ?? '--'}`;
-  const st = onuStatus(row);
-  const onuRx = row['接收光功率dBm'] ?? row.onu_rx_dbm;
-  const onuTx = row['发射光功率dBm'] ?? row.onu_tx_dbm;
-  const oltRx = row.olt_rx_dbm;
-  const uniList = Array.isArray(row.unis) ? row.unis : [];
-
-  const content = h(
-    'div',
-    { class: 'stack', style: { gap: '16px' } },
-    h(
-      'div',
-      { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-      bdg(onuStatusTone(st, row), st),
-      row.model ? bdg('muted', row.model) : null,
-      row['光链路健康'] ? bdg(opticalHealthTone(row['光链路健康']), row['光链路健康']) : null
-    ),
-    kvList([
-      ['ONU 编号', `#${row['编号'] ?? row.onu_id ?? '--'}`, 1],
-      ['序列号 (SN)', sn, 1],
-      ['厂商 / 型号', [row['厂商识别码'] || row.vendor_oui, row.model].filter(Boolean).join(' · ') || '--'],
-      row.loid ? ['LOID', row.loid, 1] : null,
-      ['从光猫接收光功率', fmtNum(onuRx, 2, ' dBm'), 1],
-      ['从光猫发射光功率', fmtNum(onuTx, 2, ' dBm'), 1],
-      ['主光口收到回光 (OLT RX)', fmtNum(oltRx, 2, ' dBm'), 1],
-      ['光纤测距 / 在线时长', [row.distance_m != null ? fmtNum(row.distance_m, 0, ' m') : '', row.uptime_s != null && Number(row.uptime_s) > 0 ? fmtDuration(row.uptime_s) : ''].filter(Boolean).join(' · ') || '--', 1],
-      ['业务通道 (Alloc / GEM)', [row['分配通道ID'] != null ? `Alloc ${row['分配通道ID']}` : '', (row['业务GEM通道'] ?? row.data_gem) != null ? `GEM ${row['业务GEM通道'] ?? row.data_gem}` : '', row['隔离VLAN'] != null ? `VLAN ${row['隔离VLAN']}` : ''].filter(Boolean).join(' · ') || '--', 1],
-    ], 'minmax(112px, 150px) minmax(0, 1fr)'),
-    uniList.length
-      ? h(
-          'div',
-          { class: 'stack', style: { gap: '8px' } },
-          h('strong', { style: { fontSize: '13.5px' } }, `从光猫以太网口 (${uniList.length})`),
-          tbl(
-            [
-              { key: 'port', label: '端口', mono: true, render: (u) => `LAN ${u.port ?? '--'}` },
-              { key: 'link', label: '链路', render: (u) => bdg(u.link ? 'ok' : 'muted', u.link ? '已连接' : '空闲') },
-              {
-                key: 'speed_mbps',
-                label: '速率 / 上限',
-                mono: true,
-                render: (u) => {
-                  const cur = Number(u.speed_mbps || 0), max = Number(u.max_speed_mbps || 0);
-                  const fmtS = (v) => (v >= 1000 ? `${+(v / 1000).toFixed(1)}G` : v > 0 ? `${v}M` : '--');
-                  return `${u.link ? fmtS(cur) : '--'} / ${fmtS(max)}`;
-                },
-              },
-              { key: 'vlan_id', label: 'VLAN', mono: true, render: (u) => (u.vlan_id ? String(u.vlan_id) : '--') },
-            ],
-            uniList
-          )
-        )
-      : null
+async function runQuickOnuAction(ctx, row, { action, title, warnTitle, warnMsg, okLabel, okToast, confirmNeeded = true, danger = true, onDone, button, busyText, isReplay }) {
+  const onuId = Number(row['编号'] ?? row.onu_id);
+  if (!Number.isFinite(onuId)) return;
+  const exec = async () => {
+    const idle = button ? button.textContent : '';
+    if (button) { button.disabled = true; button.textContent = busyText; }
+    try {
+      const res = await ctx.api.post('/api/wireless/fttr/onu', { onu_id: onuId, action, confirm: true }, { timeoutMs: 60000 });
+      assertBackendOk(res, `执行 ${action} 失败`);
+      ctx.store.toast(okToast, 'ok');
+      if (onDone) await onDone();
+    } catch (err) {
+      ctx.store.toast(`操作失败：${err?.message || err}`, 'danger');
+      if (button) { button.disabled = Boolean(isReplay); button.textContent = idle; }
+    }
+  };
+  if (!confirmNeeded) return exec();
+  const confirmBtn = mkBtn(okLabel, danger ? 'btn-danger' : 'btn-primary', isReplay, async () => {
+    ctx.store.closeModal();
+    await exec();
+  });
+  ctx.store.openModal(
+    title,
+    alrt(danger ? 'warn' : 'info', warnTitle, warnMsg),
+    h('div', { class: 'row', style: { gap: '8px' } }, mkBtn('取消', '', false, () => ctx.store.closeModal()), confirmBtn)
   );
+}
 
-  ctx.store.openDrawer(title, content, { subtitle: `SN ${sn}`, wide: true });
+function openOnuConsole(ctx, row, fttrData, isReplay, reload) {
+  openSubOntConsole(ctx, {
+    onu: row,
+    fttrData,
+    isReplay,
+    reload,
+    from: 'fttr',
+  });
 }
 
 function hasOltDiag(olt) {
@@ -349,6 +338,7 @@ function readOltMetrics(data, olt, opt, ownership) {
     calibrated: olt ? Boolean(opt['标定已加载'] ?? olt.calibrated) : false,
     txDbm: opt['发射光功率dBm'] ?? olt?.olt_tx_dbm ?? null,
     rxDbm: opt['接收光功率dBm'] ?? olt?.olt_rx_dbm ?? null,
+    rxSupported: olt?.olt_rx_supported ?? opt['接收光功率已采样'] ?? true,
     biasMa: opt['偏置电流mA'] ?? olt?.olt_bias_ma ?? null,
     tempC: opt['模块温度C'] ?? olt?.olt_temp_c ?? null,
     vccV: opt['供电电压V'] ?? olt?.olt_vcc_v ?? null,
@@ -371,7 +361,7 @@ function buildOltDiagGrid(olt, opt, ownership, m, includeOptPower = false) {
     kvList([
       ['光模块型号', opt['光模块型号'] || '--', 1],
       ['PON 制式 / 光口', olt?.['制式名称'] ? `${olt['制式名称']}${olt['光口号'] != null ? ` · 光口 ${olt['光口号']}` : ''}` : '--'],
-      includeOptPower ? ['光功率 (TX / RX)', `${fmtNum(m.txDbm, 2, ' dBm')} / ${fmtNum(m.rxDbm, 2, ' dBm')}`, 1] : null,
+      includeOptPower ? ['光功率 (TX / RX)', `${fmtNum(m.txDbm, 2, ' dBm')} / ${fmtOltRxScalar(m.rxDbm, m.rxSupported)}`, 1] : null,
       includeOptPower ? ['温压与偏流', `${fmtNum(m.tempC, 1, '°C')} · ${fmtNum(m.vccV, 2, 'V')} · ${fmtNum(m.biasMa, 1, 'mA')}`, 1] : null,
       ['标定状态', olt ? (m.calibrated ? '已标定' : '未标定') : '--'],
       ['BIP 误码累计', m.bipErrors != null ? Number(m.bipErrors).toLocaleString() : '--', 1],
@@ -582,7 +572,7 @@ export async function renderFttrTab(ctx) {
       h(
         'div',
         { class: 'spread', style: { gap: '18px', flexWrap: 'wrap', alignItems: 'center' } },
-        buildOpticalGauge(rxDbm, txDbm),
+        buildOpticalGauge(rxDbm, txDbm, m.rxSupported),
         h(
           'div',
           { class: 'rf-band-col', style: { flex: '1 1 240px', maxWidth: '360px' } },
@@ -628,7 +618,16 @@ export async function renderFttrTab(ctx) {
               const sn = r['序列号'] || r.sn || r.serial || '--';
               const title = r.alias && r.alias !== sn ? r.alias : `#${r['编号'] ?? r.onu_id ?? '--'} · ${sn}`;
               const sub = [r.model, r.alias && r.alias !== sn ? sn : ''].filter(Boolean).join(' · ');
-              return h('div', null, h('div', { style: { fontWeight: 600 } }, title), sub ? h('div', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, sub) : null);
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  style: { border: 0, background: 'transparent', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit' },
+                  onClick: () => openOnuConsole(ctx, r, data, isReplay, loadAndRender),
+                },
+                h('div', { style: { fontWeight: 600, color: 'var(--blue)' } }, title),
+                sub ? h('div', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, sub) : null
+              );
             },
           },
           {
@@ -648,7 +647,12 @@ export async function renderFttrTab(ctx) {
               const rx = r['接收光功率dBm'] ?? r.onu_rx_dbm;
               const tx = r['发射光功率dBm'] ?? r.onu_tx_dbm;
               const health = r['光链路健康'];
-              return h('div', { class: 'row', style: { gap: '6px' } }, h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`), health ? bdg(opticalHealthTone(health), health) : null);
+              return h(
+                'div',
+                { class: 'stack', style: { gap: '2px' } },
+                h('div', { class: 'row', style: { gap: '6px' } }, h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`), health ? bdg(opticalHealthTone(health), health) : null),
+                h('div', { class: 'hint', style: { fontSize: '11.5px' } }, `回光 ${isOltRxUnsupported(r) ? '未采样' : fmtOltRxText(r, '未采样')}`)
+              );
             },
           },
           {
@@ -664,10 +668,92 @@ export async function renderFttrTab(ctx) {
               return parts.join(' · ') || '--';
             },
           },
-          { key: 'actions', label: '操作', align: 'right', render: (r) => mkBtn('详情', 'btn-sm', false, () => openOnuDrawer(ctx, r)) },
+          {
+            key: 'actions',
+            label: '操作',
+            align: 'right',
+            render: (r) => {
+              const oid = r['编号'] ?? r.onu_id;
+              const labelName = r.alias || `ONU #${oid ?? '--'}`;
+              const consoleB = mkBtn('全控台', 'btn-sm btn-primary', false, (ev) => {
+                ev.stopPropagation();
+                openOnuConsole(ctx, r, data, isReplay, loadAndRender);
+              });
+              const softRebootB = mkBtn('软重启', 'btn-sm', isReplay, (ev) => {
+                ev.stopPropagation();
+                runQuickOnuAction(ctx, r, {
+                  action: 'omci_reboot',
+                  title: 'OMCI 软重启从光猫',
+                  warnTitle: `确认软重启「${labelName}」？`,
+                  warnMsg: '通过 OMCI ME 256 重启从光猫，约 20–60 秒后自动恢复上线。',
+                  okLabel: '确认软重启',
+                  okToast: `已向 ${labelName} 发送 OMCI 软重启指令`,
+                  onDone: loadAndRender,
+                  button: softRebootB,
+                  busyText: '重启中…',
+                  isReplay,
+                });
+              });
+              const reregB = mkBtn('重注册', 'btn-sm', isReplay, (ev) => {
+                ev.stopPropagation();
+                runQuickOnuAction(ctx, r, {
+                  action: 'reboot_onu',
+                  title: '重新注册测距',
+                  warnTitle: `确认对「${labelName}」执行重注册测距？`,
+                  warnMsg: '强制从光猫退回 O2/O3 重新发现、测距并重建 OMCI 业务通道。',
+                  okLabel: '确认重注册',
+                  okToast: `已触发 ${labelName} 重新注册测距`,
+                  onDone: loadAndRender,
+                  button: reregB,
+                  busyText: '重注册…',
+                  isReplay,
+                });
+              });
+              const toggleIsoB = r.blocked
+                ? mkBtn('恢复', 'btn-sm', isReplay, (ev) => {
+                    ev.stopPropagation();
+                    runQuickOnuAction(ctx, r, {
+                      action: 'unisolate_onu',
+                      confirmNeeded: false,
+                      okToast: `已恢复 ${labelName} 入网`,
+                      onDone: loadAndRender,
+                      button: toggleIsoB,
+                      busyText: '恢复中…',
+                      isReplay,
+                    });
+                  })
+                : mkBtn('禁用', 'btn-sm btn-danger', isReplay, (ev) => {
+                    ev.stopPropagation();
+                    runQuickOnuAction(ctx, r, {
+                      action: 'isolate_onu',
+                      title: '禁用并隔离从光猫',
+                      warnTitle: `确定禁用「${labelName}」？`,
+                      warnMsg: '将立即切断该从光猫上行激光并阻断业务，直到手动点击「恢复」。',
+                      okLabel: '确认禁用',
+                      okToast: `已禁用并隔离 ${labelName}`,
+                      onDone: loadAndRender,
+                      button: toggleIsoB,
+                      busyText: '禁用中…',
+                      isReplay,
+                    });
+                  });
+              return h('div', { class: 'row', style: { gap: '6px', justifyContent: 'flex-end' } }, consoleB, softRebootB, reregB, toggleIsoB);
+            },
+          },
         ],
         onus
       );
+      // Make clicking anywhere on an ONU row open the unified Sub-ONT Control Console
+      const trs = onuBody.querySelectorAll?.('tbody tr');
+      if (trs && trs.length === onus.length) {
+        trs.forEach((tr, idx) => {
+          tr.style.cursor = 'pointer';
+          tr.addEventListener('click', (ev) => {
+            if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select')) return;
+            openOnuConsole(ctx, onus[idx], data, isReplay, loadAndRender);
+          });
+        });
+      }
     } else if (totalCnt > 0) {
       onuBody = alrt('info', `已登记 ${totalCnt} 台从光猫（当前在线 ${onlineCnt} 台）`, '实时快照未附带逐台明细列表，请点击「刷新状态」重试。');
     } else {

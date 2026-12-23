@@ -48,6 +48,7 @@ extern "C" {
 #define ZMESH_CMDU_ASSOC_STA_METRICS_R  0x800EU
 #define ZMESH_CMDU_CLIENT_STEER_REQ     0x8014U
 #define ZMESH_CMDU_CLIENT_STEER_BTM     0x8015U
+#define ZMESH_CMDU_CLIENT_ASSOC_CTRL_REQ 0x8016U
 #define ZMESH_CMDU_HIGHER_LAYER_DATA    0x8018U
 
 /* IEEE 1905.1 / Multi-AP TLV Types */
@@ -70,8 +71,11 @@ extern "C" {
 #define ZMESH_TLV_AP_HT_CAPS            0x86U
 #define ZMESH_TLV_AP_VHT_CAPS           0x87U
 #define ZMESH_TLV_AP_HE_CAPS            0x88U
+#define ZMESH_TLV_STEERING_POLICY       0x89U
 #define ZMESH_TLV_METRIC_RPT_POLICY     0x8AU
 #define ZMESH_TLV_CHANNEL_PREF          0x8BU
+#define ZMESH_TLV_TX_POWER_LIMIT        0x8DU
+#define ZMESH_TLV_CHAN_SEL_RESP         0x8EU
 #define ZMESH_TLV_OPER_CHAN_REPORT      0x8FU
 #define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
 #define ZMESH_TLV_AP_METRIC_QUERY       0x93U
@@ -79,10 +83,13 @@ extern "C" {
 #define ZMESH_TLV_STA_MAC_ADDR          0x95U
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
+#define ZMESH_TLV_CLIENT_ASSOC_CTRL_REQ 0x9DU
 #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
 #define ZMESH_TLV_AP_WIFI6_CAPS         0xAAU
 #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
+#define ZMESH_TLV_EHT_OPERATIONS        0xC7U
 #define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
+#define ZMESH_TLV_WIFI7_AGENT_CAPS      0xD4U
 
 /* Sentinel for invalid / unavailable RSSI or RCPI (FG-ZRM-13, M3-R1) */
 #define ZMESH_RSSI_INVALID              ((int8_t)-127)
@@ -208,6 +215,20 @@ struct zmesh_btm_report_ev {
 	uint8_t status_code;
 	bool    has_target_bssid;
 	uint8_t target_bssid[6];
+};
+
+struct zmesh_chan_sel_resp_item {
+	uint8_t ruid[6];
+	uint8_t status_code; /* 0=Accept, 1..3=Decline */
+};
+
+struct zmesh_map_policy_cfg {
+	uint8_t rpt_interval_sec;  /* AP Metrics reporting interval in seconds */
+	int8_t  rssi_thr_2g_dbm;   /* Per-radio RCPI threshold on 2.4G (dBm) */
+	int8_t  rssi_thr_5g_dbm;   /* Per-radio RCPI threshold on 5G/6G (dBm) */
+	uint8_t rcpi_hyst_db;      /* RCPI hysteresis margin (dB) */
+	uint8_t chan_util_thresh;  /* 0=disabled, 1..100=percent scaled to 0..255, 101..255=raw */
+	uint8_t steer_policy;      /* 0x00=controller-driven, 0x01=mandated, 0x02=allowed */
 };
 
 /*
@@ -396,6 +417,25 @@ zmesh_err_t zmesh_1905_build_policy_cfg_req(uint8_t *buf, size_t cap, size_t *ou
 					    uint8_t rpt_interval_sec,
 					    int8_t rcpi_thr_dbm,
 					    uint8_t rcpi_hyst_db);
+zmesh_err_t zmesh_1905_build_map_policy_cfg(uint8_t *buf, size_t cap, size_t *out_len,
+					    uint16_t mid,
+					    const struct zmesh_radio_ir *radios,
+					    size_t radio_count,
+					    const struct zmesh_map_policy_cfg *cfg);
+zmesh_err_t zmesh_1905_build_chan_sel_req(uint8_t *buf, size_t cap, size_t *out_len,
+					  uint16_t mid, const uint8_t ruid[6],
+					  uint8_t op_class, uint8_t channel,
+					  uint8_t txpower_dbm);
+size_t      zmesh_1905_parse_chan_sel_resp(const struct zmesh_tlv_index *tlvs,
+					   struct zmesh_chan_sel_resp_item *items,
+					   size_t max_items);
+size_t      zmesh_1905_parse_chan_pref_report(const struct zmesh_tlv_index *tlvs,
+					      struct zmesh_node_ir *node);
+zmesh_err_t zmesh_1905_build_client_assoc_ctrl(uint8_t *buf, size_t cap, size_t *out_len,
+					       uint16_t mid, const uint8_t bssid[6],
+					       bool block, uint16_t validity_sec,
+					       const uint8_t sta_mac[6]);
+uint8_t     zmesh_1905_calc_chan_opclass(uint8_t band, uint8_t ch, uint16_t bw_mhz);
 zmesh_err_t zmesh_1905_build_ap_metrics_query(uint8_t *buf, size_t cap, size_t *out_len,
 					      uint16_t mid,
 					      const struct zmesh_radio_ir *radios,

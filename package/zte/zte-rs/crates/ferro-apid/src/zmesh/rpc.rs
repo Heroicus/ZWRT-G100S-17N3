@@ -10,7 +10,9 @@ use std::time::Duration;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string};
-use crate::infra::json::{extract_json_i64_flex, find_json_object_raw};
+use crate::infra::json::{
+    extract_json_i64_flex, extract_json_string_array, extract_json_value_raw, find_json_object_raw,
+};
 pub(super) use crate::infra::json::parse_json_str_map as parse_simple_json_string_map;
 pub(super) use crate::infra::sys::{chmod_0600_quiet, is_proc_running, is_valid_mac_colon};
 use crate::snapshot::resolve_in_sysroot;
@@ -138,9 +140,23 @@ pub(super) fn is_valid_node_action(act: &str) -> bool {
         act,
         "unbind"
             | "query"
+            | "led"
             | "led_on"
             | "led_off"
             | "reboot"
+            | "re_register"
+            | "isolate"
+            | "unisolate"
+            | "mib_reset"
+            | "mib_upload_ro"
+            | "refresh_alarms"
+            | "uni_admin"
+            | "uni_config"
+            | "onu_rate_limit"
+            | "set_radio"
+            | "channel_pref_query"
+            | "map_policy"
+            | "assoc_ctrl"
             | "locate"
             | "wireless_sync"
             | "kick"
@@ -150,6 +166,88 @@ pub(super) fn is_valid_node_action(act: &str) -> bool {
             | "radio_cfg"
             | "txpower"
     )
+}
+
+pub(super) fn is_valid_unicast_mac(raw: &str) -> bool {
+    let norm = raw.trim().replace('-', ":").to_ascii_lowercase();
+    is_valid_mac_colon(&norm) && norm != "00:00:00:00:00:00" && norm != "ff:ff:ff:ff:ff:ff"
+}
+
+pub(super) fn normalize_unicast_mac(raw: &str) -> Option<String> {
+    let norm = raw.trim().replace('-', ":").to_ascii_lowercase();
+    if is_valid_mac_colon(&norm) && norm != "00:00:00:00:00:00" && norm != "ff:ff:ff:ff:ff:ff" {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+pub(super) fn normalize_band_arg(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "2g" | "2.4g" | "24g" | "2.4ghz" | "2ghz" => Some("2g"),
+        "5g" | "5ghz" | "5gl" | "5gh" => Some("5g"),
+        "6g" | "6ghz" => Some("6g"),
+        _ => None,
+    }
+}
+
+pub(super) fn extract_opt_i64_in_range(
+    body: &str,
+    key: &str,
+    min: i64,
+    max: i64,
+) -> Result<Option<i64>, String> {
+    let Some(raw) = extract_json_value_raw(body, key) else {
+        return Ok(None);
+    };
+    if raw == "null" {
+        return Ok(None);
+    }
+    let Some(v) = extract_json_i64_flex(body, key) else {
+        return Err(format!("{key} must be an integer in {min}..={max}"));
+    };
+    if !(min..=max).contains(&v) {
+        return Err(format!("{key} must be in {min}..={max}"));
+    }
+    Ok(Some(v))
+}
+
+pub(super) fn extract_opt_bool_strict(body: &str, key: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = extract_json_value_raw(body, key) else {
+        return Ok(None);
+    };
+    if raw == "null" {
+        return Ok(None);
+    }
+    match raw {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(format!("{key} must be a boolean")),
+    }
+}
+
+/// Parse and strictly validate `acl_macs` from a JSON body (array of strings or comma/whitespace string).
+/// Returns `Ok(None)` when key is absent, `Ok(Some(vec))` with deduplicated lowercase colon MACs when valid.
+pub(super) fn parse_and_validate_acl_macs(body: &str) -> Result<Option<Vec<String>>, String> {
+    if extract_json_value_raw(body, "acl_macs").is_none() {
+        return Ok(None);
+    }
+    let Some(items) = extract_json_string_array(body, "acl_macs") else {
+        return Err("acl_macs must be an array of MAC addresses".to_string());
+    };
+    if items.len() > 128 {
+        return Err("acl_macs exceeds maximum 128 entries".to_string());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let Some(norm) = normalize_unicast_mac(&raw) else {
+            return Err(format!("invalid MAC address in acl_macs: {raw}"));
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(Some(out))
 }
 
 pub(super) fn read_fixture_json(sysroot: Option<&Path>, rel: &str) -> Option<String> {

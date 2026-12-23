@@ -114,6 +114,12 @@ struct zmesh_host_fronthaul {
 	uint16_t acl_cnt;
 	uint16_t acl_cfg_cnt;
 	uint8_t  acl_macs[ZMESH_HOST_ACL_MAX][6];
+	/*
+	 * Per-band TX power percentage for ZTE ACD (0=omit/auto, 1..100%)
+	 * and mesh cascade max hop limit (0=default 4, clamped 1..8).
+	 */
+	uint8_t  txpower_pct[ZMESH_HOST_BANDS];
+	uint8_t  max_hop;
 };
 
 /*

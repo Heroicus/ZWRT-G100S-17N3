@@ -2334,6 +2334,48 @@ pub fn handle_services_routes_post(
     HttpResponse::json(200, w.into_string())
 }
 
+fn sanitize_netport_speed(raw: Option<String>) -> String {
+    match raw.as_deref().map(str::trim) {
+        Some(s) => match s.parse::<i64>() {
+            Ok(v) if v > 0 => v.to_string(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    }
+}
+
+fn is_virtual_netport(name: &str, dev_dir: &Path) -> bool {
+    let n = name.trim();
+    if n == "lo"
+        || n == "mini-olt"
+        || n.starts_with("gre")
+        || n.starts_with("ip6gre")
+        || n.starts_with("ip6tnl")
+        || n.starts_with("tunl")
+        || n.starts_with("sit")
+        || n.starts_with("erspan")
+        || n.starts_with("xfrm")
+        || n.starts_with("wg")
+        || n.starts_with("docker")
+        || n.starts_with("veth")
+        || n.starts_with("ifb")
+        || n.starts_with("teql")
+        || n.starts_with("pppoe-")
+        || n.starts_with("br-")
+    {
+        return true;
+    }
+    if dev_dir.join("device").exists() {
+        return false;
+    }
+    !(n.starts_with("lan")
+        || n.starts_with("eth")
+        || n.starts_with("wan")
+        || n.starts_with("pon")
+        || n.starts_with("fttr")
+        || n.starts_with("zte-mld"))
+}
+
 pub fn handle_services_netports(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let net_dir = resolve_in_sysroot(sysroot, "/sys/class/net");
     let mut devs = Vec::new();
@@ -2361,8 +2403,9 @@ pub fn handle_services_netports(sysroot: Option<&Path>, board: &BoardCapabilitie
         w.kv_str("name", name);
         w.kv_str("operstate", &read_sys_str(&dir.join("operstate")).unwrap_or_else(|| "unknown".into()));
         w.kv_str("address", &read_sys_str(&dir.join("address")).unwrap_or_default());
-        w.kv_str("speed", &read_sys_str(&dir.join("speed")).unwrap_or_default());
+        w.kv_str("speed", &sanitize_netport_speed(read_sys_str(&dir.join("speed"))));
         w.kv_str("mtu", &read_sys_str(&dir.join("mtu")).unwrap_or_default());
+        w.kv_bool("is_virtual", is_virtual_netport(name, &dir));
         w.end_obj();
     }
     w.end_arr();
@@ -4090,6 +4133,95 @@ config service 'complete_on'
             "ddns-16",
         );
         assert_eq!(r_toggle_on.status, 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn netports_sanitizes_negative_speed_and_flags_virtual_interfaces() {
+        let dir = tmp_dir("netports_sanitize");
+        let net = dir.join("sys/class/net");
+        let add_dev = |name: &str, state: &str, speed: Option<&str>, has_device: bool| {
+            let d = net.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("operstate"), format!("{state}\n")).unwrap();
+            fs::write(d.join("address"), "02:aa:bb:cc:dd:ee\n").unwrap();
+            fs::write(d.join("mtu"), "1500\n").unwrap();
+            if let Some(sp) = speed {
+                fs::write(d.join("speed"), format!("{sp}\n")).unwrap();
+            }
+            if has_device {
+                fs::create_dir_all(d.join("device")).unwrap();
+            }
+        };
+
+        add_dev("lan1", "up", Some("2500"), false);
+        add_dev("lan2", "down", Some("-1"), false);
+        add_dev("pon", "up", Some("0"), false);
+        add_dev("fttr0", "up", Some("invalid"), false);
+        add_dev("zte-mld0", "up", None, false);
+        add_dev("phy0-ap0", "up", Some("-1"), true);
+        add_dev("lo", "unknown", Some("-1"), false);
+        add_dev("br-lan", "up", Some("-1"), false);
+        add_dev("gre0", "down", Some("-1"), false);
+        add_dev("gretap0", "down", Some("-1"), false);
+        add_dev("ip6gre0", "down", Some("-1"), false);
+        add_dev("ip6tnl0", "down", Some("-1"), false);
+        add_dev("tunl0", "down", Some("-1"), false);
+        add_dev("sit0", "down", Some("-1"), false);
+        add_dev("erspan0", "down", Some("-1"), false);
+        add_dev("xfrm0", "up", Some("-1"), false);
+        add_dev("wg0", "unknown", Some("-1"), false);
+        add_dev("docker0", "down", Some("-1"), false);
+        add_dev("veth1a2b", "up", Some("10000"), false);
+        add_dev("ifb0", "up", Some("-1"), false);
+        add_dev("teql0", "down", Some("-1"), false);
+        add_dev("pppoe-wan", "up", Some("-1"), false);
+        add_dev("mini-olt", "up", Some("-1"), false);
+        add_dev("dummy0", "down", Some("-1"), false);
+
+        let board = BoardCapabilities::g100p_17n6();
+        let resp = handle_services_netports(Some(&dir), &board);
+        assert_eq!(resp.status, 200);
+        let body = resp_body(&resp);
+
+        assert!(!body.contains(r#""speed":"-1""#), "raw -1 leaked: {body}");
+        assert!(
+            body.contains(r#"{"name":"lan1","operstate":"up","address":"02:aa:bb:cc:dd:ee","speed":"2500","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"lan2","operstate":"down","address":"02:aa:bb:cc:dd:ee","speed":"","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"pon","operstate":"up","address":"02:aa:bb:cc:dd:ee","speed":"","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"fttr0","operstate":"up","address":"02:aa:bb:cc:dd:ee","speed":"","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"zte-mld0","operstate":"up","address":"02:aa:bb:cc:dd:ee","speed":"","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"phy0-ap0","operstate":"up","address":"02:aa:bb:cc:dd:ee","speed":"","mtu":"1500","is_virtual":false}"#),
+            "{body}"
+        );
+        for vname in [
+            "lo", "br-lan", "gre0", "gretap0", "ip6gre0", "ip6tnl0", "tunl0", "sit0", "erspan0",
+            "xfrm0", "wg0", "docker0", "veth1a2b", "ifb0", "teql0", "pppoe-wan", "mini-olt",
+            "dummy0",
+        ] {
+            let needle = format!(r#""name":"{vname}""#);
+            assert!(body.contains(&needle), "missing {vname} in {body}");
+            assert!(
+                is_virtual_netport(vname, &net.join(vname)),
+                "{vname} must be virtual"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

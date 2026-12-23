@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! ZMesh JSON-RPC action dispatch and `POST /api/wireless/mesh` HTTP handler.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 
 use zte_sys::json::JsonWriter;
 
 use crate::domains_net::{
-    build_write_receipt, extract_json_i64_flex, extract_json_u64_flex, is_live_openwrt_host,
-    is_valid_uci_value, load_tsv_map, parse_uci_file, run_uci, run_uci_set_kv, save_tsv_map,
-    spawn_detached, write_board_header,
+    build_write_receipt, extract_json_i64_flex, extract_json_u64_flex, find_json_array_body,
+    is_live_openwrt_host, is_valid_uci_value, load_tsv_map, parse_uci_file, run_uci,
+    run_uci_set_kv, save_tsv_map, spawn_detached, split_json_array_objects, write_board_header,
 };
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
+use crate::infra::json::extract_json_value_raw;
 use crate::receipt::HwProgrammed;
-use crate::snapshot::BoardCapabilities;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::creds::{
     cleanup_placeholder_ssid5_uci_with, decide_coherent_mesh_cred_update,
@@ -22,8 +25,10 @@ use super::creds::{
     write_primary_creds_to_zmesh_uci, CoherentCredDecision, PrimaryWifiCreds,
 };
 use super::rpc::{
-    chmod_0600_quiet, extract_json_str_flex, fetch_zmesh_nodes_json, is_valid_host,
-    is_valid_mac_colon, is_valid_node_action, is_valid_proto_id, zmesh_rpc_call, ZMESH_SOCK_PATH,
+    chmod_0600_quiet, extract_json_str_flex, extract_opt_bool_strict, extract_opt_i64_in_range,
+    fetch_zmesh_nodes_json, is_valid_host, is_valid_mac_colon, is_valid_node_action,
+    is_valid_proto_id, is_valid_unicast_mac, normalize_band_arg, normalize_unicast_mac,
+    parse_and_validate_acl_macs, zmesh_rpc_call, ZMESH_SOCK_PATH,
 };
 use super::service::{
     apply_zmesh_uci_settings_live, current_mesh_arch_mode, ensure_zmeshd_socket_ready_live,
@@ -31,8 +36,348 @@ use super::service::{
     SkipLocalSyncGuard,
 };
 use super::topology::{
-    load_mesh_rooms, normalize_and_partition_nodes, save_mesh_rooms, MESH_ROOMS_LOCK,
+    load_mesh_rooms, normalize_and_partition_nodes, resolve_fttr_onu_id_by_al_mac, save_mesh_rooms,
+    FTTR_STATUS_MOCK_PATH, MESH_ROOMS_LOCK,
 };
+
+fn normalize_uni_speed_mode(raw: &str, duplex_hint: Option<&str>) -> Option<&'static str> {
+    let lo = raw.trim().to_ascii_lowercase();
+    let half = duplex_hint.is_some_and(|d| d.trim().eq_ignore_ascii_case("half"));
+    match lo.as_str() {
+        "auto" => Some("auto"),
+        "1000f" | "1000m" | "1000m_full" => Some("1000f"),
+        "100f" | "100m_full" => Some("100f"),
+        "100h" | "100m_half" => Some("100h"),
+        "100m" => Some(if half { "100h" } else { "100f" }),
+        "10f" | "10m_full" => Some("10f"),
+        "10h" | "10m_half" => Some("10h"),
+        "10m" => Some(if half { "10h" } else { "10f" }),
+        _ => None,
+    }
+}
+
+fn fttr_cmd_for_pure_fttr_action(sub_act: &str) -> Option<&'static str> {
+    match sub_act {
+        "re_register" => Some("reboot_onu"),
+        "isolate" => Some("isolate_onu"),
+        "unisolate" => Some("unisolate_onu"),
+        "mib_reset" => Some("mib_reset"),
+        "mib_upload_ro" => Some("mib_upload_ro"),
+        "refresh_alarms" => Some("refresh_alarms"),
+        "uni_admin" => Some("uni_admin"),
+        "uni_config" => Some("uni_config"),
+        "onu_rate_limit" => Some("onu_rate_limit"),
+        _ => None,
+    }
+}
+
+fn validate_node_action_params(sub_act: &str, body: &str) -> Result<(), String> {
+    match sub_act {
+        "set_radio" => {
+            let band_raw = extract_json_string(body, "band").unwrap_or_default();
+            let Some(band) = normalize_band_arg(&band_raw) else {
+                return Err("set_radio requires valid band (2g, 5g, or 6g)".to_string());
+            };
+            if let Some(ch) = extract_opt_i64_in_range(body, "channel", 0, 233)? {
+                if ch != 0 {
+                    let valid = match band {
+                        "2g" => (1..=14).contains(&ch),
+                        "5g" => (32..=177).contains(&ch),
+                        "6g" => (1..=233).contains(&ch),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(format!("invalid channel {ch} for band {band}"));
+                    }
+                }
+            }
+            if let Some(bw) = extract_opt_i64_in_range(body, "bw_mhz", 0, 320)? {
+                let valid_bw = if band == "2g" {
+                    matches!(bw, 0 | 20 | 40)
+                } else {
+                    matches!(bw, 0 | 20 | 40 | 80 | 160 | 320)
+                };
+                if !valid_bw {
+                    return Err(format!("invalid bw_mhz {bw} for band {band}"));
+                }
+            }
+            let _ = extract_opt_i64_in_range(body, "txpower", 0, 100)?;
+            let _ = extract_opt_bool_strict(body, "disabled")?;
+            if let Some(ht) = extract_json_string(body, "htmode") {
+                if !ht.is_empty() && (ht.len() > 16 || !is_valid_uci_value(&ht)) {
+                    return Err("invalid htmode".to_string());
+                }
+            }
+            if let Some(ruid) = extract_json_string(body, "ruid") {
+                if !ruid.trim().is_empty() && !is_valid_mac_colon(ruid.trim()) {
+                    return Err("invalid ruid".to_string());
+                }
+            }
+        }
+        "channel_pref_query" => {
+            if let Some(band_raw) = extract_json_string(body, "band") {
+                if !band_raw.trim().is_empty() && normalize_band_arg(&band_raw).is_none() {
+                    return Err("channel_pref_query band must be 2g, 5g, or 6g".to_string());
+                }
+            }
+        }
+        "map_policy" => {
+            let _ = extract_opt_i64_in_range(body, "rssi_2g", -100, -20)?;
+            let _ = extract_opt_i64_in_range(body, "rssi_5g", -100, -20)?;
+            let _ = extract_opt_i64_in_range(body, "report_interval_s", 0, 255)?;
+            let _ = extract_opt_i64_in_range(body, "chan_util_thresh", 0, 255)?;
+            let _ = extract_opt_i64_in_range(body, "util_threshold_pct", 0, 100)?;
+            let _ = extract_opt_i64_in_range(body, "hysteresis", 0, 30)?;
+            let _ = extract_opt_i64_in_range(body, "steer_policy", 0, 2)?;
+        }
+        "assoc_ctrl" => {
+            let sta = extract_json_string(body, "sta_mac").unwrap_or_default();
+            if !is_valid_unicast_mac(&sta) {
+                return Err("assoc_ctrl requires valid sta_mac".to_string());
+            }
+            if let Some(bssid) = extract_json_string(body, "bssid") {
+                if !bssid.trim().is_empty() && !is_valid_unicast_mac(&bssid) {
+                    return Err("assoc_ctrl invalid bssid".to_string());
+                }
+            }
+            if extract_opt_bool_strict(body, "block")?.is_none() {
+                return Err("assoc_ctrl requires boolean block".to_string());
+            }
+            let _ = extract_opt_i64_in_range(body, "validity_sec", 0, 65535)?;
+            let _ = extract_opt_i64_in_range(body, "validity_s", 0, 65535)?;
+        }
+        "steer" => {
+            let sta = extract_json_string(body, "sta_mac").unwrap_or_default();
+            if !is_valid_unicast_mac(&sta) {
+                return Err("steer requires valid sta_mac".to_string());
+            }
+            let dst = extract_json_string(body, "dst_bssid")
+                .or_else(|| extract_json_string(body, "target_bssid"))
+                .unwrap_or_default();
+            if !is_valid_unicast_mac(&dst) {
+                return Err("steer requires valid dst_bssid".to_string());
+            }
+            if let Some(src) = extract_json_string(body, "src_bssid") {
+                if !src.trim().is_empty() && !is_valid_unicast_mac(&src) {
+                    return Err("steer invalid src_bssid".to_string());
+                }
+            }
+            let _ = extract_opt_bool_strict(body, "disassoc_imminent")?;
+            let _ = extract_opt_i64_in_range(body, "disassoc_timer", 0, 65535)?;
+            let _ = extract_opt_i64_in_range(body, "channel", 0, 233)?;
+        }
+        "kick" | "block" | "unblock" => {
+            let sta = extract_json_string(body, "sta_mac").unwrap_or_default();
+            if !is_valid_unicast_mac(&sta) {
+                return Err(format!("{sub_act} requires valid sta_mac"));
+            }
+            for k in ["bssid", "src_bssid"] {
+                if let Some(m) = extract_json_string(body, k) {
+                    if !m.trim().is_empty() && !is_valid_unicast_mac(&m) {
+                        return Err(format!("{sub_act} invalid {k}"));
+                    }
+                }
+            }
+        }
+        "uni_admin" => {
+            let _ = extract_opt_i64_in_range(body, "onu_id", 0, 255)?;
+            if extract_opt_i64_in_range(body, "port", 1, 16)?.is_none() {
+                return Err("uni_admin requires port in 1..=16".to_string());
+            }
+            let has_state = extract_opt_bool_strict(body, "enable")?.is_some()
+                || extract_opt_bool_strict(body, "enabled")?.is_some()
+                || extract_opt_bool_strict(body, "admin_locked")?.is_some()
+                || extract_opt_bool_strict(body, "locked")?.is_some()
+                || extract_opt_bool_strict(body, "lock")?.is_some();
+            if !has_state {
+                return Err(
+                    "uni_admin requires boolean enable, enabled, admin_locked, locked, or lock"
+                        .to_string(),
+                );
+            }
+            let _ = extract_opt_i64_in_range(body, "me_inst", 0, 65535)?;
+        }
+        "uni_config" => {
+            let _ = extract_opt_i64_in_range(body, "onu_id", 0, 255)?;
+            if extract_opt_i64_in_range(body, "port", 1, 16)?.is_none() {
+                return Err("uni_config requires port in 1..=16".to_string());
+            }
+            let mut any_cfg = false;
+            let dup_opt = extract_json_string(body, "duplex");
+            if let Some(ref dup) = dup_opt {
+                if !dup.trim().is_empty()
+                    && !matches!(dup.trim().to_ascii_lowercase().as_str(), "auto" | "full" | "half")
+                {
+                    return Err("uni_config duplex must be auto, full, or half".to_string());
+                }
+            }
+            if let Some(sm) = extract_json_string(body, "speed_mode") {
+                if !sm.trim().is_empty() {
+                    if normalize_uni_speed_mode(&sm, dup_opt.as_deref()).is_none() {
+                        return Err(format!("invalid uni_config speed_mode: {sm}"));
+                    }
+                    any_cfg = true;
+                }
+            }
+            if extract_opt_i64_in_range(body, "vlan_id", 0, 4094)?.is_some() {
+                any_cfg = true;
+            }
+            if !any_cfg {
+                return Err(
+                    "uni_config requires at least one of speed_mode or vlan_id".to_string(),
+                );
+            }
+        }
+        "onu_rate_limit" => {
+            let _ = extract_opt_i64_in_range(body, "onu_id", 0, 255)?;
+            let us = extract_opt_i64_in_range(body, "rate_us_kbps", 0, 10_000_000)?
+                .or(extract_opt_i64_in_range(body, "us_kbps", 0, 10_000_000)?)
+                .or(extract_opt_i64_in_range(body, "rate_limit_us_kbps", 0, 10_000_000)?);
+            let ds = extract_opt_i64_in_range(body, "rate_ds_kbps", 0, 10_000_000)?
+                .or(extract_opt_i64_in_range(body, "ds_kbps", 0, 10_000_000)?)
+                .or(extract_opt_i64_in_range(body, "rate_limit_ds_kbps", 0, 10_000_000)?);
+            if us.is_none() && ds.is_none() {
+                return Err(
+                    "onu_rate_limit requires rate_us_kbps/us_kbps or rate_ds_kbps/ds_kbps"
+                        .to_string(),
+                );
+            }
+        }
+        "reboot" | "re_register" | "isolate" | "unisolate" | "mib_reset" | "mib_upload_ro"
+        | "refresh_alarms" => {
+            let _ = extract_opt_i64_in_range(body, "onu_id", 0, 255)?;
+        }
+        "led" => {
+            let _ = extract_opt_bool_strict(body, "enabled")?;
+            let _ = extract_opt_bool_strict(body, "on")?;
+            let _ = extract_opt_bool_strict(body, "led")?;
+            let _ = extract_opt_bool_strict(body, "disabled")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn build_fttr_action_payload(fttr_cmd: &str, onu_id: u64, body: &str) -> Result<String, String> {
+    let mut pw = JsonWriter::with_capacity(256);
+    pw.begin_obj();
+    pw.kv_str("cmd", fttr_cmd);
+    pw.kv_u64("onu_id", onu_id);
+    match fttr_cmd {
+        "uni_admin" => {
+            let port = extract_opt_i64_in_range(body, "port", 1, 16)?
+                .ok_or_else(|| "VALIDATION_ERROR:uni_admin requires port in 1..=16".to_string())?
+                as u64;
+            let enable = extract_opt_bool_strict(body, "enable")?
+                .or(extract_opt_bool_strict(body, "enabled")?)
+                .or_else(|| {
+                    extract_opt_bool_strict(body, "admin_locked")
+                        .ok()
+                        .flatten()
+                        .or_else(|| extract_opt_bool_strict(body, "locked").ok().flatten())
+                        .or_else(|| extract_opt_bool_strict(body, "lock").ok().flatten())
+                        .map(|locked| !locked)
+                })
+                .ok_or_else(|| {
+                    "VALIDATION_ERROR:uni_admin requires boolean enable/enabled/admin_locked"
+                        .to_string()
+                })?;
+            pw.kv_u64("port", port);
+            pw.kv_bool("enable", enable);
+        }
+        "uni_config" => {
+            let port = extract_opt_i64_in_range(body, "port", 1, 16)?
+                .ok_or_else(|| "VALIDATION_ERROR:uni_config requires port in 1..=16".to_string())?
+                as u64;
+            pw.kv_u64("port", port);
+            let dup_opt = extract_json_string(body, "duplex");
+            if let Some(sm) = extract_json_string(body, "speed_mode") {
+                if let Some(norm) = normalize_uni_speed_mode(&sm, dup_opt.as_deref()) {
+                    pw.kv_str("speed_mode", norm);
+                }
+            }
+            if let Some(vlan) = extract_opt_i64_in_range(body, "vlan_id", 0, 4094)? {
+                pw.kv_u64("vlan_id", vlan as u64);
+            }
+        }
+        "onu_rate_limit" => {
+            if let Some(us) = extract_opt_i64_in_range(body, "rate_us_kbps", 0, 10_000_000)?
+                .or(extract_opt_i64_in_range(body, "us_kbps", 0, 10_000_000)?)
+                .or(extract_opt_i64_in_range(body, "rate_limit_us_kbps", 0, 10_000_000)?)
+            {
+                pw.kv_u64("rate_us_kbps", us as u64);
+            }
+            if let Some(ds) = extract_opt_i64_in_range(body, "rate_ds_kbps", 0, 10_000_000)?
+                .or(extract_opt_i64_in_range(body, "ds_kbps", 0, 10_000_000)?)
+                .or(extract_opt_i64_in_range(body, "rate_limit_ds_kbps", 0, 10_000_000)?)
+            {
+                pw.kv_u64("rate_ds_kbps", ds as u64);
+            }
+        }
+        _ => {}
+    }
+    pw.end_obj();
+    Ok(pw.into_string())
+}
+
+fn execute_fttr_ubus_action(
+    sysroot: Option<&Path>,
+    cmd: &str,
+    onu_id: u64,
+    payload: &str,
+) -> Result<String, String> {
+    if let Some(root) = sysroot {
+        let log_path = resolve_in_sysroot(Some(root), "/tmp/zte-fttr-actions.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{payload}");
+        }
+        let mut w = JsonWriter::with_capacity(payload.len() + 96);
+        w.begin_obj();
+        w.kv_bool("ok", true);
+        w.kv_str("via", "zte.fttr");
+        w.kv_str("cmd", cmd);
+        w.kv_u64("onu_id", onu_id);
+        w.kv_raw("payload", payload);
+        w.end_obj();
+        return Ok(w.into_string());
+    }
+    let (code, stdout, stderr) = crate::live_hw::run_cmd_capture_timeout(
+        "ubus",
+        &["call", "zte.fttr", "action", payload],
+        5000,
+    )?;
+    if code != 0 {
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(format!(
+            "ubus call zte.fttr action '{cmd}' failed (exit={code}): {msg}"
+        ));
+    }
+    let trimmed = stdout.trim();
+    if extract_json_bool(trimmed, "ok") == Some(false) {
+        let err_msg = extract_json_string(trimmed, "error")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| trimmed.to_string());
+        return Err(format!("zte.fttr action '{cmd}' rejected: {err_msg}"));
+    }
+    let mut w = JsonWriter::with_capacity(trimmed.len() + 128);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_str("via", "zte.fttr");
+    w.kv_str("cmd", cmd);
+    w.kv_u64("onu_id", onu_id);
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        w.kv_raw("ubus_result", trimmed);
+    }
+    w.end_obj();
+    Ok(w.into_string())
+}
 
 fn ensure_live_zmesh_creds_before_onboard() {
     let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
@@ -591,6 +936,28 @@ fn dispatch_zmesh_rpc_action(
             pw.end_obj();
             zmesh_rpc_call(sysroot, "zmesh.node.action", Some(&pw.into_string()), 5000)
         }
+        "frames_dump" => {
+            if live_host {
+                ensure_zmeshd_socket_ready_live(body)?;
+            }
+            let al_mac = extract_json_string(body, "al_mac")
+                .or_else(|| extract_json_string(body, "mac"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let mut pw = JsonWriter::with_capacity(96);
+            pw.begin_obj();
+            if !al_mac.is_empty() {
+                pw.kv_str("al_mac", &al_mac);
+            }
+            if let Some(lim) = extract_json_u64_flex(body, "limit") {
+                if lim > 0 && lim <= 1024 {
+                    pw.kv_u64("limit", lim);
+                }
+            }
+            pw.end_obj();
+            zmesh_rpc_call(sysroot, "zmesh.debug.frames", Some(&pw.into_string()), 4000)
+        }
         "node_action" => {
             let al_mac = extract_json_string(body, "al_mac")
                 .or_else(|| extract_json_string(body, "mac"))
@@ -602,42 +969,196 @@ fn dispatch_zmesh_rpc_action(
             if !is_valid_node_action(&sub_act) {
                 return Err(format!("unsupported node_action: {sub_act}"));
             }
+
+            let explicit_onu_id = extract_opt_i64_in_range(body, "onu_id", 0, 255)?
+                .map(|v| v as u64);
+
+            // Pure FTTR actions always dispatch via `ubus call zte.fttr action`.
+            if let Some(fttr_cmd) = fttr_cmd_for_pure_fttr_action(&sub_act) {
+                let onu_id = explicit_onu_id
+                    .or_else(|| resolve_fttr_onu_id_by_al_mac(sysroot, &al_mac))
+                    .ok_or_else(|| {
+                        format!(
+                            "FTTR_NOT_FOUND:未找到与节点 {al_mac} 匹配的 FTTR 从光猫 ONU（请确认 FTTR 在线或指定 onu_id）"
+                        )
+                    })?;
+                let payload = build_fttr_action_payload(fttr_cmd, onu_id, body)?;
+                return execute_fttr_ubus_action(sysroot, fttr_cmd, onu_id, &payload);
+            }
+
+            // `reboot` routes to OMCI reboot (`omci_reboot`) on matched FTTR nodes, and falls back
+            // to `zmesh.node.action` JSON-RPC on non-FTTR nodes.
+            if sub_act == "reboot" {
+                if let Some(onu_id) =
+                    explicit_onu_id.or_else(|| resolve_fttr_onu_id_by_al_mac(sysroot, &al_mac))
+                {
+                    let payload = build_fttr_action_payload("omci_reboot", onu_id, body)?;
+                    return execute_fttr_ubus_action(sysroot, "omci_reboot", onu_id, &payload);
+                }
+            }
+
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
             }
-            let mut pw = JsonWriter::with_capacity(256);
+            let effective_rpc_act = if sub_act == "led" {
+                let want_on = extract_json_bool(body, "enabled")
+                    .or_else(|| extract_json_bool(body, "on"))
+                    .or_else(|| extract_json_bool(body, "led"))
+                    .or_else(|| extract_json_bool(body, "disabled").map(|d| !d))
+                    .unwrap_or(true);
+                if want_on {
+                    "led_on"
+                } else {
+                    "led_off"
+                }
+            } else {
+                sub_act.as_str()
+            };
+
+            let mut pw = JsonWriter::with_capacity(384);
             pw.begin_obj();
             pw.kv_str("al_mac", &al_mac);
-            pw.kv_str("action", &sub_act);
-            for key in ["sta_mac", "src_bssid", "target_bssid", "dst_bssid"] {
-                if let Some(m) = extract_json_string(body, key) {
-                    if is_valid_mac_colon(&m) {
-                        pw.kv_str(key, &m);
+            pw.kv_str("action", effective_rpc_act);
+
+            match sub_act.as_str() {
+                "set_radio" => {
+                    if let Some(band_raw) = extract_json_string(body, "band") {
+                        if let Some(band) = normalize_band_arg(&band_raw) {
+                            pw.kv_str("band", band);
+                        }
+                    }
+                    if let Some(ch) = extract_opt_i64_in_range(body, "channel", 0, 233)? {
+                        pw.kv_u64("channel", ch as u64);
+                    }
+                    if let Some(bw) = extract_opt_i64_in_range(body, "bw_mhz", 0, 320)? {
+                        pw.kv_u64("bw_mhz", bw as u64);
+                    }
+                    if let Some(txp) = extract_opt_i64_in_range(body, "txpower", 0, 100)? {
+                        pw.kv_i64("txpower", txp);
+                    }
+                    if let Some(ht) = extract_json_string(body, "htmode") {
+                        if !ht.is_empty() && is_valid_uci_value(&ht) {
+                            pw.kv_str("htmode", &ht);
+                        }
+                    }
+                    if let Some(ruid) = extract_json_string(body, "ruid") {
+                        if is_valid_mac_colon(ruid.trim()) {
+                            pw.kv_str("ruid", &ruid.trim().to_ascii_lowercase());
+                        }
+                    }
+                    if let Some(dis) = extract_json_bool(body, "disabled") {
+                        pw.kv_bool("disabled", dis);
                     }
                 }
-            }
-            if let Some(band) = extract_json_string(body, "band") {
-                if !band.is_empty() && is_valid_uci_value(&band) {
-                    pw.kv_str("band", &band);
+                "channel_pref_query" => {
+                    if let Some(band_raw) = extract_json_string(body, "band") {
+                        if let Some(band) = normalize_band_arg(&band_raw) {
+                            pw.kv_str("band", band);
+                        }
+                    }
                 }
-            }
-            if let Some(ch) = extract_json_u64_flex(body, "channel") {
-                if ch <= 255 {
-                    pw.kv_u64("channel", ch);
+                "map_policy" => {
+                    if let Some(r2) = extract_opt_i64_in_range(body, "rssi_2g", -100, -20)? {
+                        pw.kv_i64("rssi_2g", r2);
+                    }
+                    if let Some(r5) = extract_opt_i64_in_range(body, "rssi_5g", -100, -20)? {
+                        pw.kv_i64("rssi_5g", r5);
+                    }
+                    if let Some(ri) = extract_opt_i64_in_range(body, "report_interval_s", 0, 255)? {
+                        pw.kv_u64("report_interval_s", ri as u64);
+                    }
+                    if let Some(cu) = extract_opt_i64_in_range(body, "chan_util_thresh", 0, 255)?
+                        .or(extract_opt_i64_in_range(body, "util_threshold_pct", 0, 100)?)
+                    {
+                        pw.kv_u64("chan_util_thresh", cu as u64);
+                    }
+                    if let Some(hy) = extract_opt_i64_in_range(body, "hysteresis", 0, 30)? {
+                        pw.kv_u64("hysteresis", hy as u64);
+                    }
+                    if let Some(sp) = extract_opt_i64_in_range(body, "steer_policy", 0, 2)? {
+                        pw.kv_u64("steer_policy", sp as u64);
+                    }
                 }
-            }
-            if let Some(ht) = extract_json_string(body, "htmode") {
-                if !ht.is_empty() && is_valid_uci_value(&ht) {
-                    pw.kv_str("htmode", &ht);
+                "assoc_ctrl" => {
+                    if let Some(sta) = extract_json_string(body, "sta_mac")
+                        .and_then(|s| normalize_unicast_mac(&s))
+                    {
+                        pw.kv_str("sta_mac", &sta);
+                    }
+                    if let Some(bssid) = extract_json_string(body, "bssid")
+                        .and_then(|s| normalize_unicast_mac(&s))
+                    {
+                        pw.kv_str("bssid", &bssid);
+                    }
+                    if let Some(blk) = extract_opt_bool_strict(body, "block")? {
+                        pw.kv_bool("block", blk);
+                    }
+                    if let Some(vs) = extract_opt_i64_in_range(body, "validity_sec", 0, 65535)?
+                        .or(extract_opt_i64_in_range(body, "validity_s", 0, 65535)?)
+                    {
+                        pw.kv_u64("validity_sec", vs as u64);
+                    }
                 }
-            }
-            if let Some(txp) = extract_json_i64_flex(body, "txpower") {
-                if (-128..=127).contains(&txp) {
-                    pw.kv_i64("txpower", txp);
+                "steer" => {
+                    if let Some(sta) = extract_json_string(body, "sta_mac")
+                        .and_then(|s| normalize_unicast_mac(&s))
+                    {
+                        pw.kv_str("sta_mac", &sta);
+                    }
+                    if let Some(src) = extract_json_string(body, "src_bssid")
+                        .and_then(|s| normalize_unicast_mac(&s))
+                    {
+                        pw.kv_str("src_bssid", &src);
+                    }
+                    if let Some(dst) = extract_json_string(body, "dst_bssid")
+                        .or_else(|| extract_json_string(body, "target_bssid"))
+                        .and_then(|s| normalize_unicast_mac(&s))
+                    {
+                        pw.kv_str("dst_bssid", &dst);
+                        pw.kv_str("target_bssid", &dst);
+                    }
+                    if let Some(imm) = extract_opt_bool_strict(body, "disassoc_imminent")? {
+                        pw.kv_bool("disassoc_imminent", imm);
+                    }
+                    if let Some(dt) = extract_opt_i64_in_range(body, "disassoc_timer", 0, 65535)? {
+                        pw.kv_u64("disassoc_timer", dt as u64);
+                    }
+                    if let Some(ch) = extract_opt_i64_in_range(body, "channel", 0, 233)? {
+                        pw.kv_u64("channel", ch as u64);
+                    }
                 }
-            }
-            if let Some(dis) = extract_json_bool(body, "disabled") {
-                pw.kv_bool("disabled", dis);
+                _ => {
+                    for key in ["sta_mac", "bssid", "src_bssid", "target_bssid", "dst_bssid"] {
+                        if let Some(m) = extract_json_string(body, key) {
+                            if is_valid_mac_colon(&m) {
+                                pw.kv_str(key, &m);
+                            }
+                        }
+                    }
+                    if let Some(band) = extract_json_string(body, "band") {
+                        if !band.is_empty() && is_valid_uci_value(&band) {
+                            pw.kv_str("band", &band);
+                        }
+                    }
+                    if let Some(ch) = extract_json_u64_flex(body, "channel") {
+                        if ch <= 255 {
+                            pw.kv_u64("channel", ch);
+                        }
+                    }
+                    if let Some(ht) = extract_json_string(body, "htmode") {
+                        if !ht.is_empty() && is_valid_uci_value(&ht) {
+                            pw.kv_str("htmode", &ht);
+                        }
+                    }
+                    if let Some(txp) = extract_json_i64_flex(body, "txpower") {
+                        if (-128..=127).contains(&txp) {
+                            pw.kv_i64("txpower", txp);
+                        }
+                    }
+                    if let Some(dis) = extract_json_bool(body, "disabled") {
+                        pw.kv_bool("disabled", dis);
+                    }
+                }
             }
             pw.end_obj();
             zmesh_rpc_call(sysroot, "zmesh.node.action", Some(&pw.into_string()), 5000)
@@ -675,6 +1196,7 @@ pub fn handle_wireless_mesh_post(
             | "forget"
             | "unbind"
             | "node_action"
+            | "frames_dump"
     ) {
         return HttpResponse::error_json(
             400,
@@ -865,6 +1387,94 @@ pub fn handle_wireless_mesh_post(
         {
             return HttpResponse::error_json(status, code, &msg, request_id);
         }
+        // Validate ZTE OEM ACD + Multi-BSS + Advanced Mesh config fields
+        if let Some(gs) = extract_json_string(body, "guest_ssid") {
+            let trimmed = gs.trim();
+            if !trimmed.is_empty() && (trimmed.len() > 32 || !is_valid_uci_value(trimmed)) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "guest_ssid must be <= 32 bytes with no control characters",
+                    request_id,
+                );
+            }
+        }
+        if let Some(gk) = extract_json_string(body, "guest_key")
+            .or_else(|| extract_json_string(body, "guest_passphrase"))
+        {
+            if !gk.is_empty() && (gk.len() < 8 || gk.len() > 63 || !is_valid_uci_value(&gk)) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "访客 Wi-Fi 密码长度必须为 8 至 63 字节",
+                    request_id,
+                );
+            }
+        }
+        if let Some(is) = extract_json_string(body, "iot_ssid") {
+            let trimmed = is.trim();
+            if !trimmed.is_empty() && (trimmed.len() > 32 || !is_valid_uci_value(trimmed)) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "iot_ssid must be <= 32 bytes with no control characters",
+                    request_id,
+                );
+            }
+        }
+        if let Some(ik) = extract_json_string(body, "iot_key")
+            .or_else(|| extract_json_string(body, "iot_passphrase"))
+        {
+            if !ik.is_empty() && (ik.len() < 8 || ik.len() > 63 || !is_valid_uci_value(&ik)) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "IoT Wi-Fi 密码长度必须为 8 至 63 字节",
+                    request_id,
+                );
+            }
+        }
+        if let Some(am) = extract_json_string(body, "acl_mode") {
+            if !matches!(am.as_str(), "disabled" | "allow" | "deny") {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "acl_mode must be disabled, allow, or deny",
+                    request_id,
+                );
+            }
+        }
+        if let Err(msg) = parse_and_validate_acl_macs(body) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+        }
+        for (k, min, max) in [
+            ("beacon_interval", 20i64, 1000i64),
+            ("max_hop", 1i64, 8i64),
+            ("txpower_2g", 0i64, 100i64),
+            ("txpower_5g", 0i64, 100i64),
+        ] {
+            if let Err(msg) = extract_opt_i64_in_range(body, k, min, max) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+            }
+        }
+    }
+    if action == "frames_dump" {
+        if let Some(al_mac) = extract_json_string(body, "al_mac")
+            .or_else(|| extract_json_string(body, "mac"))
+        {
+            let trimmed = al_mac.trim();
+            if !trimmed.is_empty() && !is_valid_mac_colon(trimmed) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid al_mac format for frames_dump",
+                    request_id,
+                );
+            }
+        }
+        if let Err(msg) = extract_opt_i64_in_range(body, "limit", 1, 1024) {
+            return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
+        }
     }
     if matches!(action.as_str(), "adopt" | "onboard") {
         let host = extract_json_string(body, "host")
@@ -931,71 +1541,103 @@ pub fn handle_wireless_mesh_post(
                     request_id,
                 );
             }
-        }
-    }
-
-    // Record non-secret staging state in tx_state_dir (NEVER persist passphrase/password/ubus_pass)
-    let path = tx_state_dir.join("wireless_mesh.tsv");
-    let mut map = load_tsv_map(&path);
-    for key in [
-        "arch_mode",
-        "role",
-        "backhaul",
-        "backhaul_mode",
-        "ssid",
-        "encryption",
-        "ssid_5g",
-        "encryption_5g",
-        "roam_11r_mode",
-        "ubus_user",
-        "roam_rssi_threshold",
-        "roam_rssi_5g",
-        "roam_rssi_2g",
-        "action",
-    ] {
-        if let Some(v) = extract_json_str_flex(body, key) {
-            if is_valid_uci_value(&v) {
-                map.insert(key.to_string(), v);
+            if let Err(msg) = validate_node_action_params(&sub, body) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
             }
         }
     }
-    if let Some(rssi5) = extract_json_i64_flex(body, "roam_rssi_5g")
-        .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"))
-    {
-        let clamped = rssi5.clamp(-95, -40).to_string();
-        map.insert("roam_rssi_5g".to_string(), clamped.clone());
-        map.insert("roam_rssi_threshold".to_string(), clamped);
-    }
-    if let Some(rssi2) = extract_json_i64_flex(body, "roam_rssi_2g") {
-        map.insert("roam_rssi_2g".to_string(), rssi2.clamp(-95, -40).to_string());
-    }
-    for key in [
-        "enabled",
-        "blind_plug_wan",
-        "oem_direct_pair",
-        "wps_gate_1905",
-        "fttr_auto_enroll",
-        "fttr_cascade",
-        "smart_connect",
-        "roam_11k",
-        "roam_11v",
-        "roam_11r",
-    ] {
-        if let Some(v) = extract_json_bool(body, key) {
-            map.insert(
-                key.to_string(),
-                if v { "true" } else { "false" }.to_string(),
-            );
+
+    // Record non-secret staging state in tx_state_dir (NEVER persist passphrase/password/ubus_pass/guest_key/iot_key)
+    if action != "frames_dump" {
+        let path = tx_state_dir.join("wireless_mesh.tsv");
+        let mut map = load_tsv_map(&path);
+        for key in [
+            "arch_mode",
+            "role",
+            "backhaul",
+            "backhaul_mode",
+            "ssid",
+            "encryption",
+            "ssid_5g",
+            "encryption_5g",
+            "roam_11r_mode",
+            "ubus_user",
+            "roam_rssi_threshold",
+            "roam_rssi_5g",
+            "roam_rssi_2g",
+            "guest_ssid",
+            "iot_ssid",
+            "acl_mode",
+            "beacon_interval",
+            "max_hop",
+            "txpower_2g",
+            "txpower_5g",
+            "action",
+        ] {
+            if let Some(v) = extract_json_str_flex(body, key) {
+                if is_valid_uci_value(&v) {
+                    map.insert(key.to_string(), v);
+                }
+            }
         }
-    }
-    if let Err(e) = save_tsv_map(&path, &map) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        if let Ok(Some(macs)) = parse_and_validate_acl_macs(body) {
+            map.insert("acl_macs".to_string(), macs.join(","));
+        }
+        if let Some(rssi5) = extract_json_i64_flex(body, "roam_rssi_5g")
+            .or_else(|| extract_json_i64_flex(body, "roam_rssi_threshold"))
+        {
+            let clamped = rssi5.clamp(-95, -40).to_string();
+            map.insert("roam_rssi_5g".to_string(), clamped.clone());
+            map.insert("roam_rssi_threshold".to_string(), clamped);
+        }
+        if let Some(rssi2) = extract_json_i64_flex(body, "roam_rssi_2g") {
+            map.insert("roam_rssi_2g".to_string(), rssi2.clamp(-95, -40).to_string());
+        }
+        for key in [
+            "enabled",
+            "blind_plug_wan",
+            "oem_direct_pair",
+            "wps_gate_1905",
+            "fttr_auto_enroll",
+            "fttr_cascade",
+            "smart_connect",
+            "roam_11k",
+            "roam_11v",
+            "roam_11r",
+            "zte_acd",
+            "guest_enabled",
+            "iot_enabled",
+            "hidden",
+        ] {
+            if let Some(v) = extract_json_bool(body, key) {
+                map.insert(
+                    key.to_string(),
+                    if v { "true" } else { "false" }.to_string(),
+                );
+            }
+        }
+        if let Err(e) = save_tsv_map(&path, &map) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
     }
 
     let live_host = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
     let has_test_sock = sysroot
         .map(|r| r.join(ZMESH_SOCK_PATH.trim_start_matches('/')).exists())
         .unwrap_or(false);
+    let has_fttr_mock = sysroot
+        .map(|r| r.join(FTTR_STATUS_MOCK_PATH.trim_start_matches('/')).exists())
+        .unwrap_or(false);
+    let sub_act_for_dispatch = if action == "node_action" {
+        extract_json_string(body, "node_action").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let is_fttr_routable_sub = fttr_cmd_for_pure_fttr_action(&sub_act_for_dispatch).is_some()
+        || sub_act_for_dispatch == "reboot";
+    let can_dispatch_fttr_test = action == "node_action"
+        && is_fttr_routable_sub
+        && (has_fttr_mock || extract_json_value_raw(body, "onu_id").is_some());
 
     let mut applied_live = false;
     let mut rpc_result: Option<String> = None;
@@ -1030,7 +1672,7 @@ pub fn handle_wireless_mesh_post(
             ),
             request_id,
         );
-    } else if live_host || has_test_sock {
+    } else if live_host || has_test_sock || can_dispatch_fttr_test {
         match dispatch_zmesh_rpc_action(sysroot, &action, body, live_host) {
             Ok(res_json) => {
                 applied_live = true;
@@ -1045,6 +1687,22 @@ pub fn handle_wireless_mesh_post(
                     return HttpResponse::error_json(
                         409,
                         "ENGINE_ACTION_UNSUPPORTED",
+                        msg.trim(),
+                        request_id,
+                    );
+                }
+                if let Some(msg) = e.strip_prefix("FTTR_NOT_FOUND:") {
+                    return HttpResponse::error_json(
+                        404,
+                        "FTTR_ONU_NOT_FOUND",
+                        msg.trim(),
+                        request_id,
+                    );
+                }
+                if let Some(msg) = e.strip_prefix("VALIDATION_ERROR:") {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
                         msg.trim(),
                         request_id,
                     );
@@ -1068,7 +1726,7 @@ pub fn handle_wireless_mesh_post(
     write_board_header(&mut w, board);
     w.kv_str("domain", "mesh");
     w.kv_str("action", &action);
-    w.kv_bool("saved", true);
+    w.kv_bool("saved", action != "frames_dump");
     w.kv_bool("applied_live", applied_live);
     if let Some(ref res) = rpc_result {
         w.kv_raw("rpc_result", res);
@@ -1096,6 +1754,32 @@ pub fn handle_wireless_mesh_post(
         if let Some(fl) = extract_json_u64(res, "failed") {
             w.kv_u64("failed", fl);
         }
+        if action == "node_action" {
+            if let Some(via) = extract_json_string(res, "via") {
+                w.kv_str("via", &via);
+            }
+            if let Some(cmd) = extract_json_string(res, "cmd") {
+                w.kv_str("cmd", &cmd);
+            }
+            if let Some(oid) = extract_json_u64(res, "onu_id") {
+                w.kv_u64("onu_id", oid);
+            }
+            if let Some(ok) = extract_json_bool(res, "ok") {
+                w.kv_bool("ok", ok);
+            }
+        }
+        if action == "frames_dump" {
+            if let Some(fb) = find_json_array_body(res, "frames") {
+                let count = extract_json_u64(res, "count")
+                    .unwrap_or_else(|| split_json_array_objects(fb).len() as u64);
+                w.kv_u64("count", count);
+                w.kv_raw("frames", &format!("[{fb}]"));
+            }
+        }
+    } else if action == "frames_dump" {
+        w.kv_u64("count", 0);
+        w.key_arr("frames");
+        w.end_arr();
     }
     let node_rooms = load_mesh_rooms(sysroot);
     w.key_obj("node_rooms");

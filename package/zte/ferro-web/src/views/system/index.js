@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.6.5 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 5.0 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -804,10 +804,13 @@ async function svcPanel(ctx, reload, stateRef) {
 
   const list = Array.isArray(data?.services) ? data.services : [];
   const coreN = list.filter((s) => s.protected_core).length;
+  const hasRun = list.some((s) => s.running !== undefined && s.running !== null);
+  const runN = list.filter((s) => s.running === true).length;
   const locked = isRo(ctx);
   let kw = stateRef.serviceKeyword || '';
   let scope = stateRef.serviceScope || 'all';
-  const cBdg = B('info', `${list.length} 项`);
+  if (scope === 'running' && !hasRun) scope = 'all';
+  const cBdg = B(hasRun && runN > 0 ? 'ok' : 'info', hasRun ? `运行 ${runN}/${list.length}` : `${list.length} 项`);
   const tHost = h('div', null);
   const byN = new Map(list.map((s) => [s.name, s]));
   const plugs = PLUGS.filter(([id]) => byN.has(id));
@@ -834,7 +837,8 @@ async function svcPanel(ctx, reload, stateRef) {
     const on = s.running != null ? Boolean(s.running) : Boolean(s.enabled);
     if (on) pOn++;
     pRss += +(s.rss_kb || 0);
-    const st = s.running === true ? '运行中' : s.running === false ? (s.enabled ? '自启未运行' : '已关闭') : (s.enabled ? '已启用' : '已关闭');
+    const st = s.running === true ? '运行中' : s.running === false ? (s.enabled ? '开机自启 · 未运行' : '已关闭') : (s.enabled ? '开机自启' : '已关闭');
+    const runBdg = s.running !== undefined && s.running !== null ? B(s.running ? 'ok' : 'muted', s.running ? '运行中' : '未运行') : null;
     const chk = h('input', {
       type: 'checkbox', class: 'apple-switch', checked: on, disabled: locked, 'data-mutates-hw': 'true',
       onChange: () => {
@@ -851,7 +855,7 @@ async function svcPanel(ctx, reload, stateRef) {
       },
     });
     chk.checked = on;
-    return swRow(row(8, h('span', null, lbl), h('span', { class: 'mono hint' }, id)), `${st} · ${fMb(s.rss_kb)}`, chk);
+    return swRow(row(8, h('span', null, lbl), runBdg, h('span', { class: 'mono hint' }, id)), `${runBdg ? (s.enabled ? '开机自启' : '未设自启') : st} · ${fMb(s.rss_kb)}`, chk);
   });
 
   async function act(b, name, op, lbl, tone = 'ok') {
@@ -869,12 +873,21 @@ async function svcPanel(ctx, reload, stateRef) {
   let sTm = null;
   function paintTbl() {
     const q = kw.trim().toLowerCase();
-    const rows = list.filter((s) => (scope === 'core' ? s.protected_core : scope === 'normal' ? !s.protected_core : true) && (!q || String(s.name || '').toLowerCase().includes(q)));
-    cBdg.textContent = rows.length === list.length ? `${list.length} 项` : `${rows.length}/${list.length}`;
+    const rows = list.filter((s) => (scope === 'core' ? s.protected_core : scope === 'normal' ? !s.protected_core : scope === 'running' ? s.running === true : true) && (!q || String(s.name || '').toLowerCase().includes(q)));
+    cBdg.textContent = rows.length === list.length ? (hasRun ? `运行 ${runN}/${list.length}` : `${list.length} 项`) : `${rows.length}/${list.length}`;
     clr(tHost);
     tHost.appendChild(T([
       { key: 'name', label: '服务名称', render: (r) => row(8, h('strong', { class: 'mono' }, r.name), r.protected_core ? B('info', '核心保护') : null) },
-      { key: 'enabled', label: '状态', render: (r) => row(6, B(r.enabled ? 'ok' : 'muted', r.enabled ? '自启' : '未自启'), r.running != null ? B(r.running ? 'ok' : 'muted', r.running ? '运行中' : '未运行') : null) },
+      {
+        key: 'enabled', label: '运行与自启状态',
+        render: (r) => row(6,
+          r.running !== undefined && r.running !== null
+            ? B(r.running ? 'ok' : 'muted', row(5, dot(r.running ? 'ok' : ''), h('span', null, r.running ? '运行中' : '未运行')))
+            : null,
+          B(r.enabled ? 'info' : 'muted', r.enabled ? '开机自启' : '未设自启'),
+          +r.rss_kb > 0 ? h('span', { class: 'mono hint' }, fMb(r.rss_kb)) : null
+        ),
+      },
       {
         key: 'act', label: '操作', align: 'right',
         render: (r) => {
@@ -906,7 +919,7 @@ async function svcPanel(ctx, reload, stateRef) {
   return stk(16,
     plugs.length ? C(hd(h('h3', null, '常用可选功能'), B(pOn ? 'ok' : 'muted', `已开 ${pOn}/${plugs.length} · ${fMb(pRss)}`)), stk(10, hint('按需启停并同步自启，关闭释放内存。'), h('div', { class: 'form-grid' }, ...pRows))) : null,
     C(hd(row(8, h('h3', null, '后台服务 (init.d)'), cBdg), mkB('刷新', 'btn-sm', reload)),
-      stk(12, h('div', { class: 'spread', style: ST_WRAP }, mkPills([['all', `全部 (${list.length})`], ['core', `核心 (${coreN})`], ['normal', `常规 (${list.length - coreN})`]], scope, (id) => { scope = id; stateRef.serviceScope = id; paintTbl(); }), sIn), tHost))
+      stk(12, h('div', { class: 'spread', style: ST_WRAP }, mkPills([['all', `全部 (${list.length})`], ...(hasRun ? [['running', `运行中 (${runN})`]] : []), ['core', `核心 (${coreN})`], ['normal', `常规 (${list.length - coreN})`]], scope, (id) => { scope = id; stateRef.serviceScope = id; paintTbl(); }), sIn), tHost))
   );
 }
 

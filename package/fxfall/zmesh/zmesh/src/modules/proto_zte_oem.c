@@ -49,6 +49,7 @@ static uint8_t g_zte_local_al_mac[6];
 #define ZTE_ACD_ACL_ENTRY    (4U + 3U + ZTE_ACD_MAC_STR + 9U)
 
 /* sub-TLV types */
+#define ZTE_ACD_T_TXPOWER    0x05U
 #define ZTE_ACD_T_BEACON     0x07U
 #define ZTE_ACD_T_SSID_IDX   0x0BU
 #define ZTE_ACD_T_SSID_EN    0x0CU
@@ -195,23 +196,27 @@ static void zte_acd_tlv_close(size_t off, size_t end)
 
 /*
  * msgtype 0, stock acdsGetBandConf: 0x05 TxPower, 0x07 beacon interval,
- * 0x19 max hop, 0x55 STA bind. TxPower is left out: it would override the
- * agent's own radio power with a value zmeshd does not manage, and the
- * agent only applies it when present. 0x55 is left out too: the stock
- * client (acdcSetBandConf) records "controller supports STA bind" when it
- * is present and clears that flag when it is absent, and zmeshd has no
- * STA bind.
+ * 0x19 max hop, 0x55 STA bind. TxPower is emitted only when configured in
+ * 1..100 percent (0 omits it so stock radio power is not overridden).
+ * 0x55 is left out: the stock client (acdcSetBandConf) records "controller
+ * supports STA bind" when present and clears it when absent.
  */
 static size_t zte_acd_build_band(const struct zmesh_host_fronthaul *fh,
+				 const struct zte_acd_query *q,
 				 const uint8_t hdr6[ZTE_ACD_HDR_LEN])
 {
 	size_t e = zte_acd_tlv_open(0U, hdr6);
 	uint16_t bint = fh->beacon_int_ms;
+	uint8_t txp = (q && q->band < ZMESH_HOST_BANDS) ? fh->txpower_pct[q->band] : 0U;
+	uint32_t mhop = (fh->max_hop == 0U) ? ZTE_ACD_MAX_HOP :
+			((fh->max_hop > 8U) ? 8U : (uint32_t)fh->max_hop);
 
+	if (txp >= 1U && txp <= 100U)
+		e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_TXPOWER, (uint32_t)txp);
 	if (bint < 20U || bint > 1000U)
 		bint = 100U;
 	e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_BEACON, bint);
-	e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_MAX_HOP, ZTE_ACD_MAX_HOP);
+	e += zte_put_sub_u32(g_acd_rsp + e, ZTE_ACD_T_MAX_HOP, mhop);
 	zte_acd_tlv_close(0U, e);
 	return e;
 }
@@ -415,7 +420,7 @@ static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 	}
 
 	if (q.msgtype == 0x00U)
-		rlen = zte_acd_build_band(host->fronthaul, qv);
+		rlen = zte_acd_build_band(host->fronthaul, &q, qv);
 	else if (q.msgtype == 0x01U)
 		rlen = zte_acd_build_ssid(host->fronthaul, &q, qv);
 	else
@@ -633,7 +638,7 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zte_oem");
 	ev->node.role = ZMESH_ROLE_AGENT;
 	ev->node.light_state = -1;
-	ev->node.caps_mask |= ZMESH_CAP_STEER;
+	ev->node.caps_mask |= ZMESH_CAP_STEER | ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_KICK;
 	ev->node.online = true;
 	ev->node.last_seen_ms = zmesh_mono_ms();
 	(void)snprintf(ev->summary, sizeof(ev->summary),

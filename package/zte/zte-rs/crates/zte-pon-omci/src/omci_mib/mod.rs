@@ -11,6 +11,9 @@
 pub mod me332;
 pub mod specs;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
+
 use zte_pon_core::crypto::{hex_to_bytes, secure_zero};
 use zte_pon_core::uci_cfg::{auth_meaning_str, read_bosa_ddm_raw};
 use crate::ctx::{
@@ -30,6 +33,82 @@ use specs::{
     OMCI_RES_PROC_ERROR, OMCI_RES_SUCCESS, OMCI_RES_UNKNOWN_INST, OMCI_RES_UNKNOWN_ME,
 };
 use zte_sys::uapi_pon::ZTE_PON_OMCI_MAX_PDU;
+
+const OMCI_LOG_DEDUP_CAP: usize = 256;
+const OMCI_LOG_DEDUP_MAX_CTXS: usize = 64;
+
+#[derive(Default)]
+struct OmciLogDedupState {
+    last_event_seq: u32,
+    seen: BTreeSet<(u8, u16, u16, u8)>,
+    suppressed: u64,
+    cap_warned: bool,
+}
+
+static OMCI_LOG_DEDUP: OnceLock<Mutex<BTreeMap<usize, OmciLogDedupState>>> = OnceLock::new();
+
+fn omci_dedup_clear(ctx: &PondCtx) {
+    let key = ctx as *const PondCtx as usize;
+    if let Some(mtx) = OMCI_LOG_DEDUP.get() {
+        let mut map = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
+    }
+}
+
+/// Deduplicate repetitive OMCI miss/unknown-ME log events per
+/// `(action_tag, class_id, entity_id, rcode)` until `mib_reset(ctx)`.
+/// Capped at `OMCI_LOG_DEDUP_CAP` (256) distinct keys per context.
+fn log_omci_dedup(
+    ctx: &mut PondCtx,
+    action_tag: u8,
+    class_id: u16,
+    entity_id: u16,
+    rcode: u8,
+    msg: String,
+) {
+    let ctx_key = ctx as *const PondCtx as usize;
+    let cur_seq = ctx.rt.event_seq;
+    let mtx = OMCI_LOG_DEDUP.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let (emit_msg, update_seq) = {
+        let mut map = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= OMCI_LOG_DEDUP_MAX_CTXS && !map.contains_key(&ctx_key) {
+            map.clear();
+        }
+        let st = map.entry(ctx_key).or_default();
+        if cur_seq < st.last_event_seq {
+            *st = OmciLogDedupState::default();
+        }
+        let dedup_key = (action_tag, class_id, entity_id, rcode);
+        if st.seen.contains(&dedup_key) {
+            st.suppressed = st.suppressed.saturating_add(1);
+            (None, false)
+        } else if st.seen.len() < OMCI_LOG_DEDUP_CAP {
+            st.seen.insert(dedup_key);
+            (Some(msg), true)
+        } else if !st.cap_warned {
+            st.cap_warned = true;
+            st.suppressed = st.suppressed.saturating_add(1);
+            (
+                Some(format!(
+                    "OMCI miss/unknown log dedup cap ({OMCI_LOG_DEDUP_CAP}) reached; suppressing further repeat logs until MIB Reset"
+                )),
+                true,
+            )
+        } else {
+            st.suppressed = st.suppressed.saturating_add(1);
+            (None, false)
+        }
+    };
+    if let Some(detail) = emit_msg {
+        ctx.log_event("omci", detail);
+        if update_seq {
+            let mut map = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = map.get_mut(&ctx_key) {
+                st.last_event_seq = ctx.rt.event_seq;
+            }
+        }
+    }
+}
 
 #[inline]
 fn get_be16(p: &[u8]) -> u16 {
@@ -522,6 +601,7 @@ fn build_alarm_snapshot(ctx: &mut PondCtx) {
 }
 
 pub fn mib_reset(ctx: &mut PondCtx) {
+    omci_dedup_clear(ctx);
     ctx.mibs.clear();
     ctx.tables.clear();
     // A stale OLT identity must not survive re-registration (upstream 83c8ddbd).
@@ -736,10 +816,14 @@ pub fn mib_reset(ctx: &mut PondCtx) {
     /* ME 131: OLT-G */
     let _ = mib_instantiate(ctx, find_me_spec(131).unwrap(), 0, false);
 
-    /* ME 287: OMCI capability list */
+    /* ME 287: OMCI capability list (standard ITU-T G.988 MEs only; exclude vendor ranges) */
     if let Some(idx) = mib_instantiate(ctx, find_me_spec(287).unwrap(), 0, false) {
         if let Some(tidx) = ensure_attr_table_by_me_idx(ctx, idx, 1) {
-            for (i, sp) in ME_SPECS.iter().enumerate() {
+            for (i, sp) in ME_SPECS
+                .iter()
+                .filter(|sp| !is_vendor_me_class(sp.class_id))
+                .enumerate()
+            {
                 if ctx.tables[tidx].rows.len() >= ZTE_MAX_TABLE_ROWS {
                     break;
                 }
@@ -797,6 +881,11 @@ pub fn mib_reset(ctx: &mut PondCtx) {
             set_ascii(e, 3, &loid_passwd);
             set_u8(e, 4, auth_u8);
         }
+    }
+
+    /* ME 350 & ME 373: Huawei vendor singletons (non-upload, ready for direct OLT Get/Set) */
+    for &cid in &[350u16, 373] {
+        let _ = mib_instantiate(ctx, find_me_spec(cid).unwrap(), 0, false);
     }
 }
 
@@ -900,6 +989,10 @@ pub fn refresh_identity(ctx: &mut PondCtx) {
     }
 }
 
+fn is_vendor_me_class(class_id: u16) -> bool {
+    matches!(class_id, 240..=255 | 350..=399) || class_id >= 65280
+}
+
 fn is_datapath_me(class_id: u16) -> bool {
     matches!(
         class_id,
@@ -939,6 +1032,9 @@ fn build_mib_upload_snapshot(ctx: &mut PondCtx) {
             continue;
         }
         if e.class_id == 332 && !ctx.cfg.enh_sec_enable {
+            continue;
+        }
+        if matches!(e.class_id, 350 | 373) {
             continue;
         }
         let mut cur_mask: u16 = 0;
@@ -1333,8 +1429,12 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
 
         OMCI_ACT_CREATE => {
             let Some(spec) = find_me_spec(class_id) else {
-                ctx.log_event(
-                    "omci",
+                log_omci_dedup(
+                    ctx,
+                    OMCI_ACT_CREATE,
+                    class_id,
+                    entity_id,
+                    OMCI_RES_SUCCESS,
                     format!(
                         "Unknown ME Create class={class_id} eid=0x{entity_id:04x} tci=0x{tci:04x}"
                     ),
@@ -1482,8 +1582,12 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                     }
                 }
             } else {
-                ctx.log_event(
-                    "omci",
+                log_omci_dedup(
+                    ctx,
+                    OMCI_ACT_SET,
+                    class_id,
+                    entity_id,
+                    OMCI_RES_SUCCESS,
                     format!(
                         "Unknown ME Set class={class_id} eid=0x{entity_id:04x} mask=0x{mask:04x} tci=0x{tci:04x}"
                     ),
@@ -1750,8 +1854,12 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 } else {
                     OMCI_RES_UNKNOWN_ME
                 };
-                ctx.log_event(
-                    "omci",
+                log_omci_dedup(
+                    ctx,
+                    OMCI_ACT_GET,
+                    class_id,
+                    entity_id,
+                    rcode,
                     format!(
                         "Get miss class={class_id} eid=0x{entity_id:04x} tci=0x{tci:04x} res={rcode}"
                     ),
@@ -2144,6 +2252,433 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 OMCI_RES_SUCCESS,
                 tx,
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    fn send_baseline(
+        ctx: &mut PondCtx,
+        tci: u16,
+        action: u8,
+        class_id: u16,
+        entity_id: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pdu = vec![0u8; 48];
+        pdu[0..2].copy_from_slice(&tci.to_be_bytes());
+        pdu[2] = 0x40 | (action & 0x1f);
+        pdu[3] = 0x0a;
+        pdu[4..6].copy_from_slice(&class_id.to_be_bytes());
+        pdu[6..8].copy_from_slice(&entity_id.to_be_bytes());
+        let cp = payload.len().min(32);
+        pdu[8..8 + cp].copy_from_slice(&payload[..cp]);
+        pdu[43] = 0x28;
+        let mut tx = vec![0u8; ZTE_PON_OMCI_MAX_PDU];
+        let n = handle_pdu(ctx, &pdu, &mut tx).expect("handle_pdu should succeed");
+        tx.truncate(n);
+        tx
+    }
+
+    fn send_extended(
+        ctx: &mut PondCtx,
+        tci: u16,
+        action: u8,
+        class_id: u16,
+        entity_id: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pdu = vec![0u8; 10 + payload.len()];
+        pdu[0..2].copy_from_slice(&tci.to_be_bytes());
+        pdu[2] = 0x40 | (action & 0x1f);
+        pdu[3] = 0x0b;
+        pdu[4..6].copy_from_slice(&class_id.to_be_bytes());
+        pdu[6..8].copy_from_slice(&entity_id.to_be_bytes());
+        pdu[8..10].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        pdu[10..].copy_from_slice(payload);
+        let mut tx = vec![0u8; ZTE_PON_OMCI_MAX_PDU];
+        let n = handle_pdu(ctx, &pdu, &mut tx).expect("handle_pdu should succeed");
+        tx.truncate(n);
+        tx
+    }
+
+    fn count_events_containing(ctx: &PondCtx, needle: &str) -> usize {
+        ctx.rt
+            .events
+            .iter()
+            .filter(|e| e.detail.contains(needle))
+            .count()
+    }
+
+    #[test]
+    fn get_miss_and_unknown_me_create_deduplicate_until_mib_reset() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+
+        let get_mask = 0x8000u16.to_be_bytes();
+
+        // Repeated Get miss on truly unknown classes 498 / 499 (different TCIs) must log at most ONCE per (class, eid)
+        for i in 0u16..10 {
+            let r498 = send_baseline(&mut ctx, 0x1000 + i, OMCI_ACT_GET, 498, 0x0001, &get_mask);
+            assert_eq!(r498[8], OMCI_RES_UNKNOWN_ME);
+            let r499 = send_baseline(&mut ctx, 0x2000 + i, OMCI_ACT_GET, 499, 0x0001, &get_mask);
+            assert_eq!(r499[8], OMCI_RES_UNKNOWN_ME);
+        }
+        assert_eq!(count_events_containing(&ctx, "Get miss class=498 eid=0x0001"), 1);
+        assert_eq!(count_events_containing(&ctx, "Get miss class=499 eid=0x0001"), 1);
+
+        // A distinct entity_id on the same class logs once, then suppresses repeats
+        for i in 0u16..5 {
+            let _ = send_baseline(&mut ctx, 0x3000 + i, OMCI_ACT_GET, 498, 0x0002, &get_mask);
+        }
+        assert_eq!(count_events_containing(&ctx, "Get miss class=498 eid=0x0002"), 1);
+
+        // Repeated Unknown ME Create & Set also log once per (class, eid)
+        for i in 0u16..6 {
+            let rc = send_baseline(&mut ctx, 0x4000 + i, OMCI_ACT_CREATE, 65400, 0x0001, &[]);
+            assert_eq!(rc[8], OMCI_RES_SUCCESS);
+            let rs = send_baseline(&mut ctx, 0x5000 + i, OMCI_ACT_SET, 65400, 0x0001, &get_mask);
+            assert_eq!(rs[8], OMCI_RES_SUCCESS);
+        }
+        assert_eq!(
+            count_events_containing(&ctx, "Unknown ME Create class=65400 eid=0x0001"),
+            1
+        );
+        assert_eq!(
+            count_events_containing(&ctx, "Unknown ME Set class=65400 eid=0x0001"),
+            1
+        );
+
+        // MIB Reset clears the dedup set so the next miss logs once again (and suppresses repeats)
+        let r_rst = send_baseline(&mut ctx, 0x6000, OMCI_ACT_MIB_RESET, 2, 0, &[]);
+        assert_eq!(r_rst[8], OMCI_RES_SUCCESS);
+
+        for i in 0u16..5 {
+            let _ = send_baseline(&mut ctx, 0x7000 + i, OMCI_ACT_GET, 498, 0x0001, &get_mask);
+            let _ = send_baseline(&mut ctx, 0x7100 + i, OMCI_ACT_GET, 499, 0x0001, &get_mask);
+        }
+        assert_eq!(count_events_containing(&ctx, "Get miss class=498 eid=0x0001"), 2);
+        assert_eq!(count_events_containing(&ctx, "Get miss class=499 eid=0x0001"), 2);
+    }
+
+    #[test]
+    fn dedup_table_respects_256_entry_cap_and_silences_flood() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+
+        let get_mask = 0x8000u16.to_be_bytes();
+        let seq_before = ctx.rt.event_seq;
+        for eid in 0u16..320 {
+            let r = send_baseline(&mut ctx, eid, OMCI_ACT_GET, 498, eid, &get_mask);
+            assert_eq!(r[8], OMCI_RES_UNKNOWN_ME);
+        }
+        let logged = ctx.rt.event_seq.saturating_sub(seq_before);
+        // 256 unique misses + 1 cap-reached summary notice = 257 total events (no unbounded flood)
+        assert_eq!(logged, (OMCI_LOG_DEDUP_CAP + 1) as u32);
+    }
+
+    #[test]
+    fn me425_me426_and_me292_create_get_and_delete_succeed() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+
+        // ME 425: Ethernet frame extended PM 64-Bit (G.988 §9.3.34)
+        let ctrl_block: [u8; 16] = [
+            0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let r_c425 = send_baseline(&mut ctx, 0x0101, OMCI_ACT_CREATE, 425, 0x0001, &ctrl_block);
+        assert_eq!(r_c425[8], OMCI_RES_SUCCESS);
+        let r_g425_ctrl = send_baseline(
+            &mut ctx,
+            0x0102,
+            OMCI_ACT_GET,
+            425,
+            0x0001,
+            &attr_bit(2).to_be_bytes(),
+        );
+        assert_eq!(r_g425_ctrl[8], OMCI_RES_SUCCESS);
+        assert_eq!(&r_g425_ctrl[9..11], &attr_bit(2).to_be_bytes());
+        assert_eq!(&r_g425_ctrl[11..27], &ctrl_block);
+
+        // Extended GetCurrentData on all 16 attrs: 1B + 16B + 14*8B = 129B
+        let r_g425_all = send_extended(
+            &mut ctx,
+            0x0103,
+            OMCI_ACT_GET_CURRENT_DATA,
+            425,
+            0x0001,
+            &0xffffu16.to_be_bytes(),
+        );
+        assert_eq!(r_g425_all[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g425_all[11], r_g425_all[12]]), 0xffff);
+        let body_len_425 = u16::from_be_bytes([r_g425_all[8], r_g425_all[9]]) as usize;
+        assert_eq!(body_len_425, 7 + 1 + 16 + 14 * 8);
+
+        // ME 426: Threshold data 64-Bit (G.988 §9.12.17: 4 x 8B thresholds)
+        let mut thresh_32 = [0u8; 32];
+        thresh_32[0..8].copy_from_slice(&1u64.to_be_bytes());
+        thresh_32[8..16].copy_from_slice(&2u64.to_be_bytes());
+        thresh_32[16..24].copy_from_slice(&3u64.to_be_bytes());
+        thresh_32[24..32].copy_from_slice(&4u64.to_be_bytes());
+        let r_c426 = send_baseline(&mut ctx, 0x0104, OMCI_ACT_CREATE, 426, 0x0001, &thresh_32);
+        assert_eq!(r_c426[8], OMCI_RES_SUCCESS);
+        let r_g426 = send_extended(
+            &mut ctx,
+            0x0105,
+            OMCI_ACT_GET,
+            426,
+            0x0001,
+            &0xf000u16.to_be_bytes(),
+        );
+        assert_eq!(r_g426[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g426[8], r_g426[9]]) as usize, 7 + 32);
+        assert_eq!(&r_g426[13..45], &thresh_32);
+
+        // ME 292: Dot1X PM history data (G.988 §9.3.29)
+        let r_c292 = send_baseline(&mut ctx, 0x0106, OMCI_ACT_CREATE, 292, 0x0101, &[0x00, 0x07]);
+        assert_eq!(r_c292[8], OMCI_RES_SUCCESS);
+        let r_g292 = send_baseline(
+            &mut ctx,
+            0x0107,
+            OMCI_ACT_GET,
+            292,
+            0x0101,
+            &(attr_bit(1) | attr_bit(2)).to_be_bytes(),
+        );
+        assert_eq!(r_g292[8], OMCI_RES_SUCCESS);
+        assert_eq!(&r_g292[11..14], &[0x00, 0x00, 0x07]);
+
+        // Extended GetCurrentData on all 16 attrs: 1B + 2B + 14*4B = 59B
+        let r_g292_all = send_extended(
+            &mut ctx,
+            0x0108,
+            OMCI_ACT_GET_CURRENT_DATA,
+            292,
+            0x0101,
+            &0xffffu16.to_be_bytes(),
+        );
+        assert_eq!(r_g292_all[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g292_all[11], r_g292_all[12]]), 0xffff);
+        assert_eq!(
+            u16::from_be_bytes([r_g292_all[8], r_g292_all[9]]) as usize,
+            7 + 1 + 2 + 14 * 4
+        );
+
+        assert_eq!(count_events_containing(&ctx, "Unknown ME Create"), 0);
+        assert_eq!(count_events_containing(&ctx, "Get miss"), 0);
+
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0109, OMCI_ACT_DELETE, 425, 0x0001, &[])[8],
+            OMCI_RES_SUCCESS
+        );
+        assert_eq!(
+            send_baseline(&mut ctx, 0x010a, OMCI_ACT_DELETE, 426, 0x0001, &[])[8],
+            OMCI_RES_SUCCESS
+        );
+        assert_eq!(
+            send_baseline(&mut ctx, 0x010b, OMCI_ACT_DELETE, 292, 0x0101, &[])[8],
+            OMCI_RES_SUCCESS
+        );
+    }
+
+    #[test]
+    fn me344_and_me345_xgpon_pmhd_attribute_sizes_match_g988() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+
+        // ME 344: Attrs 11-12 are 8B each; Attrs 13-15 are 4B each
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0201, OMCI_ACT_CREATE, 344, 0x0001, &[0x00, 0x01])[8],
+            OMCI_RES_SUCCESS
+        );
+        for &aidx in &[11u8, 12] {
+            let mask = attr_bit(aidx);
+            let r = send_extended(&mut ctx, 0x0202, OMCI_ACT_GET, 344, 0x0001, &mask.to_be_bytes());
+            assert_eq!(r[10], OMCI_RES_SUCCESS);
+            assert_eq!(u16::from_be_bytes([r[11], r[12]]), mask);
+            assert_eq!(u16::from_be_bytes([r[8], r[9]]) as usize, 7 + 8);
+        }
+        let mask_344_13_15 = attr_bit(13) | attr_bit(14) | attr_bit(15);
+        let r_344_tail = send_extended(
+            &mut ctx,
+            0x0203,
+            OMCI_ACT_GET,
+            344,
+            0x0001,
+            &mask_344_13_15.to_be_bytes(),
+        );
+        assert_eq!(r_344_tail[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_344_tail[11], r_344_tail[12]]), mask_344_13_15);
+        assert_eq!(u16::from_be_bytes([r_344_tail[8], r_344_tail[9]]) as usize, 7 + 12);
+
+        let mask_344_11_15 = attr_bit(11) | attr_bit(12) | mask_344_13_15;
+        let r_344_11_15 = send_extended(
+            &mut ctx,
+            0x0204,
+            OMCI_ACT_GET,
+            344,
+            0x0001,
+            &mask_344_11_15.to_be_bytes(),
+        );
+        assert_eq!(r_344_11_15[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_344_11_15[8], r_344_11_15[9]]) as usize, 7 + 28);
+
+        // ME 345: Attrs 15-16 are 4B each
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0205, OMCI_ACT_CREATE, 345, 0x0001, &[0x00, 0x01])[8],
+            OMCI_RES_SUCCESS
+        );
+        let mask_345_15_16 = attr_bit(15) | attr_bit(16);
+        let r_345 = send_extended(
+            &mut ctx,
+            0x0206,
+            OMCI_ACT_GET,
+            345,
+            0x0001,
+            &mask_345_15_16.to_be_bytes(),
+        );
+        assert_eq!(r_345[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_345[11], r_345[12]]), mask_345_15_16);
+        assert_eq!(u16::from_be_bytes([r_345[8], r_345[9]]) as usize, 7 + 8);
+    }
+
+    #[test]
+    fn vendor_me350_me373_direct_get_set_and_me287_mib_upload_filtering() {
+        let mut ctx = PondCtx::new_boxed();
+        ctx.log_to_stderr = false;
+        mib_reset(&mut ctx);
+
+        // Direct GET / SET on ME 350 (inst 0)
+        let r_g350 = send_baseline(
+            &mut ctx,
+            0x0301,
+            OMCI_ACT_GET,
+            350,
+            0,
+            &attr_bit(1).to_be_bytes(),
+        );
+        assert_eq!(r_g350[8], OMCI_RES_SUCCESS);
+        assert_eq!(r_g350[11], 0x00);
+
+        let mut set350 = [0u8; 3];
+        set350[0..2].copy_from_slice(&attr_bit(1).to_be_bytes());
+        set350[2] = 0x01;
+        let r_s350 = send_baseline(&mut ctx, 0x0302, OMCI_ACT_SET, 350, 0, &set350);
+        assert_eq!(r_s350[8], OMCI_RES_SUCCESS);
+        let r_g350_after = send_baseline(
+            &mut ctx,
+            0x0303,
+            OMCI_ACT_GET,
+            350,
+            0,
+            &attr_bit(1).to_be_bytes(),
+        );
+        assert_eq!(r_g350_after[8], OMCI_RES_SUCCESS);
+        assert_eq!(r_g350_after[11], 0x01);
+
+        // Direct GET on ME 373 (inst 0), specifically attr 14 mask 0x0004
+        let mask_attr14 = 0x0004u16;
+        assert_eq!(attr_bit(14), mask_attr14);
+        let r_g373 = send_baseline(
+            &mut ctx,
+            0x0304,
+            OMCI_ACT_GET,
+            373,
+            0,
+            &mask_attr14.to_be_bytes(),
+        );
+        assert_eq!(r_g373[8], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g373[9], r_g373[10]]), mask_attr14);
+        assert_eq!(&r_g373[11..15], &[0u8; 4]);
+
+        let r_g373_ext = send_extended(
+            &mut ctx,
+            0x0305,
+            OMCI_ACT_GET,
+            373,
+            0,
+            &mask_attr14.to_be_bytes(),
+        );
+        assert_eq!(r_g373_ext[10], OMCI_RES_SUCCESS);
+        assert_eq!(u16::from_be_bytes([r_g373_ext[11], r_g373_ext[12]]), mask_attr14);
+        assert_eq!(&r_g373_ext[13..17], &[0u8; 4]);
+
+        // Direct Create/Get on other vendor-range MEs (247, 351) still succeed
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0306, OMCI_ACT_CREATE, 247, 0x0001, &[0; 4])[8],
+            OMCI_RES_SUCCESS
+        );
+        assert_eq!(
+            send_baseline(&mut ctx, 0x0307, OMCI_ACT_CREATE, 351, 0x0001, &[0; 2])[8],
+            OMCI_RES_SUCCESS
+        );
+
+        // ME 287 Attr 1 (ME type table) must exclude all vendor-range MEs while including standard MEs
+        let g287 = send_baseline(
+            &mut ctx,
+            0x0310,
+            OMCI_ACT_GET,
+            287,
+            0,
+            &attr_bit(1).to_be_bytes(),
+        );
+        assert_eq!(g287[8], OMCI_RES_SUCCESS);
+        let tbl_bytes = u32::from_be_bytes([g287[11], g287[12], g287[13], g287[14]]) as usize;
+        assert!(tbl_bytes > 0 && tbl_bytes % 2 == 0);
+        let mut raw = Vec::with_capacity(tbl_bytes);
+        let chunks = tbl_bytes.div_ceil(29);
+        for seq in 0..chunks {
+            let mut pl = [0u8; 4];
+            pl[0..2].copy_from_slice(&attr_bit(1).to_be_bytes());
+            pl[2..4].copy_from_slice(&(seq as u16).to_be_bytes());
+            let nxt = send_baseline(&mut ctx, 0x0320 + seq as u16, OMCI_ACT_GET_NEXT, 287, 0, &pl);
+            assert_eq!(nxt[8], OMCI_RES_SUCCESS);
+            let take = (tbl_bytes - raw.len()).min(29);
+            raw.extend_from_slice(&nxt[11..11 + take]);
+        }
+        let advertised: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        for &vendor_cid in &[240u16, 247, 350, 351, 373, 65305, 65529, 65530] {
+            assert!(
+                !advertised.contains(&vendor_cid),
+                "ME 287 Attr 1 must not advertise vendor class {vendor_cid}"
+            );
+        }
+        assert!(advertised.iter().all(|&c| !is_vendor_me_class(c)));
+        for &std_cid in &[292u16, 344, 345, 425, 426, 453] {
+            assert!(
+                advertised.contains(&std_cid),
+                "ME 287 Attr 1 should advertise standard class {std_cid}"
+            );
+        }
+
+        // MIB Upload must not advertise vendor singletons 350 or 373
+        let up = send_baseline(&mut ctx, 0x0340, OMCI_ACT_MIB_UPLOAD, 2, 0, &[]);
+        let total_cmds = u16::from_be_bytes([up[8], up[9]]);
+        for seq in 0..total_cmds {
+            let nxt = send_baseline(
+                &mut ctx,
+                0x0400 + seq,
+                OMCI_ACT_MIB_UPLOAD_NEXT,
+                2,
+                0,
+                &seq.to_be_bytes(),
+            );
+            let cid = u16::from_be_bytes([nxt[8], nxt[9]]);
+            assert!(
+                !matches!(cid, 350 | 373),
+                "MIB Upload must not advertise vendor singleton ME {cid}"
+            );
         }
     }
 }

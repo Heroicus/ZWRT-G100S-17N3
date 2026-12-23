@@ -2,7 +2,7 @@
 //! System init.d services inventory, optional plugin `/proc` RSS accounting,
 //! and protected core/plugin start-stop-toggle guards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -16,6 +16,9 @@ use crate::domains_net::{
     build_read_receipt, build_write_receipt, parse_uci_file, write_board_header,
 };
 use crate::http::HttpResponse;
+use crate::infra::json::{
+    extract_json_bool_flex, find_json_object_body, split_json_object_entries,
+};
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -99,16 +102,91 @@ fn proc_matches_optional_plugin(comm: &str, cmdline_bytes: &[u8], proc_name: &st
     false
 }
 
-/// Single-pass `/proc` scan collecting `(running, total_rss_kb)` for all optional plugins.
-fn scan_optional_plugin_procs(sysroot: Option<&Path>) -> BTreeMap<&'static str, (bool, u64)> {
+/// Known OpenWrt init.d script name -> daemon process name aliases for `/proc` fallback
+/// when a service is not managed by `procd` or `ubus call service list` is unavailable.
+const SERVICE_PROC_ALIASES: [(&str, &str); 10] = [
+    ("cron", "crond"),
+    ("log", "logd"),
+    ("network", "netifd"),
+    ("sysntpd", "ntpd"),
+    ("dbus", "dbus-daemon"),
+    ("wpad", "hostapd"),
+    ("wpad", "wpa_supplicant"),
+    ("uhttpd", "uhttpd"),
+    ("dropbear", "dropbear"),
+    ("dnsmasq", "dnsmasq"),
+];
+
+const UBUS_SOCK_PATH: &str = "/var/run/ubus/ubus.sock";
+
+/// Parse the JSON output of `ubus call service list` into `service_name -> running`.
+/// A service is marked running when at least one entry in its `"instances"` object has
+/// `"running": true`.
+fn parse_ubus_service_list_json(raw: &str) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return out;
+    };
+    for (svc_name, svc_obj) in split_json_object_entries(inner) {
+        let mut any_running = false;
+        if let Some(inst_body) = find_json_object_body(svc_obj, "instances") {
+            for (_inst_name, inst_obj) in split_json_object_entries(inst_body) {
+                if extract_json_bool_flex(inst_obj, "running") == Some(true) {
+                    any_running = true;
+                    break;
+                }
+            }
+        }
+        out.insert(svc_name, any_running);
+    }
+    out
+}
+
+/// Query live `procd` running state via a single `ubus call service list` call.
+/// Never invokes `ubus` when `sysroot.is_some()` (reads optional `<sysroot>/tmp/ubus_service_list.json` fixture).
+fn fetch_ubus_service_running(sysroot: Option<&Path>) -> Option<BTreeMap<String, bool>> {
+    if let Some(root) = sysroot {
+        let raw = fs::read_to_string(root.join("tmp/ubus_service_list.json")).ok()?;
+        let t = raw.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            return Some(parse_ubus_service_list_json(t));
+        }
+        return None;
+    }
+    if !Path::new(UBUS_SOCK_PATH).exists() {
+        return None;
+    }
+    let (code, stdout, _) =
+        crate::live_hw::run_cmd_capture_timeout("ubus", &["call", "service", "list"], 1500).ok()?;
+    if code != 0 {
+        return None;
+    }
+    let t = stdout.trim();
+    if t.starts_with('{') && t.ends_with('}') {
+        Some(parse_ubus_service_list_json(t))
+    } else {
+        None
+    }
+}
+
+/// Single-pass `/proc` scan collecting `(running, total_rss_kb)` for optional plugins AND
+/// live `/proc` fallback running state for all `/etc/init.d/*` services.
+/// Returns `(optional_plugin_stats, running_init_services, proc_dir_present)`.
+fn scan_service_procs(
+    sysroot: Option<&Path>,
+    init_names: &[String],
+) -> (BTreeMap<&'static str, (bool, u64)>, BTreeSet<String>, bool) {
     let mut stats: BTreeMap<&'static str, (bool, u64)> = OPTIONAL_PLUGIN_PROCS
         .iter()
         .map(|&(svc, _)| (svc, (false, 0u64)))
         .collect();
+    let mut running_services: BTreeSet<String> = BTreeSet::new();
     let proc_dir = resolve_in_sysroot(sysroot, "/proc");
     let Ok(entries) = fs::read_dir(&proc_dir) else {
-        return stats;
+        return (stats, running_services, false);
     };
+    let init_set: BTreeSet<&str> = init_names.iter().map(String::as_str).collect();
     for ent in entries.flatten() {
         let fname = ent.file_name();
         let Some(name_str) = fname.to_str() else {
@@ -122,27 +200,46 @@ fn scan_optional_plugin_procs(sysroot: Option<&Path>) -> BTreeMap<&'static str, 
         let comm = comm_raw.trim();
         let cmdline = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
 
-        let mut matched_svc: Option<&'static str> = None;
+        let mut matched_opt: Option<&'static str> = None;
         for &(svc, proc_name) in &OPTIONAL_PLUGIN_PROCS {
             if proc_matches_optional_plugin(comm, &cmdline, proc_name) {
-                matched_svc = Some(svc);
+                matched_opt = Some(svc);
                 break;
             }
         }
-        let Some(svc) = matched_svc else {
+        let mut matched_inits: Vec<&str> = Vec::new();
+        for &(svc, proc_name) in &SERVICE_PROC_ALIASES {
+            if init_set.contains(svc) && proc_matches_optional_plugin(comm, &cmdline, proc_name) {
+                matched_inits.push(svc);
+            }
+        }
+        for svc in init_names {
+            if !stats.contains_key(svc.as_str())
+                && !matched_inits.contains(&svc.as_str())
+                && proc_matches_optional_plugin(comm, &cmdline, svc)
+            {
+                matched_inits.push(svc.as_str());
+            }
+        }
+        if matched_opt.is_none() && matched_inits.is_empty() {
             continue;
-        };
+        }
         let status = fs::read_to_string(pid_dir.join("status")).unwrap_or_default();
         if proc_is_zombie(&status) {
             continue;
         }
-        let rss_kb = parse_proc_vm_rss_kb(&status);
-        if let Some(slot) = stats.get_mut(svc) {
-            slot.0 = true;
-            slot.1 = slot.1.saturating_add(rss_kb);
+        if let Some(svc) = matched_opt {
+            let rss_kb = parse_proc_vm_rss_kb(&status);
+            if let Some(slot) = stats.get_mut(svc) {
+                slot.0 = true;
+                slot.1 = slot.1.saturating_add(rss_kb);
+            }
+        }
+        for svc in matched_inits {
+            running_services.insert(svc.to_string());
         }
     }
-    stats
+    (stats, running_services, true)
 }
 
 fn read_uci_opt_bool(
@@ -503,12 +600,14 @@ pub fn handle_system_services_get(
         }
     }
     names.sort();
-    let plugin_procs = scan_optional_plugin_procs(sysroot);
+    let ubus_running = fetch_ubus_service_running(sysroot);
+    let (plugin_procs, proc_running, proc_present) = scan_service_procs(sysroot, &names);
+    let has_runtime_probe = sysroot.is_none() || proc_present || ubus_running.is_some();
     let receipt = build_read_receipt(
         board,
         init_dir.exists(),
         HwProgrammed::NotApplicable,
-        "init.d service inventory with managed-core protection markers and optional plugin RSS",
+        "init.d service inventory with procd/proc running state, managed-core markers, and optional plugin RSS",
     );
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
@@ -565,9 +664,21 @@ pub fn handle_system_services_get(
         w.kv_str("name", name);
         w.kv_bool("protected_core", protected);
         w.kv_bool("enabled", enabled);
-        if let Some(&(running, rss_kb)) = plugin_procs.get(name.as_str()) {
+        if let Some(&(running_proc, rss_kb)) = plugin_procs.get(name.as_str()) {
+            let running = running_proc
+                || ubus_running
+                    .as_ref()
+                    .and_then(|m| m.get(name.as_str()).copied())
+                    .unwrap_or(false);
             w.kv_bool("running", running);
             w.kv_u64("rss_kb", rss_kb);
+        } else if has_runtime_probe {
+            let running = ubus_running
+                .as_ref()
+                .and_then(|m| m.get(name.as_str()).copied())
+                .unwrap_or(false)
+                || proc_running.contains(name.as_str());
+            w.kv_bool("running", running);
         }
         w.end_obj();
     }
@@ -701,4 +812,122 @@ pub fn handle_system_service_action(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
+}
+
+#[cfg(test)]
+mod running_state_tests {
+    use super::super::super::shared::{resp_body, tmp_dir};
+    use super::*;
+
+    #[test]
+    fn parse_ubus_service_list_handles_multi_instance_running_and_stopped() {
+        let raw = r#"{
+            "dnsmasq": {
+                "instances": {
+                    "cfg01411c": { "running": true, "pid": 2100 }
+                }
+            },
+            "dropbear": {
+                "instances": {
+                    "inst1": { "running": false },
+                    "inst2": { "running": true, "pid": 1820 }
+                }
+            },
+            "firewall": {
+                "instances": {}
+            },
+            "stopped_svc": {
+                "instances": {
+                    "main": { "running": false }
+                }
+            }
+        }"#;
+        let map = parse_ubus_service_list_json(raw);
+        assert_eq!(map.get("dnsmasq"), Some(&true));
+        assert_eq!(map.get("dropbear"), Some(&true));
+        assert_eq!(map.get("firewall"), Some(&false));
+        assert_eq!(map.get("stopped_svc"), Some(&false));
+        assert!(parse_ubus_service_list_json("not json").is_empty());
+    }
+
+    #[test]
+    fn system_services_get_emits_running_state_for_all_services_via_ubus_and_proc_fallback() {
+        let dir = tmp_dir("sys_svc_running");
+        let sysroot = dir.join("sys");
+        fs::create_dir_all(sysroot.join("etc/init.d")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/rc.d")).unwrap();
+        fs::create_dir_all(sysroot.join("tmp")).unwrap();
+        fs::create_dir_all(sysroot.join("proc/201")).unwrap();
+        fs::create_dir_all(sysroot.join("proc/202")).unwrap();
+        fs::create_dir_all(sysroot.join("proc/203")).unwrap();
+
+        for svc in [
+            "ferro-apid",
+            "uhttpd",
+            "dropbear",
+            "dnsmasq",
+            "cron",
+            "network",
+            "stopped-daemon",
+        ] {
+            fs::write(sysroot.join(format!("etc/init.d/{svc}")), "#!/bin/sh\n").unwrap();
+        }
+        fs::write(sysroot.join("etc/rc.d/S50ferro-apid"), "").unwrap();
+
+        // procd ubus fixture marks uhttpd & dnsmasq running, dropbear stopped
+        fs::write(
+            sysroot.join("tmp/ubus_service_list.json"),
+            r#"{
+                "uhttpd": {"instances": {"main": {"running": true, "pid": 1001}}},
+                "dnsmasq": {"instances": {"cfg01": {"running": true, "pid": 1002}}},
+                "dropbear": {"instances": {"instance1": {"running": false}}}
+            }"#,
+        )
+        .unwrap();
+
+        // `/proc` fallback marks ferro-apid & cron (via crond alias) running; zombie network ignored
+        fs::write(sysroot.join("proc/201/comm"), "ferro-apid\n").unwrap();
+        fs::write(sysroot.join("proc/201/status"), "State:\tS (sleeping)\nVmRSS:\t2048 kB\n")
+            .unwrap();
+        fs::write(sysroot.join("proc/202/comm"), "crond\n").unwrap();
+        fs::write(sysroot.join("proc/202/status"), "State:\tS (sleeping)\nVmRSS:\t512 kB\n")
+            .unwrap();
+        fs::write(sysroot.join("proc/203/comm"), "netifd\n").unwrap();
+        fs::write(sysroot.join("proc/203/status"), "State:\tZ (zombie)\nVmRSS:\t128 kB\n")
+            .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let body = resp_body(&handle_system_services_get(Some(&sysroot), &board));
+
+        assert!(
+            body.contains(r#"{"name":"ferro-apid","protected_core":true,"enabled":true,"running":true}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"uhttpd","protected_core":true,"enabled":false,"running":true}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"dnsmasq","protected_core":false,"enabled":false,"running":true}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"cron","protected_core":false,"enabled":false,"running":true}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"dropbear","protected_core":true,"enabled":false,"running":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"network","protected_core":true,"enabled":false,"running":false}"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"{"name":"stopped-daemon","protected_core":false,"enabled":false,"running":false}"#),
+            "{body}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

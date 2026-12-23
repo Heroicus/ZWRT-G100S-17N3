@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 4.0 Zero-Dependency Frontend Builder & Hard Budget Enforcer
-// Uses strictly Node.js built-ins (fs, path, zlib, child_process, url).
+// Uses strictly Node.js built-ins (crypto, fs, path, zlib, child_process, url).
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -385,6 +386,379 @@ function minifyJs(src) {
   return out + '\n';
 }
 
+// Stamp ?v=<hash> onto relative stylesheet/script references in emitted HTML
+function stampHtmlAssets(html, hash) {
+  if (!hash) return html;
+  return html.replace(
+    /\b(href|src)=(["'])(\.\.?\/[^"'?#]+\.(?:css|m?js))\2/gi,
+    (_m, attr, quote, relUrl) => `${attr}=${quote}${relUrl}?v=${hash}${quote}`
+  );
+}
+
+// Lexer-accurate ES2022 module specifier stamper.
+// Rewrites relative `.js`/`.mjs` specifiers in static `import`, `export ... from`,
+// and dynamic `import(...)` without altering string literals, template literals,
+// comments, or regex literals.
+function stampJsModuleSpecifiers(src, hash, relPath = null, emittedPaths = null) {
+  if (!hash) return src;
+  const isIdent = (c) =>
+    (c >= 'a' && c <= 'z') ||
+    (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') ||
+    c === '_' ||
+    c === '$' ||
+    c.charCodeAt(0) > 127;
+  const REGEX_PREV_KEYWORDS = new Set([
+    'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+    'new', 'else', 'do', 'yield', 'await', 'export', 'default', 'extends',
+  ]);
+
+  const n = src.length;
+  const tokens = [];
+  let i = 0;
+  let lastKind = 'punct';
+  let lastWord = '';
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const tplBraceStack = [];
+
+  const canStartRegex = () => {
+    if (lastKind === 'ident') return REGEX_PREV_KEYWORDS.has(lastWord);
+    if (lastKind === 'num' || lastKind === 'str' || lastKind === 'close' || lastKind === 'incdec') {
+      return false;
+    }
+    return true;
+  };
+
+  const scanTemplateChunk = () => {
+    while (i < n) {
+      const c = src[i];
+      if (c === '\\' && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (c === '`') {
+        i += 1;
+        lastKind = 'str';
+        lastWord = '';
+        return;
+      }
+      if (c === '$' && src[i + 1] === '{') {
+        const start = i;
+        i += 2;
+        tokens.push({ type: 'tpl_expr_open', value: '${', start, end: i, braceDepth, parenDepth, bracketDepth });
+        braceDepth += 1;
+        tplBraceStack.push(0);
+        lastKind = 'punct';
+        lastWord = '';
+        return;
+      }
+      i += 1;
+    }
+  };
+
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1] || '';
+
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v' || c === '\n') {
+      i += 1;
+      continue;
+    }
+    if (c === '/' && next === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      const start = i;
+      const q = c;
+      i += 1;
+      while (i < n) {
+        const ch = src[i];
+        i += 1;
+        if (ch === '\\' && i < n) {
+          i += 1;
+        } else if (ch === q) {
+          break;
+        }
+      }
+      tokens.push({
+        type: 'str',
+        value: src.slice(start, i),
+        start,
+        end: i,
+        braceDepth,
+        parenDepth,
+        bracketDepth,
+      });
+      lastKind = 'str';
+      lastWord = '';
+      continue;
+    }
+    if (c === '`') {
+      const start = i;
+      i += 1;
+      tokens.push({ type: 'tpl', value: '`', start, end: i, braceDepth, parenDepth, bracketDepth });
+      scanTemplateChunk();
+      continue;
+    }
+    if (c === '/' && canStartRegex()) {
+      const start = i;
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const ch = src[i];
+        i += 1;
+        if (ch === '\\' && i < n) {
+          i += 1;
+        } else if (ch === '[') {
+          inClass = true;
+        } else if (ch === ']') {
+          inClass = false;
+        } else if (ch === '/' && !inClass) {
+          break;
+        }
+      }
+      while (i < n && isIdent(src[i])) i += 1;
+      tokens.push({
+        type: 'regex',
+        value: src.slice(start, i),
+        start,
+        end: i,
+        braceDepth,
+        parenDepth,
+        bracketDepth,
+      });
+      lastKind = 'str';
+      lastWord = '';
+      continue;
+    }
+    if ((c >= '0' && c <= '9') || (c === '.' && next >= '0' && next <= '9')) {
+      const start = i;
+      while (i < n && (isIdent(src[i]) || src[i] === '.')) {
+        if ((src[i] === 'e' || src[i] === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      tokens.push({
+        type: 'num',
+        value: src.slice(start, i),
+        start,
+        end: i,
+        braceDepth,
+        parenDepth,
+        bracketDepth,
+      });
+      lastKind = 'num';
+      lastWord = '';
+      continue;
+    }
+    if (isIdent(c)) {
+      const start = i;
+      while (i < n && isIdent(src[i])) i += 1;
+      const val = src.slice(start, i);
+      tokens.push({
+        type: 'ident',
+        value: val,
+        start,
+        end: i,
+        braceDepth,
+        parenDepth,
+        bracketDepth,
+      });
+      lastKind = 'ident';
+      lastWord = val;
+      continue;
+    }
+    if ((c === '+' && next === '+') || (c === '-' && next === '-')) {
+      const start = i;
+      i += 2;
+      tokens.push({
+        type: 'punct',
+        value: c + next,
+        start,
+        end: i,
+        braceDepth,
+        parenDepth,
+        bracketDepth,
+      });
+      lastKind = 'incdec';
+      lastWord = '';
+      continue;
+    }
+
+    const start = i;
+    i += 1;
+    if (c === '{') {
+      if (tplBraceStack.length > 0) tplBraceStack[tplBraceStack.length - 1] += 1;
+      tokens.push({ type: 'punct', value: '{', start, end: i, braceDepth, parenDepth, bracketDepth });
+      braceDepth += 1;
+      lastKind = 'punct';
+      lastWord = '';
+      continue;
+    }
+    if (c === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (tplBraceStack.length > 0) {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          tokens.push({ type: 'tpl_expr_close', value: '}', start, end: i, braceDepth, parenDepth, bracketDepth });
+          lastKind = 'punct';
+          lastWord = '';
+          scanTemplateChunk();
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1] -= 1;
+      }
+      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth, parenDepth, bracketDepth });
+      lastKind = 'punct';
+      lastWord = '';
+      continue;
+    }
+    if (c === '(') {
+      tokens.push({ type: 'punct', value: '(', start, end: i, braceDepth, parenDepth, bracketDepth });
+      parenDepth += 1;
+      lastKind = 'punct';
+      lastWord = '';
+      continue;
+    }
+    if (c === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      tokens.push({ type: 'punct', value: ')', start, end: i, braceDepth, parenDepth, bracketDepth });
+      lastKind = 'close';
+      lastWord = '';
+      continue;
+    }
+    if (c === '[') {
+      tokens.push({ type: 'punct', value: '[', start, end: i, braceDepth, parenDepth, bracketDepth });
+      bracketDepth += 1;
+      lastKind = 'punct';
+      lastWord = '';
+      continue;
+    }
+    if (c === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      tokens.push({ type: 'punct', value: ']', start, end: i, braceDepth, parenDepth, bracketDepth });
+      lastKind = 'close';
+      lastWord = '';
+      continue;
+    }
+
+    tokens.push({ type: 'punct', value: c, start, end: i, braceDepth, parenDepth, bracketDepth });
+    lastKind = 'punct';
+    lastWord = '';
+  }
+
+  const isModuleFromClause = (fromIdx) => {
+    let j = fromIdx - 1;
+    while (j >= 0) {
+      const t = tokens[j];
+      if (t.type === 'punct' && t.value === '}') {
+        let depth = 1;
+        j -= 1;
+        while (j >= 0 && depth > 0) {
+          if (tokens[j].type === 'punct' && tokens[j].value === '}') depth += 1;
+          else if (tokens[j].type === 'punct' && tokens[j].value === '{') depth -= 1;
+          j -= 1;
+        }
+        if (depth !== 0) return false;
+        continue;
+      }
+      if (t.type === 'ident' && (t.value === 'import' || t.value === 'export')) {
+        return !(j > 0 && tokens[j - 1].type === 'punct' && tokens[j - 1].value === '.');
+      }
+      if (
+        t.type === 'ident' ||
+        (t.type === 'punct' && (t.value === '*' || t.value === ',')) ||
+        (t.type === 'str' && j > 0 && tokens[j - 1].type === 'ident' && tokens[j - 1].value === 'as')
+      ) {
+        j -= 1;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  const shouldStampSpec = (spec) => {
+    if (!/^\.\.?\//.test(spec) || !/\.m?js$/i.test(spec) || /[?#]/.test(spec)) {
+      return false;
+    }
+    if (emittedPaths && relPath) {
+      const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(relPath), spec));
+      return emittedPaths.has(resolved);
+    }
+    return true;
+  };
+
+  const edits = [];
+  for (let k = 0; k < tokens.length; k += 1) {
+    const tok = tokens[k];
+    if (tok.type !== 'str' || tok.value.length < 2) continue;
+
+    const prev1 = k >= 1 ? tokens[k - 1] : null;
+    const prev2 = k >= 2 ? tokens[k - 2] : null;
+    const prev3 = k >= 3 ? tokens[k - 3] : null;
+    const next1 = k + 1 < tokens.length ? tokens[k + 1] : null;
+
+    const isDynamicImport =
+      prev1?.type === 'punct' &&
+      prev1.value === '(' &&
+      prev2?.type === 'ident' &&
+      prev2.value === 'import' &&
+      !(prev3?.type === 'punct' && prev3.value === '.') &&
+      next1?.type === 'punct' &&
+      (next1.value === ')' || next1.value === ',');
+
+    const atTopLevel = tok.braceDepth === 0 && tok.parenDepth === 0 && tok.bracketDepth === 0;
+
+    const isSideEffectImport =
+      atTopLevel &&
+      prev1?.type === 'ident' &&
+      prev1.value === 'import' &&
+      !(prev2?.type === 'punct' && prev2.value === '.');
+
+    const isStaticFrom =
+      atTopLevel &&
+      prev1?.type === 'ident' &&
+      prev1.value === 'from' &&
+      !(prev2?.type === 'punct' && prev2.value === '.') &&
+      isModuleFromClause(k - 1);
+
+    if (!isDynamicImport && !isSideEffectImport && !isStaticFrom) continue;
+
+    const quote = tok.value[0];
+    const spec = tok.value.slice(1, -1);
+    if (!shouldStampSpec(spec)) continue;
+
+    edits.push({
+      start: tok.start,
+      end: tok.end,
+      replacement: `${quote}${spec}?v=${hash}${quote}`,
+    });
+  }
+
+  if (edits.length === 0) return src;
+  let out = '';
+  let cursor = 0;
+  for (const e of edits) {
+    out += src.slice(cursor, e.start) + e.replacement;
+    cursor = e.end;
+  }
+  out += src.slice(cursor);
+  return out;
+}
+
 function walkFiles(dir, baseDir = dir) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
@@ -397,7 +771,7 @@ function walkFiles(dir, baseDir = dir) {
       out.push({ full, rel: path.relative(baseDir, full).split(path.sep).join('/') });
     }
   }
-  return out.sort((a, b) => a.rel.localeCompare(b.rel));
+  return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
 function build(outDir) {
@@ -409,12 +783,9 @@ function build(outDir) {
     ...walkFiles(SRC_DIR),
   ];
 
-  const entries = [];
-  let firstRaw = 0;
-  let firstGz = 0;
-  let totalRaw = 0;
-  let totalGz = 0;
-
+  // Pass 1: minify/collect all outputs in deterministic order
+  const staged = [];
+  const emittedPaths = new Set();
   for (const item of inputs) {
     if (!fs.existsSync(item.full)) continue;
     const ext = path.extname(item.rel).toLowerCase();
@@ -429,11 +800,48 @@ function build(outDir) {
       outBuf = Buffer.from(minifyHtml(rawBuf.toString('utf8')), 'utf8');
     }
 
+    staged.push({ rel: item.rel, ext, outBuf });
+    emittedPaths.add(item.rel);
+  }
+
+  // Compute deterministic 8-hex-char SHA-256 build hash across all emitted CSS/JS/asset outputs
+  const hashInputs = staged
+    .filter((item) => item.rel !== 'index.html')
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hasher = crypto.createHash('sha256');
+  for (const item of hashInputs) {
+    hasher.update(item.rel, 'utf8');
+    hasher.update('\0');
+    hasher.update(String(item.outBuf.length), 'utf8');
+    hasher.update('\0');
+    hasher.update(item.outBuf);
+    hasher.update('\0');
+  }
+  const buildHash = hasher.digest('hex').slice(0, 8);
+
+  // Pass 2: stamp ?v=<hash> onto HTML asset links and relative JS ESM specifiers, validate, and gzip
+  const entries = [];
+  let firstRaw = 0;
+  let firstGz = 0;
+  let totalRaw = 0;
+  let totalGz = 0;
+
+  for (const item of staged) {
+    let outBuf = item.outBuf;
+    if (item.ext === '.html') {
+      outBuf = Buffer.from(stampHtmlAssets(outBuf.toString('utf8'), buildHash), 'utf8');
+    } else if (item.ext === '.js' || item.ext === '.mjs') {
+      outBuf = Buffer.from(
+        stampJsModuleSpecifiers(outBuf.toString('utf8'), buildHash, item.rel, emittedPaths),
+        'utf8'
+      );
+    }
+
     const dstPath = path.join(outDir, item.rel);
     fs.mkdirSync(path.dirname(dstPath), { recursive: true });
     fs.writeFileSync(dstPath, outBuf);
 
-    if (ext === '.js' || ext === '.mjs') {
+    if (item.ext === '.js' || item.ext === '.mjs') {
       execFileSync(process.execPath, ['--input-type=module', '--check'], {
         input: outBuf,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -465,6 +873,7 @@ function build(outDir) {
   const manifest = {
     schema_version: '4.0.0',
     package: 'ferro-web',
+    build_hash: buildHash,
     budgets: {
       first_screen_gzip_max_bytes: FIRST_SCREEN_BUDGET_BYTES,
       full_site_gzip_max_bytes: FULL_SITE_BUDGET_BYTES,
@@ -484,6 +893,7 @@ function build(outDir) {
   fs.writeFileSync(path.join(outDir, 'build-manifest.json'), JSON.stringify(manifest) + '\n');
 
   console.log('[ferro-web] Build complete:', outDir);
+  console.log(`[ferro-web] Build hash  : ${buildHash}`);
   for (const e of entries) {
     const tag = e.first_screen ? '[first]' : '[lazy ]';
     console.log(`  ${tag} ${e.path.padEnd(32)} raw=${String(e.raw_bytes).padStart(6)} B  gz=${String(e.gzip_bytes).padStart(5)} B`);
@@ -501,4 +911,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   build(parseOutDir(process.argv.slice(2)));
 }
 
-export { build, minifyCss, minifyJs, minifyHtml, FIRST_SCREEN_BUDGET_BYTES, FULL_SITE_BUDGET_BYTES };
+export {
+  build,
+  minifyCss,
+  minifyJs,
+  minifyHtml,
+  stampHtmlAssets,
+  stampJsModuleSpecifiers,
+  FIRST_SCREEN_BUDGET_BYTES,
+  FULL_SITE_BUDGET_BYTES,
+};
