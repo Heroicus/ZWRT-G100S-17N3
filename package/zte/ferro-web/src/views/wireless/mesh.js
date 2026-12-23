@@ -231,7 +231,13 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
   const acts = [];
   if (disc) {
     if (!localIsAgent && !isUpCtrl) {
-      acts.push(btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () => { ctx.store.closeDrawer(); adoptDlg(ctx, node, aCfg, ro, reload); }));
+      if (noDirectSyncOrReboot && vMac) {
+        const directB = btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () =>
+          mPost(ctx, { action: 'adopt', proto: protoId, al_mac: mac }, `已下发二层 WSC 纳管并同步 Wi-Fi（${name}）`, closeR, directB, '纳管中…', ro || arch === 'prplmesh'));
+        acts.push(directB);
+      } else {
+        acts.push(btn('一键纳管此节点', 'btn-primary', ro || arch === 'prplmesh', () => { ctx.store.closeDrawer(); adoptDlg(ctx, node, aCfg, ro, reload); }));
+      }
     }
   } else if (!isRoot && !isUpCtrl && vMac && arch !== 'prplmesh') {
     const addA = (l, body, ok, busy, cb = reload, dis = ro, tip = undefined) => {
@@ -254,11 +260,29 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
     addC('解绑移除', 'btn-danger', '解绑子节点', `将移除 ${mac} 并停止 Wi-Fi 同步。`, '确认解绑', '解绑中…', { action: 'unpair', al_mac: mac }, `已解绑「${name}」`);
   }
 
+  const ports = Array.isArray(node.ports) ? node.ports : [];
+  const pCount = node.port_count > 0 ? +node.port_count : ports.length;
+  const pUpCnt = node.ports_up != null ? +node.ports_up : ports.filter((p) => Boolean(p?.up ?? p?.link)).length;
+  const portSummary = pCount > 0 ? `${pUpCnt} / ${pCount} 口在线` : '--';
+  const portPills = ports.length > 0
+    ? h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap', marginTop: '6px' } }, ...ports.map((p, idx) => {
+        const up = Boolean(p?.up ?? p?.link);
+        const nm = p?.name ? String(p.name).toUpperCase() : `LAN${p?.port ?? p?.slot ?? (idx + 1)}`;
+        const spd = +(p?.speed_mbps ?? p?.speed ?? 0);
+        const st = up ? (spd > 0 ? `${Math.round(spd)}M` : '已连接') : '未连接';
+        const pill = bdg(up ? 'ok' : 'muted', `${nm} ${st}`);
+        const maxSpd = +(p?.max_speed_mbps || 0);
+        pill.title = [nm, up ? (spd > 0 ? `${Math.round(spd)} Mbps` : '已连接') : '未连接', maxSpd > 0 ? `最高 ${Math.round(maxSpd)} Mbps` : '', p?.vlan_id > 0 ? `VLAN ${p.vlan_id}` : ''].filter(Boolean).join(' · ');
+        return pill;
+      }))
+    : null;
+  const portVal = portPills ? h('div', null, h('div', { class: 'mono' }, portSummary), portPills) : portSummary;
+
   const kvs = [
     ['角色', isRoot ? (localIsAgent ? '本机节点 (Agent)' : '主路由 (Controller)') : disc ? '待纳管子节点' : isCtrl(node) ? (localIsAgent ? '主路由 (Controller)' : '远端节点 (对端主控)') : '已纳管子节点 (Agent)'],
     ['厂商 / 型号', [node.vendor, node.model].filter(Boolean).join(' · ') || '--'],
     ['管理 IP', node.ip || '--', 1], ['AL MAC', mac || '--', 1],
-    ['网口状态', node.port_count > 0 ? `${node.ports_up ?? 0} / ${node.port_count} 口在线` : '--', 1],
+    ['网口状态', portVal, portPills ? 0 : 1],
     ['关联终端数', cTotal > 0 || cliOf(node) != null ? `${cTotal} 台` : '--', 1],
     ...(node.fw_ver ? [['固件版本', node.fw_ver, 1]] : []),
   ];
@@ -272,14 +296,37 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
   ), { subtitle: [curRm || '未设房间标签', node.ip || mac].filter(Boolean).join(' · '), wide: true });
 }
 
+function rootPortsOf(safeCtrl, d, ov) {
+  if (Array.isArray(safeCtrl?.ports) && safeCtrl.ports.length > 0) {
+    const up = safeCtrl.ports_up != null ? +safeCtrl.ports_up : safeCtrl.ports.filter((p) => Boolean(p?.up ?? p?.link)).length;
+    return { ports: safeCtrl.ports, port_count: safeCtrl.port_count > 0 ? +safeCtrl.port_count : safeCtrl.ports.length, ports_up: up };
+  }
+  if (Array.isArray(d?.local_ports) && d.local_ports.length > 0) {
+    const up = d.local_ports_up != null ? +d.local_ports_up : d.local_ports.filter((p) => Boolean(p?.up ?? p?.link)).length;
+    return { ports: d.local_ports, port_count: d.local_port_count > 0 ? +d.local_port_count : d.local_ports.length, ports_up: up };
+  }
+  const raw = Array.isArray(ov?.home?.ports) && ov.home.ports.length ? ov.home.ports
+    : Array.isArray(ov?.npu_live?.ports) && ov.npu_live.ports.length ? ov.npu_live.ports : [];
+  const eth = raw
+    .filter((p) => /^lan\d+$/i.test(String(p?.name || '').trim()))
+    .map((p) => {
+      const nm = String(p.name).trim().toUpperCase();
+      const up = Boolean(p.up);
+      return { name: nm, port: +nm.slice(3) || 0, up, speed_mbps: up ? +(p.speed_mbps ?? p.speed ?? 0) : 0 };
+    })
+    .sort((a, b) => a.port - b.port);
+  return { ports: eth, port_count: eth.length, ports_up: eth.filter((p) => p.up).length };
+}
+
 function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const ov = ctx.store?.getState?.()?.overview || {};
   const rawMdl = String(ov?.home?.device?.model || ctx.board?.model || '').replace(/^ZTE\s+ZXEN\s+/i, '').trim();
   const localIsAgent = String(d.role || '').toLowerCase() === 'agent';
   const safeCtrl = !localIsAgent && ctrlNode && isLocalCtrl(ctrlNode, d) ? ctrlNode : null;
   const mdl = rawMdl || safeCtrl?.model || (localIsAgent ? '本机节点' : '本机主路由');
-  const hIp = safeCtrl?.ip || (!localIsAgent ? d.controller_ip : '') || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
+  const hIp = safeCtrl?.ip || d.local_ip || (!localIsAgent ? d.controller_ip : '') || ov?.lan?.ip || ov?.home?.lan?.ip || (typeof location !== 'undefined' && /^\d+(\.\d+){3}$/.test(location.hostname) ? location.hostname : '');
   const lMac = nMac(d.al_mac);
+  const rPorts = rootPortsOf(safeCtrl, d, ov);
   const rn = {
     ...(safeCtrl || (localIsAgent && ctrlNode ? ctrlNode : {})),
     node_id: d.local_node_id || safeCtrl?.node_id || '__root__',
@@ -290,6 +337,9 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
     room: safeCtrl?.room || (lMac && d.node_rooms?.[lMac]) || '',
     role: localIsAgent ? 'agent' : 'controller',
     online: true,
+    ports: rPorts.ports,
+    port_count: rPorts.port_count,
+    ports_up: rPorts.ports_up,
     clients: Array.isArray(safeCtrl?.clients) ? safeCtrl.clients : [],
   };
 

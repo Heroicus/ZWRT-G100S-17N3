@@ -74,37 +74,49 @@ while [ "$i" -lt 60 ]; do
 	i=$((i + 1))
 done
 
-# apk update exits non-zero if any configured repository is unreachable
-# (for example an old/unpublished kmods feed). Retry once and continue with
-# whichever indexes succeeded.
-if ! apk update >> "$LOG" 2>&1; then
-	sleep 5
-	if ! apk update >> "$LOG" 2>&1; then
-		log "apk update reported an unavailable repository; continuing with available indexes"
-	fi
-fi
-
+attempt=1
+max_attempts=3
 failed=""
-for p in $pending; do
-	if pkg_installed_in_rom_or_cur "$p"; then
-		continue
-	fi
-	if ! apk add "$p" >> "$LOG" 2>&1; then
-		sleep 2
-		if ! apk add "$p" >> "$LOG" 2>&1; then
-			failed="$failed $p"
+while [ "$attempt" -le "$max_attempts" ]; do
+	# apk update exits non-zero if any configured repository is unreachable
+	# (for example an old/unpublished kmods feed). Retry once and continue with
+	# whichever indexes succeeded.
+	if ! apk update >> "$LOG" 2>&1; then
+		sleep 5
+		if ! apk update >> "$LOG" 2>&1; then
+			log "apk update reported an unavailable repository (attempt $attempt/$max_attempts); continuing with available indexes"
 		fi
 	fi
+
+	failed=""
+	for p in $pending; do
+		if pkg_installed_in_rom_or_cur "$p"; then
+			continue
+		fi
+		if ! apk add "$p" >> "$LOG" 2>&1; then
+			sleep 2
+			if ! apk add "$p" >> "$LOG" 2>&1; then
+				failed="$failed $p"
+			fi
+		fi
+	done
+	failed="${failed# }"
+	[ -z "$failed" ] && break
+	pending="$failed"
+	if [ "$attempt" -lt "$max_attempts" ]; then
+		log "restore attempt $attempt/$max_attempts left failed packages: $failed; retrying in 30s"
+		sleep 30
+	fi
+	attempt=$((attempt + 1))
 done
-failed="${failed# }"
 
 if [ -n "$failed" ]; then
 	printf '%s\n' "$failed" > "$FAILED"
 	rm -f "$DONE"
-	log "some packages could not be restored: $failed (will retry, .done not written)"
+	log "some packages could not be restored after $max_attempts attempts: $failed (will retry, .done not written)"
 	exit 2
 fi
 rm -f "$FAILED"
 : > "$DONE"
-log "overlay package restore finished ($(echo $pending | wc -w) requested, 0 failed)"
+log "overlay package restore finished ($(echo $pkgs | wc -w) requested, 0 failed)"
 exit 0

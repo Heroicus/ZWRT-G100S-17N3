@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# First-boot / keep-config upgrade cleanup for legacy istoreos-files DockerNAT:
+# - On routers without Docker, remove the dead default firewall.docker_nat rule
+#   if it still matches the stock DockerNAT template.
+# - Otherwise, strip the unsupported fw4 option firewall.docker_nat.extra.
+
+if [ "$(uci -q get firewall.docker_nat 2>/dev/null || true)" = "nat" ]; then
+	name="$(uci -q get firewall.docker_nat.name 2>/dev/null || true)"
+	src_ip="$(uci -q get firewall.docker_nat.src_ip 2>/dev/null || true)"
+
+	if [ ! -x /usr/bin/dockerd ] && [ "$name" = "DockerNAT" ] && [ "$src_ip" = "172.16.0.0/12" ]; then
+		uci -q delete firewall.docker_nat && uci -q commit firewall
+	elif uci -q get firewall.docker_nat.extra >/dev/null 2>&1; then
+		uci -q delete firewall.docker_nat.extra && uci -q commit firewall
+	fi
+fi
+
+exit 0

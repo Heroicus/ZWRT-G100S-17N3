@@ -2586,8 +2586,8 @@ fn execute_fttr_laser_action(
                 );
             }
         } else if matches!(action, "start" | "laser_on") && !ownership.holder_alive {
-            for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(50));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
                 ownership = inspect_olt_ownership_with_root(sysroot);
                 if ownership.holder_alive {
                     break;

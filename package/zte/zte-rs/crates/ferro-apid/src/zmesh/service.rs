@@ -833,21 +833,33 @@ pub(super) fn ensure_zmeshd_socket_ready_live(_body: &str) -> Result<(), String>
 /// and commit them atomically to `/etc/config/zmesh` so pure `sync_all` pushes live main-router
 /// Wi-Fi rather than stale `zmesh.global` values or placeholder `ZMesh`/`ZWRT` defaults.
 pub(super) fn sync_from_primary_router_to_zmesh_live() -> Result<PrimaryWifiCreds, String> {
-    let _wifi_lock = crate::domains_net::try_lock_wifi_write(
-        Path::new(crate::domains_net::WIFI7_LOCK_PATH),
-        250,
-    )
-    .map_err(|e| format!("WIFI_BUSY:{e}"))?;
-    let creds = read_primary_wifi_credentials(None).ok_or_else(|| {
-        "无法读取主路由当前有效加密 Wi-Fi 凭据，已取消纯同步以避免推送占位或过期配置"
-            .to_string()
-    })?;
-    write_primary_creds_to_zmesh_uci(&creds)?;
-    if let Err(e) = run_uci(&["commit", "zmesh"]) {
-        let _ = run_uci(&["revert", "zmesh"]);
-        return Err(e);
+    let creds = {
+        let _wifi_lock = crate::domains_net::try_lock_wifi_write(
+            Path::new(crate::domains_net::WIFI7_LOCK_PATH),
+            250,
+        )
+        .map_err(|e| format!("WIFI_BUSY:{e}"))?;
+        let creds = read_primary_wifi_credentials(None).ok_or_else(|| {
+            "无法读取主路由当前有效加密 Wi-Fi 凭据，已取消纯同步以避免推送占位或过期配置"
+                .to_string()
+        })?;
+        write_primary_creds_to_zmesh_uci(&creds)?;
+        if let Err(e) = run_uci(&["commit", "zmesh"]) {
+            let _ = run_uci(&["revert", "zmesh"]);
+            return Err(e);
+        }
+        chmod_0600_quiet(Path::new("/etc/config/zmesh"));
+        creds
+    };
+    if Path::new("/etc/init.d/zmeshd").exists() && Path::new(ZMESH_SOCK_PATH).exists() {
+        if let Ok(_guard) = SkipLocalSyncGuard::acquire() {
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/etc/init.d/zmeshd",
+                &["reload"],
+                5000,
+            );
+        }
     }
-    chmod_0600_quiet(Path::new("/etc/config/zmesh"));
     Ok(creds)
 }
 

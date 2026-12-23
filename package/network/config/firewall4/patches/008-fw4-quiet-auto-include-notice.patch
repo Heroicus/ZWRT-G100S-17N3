@@ -1,0 +1,25 @@
+From: FerroOS <ferroos@zwrt.local>
+Subject: [PATCH] fw4: silence informational auto-include notice on stderr
+
+fw4 emits `[!] Automatically including '/usr/share/nftables.d/...'` via
+this.warn() (stderr) for every drop-in file discovered under
+/usr/share/nftables.d/ (such as 20-miniupnpd.nft). procd/netifd logs
+stderr as daemon.err, flooding the system log with false errors on every
+firewall reload.
+
+Drop the informational auto-include notice while keeping all real
+validation and unreachable-path warnings intact.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -3350,9 +3350,6 @@ return {
+ 			return;
+ 		}
+ 
+-		if (!data['.name'])
+-			this.warn(`Automatically including '${path}'`);
+-
+ 		push(this.state.includes ||= [], { ...inc, path });
+ 	},
+ 

@@ -706,6 +706,7 @@ fn normalize_qos_queue(q: &str, action: &str) -> String {
 #[derive(Clone, Debug)]
 struct AppOverrideEntry {
     app_id: String,
+    app_name: String,
     action: String,
     upload_bit_s: u64,
     download_bit_s: u64,
@@ -735,10 +736,17 @@ fn collect_app_overrides(
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
             .saturating_mul(1000);
+        let app_name = sec
+            .opt("name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(aid)
+            .to_string();
         by_id.insert(
             aid.to_string(),
             AppOverrideEntry {
                 app_id: aid.to_string(),
+                app_name,
                 action: "rate_limit".to_string(),
                 upload_bit_s: up_b,
                 download_bit_s: dn_b,
@@ -767,10 +775,17 @@ fn collect_app_overrides(
             .opt("download_bit_s")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
+        let app_name = sec
+            .opt("name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(aid)
+            .to_string();
         by_id.insert(
             aid.to_string(),
             AppOverrideEntry {
                 app_id: aid.to_string(),
+                app_name,
                 action: act.to_string(),
                 upload_bit_s: up_b,
                 download_bit_s: dn_b,
@@ -788,10 +803,17 @@ fn collect_app_overrides(
     for row in load_tsv_rows(&tx_state_dir.join("app_overrides.tsv")) {
         if row.len() >= 2 {
             let aid = row[0].clone();
+            let app_name = row
+                .get(6)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&aid)
+                .to_string();
             by_id.insert(
                 aid.clone(),
                 AppOverrideEntry {
                     app_id: aid,
+                    app_name,
                     action: row[1].clone(),
                     upload_bit_s: row.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
                     download_bit_s: row.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -880,6 +902,7 @@ pub fn handle_traffic_apps_get(
     for ov in &overrides {
         w.begin_obj();
         w.kv_str("app_id", &ov.app_id);
+        w.kv_str("app_name", &ov.app_name);
         w.kv_str("action", &ov.action);
         w.kv_bool("ignored", ov.action == "ignore");
         w.kv_u64("upload_bit_s", ov.upload_bit_s);
@@ -1088,8 +1111,14 @@ pub fn handle_traffic_apps_override(
         .map(|id| id.to_string())
         .unwrap_or_else(|| raw_app_id.clone());
     let display_name = extract_json_string(body, "app_name")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| resolved.as_ref().map(|(_, n)| n.clone()))
+        .map(|s| clean_tsv_cell(&s))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            resolved
+                .as_ref()
+                .map(|(_, n)| clean_tsv_cell(n))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| raw_app_id.clone());
     let action = if is_delete {
         "clear".to_string()
@@ -1144,6 +1173,7 @@ pub fn handle_traffic_apps_override(
             dn.to_string(),
             reason.clone(),
             queue.clone(),
+            display_name.clone(),
         ]);
     }
     if let Err(e) = save_tsv_rows(&path, &rows) {
@@ -1358,8 +1388,14 @@ mod tests {
         assert!(apps.contains("\"ignored\":true"), "{apps}");
         assert!(apps.contains("\"override_action\":\"ignore\""), "{apps}");
         assert!(apps.contains("\"ignored_apps\":[\"5018\"]"), "{apps}");
-        assert!(apps.contains("\"app_id\":\"5002\",\"action\":\"prioritize\""), "{apps}");
-        assert!(apps.contains("\"app_id\":\"5515\",\"action\":\"rate_limit\""), "{apps}");
+        assert!(
+            apps.contains("\"app_id\":\"5002\",\"app_name\":\"和平精英\",\"action\":\"prioritize\""),
+            "{apps}"
+        );
+        assert!(
+            apps.contains("\"app_id\":\"5515\",\"app_name\":\"小米服务\",\"action\":\"rate_limit\""),
+            "{apps}"
+        );
         assert!(apps.contains("\"download_bit_s\":50000000"), "{apps}");
 
         // Chinese app_id gets deterministic safe UCI section name
@@ -1664,6 +1700,93 @@ mod tests {
         .unwrap();
         assert!(validate_tcp_cc("bbr", Some(&sys), false).is_err());
         assert!(validate_tcp_cc("cubic", Some(&sys), false).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue43_traffic_apps_overrides_include_app_name_for_uci_and_runtime() {
+        let dir = temp_dir("i43_apps_override_name");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config app_rule 'ferro_app_5002'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5002'\n\
+             \toption name '和平精英'\n\
+             \toption action 'prioritize'\n\
+             \toption queue 'Q1'\n\
+             config app_rule 'ferro_app_5003'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5003'\n\
+             \toption action 'block'\n\
+             \toption queue 'Q7'\n\
+             config app_limit 'al_all_a5515'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5515'\n\
+             \toption up_kbps '5000'\n\
+             \toption down_kbps '20000'\n\
+             \toption name '小米服务'\n\
+             config app_limit 'al_all_a5516'\n\
+             \toption enabled '1'\n\
+             \toption app_id '5516'\n\
+             \toption up_kbps '1000'\n\
+             \toption down_kbps '2000'\n",
+        )
+        .unwrap();
+
+        // Seed a legacy 6-column runtime TSV row (without app_name) to verify backwards-compatible fallback.
+        fs::write(
+            tx.join("app_overrides.tsv"),
+            "5099\tblock\t0\t0\tlegacy_row\tQ7\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Persist a runtime override with explicit app_name (7th TSV column).
+        let ov_rt = handle_traffic_apps_override(
+            &make_req(
+                r#"{"app_id":"5020","app_name":"抖音","action":"rate_limit","download_bit_s":10000000,"queue":"Q6"}"#,
+            ),
+            &tx,
+            &board,
+            false,
+            "i43-rt",
+        );
+        assert_eq!(ov_rt.status, 200, "{}", resp_body(&ov_rt));
+
+        let apps = resp_body(&handle_traffic_apps_get(Some(&sys), &tx, &board));
+        // UCI app_rule with name and fallback without name
+        assert!(
+            apps.contains(r#"{"app_id":"5002","app_name":"和平精英","action":"prioritize""#),
+            "{apps}"
+        );
+        assert!(
+            apps.contains(r#"{"app_id":"5003","app_name":"5003","action":"block""#),
+            "{apps}"
+        );
+        // UCI app_limit with name and fallback without name
+        assert!(
+            apps.contains(r#"{"app_id":"5515","app_name":"小米服务","action":"rate_limit""#),
+            "{apps}"
+        );
+        assert!(
+            apps.contains(r#"{"app_id":"5516","app_name":"5516","action":"rate_limit""#),
+            "{apps}"
+        );
+        // Runtime override with 7th TSV column app_name and legacy 6-column fallback
+        assert!(
+            apps.contains(r#"{"app_id":"5020","app_name":"抖音","action":"rate_limit""#),
+            "{apps}"
+        );
+        assert!(
+            apps.contains(r#"{"app_id":"5099","app_name":"5099","action":"block""#),
+            "{apps}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -13,9 +13,13 @@ fttr_lock() {
 	local i=0
 	mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
 	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-		i=$((i + 1))
 		[ "$i" -ge 50 ] && break
-		sleep 0.1 2>/dev/null || sleep 1
+		if sleep 0.1 2>/dev/null; then
+			i=$((i + 1))
+		else
+			sleep 1
+			i=$((i + 10))
+		fi
 	done
 }
 
@@ -74,21 +78,28 @@ fttr_pid_is_zombie() {
 }
 
 fttr_pid_is_zte_fttrd() {
-	local pid="$1" comm="" cmdline=""
+	local pid="$1" exe="" arg0=""
 	case "$pid" in
 		''|*[!0-9]*) return 1 ;;
 	esac
 	[ "$pid" -gt 0 ] 2>/dev/null || return 1
+	# Never match this init script itself: Linux binfmt_script sets /proc/$$/comm
+	# to "zte-fttrd" for `/etc/init.d/zte-fttrd`, so `pidof zte-fttrd` includes $$.
+	[ "$pid" = "$$" ] && return 1
 	kill -0 "$pid" 2>/dev/null || return 1
 	fttr_pid_is_zombie "$pid" && return 1
-	if [ -r "/proc/$pid/comm" ]; then
-		comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
-		[ "$comm" = "zte-fttrd" ] && return 0
+	if [ -L "/proc/$pid/exe" ]; then
+		exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+		case "$exe" in
+			*/zte-fttrd|*/zte-fttrd' (deleted)') return 0 ;;
+			?*) return 1 ;;
+		esac
 	fi
 	if [ -r "/proc/$pid/cmdline" ]; then
-		cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-		case "$cmdline" in
-			*zte-fttrd*) return 0 ;;
+		arg0="$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '1p')"
+		case "$arg0" in
+			/etc/init.d/*|*/rc.common|sh|ash|dash|bash|busybox|*/sh|*/ash|*/dash|*/bash|*/busybox) return 1 ;;
+			zte-fttrd|*/zte-fttrd) return 0 ;;
 		esac
 	fi
 	return 1
@@ -260,8 +271,12 @@ fttr_drain_own_daemon() {
 			done
 		fi
 		[ "$alive" -eq 0 ] && return 0
-		sleep 0.2 2>/dev/null || sleep 1
-		tries=$((tries + 1))
+		if sleep 0.2 2>/dev/null; then
+			tries=$((tries + 1))
+		else
+			sleep 1
+			tries=$((tries + 5))
+		fi
 	done
 
 	if [ -n "$lock_pid" ] && fttr_pid_is_zte_fttrd "$lock_pid"; then
@@ -516,6 +531,10 @@ reload_service() {
 	fi
 	if ubus list zte.fttr >/dev/null 2>&1; then
 		ubus call zte.fttr reload >/dev/null 2>&1 || restart
+	elif fttr_own_daemon_running; then
+		# Daemon is already running and still initializing its ubus object;
+		# avoid re-running start_service on top of an active boot/startup.
+		return 0
 	else
 		start
 	fi

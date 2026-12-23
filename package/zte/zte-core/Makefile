@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=4.6.3
+PKG_VERSION:=4.6.4
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -20,7 +20,7 @@ define Package/zte-core
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 4.6.3 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 4.6.4 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef
@@ -81,6 +81,7 @@ define Package/zte-core/install
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
 	$(INSTALL_BIN) ./files/etc/uci-defaults/96-ferro-apid $(1)/etc/uci-defaults/96-ferro-apid
+	$(INSTALL_BIN) ./files/etc/uci-defaults/97-ferro-fw4-clean $(1)/etc/uci-defaults/97-ferro-fw4-clean
 	$(INSTALL_BIN) ./files/etc/uci-defaults/98-zte-ota-mirror-migrate $(1)/etc/uci-defaults/98-zte-ota-mirror-migrate
 	$(INSTALL_BIN) ./files/etc/uci-defaults/99-zte-ota-cron $(1)/etc/uci-defaults/99-zte-ota-cron
 endef

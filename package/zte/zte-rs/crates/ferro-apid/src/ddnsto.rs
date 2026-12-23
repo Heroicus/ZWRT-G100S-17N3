@@ -706,11 +706,38 @@ pub fn handle_security_ddnsto_post(
         None
     };
 
+    let effective_has_token = if clear_token {
+        false
+    } else if token_upd
+        .as_deref()
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false)
+    {
+        true
+    } else {
+        prev_cfg.has_token
+    };
+    let effective_enabled = match enabled_upd {
+        Some(b) => b,
+        None if clear_token => false,
+        None => prev_cfg.enabled,
+    };
+    if effective_enabled && !effective_has_token {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "启用 DDNSTO 前必须先填写有效的 Token",
+            request_id,
+        );
+    }
+
     // Apply validated whitelisted updates to first `config ddnsto` section.
     {
         let sec = ensure_ddnsto_mut(&mut doc);
         if let Some(b) = enabled_upd {
             sec.set_option("enabled", if b { "1" } else { "0" });
+        } else if clear_token {
+            sec.set_option("enabled", "0");
         }
         if clear_token {
             sec.delete_option("token");
@@ -1087,6 +1114,96 @@ config ddnsto
         assert!(body.contains("[REDACTED]"));
         assert!(body.contains("heartbeat seq=74"));
         assert!(!body.contains("heartbeat seq=10"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddnsto_enable_requires_token_and_clear_token_disables() {
+        let dir = setup_sysroot("enable_validation");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Enabling without a configured token returns 400 VALIDATION_ERROR and leaves UCI enabled='0'.
+        let r_no_tok = handle_security_ddnsto_post(
+            &make_req(r#"{"enabled":true}"#),
+            Some(&dir),
+            &board,
+            "r-en-notok",
+        );
+        assert_eq!(r_no_tok.status, 400);
+        let b_no_tok = String::from_utf8_lossy(&r_no_tok.body);
+        assert!(b_no_tok.contains("VALIDATION_ERROR"), "{b_no_tok}");
+        let uci_after_reject = fs::read_to_string(dir.join("etc/config/ddnsto")).unwrap();
+        assert!(
+            uci_after_reject.contains("option enabled '0'"),
+            "{uci_after_reject}"
+        );
+
+        // 2. Enabling with whitespace-only token is also rejected.
+        let r_ws_tok = handle_security_ddnsto_post(
+            &make_req(r#"{"enabled":true,"token":"   "}"#),
+            Some(&dir),
+            &board,
+            "r-en-wstok",
+        );
+        assert_eq!(r_ws_tok.status, 400);
+        assert!(String::from_utf8_lossy(&r_ws_tok.body).contains("VALIDATION_ERROR"));
+
+        // 3. Saving disabled config (enabled=false) without token remains allowed.
+        let r_disabled = handle_security_ddnsto_post(
+            &make_req(r#"{"enabled":false,"index":1}"#),
+            Some(&dir),
+            &board,
+            "r-dis-ok",
+        );
+        assert_eq!(r_disabled.status, 200);
+        let b_disabled = String::from_utf8_lossy(&r_disabled.body);
+        assert!(b_disabled.contains("\"enabled\":false"), "{b_disabled}");
+        assert!(b_disabled.contains("\"index\":1"), "{b_disabled}");
+
+        // 4. Enabling with a valid token succeeds.
+        let r_en_ok = handle_security_ddnsto_post(
+            &make_req(r#"{"enabled":true,"token":"tok-valid-123"}"#),
+            Some(&dir),
+            &board,
+            "r-en-ok",
+        );
+        assert_eq!(r_en_ok.status, 200);
+
+        // 5. Explicitly enabling while clearing token returns 400 VALIDATION_ERROR and preserves UCI.
+        let r_en_clear = handle_security_ddnsto_post(
+            &make_req(r#"{"enabled":true,"clear_token":true}"#),
+            Some(&dir),
+            &board,
+            "r-en-clear",
+        );
+        assert_eq!(r_en_clear.status, 400);
+        let b_en_clear = String::from_utf8_lossy(&r_en_clear.body);
+        assert!(b_en_clear.contains("VALIDATION_ERROR"), "{b_en_clear}");
+        let uci_preserved = fs::read_to_string(dir.join("etc/config/ddnsto")).unwrap();
+        assert!(
+            uci_preserved.contains("option enabled '1'"),
+            "{uci_preserved}"
+        );
+        assert!(
+            uci_preserved.contains("option token 'tok-valid-123'"),
+            "{uci_preserved}"
+        );
+
+        // 6. Clearing token on an enabled config without explicit enabled=true returns 200 and auto-disables.
+        let r_clear = handle_security_ddnsto_post(
+            &make_req(r#"{"clear_token":true}"#),
+            Some(&dir),
+            &board,
+            "r-clear-auto",
+        );
+        assert_eq!(r_clear.status, 200);
+        let b_clear = String::from_utf8_lossy(&r_clear.body);
+        assert!(b_clear.contains("\"enabled\":false"), "{b_clear}");
+        assert!(b_clear.contains("\"has_token\":false"), "{b_clear}");
+        let uci_cleared = fs::read_to_string(dir.join("etc/config/ddnsto")).unwrap();
+        assert!(uci_cleared.contains("option enabled '0'"), "{uci_cleared}");
+        assert!(!uci_cleared.contains("option token"), "{uci_cleared}");
 
         let _ = fs::remove_dir_all(&dir);
     }

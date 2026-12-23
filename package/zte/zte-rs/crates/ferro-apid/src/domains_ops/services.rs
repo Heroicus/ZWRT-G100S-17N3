@@ -2431,6 +2431,22 @@ pub fn handle_services_ddns_post(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
+    handle_services_ddns_post_with_cfg(
+        req,
+        tx_state_dir,
+        Path::new("/etc/config/ddns"),
+        board,
+        request_id,
+    )
+}
+
+fn handle_services_ddns_post_with_cfg(
+    req: &HttpRequest,
+    tx_state_dir: &Path,
+    ddns_cfg_path: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "force_update".into());
     let name = extract_json_string(body, "name")
@@ -2486,6 +2502,117 @@ pub fn handle_services_ddns_post(
     }
 
     let live = is_live_openwrt_for_tx(tx_state_dir);
+
+    let domain_raw_opt = extract_json_string(body, "domain");
+    let domain_in = domain_raw_opt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let service_name_in = extract_json_string(body, "service_name")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let mut effective_enabled_for_save = true;
+    if matches!(action.as_str(), "add" | "edit" | "save" | "toggle") {
+        if matches!(action.as_str(), "add" | "edit" | "save") {
+            if let Some(ref raw_dom) = domain_raw_opt {
+                if !raw_dom.is_empty()
+                    && (crate::infra::sys::has_control_chars(raw_dom)
+                        || domain_in.chars().any(char::is_whitespace))
+                {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "域名 (domain) 不能包含空白或控制字符",
+                        request_id,
+                    );
+                }
+            }
+        }
+
+        let ddns_cfg_exists = ddns_cfg_path.exists();
+        let existing_secs = if ddns_cfg_exists {
+            parse_uci_file(ddns_cfg_path)
+        } else {
+            Vec::new()
+        };
+        let existing_sec = existing_secs
+            .iter()
+            .find(|s| s.stype == "service" && s.name == name);
+        let existing_enabled = existing_sec
+            .map(|s| s.opt_bool("enabled", false))
+            .unwrap_or(false);
+        let existing_service_name = existing_sec
+            .and_then(|s| s.opt("service_name"))
+            .map(str::trim)
+            .unwrap_or("");
+        let existing_domain = existing_sec
+            .and_then(|s| s.opt("domain"))
+            .map(str::trim)
+            .unwrap_or("");
+
+        let (eff_enabled, eff_service_name, eff_domain): (bool, &str, &str) =
+            if action == "toggle" {
+                (
+                    extract_json_bool_flex(body, "enabled").unwrap_or(false),
+                    existing_service_name,
+                    existing_domain,
+                )
+            } else {
+                let eff_en = extract_json_bool_flex(body, "enabled").unwrap_or_else(|| {
+                    if action == "add" {
+                        true
+                    } else {
+                        existing_enabled
+                    }
+                });
+                effective_enabled_for_save = eff_en;
+                let eff_svc = if !service_name_in.is_empty() {
+                    service_name_in.as_str()
+                } else {
+                    existing_service_name
+                };
+                let eff_dom = if !domain_in.is_empty() {
+                    domain_in.as_str()
+                } else {
+                    existing_domain
+                };
+                (eff_en, eff_svc, eff_dom)
+            };
+
+        let should_validate_enabled = eff_enabled
+            && (matches!(action.as_str(), "add" | "edit" | "save") || ddns_cfg_exists || live);
+        if should_validate_enabled {
+            if eff_service_name.is_empty() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "启用 DDNS 前必须填写服务商 (service_name)",
+                    request_id,
+                );
+            }
+            if eff_domain.is_empty() {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "启用 DDNS 前必须填写域名 (domain)",
+                    request_id,
+                );
+            }
+            if crate::infra::sys::has_control_chars(eff_domain)
+                || eff_domain.chars().any(char::is_whitespace)
+            {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "域名 (domain) 不能包含空白或控制字符",
+                    request_id,
+                );
+            }
+        }
+    }
+
     if live {
         let apply = (|| -> Result<(), String> {
             match action.as_str() {
@@ -2494,23 +2621,21 @@ pub fn handle_services_ddns_post(
                     uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
                 }
                 "add" | "edit" | "save" => {
-                    let domain = extract_json_string(body, "domain")
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
+                    let domain = domain_in.as_str();
                     let lookup_host_in = extract_json_string(body, "lookup_host")
                         .map(|s| s.trim().to_string())
                         .unwrap_or_default();
                     let lookup_host = if !lookup_host_in.is_empty() {
                         lookup_host_in
                     } else {
-                        domain.clone()
+                        domain.to_string()
                     };
-                    let service_name = extract_json_string(body, "service_name").unwrap_or_default();
+                    let service_name = service_name_in.as_str();
                     let username_opt = extract_json_string(body, "username");
                     let password = extract_json_string(body, "password").unwrap_or_default();
                     let clear_password =
                         extract_json_bool_flex(body, "clear_password").unwrap_or(false);
-                    let enabled = extract_json_bool_flex(body, "enabled").unwrap_or(true);
+                    let enabled = effective_enabled_for_save;
                     let use_https = extract_json_bool_flex(body, "use_https");
                     let use_ipv6 = extract_json_bool_flex(body, "use_ipv6").or_else(|| {
                         interface_opt
@@ -2518,11 +2643,11 @@ pub fn handle_services_ddns_post(
                             .map(|i| i.eq_ignore_ascii_case("wan6") || i.eq_ignore_ascii_case("wan_6"))
                     });
                     uci_set(&format!("ddns.{name}"), "service")?;
-                    if !service_name.trim().is_empty() {
-                        uci_set(&format!("ddns.{name}.service_name"), service_name.trim())?;
+                    if !service_name.is_empty() {
+                        uci_set(&format!("ddns.{name}.service_name"), service_name)?;
                     }
                     if !domain.is_empty() {
-                        uci_set(&format!("ddns.{name}.domain"), &domain)?;
+                        uci_set(&format!("ddns.{name}.domain"), domain)?;
                     }
                     if !lookup_host.is_empty() {
                         uci_set(&format!("ddns.{name}.lookup_host"), &lookup_host)?;
@@ -3439,7 +3564,10 @@ mod tests {
         // 8. DDNS section name rejects `-`, accepts `[a-zA-Z0-9_]`
         assert_eq!(
             handle_services_ddns_post(
-                &make_post("/api/services/ddns", r#"{"action":"add","name":"my-ddns","interface":"wan6"}"#),
+                &make_post(
+                    "/api/services/ddns",
+                    r#"{"action":"add","name":"my-ddns","service_name":"duckdns.org","domain":"demo.duckdns.org","interface":"wan6"}"#,
+                ),
                 &state,
                 &board,
                 "ddns-bad",
@@ -3449,7 +3577,10 @@ mod tests {
         );
         assert_eq!(
             handle_services_ddns_post(
-                &make_post("/api/services/ddns", r#"{"action":"add","name":"my_ddns_6","interface":"wan6"}"#),
+                &make_post(
+                    "/api/services/ddns",
+                    r#"{"action":"add","name":"my_ddns_6","service_name":"duckdns.org","domain":"demo.duckdns.org","interface":"wan6"}"#,
+                ),
                 &state,
                 &board,
                 "ddns-ok",
@@ -3709,6 +3840,256 @@ mod tests {
             resolve_live_route6_ref(&net_secs, Some("@route6[0]"), "", None, None),
             Ok(Some("network.@route6[0]".to_string()))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ddns_validation_tests {
+    use super::super::shared::{make_post, resp_body, tmp_dir};
+    use super::*;
+
+    #[test]
+    fn ddns_add_edit_save_toggle_validate_required_fields_and_domain() {
+        let dir = tmp_dir("ddns_validation");
+        let state = dir.join("state");
+        let missing_cfg = dir.join("no_such_ddns");
+        let ddns_cfg = dir.join("ddns");
+        fs::create_dir_all(&state).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. `add` (defaults to enabled=true) requires both service_name and domain.
+        let r_missing_svc = handle_services_ddns_post_with_cfg(
+            &make_post("/api/services/ddns", r#"{"action":"add","name":"home_v4"}"#),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-1",
+        );
+        assert_eq!(r_missing_svc.status, 400);
+        let b1 = resp_body(&r_missing_svc);
+        assert!(b1.contains("VALIDATION_ERROR"), "{b1}");
+        assert!(b1.contains("service_name"), "{b1}");
+
+        let r_missing_dom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"home_v4","service_name":"duckdns.org"}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-2",
+        );
+        assert_eq!(r_missing_dom.status, 400);
+        let b2 = resp_body(&r_missing_dom);
+        assert!(b2.contains("VALIDATION_ERROR"), "{b2}");
+        assert!(b2.contains("domain"), "{b2}");
+
+        // 2. Whitespace or control characters in domain are rejected (whether enabled or disabled).
+        let r_ws_dom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"home_v4","service_name":"duckdns.org","domain":"my host.duckdns.org"}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-3",
+        );
+        assert_eq!(r_ws_dom.status, 400);
+        assert!(resp_body(&r_ws_dom).contains("VALIDATION_ERROR"));
+
+        let r_ctrl_dom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"home_v4","enabled":false,"domain":"home.duckdns.org\n"}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-4",
+        );
+        assert_eq!(r_ctrl_dom.status, 400);
+        assert!(resp_body(&r_ctrl_dom).contains("VALIDATION_ERROR"));
+
+        // 3. `add` with enabled=false without service_name/domain is allowed; complete enabled `add` succeeds.
+        let r_dis_add = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"draft_v4","enabled":false}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-5",
+        );
+        assert_eq!(r_dis_add.status, 200);
+
+        let r_ok_add = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"home_v4","service_name":"duckdns.org","domain":"home.duckdns.org"}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-6",
+        );
+        assert_eq!(r_ok_add.status, 200);
+
+        // 4. Synthetic non-sysroot `toggle` when `/etc/config/ddns` does not exist does not fail.
+        let r_synth_toggle = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"home_v4","enabled":true}"#,
+            ),
+            &state,
+            &missing_cfg,
+            &board,
+            "ddns-7",
+        );
+        assert_eq!(r_synth_toggle.status, 200);
+
+        // 5. With an existing `/etc/config/ddns`, validate `edit`, `save`, and `toggle` against UCI state.
+        fs::write(
+            &ddns_cfg,
+            "\
+config service 'incomplete_off'
+\toption enabled '0'
+
+config service 'no_domain_off'
+\toption enabled '0'
+\toption service_name 'duckdns.org'
+
+config service 'complete_off'
+\toption enabled '0'
+\toption service_name 'duckdns.org'
+\toption domain 'home.duckdns.org'
+
+config service 'complete_on'
+\toption enabled '1'
+\toption service_name 'cloudflare.com-v4'
+\toption domain 'router.example.com'
+",
+        )
+        .unwrap();
+
+        // Enabling incomplete entries via `edit` / `save` / `toggle` is rejected with 400.
+        let r_edit_no_svc = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"edit","name":"incomplete_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-8",
+        );
+        assert_eq!(r_edit_no_svc.status, 400);
+        assert!(resp_body(&r_edit_no_svc).contains("service_name"));
+
+        let r_save_no_dom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"save","name":"no_domain_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-9",
+        );
+        assert_eq!(r_save_no_dom.status, 400);
+        assert!(resp_body(&r_save_no_dom).contains("domain"));
+
+        let r_toggle_no_svc = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"incomplete_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-10",
+        );
+        assert_eq!(r_toggle_no_svc.status, 400);
+        assert!(resp_body(&r_toggle_no_svc).contains("service_name"));
+
+        let r_toggle_no_dom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"no_domain_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-11",
+        );
+        assert_eq!(r_toggle_no_dom.status, 400);
+        assert!(resp_body(&r_toggle_no_dom).contains("domain"));
+
+        // Disabling or editing a disabled incomplete entry without enabling remains allowed.
+        let r_edit_keep_off = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"edit","name":"incomplete_off","username":"alice"}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-12",
+        );
+        assert_eq!(r_edit_keep_off.status, 200);
+
+        let r_toggle_off = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"incomplete_off","enabled":false}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-13",
+        );
+        assert_eq!(r_toggle_off.status, 200);
+
+        // Existing complete entries succeed on partial `edit`, enabling `save`, and `toggle` on.
+        let r_edit_partial = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"edit","name":"complete_on","username":"bob"}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-14",
+        );
+        assert_eq!(r_edit_partial.status, 200);
+
+        let r_save_en = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"save","name":"complete_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-15",
+        );
+        assert_eq!(r_save_en.status, 200);
+
+        let r_toggle_on = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"complete_off","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-16",
+        );
+        assert_eq!(r_toggle_on.status, 200);
 
         let _ = fs::remove_dir_all(&dir);
     }

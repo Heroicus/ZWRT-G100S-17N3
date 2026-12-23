@@ -36,11 +36,13 @@ class UserPackageRestoreContract(unittest.TestCase):
         self.assertIn("procd_set_param command /usr/sbin/restore-user-packages", INIT)
 
     def test_failed_restore_does_not_mark_done_and_will_retry(self):
-        # A first-boot failure (WAN not up, repo unreachable) must stay retryable.
+        # A first-boot failure (WAN not up, repo unreachable) must stay retryable
+        # without causing procd crash-loop respawns on clean exit 0.
         self.assertIn("will retry, .done not written", RESTORE)
         self.assertIn("exit 2", RESTORE)
         self.assertIn('rm -f "$DONE"', RESTORE)
-        self.assertIn("procd_set_param respawn 3600 60 5", INIT)
+        self.assertIn("max_attempts=3", RESTORE)
+        self.assertNotIn("procd_set_param respawn", INIT)
         self.assertIn("user_world_packages.txt", SYSUPGRADE)
         self.assertIn("restore-user-packages\\.done", SYSUPGRADE)
 

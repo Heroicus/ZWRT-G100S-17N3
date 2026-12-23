@@ -1592,13 +1592,122 @@ fn apply_live_dhcp_host(
     Ok(())
 }
 
+static DHCP_LEASE_SCRUB_LOCK: Mutex<()> = Mutex::new(());
+
+/// Scrub polluted/stale DHCP hostnames (literal `"host"` or any deleted UCI static `name`)
+/// for `mac_lower` in `/tmp/dhcp.leases` content (`<expiry> <mac> <ip> <hostname> <clientid...>`),
+/// replacing column 4 with `*` while preserving the rest of every line verbatim.
+/// Returns `Some(updated)` only when at least one line changed.
+fn scrub_lease_content_for_mac(
+    raw: &str,
+    mac_lower: &str,
+    stale_names: &[String],
+) -> Option<String> {
+    if mac_lower.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(raw.len());
+
+    for segment in raw.split_inclusive('\n') {
+        let (line, ending) = if let Some(s) = segment.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = segment.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (segment, "")
+        };
+
+        let bytes = line.as_bytes();
+        let mut spans: [(usize, usize); 4] = [(0, 0); 4];
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() && count < 4 {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            spans[count] = (start, i);
+            count += 1;
+        }
+
+        if count == 4 {
+            let mac_col = &line[spans[1].0..spans[1].1];
+            let host_col = &line[spans[3].0..spans[3].1];
+            let should_scrub = mac_col.eq_ignore_ascii_case(mac_lower)
+                && !host_col.is_empty()
+                && host_col != "*"
+                && (host_col.eq_ignore_ascii_case("host")
+                    || stale_names.iter().any(|s| {
+                        let t = s.trim();
+                        !t.is_empty() && host_col.eq_ignore_ascii_case(t)
+                    }));
+            if should_scrub {
+                out.push_str(&line[..spans[3].0]);
+                out.push('*');
+                out.push_str(&line[spans[3].1..]);
+                out.push_str(ending);
+                changed = true;
+                continue;
+            }
+        }
+
+        out.push_str(segment);
+    }
+
+    changed.then_some(out)
+}
+
+/// Atomically scrub stale/polluted lease hostnames for `mac_lower` in `leases_path`.
+/// Returns `Ok(true)` if the file was modified, `Ok(false)` if missing or already clean.
+fn scrub_dhcp_lease_hostname(
+    leases_path: &Path,
+    mac_lower: &str,
+    stale_names: &[String],
+) -> Result<bool, String> {
+    let raw = match fs::read_to_string(leases_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("read {} failed: {e}", leases_path.display())),
+    };
+    let Some(updated) = scrub_lease_content_for_mac(&raw, mac_lower, stale_names) else {
+        return Ok(false);
+    };
+    write_file_atomic(leases_path, &updated)?;
+    Ok(true)
+}
+
+fn wait_for_dnsmasq_stop() {
+    for _ in 0..20 {
+        if !crate::infra::sys::is_proc_running(None, &["dnsmasq"]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn apply_live_dhcp_unbind(mac_bytes: &[u8; 6]) -> Result<bool, String> {
+    let mac_lower = format_mac_str(mac_bytes);
     let dhcp_uci = parse_uci_file(Path::new("/etc/config/dhcp"));
     let mut removed = false;
-    // Delete in reverse order so anonymous indices stay valid
+    let mut stale_names: Vec<String> = Vec::new();
+    // Collect configured `name` values and delete matching `config host` sections
+    // in reverse order so anonymous indices stay valid.
     for idx in (0..dhcp_uci.len()).rev() {
         let s = &dhcp_uci[idx];
         if s.stype == "host" && uci_section_macs(s).contains(mac_bytes) {
+            if let Some(name) = s.opt("name").map(str::trim).filter(|n| !n.is_empty()) {
+                let lo = name.to_ascii_lowercase();
+                if !stale_names.contains(&lo) {
+                    stale_names.push(lo);
+                }
+            }
             let sec_ref = canonical_uci_ref(&dhcp_uci, idx);
             let _ = run_uci_quiet(&["delete", &format!("dhcp.{sec_ref}")]);
             removed = true;
@@ -1606,9 +1715,45 @@ fn apply_live_dhcp_unbind(mac_bytes: &[u8; 6]) -> Result<bool, String> {
     }
     if removed {
         run_uci(&["commit", "dhcp"])?;
+    }
+
+    let leases_path = Path::new("/tmp/dhcp.leases");
+    let _scrub_guard = DHCP_LEASE_SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_lease_scrub = fs::read_to_string(leases_path)
+        .ok()
+        .and_then(|raw| scrub_lease_content_for_mac(&raw, &mac_lower, &stale_names))
+        .is_some();
+
+    if needs_lease_scrub {
+        let has_init = Path::new("/etc/init.d/dnsmasq").exists();
+        if has_init {
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/etc/init.d/dnsmasq",
+                &["stop"],
+                5_000,
+            );
+            wait_for_dnsmasq_stop();
+        }
+        // Re-read after stop in case dnsmasq flushed its in-memory lease table on exit.
+        let scrub_res = scrub_dhcp_lease_hostname(leases_path, &mac_lower, &stale_names);
+        if has_init {
+            let started = matches!(
+                crate::live_hw::run_cmd_capture_timeout(
+                    "/etc/init.d/dnsmasq",
+                    &["start"],
+                    5_000,
+                ),
+                Ok((0, _, _))
+            );
+            if !started {
+                spawn_detached("/etc/init.d/dnsmasq", &["start"]);
+            }
+        }
+        scrub_res?;
+    } else if removed {
         spawn_detached("/etc/init.d/dnsmasq", &["reload"]);
     }
-    Ok(removed)
+    Ok(removed || needs_lease_scrub)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2112,8 +2257,9 @@ pub fn handle_client_action(
             let norm = format_mac_str(&mac_bytes);
             let ip = extract_json_string(body, "ip").unwrap_or_default();
             let name = extract_json_string(body, "hostname")
+                .filter(|s| !s.trim().is_empty())
                 .or_else(|| extract_json_string(body, "name"))
-                .unwrap_or_else(|| "host".to_string());
+                .unwrap_or_default();
             if ip.parse::<std::net::Ipv4Addr>().is_err() {
                 return HttpResponse::error_json(
                     400,
@@ -2122,7 +2268,7 @@ pub fn handle_client_action(
                     request_id,
                 );
             }
-            let clean_name = clean_tsv_cell(&name);
+            let clean_name = clean_tsv_cell(name.trim());
             if !is_valid_uci_value(&clean_name) {
                 return HttpResponse::error_json(
                     400,
@@ -2138,7 +2284,7 @@ pub fn handle_client_action(
             if let Err(e) = save_tsv_rows(&path, &rows) {
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
-            if !clean_name.is_empty() && clean_name != "host" {
+            if !clean_name.is_empty() {
                 let npath = tx_state_dir.join("client_names.tsv");
                 let mut nmap = load_tsv_map(&npath);
                 nmap.insert(norm.clone(), clean_name.clone());
@@ -2146,15 +2292,13 @@ pub fn handle_client_action(
             }
             let mut applied_live = false;
             if live {
-                let dns_safe_name = is_valid_rfc1123_hostname(&clean_name)
+                let dns_safe_name = (!clean_name.is_empty()
+                    && is_valid_rfc1123_hostname(&clean_name))
                     .then_some(clean_name.as_str());
                 if let Err(e) = apply_live_dhcp_host(&mac_bytes, &norm, Some(&ip), dns_safe_name) {
                     return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
                 }
-                if !clean_name.is_empty()
-                    && clean_name != "host"
-                    && dns_safe_name.is_none()
-                {
+                if !clean_name.is_empty() && dns_safe_name.is_none() {
                     let _g = CLIENT_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let mut store = load_client_meta(None);
                     store.notes.insert(norm.clone(), clean_name.clone());
@@ -2693,6 +2837,134 @@ mod tests {
         assert!(body2.contains(r#""online":5"#), "{body2}");
         assert!(body2.contains(r#""offline":2"#), "{body2}");
         assert!(body2.contains(r#""total":7"#), "{body2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_bind_without_name_omits_placeholder_host_and_preserves_lease_hostname() {
+        let dir = temp_dir("static_bind_no_name");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1735000000 02:aa:bb:cc:dd:ee 192.168.100.55 MacBook-Air *\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+        let hw = Mutex::new(HwRateSlotManager::new());
+
+        // 1. Omitted name/hostname must default to "" (never "host")
+        let r_omit = handle_client_action(
+            "02:aa:bb:cc:dd:ee",
+            &make_req(r#"{"action":"static_bind","ip":"192.168.100.55"}"#),
+            &tx,
+            &hw,
+            &board,
+            "sb-omit",
+        );
+        assert_eq!(r_omit.status, 200, "{}", resp_body(&r_omit));
+        let b_omit = resp_body(&r_omit);
+        assert!(b_omit.contains(r#""hostname":"""#), "{b_omit}");
+        assert!(!b_omit.contains(r#""hostname":"host""#), "{b_omit}");
+
+        let static_tsv = fs::read_to_string(tx.join("static_leases.tsv")).unwrap();
+        assert!(static_tsv.contains("02:aa:bb:cc:dd:ee\t192.168.100.55"), "{static_tsv}");
+        assert!(!static_tsv.contains("host"), "placeholder host polluted static_leases.tsv: {static_tsv}");
+        assert!(!tx.join("client_names.tsv").exists(), "client_names.tsv must not be written when name is omitted");
+
+        let list = resp_body(&handle_clients_list(Some(&sys), &tx, &hw, &board));
+        assert!(list.contains(r#""static_bound":true"#), "{list}");
+        assert!(list.contains(r#""static_ip":"192.168.100.55""#), "{list}");
+        assert!(list.contains(r#""hostname":"MacBook-Air""#), "{list}");
+        assert!(list.contains(r#""dhcp_hostname":"MacBook-Air""#), "{list}");
+
+        // 2. Explicit empty / whitespace name must also store "" and never write "host"
+        for (req_id, payload) in [
+            ("sb-empty", r#"{"action":"static_bind","ip":"192.168.100.56","name":""}"#),
+            ("sb-space", r#"{"action":"static_bind","ip":"192.168.100.57","hostname":"   ","name":"  "}"#),
+        ] {
+            let resp = handle_client_action(
+                "02:aa:bb:cc:dd:ee",
+                &make_req(payload),
+                &tx,
+                &hw,
+                &board,
+                req_id,
+            );
+            assert_eq!(resp.status, 200, "{}", resp_body(&resp));
+            let body = resp_body(&resp);
+            assert!(body.contains(r#""hostname":"""#), "{body}");
+            let tsv = fs::read_to_string(tx.join("static_leases.tsv")).unwrap();
+            assert!(!tsv.contains("host"), "{tsv}");
+            assert!(!tx.join("client_names.tsv").exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_lease_content_for_mac_clears_host_and_stale_static_names_only() {
+        let raw = concat!(
+            "1735000000 02:aa:bb:cc:dd:ee 192.168.100.55 host 01:02:aa:bb:cc:dd:ee\n",
+            "1735000001 02:11:22:33:44:55 192.168.100.66 host *\n",
+            "1735000002 02:aa:bb:cc:dd:ee 192.168.100.56 My-Static-Box 01:02:aa:bb:cc:dd:ee\n",
+            "1735000003 02:aa:bb:cc:dd:ee 192.168.100.57 iPhone-16 *\n",
+            "1735000004 02:aa:bb:cc:dd:ee 192.168.100.58 * *\n",
+            "duid 00:01:00:01:2a:3b:4c:5d\n",
+        );
+        let stale = vec!["my-static-box".to_string()];
+        let scrubbed = scrub_lease_content_for_mac(raw, "02:aa:bb:cc:dd:ee", &stale)
+            .expect("dirty lines for target MAC must be scrubbed");
+        let expected = concat!(
+            "1735000000 02:aa:bb:cc:dd:ee 192.168.100.55 * 01:02:aa:bb:cc:dd:ee\n",
+            "1735000001 02:11:22:33:44:55 192.168.100.66 host *\n",
+            "1735000002 02:aa:bb:cc:dd:ee 192.168.100.56 * 01:02:aa:bb:cc:dd:ee\n",
+            "1735000003 02:aa:bb:cc:dd:ee 192.168.100.57 iPhone-16 *\n",
+            "1735000004 02:aa:bb:cc:dd:ee 192.168.100.58 * *\n",
+            "duid 00:01:00:01:2a:3b:4c:5d\n",
+        );
+        assert_eq!(scrubbed, expected);
+
+        // Second pass is a no-op
+        assert_eq!(
+            scrub_lease_content_for_mac(&scrubbed, "02:aa:bb:cc:dd:ee", &stale),
+            None
+        );
+
+        // Case-insensitive MAC & "HOST" without trailing newline
+        assert_eq!(
+            scrub_lease_content_for_mac(
+                "1735000000 02:AA:BB:CC:DD:EE 192.168.100.55 HOST *",
+                "02:aa:bb:cc:dd:ee",
+                &[],
+            ),
+            Some("1735000000 02:AA:BB:CC:DD:EE 192.168.100.55 * *".to_string())
+        );
+
+        // Real device hostname with no matching stale_names stays untouched
+        assert_eq!(
+            scrub_lease_content_for_mac(
+                "1735000000 02:aa:bb:cc:dd:ee 192.168.100.55 MacBook-Pro *\n",
+                "02:aa:bb:cc:dd:ee",
+                &[],
+            ),
+            None
+        );
+
+        // Atomic file helper updates dirty lease file, skips clean or missing files
+        let dir = temp_dir("scrub_lease_file");
+        let missing = dir.join("missing.leases");
+        assert!(!scrub_dhcp_lease_hostname(&missing, "02:aa:bb:cc:dd:ee", &[]).unwrap());
+
+        let leases = dir.join("dhcp.leases");
+        fs::write(&leases, raw).unwrap();
+        assert!(scrub_dhcp_lease_hostname(&leases, "02:aa:bb:cc:dd:ee", &stale).unwrap());
+        assert_eq!(fs::read_to_string(&leases).unwrap(), expected);
+        assert!(!scrub_dhcp_lease_hostname(&leases, "02:aa:bb:cc:dd:ee", &stale).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -75,6 +75,11 @@ typedef enum {
 	ZMESH_11R_AUTO = 2
 } zmesh_11r_mode_t;
 
+static inline bool zmesh_role_is_controller(zmesh_role_t role)
+{
+	return role != ZMESH_ROLE_AGENT;
+}
+
 struct zmeshd_roam_cfg {
 	bool             smart_connect;
 	bool             mlo_enable;
@@ -2626,7 +2631,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	(void)snprintf(host->passphrase_5gh, sizeof(host->passphrase_5gh), "%s", st->intent.passphrase_5gh);
 	host->akm_mask_5gh = st->intent.akm_mask_5gh;
 	fronthaul_rebuild(st);
-	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
+	host->is_controller = zmesh_role_is_controller(st->role);
 	/* No table, no ACD answers: with zte_acd off the queries are ignored */
 	host->fronthaul = st->fh_cfg.zte_acd ? &st->fh : NULL;
 #ifndef ZMESH_NO_WSC
@@ -3861,7 +3866,7 @@ static void zmeshd_run_roam_arbitrator_tick(struct zmeshd_state *st, uint64_t no
 {
 	size_t ccnt, pcnt, p;
 
-	if (!st || st->role != ZMESH_ROLE_CONTROLLER || !st->roam_cfg.roam_11v)
+	if (!st || !zmesh_role_is_controller(st->role) || !st->roam_cfg.roam_11v)
 		return;
 	ccnt = zmeshd_collect_roam_cand_pool(st);
 	pcnt = zmeshd_roam_arbitrate(&st->roam, st->roam.cand_pool, ccnt,
@@ -5468,7 +5473,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 					idx = record_node_if_macs(st, idx, &st->rx_tlvs);
 					note_node_bss(st, idx, &st->rx_tlvs);
 					parse_assoc_clients_tlv(st, idx, &st->rx_tlvs);
-					if (is_new && st->role == ZMESH_ROLE_CONTROLLER)
+					if (is_new && zmesh_role_is_controller(st->role))
 						send_topo_query_to(st, src_mac);
 					if (is_relayed &&
 					    !node_matches_mac_exact(st, (size_t)idx, NULL, src_mac))
@@ -5481,7 +5486,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 			*ev_out = st->rx_ev;
 	}
 
-	if (ethertype == ZMESH_ETH_P_1905 && st->role == ZMESH_ROLE_CONTROLLER) {
+	if (ethertype == ZMESH_ETH_P_1905 && zmesh_role_is_controller(st->role)) {
 		uint8_t *txbuf = st->tx_frag_buf;
 		size_t txlen = 0U;
 		struct zmesh_ext_caps_msg ext;
@@ -5940,7 +5945,7 @@ static void renew_tick(struct zmeshd_state *st, uint64_t now_ms)
 	char mac_s[18];
 	size_t i;
 
-	if (st->role != ZMESH_ROLE_CONTROLLER || !st->net.l2_active || !profile_is_set(st))
+	if (!zmesh_role_is_controller(st->role) || !st->net.l2_active || !profile_is_set(st))
 		return;
 	for (i = 0U; i < st->node_count; ++i) {
 		const struct zmesh_node_ir *nd = &st->nodes[i];
@@ -6176,6 +6181,61 @@ static void rpc_handle_nodes_adopt(struct zmeshd_state *st, const char *req,
 	(void)json_get_str(req, "password", pass, sizeof(pass));
 	(void)json_get_str(req, "al_mac", mac_s, sizeof(mac_s));
 	(void)json_get_int(req, "port", &port_iv);
+
+	/*
+	 * L2 IEEE 1905.1 nodes (ZTE FTTR / EasyMesh) onboard via WSC M1/M2 rather
+	 * than agentless HTTP/ubus L3 probes. Enroll the AL-MAC, open a 120s WSC
+	 * admission window, reset per-node Renew budget, and send AP-Autoconfig Renew
+	 * immediately so clicking "纳管" on a discovered FTTR/EasyMesh node works.
+	 */
+	if ((strcmp(proto, "zte_oem") == 0 || strcmp(proto, "easymesh") == 0 || !host_s[0]) &&
+	    mac_s[0]) {
+		uint8_t adopt_mac[6];
+		if (!zmesh_parse_mac(mac_s, adopt_mac) || zmesh_mac_is_zero(adopt_mac)) {
+			zmesh_wipe_secret(pass, sizeof(pass));
+			(void)snprintf(resp, resp_sz,
+				       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"invalid al_mac\"}}\n");
+			return;
+		}
+		zmesh_wipe_secret(pass, sizeof(pass));
+		if (!zmesh_role_is_controller(st->role) || !st->net.l2_active) {
+			(void)snprintf(resp, resp_sz,
+				       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32002,\"message\":\"controller L2 1905 transport not active\"}}\n");
+			return;
+		}
+		clear_node_unbound(st, adopt_mac);
+#ifndef ZMESH_NO_WSC
+		enrolled_add(st, adopt_mac);
+#endif
+		{
+			uint64_t now_ms = zmesh_mono_ms();
+			int idx = find_node_idx(st, adopt_mac);
+			char fmt_mac[18], eproto[64];
+			const char *eff_proto = proto[0] ? proto :
+				((idx >= 0 && st->nodes[idx].proto_id[0]) ?
+				 st->nodes[idx].proto_id : "easymesh");
+			if (st->pair_until_ms < now_ms + 120000ULL)
+				st->pair_until_ms = now_ms + 120000ULL;
+			if (idx >= 0) {
+				st->nodes[idx].need_re_pair = false;
+				(void)snprintf(st->nodes[idx].tx_status,
+					       sizeof(st->nodes[idx].tx_status), "enrolling");
+#ifndef ZMESH_NO_WSC
+				memset(&st->node_renew[idx], 0, sizeof(st->node_renew[idx]));
+#endif
+			}
+			send_periodic_discovery(st);
+			(void)send_autocfg_renew(st, adopt_mac, ZMESH_RENEW_BANDS);
+			send_topo_query_to(st, adopt_mac);
+			zmesh_format_mac(adopt_mac, fmt_mac);
+			zmesh_json_escape(eproto, sizeof(eproto), eff_proto);
+			(void)snprintf(resp, resp_sz,
+				       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"status\":\"enrolling\","
+				       "\"al_mac\":\"%s\",\"proto_id\":\"%s\"}}\n",
+				       fmt_mac, eproto);
+			return;
+		}
+	}
 
 	if (has_l3 && strcmp(proto, "zmesh_ext") != 0 && host_s[0]) {
 		uint8_t adopt_mac[6];
@@ -7261,7 +7321,7 @@ int main(int argc, char **argv)
 			zmeshd_ir_dispatch_tick(&st->ir, &host, st->nodes, st->node_count);
 			zmeshd_reconcile_ft_state(st, now);
 			zmeshd_reconcile_11k_neighbors(st, now, false);
-			if (st->net.l2_active && st->role == ZMESH_ROLE_CONTROLLER) {
+			if (st->net.l2_active && zmesh_role_is_controller(st->role)) {
 				for (ni = 0U; ni < st->node_count; ++ni) {
 					struct zmesh_node_ir *nd = &st->nodes[ni];
 					struct zmesh_node_tel_sched *sc = &st->roam.node_sched[ni];
@@ -7353,7 +7413,7 @@ int main(int argc, char **argv)
 			send_periodic_discovery(st);
 			st->last_beacon_ms = now;
 		}
-		if (st->net.l2_active && st->role == ZMESH_ROLE_CONTROLLER &&
+		if (st->net.l2_active && zmesh_role_is_controller(st->role) &&
 		    now - st->last_topo_query_ms >= ZMESH_TOPO_QUERY_INTERVAL_MS) {
 			size_t ni;
 			for (ni = 0U; ni < st->node_count; ++ni) {

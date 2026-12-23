@@ -308,6 +308,13 @@ fn notify_fttr_config_change_live() {
     );
 }
 
+pub(super) fn optional_plugin_prereq_service(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "avahi-daemon" => Some(("/etc/init.d/dbus", "/var/run/dbus/system_bus_socket")),
+        _ => None,
+    }
+}
+
 fn apply_optional_plugin_action_live(
     name: &str,
     action: &str,
@@ -361,6 +368,61 @@ fn apply_optional_plugin_action_live(
         }
 
         sync_optional_plugin_uci_live(name, turn_on);
+
+        if turn_on {
+            if let Some((prereq_init, prereq_sock)) = optional_plugin_prereq_service(name) {
+                if Path::new(prereq_init).exists() {
+                    if action == "on" {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            prereq_init,
+                            &["enable"],
+                            8000,
+                        );
+                    }
+                    if !Path::new(prereq_sock).exists() {
+                        let start_res = crate::live_hw::run_cmd_capture_timeout(
+                            prereq_init,
+                            &["start"],
+                            8000,
+                        );
+                        if start_res.is_ok() {
+                            for _ in 0..10 {
+                                if Path::new(prereq_sock).exists() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        }
+                        if !Path::new(prereq_sock).exists() {
+                            match start_res {
+                                Ok((code, out, err)) if code != 0 => {
+                                    let detail = merge_cmd_output(out, err);
+                                    let msg = if detail.trim().is_empty() {
+                                        format!(
+                                            "prerequisite {prereq_init} failed to start (exit={code}); {prereq_sock} not ready"
+                                        )
+                                    } else {
+                                        format!(
+                                            "prerequisite {prereq_init} failed to start (exit={code}): {}",
+                                            detail.trim()
+                                        )
+                                    };
+                                    return (code, "failed", msg);
+                                }
+                                Err(e) => {
+                                    return (
+                                        -1,
+                                        "failed",
+                                        format!("prerequisite {prereq_init} failed to start: {e}"),
+                                    );
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let cmd_timeout = if name == "swanctl" { 40_000 } else { 8000 };
         let res = if matches!(action, "on" | "off") {
@@ -592,7 +654,8 @@ pub fn handle_system_service_action(
                 Err(e) => (-1, "failed", e),
             }
         } else if matches!(action, "on" | "off")
-            || (is_managed_plugin && matches!(action, "start" | "stop" | "restart"))
+            || ((is_managed_plugin || optional_plugin_prereq_service(name).is_some())
+                && matches!(action, "start" | "stop" | "restart"))
         {
             apply_optional_plugin_action_live(name, action, &script_str)
         } else {

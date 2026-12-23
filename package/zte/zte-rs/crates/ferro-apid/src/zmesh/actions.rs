@@ -34,6 +34,38 @@ use super::topology::{
     load_mesh_rooms, normalize_and_partition_nodes, save_mesh_rooms, MESH_ROOMS_LOCK,
 };
 
+fn ensure_live_zmesh_creds_before_onboard() {
+    let z_uci = parse_uci_file(Path::new("/etc/config/zmesh"));
+    let zsec = z_uci
+        .iter()
+        .find(|s| s.name == "global")
+        .or_else(|| z_uci.first());
+    let uci_ssid = zsec.and_then(|s| s.opt("ssid")).unwrap_or("").trim();
+    let uci_psk = zsec
+        .and_then(|s| s.opt("passphrase").or_else(|| s.opt("key")))
+        .unwrap_or("");
+    let runtime_json = std::fs::read_to_string("/var/run/zmesh/zmeshd.json").unwrap_or_default();
+    let rt_ssid = extract_json_string(&runtime_json, "ssid").unwrap_or_default();
+    let rt_psk = extract_json_string(&runtime_json, "passphrase").unwrap_or_default();
+
+    let uci_stale = is_placeholder_mesh_ssid(uci_ssid) || uci_psk.len() < 8;
+    let runtime_stale = is_placeholder_mesh_ssid(&rt_ssid)
+        || rt_psk.len() < 8
+        || (!uci_ssid.is_empty() && rt_ssid != uci_ssid);
+
+    if uci_stale {
+        let _ = sync_from_primary_router_to_zmesh_live();
+    } else if runtime_stale && Path::new("/etc/init.d/zmeshd").exists() {
+        if let Ok(_guard) = SkipLocalSyncGuard::acquire() {
+            let _ = crate::live_hw::run_cmd_capture_timeout(
+                "/etc/init.d/zmeshd",
+                &["reload"],
+                5000,
+            );
+        }
+    }
+}
+
 fn dispatch_zmesh_rpc_action(
     sysroot: Option<&Path>,
     action: &str,
@@ -68,6 +100,7 @@ fn dispatch_zmesh_rpc_action(
         "open_pair_window" | "scan" => {
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
+                ensure_live_zmesh_creds_before_onboard();
             }
             let pair_act = match extract_json_string(body, "pair_action").as_deref() {
                 Some("stop") => "stop",
@@ -396,6 +429,7 @@ fn dispatch_zmesh_rpc_action(
         "adopt_all_discovered" | "adopt_all" => {
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
+                ensure_live_zmesh_creds_before_onboard();
             }
             let raw_nodes = fetch_zmesh_nodes_json(sysroot)
                 .ok_or_else(|| "无法读取待纳管节点列表 (zmesh.nodes.list)".to_string())?;
@@ -449,7 +483,10 @@ fn dispatch_zmesh_rpc_action(
                 item.kv_str("proto", eff_proto);
                 match zmesh_rpc_call(sysroot, "zmesh.nodes.adopt", Some(&pw.into_string()), 8000) {
                     Ok(rpc_res) => {
-                        let ok = extract_json_bool(&rpc_res, "ok").unwrap_or(true);
+                        let status_str = extract_json_string(&rpc_res, "status").unwrap_or_default();
+                        let ok = extract_json_bool(&rpc_res, "ok")
+                            .or_else(|| extract_json_bool(&rpc_res, "adopted"))
+                            .unwrap_or_else(|| !status_str.eq_ignore_ascii_case("wip"));
                         if ok {
                             adopted += 1;
                             item.kv_bool("ok", true);
@@ -457,6 +494,7 @@ fn dispatch_zmesh_rpc_action(
                         } else {
                             failed += 1;
                             let err_msg = extract_json_string(&rpc_res, "error")
+                                .or_else(|| extract_json_string(&rpc_res, "message"))
                                 .unwrap_or_else(|| "node adopt rejected".to_string());
                             item.kv_bool("ok", false);
                             item.kv_str("error", &err_msg);
@@ -522,6 +560,7 @@ fn dispatch_zmesh_rpc_action(
             }
             if live_host {
                 ensure_zmeshd_socket_ready_live(body)?;
+                ensure_live_zmesh_creds_before_onboard();
             }
             let mut pw = JsonWriter::with_capacity(256);
             pw.begin_obj();

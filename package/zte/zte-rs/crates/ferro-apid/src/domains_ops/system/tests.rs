@@ -16,6 +16,7 @@ use super::ota::{
     ota_flash_impl, ota_upload_clear_impl, ota_upload_impl, OTA_UPLOAD_FINAL_NAME,
     OTA_UPLOAD_MAX_TOTAL_BYTES, OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME,
 };
+use super::services::optional_plugin_prereq_service;
 use super::super::shared::{make_post, resp_body, tmp_dir};
 use super::{
     handle_system_backup_status, handle_system_cron_get, handle_system_cron_post,
@@ -1078,4 +1079,24 @@ fn tx_ledger_reports_native_uci_fingerprint_and_live_net_tx_state() {
 
     abort_net_tx(Some(&sysroot), &tx.tx_id);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn optional_plugin_prereq_service_maps_avahi_to_dbus_socket() {
+    assert_eq!(
+        optional_plugin_prereq_service("avahi-daemon"),
+        Some(("/etc/init.d/dbus", "/var/run/dbus/system_bus_socket"))
+    );
+    for other in [
+        "dbus",
+        "dnsmasq",
+        "ddnsto",
+        "ttyd",
+        "ksmbd",
+        "miniupnpd",
+        "swanctl",
+        "",
+    ] {
+        assert_eq!(optional_plugin_prereq_service(other), None, "{other}");
+    }
 }

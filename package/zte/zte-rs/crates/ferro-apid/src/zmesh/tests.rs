@@ -1713,3 +1713,188 @@ fn parse_mesh_remote_clients_infers_band_handles_wired_and_prefers_managed() {
     assert!(part.managed_json[0].contains(r#""parent_mac":"d8:b2:aa:00:00:01""#));
     assert!(part.managed_json[0].contains(r#""backhaul_port":"lan1""#));
 }
+
+#[test]
+fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
+    let dir = tmp_dir("enrich_ip_fttr_ports");
+    let sys = dir.join("sys");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::create_dir_all(sys.join("proc/net")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/lan2")).unwrap();
+
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n\toption arch_mode 'zmesh_hybrid'\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n",
+    )
+    .unwrap();
+    fs::write(sys.join("sys/class/net/lan1/carrier"), "1\n").unwrap();
+    fs::write(sys.join("sys/class/net/lan1/speed"), "2500\n").unwrap();
+    fs::write(sys.join("sys/class/net/lan2/carrier"), "0\n").unwrap();
+    fs::write(sys.join("sys/class/net/lan2/speed"), "-1\n").unwrap();
+
+    // Exact live fixture from 192.168.10.1: FTTR sub-ONT ZXEN G2760 + non-FTTR peer + radio BSSID fallback
+    fs::write(
+        sys.join("tmp/zmesh_status.json"),
+        r#"{"version":"1.1.0","role":"controller","al_mac":"aa:bb:cc:dd:ee:01","nodes_total":3,"nodes_online":3}"#,
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":3,"nodes":[
+            {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[]},
+            {"node_id":"eth-peer","al_mac":"aa:bb:cc:dd:ee:99","gpon_sn":"","model":"ZXEN G2760","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","ip":"","role":"agent","ssh_managed":true,"online":true,"ports":[],"radios":[{"bssid":"aa:bb:cc:dd:ee:9a","band":"5g","channel":36}]},
+            {"node_id":"bad-zero","al_mac":"11:22:33:44:55:00","model":"AP-Zero","proto_id":"easymesh","backhaul_type":"ethernet","backhaul_port":"lan3","ip":"0.0.0.0","role":"agent","wsc_m2_sent":true,"online":true,"ports":[]}
+        ]}"#,
+    )
+    .unwrap();
+
+    // 1. Enrich empty IP from /tmp/dhcp.leases + /proc/net/arp (ignoring 00:00:00:00:00:00 and 0.0.0.0)
+    fs::write(
+        sys.join("tmp/dhcp.leases"),
+        "1798072756 90:B9:42:A6:D8:8E 192.168.10.211 FTTRSub_G2760 01:90:b9:42:a6:d8:8e\n\
+         1798072756 00:00:00:00:00:00 192.168.10.250 BadZeroMac *\n\
+         1798072756 11:22:33:44:55:00 0.0.0.0 BadZeroIp *\n\
+         1798072756 aa:bb:cc:dd:ee:9a 192.168.10.188 PeerBssid *\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("proc/net/arp"),
+        "IP address       HW type     Flags       HW address            Mask     Device\n\
+         192.168.10.211   0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n\
+         192.168.10.251   0x1         0x0         00:00:00:00:00:00     *        br-lan\n\
+         0.0.0.0          0x1         0x2         11:22:33:44:55:00     *        br-lan\n",
+    )
+    .unwrap();
+
+    // 2. FTTR ONU UNI status (0/2 up): SN "3930423942A6D88E" decodes to "90b942a6d88e"
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"onus":[{"onu_id":0,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[
+            {"port":1,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0},
+            {"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}
+        ]}]}"#,
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100p_17n6();
+    let resp1 = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp1.status, 200);
+    let body1 = String::from_utf8_lossy(&resp1.body);
+
+    // Root local IP and local Ethernet ports are exposed cleanly
+    assert!(body1.contains(r#""local_ip":"192.168.10.1""#), "{body1}");
+    assert!(body1.contains(r#""controller_ip":"192.168.10.1""#), "{body1}");
+    assert!(body1.contains(r#""local_port_count":2"#), "{body1}");
+    assert!(body1.contains(r#""local_ports_up":1"#), "{body1}");
+    assert!(
+        body1.contains(r#""local_ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":2500},{"name":"LAN2","port":2,"up":false,"speed_mbps":0}]"#),
+        "{body1}"
+    );
+
+    let nodes_body1 = find_json_array_body(&body1, "nodes").expect("nodes array");
+    let nodes1 = crate::domains_net::split_json_array_objects(nodes_body1);
+    assert_eq!(nodes1.len(), 3, "{nodes_body1}");
+
+    let fttr1 = nodes1
+        .iter()
+        .find(|n| n.contains(r#""node_id":"fttr-g2760""#))
+        .expect("fttr node");
+    assert!(fttr1.contains(r#""ip":"192.168.10.211""#), "{fttr1}");
+    assert!(fttr1.contains(r#""port_count":2"#), "{fttr1}");
+    assert!(fttr1.contains(r#""ports_up":0"#), "{fttr1}");
+    assert!(
+        fttr1.contains(r#""ports":[{"name":"LAN1","port":1,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}]"#),
+        "{fttr1}"
+    );
+
+    // Non-FTTR peer gets IP via radio BSSID fallback, and MUST NOT be mis-assigned FTTR ports
+    let peer1 = nodes1
+        .iter()
+        .find(|n| n.contains(r#""node_id":"eth-peer""#))
+        .expect("non-fttr peer");
+    assert!(peer1.contains(r#""ip":"192.168.10.188""#), "{peer1}");
+    assert!(peer1.contains(r#""port_count":0"#), "{peer1}");
+    assert!(peer1.contains(r#""ports_up":0"#), "{peer1}");
+    assert!(peer1.contains(r#""ports":[]"#), "{peer1}");
+
+    // Zero IP / zero MAC entries are ignored
+    let zero1 = nodes1
+        .iter()
+        .find(|n| n.contains(r#""node_id":"bad-zero""#))
+        .expect("bad-zero node");
+    assert!(zero1.contains(r#""ip":"""#), "{zero1}");
+    assert!(zero1.contains(r#""port_count":0"#), "{zero1}");
+
+    // 3. Test 1/2 UNI up at 1000M AND reachable ARP overriding DHCP lease IP
+    fs::write(
+        sys.join("proc/net/arp"),
+        "IP address       HW type     Flags       HW address            Mask     Device\n\
+         192.168.10.212   0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zte-fttr-status.json"),
+        r#"{"onus":[{"onu_id":0,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[
+            {"port":1,"link":true,"speed_mbps":1000,"max_speed_mbps":1000,"vlan_id":10},
+            {"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}
+        ]}]}"#,
+    )
+    .unwrap();
+
+    let resp2 = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp2.status, 200);
+    let body2 = String::from_utf8_lossy(&resp2.body);
+    let nodes_body2 = find_json_array_body(&body2, "nodes").expect("nodes array");
+    let nodes2 = crate::domains_net::split_json_array_objects(nodes_body2);
+    let fttr2 = nodes2
+        .iter()
+        .find(|n| n.contains(r#""node_id":"fttr-g2760""#))
+        .expect("fttr node");
+    assert!(fttr2.contains(r#""ip":"192.168.10.212""#), "{fttr2}");
+    assert!(fttr2.contains(r#""port_count":2"#), "{fttr2}");
+    assert!(fttr2.contains(r#""ports_up":1"#), "{fttr2}");
+    assert!(
+        fttr2.contains(r#""ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000,"max_speed_mbps":1000,"vlan_id":10},{"name":"LAN2","port":2,"up":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}]"#),
+        "{fttr2}"
+    );
+
+    // 4. Test DHCP-only IP enrichment (no ARP entry) + lone non-FTTR node still never gets FTTR ports
+    let _ = fs::remove_file(sys.join("proc/net/arp"));
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":2,"nodes":[
+            {"node_id":"fttr-dhcp-only","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[]},
+            {"node_id":"non-fttr-only","al_mac":"cc:dd:ee:ff:00:11","model":"ZXEN G2760","proto_id":"easymesh","backhaul_type":"ethernet","backhaul_port":"lan1","ip":"","role":"agent","wsc_m2_sent":true,"online":true,"ports":[]}
+        ]}"#,
+    )
+    .unwrap();
+    let resp3 = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp3.status, 200);
+    let body3 = String::from_utf8_lossy(&resp3.body);
+    let nodes_body3 = find_json_array_body(&body3, "nodes").expect("nodes array");
+    let nodes3 = crate::domains_net::split_json_array_objects(nodes_body3);
+    let fttr3 = nodes3
+        .iter()
+        .find(|n| n.contains(r#""node_id":"fttr-dhcp-only""#))
+        .expect("fttr dhcp-only node");
+    assert!(fttr3.contains(r#""ip":"192.168.10.211""#), "{fttr3}");
+    assert!(fttr3.contains(r#""port_count":2"#), "{fttr3}");
+    assert!(fttr3.contains(r#""ports_up":1"#), "{fttr3}");
+
+    let non_fttr3 = nodes3
+        .iter()
+        .find(|n| n.contains(r#""node_id":"non-fttr-only""#))
+        .expect("non-fttr node");
+    assert!(non_fttr3.contains(r#""port_count":0"#), "{non_fttr3}");
+    assert!(non_fttr3.contains(r#""ports_up":0"#), "{non_fttr3}");
+    assert!(non_fttr3.contains(r#""ports":[]"#), "{non_fttr3}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
