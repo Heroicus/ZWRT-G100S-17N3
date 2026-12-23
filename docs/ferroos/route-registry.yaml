@@ -254,13 +254,13 @@ domains:
         stage: alpha
         collapsible_group: core
       - route: system/ledger
-        title: "事务账本与配置漂移"
-        api_prefixes: ["/api/v2/tx/status", "/api/v2/tx/diff", "/api/v2/tx/preview", "/api/v2/tx/commit", "/api/v2/tx/confirm", "/api/v2/tx/rollback", "/api/v2/tx/recover", "/api/v2/tx/drift", "/api/v2/tx/drift-resolve", "/api/v2/tx/ledger"]
+        title: "网络事务确认与回滚状态"
+        api_prefixes: ["/api/v2/tx/status", "/api/v2/tx/confirm", "/api/v2/tx/rollback", "/api/v2/tx/ledger"]
         stage: alpha
         collapsible_group: core
       - route: system/artifacts
-        title: "三制品、旧配置导入报告与跨板型迁移"
-        api_prefixes: ["/api/v2/artifacts/ferrofile", "/api/v2/artifacts/ferroprofile", "/api/v2/artifacts/recovery", "/api/v2/artifacts/migrate-plan", "/api/v2/tx/import-report", "/api/v2/system/backup"]
+        title: "原生配置备份与恢复"
+        api_prefixes: ["/api/v2/system/backup", "/api/v2/system/backup/archive", "/api/v2/system/backup/restore"]
         stage: alpha
         collapsible_group: core
       - route: system/ota

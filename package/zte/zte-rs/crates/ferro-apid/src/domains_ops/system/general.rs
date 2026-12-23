@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! System general settings, CPUFreq scaling (1200 MHz ceiling), scheduled reboot cron,
-//! process/log/package inspection, artifact export, Tx ledger, and power actions.
+//! process/log/package inspection, native UCI backup status, Tx ledger, and power actions.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
-use zwrt_txcfg::{tx_status, write_file_atomic, HeadManifest, ZwrtConfig};
 
 use super::super::shared::{
     extract_json_bool_flex, extract_json_string_list, extract_json_u64_flex,
@@ -17,15 +16,18 @@ use super::super::shared::{
     read_sys_str, run_uci_cmd, spawn_detached_shell_cmd, uci_add_list, uci_add_section,
     uci_commit_and_reload, uci_delete_quiet, uci_set,
 };
+use crate::crypto::{bytes_to_hex, sha256};
 use crate::domains_net::{
     build_read_receipt, build_write_receipt, load_tsv_map, parse_uci_file, save_tsv_map,
     write_board_header,
 };
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::sys::write_file_atomic;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
+use crate::wan_mode::{net_tx_status, NET_TX_TIMEOUT_SECS};
 
 /// Strict RFC 1123 hostname validation (forbids `_`, leading/trailing `-`, empty labels).
 fn is_valid_rfc1123_hostname(s: &str) -> bool {
@@ -1176,78 +1178,269 @@ pub fn handle_system_packages(sysroot: Option<&Path>, board: &BoardCapabilities)
     HttpResponse::json(200, w.into_string())
 }
 
-pub fn handle_artifacts_export(
-    shareable: bool,
-    tx_config_path: &Path,
+const UCI_SENSITIVE_KEYS: &[&str] = &[
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "psk",
+    "sae_password",
+    "loid_password",
+    "cluster_key",
+    "privkey",
+    "private_key",
+    "preshared_key",
+    "token",
+    "auth_pass",
+    "passphrase",
+];
+
+fn is_sensitive_uci_key(key: &str) -> bool {
+    let k = key.trim_matches(|c| c == '\'' || c == '"');
+    UCI_SENSITIVE_KEYS
+        .iter()
+        .any(|&s| k.eq_ignore_ascii_case(s))
+}
+
+fn redact_uci_line(line: &str) -> String {
+    let clean = line.trim_end_matches('\r');
+    let indent_len = clean
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let indent = &clean[..indent_len];
+    let rest = &clean[indent_len..];
+    let (directive, after_dir) = if let Some(r) = rest
+        .strip_prefix("option ")
+        .or_else(|| rest.strip_prefix("option\t"))
+    {
+        ("option", r)
+    } else if let Some(r) = rest
+        .strip_prefix("list ")
+        .or_else(|| rest.strip_prefix("list\t"))
+    {
+        ("list", r)
+    } else {
+        return clean.to_string();
+    };
+    let after_ws = after_dir.trim_start_matches([' ', '\t']);
+    let key_end = after_ws
+        .find(|c: char| c == ' ' || c == '\t')
+        .unwrap_or(after_ws.len());
+    let key = &after_ws[..key_end];
+    if key.is_empty() || !is_sensitive_uci_key(key) {
+        return clean.to_string();
+    }
+    if after_ws[key_end..].trim().is_empty() {
+        return clean.to_string();
+    }
+    format!("{indent}{directive} {key} '***REDACTED***'")
+}
+
+fn redact_uci_content(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        out.push_str(&redact_uci_line(line));
+        out.push('\n');
+    }
+    out
+}
+
+fn should_skip_uci_entry(name: &str, path: &Path) -> bool {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with(".bak")
+        || name.ends_with(".tmp")
+        || name.ends_with('~')
+    {
+        return true;
+    }
+    path.is_dir()
+}
+
+struct NativeUciSnapshot {
+    packages: Vec<(String, u64)>,
+    failed_packages: Vec<String>,
+    uci_snapshot: String,
+    uci_sha256: String,
+}
+
+fn read_native_uci_snapshot(sysroot: Option<&Path>) -> NativeUciSnapshot {
+    let cfg_dir = resolve_in_sysroot(sysroot, "/etc/config");
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut failed_packages = Vec::new();
+    if cfg_dir.exists() {
+        match fs::read_dir(&cfg_dir) {
+            Ok(rd) => {
+                for ent_res in rd {
+                    let ent = match ent_res {
+                        Ok(e) => e,
+                        Err(_) => {
+                            if !failed_packages.iter().any(|p| p == "/etc/config") {
+                                failed_packages.push("/etc/config".to_string());
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok(name) = ent.file_name().into_string() else {
+                        continue;
+                    };
+                    let path = ent.path();
+                    if should_skip_uci_entry(&name, &path) {
+                        continue;
+                    }
+                    entries.push((name, path));
+                }
+            }
+            Err(_) => {
+                failed_packages.push("/etc/config".to_string());
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut packages = Vec::with_capacity(entries.len());
+    let mut uci_snapshot = String::new();
+    for (name, path) in entries {
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let size_bytes = raw.len() as u64;
+                let redacted = redact_uci_content(&raw);
+                if !uci_snapshot.is_empty() {
+                    uci_snapshot.push('\n');
+                }
+                uci_snapshot.push_str("# === /etc/config/");
+                uci_snapshot.push_str(&name);
+                uci_snapshot.push_str(" ===\n");
+                uci_snapshot.push_str(&redacted);
+                packages.push((name, size_bytes));
+            }
+            Err(_) => {
+                failed_packages.push(name);
+            }
+        }
+    }
+    let uci_sha256 = bytes_to_hex(&sha256(uci_snapshot.as_bytes()));
+    NativeUciSnapshot {
+        packages,
+        failed_packages,
+        uci_snapshot,
+        uci_sha256,
+    }
+}
+
+pub fn handle_system_backup_status(
+    sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    let cfg = ZwrtConfig::load_file(tx_config_path).unwrap_or_default();
-    let toml = if shareable {
-        cfg.to_shareable_profile_toml()
+    let snap = read_native_uci_snapshot(sysroot);
+    let has_source = !snap.packages.is_empty();
+    let summary = if !snap.failed_packages.is_empty() {
+        format!(
+            "partial native /etc/config UCI snapshot ({} readable, {} unreadable: {})",
+            snap.packages.len(),
+            snap.failed_packages.len(),
+            snap.failed_packages.join(", ")
+        )
+    } else if has_source {
+        format!(
+            "native /etc/config UCI snapshot ({} packages, secrets redacted in memory)",
+            snap.packages.len()
+        )
     } else {
-        cfg.to_toml_redacted()
+        "no readable OpenWrt /etc/config UCI packages found".to_string()
     };
-    let receipt = build_read_receipt(
-        board,
-        true,
-        HwProgrammed::NotApplicable,
-        if shareable {
-            "shareable FerroProfile TOML exported (secrets & device identity stripped)"
-        } else {
-            "redacted Ferrofile TOML exported (zero plaintext secrets)"
-        },
-    );
-    let mut w = JsonWriter::with_capacity(toml.len() + 512);
+    let mut receipt = build_read_receipt(board, has_source, HwProgrammed::NotApplicable, summary);
+    if !snap.failed_packages.is_empty() {
+        receipt.health = HealthStatus::Degraded;
+    }
+
+    let mut w = JsonWriter::with_capacity(snap.uci_snapshot.len() + 768);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str("artifact_type", if shareable { "ferroprofile" } else { "ferrofile" });
+    w.kv_str("config_source", "native_uci");
+    w.kv_str("backup_format", "openwrt_tar_gz");
     w.kv_bool("secrets_redacted", true);
-    w.kv_str("toml", &toml);
+    w.kv_u64("package_count", snap.packages.len() as u64);
+    w.key_arr("packages");
+    for (name, size_bytes) in &snap.packages {
+        w.begin_obj();
+        w.kv_str("name", name);
+        w.kv_u64("size_bytes", *size_bytes);
+        w.end_obj();
+    }
+    w.end_arr();
+    w.key_arr("failed_packages");
+    for name in &snap.failed_packages {
+        w.val_str(name);
+    }
+    w.end_arr();
+    w.kv_str("uci_sha256", &snap.uci_sha256);
+    w.kv_str("uci_snapshot", &snap.uci_snapshot);
+    w.kv_str("archive_endpoint", "/api/system/backup/archive");
+    w.kv_str("restore_endpoint", "/api/system/backup/restore");
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
-pub fn handle_tx_ledger(
-    tx_state_dir: &Path,
-    tx_config_path: &Path,
-    board: &BoardCapabilities,
-) -> HttpResponse {
-    let head = HeadManifest::load(tx_state_dir).ok().flatten();
-    let st = tx_status(tx_state_dir).ok();
-    let receipt = build_read_receipt(
-        board,
-        head.is_some() || st.is_some(),
-        HwProgrammed::NotApplicable,
-        "confirmed generation ledger & HEAD manifest",
-    );
+pub fn handle_tx_ledger(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    let snap = read_native_uci_snapshot(sysroot);
+    let pending = net_tx_status(sysroot);
+    let current_phase = pending
+        .as_ref()
+        .map(|p| p.phase.as_str())
+        .unwrap_or("idle");
+    let has_source = !snap.packages.is_empty() || pending.is_some();
+    let summary = if !snap.failed_packages.is_empty() {
+        format!(
+            "partial native /etc/config UCI baseline ({} unreadable: {})",
+            snap.failed_packages.len(),
+            snap.failed_packages.join(", ")
+        )
+    } else if let Some(ref pt) = pending {
+        format!(
+            "native /etc/config UCI baseline with active ferro-net-tx '{}' ({}s remaining)",
+            pt.tx_id, pt.remaining_sec
+        )
+    } else if !snap.packages.is_empty() {
+        format!(
+            "native /etc/config UCI baseline ({} packages, no active network rollback tx)",
+            snap.packages.len()
+        )
+    } else {
+        "no readable /etc/config UCI baseline or active network rollback tx".to_string()
+    };
+    let mut receipt = build_read_receipt(board, has_source, HwProgrammed::NotApplicable, summary);
+    if !snap.failed_packages.is_empty() {
+        receipt.health = HealthStatus::Degraded;
+    }
+
     let mut w = JsonWriter::with_capacity(1024);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_str("config_path", &tx_config_path.to_string_lossy());
-    if let Some(h) = &head {
-        w.kv_u64("head_generation", h.generation);
-        w.kv_str("head_tx_id", &h.tx_id);
-        w.kv_str("head_config_sha256", &h.active_fingerprint.sha256);
-    } else {
-        w.kv_u64("head_generation", 0);
-        w.kv_null("head_tx_id");
-        w.kv_null("head_config_sha256");
-    }
-    w.kv_str(
-        "current_phase",
-        st.as_ref().map(|s| s.phase.as_str()).unwrap_or("idle"),
-    );
-    w.key_arr("entries");
-    if let Some(h) = &head {
-        w.begin_obj();
-        w.kv_u64("generation", h.generation);
-        w.kv_str("tx_id", &h.tx_id);
-        w.kv_str("config_sha256", &h.active_fingerprint.sha256);
-        w.kv_str("status", "confirmed");
+    w.kv_str("config_source", "native_uci");
+    w.kv_u64("package_count", snap.packages.len() as u64);
+    w.kv_str("live_config_sha256", &snap.uci_sha256);
+    w.kv_str("current_phase", current_phase);
+    if let Some(ref pt) = pending {
+        w.key_obj("pending_tx");
+        w.kv_str("tx_id", &pt.tx_id);
+        w.kv_str("phase", &pt.phase);
+        w.kv_u64("deadline_sec", pt.deadline_sec);
+        w.kv_u64("remaining_sec", pt.remaining_sec);
+        w.kv_u64("rollback_timeout_s", NET_TX_TIMEOUT_SECS);
+        if let Some(ref detail) = pt.detail {
+            w.kv_str("detail", detail);
+        } else {
+            w.kv_null("detail");
+        }
         w.end_obj();
+    } else {
+        w.kv_null("pending_tx");
     }
+    w.key_arr("entries");
     w.end_arr();
     w.key("receipt");
     receipt.write_json(&mut w);

@@ -37,6 +37,11 @@ extern "C" {
 #define ZMESH_CMDU_AP_CAP_QUERY         0x8001U
 #define ZMESH_CMDU_AP_CAP_REPORT        0x8002U
 #define ZMESH_CMDU_MAP_POLICY_CFG_REQ   0x8003U
+#define ZMESH_CMDU_CHAN_PREF_QUERY      0x8004U
+#define ZMESH_CMDU_CHAN_PREF_REPORT     0x8005U
+#define ZMESH_CMDU_CHAN_SEL_REQ         0x8006U
+#define ZMESH_CMDU_CHAN_SEL_RESP        0x8007U
+#define ZMESH_CMDU_OPER_CHAN_REPORT     0x8008U
 #define ZMESH_CMDU_AP_METRICS_QUERY     0x800BU
 #define ZMESH_CMDU_AP_METRICS_RESP      0x800CU
 #define ZMESH_CMDU_ASSOC_STA_METRICS_Q  0x800DU
@@ -62,7 +67,12 @@ extern "C" {
 #define ZMESH_TLV_AP_OPER_BSS           0x83U
 #define ZMESH_TLV_ASSOC_CLIENTS         0x84U
 #define ZMESH_TLV_AP_RADIO_BASIC_CAPS   0x85U
+#define ZMESH_TLV_AP_HT_CAPS            0x86U
+#define ZMESH_TLV_AP_VHT_CAPS           0x87U
+#define ZMESH_TLV_AP_HE_CAPS            0x88U
 #define ZMESH_TLV_METRIC_RPT_POLICY     0x8AU
+#define ZMESH_TLV_CHANNEL_PREF          0x8BU
+#define ZMESH_TLV_OPER_CHAN_REPORT      0x8FU
 #define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
 #define ZMESH_TLV_AP_METRIC_QUERY       0x93U
 #define ZMESH_TLV_AP_METRICS            0x94U
@@ -70,6 +80,7 @@ extern "C" {
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
 #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
+#define ZMESH_TLV_AP_WIFI6_CAPS         0xAAU
 #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
 #define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
 
@@ -409,9 +420,25 @@ zmesh_err_t zmesh_ext_verify_cmdu(const uint8_t *cmdu_buf, size_t cmdu_len,
 				  const uint8_t *psk, size_t psk_len,
 				  uint32_t last_seen_seq, uint32_t *new_seq_out);
 
-/* IEEE 1905.1 Topology Query builder & standard Topology Response TLV extractor */
+/* IEEE 1905.1 / Multi-AP query builders, ACK, and radio TLV extractors */
 zmesh_err_t zmesh_1905_build_topo_query(uint8_t *buf, size_t cap, size_t *out_len,
 					uint16_t mid);
+zmesh_err_t zmesh_1905_build_ap_cap_query(uint8_t *buf, size_t cap, size_t *out_len,
+					  uint16_t mid);
+zmesh_err_t zmesh_1905_build_chan_pref_query(uint8_t *buf, size_t cap, size_t *out_len,
+					     uint16_t mid);
+zmesh_err_t zmesh_1905_build_ack(uint8_t *buf, size_t cap, size_t *out_len,
+				 uint16_t mid);
+bool        zmesh_1905_infer_band_from_ruid(const uint8_t ruid[6], uint8_t *band_out);
+uint16_t    zmesh_1905_opclass_to_bw_mhz(uint8_t op_class);
+bool        zmesh_1905_opclass_to_band(uint8_t op_class, uint8_t *band_out);
+size_t      zmesh_1905_apply_ap_metrics_mapped(const struct zmesh_tlv_index *tlvs,
+					       struct zmesh_node_ir *node,
+					       const uint8_t bss_mac[ZMESH_MAX_VAPS][6],
+					       const uint8_t bss_rad[ZMESH_MAX_VAPS],
+					       uint8_t bss_cnt);
+size_t      zmesh_1905_apply_ap_metrics(const struct zmesh_tlv_index *tlvs,
+					struct zmesh_node_ir *node);
 void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
 				  struct zmesh_node_ir *node);
 

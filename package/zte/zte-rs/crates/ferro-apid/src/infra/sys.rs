@@ -86,7 +86,24 @@ pub(crate) fn write_atomic_mode(path: &Path, content: &[u8], mode: u32) -> Resul
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed replacing {} atomically: {e}", path.display())
-    })
+    })?;
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(df) = fs::File::open(dir) {
+            if let Err(e) = df.sync_all() {
+                let raw = e.raw_os_error().unwrap_or(0);
+                // Ignore EINVAL (22), EBADF (9), EROFS (30) on filesystems without dir fsync.
+                if !matches!(raw, 9 | 22 | 30) {
+                    return Err(format!("failed fsyncing parent directory {}: {e}", dir.display()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Atomically write UTF-8 `content` to `path` with mode `0o600`.
@@ -97,6 +114,11 @@ pub(crate) fn write_atomic_0600(path: &Path, content: &str) -> Result<(), String
 /// Atomically write UTF-8 `content` to `path` with mode `0o644`.
 pub(crate) fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
     write_atomic_mode(path, content.as_bytes(), 0o644)
+}
+
+/// Atomically write UTF-8 `content` to `path` with mode `0o644`.
+pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_0644(path, content)
 }
 
 /// True ONLY when running on a real OpenWrt router (`tx_state_dir` is not under `/tmp/` or a
@@ -384,6 +406,10 @@ mod tests {
         let public = dir.join("public.conf");
         write_atomic_0644(&public, "ok=1\n").unwrap();
         assert_eq!(fs::read_to_string(&public).unwrap(), "ok=1\n");
+
+        let atomic = dir.join("atomic.conf");
+        write_file_atomic(&atomic, "v=2\n").unwrap();
+        assert_eq!(fs::read_to_string(&atomic).unwrap(), "v=2\n");
 
         #[cfg(unix)]
         {

@@ -232,7 +232,13 @@ struct zmeshd_state {
 	uint8_t                    node_client_cnt[ZMESH_MAX_NODES];
 	/* BSSs of the node's last AP Operational BSS TLV; count 0 = not known */
 	uint8_t                    node_bss[ZMESH_MAX_NODES][ZMESH_MAX_VAPS][6];
+	uint8_t                    node_bss_radio[ZMESH_MAX_NODES][ZMESH_MAX_VAPS];
 	uint8_t                    node_bss_cnt[ZMESH_MAX_NODES];
+	uint8_t                    node_if_macs[ZMESH_MAX_NODES][8][6];
+	uint8_t                    node_if_mac_cnt[ZMESH_MAX_NODES];
+	uint64_t                   node_cap_query_ms[ZMESH_MAX_NODES];
+	uint8_t                    node_cap_retries[ZMESH_MAX_NODES];
+	bool                       node_backhaul_inferred[ZMESH_MAX_NODES];
 	size_t                     node_count;
 	struct zmesh_intent_ir     intent;
 
@@ -954,19 +960,76 @@ static void send_topo_query_to(struct zmeshd_state *st, const uint8_t dst_mac[6]
 	}
 }
 
-static bool is_generic_model_name(const char *m)
+static void send_radio_queries_to(struct zmeshd_state *st, const uint8_t dst_mac[6])
+{
+	uint8_t buf[128];
+	size_t len = 0U;
+
+	if (!st || !st->net.l2_active || !dst_mac)
+		return;
+	if (zmesh_1905_build_ap_cap_query(buf, sizeof(buf), &len, ++st->mid_seq) == ZMESH_OK)
+		(void)zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905, buf, len);
+	len = 0U;
+	if (zmesh_1905_build_chan_pref_query(buf, sizeof(buf), &len, ++st->mid_seq) == ZMESH_OK)
+		(void)zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905, buf, len);
+}
+
+static bool is_generic_vendor_name(const char *v)
+{
+	if (!v || !v[0])
+		return true;
+	return strcmp(v, "WFA EasyMesh") == 0 ||
+	       strcmp(v, "WFA") == 0 ||
+	       strcmp(v, "Generic") == 0 ||
+	       strcmp(v, "Unknown") == 0 ||
+	       strcmp(v, "EasyMesh") == 0 ||
+	       strcmp(v, "ZMesh") == 0 ||
+	       strcmp(v, "ZMesh-Agent") == 0 ||
+	       strcmp(v, "OpenWrt") == 0;
+}
+
+static int model_specificity_tier(const char *m)
 {
 	size_t len;
 
 	if (!m || !m[0])
-		return true;
+		return 0;
 	if (strncmp(m, "EasyMesh-", 9U) == 0 ||
-	    strncmp(m, "agent:", 6U) == 0 ||
-	    strcmp(m, "ZMesh-Ext-v1") == 0)
-		return true;
+	    strcmp(m, "ZML2-Peer") == 0 ||
+	    strcmp(m, "ZMesh-Ext-v1") == 0 ||
+	    strncmp(m, "agent:", 6U) == 0)
+		return 1;
 	len = strlen(m);
-	if (len >= 6U && strcmp(m + len - 6U, "-Agent") == 0)
+	if (strncmp(m, "ZTE-OEM-", 8U) == 0 ||
+	    (len >= 6U && strcmp(m + len - 6U, "-Agent") == 0))
+		return 2;
+	return 3;
+}
+
+static bool is_local_host_mac(const struct zmeshd_state *st, const uint8_t mac[6])
+{
+	size_t i;
+	uint8_t r;
+
+	if (!st || !mac || zmesh_mac_is_zero(mac))
+		return false;
+	if (!zmesh_mac_is_zero(st->net.local_mac) &&
+	    memcmp(mac, st->net.local_mac, 6U) == 0)
 		return true;
+	for (i = 0U; i < st->net.slave_count && i < ZMESHD_NET_MAX_SLAVES; ++i) {
+		if (!zmesh_mac_is_zero(st->net.slave_macs[i]) &&
+		    memcmp(mac, st->net.slave_macs[i], 6U) == 0)
+			return true;
+	}
+	for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS; ++r) {
+		const struct zmesh_radio_ir *rd = &st->local_hapd.radios[r];
+		if (!rd->present)
+			continue;
+		if (!zmesh_mac_is_zero(rd->bssid) && memcmp(mac, rd->bssid, 6U) == 0)
+			return true;
+		if (!zmesh_mac_is_zero(rd->mld_addr) && memcmp(mac, rd->mld_addr, 6U) == 0)
+			return true;
+	}
 	return false;
 }
 
@@ -982,6 +1045,413 @@ static int find_node_idx(const struct zmeshd_state *st, const uint8_t al_mac[6])
 	}
 	return -1;
 }
+
+static int find_node_idx_by_any_mac(const struct zmeshd_state *st, const uint8_t mac[6])
+{
+	int exact;
+	size_t i;
+	uint8_t k;
+
+	if (!st || !mac || zmesh_mac_is_zero(mac))
+		return -1;
+	exact = find_node_idx(st, mac);
+	if (exact >= 0)
+		return exact;
+	for (i = 0U; i < st->node_count; ++i) {
+		for (k = 0U; k < st->node_if_mac_cnt[i] && k < 8U; ++k) {
+			if (memcmp(st->node_if_macs[i][k], mac, 6U) == 0)
+				return (int)i;
+		}
+		for (k = 0U; k < st->node_bss_cnt[i] && k < ZMESH_MAX_VAPS; ++k) {
+			if (memcmp(st->node_bss[i][k], mac, 6U) == 0)
+				return (int)i;
+		}
+		for (k = 0U; k < st->nodes[i].radio_count && k < ZMESH_MAX_RADIOS; ++k) {
+			if (!zmesh_mac_is_zero(st->nodes[i].radios[k].bssid) &&
+			    memcmp(st->nodes[i].radios[k].bssid, mac, 6U) == 0)
+				return (int)i;
+		}
+	}
+	return -1;
+}
+
+static void remove_node_at(struct zmeshd_state *st, size_t i)
+{
+	if (!st || i >= st->node_count)
+		return;
+	if (i + 1U < st->node_count) {
+		size_t rem = st->node_count - i - 1U;
+		memmove(&st->nodes[i], &st->nodes[i + 1U], rem * sizeof(st->nodes[0]));
+		memmove(&st->node_clients[i], &st->node_clients[i + 1U],
+			rem * sizeof(st->node_clients[0]));
+		memmove(&st->node_client_cnt[i], &st->node_client_cnt[i + 1U],
+			rem * sizeof(st->node_client_cnt[0]));
+		memmove(&st->node_bss[i], &st->node_bss[i + 1U],
+			rem * sizeof(st->node_bss[0]));
+		memmove(&st->node_bss_radio[i], &st->node_bss_radio[i + 1U],
+			rem * sizeof(st->node_bss_radio[0]));
+		memmove(&st->node_bss_cnt[i], &st->node_bss_cnt[i + 1U],
+			rem * sizeof(st->node_bss_cnt[0]));
+		memmove(&st->node_if_macs[i], &st->node_if_macs[i + 1U],
+			rem * sizeof(st->node_if_macs[0]));
+		memmove(&st->node_if_mac_cnt[i], &st->node_if_mac_cnt[i + 1U],
+			rem * sizeof(st->node_if_mac_cnt[0]));
+		memmove(&st->node_cap_query_ms[i], &st->node_cap_query_ms[i + 1U],
+			rem * sizeof(st->node_cap_query_ms[0]));
+		memmove(&st->node_cap_retries[i], &st->node_cap_retries[i + 1U],
+			rem * sizeof(st->node_cap_retries[0]));
+		memmove(&st->node_backhaul_inferred[i], &st->node_backhaul_inferred[i + 1U],
+			rem * sizeof(st->node_backhaul_inferred[0]));
+		memmove(&st->node_ft_pushed[i], &st->node_ft_pushed[i + 1U],
+			rem * sizeof(st->node_ft_pushed[0]));
+		memmove(&st->node_ft_mdid[i], &st->node_ft_mdid[i + 1U],
+			rem * sizeof(st->node_ft_mdid[0]));
+		memmove(&st->node_renew[i], &st->node_renew[i + 1U],
+			rem * sizeof(st->node_renew[0]));
+		memmove(&st->node_wsc_m2_sent[i], &st->node_wsc_m2_sent[i + 1U],
+			rem * sizeof(st->node_wsc_m2_sent[0]));
+		memmove(&st->roam.node_sched[i], &st->roam.node_sched[i + 1U],
+			rem * sizeof(st->roam.node_sched[0]));
+	}
+	st->node_count--;
+	memset(&st->roam.node_sched[st->node_count], 0, sizeof(st->roam.node_sched[0]));
+	st->node_ft_pushed[st->node_count] = -1;
+	st->node_ft_mdid[st->node_count] = 0U;
+	st->node_backhaul_inferred[st->node_count] = false;
+}
+
+ZMESH_NOINLINE
+static bool zmesh_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
+				     char *port_out, size_t port_sz)
+{
+	const char *sys_root = getenv("ZMESH_SYSFS_ROOT");
+	char path[256], buf[32];
+	unsigned long max_age_cs = 30000UL;
+	uint16_t found_port = 0U;
+	bool found = false;
+	FILE *fp;
+	DIR *dir;
+	struct dirent *de;
+
+	if (!bridge || !bridge[0] || !mac || !port_out || port_sz < 2U)
+		return false;
+	if (!sys_root)
+		sys_root = "";
+	port_out[0] = '\0';
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/bridge/ageing_time",
+		       sys_root, bridge);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fgets(buf, sizeof(buf), fp)) {
+			unsigned long v = strtoul(buf, NULL, 10);
+			if (v > 0UL)
+				max_age_cs = v;
+		}
+		fclose(fp);
+	}
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brforward",
+		       sys_root, bridge);
+	fp = fopen(path, "rb");
+	if (!fp)
+		return false;
+	for (;;) {
+		uint8_t rec[16];
+		uint32_t age_cs = 0U;
+		if (fread(rec, 1U, sizeof(rec), fp) != sizeof(rec))
+			break;
+		if (memcmp(rec, mac, 6U) != 0)
+			continue;
+		if (rec[7] != 0U) /* is_local */
+			continue;
+		memcpy(&age_cs, rec + 8, sizeof(age_cs));
+		if ((unsigned long)age_cs >= max_age_cs)
+			continue;
+		found_port = (uint16_t)rec[6] | (uint16_t)((uint16_t)rec[12] << 8);
+		found = (found_port > 0U);
+		if (found)
+			break;
+	}
+	fclose(fp);
+	if (!found)
+		return false;
+
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brif",
+		       sys_root, bridge);
+	dir = opendir(path);
+	if (!dir)
+		return false;
+	while ((de = readdir(dir)) != NULL) {
+		char ppath[320];
+		FILE *pfp;
+		unsigned long pno;
+
+		if (de->d_name[0] == '.')
+			continue;
+		(void)snprintf(ppath, sizeof(ppath), "%.240s/%.48s/port_no", path, de->d_name);
+		pfp = fopen(ppath, "r");
+		if (!pfp)
+			continue;
+		if (fgets(buf, sizeof(buf), pfp)) {
+			pno = strtoul(buf, NULL, 0);
+			if (pno == (unsigned long)found_port) {
+				size_t nl = strnlen(de->d_name, port_sz - 1U);
+
+				memcpy(port_out, de->d_name, nl);
+				port_out[nl] = '\0';
+				fclose(pfp);
+				closedir(dir);
+				return true;
+			}
+		}
+		fclose(pfp);
+	}
+	closedir(dir);
+	return false;
+}
+
+static bool port_is_wireless_if(const char *port)
+{
+	const char *sys_root = getenv("ZMESH_SYSFS_ROOT");
+	char path[256];
+
+	if (!port || !port[0])
+		return false;
+	if (!sys_root)
+		sys_root = "";
+	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/wireless",
+		       sys_root, port);
+	if (access(path, F_OK) == 0)
+		return true;
+	return strncmp(port, "phy", 3U) == 0 ||
+	       strncmp(port, "zte-mld", 7U) == 0 ||
+	       strncmp(port, "mld", 3U) == 0 ||
+	       strncmp(port, "wlan", 4U) == 0 ||
+	       strncmp(port, "wl", 2U) == 0 ||
+	       strncmp(port, "ath", 3U) == 0 ||
+	       strncmp(port, "ra", 2U) == 0 ||
+	       strncmp(port, "ap", 2U) == 0;
+}
+
+static bool port_is_wired_if(const char *port)
+{
+	if (!port || !port[0])
+		return false;
+	return strncmp(port, "eth", 3U) == 0 ||
+	       strncmp(port, "lan", 3U) == 0 ||
+	       strncmp(port, "fttr", 4U) == 0 ||
+	       strncmp(port, "pon", 3U) == 0 ||
+	       strncmp(port, "wan", 3U) == 0 ||
+	       strncmp(port, "sfp", 3U) == 0;
+}
+
+static bool mac_is_laa_sibling(const uint8_t a[6], const uint8_t b[6])
+{
+	int diff;
+
+	if (!a || !b || zmesh_mac_is_zero(a) || zmesh_mac_is_zero(b))
+		return false;
+	if (memcmp(a, b, 6U) == 0)
+		return false;
+	if ((a[0] & 0xF0U) != (b[0] & 0xF0U))
+		return false;
+	if (((a[0] ^ b[0]) & 0x02U) == 0U)
+		return false;
+	if (memcmp(a + 1, b + 1, 5U) == 0)
+		return true;
+	if (memcmp(a + 1, b + 1, 4U) != 0)
+		return false;
+	diff = (int)a[5] - (int)b[5];
+	if (diff < 0)
+		diff = -diff;
+	return diff <= 16;
+}
+
+static bool node_matches_mac_exact(const struct zmeshd_state *st, size_t idx,
+				   const uint8_t rx_src_mac[6], const uint8_t cand[6])
+{
+	uint8_t k;
+
+	if (!st || idx >= st->node_count || !cand || zmesh_mac_is_zero(cand))
+		return false;
+	if (memcmp(st->nodes[idx].al_mac, cand, 6U) == 0)
+		return true;
+	if (rx_src_mac && !zmesh_mac_is_zero(rx_src_mac) &&
+	    memcmp(rx_src_mac, cand, 6U) == 0)
+		return true;
+	for (k = 0U; k < st->node_if_mac_cnt[idx] && k < 8U; ++k) {
+		if (memcmp(st->node_if_macs[idx][k], cand, 6U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void reconcile_node_backhaul(struct zmeshd_state *st, int idx,
+				    const uint8_t rx_src_mac[6])
+{
+	struct zmesh_node_ir *nd;
+	const struct zmesh_client_ir *matched_cli = NULL;
+	const uint8_t *parent_al = NULL;
+	uint8_t parent_hops = 0U;
+	size_t match_count = 0U;
+	size_t p;
+	uint8_t c;
+
+	if (!st || idx < 0 || (size_t)idx >= st->node_count)
+		return;
+	nd = &st->nodes[idx];
+
+	/* Tier 2A: exact match in local AP or peer node wireless client tables */
+	for (c = 0U; c < st->local_hapd.client_count; ++c) {
+		const struct zmesh_client_ir *cl = &st->local_hapd.clients[c];
+		if (strcmp(cl->conn_type, "wired") == 0)
+			continue;
+		if (node_matches_mac_exact(st, (size_t)idx, rx_src_mac, cl->mac)) {
+			matched_cli = cl;
+			parent_al = st->net.local_mac;
+			parent_hops = 0U;
+			match_count = 1U;
+			break;
+		}
+	}
+	if (!matched_cli) {
+		for (p = 0U; p < st->node_count; ++p) {
+			if ((int)p == idx || !st->nodes[p].online)
+				continue;
+			for (c = 0U; c < st->node_client_cnt[p]; ++c) {
+				const struct zmesh_client_ir *cl = &st->node_clients[p][c].info;
+				if (strcmp(cl->conn_type, "wired") == 0)
+					continue;
+				if (node_matches_mac_exact(st, (size_t)idx, rx_src_mac, cl->mac)) {
+					matched_cli = cl;
+					parent_al = st->nodes[p].al_mac;
+					parent_hops = st->nodes[p].hops ? st->nodes[p].hops : 1U;
+					match_count = 1U;
+					break;
+				}
+			}
+			if (matched_cli)
+				break;
+		}
+	}
+
+	/* Tier 2B: unique LAA / multi-BSSID sibling MAC match (e.g. c0:51:5c <-> c6:51:5c) */
+	if (!matched_cli) {
+		for (c = 0U; c < st->local_hapd.client_count; ++c) {
+			const struct zmesh_client_ir *cl = &st->local_hapd.clients[c];
+			if (strcmp(cl->conn_type, "wired") == 0)
+				continue;
+			if (mac_is_laa_sibling(nd->al_mac, cl->mac) ||
+			    (rx_src_mac && mac_is_laa_sibling(rx_src_mac, cl->mac))) {
+				matched_cli = cl;
+				parent_al = st->net.local_mac;
+				parent_hops = 0U;
+				match_count++;
+			}
+		}
+		for (p = 0U; p < st->node_count; ++p) {
+			if ((int)p == idx || !st->nodes[p].online)
+				continue;
+			for (c = 0U; c < st->node_client_cnt[p]; ++c) {
+				const struct zmesh_client_ir *cl = &st->node_clients[p][c].info;
+				if (strcmp(cl->conn_type, "wired") == 0)
+					continue;
+				if (mac_is_laa_sibling(nd->al_mac, cl->mac) ||
+				    (rx_src_mac && mac_is_laa_sibling(rx_src_mac, cl->mac))) {
+					matched_cli = cl;
+					parent_al = st->nodes[p].al_mac;
+					parent_hops = st->nodes[p].hops ? st->nodes[p].hops : 1U;
+					match_count++;
+				}
+			}
+		}
+		if (match_count != 1U)
+			matched_cli = NULL;
+	}
+
+	if (matched_cli) {
+		if (nd->backhaul != ZMESH_LINK_WIFI_4ADDR)
+			st->node_backhaul_inferred[idx] = true;
+		nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
+		nd->backhaul_port[0] = '\0';
+		if (parent_al && !zmesh_mac_is_zero(parent_al))
+			memcpy(nd->parent_mac, parent_al, 6U);
+		nd->hops = (uint8_t)(parent_hops + 1U);
+		if (matched_cli->signal_dbm < 0)
+			nd->link_rssi_dbm = matched_cli->signal_dbm;
+		if (matched_cli->tx_mbps > 0U)
+			nd->link_tx_mbps = matched_cli->tx_mbps;
+		if (matched_cli->rx_mbps > 0U)
+			nd->link_rx_mbps = matched_cli->rx_mbps;
+		return;
+	}
+
+	/* If backhaul was only inferred (not wire-protocol locked), allow re-probing when STA link disappears */
+	if (st->node_backhaul_inferred[idx])
+		nd->backhaul = ZMESH_LINK_UNKNOWN;
+
+	/* Tier 3: bridge FDB port medium probe when backhaul is still unknown */
+	if (nd->backhaul == ZMESH_LINK_UNKNOWN) {
+		char port[32];
+		bool got_port = false;
+
+		if (rx_src_mac && !zmesh_mac_is_zero(rx_src_mac))
+			got_port = zmesh_bridge_port_of_mac(st->net.bridge, rx_src_mac,
+							    port, sizeof(port));
+		if (!got_port)
+			got_port = zmesh_bridge_port_of_mac(st->net.bridge, nd->al_mac,
+							    port, sizeof(port));
+		if (got_port) {
+			if (port_is_wireless_if(port)) {
+				nd->backhaul = ZMESH_LINK_WIFI_4ADDR;
+				st->node_backhaul_inferred[idx] = true;
+				memset(nd->parent_mac, 0, sizeof(nd->parent_mac));
+				nd->link_rssi_dbm = 0;
+				nd->link_tx_mbps = 0U;
+				nd->link_rx_mbps = 0U;
+				nd->hops = 1U;
+				(void)snprintf(nd->backhaul_port, sizeof(nd->backhaul_port),
+					       "%.15s", port);
+			} else if (port_is_wired_if(port)) {
+				nd->backhaul = ZMESH_LINK_WIRED;
+				st->node_backhaul_inferred[idx] = true;
+				memset(nd->parent_mac, 0, sizeof(nd->parent_mac));
+				nd->link_rssi_dbm = 0;
+				nd->link_tx_mbps = 0U;
+				nd->link_rx_mbps = 0U;
+				nd->hops = 1U;
+				(void)snprintf(nd->backhaul_port, sizeof(nd->backhaul_port),
+					       "%.15s", port);
+			}
+		}
+	}
+
+	if (nd->backhaul == ZMESH_LINK_UNKNOWN && st->node_backhaul_inferred[idx]) {
+		memset(nd->parent_mac, 0, sizeof(nd->parent_mac));
+		nd->backhaul_port[0] = '\0';
+		nd->link_rssi_dbm = 0;
+		nd->link_tx_mbps = 0U;
+		nd->link_rx_mbps = 0U;
+		nd->hops = 0U;
+		st->node_backhaul_inferred[idx] = false;
+	}
+}
+
+static bool cmdu_has_node_identity(const struct zmesh_tlv_index *tlvs, const char *proto_id)
+{
+	if (proto_id && proto_id[0] && strcmp(proto_id, "easymesh") != 0)
+		return true;
+	if (!tlvs)
+		return false;
+	return zmesh_tlv_find(tlvs, ZMESH_TLV_AL_MAC) != NULL ||
+	       zmesh_tlv_find(tlvs, ZMESH_TLV_DEVICE_INFO) != NULL ||
+	       zmesh_tlv_find(tlvs, 0x09U) != NULL ||
+	       zmesh_tlv_find(tlvs, 0x0AU) != NULL ||
+	       zmesh_tlv_find(tlvs, ZMESH_TLV_WSC) != NULL;
+}
+
+static void refresh_node_client_bands(struct zmeshd_state *st, int idx);
 
 static int find_node_idx_by_host(const struct zmeshd_state *st, const char *host_str)
 {
@@ -1203,8 +1673,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	if (is_new_out)
 		*is_new_out = false;
 	if (!st || !in || zmesh_mac_is_zero(in->al_mac) ||
-	    (!zmesh_mac_is_zero(st->net.local_mac) &&
-	     memcmp(in->al_mac, st->net.local_mac, 6U) == 0))
+	    is_local_host_mac(st, in->al_mac))
 		return -1;
 	if (host_is_node_unbound(st, in->al_mac)) {
 		if (zmesh_mono_ms() < st->pair_until_ms)
@@ -1215,14 +1684,18 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	idx = find_node_idx(st, in->al_mac);
 	if (idx >= 0) {
 		struct zmesh_node_ir *dst = &st->nodes[idx];
+		bool band_changed = false;
 		/* Remote peers in st->nodes[] must never masquerade as local controller */
 		zmesh_role_t eff_role = (st->role != ZMESH_ROLE_AGENT) ?
 					ZMESH_ROLE_AGENT : in->role;
 		if (in->name[0])
 			(void)snprintf(dst->name, sizeof(dst->name), "%s", in->name);
-		if (in->vendor[0])
+		if (in->vendor[0] &&
+		    (!dst->vendor[0] || !is_generic_vendor_name(in->vendor) ||
+		     is_generic_vendor_name(dst->vendor)))
 			(void)snprintf(dst->vendor, sizeof(dst->vendor), "%s", in->vendor);
-		if (in->model[0] && (!dst->model[0] || !is_generic_model_name(in->model)))
+		if (in->model[0] &&
+		    model_specificity_tier(in->model) >= model_specificity_tier(dst->model))
 			(void)snprintf(dst->model, sizeof(dst->model), "%s", in->model);
 		if (in->serial_number[0])
 			(void)snprintf(dst->serial_number, sizeof(dst->serial_number), "%s",
@@ -1254,7 +1727,10 @@ static int upsert_node_idx(struct zmeshd_state *st,
 		if (in->tx_status[0])
 			(void)snprintf(dst->tx_status, sizeof(dst->tx_status), "%s", in->tx_status);
 		dst->role = eff_role;
-		dst->backhaul = in->backhaul;
+		if (in->backhaul != ZMESH_LINK_UNKNOWN) {
+			dst->backhaul = in->backhaul;
+			st->node_backhaul_inferred[idx] = false;
+		}
 		if (in->hops > 0U)
 			dst->hops = in->hops;
 		if (in->link_rssi_dbm < 0)
@@ -1278,26 +1754,63 @@ static int upsert_node_idx(struct zmeshd_state *st,
 				struct zmesh_radio_ir *dr = NULL;
 				uint8_t k;
 				for (k = 0U; k < dst->radio_count && k < ZMESH_MAX_RADIOS; ++k) {
-					if ((!zmesh_mac_is_zero(sr->ruid) &&
-					     memcmp(dst->radios[k].ruid, sr->ruid, 6U) == 0) ||
-					    (zmesh_mac_is_zero(sr->ruid) && dst->radios[k].band == sr->band)) {
+					bool ruid_match = !zmesh_mac_is_zero(sr->ruid) &&
+						(memcmp(dst->radios[k].ruid, sr->ruid, 6U) == 0 ||
+						 memcmp(dst->radios[k].bssid, sr->ruid, 6U) == 0);
+					bool bssid_match = !zmesh_mac_is_zero(sr->bssid) &&
+						(memcmp(dst->radios[k].bssid, sr->bssid, 6U) == 0 ||
+						 memcmp(dst->radios[k].ruid, sr->bssid, 6U) == 0);
+					bool zero_ruid_match = zmesh_mac_is_zero(sr->ruid) &&
+						zmesh_mac_is_zero(sr->bssid) &&
+						dst->radios[k].band == sr->band;
+					if (ruid_match || bssid_match || zero_ruid_match) {
 						dr = &dst->radios[k];
 						break;
 					}
 				}
 				if (!dr && dst->radio_count < ZMESH_MAX_RADIOS) {
+					uint8_t rb = 0U;
 					dr = &dst->radios[dst->radio_count++];
 					*dr = *sr;
-					if (dr->band == 0U && dr->channel > 14U)
+					if (zmesh_1905_infer_band_from_ruid(dr->ruid, &rb))
+						dr->band = rb;
+					else if (dr->band == 0U && dr->channel > 14U)
 						dr->band = 1U;
+					if (dr->band == 0U && dr->bw_mhz > 40U) {
+						dr->bw_mhz = 0U;
+						dr->htmode[0] = '\0';
+					}
+					band_changed = true;
 					continue;
 				}
 				if (dr) {
+					uint8_t old_band = dr->band;
+					uint8_t srb = 0U, drb = 0U;
+					bool sr_has_ruid_band = zmesh_1905_infer_band_from_ruid(sr->ruid, &srb);
+					bool dr_has_ruid_band = zmesh_1905_infer_band_from_ruid(dr->ruid, &drb);
+
 					dr->present = true;
-					if (sr->band != 0U || dr->channel <= 14U)
-						dr->band = sr->band;
-					if (!zmesh_mac_is_zero(sr->ruid))
-						memcpy(dr->ruid, sr->ruid, 6U);
+					if (sr->channel > 0U) {
+						dr->band = (sr->band == 2U) ? 2U :
+							   ((sr->channel <= 14U) ? 0U : 1U);
+					} else if (sr_has_ruid_band) {
+						dr->band = srb;
+					} else if (sr->band == 2U) {
+						dr->band = 2U;
+					} else if (sr->band == 1U &&
+						   !(dr_has_ruid_band && drb == 0U) &&
+						   (dr->channel == 0U || dr->channel > 14U)) {
+						dr->band = 1U;
+					}
+					if (!zmesh_mac_is_zero(sr->ruid)) {
+						if (zmesh_mac_is_zero(dr->ruid)) {
+							memcpy(dr->ruid, sr->ruid, 6U);
+							dr->ruid_inferred = sr->ruid_inferred;
+						} else if (!sr->ruid_inferred) {
+							memcpy(dr->ruid, sr->ruid, 6U);
+							dr->ruid_inferred = false;
+						}
+					}
 					if (!zmesh_mac_is_zero(sr->bssid)) {
 						memcpy(dr->bssid, sr->bssid, 6U);
 						if (sr->bssid_verified)
@@ -1307,10 +1820,18 @@ static int upsert_node_idx(struct zmeshd_state *st,
 						dr->channel = sr->channel;
 					if (dr->band == 0U && dr->channel > 14U)
 						dr->band = 1U;
-					if (sr->bw_mhz > 0U)
+					if (dr->band == 0U && dr->bw_mhz > 40U) {
+						dr->bw_mhz = 0U;
+						dr->htmode[0] = '\0';
+					}
+					if (sr->bw_mhz > 0U && !(dr->band == 0U && sr->bw_mhz > 40U))
 						dr->bw_mhz = sr->bw_mhz;
-					if (sr->htmode[0])
+					if (sr->htmode[0] && !(dr->band == 0U && sr->bw_mhz > 40U))
 						(void)snprintf(dr->htmode, sizeof(dr->htmode), "%s", sr->htmode);
+					if (sr->max_nss > dr->max_nss)
+						dr->max_nss = sr->max_nss;
+					if (sr->sta_count > 0U)
+						dr->sta_count = sr->sta_count;
 					if (sr->txpower != 0)
 						dr->txpower = sr->txpower;
 					if (sr->power_level[0])
@@ -1321,8 +1842,12 @@ static int upsert_node_idx(struct zmeshd_state *st,
 						(void)snprintf(dr->ssid, sizeof(dr->ssid), "%s", sr->ssid);
 					if (sr->chan_util_pct > 0U)
 						dr->chan_util_pct = sr->chan_util_pct;
+					if (dr->band != old_band)
+						band_changed = true;
 				}
 			}
+			if (band_changed)
+				refresh_node_client_bands(st, idx);
 		}
 		if (in->port_count > 0U) {
 			uint8_t p;
@@ -1342,6 +1867,14 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
 	st->node_bss_cnt[st->node_count] = 0U;
+	memset(st->node_bss_radio[st->node_count], 0xFF, sizeof(st->node_bss_radio[0]));
+	st->node_if_mac_cnt[st->node_count] = 0U;
+	st->node_cap_query_ms[st->node_count] = 0ULL;
+	st->node_cap_retries[st->node_count] = 0U;
+	st->node_backhaul_inferred[st->node_count] = false;
+	st->node_ft_pushed[st->node_count] = -1;
+	st->node_ft_mdid[st->node_count] = 0U;
+	memset(&st->roam.node_sched[st->node_count], 0, sizeof(st->roam.node_sched[0]));
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
 	st->node_wsc_m2_sent[st->node_count] = false;
 	if (is_new_out)
@@ -1593,7 +2126,9 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 		else
 			return NULL;
 	}
-	idx = find_node_idx(st, al_mac);
+	if (is_local_host_mac(st, al_mac))
+		return NULL;
+	idx = find_node_idx_by_any_mac(st, al_mac);
 	if (idx >= 0) {
 		nd = &st->nodes[idx];
 		if (can_override_node_proto(st, nd, proto_id))
@@ -1611,12 +2146,21 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	if (proto_id && proto_id[0])
 		(void)snprintf(nd->proto_id, sizeof(nd->proto_id), "%s", proto_id);
 	nd->role = ZMESH_ROLE_AGENT;
+	nd->backhaul = ZMESH_LINK_UNKNOWN;
 	nd->light_state = -1;
 	nd->online = true;
 	nd->rx_packets = 1U;
 	nd->last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
 	st->node_bss_cnt[st->node_count] = 0U;
+	memset(st->node_bss_radio[st->node_count], 0xFF, sizeof(st->node_bss_radio[0]));
+	st->node_if_mac_cnt[st->node_count] = 0U;
+	st->node_cap_query_ms[st->node_count] = 0ULL;
+	st->node_cap_retries[st->node_count] = 0U;
+	st->node_backhaul_inferred[st->node_count] = false;
+	st->node_ft_pushed[st->node_count] = -1;
+	st->node_ft_mdid[st->node_count] = 0U;
+	memset(&st->roam.node_sched[st->node_count], 0, sizeof(st->roam.node_sched[0]));
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
 	st->node_wsc_m2_sent[st->node_count] = false;
 	st->node_count++;
@@ -2100,15 +2644,8 @@ static bool dp_should_ignore_mac(const uint8_t mac[6], void *ctx)
 
 	if (!st || !mac)
 		return false;
-	if (!zmesh_mac_is_zero(st->net.local_mac) &&
-	    memcmp(mac, st->net.local_mac, 6U) == 0)
+	if (is_local_host_mac(st, mac))
 		return true;
-	for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS; ++r) {
-		if (st->local_hapd.radios[r].present &&
-		    !zmesh_mac_is_zero(st->local_hapd.radios[r].bssid) &&
-		    memcmp(mac, st->local_hapd.radios[r].bssid, 6U) == 0)
-			return true;
-	}
 	for (i = 0U; i < st->node_count; ++i) {
 		if (memcmp(mac, st->nodes[i].al_mac, 6U) == 0)
 			return true;
@@ -3090,7 +3627,7 @@ static size_t zmeshd_collect_roam_cand_pool(struct zmeshd_state *st)
 		(void)snprintf(cb->proto_id, sizeof(cb->proto_id), "local_hapd");
 		cb->band = rad->band;
 		cb->channel = rad->channel;
-		cb->bw_mhz = rad->bw_mhz ? rad->bw_mhz : 80U;
+		cb->bw_mhz = rad->bw_mhz ? rad->bw_mhz : ((rad->band == 0U) ? 20U : 80U);
 		cb->op_class = zmesh_calc_global_opclass(rad->band, rad->channel, cb->bw_mhz);
 		cb->chan_util_pct = rad->chan_util_pct;
 		cb->backhaul = ZMESH_LINK_WIRED;
@@ -3128,7 +3665,7 @@ static size_t zmeshd_collect_roam_cand_pool(struct zmeshd_state *st)
 			(void)snprintf(cb->proto_id, sizeof(cb->proto_id), "%.19s", nd->proto_id);
 			cb->band = rad->band;
 			cb->channel = rad->channel;
-			cb->bw_mhz = rad->bw_mhz ? rad->bw_mhz : 80U;
+			cb->bw_mhz = rad->bw_mhz ? rad->bw_mhz : ((rad->band == 0U) ? 20U : 80U);
 			cb->op_class = zmesh_calc_global_opclass(rad->band, rad->channel, cb->bw_mhz);
 			cb->chan_util_pct = rad->chan_util_pct;
 			cb->backhaul = nd->backhaul;
@@ -3465,6 +4002,43 @@ static int cmdu_reassemble(struct zmeshd_state *st, const uint8_t src_mac[6],
 	return 1;
 }
 
+static int resolve_radio_idx_for_bssid(const struct zmeshd_state *st, int idx,
+				       const uint8_t bssid[6])
+{
+	const struct zmesh_node_ir *nd;
+	uint8_t r, i;
+
+	if (!st || idx < 0 || (size_t)idx >= st->node_count ||
+	    !bssid || zmesh_mac_is_zero(bssid))
+		return -1;
+	nd = &st->nodes[idx];
+	for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+		const struct zmesh_radio_ir *rd = &nd->radios[r];
+		if ((!zmesh_mac_is_zero(rd->bssid) && memcmp(rd->bssid, bssid, 6U) == 0) ||
+		    (!zmesh_mac_is_zero(rd->ruid) && memcmp(rd->ruid, bssid, 6U) == 0))
+			return (int)r;
+	}
+	for (i = 0U; i < st->node_bss_cnt[idx] && i < ZMESH_MAX_VAPS; ++i) {
+		if (memcmp(st->node_bss[idx][i], bssid, 6U) == 0) {
+			uint8_t ri = st->node_bss_radio[idx][i];
+			if (ri < nd->radio_count && ri < ZMESH_MAX_RADIOS)
+				return (int)ri;
+			break;
+		}
+	}
+	return -1;
+}
+
+static const char *resolve_band_for_bssid_idx(const struct zmeshd_state *st, int idx,
+					      const uint8_t bssid[6])
+{
+	int ri = resolve_radio_idx_for_bssid(st, idx, bssid);
+
+	if (ri >= 0)
+		return band_name(st->nodes[idx].radios[ri].band);
+	return "";
+}
+
 static const char *resolve_band_for_bssid(const struct zmesh_node_ir *nd,
 					  const uint8_t bssid[6])
 {
@@ -3481,47 +4055,84 @@ static const char *resolve_band_for_bssid(const struct zmesh_node_ir *nd,
 	return "";
 }
 
+static void refresh_node_client_bands(struct zmeshd_state *st, int idx)
+{
+	uint8_t c;
+
+	if (!st || idx < 0 || (size_t)idx >= st->node_count)
+		return;
+	for (c = 0U; c < st->node_client_cnt[idx]; ++c) {
+		struct zmesh_remote_sta *sta = &st->node_clients[idx][c];
+		const char *bname;
+		if ((sta->source_mask & (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) != 0U)
+			continue;
+		bname = resolve_band_for_bssid_idx(st, idx, sta->info.bssid);
+		if (bname[0])
+			(void)snprintf(sta->info.band, sizeof(sta->info.band), "%s", bname);
+	}
+}
+
 ZMESH_NOINLINE
 static void parse_assoc_clients_tlv(struct zmeshd_state *st, int idx,
 				    const struct zmesh_tlv_index *tlvs)
 {
-	const struct zmesh_tlv_span *t;
-	const struct zmesh_node_ir *nd;
-	size_t pos;
-	uint8_t nbss, bi;
+	struct zmesh_node_ir *nd;
+	uint16_t ti;
+	bool saw_assoc = false;
+	uint16_t radio_stas[ZMESH_MAX_RADIOS];
 	uint64_t sweep_ts;
 
 	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
 		return;
-	t = zmesh_tlv_find(tlvs, ZMESH_TLV_ASSOC_CLIENTS);
-	if (!t || t->len < 1U)
-		return;
-
+	memset(radio_stas, 0, sizeof(radio_stas));
 	nd = &st->nodes[idx];
 	sweep_ts = zmesh_mono_ms();
-	nbss = t->val[0];
-	pos = 1U;
-	for (bi = 0U; bi < nbss && pos + 8U <= t->len; ++bi) {
-		const uint8_t *bssid = t->val + pos;
-		uint16_t nsta = (uint16_t)(((uint16_t)t->val[pos + 6U] << 8) | t->val[pos + 7U]);
-		uint16_t si;
-		const char *bname = resolve_band_for_bssid(nd, bssid);
 
-		pos += 8U;
-		for (si = 0U; si < nsta && pos + 8U <= t->len; ++si) {
-			struct zmesh_client_ir cli;
-			memset(&cli, 0, sizeof(cli));
-			memcpy(cli.mac, t->val + pos, 6U);
-			memcpy(cli.bssid, bssid, 6U);
-			(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
-			if (bname[0])
-				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
-			cli.online_sec = (uint32_t)(
-				((uint16_t)t->val[pos + 6U] << 8) | t->val[pos + 7U]);
-			cli.source_bit = ZMESH_CLI_SRC_1905_ASSOC;
-			host_report_client(st, nd->al_mac, &cli);
+	for (ti = 0U; ti < tlvs->count; ++ti) {
+		const struct zmesh_tlv_span *t = &tlvs->items[ti];
+		size_t pos;
+		uint8_t nbss, bi;
+
+		if (t->type != ZMESH_TLV_ASSOC_CLIENTS || t->len < 1U)
+			continue;
+		saw_assoc = true;
+		nbss = t->val[0];
+		pos = 1U;
+		for (bi = 0U; bi < nbss && pos + 8U <= t->len; ++bi) {
+			const uint8_t *bssid = t->val + pos;
+			uint16_t nsta = (uint16_t)(((uint16_t)t->val[pos + 6U] << 8) | t->val[pos + 7U]);
+			uint16_t si;
+			int ri = resolve_radio_idx_for_bssid(st, idx, bssid);
+			const char *bname = (ri >= 0) ? band_name(nd->radios[ri].band) : "";
+
+			if (ri >= 0 && ri < (int)ZMESH_MAX_RADIOS) {
+				uint32_t sum = (uint32_t)radio_stas[ri] + (uint32_t)nsta;
+				radio_stas[ri] = (sum > 0xFFFFU) ? 0xFFFFU : (uint16_t)sum;
+			}
 			pos += 8U;
+			for (si = 0U; si < nsta && pos + 8U <= t->len; ++si) {
+				struct zmesh_client_ir cli;
+				memset(&cli, 0, sizeof(cli));
+				memcpy(cli.mac, t->val + pos, 6U);
+				memcpy(cli.bssid, bssid, 6U);
+				(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+				if (bname[0])
+					(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
+				cli.online_sec = (uint32_t)(
+					((uint16_t)t->val[pos + 6U] << 8) | t->val[pos + 7U]);
+				cli.source_bit = ZMESH_CLI_SRC_1905_ASSOC;
+				host_report_client(st, nd->al_mac, &cli);
+				pos += 8U;
+			}
 		}
+	}
+	if (!saw_assoc)
+		return;
+
+	{
+		uint8_t r;
+		for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r)
+			nd->radios[r].sta_count = radio_stas[r];
 	}
 
 	{
@@ -3544,16 +4155,28 @@ static void parse_assoc_clients_tlv(struct zmeshd_state *st, int idx,
 			}
 		}
 	}
+
+	{
+		size_t k;
+		for (k = 0U; k < st->node_count; ++k) {
+			if ((int)k != idx)
+				reconcile_node_backhaul(st, (int)k, NULL);
+		}
+	}
 }
 
 /* Keep every BSS (guest and backhaul too) the node lists in TLV 0x83 */
 static void note_node_bss(struct zmeshd_state *st, int idx,
 			  const struct zmesh_tlv_index *tlvs)
 {
+	const struct zmesh_node_ir *nd;
 	bool seen = false, whole = true;
 	uint8_t n = 0U;
 	uint16_t ti;
 
+	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
+		return;
+	nd = &st->nodes[idx];
 	for (ti = 0U; ti < tlvs->count; ++ti) {
 		const struct zmesh_tlv_span *t = &tlvs->items[ti];
 		size_t pos = 1U;
@@ -3563,13 +4186,29 @@ static void note_node_bss(struct zmeshd_state *st, int idx,
 			continue;
 		seen = true;
 		for (ri = 0U; ri < t->val[0] && pos + 7U <= t->len; ++ri) {
+			const uint8_t *ruid = t->val + pos;
+			uint8_t mapped_radio = 0xFFU;
+			uint8_t r;
+
+			for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+				if ((!zmesh_mac_is_zero(nd->radios[r].ruid) &&
+				     memcmp(nd->radios[r].ruid, ruid, 6U) == 0) ||
+				    (!zmesh_mac_is_zero(nd->radios[r].bssid) &&
+				     memcmp(nd->radios[r].bssid, ruid, 6U) == 0)) {
+					mapped_radio = r;
+					break;
+				}
+			}
 			nbss = t->val[pos + 6U];
 			pos += 7U;
 			for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
-				if (n < ZMESH_MAX_VAPS)
-					memcpy(st->node_bss[idx][n++], t->val + pos, 6U);
-				else
+				if (n < ZMESH_MAX_VAPS) {
+					memcpy(st->node_bss[idx][n], t->val + pos, 6U);
+					st->node_bss_radio[idx][n] = mapped_radio;
+					n++;
+				} else {
 					whole = false;
+				}
 				pos += 7U + (size_t)t->val[pos + 6U];
 			}
 		}
@@ -3663,7 +4302,7 @@ static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 			if (!zmesh_1905_parse_sta_link_metrics(t->val, t->len, &cli))
 				continue;
 			hold_unlisted_bssid(st, idx, &cli);
-			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
+			bname = resolve_band_for_bssid_idx(st, idx, cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
 			host_report_client(st, st->nodes[idx].al_mac, &cli);
@@ -3681,7 +4320,7 @@ static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 			cli.rx_mbps = ulm;
 			cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
 			hold_unlisted_bssid(st, idx, &cli);
-			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
+			bname = resolve_band_for_bssid_idx(st, idx, cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
 			host_report_client(st, st->nodes[idx].al_mac, &cli);
@@ -3714,7 +4353,10 @@ static void handle_rx_topo_notification(struct zmeshd_state *st,
 
 	if (cev.joined) {
 		struct zmesh_client_ir cli;
-		const char *bname = resolve_band_for_bssid(nd, cev.bssid);
+		int nidx = find_node_idx(st, nd->al_mac);
+		const char *bname = (nidx >= 0) ?
+				    resolve_band_for_bssid_idx(st, nidx, cev.bssid) :
+				    resolve_band_for_bssid(nd, cev.bssid);
 
 		memset(&cli, 0, sizeof(cli));
 		memcpy(cli.mac, cev.sta_mac, 6U);
@@ -3752,7 +4394,7 @@ static void handle_rx_topo_notification(struct zmeshd_state *st,
 			     zmesh_mac_is_zero(sta->info.bssid) ||
 			     memcmp(sta->info.bssid, cev.bssid, 6U) == 0)) {
 				if (has_survivor) {
-					const char *sb = resolve_band_for_bssid(&st->nodes[idx], tr->bssid);
+					const char *sb = resolve_band_for_bssid_idx(st, idx, tr->bssid);
 					uint8_t ak;
 					memcpy(sta->info.bssid, tr->bssid, 6U);
 					if (!sb[0]) {
@@ -3795,12 +4437,22 @@ static void handle_rx_topo_notification(struct zmeshd_state *st,
 static void age_nodes(struct zmeshd_state *st, uint64_t now_ms)
 {
 	size_t i;
+	bool any_offline = false;
 
 	for (i = 0U; i < st->node_count; ++i) {
 		if (st->nodes[i].online &&
 		    now_ms > st->nodes[i].last_seen_ms &&
 		    now_ms - st->nodes[i].last_seen_ms > ZMESH_NODE_TIMEOUT_MS) {
 			st->nodes[i].online = false;
+			st->node_cap_query_ms[i] = 0ULL;
+			st->node_cap_retries[i] = 0U;
+			any_offline = true;
+		}
+	}
+	if (any_offline) {
+		for (i = 0U; i < st->node_count; ++i) {
+			if (st->nodes[i].online)
+				reconcile_node_backhaul(st, (int)i, NULL);
 		}
 	}
 }
@@ -4083,95 +4735,10 @@ static bool wsc_is_trusted_port(const struct zmeshd_state *st, const char *ifnam
 	return false;
 }
 
-ZMESH_NOINLINE
 static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 				   char *port_out, size_t port_sz)
 {
-	const char *sys_root = getenv("ZMESH_SYSFS_ROOT");
-	char path[256], buf[32];
-	unsigned long max_age_cs = 30000UL;
-	uint16_t found_port = 0U;
-	bool found = false;
-	FILE *fp;
-	DIR *dir;
-	struct dirent *de;
-
-	if (!bridge || !bridge[0] || !mac || !port_out || port_sz < 2U)
-		return false;
-	if (!sys_root)
-		sys_root = "";
-	port_out[0] = '\0';
-
-	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/bridge/ageing_time",
-		       sys_root, bridge);
-	fp = fopen(path, "r");
-	if (fp) {
-		if (fgets(buf, sizeof(buf), fp)) {
-			unsigned long v = strtoul(buf, NULL, 10);
-			if (v > 0UL)
-				max_age_cs = v;
-		}
-		fclose(fp);
-	}
-
-	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brforward",
-		       sys_root, bridge);
-	fp = fopen(path, "rb");
-	if (!fp)
-		return false;
-	for (;;) {
-		uint8_t rec[16];
-		uint32_t age_cs = 0U;
-		if (fread(rec, 1U, sizeof(rec), fp) != sizeof(rec))
-			break;
-		if (memcmp(rec, mac, 6U) != 0)
-			continue;
-		if (rec[7] != 0U) /* is_local */
-			continue;
-		memcpy(&age_cs, rec + 8, sizeof(age_cs));
-		if ((unsigned long)age_cs >= max_age_cs)
-			continue;
-		found_port = (uint16_t)rec[6] | (uint16_t)((uint16_t)rec[12] << 8);
-		found = (found_port > 0U);
-		if (found)
-			break;
-	}
-	fclose(fp);
-	if (!found)
-		return false;
-
-	(void)snprintf(path, sizeof(path), "%.96s/sys/class/net/%.31s/brif",
-		       sys_root, bridge);
-	dir = opendir(path);
-	if (!dir)
-		return false;
-	while ((de = readdir(dir)) != NULL) {
-		char ppath[320];
-		FILE *pfp;
-		unsigned long pno;
-
-		if (de->d_name[0] == '.')
-			continue;
-		(void)snprintf(ppath, sizeof(ppath), "%.240s/%.48s/port_no", path, de->d_name);
-		pfp = fopen(ppath, "r");
-		if (!pfp)
-			continue;
-		if (fgets(buf, sizeof(buf), pfp)) {
-			pno = strtoul(buf, NULL, 0);
-			if (pno == (unsigned long)found_port) {
-				size_t nl = strnlen(de->d_name, port_sz - 1U);
-
-				memcpy(port_out, de->d_name, nl);
-				port_out[nl] = '\0';
-				fclose(pfp);
-				closedir(dir);
-				return true;
-			}
-		}
-		fclose(pfp);
-	}
-	closedir(dir);
-	return false;
+	return zmesh_bridge_port_of_mac(bridge, mac, port_out, port_sz);
 }
 
 /* Ours without a pairing window: gate off, enrolled, or on a trusted bridge port */
@@ -4541,6 +5108,7 @@ static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int w
 					&txlen, ++st->mid_seq) == ZMESH_OK)
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
 					 txbuf, txlen);
+	send_radio_queries_to(st, src_mac);
 }
 
 ZMESH_NOINLINE
@@ -4572,7 +5140,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	       !zmesh_mac_is_zero(st->wsc_sess.enrollee_mac) ?
 	       st->wsc_sess.enrollee_mac : src_mac, 6U);
 	st->rx_wnode.role = ZMESH_ROLE_AGENT;
-	st->rx_wnode.backhaul = ZMESH_LINK_WIRED;
+	st->rx_wnode.backhaul = ZMESH_LINK_UNKNOWN;
 	st->rx_wnode.light_state = -1;
 	if (st->wsc_sess.peer_vendor[0])
 		(void)snprintf(st->rx_wnode.vendor, sizeof(st->rx_wnode.vendor), "%s",
@@ -4584,6 +5152,8 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(void)snprintf(st->rx_wnode.serial_number, sizeof(st->rx_wnode.serial_number),
 			       "%s", st->wsc_sess.peer_serial);
 	widx = upsert_node_idx(st, &st->rx_wnode, NULL);
+	if (widx >= 0)
+		reconcile_node_backhaul(st, widx, src_mac);
 	/* Track only the received RF band; non-ZTE unknown-radio peers defer missing band until topology arrives */
 	if (st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G ||
 	    st->wsc_sess.peer_rf_bands == ZMESH_RENEW_5G) {
@@ -4639,6 +5209,92 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 }
 #endif
 
+static void add_node_if_mac_one(struct zmeshd_state *st, int *idx_io,
+				const uint8_t mac[6])
+{
+	int idx;
+	uint8_t k;
+	size_t j;
+
+	if (!st || !idx_io || *idx_io < 0 || (size_t)*idx_io >= st->node_count || !mac)
+		return;
+	idx = *idx_io;
+	if (zmesh_mac_is_zero(mac) || (mac[0] & 0x01U) != 0U ||
+	    memcmp(mac, st->nodes[idx].al_mac, 6U) == 0 ||
+	    is_local_host_mac(st, mac))
+		return;
+	for (k = 0U; k < st->node_if_mac_cnt[idx] && k < 8U; ++k) {
+		if (memcmp(st->node_if_macs[idx][k], mac, 6U) == 0)
+			return;
+	}
+	if (st->node_if_mac_cnt[idx] < 8U) {
+		memcpy(st->node_if_macs[idx][st->node_if_mac_cnt[idx]++], mac, 6U);
+	}
+	/* Reclaim any unmanaged radio-less ghost node previously created from this interface MAC */
+	for (j = 0U; j < st->node_count; ) {
+		if ((int)j != idx && memcmp(st->nodes[j].al_mac, mac, 6U) == 0) {
+			bool is_ghost = !st->nodes[j].encrypted_ready &&
+					!st->nodes[j].ssh_managed &&
+					!st->node_wsc_m2_sent[j] &&
+					st->nodes[j].radio_count == 0U &&
+					st->node_client_cnt[j] == 0U;
+#ifndef ZMESH_NO_WSC
+			if (is_ghost && enrolled_or_alias_has(st, st->nodes[j].al_mac))
+				is_ghost = false;
+#endif
+			if (is_ghost) {
+				st->nodes[idx].rx_packets += st->nodes[j].rx_packets;
+				remove_node_at(st, j);
+				if ((int)j < idx) {
+					idx--;
+					*idx_io = idx;
+				}
+				continue;
+			}
+		}
+		++j;
+	}
+}
+
+static int record_node_if_macs(struct zmeshd_state *st, int idx,
+			       const struct zmesh_tlv_index *tlvs)
+{
+	uint16_t ti;
+
+	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
+		return idx;
+	for (ti = 0U; ti < tlvs->count; ++ti) {
+		const struct zmesh_tlv_span *t = &tlvs->items[ti];
+		if (t->type == ZMESH_TLV_MAC_ADDR && t->len >= 6U) {
+			add_node_if_mac_one(st, &idx, t->val);
+		} else if (t->type == ZMESH_TLV_DEVICE_INFO && t->len >= 7U) {
+			size_t pos = 7U;
+			uint8_t nif = t->val[6];
+			uint8_t k;
+			for (k = 0U; k < nif && pos + 9U <= t->len; ++k) {
+				uint8_t mlen = t->val[pos + 8U];
+				add_node_if_mac_one(st, &idx, t->val + pos);
+				pos += 9U;
+				if (pos + mlen > t->len)
+					break;
+				pos += mlen;
+			}
+		} else if (t->type == ZMESH_TLV_AP_OPER_BSS && t->len >= 1U) {
+			size_t pos = 1U;
+			uint8_t ri, bi, nbss;
+			for (ri = 0U; ri < t->val[0] && pos + 7U <= t->len; ++ri) {
+				nbss = t->val[pos + 6U];
+				pos += 7U;
+				for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
+					add_node_if_mac_one(st, &idx, t->val + pos);
+					pos += 7U + (size_t)t->val[pos + 6U];
+				}
+			}
+		}
+	}
+	return idx;
+}
+
 ZMESH_NOINLINE
 static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				   const uint8_t src_mac[6], const uint8_t dst_mac[6],
@@ -4656,8 +5312,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 
 	if (!st || !payload || payload_len < ZMESH_1905_HDR_LEN)
 		return ZMESH_ERR_PARSE;
-	if (!zmesh_mac_is_zero(st->net.local_mac) &&
-	    memcmp(src_mac, st->net.local_mac, 6U) == 0)
+	if (is_local_host_mac(st, src_mac))
 		return ZMESH_OK;
 
 	if (++st->rx_cmdu_seq == 0U)
@@ -4755,10 +5410,38 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 			return ZMESH_OK;
 		} else if (hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP ||
 			   hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R) {
-			int midx = find_node_idx(st, src_mac);
+			int midx = find_node_idx_by_any_mac(st, src_mac);
 			if (midx >= 0) {
 				st->nodes[midx].last_seen_ms = zmesh_mono_ms();
+				if (hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP) {
+					(void)zmesh_1905_apply_ap_metrics_mapped(
+						&st->rx_tlvs, &st->nodes[midx],
+						st->node_bss[midx],
+						st->node_bss_radio[midx],
+						st->node_bss_cnt[midx]);
+					if (zmesh_tlv_find(&st->rx_tlvs, ZMESH_TLV_OPER_CHAN_REPORT) != NULL) {
+						zmesh_1905_extract_topo_tlvs(&st->rx_tlvs, &st->nodes[midx]);
+						refresh_node_client_bands(st, midx);
+					}
+				}
 				parse_sta_link_metrics_tlvs(st, midx, &st->rx_tlvs);
+			}
+			return ZMESH_OK;
+		} else if (hdr.msg_type == ZMESH_CMDU_AP_CAP_REPORT ||
+			   hdr.msg_type == ZMESH_CMDU_CHAN_PREF_REPORT ||
+			   hdr.msg_type == ZMESH_CMDU_OPER_CHAN_REPORT) {
+			int midx = find_node_idx_by_any_mac(st, src_mac);
+			if (hdr.msg_type == ZMESH_CMDU_OPER_CHAN_REPORT && st->net.l2_active) {
+				size_t ack_len = 0U;
+				if (zmesh_1905_build_ack(st->tx_frag_buf, sizeof(st->tx_frag_buf),
+							 &ack_len, hdr.mid) == ZMESH_OK)
+					(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
+								 st->tx_frag_buf, ack_len);
+			}
+			if (midx >= 0) {
+				zmesh_1905_extract_topo_tlvs(&st->rx_tlvs, &st->nodes[midx]);
+				refresh_node_client_bands(st, midx);
+				st->nodes[midx].last_seen_ms = zmesh_mono_ms();
 			}
 			return ZMESH_OK;
 		}
@@ -4767,15 +5450,32 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 	rc = zmeshd_ir_translate_rx(&st->ir, &rx, &st->rx_ev);
 	if (rc == ZMESH_OK) {
 		bool is_new = false;
-		int idx = upsert_node_idx(st, &st->rx_ev.node, &is_new);
-		if (idx >= 0 && ethertype == ZMESH_ETH_P_1905) {
-			note_node_bss(st, idx, &st->rx_tlvs);
-			parse_assoc_clients_tlv(st, idx, &st->rx_tlvs);
-			if (hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R ||
-			    hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP)
-				parse_sta_link_metrics_tlvs(st, idx, &st->rx_tlvs);
-			if (is_new && st->role == ZMESH_ROLE_CONTROLLER)
-				send_topo_query_to(st, src_mac);
+		bool allow_upsert = true;
+		int existing = find_node_idx_by_any_mac(st, st->rx_ev.node.al_mac);
+
+		if (existing >= 0) {
+			memcpy(st->rx_ev.node.al_mac, st->nodes[existing].al_mac, 6U);
+		} else if (ethertype == ZMESH_ETH_P_1905 &&
+			   !cmdu_has_node_identity(&st->rx_tlvs, st->rx_ev.node.proto_id)) {
+			allow_upsert = false;
+		}
+		if (allow_upsert) {
+			int idx = upsert_node_idx(st, &st->rx_ev.node, &is_new);
+			if (idx >= 0) {
+				const uint8_t *bh_src = src_mac;
+				if (ethertype == ZMESH_ETH_P_1905) {
+					bool is_relayed = (hdr.flags & ZMESH_1905_FLAG_RELAY) != 0U;
+					idx = record_node_if_macs(st, idx, &st->rx_tlvs);
+					note_node_bss(st, idx, &st->rx_tlvs);
+					parse_assoc_clients_tlv(st, idx, &st->rx_tlvs);
+					if (is_new && st->role == ZMESH_ROLE_CONTROLLER)
+						send_topo_query_to(st, src_mac);
+					if (is_relayed &&
+					    !node_matches_mac_exact(st, (size_t)idx, NULL, src_mac))
+						bh_src = NULL;
+				}
+				reconcile_node_backhaul(st, idx, bh_src);
+			}
 		}
 		if (ev_out)
 			*ev_out = st->rx_ev;
@@ -4813,6 +5513,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 				(void)host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_TOPO_RESPONSE,
 							  hdr.mid, 0U, st->topo_resp_tlvs, txlen);
 			}
+			rc = ZMESH_OK;
 		}
 #ifndef ZMESH_NO_WSC
 		else if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC) {
@@ -4830,7 +5531,8 @@ static const char *backhaul_name(zmesh_backhaul_tier_t b)
 	case ZMESH_LINK_WIFI_4ADDR: return "wifi_4addr";
 	case ZMESH_LINK_WIFI_MTK_IE:return "wifi_ie";
 	case ZMESH_LINK_L2TUN:      return "l2tun";
-	default:                    return "ethernet";
+	case ZMESH_LINK_UNKNOWN:
+	default:                    return "";
 	}
 }
 
@@ -4884,6 +5586,68 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 }
 
 ZMESH_NOINLINE
+static bool append_node_ports_radios_json(const struct zmesh_node_ir *nd,
+					  char *out, size_t out_sz,
+					  size_t *pos_io)
+{
+	size_t pos = *pos_io;
+	uint8_t p, r;
+	int n;
+
+	for (p = 0U; p < nd->port_count && p < ZMESH_MAX_PORTS; ++p) {
+		const struct zmesh_port_ir *pt = &nd->ports[p];
+		char eif[32], elbl[32], erole[24], edup[16];
+		zmesh_json_escape(eif, sizeof(eif), pt->ifname);
+		zmesh_json_escape(elbl, sizeof(elbl), pt->label);
+		zmesh_json_escape(erole, sizeof(erole), pt->role);
+		zmesh_json_escape(edup, sizeof(edup), pt->duplex);
+		n = snprintf(out + pos, out_sz - pos,
+			     "%s{\"slot\":%u,\"ifname\":\"%s\",\"label\":\"%s\","
+			     "\"role\":\"%s\",\"up\":%s,\"is_uplink\":%s,"
+			     "\"speed_mbps\":%u,\"max_speed_mbps\":%u,\"duplex\":\"%s\"}",
+			     (p > 0U) ? "," : "", (unsigned)pt->slot, eif, elbl,
+			     erole, pt->up ? "true" : "false",
+			     pt->is_uplink ? "true" : "false",
+			     (unsigned)pt->speed_mbps, (unsigned)pt->max_speed_mbps, edup);
+		if (n < 0 || (size_t)n >= out_sz - pos - 8U)
+			return false;
+		pos += (size_t)n;
+	}
+
+	n = snprintf(out + pos, out_sz - pos, "],\"radios\":[");
+	if (n < 0 || (size_t)n >= out_sz - pos - 8U)
+		return false;
+	pos += (size_t)n;
+
+	for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
+		const struct zmesh_radio_ir *rd = &nd->radios[r];
+		char ruid_s[18], bssid_s[18], essid[72], eht[24], epwr[32], etxlbl[32];
+		zmesh_format_mac(rd->ruid, ruid_s);
+		zmesh_format_mac(rd->bssid, bssid_s);
+		zmesh_json_escape(essid, sizeof(essid), rd->ssid);
+		zmesh_json_escape(eht, sizeof(eht), rd->htmode);
+		zmesh_json_escape(epwr, sizeof(epwr), rd->power_level);
+		zmesh_json_escape(etxlbl, sizeof(etxlbl), rd->txpower_label);
+		n = snprintf(out + pos, out_sz - pos,
+			     "%s{\"ruid\":\"%s\",\"bssid\":\"%s\",\"band\":\"%s\","
+			     "\"channel\":%u,\"bw_mhz\":%u,\"htmode\":\"%s\","
+			     "\"txpower\":%d,\"power_level\":\"%s\","
+			     "\"txpower_label\":\"%s\",\"chan_util_pct\":%u,"
+			     "\"sta_count\":%u,\"disabled\":%s,\"ssid\":\"%s\"}",
+			     (r > 0U) ? "," : "", ruid_s, bssid_s, band_name(rd->band),
+			     (unsigned)rd->channel, (unsigned)rd->bw_mhz, eht,
+			     (int)rd->txpower, epwr, etxlbl,
+			     (unsigned)rd->chan_util_pct, (unsigned)rd->sta_count,
+			     rd->disabled ? "true" : "false", essid);
+		if (n < 0 || (size_t)n >= out_sz - pos - 8U)
+			return false;
+		pos += (size_t)n;
+	}
+	*pos_io = pos;
+	return true;
+}
+
+ZMESH_NOINLINE
 static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t out_sz)
 {
 	size_t pos = 0U, i;
@@ -4902,11 +5666,14 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		const struct zmesh_node_ir *nd = &st->nodes[i];
 		size_t node_start = pos;
 		bool trunc = false;
-		char mac[18], ename[96], evend[64], emod[96], eproto[64], eprof[96];
-		char efw[64], ehw[48], eip[64], elay[48], etxst[32], esn[64];
-		uint8_t p, r;
+		char mac[18], pmac[18], ename[96], evend[64], emod[96], eproto[64], eprof[96];
+		char efw[64], ehw[48], eip[64], elay[48], etxst[32], esn[64], ebport[32];
 
 		zmesh_format_mac(nd->al_mac, mac);
+		if (!zmesh_mac_is_zero(nd->parent_mac))
+			zmesh_format_mac(nd->parent_mac, pmac);
+		else
+			pmac[0] = '\0';
 		zmesh_json_escape(ename, sizeof(ename), nd->name);
 		zmesh_json_escape(evend, sizeof(evend), nd->vendor);
 		zmesh_json_escape(emod, sizeof(emod), nd->model);
@@ -4918,6 +5685,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		zmesh_json_escape(eip, sizeof(eip), nd->mgmt_ip);
 		zmesh_json_escape(elay, sizeof(elay), nd->eth_layout);
 		zmesh_json_escape(etxst, sizeof(etxst), nd->tx_status);
+		zmesh_json_escape(ebport, sizeof(ebport), nd->backhaul_port);
 
 		bool is_m2 = st->node_wsc_m2_sent[i];
 #ifndef ZMESH_NO_WSC
@@ -4928,11 +5696,11 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		bool is_mgd = nd->encrypted_ready || nd->ssh_managed || is_m2 || is_enr;
 
 		n = snprintf(out + pos, out_sz - pos,
-			     "%s{\"node_id\":\"%s\",\"al_mac\":\"%s\",\"name\":\"%s\","
+			     "%s{\"node_id\":\"%s\",\"al_mac\":\"%s\",\"parent_mac\":\"%s\",\"name\":\"%s\","
 			     "\"vendor\":\"%s\",\"model\":\"%s\",\"serial_number\":\"%s\",\"gpon_sn\":\"%s\",\"proto_id\":\"%s\","
 			     "\"profile_id\":\"%s\",\"ip\":\"%s\",\"fw_ver\":\"%s\","
 			     "\"hw_ver\":\"%s\",\"eth_layout\":\"%s\",\"role\":\"%s\","
-			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
+			     "\"backhaul_type\":\"%s\",\"backhaul_port\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
 			     "\"encrypted_ready\":%s,\"wsc_m2_sent\":%s,\"enrolled\":%s,"
 			     "\"need_re_pair\":%s,\"tx_status\":\"%s\","
@@ -4942,12 +5710,13 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 			     "\"radio_cfg\":%s,\"radio_override\":%s,\"upgrade\":%s,"
 			     "\"firmware_upgrade\":%s,\"ports\":%s,\"steer\":%s,\"kick\":%s},"
 			     "\"ports\":[",
-			     (i > 0U) ? "," : "", mac, mac, ename,
+			     (i > 0U) ? "," : "", mac, mac, pmac, ename,
 			     evend, emod, esn, esn, eproto,
 			     eprof, eip, efw,
 			     ehw, elay,
 			     zmesh_role_name((st->role != ZMESH_ROLE_AGENT) ? ZMESH_ROLE_AGENT : nd->role),
 			     backhaul_name(nd->backhaul),
+			     ebport,
 			     (unsigned)(nd->hops ? nd->hops : 1U),
 			     (int)nd->link_rssi_dbm,
 			     (unsigned)nd->link_tx_mbps, (unsigned)nd->link_rx_mbps,
@@ -4979,67 +5748,8 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
 		}
 		pos += (size_t)n;
 
-		for (p = 0U; p < nd->port_count && p < ZMESH_MAX_PORTS; ++p) {
-			const struct zmesh_port_ir *pt = &nd->ports[p];
-			char eif[32], elbl[32], erole[24], edup[16];
-			zmesh_json_escape(eif, sizeof(eif), pt->ifname);
-			zmesh_json_escape(elbl, sizeof(elbl), pt->label);
-			zmesh_json_escape(erole, sizeof(erole), pt->role);
-			zmesh_json_escape(edup, sizeof(edup), pt->duplex);
-			n = snprintf(out + pos, out_sz - pos,
-				     "%s{\"slot\":%u,\"ifname\":\"%s\",\"label\":\"%s\","
-				     "\"role\":\"%s\",\"up\":%s,\"is_uplink\":%s,"
-				     "\"speed_mbps\":%u,\"max_speed_mbps\":%u,\"duplex\":\"%s\"}",
-				     (p > 0U) ? "," : "", (unsigned)pt->slot, eif, elbl,
-				     erole, pt->up ? "true" : "false",
-				     pt->is_uplink ? "true" : "false",
-				     (unsigned)pt->speed_mbps, (unsigned)pt->max_speed_mbps, edup);
-			if (n < 0 || (size_t)n >= out_sz - pos - 8U) {
-				trunc = true;
-				break;
-			}
-			pos += (size_t)n;
-		}
-		if (trunc) {
-			pos = node_start;
-			out[pos] = '\0';
-			break;
-		}
-
-		n = snprintf(out + pos, out_sz - pos, "],\"radios\":[");
-		if (n < 0 || (size_t)n >= out_sz - pos - 8U) {
-			pos = node_start;
-			out[pos] = '\0';
-			break;
-		}
-		pos += (size_t)n;
-
-		for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
-			const struct zmesh_radio_ir *rd = &nd->radios[r];
-			char ruid_s[18], bssid_s[18], essid[72], eht[24], epwr[32], etxlbl[32];
-			zmesh_format_mac(rd->ruid, ruid_s);
-			zmesh_format_mac(rd->bssid, bssid_s);
-			zmesh_json_escape(essid, sizeof(essid), rd->ssid);
-			zmesh_json_escape(eht, sizeof(eht), rd->htmode);
-			zmesh_json_escape(epwr, sizeof(epwr), rd->power_level);
-			zmesh_json_escape(etxlbl, sizeof(etxlbl), rd->txpower_label);
-			n = snprintf(out + pos, out_sz - pos,
-				     "%s{\"ruid\":\"%s\",\"bssid\":\"%s\",\"band\":\"%s\","
-				     "\"channel\":%u,\"bw_mhz\":%u,\"htmode\":\"%s\","
-				     "\"txpower\":%d,\"power_level\":\"%s\","
-				     "\"txpower_label\":\"%s\",\"chan_util_pct\":%u,"
-				     "\"sta_count\":%u,\"disabled\":%s,\"ssid\":\"%s\"}",
-				     (r > 0U) ? "," : "", ruid_s, bssid_s, band_name(rd->band),
-				     (unsigned)rd->channel, (unsigned)rd->bw_mhz, eht,
-				     (int)rd->txpower, epwr, etxlbl,
-				     (unsigned)rd->chan_util_pct, (unsigned)rd->sta_count,
-				     rd->disabled ? "true" : "false", essid);
-			if (n < 0 || (size_t)n >= out_sz - pos - 8U) {
-				trunc = true;
-				break;
-			}
-			pos += (size_t)n;
-		}
+		if (!append_node_ports_radios_json(nd, out, out_sz, &pos))
+			trunc = true;
 		if (trunc) {
 			pos = node_start;
 			out[pos] = '\0';
@@ -5887,27 +6597,7 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 #ifndef ZMESH_NO_WSC
 				enrolled_remove(st, mac);
 #endif
-				if (i + 1U < st->node_count) {
-					memmove(&st->nodes[i], &st->nodes[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->nodes[0]));
-					memmove(&st->node_clients[i], &st->node_clients[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_clients[0]));
-					memmove(&st->node_client_cnt[i], &st->node_client_cnt[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_client_cnt[0]));
-					memmove(&st->node_bss[i], &st->node_bss[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_bss[0]));
-					memmove(&st->node_bss_cnt[i], &st->node_bss_cnt[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_bss_cnt[0]));
-					memmove(&st->node_ft_pushed[i], &st->node_ft_pushed[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_ft_pushed[0]));
-					memmove(&st->node_ft_mdid[i], &st->node_ft_mdid[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_ft_mdid[0]));
-					memmove(&st->node_renew[i], &st->node_renew[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_renew[0]));
-					memmove(&st->node_wsc_m2_sent[i], &st->node_wsc_m2_sent[i + 1U],
-						(st->node_count - i - 1U) * sizeof(st->node_wsc_m2_sent[0]));
-				}
-				st->node_count--;
+				remove_node_at(st, i);
 				/* Explicit user unbind clears boot hetero latch so 11r can recover immediately */
 				st->boot_had_hetero = false;
 				zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
@@ -6499,7 +7189,7 @@ int main(int argc, char **argv)
 					uint16_t et = 0U;
 					ssize_t rlen = zmeshd_net_recv_l2(&st->net, src, dst, &et,
 									  st->rx_pkt_buf, 1536U);
-					if (rlen > 0 && memcmp(src, st->net.local_mac, 6U) != 0)
+					if (rlen > 0 && !is_local_host_mac(st, src))
 						(void)process_rx_cmdu(st, src, dst, et,
 								      st->rx_pkt_buf, (size_t)rlen, NULL);
 				}
@@ -6522,7 +7212,7 @@ int main(int argc, char **argv)
 					uint8_t src_al[6];
 					ssize_t clen = zmeshd_net_recv_udp(&st->net, src_al,
 									   st->rx_pkt_buf, 1536U);
-					if (clen > 0 && memcmp(src_al, st->net.local_mac, 6U) != 0)
+					if (clen > 0 && !is_local_host_mac(st, src_al))
 						(void)process_rx_cmdu(st, src_al, st->net.local_mac,
 								      ZMESH_ETH_P_1905,
 								      st->rx_pkt_buf, (size_t)clen, NULL);
@@ -6556,6 +7246,11 @@ int main(int argc, char **argv)
 						st->roam_cfg.roam_rssi_2g,
 						st->roam_cfg.roam_rssi_5g, now);
 				}
+				{
+					size_t ni;
+					for (ni = 0U; ni < st->node_count; ++ni)
+						reconcile_node_backhaul(st, (int)ni, NULL);
+				}
 				st->last_hapd_poll_ms = now;
 			}
 		}
@@ -6578,6 +7273,24 @@ int main(int argc, char **argv)
 					    strcmp(nd->proto_id, "zte_oem") != 0 &&
 					    strcmp(nd->proto_id, "zmesh_ext") != 0)
 						continue;
+					{
+						bool need_radio_q = (nd->radio_count == 0U);
+						uint8_t ri;
+						for (ri = 0U; !need_radio_q && ri < nd->radio_count &&
+							      ri < ZMESH_MAX_RADIOS; ++ri) {
+							if (nd->radios[ri].channel == 0U ||
+							    nd->radios[ri].bw_mhz == 0U ||
+							    nd->radios[ri].txpower == 0)
+								need_radio_q = true;
+						}
+						if (need_radio_q && st->node_cap_retries[ni] < 5U &&
+						    (st->node_cap_query_ms[ni] == 0ULL ||
+						     now - st->node_cap_query_ms[ni] >= 60000ULL)) {
+							send_radio_queries_to(st, nd->al_mac);
+							st->node_cap_query_ms[ni] = now;
+							st->node_cap_retries[ni]++;
+						}
+					}
 					if (!sc->policy_pushed && nd->radio_count > 0U) {
 						if (zmesh_1905_build_policy_cfg_req(
 								st->tx_frag_buf, sizeof(st->tx_frag_buf),

@@ -3,7 +3,7 @@
 //! (`GET/POST /api/traffic/history`, `GET /api/traffic/history/export`).
 //!
 //! Architecture & low-wear invariants:
-//! - Zero external crates (pure `std` + `zte_sys`, `zte_sqm_ctl`, `zwrt_txcfg`).
+//! - Zero external crates (pure `std` + `zte_sys`, `zte_sqm_ctl` + internal helpers).
 //! - `sample_tick` is designed to be called from the 1 Hz blackbox loop: on live hardware
 //!   (`sysroot.is_none()`), a lock-free `AtomicU64` timestamp guard rate-limits actual `/proc`
 //!   sampling to every 10 seconds so intermediate 1 Hz calls are O(1) free.
@@ -25,10 +25,10 @@ use std::sync::{Mutex, OnceLock};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
-use zwrt_txcfg::write_file_atomic;
 
 use crate::domains_net::{find_json_array_body, parse_uci_file, split_json_array_objects};
 use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
+use crate::infra::sys::write_file_atomic;
 use crate::live_hw::fetch_ip_neighbors;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 

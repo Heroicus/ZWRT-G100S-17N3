@@ -224,7 +224,7 @@ test('api client enforces CSRF, forbids query tokens, and blocks writes in repla
   store.enterReplay({ seq: 42, ts_sec: 1700000000 });
   assert.equal(api.isReplayMode(), true);
   await assert.rejects(
-    () => api.post('/api/tx/commit', {}),
+    () => api.post('/api/tx/confirm', {}),
     (err) => err instanceof ApiError && err.isReplayReadOnly() && err.status === 409
   );
   // Read queries still succeed in replay mode with X-Ferro-View-Mode: replay

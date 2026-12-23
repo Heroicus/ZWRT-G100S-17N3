@@ -3,7 +3,7 @@
 //! limits, and scheduled time-window controls (`GET/POST /api/traffic/ikuai`).
 //!
 //! Architecture & security invariants:
-//! - Zero external crates (pure `std` + `zte_sys`, `zte_sqm_ctl`, `zwrt_txcfg` + internal helpers).
+//! - Zero external crates (pure `std` + `zte_sys`, `zte_sqm_ctl` + internal helpers).
 //! - Persisted atomically in `<sysroot>/etc/ferro/ikuai-ctrl.json` ONLY after live `nft` apply succeeds.
 //! - Builds nftables table `inet ferro_ikuai` atomically via `nft -f -` (deleting cleanly when idle).
 //! - Writes dnsmasq nftset config into always-mounted `/etc/dnsmasq.d/90-ferro-ikuai-apps.conf`
@@ -32,13 +32,13 @@ use zte_sqm_ctl::oaf::{oaf_cat_name, ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
-use zwrt_txcfg::write_file_atomic;
 
 use crate::crypto::random_hex_token;
 use crate::domains_net::{find_json_array_body, parse_uci_file, split_json_array_objects};
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
+use crate::infra::sys::write_file_atomic;
 use crate::live_hw::{fetch_ip_neighbors, run_cmd_capture_timeout};
 use crate::mwan_isp::{
     ensure_dnsmasq_conf_dir, ensure_wan_tables, format_mwan_mark_set_expr, is_valid_domain,

@@ -84,7 +84,7 @@ mod tests {
         assert!(n6.has_fttr_miniolt());
         assert_eq!(n6.wifi.chipset, "MT7993");
         assert_eq!(n6.wifi.caldata_source, "jffs2:mtd:wlan:/caldata");
-        assert_eq!(n6.wifi.eeprom_file, "mediatek/mt7996/g100s-17n3-eeprom.bin");
+        assert_eq!(n6.wifi.eeprom_file, "mediatek/mt7996/g100p-17n6-eeprom.bin");
         assert!(!n6.wifi.woe_tcf_supported);
         assert_eq!(n6.thermal_cpu.max_cpu_mhz, 1200);
         let g7615v2 = find_board("zte,g7615v2").expect("g7615v2");

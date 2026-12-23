@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use zte_hw_utils::caldata::eeprom::{
-    compute_raw_eeprom_len, derive_la_mac, eeprom_mac_is_placeholder, is_mtk_eeprom_magic,
-    maybe_patch_placeholder_mac, parse_sysfs_mac, parse_tagh0201_mac, MT7916_STD_30K_SIZE,
-    MT7916_STD_A0K_SIZE, MT_EE_MAC_ADDR, MT_EE_MAC_ADDR2,
+    apply_paramtag_wifi_macs, compute_raw_eeprom_len, derive_la_mac, eeprom_mac_is_placeholder,
+    is_mtk_eeprom_magic, maybe_patch_placeholder_mac, parse_sysfs_mac, parse_tagh0201_mac,
+    parse_tagh0201_wifi_macs, MT7916_STD_30K_SIZE, MT7916_STD_A0K_SIZE, MT_EE_MAC_ADDR,
+    MT_EE_MAC_ADDR2,
 };
 use zte_hw_utils::caldata::jffs2::{
     extract_jffs2_file, jffs2_crc32, jffs2_rtime_decompress, JFFS2_COMPR_NONE, JFFS2_COMPR_RTIME,
@@ -242,6 +243,66 @@ fn test_jffs2_rtime_and_multifragment_extraction() {
         &cal[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6],
         &derive_la_mac(base_mac, 32)
     );
+}
+
+#[test]
+fn test_jffs2_wlan_paramtag_wifi_macs_override_placeholder() {
+    let mut img = Vec::new();
+    push_jffs2_dirent(&mut img, 1, 3, "caldata");
+    let dyn_z = decode_hex(ZLIB_DYNAMIC_EEPROM_HEX);
+    push_jffs2_inode(&mut img, 3, 1, 4096, 0, 4096, JFFS2_COMPR_ZLIB, &dyn_z);
+
+    // Build a TAGH0201 paramtag carrying factory Wi-Fi MAC tags 0x0101 (257) and 0x0102 (258).
+    let mut ptag = Vec::new();
+    ptag.extend_from_slice(b"TAGH0201");
+    ptag.extend_from_slice(&[0u8; 12]);
+    ptag.extend_from_slice(&257u16.to_le_bytes());
+    ptag.extend_from_slice(&6u16.to_le_bytes());
+    ptag.extend_from_slice(&6u16.to_le_bytes());
+    ptag.extend_from_slice(&[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x01]);
+    ptag.extend_from_slice(&258u16.to_le_bytes());
+    ptag.extend_from_slice(&6u16.to_le_bytes());
+    ptag.extend_from_slice(&6u16.to_le_bytes());
+    ptag.extend_from_slice(&[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x02]);
+
+    assert_eq!(
+        parse_tagh0201_wifi_macs(&ptag),
+        (
+            Some([0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x01]),
+            Some([0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x02]),
+        )
+    );
+
+    push_jffs2_dirent(&mut img, 1, 4, "paramtag");
+    push_jffs2_inode(
+        &mut img,
+        4,
+        1,
+        ptag.len() as u32,
+        0,
+        ptag.len() as u32,
+        JFFS2_COMPR_NONE,
+        &ptag,
+    );
+    if img.len() < 8192 {
+        img.resize(8192, 0xff);
+    }
+
+    // Even when a different base_mac is offered, wlan:/paramtag 0x0101/0x0102 take priority.
+    let base_mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    let (cal, kind, logs) =
+        extract_caldata_from_buffer(&img, "caldata", || Some(base_mac)).unwrap();
+    assert_eq!(kind, ExtractKind::Jffs2);
+    assert_eq!(&cal[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6], &[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x01]);
+    assert_eq!(&cal[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6], &[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x02]);
+    assert_eq!(logs.len(), 2);
+
+    // Direct apply_paramtag_wifi_macs helper check
+    let mut raw = vec![0u8; 64];
+    let p_logs = apply_paramtag_wifi_macs(&mut raw, &ptag);
+    assert_eq!(p_logs.len(), 2);
+    assert_eq!(&raw[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6], &[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x01]);
+    assert_eq!(&raw[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6], &[0x34, 0x6b, 0x5b, 0xaa, 0x11, 0x02]);
 }
 
 #[test]

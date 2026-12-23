@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use zte_sys::libc_ffi::realtime_sec;
-use zwrt_txcfg::write_file_atomic;
 
+use crate::infra::sys::write_file_atomic;
 use crate::snapshot::resolve_in_sysroot;
 
 use super::model::SETUP_DONE_MARKER_PATH;

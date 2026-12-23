@@ -288,6 +288,15 @@ static void accepted(void)
     TX.tx_gi=1; run();
     assert(S.eligible==1 && S.from_legacy==1 && S.from_6m==1 && S.eht==1);
     assert(R.flags==RATE_INFO_FLAGS_EHT_MCS && R.mcs==8 && R.eht_gi==1 && R.bw==RATE_INFO_BW_160);
+    /* Non-TCF boards (tcf_pool_mib=0, e.g. G100P-17N6 / G100P-17N3-256M) also refresh 6M -> HE/EHT. */
+    init(); dev.mt76.tcf=false; run();
+    assert(S.eligible==1 && S.from_legacy==1 && S.from_6m==1 && S.he==1);
+    assert(R.flags==RATE_INFO_FLAGS_HE_MCS && R.mcs==11 && R.he_gi==1 && R.bw==RATE_INFO_BW_80);
+    init(); dev.mt76.tcf=false; sta1.mlo=true; sta1.valid_links=BIT(0)|BIT(1);
+    link1.woe_mld_secure=true; TX.tx_mode=MT_PHY_TYPE_EHT_SU; TX.tx_mcs=11;
+    TX.tx_bw=IEEE80211_STA_RX_BW_160; TX.tx_gi=1; run();
+    assert(S.eligible==1 && S.from_legacy==1 && S.from_6m==1 && S.eht==1);
+    assert(R.flags==RATE_INFO_FLAGS_EHT_MCS && R.mcs==11 && R.eht_gi==1 && R.bw==RATE_INFO_BW_160);
     init(); TX.tx_mode=MT_PHY_TYPE_VHT; TX.tx_mcs=9; TX.tx_bw=IEEE80211_STA_RX_BW_40; run();
     assert(S.vht==1 && !R.legacy && !R.he_gi && !R.eht_gi && R.nss==2 && R.bw==RATE_INFO_BW_40);
     assert(R.flags==(RATE_INFO_FLAGS_VHT_MCS|RATE_INFO_FLAGS_SHORT_GI));
@@ -308,7 +317,7 @@ static void accepted(void)
 #define BAD(cmd) do { init(); cmd; run(); assert(S.bad_phy+S.bad_mode==1 && R.legacy==60); } while(0)
 static void denied(void)
 {
-    GUARD(dev.mt76.chip=false); GUARD(dev.mt76.tcf=false); GUARD(dev.mt76.woe=false);
+    GUARD(dev.mt76.chip=false); GUARD(dev.mt76.woe=false);
     GUARD(sta1.mlo=true); /* !woe_mld_secure */
     GUARD(sta1.mlo=true; link1.woe_mld_secure=true; sta1.valid_links=BIT(0));
     GUARD(sta1.mlo=true; link1.woe_mld_secure=true; link1.woe_pm_fallback=false);

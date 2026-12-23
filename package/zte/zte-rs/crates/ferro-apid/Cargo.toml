@@ -9,7 +9,6 @@ description = "FerroOS 4.0 deterministic control-plane API daemon (HTTP-over-UDS
 zte-sys = { path = "../zte-sys" }
 zte-hal = { path = "../zte-hal" }
 zwrt-flight = { path = "../zwrt-flight" }
-zwrt-txcfg = { path = "../zwrt-txcfg" }
 zte-sqm-ctl = { path = "../zte-sqm-ctl" }
 zte-sqm-helpers = { path = "../zte-sqm-helpers" }
 zte-pon-core = { path = "../zte-pon-core" }

@@ -20,6 +20,7 @@ struct zmeshd_net {
 	int      ifindex;
 	int      slave_ifidx[ZMESHD_NET_MAX_SLAVES];
 	char     slave_ifname[ZMESHD_NET_MAX_SLAVES][16];
+	uint8_t  slave_macs[ZMESHD_NET_MAX_SLAVES][6];
 	size_t   slave_count;
 	uint8_t  local_mac[6];
 	char     bridge[32];

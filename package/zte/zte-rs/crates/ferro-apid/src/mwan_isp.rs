@@ -3,7 +3,7 @@
 //! (`GET/POST /api/wan/mwan-policy`).
 //!
 //! Architecture & security invariants:
-//! - Zero external crates (pure `std` + `zte_sys`, `zwrt_fw`, `zwrt_txcfg` + internal helpers).
+//! - Zero external crates (pure `std` + `zte_sys`, `zwrt_fw` + internal helpers).
 //! - Deterministic WAN mark (`0x11..=0x18`, masked within `META_MASK_MULTIWAN = 0x0000_00ff`)
 //!   and routing table (`201..=208`) allocation strictly disjoint from:
 //!   - Patch 317 SQM exclusive 32-bit `ct mark` (`0x5351_xxxx` — NEVER touched by Multi-WAN!),
@@ -34,12 +34,12 @@ use std::sync::Mutex;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{kill, monotonic_ms, SIGHUP};
 use zwrt_fw::META_MASK_MULTIWAN;
-use zwrt_txcfg::write_file_atomic;
 
 use crate::crypto::random_hex_token;
 use crate::domains_net::{find_json_array_body, parse_uci_file, split_json_array_objects};
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
 use crate::infra::json::find_json_object_raw;
+use crate::infra::sys::write_file_atomic;
 use crate::live_hw::run_cmd_capture_timeout;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 

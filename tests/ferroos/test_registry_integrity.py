@@ -599,13 +599,10 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             "/api/v2/blackbox/frames",
             "/api/v2/blackbox/freeze",
             "/api/v2/blackbox/export",
-            "/api/v2/tx/diff",
-            "/api/v2/tx/preview",
-            "/api/v2/tx/commit",
+            "/api/v2/tx/status",
             "/api/v2/tx/confirm",
             "/api/v2/tx/rollback",
-            "/api/v2/tx/recover",
-            "/api/v2/tx/import-report",
+            "/api/v2/tx/ledger",
             "/api/v2/clients",
             "/api/v2/traffic/limits",
             "/api/v2/traffic/apps/override",
@@ -629,11 +626,29 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             "/api/v2/storage/disks",
             "/api/v2/ota/status",
             "/api/v2/system/backup",
+            "/api/v2/system/backup/archive",
+            "/api/v2/system/backup/restore",
             "/api/v2/system/services",
             "/api/v2/system/ota/apply",
         ]
         for p in required_paths:
             self.assertIn(p, api["paths"], f"missing OpenAPI path: {p}")
+
+        retired_txcfg_paths = [
+            "/api/v2/tx/diff",
+            "/api/v2/tx/preview",
+            "/api/v2/tx/commit",
+            "/api/v2/tx/recover",
+            "/api/v2/tx/drift",
+            "/api/v2/tx/drift-resolve",
+            "/api/v2/tx/import-report",
+            "/api/v2/artifacts/ferrofile",
+            "/api/v2/artifacts/ferroprofile",
+            "/api/v2/artifacts/recovery",
+            "/api/v2/artifacts/migrate-plan",
+        ]
+        for p in retired_txcfg_paths:
+            self.assertNotIn(p, api["paths"], f"retired txcfg/TOML path must not exist in OpenAPI: {p}")
 
         # Verify GET /api/v2/blackbox/export supports ?format=bin|json with F4BB binary + JSON
         bb_export = api["paths"]["/api/v2/blackbox/export"]["get"]
@@ -663,13 +678,31 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             "WanFlushRequest",
             "WanFlushResponse",
             "OtaStatusResponse",
-            "TxDiffRequest",
-            "TxDiffResponse",
+            "TxStatusResponse",
+            "TxControlRequest",
+            "TxControlResponse",
+            "TxLedgerResponse",
+            "SystemBackupStatusResponse",
             "TaskRecord",
-            "ImportReport",
             "RateLimitSpec",
         ):
             self.assertIn(s, schemas, f"missing OpenAPI schema: {s}")
+
+        for retired_schema in ("TxChangeItem", "TxDiffRequest", "TxDiffResponse", "ImportReport"):
+            self.assertNotIn(retired_schema, schemas, f"retired txcfg/TOML schema must not exist: {retired_schema}")
+
+        for tx_schema in ("TxStatusResponse", "TxControlRequest", "TxControlResponse"):
+            self.assertEqual(
+                schemas[tx_schema]["properties"]["tx_kind"]["enum"],
+                ["net_tx"],
+                f"{tx_schema}.tx_kind must only allow ['net_tx']",
+            )
+        self.assertNotIn("txguard_state", schemas["TxStatusResponse"]["properties"])
+
+        backup_props = schemas["SystemBackupStatusResponse"]["properties"]
+        self.assertEqual(backup_props["config_source"]["const"], "native_uci")
+        self.assertEqual(backup_props["backup_format"]["const"], "openwrt_tar_gz")
+        self.assertIs(backup_props["secrets_redacted"]["const"], True)
 
         # Unified ApiError envelope check ({code, message, request_id, details}, UPPER_SNAKE_CASE)
         err_schema = schemas["ApiError"]
@@ -701,7 +734,15 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
 
         # Dual board identity check across schemas
         self.assertEqual(schemas["BoardIdentity"]["required"], ["board_id", "compatible"])
-        for id_schema_name in ("HealthResponse", "CapabilitiesResponse", "OverviewResponse", "BlackboxJsonExport", "OtaStatusResponse"):
+        for id_schema_name in (
+            "HealthResponse",
+            "CapabilitiesResponse",
+            "OverviewResponse",
+            "BlackboxJsonExport",
+            "OtaStatusResponse",
+            "SystemBackupStatusResponse",
+            "TxLedgerResponse",
+        ):
             req = schemas[id_schema_name]["required"]
             self.assertIn("board_id", req, f"{id_schema_name} missing required board_id")
             self.assertIn("compatible", req, f"{id_schema_name} missing required compatible")
@@ -753,6 +794,25 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
                     )
 
     def test_12_zero_deprecated_intelligence_or_protocol_terms_in_docs_ferroos(self):
+        # Verify zero retired zwrt-txcfg / txguard / TOML artifact residuals in docs/ferroos/**
+        retired_txcfg_patterns = [
+            re.compile(r"\bzwrt[-_]txcfg\b", re.IGNORECASE),
+            re.compile(r"\bzwrt-config\.toml\b", re.IGNORECASE),
+            re.compile(r"\btxguard\b", re.IGNORECASE),
+            re.compile(r"\bferrofile\b", re.IGNORECASE),
+            re.compile(r"\bferroprofile\b", re.IGNORECASE),
+        ]
+        for path in sorted(FERRO_DOCS.rglob("*")):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            for pat in retired_txcfg_patterns:
+                hit = pat.search(text)
+                self.assertIsNone(
+                    hit,
+                    f"retired txcfg/TOML term matched {pat.pattern!r} in {path.relative_to(REPO_ROOT)}: {hit.group(0) if hit else ''}",
+                )
+
         # Case-insensitive word-boundary scan across all docs/ferroos/** ensuring zero banned terms.
         # (Legitimate multicast daemon 'omcproxy' does not match word-bounded MCP.)
         banned_patterns = [

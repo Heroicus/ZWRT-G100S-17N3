@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "4.6.1"
-WIRE_VERSION = "4.6.1"
-SEQUENCE = 461
+VERSION = "4.6.2"
+WIRE_VERSION = "4.6.2"
+SEQUENCE = 462
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -379,6 +379,13 @@ def check_dtb(nodes, board, transit):
     check_datapath(nodes)
     check_cpufreq_dt(nodes)
     check_thermal(nodes)
+    expected_eeprom = (
+        b"mediatek/mt7996/g100p-17n6-eeprom.bin\0"
+        if board == "zte_g100p-17n6"
+        else b"mediatek/mt7996/g100s-17n3-eeprom.bin\0"
+    )
+    eeprom = [v["mediatek,eeprom-file"] for v in nodes.values() if "mediatek,eeprom-file" in v]
+    require(eeprom == [expected_eeprom], f"Wrong MT7993 EEPROM request for {board}")
     if board != "zte_g100p-17n6":
         return
     pon = nodes.get("/soc/ethernet@19000000/pon", {})
@@ -388,8 +395,6 @@ def check_dtb(nodes, board, transit):
     require(nodes.get("/aliases", {}).get("i2c0") == b"/soc/i2c@14f03000\0" and
             nodes.get("/soc/i2c@14f03000", {}).get("status") == b"okay\0",
             "N6 optical I2C0 is not enabled")
-    eeprom = [v["mediatek,eeprom-file"] for v in nodes.values() if "mediatek,eeprom-file" in v]
-    require(eeprom == [b"mediatek/mt7996/g100s-17n3-eeprom.bin\0"], "Wrong MT7993 EEPROM request")
     if transit:
         require(pon.get("status") == b"disabled\0" and "txp-gpios" not in pon and
                 not any(p.endswith("/pon-power-hog") for p in nodes) and
@@ -493,7 +498,7 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
-                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 4.6.1 manifest: {pkg_name}")
+                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 4.6.2 manifest: {pkg_name}")
     for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
@@ -504,28 +509,29 @@ def manifest(path):
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
     # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e
     # carry their own package release counters.
-    for name, minimum in (("kernel", 30), ("kmod-zte-npu", 30), ("kmod-zte-npu-pon", 30),
-                          ("kmod-zte-zx279201", 30), ("kmod-nf-flow", 30),
-                          ("kmod-nft-offload", 30), ("kmod-npu-tun", 30),
-                          ("kmod-fs-ksmbd", 30),
-                          ("kmod-fs-cifs", 30), ("kmod-fs-netfs", 30),
-                          ("kmod-fs-ntfs3", 30),
-                          ("kmod-mt7996e", 22), ("kmod-mac80211", 12), ("wpad-openssl", 11),
+    for name, minimum in (("kernel", 31), ("kmod-zte-npu", 31), ("kmod-zte-npu-pon", 31),
+                          ("kmod-zte-zx279201", 31), ("kmod-nf-flow", 31),
+                          ("kmod-nft-offload", 31), ("kmod-npu-tun", 31),
+                          ("kmod-fs-ksmbd", 31),
+                          ("kmod-fs-cifs", 31), ("kmod-fs-netfs", 31),
+                          ("kmod-fs-ntfs3", 31),
+                          ("kmod-mt7996e", 23), ("kmod-mac80211", 12), ("wpad-openssl", 12),
+                          ("wifi-scripts", 6),
                           ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
                           ("netifd", 3), ("firewall4", 4), ("zte-pon-core", 19), ("zte-pon-tools", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 6),
                           ("sqm-npu-policy", 31), ("zte-iptv-msd", 6),
-                          ("zmeshd", 13), ("zmeshd-ir", 13), ("zmesh-ctl", 13),
+                          ("zmeshd", 14), ("zmeshd-ir", 14), ("zmesh-ctl", 14),
                           ("zmesh-agent", 7),
-                          ("zte-fttrd", 19), ("ferro-ipsec-gw", 6), ("nftables-json", 4),
+                          ("zte-fttrd", 20), ("ferro-ipsec-gw", 6), ("nftables-json", 4),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            "zte-core and ferro-web are not from the FerroOS 4.6.1 release")
+            "zte-core and ferro-web are not from the FerroOS 4.6.2 release")
     return packages
 
 
@@ -556,7 +562,11 @@ def check_ui_helpers(listing, read):
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
                    b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json"):
         require(marker in core_bin, f"Missing Rust/v1.4.4 feature in zte-core: {marker!r}")
-    require(b"-MLO" not in core_bin, "Legacy -MLO suffix marker found in zte-core")
+    # Rust packs non-NUL-terminated string literals back-to-back in .rodata, so
+    # adjacent "mesh-" + "MLO" literals can appear as b"mesh-MLO" without any
+    # legacy "-MLO" SSID suffix in source.
+    require(not re.search(rb"(?<!mesh)-MLO", core_bin),
+            "Legacy -MLO suffix marker found in zte-core")
     for name in HELPERS:
         require(read(name).startswith(b"#!"), f"Bad interpreter: {name}")
     mount_ntfs = read("sbin/mount.ntfs")
@@ -611,8 +621,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v4.6.1/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v4.6.1 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v4.6.2/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v4.6.2 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -650,17 +660,17 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 4.6.1)")
+            "Missing or unexpected etc/zwrt_version (expected 4.6.2)")
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,
-            "Missing FerroOS 4.6.1 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
+            "Missing FerroOS 4.6.2 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
     root_idx = read("www/index.html")
     require(b"/ferro/" in root_idx and b"location.replace" in root_idx,
             "Missing / -> /ferro/ instant redirect in www/index.html")
     ferro_idx = read("www/ferro/index.html")
-    require(b"FerroOS 4.6.1" in ferro_idx and b"./main.js" in ferro_idx,
-            "Missing FerroOS 4.6.1 cockpit www/ferro/index.html")
+    require(b"FerroOS 4.6.2" in ferro_idx and b"./main.js" in ferro_idx,
+            "Missing FerroOS 4.6.2 cockpit www/ferro/index.html")
     require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
             "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
@@ -668,7 +678,7 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
-            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 4.6.1 ROM")
+            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 4.6.2 ROM")
     for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
         pattern = mod.replace("_", "[-_]")
         require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),
@@ -937,9 +947,17 @@ def check_board_gates(board, read, files):
                  "lib/upgrade/zte-g100-image.sh"):
         require(identity in read(path) and identity in files.get(path, b""),
                 f"Missing {board} normal or rescue board gate: {path}")
+    expected_fw = (
+        b"mediatek/mt7996/g100p-17n6-eeprom.bin"
+        if board == "zte_g100p-17n6"
+        else b"mediatek/mt7996/g100s-17n3-eeprom.bin"
+    )
     caldata = read("etc/hotplug.d/firmware/11-mt76-caldata")
-    require(all(s in caldata for s in (identity, b"mount_jffs2_ro", b"/caldata", b"7680", b"9379")),
+    require(all(s in caldata for s in (identity, expected_fw, b"mount_jffs2_ro", b"/caldata", b"7680", b"9379")),
             f"Missing {board} factory EEPROM extraction")
+    preinit_cal = read("lib/preinit/92_zte_mt76_caldata")
+    require(all(s in preinit_cal for s in (identity, expected_fw, b"11-mt76-caldata")),
+            f"Missing {board} preinit EEPROM staging")
     require(files.get("rom/" + OTA_KEY) == read(OTA_KEY) and
             files.get("usr/bin/usign", b"").startswith(b"\x7fELF"),
             f"{board} transit signature verification unavailable")

@@ -17,15 +17,6 @@ dependencies = [
  "zwrt-fw",
  "zwrt-netd",
  "zwrt-olt",
- "zwrt-txcfg",
-]
-
-[[package]]
-name = "zte-agentd"
-version = "3.3.1"
-dependencies = [
- "zte-pon-core",
- "zte-sys",
 ]
 
 [[package]]
@@ -33,13 +24,9 @@ name = "zte-core-bin"
 version = "3.3.1"
 dependencies = [
  "ferro-apid",
- "zte-agentd",
  "zte-hal",
  "zte-hw-utils",
  "zte-iptv",
- "zte-mcp",
- "zte-mesh",
- "zte-miniolt",
  "zte-npu-ctl",
  "zte-ota",
  "zte-pon-mgr",
@@ -48,17 +35,10 @@ dependencies = [
  "zte-sqm-engine",
  "zte-sqm-helpers",
  "zte-sys",
- "zwrt-cockpit",
- "zwrt-dnsdhcp",
  "zwrt-flight",
  "zwrt-fw",
- "zwrt-init",
  "zwrt-netd",
  "zwrt-olt",
- "zwrt-sandbox",
- "zwrt-sysupgrade",
- "zwrt-txcfg",
- "zwrt-wifid",
 ]
 
 [[package]]
@@ -79,28 +59,6 @@ dependencies = [
 name = "zte-iptv"
 version = "3.3.1"
 dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zte-mcp"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zte-mesh"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zte-miniolt"
-version = "3.3.1"
-dependencies = [
- "zte-pon-core",
  "zte-sys",
 ]
 
@@ -167,17 +125,6 @@ name = "zte-sys"
 version = "3.3.1"
 
 [[package]]
-name = "zwrt-cockpit"
-version = "3.3.1"
-
-[[package]]
-name = "zwrt-dnsdhcp"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
 name = "zwrt-flight"
 version = "3.3.1"
 dependencies = [
@@ -186,13 +133,6 @@ dependencies = [
 
 [[package]]
 name = "zwrt-fw"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zwrt-init"
 version = "3.3.1"
 dependencies = [
  "zte-sys",
@@ -208,33 +148,3 @@ dependencies = [
 [[package]]
 name = "zwrt-olt"
 version = "3.3.1"
-
-[[package]]
-name = "zwrt-sandbox"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zwrt-sysupgrade"
-version = "3.3.1"
-dependencies = [
- "zte-sys",
-]
-
-[[package]]
-name = "zwrt-txcfg"
-version = "3.3.1"
-dependencies = [
- "zte-hal",
- "zte-sys",
-]
-
-[[package]]
-name = "zwrt-wifid"
-version = "3.3.1"
-dependencies = [
- "zte-hw-utils",
- "zte-sys",
-]

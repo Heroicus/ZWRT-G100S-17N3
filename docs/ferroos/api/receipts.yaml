@@ -46,7 +46,7 @@ execution_receipt_5d:
       meaning: "Independent hardware/kernel telemetry corroborates runtime state"
     - name: "rollback_ready"
       type: "bool"
-      meaning: "Confirmed HEAD/snapshot exists for deterministic recovery"
+      meaning: "Pre-change native UCI / ferro-net-tx snapshot exists for deterministic recovery"
 
 visual_precedence_order:
   description: >-

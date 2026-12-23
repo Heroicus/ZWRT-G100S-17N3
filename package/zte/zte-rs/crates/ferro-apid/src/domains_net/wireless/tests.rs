@@ -668,18 +668,28 @@ fn v423_mesh_remote_wifi_clients_classified_as_wifi_and_n6_ap_ord_skips_disabled
         .find(|c| c.mac == "aa:bb:cc:dd:ee:02")
         .expect("mesh wired client present");
     assert_eq!(c_mesh_wired.access_type, "wired");
+    assert_eq!(c_mesh_wired.interface, "mesh-eth");
+    assert_eq!(c_mesh_wired.connection, "mesh_eth");
+    assert!(c_mesh_wired.via_mesh);
+    assert_eq!(c_mesh_wired.mesh_node, "11:22:33:44:55:66");
 
     let c_direct_lan = clients
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:03")
         .expect("offline node must not reclassify direct lan client");
     assert_eq!(c_direct_lan.access_type, "wired");
+    assert_eq!(c_direct_lan.interface, "br-lan");
+    assert!(!c_direct_lan.via_mesh);
 
     let c_pure_mesh = clients
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:04")
         .expect("pure mesh wifi client without arp/lease included");
     assert_eq!(c_pure_mesh.access_type, "wifi");
+    assert_eq!(c_pure_mesh.interface, "mesh-2g");
+    assert_eq!(c_pure_mesh.band, "2.4G");
+    assert_eq!(c_pure_mesh.connection, "mesh_2g");
+    assert!(c_pure_mesh.via_mesh);
     assert_eq!(c_pure_mesh.wifi_standard, "Mesh 2.4G");
     assert_eq!(c_pure_mesh.signal_dbm, Some(-64));
 

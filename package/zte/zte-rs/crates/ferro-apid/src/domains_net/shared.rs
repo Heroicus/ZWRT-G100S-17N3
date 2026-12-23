@@ -11,9 +11,8 @@ use std::path::Path;
 use zte_sqm_ctl::parse::parse_mac_str;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
-use zwrt_txcfg::write_file_atomic;
 
-use crate::infra::sys::chmod_0600_quiet;
+use crate::infra::sys::{chmod_0600_quiet, write_file_atomic};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D,
 };
@@ -63,7 +62,7 @@ pub fn load_tsv_map(path: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Atomically persist a `key<TAB>value` state table to `path` via `zwrt_txcfg::write_file_atomic`.
+/// Atomically persist a `key<TAB>value` state table to `path` via `crate::infra::sys::write_file_atomic`.
 pub fn save_tsv_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);

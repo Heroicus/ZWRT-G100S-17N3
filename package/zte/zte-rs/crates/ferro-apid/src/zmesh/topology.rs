@@ -8,13 +8,13 @@ use std::sync::{Mutex, OnceLock};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
-use zwrt_txcfg::write_file_atomic;
 
 use crate::domains_net::{
     build_read_receipt, extract_json_i64_flex, find_json_array_body, parse_uci_file,
     split_json_array_objects, write_board_header, UciSection,
 };
 use crate::http::{extract_json_bool, extract_json_string, extract_json_u64, HttpResponse};
+use crate::infra::sys::write_file_atomic;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -57,9 +57,10 @@ pub fn save_mesh_rooms(
         .map_err(|e| format!("write mesh-rooms.json failed: {e}"))
 }
 
-/// Wireless client associated with a remote Mesh / FTTR sub-node reported by `zmeshd`.
+/// Remote client (Wi-Fi STA or wired LAN client) associated with a Mesh / FTTR sub-node
+/// reported by `zmeshd` (`zmesh.nodes.list`).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct MeshRemoteWifiClient {
+pub(crate) struct MeshRemoteClient {
     pub ip: String,
     pub hostname: String,
     pub band: String,
@@ -68,6 +69,11 @@ pub(crate) struct MeshRemoteWifiClient {
     pub tx_mbps: Option<f64>,
     pub rx_mbps: Option<f64>,
     pub managed_node: bool,
+    pub is_wireless: bool,
+    pub node_al_mac: String,
+    pub node_id: String,
+    pub bssid: String,
+    pub port_label: String,
 }
 
 const MAX_REMOTE_STA_AGE_MS: u64 = 120_000;
@@ -76,10 +82,144 @@ fn is_stale_remote_client(cobj: &str) -> bool {
     extract_json_u64(cobj, "age_ms").is_some_and(|age| age > MAX_REMOTE_STA_AGE_MS)
 }
 
-pub(crate) fn parse_mesh_remote_wifi_clients_json(
+fn normalize_mesh_mac(raw: &str) -> String {
+    let mac = raw.trim().replace('-', ":").to_ascii_lowercase();
+    if is_valid_mac_colon(&mac)
+        && mac != "00:00:00:00:00:00"
+        && mac != "ff:ff:ff:ff:ff:ff"
+    {
+        mac
+    } else {
+        String::new()
+    }
+}
+
+/// Normalize a Wi-Fi band string into canonical `"2.4G"`, `"5G"`, `"6G"`, or `""`.
+pub(crate) fn normalize_mesh_band(raw: &str) -> &'static str {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return "";
+    }
+    if s == "6" || s == "6g" || s == "6ghz" || s == "6 ghz" || s.starts_with("6g") {
+        return "6G";
+    }
+    if s == "5"
+        || s == "5g"
+        || s == "5ghz"
+        || s == "5 ghz"
+        || s == "5gl"
+        || s == "5gh"
+        || s.starts_with("5g")
+    {
+        return "5G";
+    }
+    if s == "2"
+        || s == "2g"
+        || s == "2ghz"
+        || s == "24g"
+        || s == "2.4"
+        || s == "2.4g"
+        || s == "2.4ghz"
+        || s == "2.4 ghz"
+        || s.starts_with("2.4g")
+        || s.starts_with("2g")
+    {
+        return "2.4G";
+    }
+    ""
+}
+
+fn infer_band_from_ruid(ruid: &str) -> &'static str {
+    let lo = ruid.trim().replace('-', ":").to_ascii_lowercase();
+    // ZTE FTTR ASCII RUID prefixes: "MAP24*" / "MAP2G*", "MAP5G*", "MAP6G*"
+    if lo.starts_with("4d:41:50:32:34") || lo.starts_with("4d:41:50:32:47") {
+        return "2.4G";
+    }
+    if lo.starts_with("4d:41:50:35:47") {
+        return "5G";
+    }
+    if lo.starts_with("4d:41:50:36:47") {
+        return "6G";
+    }
+    ""
+}
+
+fn has_band_suffix(lo: &str, suf: &str) -> bool {
+    if let Some(prefix) = lo.strip_suffix(suf) {
+        prefix.is_empty() || prefix.ends_with(|c: char| !c.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
+fn infer_band_from_ssid(ssid: &str) -> &'static str {
+    let lo = ssid.trim().to_ascii_lowercase();
+    if lo.is_empty() {
+        return "";
+    }
+    if has_band_suffix(&lo, "6ghz") || has_band_suffix(&lo, "6g") {
+        return "6G";
+    }
+    if has_band_suffix(&lo, "5ghz") || has_band_suffix(&lo, "5g") {
+        return "5G";
+    }
+    if has_band_suffix(&lo, "2.4ghz")
+        || has_band_suffix(&lo, "2.4g")
+        || has_band_suffix(&lo, "2ghz")
+        || has_band_suffix(&lo, "2g")
+    {
+        return "2.4G";
+    }
+    ""
+}
+
+fn infer_band_from_phy_mode(phy_mode: &str) -> &'static str {
+    let lo = phy_mode.trim().to_ascii_lowercase();
+    if lo.is_empty() {
+        return "";
+    }
+    if lo.contains("11ac") || lo.contains("vht") || lo == "11a" || lo == "a" {
+        return "5G";
+    }
+    if lo == "11b" || lo == "11g" || lo == "11bg" || lo == "b" || lo == "g" || lo == "bg" {
+        return "2.4G";
+    }
+    ""
+}
+
+fn infer_radio_band(band_raw: &str, channel: u64, ruid: &str, ssid: &str) -> &'static str {
+    let from_ruid = infer_band_from_ruid(ruid);
+    if !from_ruid.is_empty() {
+        return from_ruid;
+    }
+    let from_band = normalize_mesh_band(band_raw);
+    if from_band == "6G" {
+        return "6G";
+    }
+    if (1..=14).contains(&channel) {
+        return "2.4G";
+    }
+    if (32..=177).contains(&channel) {
+        return "5G";
+    }
+    if (180..=233).contains(&channel) {
+        return "6G";
+    }
+    if !from_band.is_empty() {
+        return from_band;
+    }
+    infer_band_from_ssid(ssid)
+}
+
+pub(crate) fn parse_mesh_remote_clients_json(
     raw_nodes_result: &str,
-) -> BTreeMap<String, MeshRemoteWifiClient> {
-    let mut out: BTreeMap<String, MeshRemoteWifiClient> = BTreeMap::new();
+) -> BTreeMap<String, MeshRemoteClient> {
+    struct NodeRadioHint {
+        bssid: String,
+        band: &'static str,
+    }
+
+    let mut out: BTreeMap<String, MeshRemoteClient> = BTreeMap::new();
     let Some(arr_body) = find_json_array_body(raw_nodes_result, "nodes") else {
         return out;
     };
@@ -88,6 +228,36 @@ pub(crate) fn parse_mesh_remote_wifi_clients_json(
             continue;
         }
         let managed_node = extract_json_bool(obj, "managed").unwrap_or(true);
+        let node_al_mac = extract_json_string(obj, "al_mac")
+            .or_else(|| extract_json_string(obj, "mac"))
+            .map(|s| normalize_mesh_mac(&s))
+            .unwrap_or_default();
+        let node_id = extract_json_string(obj, "node_id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let mut radio_count = 0usize;
+        let mut radio_hints: Vec<NodeRadioHint> = Vec::new();
+        if let Some(rb) = find_json_array_body(obj, "radios") {
+            for robj in split_json_array_objects(rb) {
+                radio_count += 1;
+                let r_bssid = extract_json_string(robj, "bssid")
+                    .map(|s| normalize_mesh_mac(&s))
+                    .unwrap_or_default();
+                let r_ruid = extract_json_string(robj, "ruid").unwrap_or_default();
+                let r_band_raw = extract_json_string(robj, "band").unwrap_or_default();
+                let r_ch = extract_json_u64(robj, "channel").unwrap_or(0);
+                let r_ssid = extract_json_string(robj, "ssid").unwrap_or_default();
+                let inferred = infer_radio_band(&r_band_raw, r_ch, &r_ruid, &r_ssid);
+                if !inferred.is_empty() {
+                    radio_hints.push(NodeRadioHint {
+                        bssid: r_bssid,
+                        band: inferred,
+                    });
+                }
+            }
+        }
+
         let Some(cb) = find_json_array_body(obj, "clients") else {
             continue;
         };
@@ -98,11 +268,8 @@ pub(crate) fn parse_mesh_remote_wifi_clients_json(
             let Some(mac_raw) = extract_json_string(cobj, "mac") else {
                 continue;
             };
-            let mac = mac_raw.trim().replace('-', ":").to_ascii_lowercase();
-            if !is_valid_mac_colon(&mac)
-                || mac == "00:00:00:00:00:00"
-                || mac == "ff:ff:ff:ff:ff:ff"
-            {
+            let mac = normalize_mesh_mac(&mac_raw);
+            if mac.is_empty() {
                 continue;
             }
             let conn_type = extract_json_string(cobj, "conn_type")
@@ -110,28 +277,72 @@ pub(crate) fn parse_mesh_remote_wifi_clients_json(
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            if conn_type.starts_with("wired")
-                || conn_type.starts_with("lan")
-                || conn_type.starts_with("eth")
-            {
-                continue;
-            }
-            let band = extract_json_string(cobj, "band").unwrap_or_default();
+            let band_raw = extract_json_string(cobj, "band").unwrap_or_default();
             let phy_mode = extract_json_string(cobj, "phy_mode").unwrap_or_default();
-            let bssid = extract_json_string(cobj, "bssid").unwrap_or_default();
+            let bssid = extract_json_string(cobj, "bssid")
+                .map(|s| normalize_mesh_mac(&s))
+                .unwrap_or_default();
+            let port_label = extract_json_string(cobj, "port_label")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let signal_dbm = extract_json_i64_flex(cobj, "signal")
                 .or_else(|| extract_json_i64_flex(cobj, "signal_dbm"))
                 .or_else(|| extract_json_i64_flex(cobj, "rssi"))
                 .filter(|&v| (-120..0).contains(&v))
                 .map(|v| v as i32);
-            let is_wifi = conn_type.starts_with("wifi")
-                || conn_type.starts_with("wireless")
-                || signal_dbm.is_some()
-                || !band.trim().is_empty()
-                || (!bssid.trim().is_empty() && bssid.trim() != "00:00:00:00:00:00");
-            if !is_wifi {
+
+            let is_wired_conn = conn_type.starts_with("wired")
+                || conn_type.starts_with("lan")
+                || conn_type.starts_with("eth")
+                || (conn_type.is_empty()
+                    && !port_label.is_empty()
+                    && signal_dbm.is_none()
+                    && band_raw.trim().is_empty()
+                    && bssid.is_empty());
+            let is_wifi_conn = !is_wired_conn
+                && (conn_type.starts_with("wifi")
+                    || conn_type.starts_with("wireless")
+                    || signal_dbm.is_some()
+                    || !band_raw.trim().is_empty()
+                    || !bssid.is_empty());
+            if !is_wired_conn && !is_wifi_conn {
                 continue;
             }
+
+            let norm_band = if is_wifi_conn {
+                let mut b = normalize_mesh_band(&band_raw);
+                if b.is_empty() && !bssid.is_empty() {
+                    let mut matched: Option<&'static str> = None;
+                    let mut ambiguous = false;
+                    for rh in &radio_hints {
+                        if !rh.bssid.is_empty() && rh.bssid == bssid {
+                            match matched {
+                                None => matched = Some(rh.band),
+                                Some(prev) if prev != rh.band => {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !ambiguous {
+                        if let Some(mb) = matched {
+                            b = mb;
+                        }
+                    }
+                }
+                if b.is_empty() && bssid.is_empty() && radio_count == 1 && radio_hints.len() == 1 {
+                    b = radio_hints[0].band;
+                }
+                if b.is_empty() {
+                    b = infer_band_from_phy_mode(&phy_mode);
+                }
+                b
+            } else {
+                ""
+            };
+
             let tx_mbps = extract_json_u64(cobj, "tx_mbps")
                 .or_else(|| extract_json_u64(cobj, "tx_rate_mbps"))
                 .filter(|&v| v > 0)
@@ -145,43 +356,76 @@ pub(crate) fn parse_mesh_remote_wifi_clients_json(
                 .filter(|h| h != "*")
                 .unwrap_or_default();
 
-            let cand = MeshRemoteWifiClient {
+            let cand = MeshRemoteClient {
                 ip,
                 hostname,
-                band: band.trim().to_string(),
-                phy_mode: phy_mode.trim().to_string(),
-                signal_dbm,
+                band: norm_band.to_string(),
+                phy_mode: if is_wifi_conn {
+                    phy_mode.trim().to_string()
+                } else {
+                    String::new()
+                },
+                signal_dbm: if is_wifi_conn { signal_dbm } else { None },
                 tx_mbps,
                 rx_mbps,
                 managed_node,
+                is_wireless: is_wifi_conn,
+                node_al_mac: node_al_mac.clone(),
+                node_id: node_id.clone(),
+                bssid: if is_wifi_conn { bssid } else { String::new() },
+                port_label,
             };
             match out.get_mut(&mac) {
                 Some(prev) => {
-                    let better_sig = match (prev.signal_dbm, cand.signal_dbm) {
-                        (None, Some(_)) => true,
-                        (Some(a), Some(b)) => b > a,
-                        _ => false,
-                    };
-                    if better_sig {
+                    if cand.managed_node && !prev.managed_node {
                         *prev = cand;
+                    } else if !cand.managed_node && prev.managed_node {
+                        // Preserve managed node affiliation over unmanaged discovered neighbor
                     } else {
-                        if prev.ip.is_empty() && !cand.ip.is_empty() {
-                            prev.ip = cand.ip;
-                        }
-                        if prev.hostname.is_empty() && !cand.hostname.is_empty() {
-                            prev.hostname = cand.hostname;
-                        }
-                        if prev.band.is_empty() && !cand.band.is_empty() {
-                            prev.band = cand.band;
-                        }
-                        if prev.phy_mode.is_empty() && !cand.phy_mode.is_empty() {
-                            prev.phy_mode = cand.phy_mode;
-                        }
-                        if prev.tx_mbps.is_none() {
-                            prev.tx_mbps = cand.tx_mbps;
-                        }
-                        if prev.rx_mbps.is_none() {
-                            prev.rx_mbps = cand.rx_mbps;
+                        let replace = if cand.is_wireless && !prev.is_wireless {
+                            true
+                        } else if !cand.is_wireless && prev.is_wireless {
+                            false
+                        } else {
+                            match (prev.signal_dbm, cand.signal_dbm) {
+                                (None, Some(_)) => true,
+                                (Some(a), Some(b)) => b > a,
+                                _ => false,
+                            }
+                        };
+                        if replace {
+                            *prev = cand;
+                        } else {
+                            if prev.ip.is_empty() && !cand.ip.is_empty() {
+                                prev.ip = cand.ip;
+                            }
+                            if prev.hostname.is_empty() && !cand.hostname.is_empty() {
+                                prev.hostname = cand.hostname;
+                            }
+                            if prev.band.is_empty() && !cand.band.is_empty() {
+                                prev.band = cand.band;
+                            }
+                            if prev.phy_mode.is_empty() && !cand.phy_mode.is_empty() {
+                                prev.phy_mode = cand.phy_mode;
+                            }
+                            if prev.tx_mbps.is_none() {
+                                prev.tx_mbps = cand.tx_mbps;
+                            }
+                            if prev.rx_mbps.is_none() {
+                                prev.rx_mbps = cand.rx_mbps;
+                            }
+                            if prev.node_al_mac.is_empty() && !cand.node_al_mac.is_empty() {
+                                prev.node_al_mac = cand.node_al_mac;
+                            }
+                            if prev.node_id.is_empty() && !cand.node_id.is_empty() {
+                                prev.node_id = cand.node_id;
+                            }
+                            if prev.bssid.is_empty() && !cand.bssid.is_empty() {
+                                prev.bssid = cand.bssid;
+                            }
+                            if prev.port_label.is_empty() && !cand.port_label.is_empty() {
+                                prev.port_label = cand.port_label;
+                            }
                         }
                     }
                 }
@@ -194,22 +438,21 @@ pub(crate) fn parse_mesh_remote_wifi_clients_json(
     out
 }
 
-/// Fast TTL-cached lookup of remote Wi-Fi clients associated with Mesh / FTTR sub-nodes
-/// so Overview and Clients never misclassify sub-node wireless devices behind `lan1`/`fttr0`
-/// as wired LAN devices.
-pub(crate) fn fetch_mesh_remote_wifi_clients(
+/// Fast TTL-cached lookup of remote Wi-Fi and wired clients associated with Mesh / FTTR sub-nodes
+/// so Overview and Clients share identical node affiliation, band normalization, and online state.
+pub(crate) fn fetch_mesh_remote_clients(
     sysroot: Option<&Path>,
-) -> BTreeMap<String, MeshRemoteWifiClient> {
+) -> BTreeMap<String, MeshRemoteClient> {
     if sysroot.is_some() {
         let raw = zmesh_rpc_call(sysroot, "zmesh.nodes.list", None, 400)
             .ok()
             .or_else(|| read_fixture_json(sysroot, "tmp/zmesh_nodes.json"));
         return raw
             .as_deref()
-            .map(parse_mesh_remote_wifi_clients_json)
+            .map(parse_mesh_remote_clients_json)
             .unwrap_or_default();
     }
-    static CACHE: OnceLock<Mutex<(u64, BTreeMap<String, MeshRemoteWifiClient>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(u64, BTreeMap<String, MeshRemoteClient>)>> = OnceLock::new();
     let mtx = CACHE.get_or_init(|| Mutex::new((0, BTreeMap::new())));
     let now = monotonic_ms();
     {
@@ -222,7 +465,7 @@ pub(crate) fn fetch_mesh_remote_wifi_clients(
         zmesh_rpc_call(None, "zmesh.nodes.list", None, 400)
             .ok()
             .as_deref()
-            .map(parse_mesh_remote_wifi_clients_json)
+            .map(parse_mesh_remote_clients_json)
             .unwrap_or_default()
     } else {
         BTreeMap::new()
@@ -312,6 +555,8 @@ pub(super) fn normalize_and_partition_nodes_for_role(
         let backhaul_type = extract_json_string(obj, "backhaul_type")
             .or_else(|| extract_json_string(obj, "backhaul"))
             .unwrap_or_else(|| "ethernet".to_string());
+        let parent_mac = extract_json_string(obj, "parent_mac").unwrap_or_default();
+        let backhaul_port = extract_json_string(obj, "backhaul_port").unwrap_or_default();
         let hops = extract_json_u64(obj, "hops").unwrap_or(1);
         let link_rssi_dbm = extract_json_i64_flex(obj, "link_rssi_dbm").unwrap_or(0);
         let link_tx_mbps = extract_json_u64(obj, "link_tx_mbps").unwrap_or(0);
@@ -399,6 +644,8 @@ pub(super) fn normalize_and_partition_nodes_for_role(
         w.kv_str("role", &role);
         w.kv_str("backhaul_type", &backhaul_type);
         w.kv_str("backhaul", &backhaul_type);
+        w.kv_str("parent_mac", &parent_mac);
+        w.kv_str("backhaul_port", &backhaul_port);
         w.kv_u64("hops", hops);
         w.kv_i64("link_rssi_dbm", link_rssi_dbm);
         w.kv_i64("rssi", link_rssi_dbm);

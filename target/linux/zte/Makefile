@@ -25,7 +25,8 @@ KERNEL_PATCHVER:=7.3
 # v4.0.6 adds upstream 260 PHY/mt76/mac80211 hardening & 757 FTTR Width-1 SDT 0x0c + pure-L2 keepalive (Issue #33).
 # v4.2.1 bumps Linux 7.3.8 -> 7.3.10, adds software-only kernel tunnel flowtable offload (14f245b501/2fcd4bdb1d) & zmesh r7/r4.
 # v4.3: Phase 1 memory optimization (IPsec bpool reclaim fix, no BTF_MODULES, NR_CPUS=4, no NUMA, on-demand CIFS/NETFS/NTFS3, LZ4 ZRAM default).
-LINUX_RELEASE:=30
+# v4.6.2: 760 MLO/WOE throughput opt (IDM lock coalesce, 23 MLD vports, MBB in-place skip topology_reset, lazy CPU_DMAD_RD) & 17N6 dedicated EEPROM DTS.
+LINUX_RELEASE:=31
 
 DEVICE_TYPE:=basic
 

@@ -410,10 +410,22 @@ def make_src(work):
     tables = sources(work / 'registers')
     tables = '\n'.join(line for line in tables.splitlines()
                        if not line.startswith(('#define ZX279133_WIFI_VPORT_', '#define ZX279133_WIFI_DYN_')))
+    # Extract the exact file-scope block between the preceding function's closing
+    # brace and zx279133_wifi_idm_egress_xmit(), and compile idm_egress_xmit in
+    # real source order (BEFORE zx279133_wifi_sta_ready / zx279133_mld5_policy_ready)
+    # so missing static forward declarations fail host C compilation immediately.
+    pre_idm = wifi[:wifi.index('void zx279133_wifi_idm_egress_xmit(')]
+    idm_fwds = pre_idm.rsplit('\n}\n', 1)[1]
+    hdr_fwds = (
+        'int zx279133_wifi_peer_port(struct zx279133_eth *eth, const u8 *mac, u16 *port);\n'
+        'static struct net_device *zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport);\n'
+    )
     parts = [PREFIX, body(hdr, 'struct zx279133_wifi_sta_entry {', '};'),
              body(hdr, 'struct zx279133_wifi_ba_entry {', '};'),
              body(hdr, 'struct zx279133_mld_retire {', '};'), stub, FIXTURE,
              tables, body(woe, 'bool zte_woe_any_enabled('),
+             hdr_fwds, idm_fwds,
+             body(wifi, 'void zx279133_wifi_idm_egress_xmit('),
              body(wifi, 'static inline u32\nzx279133_wifi_slot_policy_flags('),
              body(wifi, 'static bool zx279133_wifi_sta_ready('),
              body(wifi, 'static inline u32 zx279133_wifi_mac_hash('),
@@ -434,7 +446,7 @@ def make_src(work):
              body(wifi, 'int zte_wifi_mld_ps_set('),
              body(wifi, 'int zx279133_wifi_peer_port('),
              body(wifi, 'static struct net_device *\nzx279133_mtk_woe_vport_ndev_rcu('),
-             body(wifi, 'void zx279133_wifi_idm_egress_xmit('), CASES]
+             CASES]
     return '\n'.join(parts)
 
 

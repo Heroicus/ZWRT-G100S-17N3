@@ -9,7 +9,8 @@ pub mod sys;
 pub mod zlib;
 
 use self::eeprom::{
-    compute_raw_eeprom_len, is_mtk_eeprom_magic, maybe_patch_placeholder_mac, mt76_eeprom_len,
+    apply_paramtag_wifi_macs, compute_raw_eeprom_len, is_mtk_eeprom_magic,
+    maybe_patch_placeholder_mac, mt76_eeprom_len,
 };
 use self::jffs2::extract_jffs2_file;
 use self::sys::{read_board_factory_mac, slurp_mtd_by_name, slurp_readonly, write_atomic};
@@ -115,7 +116,11 @@ where
     let mut cal_buf = cal_buf?;
     mt76_eeprom_len(&cal_buf)?;
 
-    let logs = maybe_patch_placeholder_mac(&mut cal_buf, fetch_base_mac);
+    let mut logs = Vec::new();
+    if let Some(ptag_buf) = extract_jffs2_file(part_buf, "paramtag") {
+        logs.extend(apply_paramtag_wifi_macs(&mut cal_buf, &ptag_buf));
+    }
+    logs.extend(maybe_patch_placeholder_mac(&mut cal_buf, fetch_base_mac));
     Some((cal_buf, ExtractKind::Jffs2, logs))
 }
 

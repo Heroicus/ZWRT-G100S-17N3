@@ -777,14 +777,34 @@ uc_hostapd_bss_rename(uc_vm_t *vm, size_t nargs)
 	}
 
 	for (sta = hapd->sta_list; sta; sta = sta->next) {
-		char cur_name[IFNAMSIZ + 1], new_name[IFNAMSIZ + 1];
+		char cur_name[IFNAMSIZ], new_name[IFNAMSIZ];
 
 		if (!(sta->flags & WLAN_STA_WDS) || sta->pending_wds_enable)
 			continue;
 
-		snprintf(cur_name, sizeof(cur_name), "%s.sta%d", prev_ifname, sta->aid);
-		snprintf(new_name, sizeof(new_name), "%s.sta%d", ifname, sta->aid);
-		hostapd_drv_if_rename(hapd, WPA_IF_AP_VLAN, cur_name, new_name);
+		if (sta->ifname_wds && sta->ifname_wds[0])
+			os_strlcpy(cur_name, sta->ifname_wds, sizeof(cur_name));
+		else if (hostapd_format_wds_ifname(hapd, prev_ifname, sta->aid,
+						   cur_name,
+						   sizeof(cur_name)) < 0)
+			continue;
+
+		if (hostapd_format_wds_ifname(hapd, ifname, sta->aid,
+					      new_name, sizeof(new_name)) < 0)
+			continue;
+
+		if (os_strcmp(cur_name, new_name) == 0)
+			continue;
+
+		if (hostapd_drv_if_rename(hapd, WPA_IF_AP_VLAN, cur_name,
+					  new_name) == 0 && sta->ifname_wds) {
+			char *dup = os_strdup(new_name);
+
+			if (dup) {
+				os_free(sta->ifname_wds);
+				sta->ifname_wds = dup;
+			}
+		}
 	}
 
 	if (!strncmp(hapd->conf->ssid.vlan, hapd->conf->iface, sizeof(hapd->conf->ssid.vlan)))

@@ -195,19 +195,6 @@ fn collect_home_wifi_macs_with_ifnames() -> BTreeMap<[u8; 6], (String, bool)> {
     macs
 }
 
-pub(super) fn collect_home_wifi_macs() -> Vec<[u8; 6]> {
-    let mut macs: Vec<[u8; 6]> = collect_home_wifi_macs_with_ifnames().into_keys().collect();
-    // 3. Include remote Mesh / FTTR sub-node Wi-Fi stations reported by zmeshd
-    for mac_s in crate::zmesh::fetch_mesh_remote_wifi_clients(None).keys() {
-        if let Some(m) = parse_mac_hex(mac_s) {
-            if macs.len() < 512 && !macs.contains(&m) {
-                macs.push(m);
-            }
-        }
-    }
-    macs
-}
-
 fn should_bypass_wifi7_cache(
     cached: Option<&str>,
     fetched_ms: u64,
@@ -401,6 +388,10 @@ const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
 const NL80211_STA_INFO_SIGNAL_AVG: u16 = 13;
 #[cfg(any(target_os = "linux", test))]
 const NL80211_STA_INFO_RX_BITRATE: u16 = 14;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_ACK_SIGNAL: u16 = 34;
+#[cfg(any(target_os = "linux", test))]
+const NL80211_STA_INFO_ACK_SIGNAL_AVG: u16 = 35;
 
 #[cfg(any(target_os = "linux", test))]
 const NL80211_RATE_INFO_BITRATE: u16 = 1;
@@ -615,19 +606,33 @@ fn merge_wifi_client_info(
 fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
     let mut sig_last: Option<i32> = None;
     let mut sig_avg: Option<i32> = None;
+    let mut ack_sig_last: Option<i32> = None;
+    let mut ack_sig_avg: Option<i32> = None;
 
     for (ty, val) in NlAttrIter::new(sta_info) {
         match ty {
             NL80211_STA_INFO_SIGNAL if !val.is_empty() => {
                 let dbm = (val[0] as i8) as i32;
-                if dbm < 0 {
+                if (-127..0).contains(&dbm) {
                     sig_last = Some(dbm);
                 }
             }
             NL80211_STA_INFO_SIGNAL_AVG if !val.is_empty() => {
                 let dbm = (val[0] as i8) as i32;
-                if dbm < 0 {
+                if (-127..0).contains(&dbm) {
                     sig_avg = Some(dbm);
+                }
+            }
+            NL80211_STA_INFO_ACK_SIGNAL if !val.is_empty() => {
+                let dbm = (val[0] as i8) as i32;
+                if (-127..0).contains(&dbm) {
+                    ack_sig_last = Some(dbm);
+                }
+            }
+            NL80211_STA_INFO_ACK_SIGNAL_AVG if !val.is_empty() => {
+                let dbm = (val[0] as i8) as i32;
+                if (-127..0).contains(&dbm) {
+                    ack_sig_avg = Some(dbm);
                 }
             }
             NL80211_STA_INFO_RX_BITRATE => {
@@ -659,7 +664,10 @@ fn apply_sta_info_attrs(sta_info: &[u8], entry: &mut WifiClientInfo) {
             _ => {}
         }
     }
-    if let Some(sig) = sig_avg.or(sig_last) {
+    // Wi-Fi 7 MLO stations on mac80211/mt7996e often report 0 dBm for top-level
+    // RX SIGNAL/SIGNAL_AVG while providing live firmware ACK RSSI via
+    // ACK_SIGNAL_AVG / ACK_SIGNAL. Prefer RX signal when valid, then fall back.
+    if let Some(sig) = sig_avg.or(sig_last).or(ack_sig_avg).or(ack_sig_last) {
         if entry.signal_dbm.map_or(true, |cur| sig > cur) {
             entry.signal_dbm = Some(sig);
         }
@@ -1417,6 +1425,69 @@ mod tests {
         assert_eq!(sta2.ifname, "phy0.1-ap1");
         assert_eq!(sta2.signal_dbm, Some(-52));
         assert_eq!(sta2.wifi_standard, "Wi-Fi 6");
+
+        // Wi-Fi 7 MLO STA with zeroed top-level SIGNAL/SIGNAL_AVG must fall back to
+        // ACK_SIGNAL_AVG (35) and ACK_SIGNAL (34), while valid RX SIGNAL_AVG keeps priority.
+        let mut mlo_ack = NlMsgBuilder::new(29, 0, 6);
+        mlo_ack.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        mlo_ack.put_attr(NL80211_ATTR_MAC, &[0xde, 0xf6, 0x27, 0x0c, 0xcb, 0x26]);
+        mlo_ack.put_attr(NL80211_ATTR_MLD_ADDR, &[0xde, 0xf6, 0x27, 0x0c, 0xcb, 0x26]);
+        let si_ack = mlo_ack.begin_nested(NL80211_ATTR_STA_INFO);
+        mlo_ack.put_attr(NL80211_STA_INFO_SIGNAL, &[0u8]);
+        mlo_ack.put_attr(NL80211_STA_INFO_SIGNAL_AVG, &[0u8]);
+        mlo_ack.put_attr(NL80211_STA_INFO_ACK_SIGNAL, &[(-53i8) as u8]);
+        mlo_ack.put_attr(NL80211_STA_INFO_ACK_SIGNAL_AVG, &[(-54i8) as u8]);
+        let tx_ack = mlo_ack.begin_nested(NL80211_STA_INFO_TX_BITRATE);
+        mlo_ack.put_attr_u32(NL80211_RATE_INFO_BITRATE32, 4323);
+        mlo_ack.put_attr(NL80211_RATE_INFO_EHT_MCS, &[4]);
+        mlo_ack.end_nested(tx_ack);
+        mlo_ack.end_nested(si_ack);
+
+        let mut map_ack = BTreeMap::new();
+        parse_nl80211_stations(&mlo_ack.finish(), 6, "zte-mld0", Some(-92), &mut map_ack);
+        let sta_ack = map_ack
+            .get("de:f6:27:0c:cb:26")
+            .expect("MLO STA with ACK_SIGNAL fallback");
+        assert!(sta_ack.mld_sta);
+        assert_eq!(sta_ack.signal_dbm, Some(-54));
+        assert_eq!(sta_ack.snr, Some(38));
+        assert_eq!(sta_ack.wifi_standard, "Wi-Fi 7 MLO");
+
+        // When only ACK_SIGNAL is present (no ACK_SIGNAL_AVG) and -128 sentinel is ignored.
+        let mut si_only = NlMsgBuilder::new(29, 0, 7);
+        si_only.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        si_only.put_attr(NL80211_ATTR_MAC, &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+        let n_only = si_only.begin_nested(NL80211_ATTR_STA_INFO);
+        si_only.put_attr(NL80211_STA_INFO_SIGNAL, &[(-128i8) as u8]);
+        si_only.put_attr(NL80211_STA_INFO_ACK_SIGNAL, &[(-61i8) as u8]);
+        si_only.end_nested(n_only);
+        let mut map_only = BTreeMap::new();
+        parse_nl80211_stations(&si_only.finish(), 7, "zte-mld0", Some(-92), &mut map_only);
+        assert_eq!(map_only.get("12:34:56:78:9a:bc").unwrap().signal_dbm, Some(-61));
+
+        // Primary RX SIGNAL_AVG still takes precedence over stronger ACK_SIGNAL_AVG.
+        let mut rx_pref = NlMsgBuilder::new(29, 0, 8);
+        rx_pref.push_struct(&GenlMsgHdr {
+            cmd: NL80211_CMD_NEW_STATION,
+            version: 1,
+            reserved: 0,
+        });
+        rx_pref.put_attr(NL80211_ATTR_MAC, &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbd]);
+        let n_pref = rx_pref.begin_nested(NL80211_ATTR_STA_INFO);
+        rx_pref.put_attr(NL80211_STA_INFO_SIGNAL_AVG, &[(-57i8) as u8]);
+        rx_pref.put_attr(NL80211_STA_INFO_ACK_SIGNAL_AVG, &[(-48i8) as u8]);
+        rx_pref.end_nested(n_pref);
+        let mut map_pref = BTreeMap::new();
+        parse_nl80211_stations(&rx_pref.finish(), 8, "zte-mld0", Some(-92), &mut map_pref);
+        assert_eq!(map_pref.get("12:34:56:78:9a:bd").unwrap().signal_dbm, Some(-57));
 
         // P1-6: nlmsg_seq == 0 must be ignored when expected_seq != 0, NLM_F_DUMP_INTR returns
         // Interrupted, and NLMSG_ERROR with negative errno returns Error(err).

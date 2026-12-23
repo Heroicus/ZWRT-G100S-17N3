@@ -67,6 +67,80 @@ fttr_board_unsupported() {
 	return 0
 }
 
+fttr_pid_is_zombie() {
+	local pid="$1"
+	[ -r "/proc/$pid/status" ] || return 1
+	grep -q '^State:[[:space:]]*[ZX]' "/proc/$pid/status" 2>/dev/null
+}
+
+fttr_pid_is_zte_fttrd() {
+	local pid="$1" comm="" cmdline=""
+	case "$pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$pid" -gt 0 ] 2>/dev/null || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	fttr_pid_is_zombie "$pid" && return 1
+	if [ -r "/proc/$pid/comm" ]; then
+		comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+		[ "$comm" = "zte-fttrd" ] && return 0
+	fi
+	if [ -r "/proc/$pid/cmdline" ]; then
+		cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+		case "$cmdline" in
+			*zte-fttrd*) return 0 ;;
+		esac
+	fi
+	return 1
+}
+
+fttr_bool_is_true() {
+	local lc
+	lc="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+	case "$lc" in
+		1|true|yes|on|enabled) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_fttr_anon_enabled_cb() {
+	local sec="$1" en=""
+	case "$sec" in
+		cfg[0-9a-f]*)
+			config_get en "$sec" enabled ""
+			[ -n "$en" ] && _FTTR_ANON_EN="$en"
+			;;
+	esac
+}
+
+fttr_uci_enabled() {
+	local val=""
+	_FTTR_ANON_EN=""
+	if command -v config_load >/dev/null 2>&1; then
+		config_load zte_fttr
+		config_get val global enabled ""
+		if [ -z "$val" ]; then
+			config_foreach _fttr_anon_enabled_cb fttr
+			val="$_FTTR_ANON_EN"
+		fi
+	else
+		val="$(uci -q get zte_fttr.global.enabled 2>/dev/null || true)"
+		if [ -z "$val" ]; then
+			local idx=0 v=""
+			while uci -q get "zte_fttr.@fttr[$idx]" >/dev/null 2>&1; do
+				v="$(uci -q get "zte_fttr.@fttr[$idx].enabled" 2>/dev/null || true)"
+				[ -n "$v" ] && val="$v"
+				idx=$((idx + 1))
+			done
+		fi
+	fi
+	if [ -n "$val" ] && fttr_bool_is_true "$val"; then
+		printf '1\n'
+	else
+		printf '0\n'
+	fi
+}
+
 # FerroOS 4.0 P0-07 / Red-Team P1 #7: bidirectional single-OLT-owner mutex check.
 # Returns 0 if a live competing stack (zwrt-olt / zte-miniolt) or unparseable lock holds
 # /var/lock/ferro-olt-owner.lock; cleans verified-dead stale locks and returns 1 if free.
@@ -97,31 +171,122 @@ fttr_owner_lock_held_by_competitor() {
 	[ "$cur_owner" = "zte-fttrd" ] && return 1
 
 	# Verified live competitor holding /dev/peripheral -> hard reject!
-	if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null; then
+	if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null && ! fttr_pid_is_zombie "$cur_pid"; then
 		logger -t zte-fttrd -p daemon.err "OLT_OWNER_CONFLICT: /dev/peripheral exclusively held by $cur_owner (pid=$cur_pid) at $OLT_OWNER_LOCK; refusing zte-fttrd action"
 		return 0
 	fi
 
-	# Holder PID is verified dead (ESRCH): clear stale lockfile safely.
+	# Holder PID is verified dead (ESRCH/zombie): clear stale lockfile safely.
 	logger -t zte-fttrd -p daemon.warn "removing stale OLT owner lock from dead $cur_owner (pid=$cur_pid)"
 	rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
 	return 1
 }
 
+fttr_read_own_lock_pid() {
+	local cur_owner="" cur_pid="" line
+	[ -f "$OLT_OWNER_LOCK" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			owner=*) cur_owner="${line#owner=}" ;;
+			pid=*) cur_pid="${line#pid=}" ;;
+		esac
+	done < "$OLT_OWNER_LOCK"
+	[ "$cur_owner" = "zte-fttrd" ] || return 1
+	case "$cur_pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$cur_pid"
+	return 0
+}
+
 fttr_release_own_owner_lock() {
-	local cur_owner="" line
+	local cur_owner="" cur_pid="" line
 	[ -f "$OLT_OWNER_LOCK" ] || return 0
 	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in
 			owner=*) cur_owner="${line#owner=}" ;;
+			pid=*) cur_pid="${line#pid=}" ;;
 		esac
 	done < "$OLT_OWNER_LOCK"
-	[ "$cur_owner" = "zte-fttrd" ] && rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
+	[ "$cur_owner" = "zte-fttrd" ] || return 0
+	if [ -n "$cur_pid" ] && fttr_pid_is_zte_fttrd "$cur_pid"; then
+		return 0
+	fi
+	rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
+	return 0
+}
+
+fttr_own_daemon_running() {
+	local lock_pid pid
+	lock_pid="$(fttr_read_own_lock_pid 2>/dev/null || true)"
+	if [ -n "$lock_pid" ] && fttr_pid_is_zte_fttrd "$lock_pid"; then
+		return 0
+	fi
+	if command -v pidof >/dev/null 2>&1; then
+		for pid in $(pidof zte-fttrd 2>/dev/null || true); do
+			fttr_pid_is_zte_fttrd "$pid" && return 0
+		done
+	fi
+	return 1
+}
+
+# Drain any remaining zte-fttrd process AFTER procd_kill has deleted the instance
+# (so procd cannot respawn it), ensuring laser-off teardown completes before quiescing
+# hardware and releasing /var/lock/ferro-olt-owner.lock.
+fttr_drain_own_daemon() {
+	local lock_pid pid tries=0 alive=0
+	lock_pid="$(fttr_read_own_lock_pid 2>/dev/null || true)"
+
+	# Procd has already sent SIGTERM; also signal any non-procd stray zte-fttrd PID.
+	if [ -n "$lock_pid" ] && fttr_pid_is_zte_fttrd "$lock_pid"; then
+		kill -TERM "$lock_pid" 2>/dev/null || true
+	fi
+	if command -v pidof >/dev/null 2>&1; then
+		for pid in $(pidof zte-fttrd 2>/dev/null || true); do
+			fttr_pid_is_zte_fttrd "$pid" && kill -TERM "$pid" 2>/dev/null || true
+		done
+	fi
+
+	while [ "$tries" -lt 25 ]; do
+		alive=0
+		if [ -n "$lock_pid" ] && fttr_pid_is_zte_fttrd "$lock_pid"; then
+			alive=1
+		elif command -v pidof >/dev/null 2>&1; then
+			for pid in $(pidof zte-fttrd 2>/dev/null || true); do
+				if fttr_pid_is_zte_fttrd "$pid"; then
+					alive=1
+					break
+				fi
+			done
+		fi
+		[ "$alive" -eq 0 ] && return 0
+		sleep 0.2 2>/dev/null || sleep 1
+		tries=$((tries + 1))
+	done
+
+	if [ -n "$lock_pid" ] && fttr_pid_is_zte_fttrd "$lock_pid"; then
+		kill -KILL "$lock_pid" 2>/dev/null || true
+	fi
+	if command -v pidof >/dev/null 2>&1; then
+		for pid in $(pidof zte-fttrd 2>/dev/null || true); do
+			fttr_pid_is_zte_fttrd "$pid" && kill -KILL "$pid" 2>/dev/null || true
+		done
+	fi
+	sleep 0.2 2>/dev/null || sleep 1
 	return 0
 }
 
 fttr_oem_init_running() {
 	[ -x "/etc/init.d/$1" ] && "/etc/init.d/$1" running >/dev/null 2>&1
+}
+
+fttr_oem_running() {
+	local pkg
+	for pkg in zte-miniolt zwrt-olt; do
+		[ -x "/etc/init.d/$pkg" ] || continue
+		fttr_oem_init_running "$pkg" && return 0
+	done
+	return 1
 }
 
 # The OEM mini-OLT stacks (zte-miniolt route A, zwrt-olt route B) drive the
@@ -183,6 +348,15 @@ fttr_set_kdat_enable() {
 	[ -w "$p" ] && printf '%s\n' "$want" > "$p" 2>/dev/null || true
 }
 
+fttr_assert_laser_off() {
+	local p
+	for p in /sys/bus/spi/devices/*/fttr_ctrl /sys/bus/spi/drivers/zx279201/*/fttr_ctrl; do
+		if [ -w "$p" ]; then
+			printf 'tx_disable=1\n' > "$p" 2>/dev/null || true
+		fi
+	done
+}
+
 fttr_quiesce_hw() {
 	local p cur
 	p="$(fttr_miniolt_power_path || true)"
@@ -192,6 +366,7 @@ fttr_quiesce_hw() {
 	if [ "$cur" = "1" ] && [ -x /usr/sbin/zte-fttrd ]; then
 		/usr/sbin/zte-fttrd --stop-hw >/dev/null 2>&1 || true
 	fi
+	fttr_assert_laser_off
 	fttr_set_kdat_enable 0
 	[ -w /sys/class/net/fttr0/device/fttr_onu_mask ] && printf '0x00000000\n' > /sys/class/net/fttr0/device/fttr_onu_mask 2>/dev/null || true
 	[ -d /sys/class/net/fttr0 ] && ip link set dev fttr0 down >/dev/null 2>&1 || true
@@ -207,7 +382,7 @@ start_service() {
 	fttr_board_unsupported && return 0
 	fttr_hw_present || return 0
 
-	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
+	enabled="$(fttr_uci_enabled)"
 	if [ "$enabled" != "1" ]; then
 		if fttr_owner_lock_held_by_competitor || fttr_oem_active; then
 			logger -t zte-fttrd -p daemon.notice "competing OLT owner active; leaving downstream hardware untouched"
@@ -277,21 +452,47 @@ start_service() {
 }
 
 stop_service() {
-	fttr_hw_present || return 0
-	# Never shut down hardware owned by a live competing OLT stack.
+	# Never touch hardware owned by a live competing OLT stack.
 	fttr_owner_lock_held_by_competitor && return 0
-	fttr_oem_active && return 0
-	fttr_lock
-	fttr_quiesce_hw
-	fttr_release_own_owner_lock
-	fttr_unlock
+	if fttr_oem_running; then
+		fttr_release_own_owner_lock
+		return 0
+	fi
+	if fttr_own_daemon_running; then
+		# Immediately cut downstream laser before procd_kill terminates zte-fttrd;
+		# service_stopped() drains the process, quiesces HW, and cleans the owner lock
+		# after procd_kill cancels respawn.
+		if command -v ubus >/dev/null 2>&1; then
+			ubus call zte.fttr action '{"cmd":"laser_off"}' >/dev/null 2>&1 || true
+		fi
+		return 0
+	fi
+	if fttr_hw_present; then
+		fttr_lock
+		fttr_quiesce_hw
+		fttr_release_own_owner_lock
+		fttr_unlock
+	else
+		fttr_release_own_owner_lock
+	fi
 }
 
-# stop takes the service out of procd together with its reload trigger. With
-# FTTR switched off keep it registered, without an instance: switching it on
-# through uci and reload_config alone then starts it again.
+# stop takes the service out of procd together with its reload trigger. Drain any
+# remaining zte-fttrd process now that procd_kill has cancelled respawn, quiesce
+# downstream hardware + laser, and release our own OLT owner lock. With FTTR
+# switched off keep it registered without an instance so enabling via UCI +
+# reload_config starts it cleanly.
 service_stopped() {
-	[ "$(uci -q get zte_fttr.global.enabled)" = 1 ] && return 0
+	fttr_drain_own_daemon
+	if ! fttr_owner_lock_held_by_competitor && ! fttr_oem_running && fttr_hw_present; then
+		fttr_lock
+		fttr_quiesce_hw
+		fttr_release_own_owner_lock
+		fttr_unlock
+	else
+		fttr_release_own_owner_lock
+	fi
+	[ "$(fttr_uci_enabled)" = "1" ] && return 0
 	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
 	procd_close_service
 }
@@ -305,7 +506,7 @@ reload_service() {
 
 	fttr_board_unsupported && return 0
 	fttr_hw_present || return 0
-	enabled="$(uci -q get zte_fttr.global.enabled || echo 0)"
+	enabled="$(fttr_uci_enabled)"
 	if [ "$enabled" != "1" ]; then
 		stop
 		return 0

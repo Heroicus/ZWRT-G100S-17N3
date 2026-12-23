@@ -9,68 +9,69 @@ authority_classes:
   managed:
     description: >-
       High-risk reachability and security domains where misconfiguration can brick
-      management access, drop broadband, or break core routing. Mandatory WAL
-      persistence, precheck, independent txguard confirmation, and early-boot
-      crash rollback.
+      management access, drop broadband, or break core routing. Direct OpenWrt
+      native /etc/config/* UCI writes with atomic file persistence, precheck,
+      and ferro-net-tx timed confirmation / automatic rollback for management-path
+      network edits.
     state_machine:
       - Staging
       - Precheck
-      - Journaled_WAL
+      - Snapshot_Backed
       - Applied
       - Observing
       - Confirmed
       - RolledBack
     write_sequence_invariants:
-      - "fsync(candidate_gen_file) + fsync(parent_dir)"
-      - "fsync(pending_wal_file) + fsync(parent_dir)"
-      - "spawn independent procd txguard and verify READY handshake"
-      - "apply bounded-timeout idempotent projection"
-      - "explicit confirmation on expected management path + health probes"
-      - "atomic HEAD switch -> cleanup Pending -> txguard exit"
-    external_drift_policy: "reject_silent_overwrite_return_three_way_diff"
+      - "fsync(temp_uci_file) + atomic_rename + fsync(parent_dir)"
+      - "capture /tmp/ferro-net-tx pre-edit snapshot for management-path network edits"
+      - "arm ferro-net-tx timed rollback timer before network reload"
+      - "apply bounded-timeout idempotent native OpenWrt UCI commit and service reload"
+      - "explicit confirmation via POST /api/v2/tx/confirm on expected management path"
+      - "confirm committed -> cleanup /tmp/ferro-net-tx snapshot and disarm rollback timer"
+    external_drift_policy: "native_uci_direct_read_write_authoritative"
     domains:
       - id: network_core
         uci_configs: ["network"]
-        authoritative_adapter: "txcfg-network"
+        authoritative_adapter: "native-uci-network"
         managed_objects: ["lan_management_ip", "wan_uplink", "bridges", "vlans", "port_roles", "base_routes"]
-        rollback_class: "txguard_auto_rollback"
-        default_confirm_timeout_s: 60
+        rollback_class: "ferro_net_tx_auto_rollback"
+        default_confirm_timeout_s: 90
       - id: wireless_core
         uci_configs: ["wireless"]
-        authoritative_adapter: "txcfg-wireless"
+        authoritative_adapter: "native-uci-wireless"
         managed_objects: ["radios", "primary_ssids", "security_encryption", "mlo_in_place", "dfs_cn_guard", "guest_wifi"]
-        rollback_class: "txguard_auto_rollback"
+        rollback_class: "ferro_net_tx_auto_rollback"
         default_confirm_timeout_s: 90
       - id: firewall_core
         uci_configs: ["firewall"]
-        authoritative_adapter: "txcfg-firewall"
+        authoritative_adapter: "native-uci-firewall"
         managed_objects: ["management_access", "zones", "core_forward", "dnat_snat_dmz", "ipsets", "flowtable_admission", "fullcone"]
-        rollback_class: "txguard_auto_rollback"
-        default_confirm_timeout_s: 60
+        rollback_class: "ferro_net_tx_auto_rollback"
+        default_confirm_timeout_s: 90
       - id: dhcp_dns_core
         uci_configs: ["dhcp"]
-        authoritative_adapter: "txcfg-dhcp-dns"
+        authoritative_adapter: "native-uci-dhcp-dns"
         managed_objects: ["dhcp_pools", "static_leases", "dns_forwarders", "dns_records", "dns_security", "ipv6_ra_dhcpv6"]
-        rollback_class: "txguard_auto_rollback"
-        default_confirm_timeout_s: 60
+        rollback_class: "ferro_net_tx_auto_rollback"
+        default_confirm_timeout_s: 90
       - id: pon_uplink
         uci_configs: ["pon"]
-        authoritative_adapter: "txcfg-pon"
+        authoritative_adapter: "native-uci-pon"
         managed_objects: ["pon_mode", "loid_sn_mac_auth", "me332_security", "service_bindings"]
-        rollback_class: "txguard_auto_rollback"
+        rollback_class: "ferro_net_tx_auto_rollback"
         default_confirm_timeout_s: 90
       - id: multiwan_routing
         uci_configs: ["multidial", "ferro_routing"]
-        authoritative_adapter: "txcfg-multiwan"
+        authoritative_adapter: "native-uci-multiwan"
         managed_objects: ["line_identities", "policy_rules", "failover_health", "stale_flow_convergence"]
-        rollback_class: "txguard_auto_rollback"
-        default_confirm_timeout_s: 60
+        rollback_class: "ferro_net_tx_auto_rollback"
+        default_confirm_timeout_s: 90
       - id: system_access
         uci_configs: ["dropbear", "uhttpd", "ferro_auth"]
-        authoritative_adapter: "txcfg-access"
-        managed_objects: ["admin_credentials_vault", "ssh_dropbear_instances", "ssh_authorized_keys", "https_uhttpd", "recovery_entry"]
-        rollback_class: "txguard_auto_rollback"
-        default_confirm_timeout_s: 60
+        authoritative_adapter: "native-uci-access"
+        managed_objects: ["admin_credentials_native_uci", "ssh_dropbear_instances", "ssh_authorized_keys", "https_uhttpd", "recovery_entry"]
+        rollback_class: "ferro_net_tx_auto_rollback"
+        default_confirm_timeout_s: 90
 
   structured:
     description: >-
@@ -206,7 +207,7 @@ legacy_second_writers_consolidation:
   - writer: "luci.zte-pon rpcd multidial backend"
     source: "package/zte/luci-app-zte-pon/root/usr/libexec/rpcd/luci.zte-pon"
     touched_configs: ["network", "firewall", "multidial"]
-    consolidation_target: "txcfg-multiwan"
+    consolidation_target: "native-uci-multiwan"
   - writer: "zte-iptv-ctl apply"
     source: "package/zte/zte-rs/crates/zte-iptv/src/ctl/apply.rs"
     touched_configs: ["network", "firewall", "zte_iptv"]
@@ -260,15 +261,14 @@ ota_and_upgrade_contract:
       - version_build_sequence_match
       - board_id_and_overlay_valid
       - migration_bundle_checksum_and_schema_valid
-      - head_generation_valid
-      - required_secret_refs_recoverable
-      - core_projection_consistent
+      - native_uci_configs_valid
+      - native_uci_credentials_intact
+      - core_uci_services_consistent
       - management_lan_reachable
       - ferro_apid_ready
       - pon_management_interface_registered
     wan_internet_required_for_confirm: false
-  vault_cross_upgrade_rules:
-    retained_secret_revs: "HEAD + configured rollback window generations"
-    mode_a_auto_boot: "prevents export/git/unprivileged leaks; not offline NAND extraction proof"
-    mode_b_external_unlock: "explicit locked-boot state awaiting external unlock before secret-dependent WAN/VPN start"
+  backup_cross_upgrade_rules:
+    native_backup_format: "openwrt_tar_gz via /api/v2/system/backup/archive and /api/v2/system/backup/restore"
+    redacted_preview: "GET /api/v2/system/backup returns in-memory redacted /etc/config/* snapshot with zero shadow files"
     cross_board_rebind: "regenerates board identity bindings, never copies factory caldata or paramtag"

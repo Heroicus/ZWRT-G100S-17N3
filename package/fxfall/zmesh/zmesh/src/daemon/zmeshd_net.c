@@ -82,20 +82,35 @@ void zmeshd_net_refresh_slaves(struct zmeshd_net *net)
 		net->slave_count = 0U;
 		memset(net->slave_ifidx, 0, sizeof(net->slave_ifidx));
 		memset(net->slave_ifname, 0, sizeof(net->slave_ifname));
+		memset(net->slave_macs, 0, sizeof(net->slave_macs));
 		(void)snprintf(brif_dir, sizeof(brif_dir), "/sys/class/net/%.15s/brif", net->bridge);
 		d = opendir(brif_dir);
 		if (d) {
 			struct dirent *de;
+			int qfd = (net->l2_fd >= 0) ? net->l2_fd : socket(AF_INET, SOCK_DGRAM, 0);
+			bool close_qfd = (net->l2_fd < 0 && qfd >= 0);
+
 			while ((de = readdir(d)) != NULL && net->slave_count < ZMESHD_NET_MAX_SLAVES) {
 				unsigned int sidx;
+				size_t slot;
 				if (de->d_name[0] == '.')
 					continue;
 				sidx = if_nametoindex(de->d_name);
 				if (sidx == 0U)
 					continue;
-				(void)snprintf(net->slave_ifname[net->slave_count],
+				slot = net->slave_count++;
+				(void)snprintf(net->slave_ifname[slot],
 					       sizeof(net->slave_ifname[0]), "%.15s", de->d_name);
-				net->slave_ifidx[net->slave_count++] = (int)sidx;
+				net->slave_ifidx[slot] = (int)sidx;
+				if (qfd >= 0) {
+					struct ifreq sifr;
+					memset(&sifr, 0, sizeof(sifr));
+					(void)snprintf(sifr.ifr_name, sizeof(sifr.ifr_name),
+						       "%.15s", de->d_name);
+					if (ioctl(qfd, SIOCGIFHWADDR, &sifr) == 0)
+						memcpy(net->slave_macs[slot],
+						       sifr.ifr_hwaddr.sa_data, 6U);
+				}
 				if (net->l2_fd >= 0) {
 					mreq.mr_ifindex = (int)sidx;
 					(void)setsockopt(net->l2_fd, SOL_PACKET,
@@ -103,6 +118,8 @@ void zmeshd_net_refresh_slaves(struct zmeshd_net *net)
 							 &mreq, sizeof(mreq));
 				}
 			}
+			if (close_qfd)
+				(void)close(qfd);
 			(void)closedir(d);
 		}
 	}

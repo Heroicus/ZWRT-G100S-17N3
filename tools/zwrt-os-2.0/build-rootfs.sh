@@ -125,7 +125,10 @@ e_machine = struct.unpack_from("<H", data, 18)[0]
 if e_machine != 183:
     sys.exit(f"Not an AArch64 ELF binary (e_machine={e_machine}): {p}")
 if not allow_legacy and b"zwrt-init" not in data:
-    print(f"WARNING: {p} does not contain 'zwrt-init' marker (pass --allow-legacy-core to suppress)", file=sys.stderr)
+    sys.exit(
+        f"ERROR: {p} does not contain 'zwrt-init' applet (standalone ZWRT-OS 2.0 init was retired; "
+        f"pass --allow-legacy-core with a compatible historical zwrt-core binary)"
+    )
 PY
 
 # Prepare staging workspace
@@ -188,7 +191,6 @@ ZWRT_20_APPLETS=(
     zte-mesh
     zte-miniolt
     zte-mcp
-    zwrt-cfg
     zwrt-flight
     zwrt-sandbox
     zwrt-sysupgrade
@@ -488,7 +490,7 @@ EOF
 
 cat > "${STAGE}/etc/zwrt/config.toml" <<'EOF'
 # ZWRT-OS 2.0 Declarative Single-File System Configuration
-# Schema aligned 1:1 with zwrt-txcfg (60s commit confirmed + automatic rollback).
+# Schema for standalone ZWRT-OS 2.0 daemons (zwrt-init / zwrt-netd / zwrt-fw / zwrt-wifid / zwrt-dnsdhcp).
 
 [system]
 hostname = "ZWRT-G100S"

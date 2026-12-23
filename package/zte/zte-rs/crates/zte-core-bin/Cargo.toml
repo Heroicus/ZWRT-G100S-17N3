@@ -13,22 +13,11 @@ path = "src/main.rs"
 zte-sys = { path = "../zte-sys" }
 zte-hal = { optional = true, path = "../zte-hal" }
 
-# ZWRT-OS 2.0 core OS subsystems (16 crates)
-zwrt-txcfg = { optional = true, path = "../zwrt-txcfg" }
+# FerroOS control-plane & telemetry subsystems
 zwrt-flight = { optional = true, path = "../zwrt-flight" }
-zwrt-init = { optional = true, path = "../zwrt-init" }
-zwrt-sandbox = { optional = true, path = "../zwrt-sandbox" }
-zwrt-sysupgrade = { optional = true, path = "../zwrt-sysupgrade" }
 zwrt-netd = { optional = true, path = "../zwrt-netd" }
-zwrt-dnsdhcp = { optional = true, path = "../zwrt-dnsdhcp" }
 zwrt-fw = { optional = true, path = "../zwrt-fw" }
-zwrt-wifid = { optional = true, path = "../zwrt-wifid" }
-zte-mesh = { optional = true, path = "../zte-mesh" }
-zte-miniolt = { optional = true, path = "../zte-miniolt" }
-zte-agentd = { optional = true, path = "../zte-agentd" }
-zte-mcp = { optional = true, path = "../zte-mcp" }
 ferro-apid = { optional = true, path = "../ferro-apid" }
-zwrt-cockpit = { optional = true, path = "../zwrt-cockpit" }
 zte-ota = { path = "../zte-ota" }
 zwrt-olt = { path = "../zwrt-olt" }
 
@@ -45,7 +34,4 @@ zte-pon-mgr = { path = "../zte-pon-mgr" }
 [features]
 default = ["production"]
 production = []
-ferro-api = ["production", "dep:ferro-apid", "dep:zwrt-flight", "dep:zwrt-txcfg", "dep:zwrt-fw", "dep:zwrt-netd", "dep:zte-hal"]
-native-os = ["production", "dep:zte-hal", "dep:zwrt-txcfg", "dep:zwrt-flight", "dep:zwrt-init", "dep:zwrt-sandbox", "dep:zwrt-sysupgrade", "dep:zwrt-netd", "dep:zwrt-dnsdhcp", "dep:zwrt-fw", "dep:zwrt-wifid", "dep:zte-mesh", "dep:zte-miniolt"]
-cockpit = ["native-os", "dep:zte-agentd", "dep:zte-mcp", "dep:zwrt-cockpit"]
-experimental = ["cockpit"]
+ferro-api = ["production", "dep:ferro-apid", "dep:zwrt-flight", "dep:zwrt-fw", "dep:zwrt-netd", "dep:zte-hal"]

@@ -19,22 +19,13 @@ pub struct Applet {
     pub entry: AppletFn,
 }
 
-/// Legacy & convenience symlink aliases resolved to canonical applets in `APPLETS`.
-///
-/// Covers extra symlinks installed by `tools/zwrt-os-2.0/build-rootfs.sh` and
-/// convenience aliases without duplicating entries in `--list`.
+/// Legacy & convenience symlink aliases resolved to canonical applets in `APPLETS`
+/// without duplicating entries in `--list`.
 pub const SYMLINK_ALIASES: &[(&str, &str)] = &[
-    ("sysupgrade", "zwrt-sysupgrade"),
     ("zte-pon-omci", "zte-pond"),
     ("zte-sqm-ctl", "sqm-npu-ctl"),
     ("omcproxy", "zte-iptv-omcproxy"),
     ("msd", "zte-iptv-msd"),
-    ("zwrt-agentd", "zte-agentd"),
-    ("zwrt-mesh", "zte-mesh"),
-    ("zwrt-miniolt", "zte-miniolt"),
-    ("zwrt-mcp", "zte-mcp"),
-    ("zte-hal", "zwrt-hal"),
-    ("zwrt-txcfg", "zwrt-cfg"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,8 +71,8 @@ pub fn find_applet(applets: &[Applet], name: &str) -> Option<usize> {
 /// Resolve raw process `argv` into a concrete dispatch `Action`.
 ///
 /// ABI contract (#15, #66): every applet receives C-style `argv` where `argv[0]` is
-/// ALWAYS the canonical applet basename (e.g. `"cpupin"`, `"zte-pondctl"`, `"init"`,
-/// `"zwrt-init"`), and `argv[1..]` are the CLI flags/arguments after it.
+/// ALWAYS the canonical applet basename (e.g. `"cpupin"`, `"zte-pondctl"`, `"ferro-apid"`,
+/// `"zwrt-olt"`), and `argv[1..]` are the CLI flags/arguments after it.
 pub fn resolve(applets: &[Applet], raw_args: &[String]) -> Action {
     let prog = raw_args
         .first()
@@ -196,11 +187,11 @@ mod tests {
             entry: dummy_b,
         },
         Applet {
-            name: "zwrt-init",
+            name: "ferro-apid",
             entry: dummy_c,
         },
         Applet {
-            name: "init",
+            name: "zwrt-olt",
             entry: dummy_c,
         },
         Applet {
@@ -208,7 +199,7 @@ mod tests {
             entry: dummy_a,
         },
         Applet {
-            name: "zwrt-sysupgrade",
+            name: "sqm-npu-ctl",
             entry: dummy_b,
         },
     ];
@@ -228,12 +219,12 @@ mod tests {
             }
         );
 
-        let init_act = resolve(SAMPLE, &s(&["/sbin/init", "--check-plan"]));
+        let olt_act = resolve(SAMPLE, &s(&["/usr/sbin/zwrt-olt", "--help"]));
         assert_eq!(
-            init_act,
+            olt_act,
             Action::Run {
                 applet_index: 3,
-                argv: s(&["init", "--check-plan"]),
+                argv: s(&["zwrt-olt", "--help"]),
             }
         );
 
@@ -246,12 +237,12 @@ mod tests {
             }
         );
 
-        let sysup_act = resolve(SAMPLE, &s(&["/sbin/sysupgrade", "--inspect", "a.bin"]));
+        let sqm_act = resolve(SAMPLE, &s(&["/usr/sbin/zte-sqm-ctl", "status"]));
         assert_eq!(
-            sysup_act,
+            sqm_act,
             Action::Run {
                 applet_index: 5,
-                argv: s(&["zwrt-sysupgrade", "--inspect", "a.bin"]),
+                argv: s(&["sqm-npu-ctl", "status"]),
             }
         );
     }
@@ -272,13 +263,13 @@ mod tests {
 
         let act2 = resolve(
             SAMPLE,
-            &s(&["/sbin/zwrt-core", "zwrt-init", "--check-plan", "--json"]),
+            &s(&["/sbin/zwrt-core", "ferro-apid", "--check-config"]),
         );
         assert_eq!(
             act2,
             Action::Run {
                 applet_index: 2,
-                argv: s(&["zwrt-init", "--check-plan", "--json"]),
+                argv: s(&["ferro-apid", "--check-config"]),
             }
         );
     }
@@ -324,12 +315,12 @@ mod tests {
     fn formats_list_and_usage_with_engine_banner() {
         let list = format_list(SAMPLE);
         assert!(list.contains("cpupin\n"));
-        assert!(list.contains("zwrt-init\n"));
+        assert!(list.contains("ferro-apid\n"));
         let usage = format_usage(SAMPLE, Some("nope"));
         assert!(usage.contains("ZWRT-OS 2.1.0"));
         assert!(usage.contains("ZTE_RS_ENGINE"));
         assert!(usage.contains("unknown applet: nope"));
         assert!(usage.contains("cpupin"));
-        assert!(usage.contains("zwrt-init"));
+        assert!(usage.contains("ferro-apid"));
     }
 }

@@ -72,7 +72,6 @@ ZWRT_20_APPLETS = (
     "zte-mesh",
     "zte-miniolt",
     "zte-mcp",
-    "zwrt-cfg",
     "zwrt-flight",
     "zwrt-sandbox",
     "zwrt-sysupgrade",

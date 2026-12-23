@@ -73,24 +73,47 @@ function fitTxt(s, max, f) {
   return w <= max ? [str, Math.ceil(w)] : [`${out || str[0] || ''}…`, Math.min(max, Math.ceil(w))];
 }
 
-function cliLink(c) {
-  const t = String(c?.conn_type || c?.access_type || '').toLowerCase(), f = String(c?.interface || c?.ifname || '');
+export function cliLink(c) {
+  const t = String(c?.conn_type || c?.access_type || c?.kind || '').trim().toLowerCase();
+  const conn = String(c?.connection || '').trim().toLowerCase();
+  const f = String(c?.interface || c?.ifname || '').trim();
+  const ifaceLo = f.toLowerCase();
+  const rawBand = String(c?.band || '').trim().toLowerCase();
+  const rawStd = String(c?.wifi_standard || '').trim().toLowerCase();
   const r = c?.signal_dbm ?? c?.rssi ?? c?.signal, okR = r != null && Number.isFinite(+r) && +r < 0;
   const spd = +(c?.port_speed_mbps || c?.tx_rate_mbps || c?.tx_mbps || c?.rx_rate_mbps || c?.rx_mbps || 0);
-  if (/^(wired|lan|eth)/.test(t) || !(t[0] === 'w' || c?.access === 'MLO' || c?.mld_sta || c?.wifi_standard || c?.band || okR || /^(phy|wl|ra|ap|zte-mld)/i.test(f))) {
+
+  const explicitWired = /^(wired|lan|eth)/.test(t) || conn === 'wired' || conn === 'mesh_eth' || ifaceLo === 'mesh-eth';
+  const explicitWifi = /^(wifi|wireless|wlan|mlo)/.test(t)
+    || /^(wifi|mesh_(?:2g|5g|6g|wifi))/.test(conn)
+    || /^mesh-(?:2(?:\.?4)?g?|5g|6g|wifi)$/.test(ifaceLo)
+    || /^(phy|wl|ra|ap|zte-mld)/i.test(f)
+    || c?.access === 'MLO' || c?.mld_sta === true || Boolean(rawStd) || Boolean(rawBand) || okR;
+
+  if (explicitWired || !explicitWifi) {
     const p = /^lan\d/i.test(f) ? f.toUpperCase() : c?.port_label || 'LAN', s = fmtSpd(spd);
     return { wifi: 0, rssi: -999, label: s ? `${p} · ${s}` : p, color: 'var(--green-dot)' };
   }
-  const rawBand = String(c?.band || '').toLowerCase();
-  const ifaceLo = f.toLowerCase();
-  const isMloSta = c?.mld_sta === true || (c?.mld_sta !== false && (c?.access === 'MLO' || /\bmlo\b/.test(rawBand)));
-  const bf = `${rawBand} ${ifaceLo}`;
+
+  const isMloSta = c?.mld_sta === true || (c?.mld_sta !== false && (c?.access === 'MLO' || /\bmlo\b/.test(rawBand) || conn === 'wifi_mlo' || /\bmlo\b/.test(rawStd)));
+  const bf = `${rawBand} ${conn} ${ifaceLo} ${rawStd}`;
   const band = isMloSta ? 'MLO'
-    : /6g|6\s*ghz|phy\d+\.2|phy2|radio2|mesh-6g/.test(bf) ? '6G'
-    : /5g|5\s*ghz|phy\d+\.1|phy1|radio1|wlan1|rax|ra1|mesh-5g/.test(bf) ? '5G'
-    : /2\.?4|2g|phy\d+\.0|phy0|radio0|wlan0|ra0|mesh-2/.test(bf) ? '2.4G'
+    : /\b6g\b|6\s*ghz|phy\d+\.2\b|phy2\b|radio2\b|mesh[-_]6g|wifi_6g/.test(bf) ? '6G'
+    : /\b5g\b|5\s*ghz|phy\d+\.1\b|phy1\b|radio1\b|wlan1\b|rax\d*|ra1\b|mesh[-_]5g|wifi_5g/.test(bf) ? '5G'
+    : /(?:^|[\s_-])2\.?4(?:\s*g(?:hz)?)?\b|\b2g\b|phy\d+\.0\b|phy0\b|radio0\b|wlan0\b|ra0\b|mesh[-_]2(?:\.?4)?g?|wifi_2g/.test(bf) ? '2.4G'
     : 'Wi-Fi';
   return { wifi: 1, rssi: okR ? +r : -999, label: okR ? `${band} · ${Math.round(+r)} dBm` : spd > 0 ? `${band} · ${Math.round(spd)}M` : band, color: 'var(--blue)' };
+}
+
+export function isLocalClientAssoc(g) {
+  if (!g || g.online === false) return false;
+  if (g.via_mesh === true) return false;
+  if (nMac(g.mesh_node || g.parent_mac || g.parent_al_mac || g.node_mac) || String(g.mesh_node || g.parent_node_id || '').trim()) return false;
+  const conn = String(g.connection || '').trim().toLowerCase();
+  if (conn.startsWith('mesh_')) return false;
+  const iface = String(g.interface || g.ifname || '').trim().toLowerCase();
+  if (g.via_mesh === false) return Boolean(iface || conn);
+  return Boolean(iface && !iface.startsWith('mesh-'));
 }
 
 function bhOf(n, isRoot = false) {
@@ -110,7 +133,7 @@ function bhOf(n, isRoot = false) {
     const bp = n?.backhaul_port ? `${String(n.backhaul_port).toUpperCase()} ` : '';
     return { k: 'wired', tone: 'ok', label: `${bp}有线${spd ? ` · ${spd}` : '回程'}`, color: 'var(--green-dot)', dash: null };
   }
-  return { k: 'unknown', tone: 'muted', label: raw || '回程未知', color: 'var(--muted)', dash: '4,4' };
+  return { k: 'unknown', tone: 'muted', label: (raw && raw !== 'unknown') ? raw : '回程未知', color: 'var(--muted)', dash: '4,4' };
 }
 
 async function mPost(ctx, body, okMsg, reload, b, busy, ro, closeModal = false) {
@@ -275,25 +298,41 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
   const mk = (node, isD, i) => {
     const e = { node, disc: isD, bh: bhOf(node, !i), key: !i ? '__root__' : nMac(macOf(node)) || String(node.node_id || node.ip || i), p: null, ch: [], clis: [], _s: new Set() };
     for (const k of [nMac(node?.al_mac), nMac(node?.mac), nMac(node?.br_mac), String(node?.node_id || '').trim().toLowerCase()]) if (k) { if (!byRef.has(k)) byRef.set(k, e); if (k.includes(':')) mIds.add(k); }
+    for (const r of Array.isArray(node?.radios) ? node.radios : []) {
+      const bm = nMac(r?.bssid);
+      if (bm && !byRef.has(bm)) byRef.set(bm, e);
+    }
     if (node?.ip) mIds.add(String(node.ip).trim());
     return e;
   };
   const root = mk(rn, false, 0);
   const kids = [...managed.map((n, i) => mk(n, false, i + 1)), ...disc.map((n, i) => mk(n, true, managed.length + i + 1))];
-  const pRef = (o) => nMac(o?.parent_mac || o?.uplink_mac || o?.parent_al_mac || o?.ap_mac || o?.node_mac) || String(o?.parent_node_id || o?.mesh_node || '').trim().toLowerCase();
+  const findNodeByRefs = (o) => {
+    if (!o || o.via_mesh === false) return null;
+    const refs = [
+      nMac(o.mesh_node),
+      String(o.mesh_node || '').trim().toLowerCase(),
+      nMac(o.parent_mac),
+      nMac(o.parent_al_mac),
+      nMac(o.uplink_mac),
+      nMac(o.node_mac),
+      String(o.parent_node_id || '').trim().toLowerCase(),
+      nMac(o.ap_mac),
+      nMac(o.bssid),
+    ];
+    for (const k of refs) {
+      if (k && byRef.has(k)) return byRef.get(k);
+    }
+    return null;
+  };
   for (const e of kids) {
-    let pe = byRef.get(pRef(e.node)) || null;
+    let pe = findNodeByRefs(e.node);
     for (let x = pe; x; x = x.p) if (x === e) { pe = null; break; }
     (e.p = pe || root).ch.push(e);
   }
   const sortR = (a) => { a.sort((x, y) => (x.disc - y.disc) || (isOn(y.node) - isOn(x.node)) || String(x.node.room || x.node.name || '').localeCompare(String(y.node.room || y.node.name || ''))); a.forEach((x) => sortR(x.ch)); };
   sortR(root.ch);
 
-  const isLocalAssoc = (g) => {
-    if (!g || g.online === false) return false;
-    const iface = String(g.interface || g.ifname || '').trim().toLowerCase();
-    return Boolean(iface && !iface.startsWith('mesh-'));
-  };
   const claimed = new Set();
   const addC = (e, raw) => {
     const g = gMap.get(nMac(raw?.mac)), c = g ? { ...g } : {};
@@ -312,13 +351,13 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
     for (const rc of Array.isArray(e.node.clients) ? e.node.clients : []) {
       const m = nMac(rc?.mac);
       if (e !== root && rc?.age_ms != null && +rc.age_ms > 120000) continue;
-      if (isUnmanaged && m && isLocalAssoc(gMap.get(m))) continue;
+      if (isUnmanaged && m && isLocalClientAssoc(gMap.get(m))) continue;
       if (e !== root || !claimed.has(m)) addC(e, rc);
     }
   }
   for (const gc of clients) {
     if (gc?.online === false || claimed.has(nMac(gc?.mac))) continue;
-    const dst = byRef.get(pRef(gc));
+    const dst = findNodeByRefs(gc);
     addC(dst && (dst === root || isOn(dst.node)) ? dst : root, gc);
   }
   for (const e of [root, ...kids]) e.clis.sort((x, y) => (y._l.wifi - x._l.wifi) || (x._l.wifi ? y._l.rssi - x._l.rssi : 0) || cliNm(x).localeCompare(cliNm(y)));

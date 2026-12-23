@@ -169,7 +169,7 @@ log "2.1 Checking zwrt-core native ARM64 musl execution (--version / --list)..."
 CORE_VER="$(run_applet zwrt-core --version)"
 CORE_LIST="$(run_applet zwrt-core --list)"
 [[ -n "$CORE_VER" ]] || die "zwrt-core --version returned empty output"
-for req_app in zwrt-init zte-agentd zwrt-netd zwrt-dnsdhcp zwrt-fw zwrt-sysupgrade zwrt-hal zwrt-cfg zwrt-flight zwrt-cockpit zte-mcp; do
+for req_app in zwrt-init zte-agentd zwrt-netd zwrt-dnsdhcp zwrt-fw zwrt-sysupgrade zwrt-hal zwrt-flight zwrt-cockpit zte-mcp; do
     echo "$CORE_LIST" | grep -qw "$req_app" || die "zwrt-core --list missing 2.0 applet: ${req_app}"
 done
 pass "Gate 2.1 (zwrt-core native musl banner: ${CORE_VER})"
@@ -296,13 +296,11 @@ run_applet zwrt-sysupgrade --inspect "$IMG_G100P" > "${WORK}/inspect-g100p.out"
 pass "Gate 2.6 (zwrt-sysupgrade --inspect PASS on both G100S & G100P .bin)"
 
 # 2.7 Auxiliary 2.0 applets native smoke check
-log "2.7 Running auxiliary 2.0 applets (zwrt-hal, zwrt-cockpit, zwrt-flight, zwrt-cfg)..."
+log "2.7 Running auxiliary 2.0 applets (zwrt-hal, zwrt-cockpit, zwrt-flight)..."
 run_applet zwrt-hal boards --json > "${WORK}/hal-boards.json"
 run_applet zwrt-cockpit verify > "${WORK}/cockpit-verify.out"
 run_applet zwrt-flight status > "${WORK}/flight-status.out" || true
-run_applet zwrt-cfg validate --config "${ROOTFS_G100S}/etc/zwrt/config.toml" > "${WORK}/cfg-validate.out" 2>/dev/null \
-    || run_applet zwrt-cfg validate "${ROOTFS_G100S}/etc/zwrt/config.toml" > "${WORK}/cfg-validate.out"
-pass "Gate 2.7 (zwrt-hal, zwrt-cockpit, zwrt-cfg native ARM64 checks)"
+pass "Gate 2.7 (zwrt-hal, zwrt-cockpit, zwrt-flight native ARM64 checks)"
 
 # Emit combined JSON report if requested
 if [[ -n "$JSON_REPORT" ]]; then

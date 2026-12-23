@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.6.1 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 4.6.2 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -81,7 +81,6 @@ const mkTabs = (its, cur, lbl, onPick) => {
 };
 const sel = (opts, val, cls = 'select', a) => mkSel(opts, val, { class: cls, ...a });
 const errS = (e) => String(e?.message || e);
-const dict = (m, v, fb) => m[String(v || '').toLowerCase()] || fb;
 const fMhz = (k) => (Number.isFinite(+k) && +k > 0 ? `${Math.round(+k / 1000)} MHz` : '--');
 const fGov = (g) => { const k = String(g || '').trim().toLowerCase(); return GOV[k] || k || '未采集'; };
 const nearF = (a, t) => (!a.length || a.includes(t) ? t : a.reduce((b, f) => (Math.abs(f - t) < Math.abs(b - t) ? f : b), a[0]));
@@ -89,10 +88,6 @@ const clock = () => new Date().toTimeString().slice(0, 8);
 const fmtVer = (r) => String(r || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
 const fVer = (r) => { const v = fmtVer(r); return !v || v.toLowerCase() === 'n/a' ? '待采集' : v; };
 const fTopo = (t) => (t === 'single_ubi_no_rescue' ? '单系统 UBI（无救援分区）' : t === 'single_ubi_with_rescue' ? '单系统 UBI（含救援分区）' : '标准 UBI');
-const fTx = (p) => dict({ idle: '已就绪', applied: '待确认', pending_confirm: '待确认', confirmed: '已确认', staging: '提交中', journaled: '提交中', rolled_back: '已回退' }, p, '已就绪');
-const fDis = (v) => dict({ none: '无中断', zero_disruption: '无中断', minimal: '极低影响', service_reload: '服务重载', wireless_reassoc: '无线重连', moderate: '中等影响', management_reconnect_expected: '管理口短暂重连', high: '较高影响', reboot: '需重启' }, v, v ? String(v) : '低影响');
-const fRb = (v) => dict({ automatic: '自动回退', confirmed_tx: '超时自动回退', txguard_auto_rollback: '超时自动回退保护', manual: '手动回退', none: '无自动回退' }, v, v ? String(v) : '事务保护');
-const fOp = (v) => dict({ add: '新增', create: '新增', set: '修改', update: '修改', modify: '修改', remove: '删除', delete: '删除' }, v, v ? String(v) : '变更');
 const fProc = (r) => ({ R: ['ok', '运行中 (R)'], S: ['muted', '休眠 (S)'], I: ['muted', '空闲 (I)'], D: ['warn', '磁盘等待 (D)'], T: ['warn', '暂停 (T)'], Z: ['danger', '僵尸 (Z)'] }[String(r || '').trim().charAt(0).toUpperCase()] || ['muted', r || '常规']);
 
 function mkPills(items, cur, onPick) {
@@ -1121,80 +1116,20 @@ async function logsTab(ctx, initMode = 'syslog') {
 // View 4: Backup & Maintenance (`system/backup` | `system/maintenance`)
 // ---------------------------------------------------------------------------
 
-function openImportModal(ctx, curToml, curGen, onDone) {
-  let okT = null; let okG = curGen;
-  const ta = h('textarea', { class: 'textarea mono', rows: 10, placeholder: '粘贴或导入 TOML…' });
-  ta.value = '';
-  const rHost = stk(10);
-  const reset = () => { okT = null; apBtn.disabled = true; };
-  ta.addEventListener('input', reset);
-  const fIn = h('input', { type: 'file', accept: '.toml,.txt,text/plain', style: { display: 'none' } });
-  fIn.addEventListener('change', async () => {
-    const f = fIn.files?.[0];
-    if (!f) return;
-    try { const c = typeof f.text === 'function' ? await f.text() : ''; ta.value = c; reset(); clr(rHost); rHost.appendChild(A('info', `已读取 ${f.name}`, `${c.split(/\r?\n/).length} 行，点击「检查配置」预检。`)); }
-    catch (e) { ctx.store.toast(`读取失败：${errS(e)}`, 'danger'); }
-  });
-
-  const chkBtn = mkB('检查配置', 'btn-primary', async () => {
-    const c = ta.value.trim();
-    if (!c) { clr(rHost); rHost.appendChild(A('warn', '请输入配置', '选择 .toml 或粘贴内容。')); return; }
-    chkBtn.disabled = true; chkBtn.textContent = '预检中…'; reset();
-    try {
-      const r = await ctx.api.post('/api/system/backup', { config_toml: c }, { timeoutMs: 20000 });
-      clr(rHost);
-      const ok = Boolean(r?.preflight_ok);
-      const chg = Array.isArray(r?.normalized_changes) ? r.normalized_changes : [];
-      const warns = [...(Array.isArray(r?.warnings) ? r.warnings : []), ...(Array.isArray(r?.impact?.shared_fault_domain_warnings) ? r.impact.shared_fault_domain_warnings : [])];
-      const confs = Array.isArray(r?.conflicts) ? r.conflicts : [];
-      const doms = Array.isArray(r?.impact?.affected_domains) ? r.impact.affected_domains : [];
-      rHost.appendChild(A(ok ? 'ok' : 'danger', ok ? '预检通过' : '发现冲突',
-        `${chg.length} 项变更 · ${doms.length ? doms.join('、') : '无变更'} · ${fDis(r?.estimated_disruption)} · ${fRb(r?.rollback_class)}${r?.expected_management_path ? ` · 入口 ${r.expected_management_path}` : ''}`));
-      if (warns.length) rHost.appendChild(A('warn', `注意 (${warns.length})`, warns.map((w) => (typeof w === 'string' ? w : (w?.message || JSON.stringify(w)))).join('；')));
-      if (confs.length) rHost.appendChild(A('danger', `冲突 (${confs.length})`, confs.map((x) => (typeof x === 'string' ? x : `${x.path || ''}: ${x.message || x.code || ''}`)).join('；')));
-      if (chg.length) {
-        const ls = chg.slice(0, 12).map((x) => (typeof x === 'string' ? x : `${fOp(x.operation || x.op || x.action)}: ${x.path || x.key || '项'}`));
-        if (chg.length > 12) ls.push(`… 其余 ${chg.length - 12} 项`);
-        rHost.appendChild(h('pre', { class: 'code-block', style: { maxHeight: '140px' } }, ls.join('\n')));
-      }
-      if (ok) { okT = c; okG = r?.base_generation ?? curGen; apBtn.disabled = false; }
-    } catch (e) { clr(rHost); rHost.appendChild(A('danger', '校验未通过', errS(e))); }
-    finally { chkBtn.disabled = false; chkBtn.textContent = '检查配置'; }
-  });
-
-  const apBtn = mkB('确认导入', 'btn-danger', async () => {
-    if (!okT || ta.value.trim() !== okT) { ctx.store.toast('配置已变，请重检', 'warn'); reset(); return; }
-    apBtn.disabled = true; apBtn.textContent = '导入中…';
-    try {
-      const pl = { config_toml: okT, ...(Number.isFinite(+okG) && +okG >= 0 ? { expected_generation: +okG } : {}) };
-      const r = await ctx.api.post('/api/tx/commit', pl, { timeoutMs: 25000 });
-      ctx.store.closeModal();
-      const nc = Boolean(r?.confirmation_required || r?.phase === 'applied' || r?.status === 'pending');
-      ctx.store.toast(nc ? '已提交，请在顶部确认保留' : '配置快照已提交', nc ? 'warn' : 'ok');
-      await ctx.store.refreshTxStatus();
-      if (onDone) await onDone();
-    } catch (e) { clr(rHost); rHost.appendChild(A('danger', '导入失败', errS(e))); apBtn.disabled = false; apBtn.textContent = '确认导入'; }
-  }, { disabled: true });
-
-  ctx.store.openModal('导入 / 预检 TOML 快照', stk(12, fIn,
-    h('div', { class: 'spread' }, row(8, mkB('选择 .toml', 'btn-sm', () => fIn.click()), mkB('载入当前快照', 'btn-sm btn-ghost', () => { ta.value = curToml || ''; reset(); clr(rHost); rHost.appendChild(A('info', '已载入快照', '密码已脱敏，修改后点「检查配置」。')); })), B('muted', 'TOML')),
-    fld('配置快照', ta), rHost), mFoot(ctx, chkBtn, apBtn));
-}
-
-function archiveCard(ctx, nandRo) {
+function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', restoreUrl = '/api/system/backup/restore') {
   const locked = isRo(ctx);
-  const bdg = B('info', 'OpenWrt .tar.gz');
+  const bdg = B('info', 'sysupgrade 归档');
   const setB = (t, s) => { bdg.className = `badge badge-${t}`; bdg.textContent = s; };
   const host = stk(12); const eHost = h('div', null);
   const fIn = h('input', { type: 'file', accept: '.tar.gz,.tgz,application/gzip,application/x-gzip', style: { display: 'none' } });
   let card = null;
 
-  const dlBtn = mkB('下载完整备份', 'btn-sm btn-primary', async () => {
+  const dlBtn = mkB('下载完整配置包', 'btn-sm btn-primary', async () => {
     clr(eHost);
-    if (typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') { h('a', { href: '/api/system/backup/archive', download: `ferroos-backup-${nowStamp()}.tar.gz` }).click(); return; }
+    if (typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') { h('a', { href: archiveUrl, download: `ferroos-backup-${nowStamp()}.tar.gz` }).click(); return; }
     dlBtn.disabled = true; dlBtn.textContent = '打包中…';
     try {
-      const res = await fetchTimed('/api/system/backup/archive', { method: 'GET' }, 60000);
+      const res = await fetchTimed(archiveUrl, { method: 'GET' }, 60000);
       if (!res.ok) {
         on401(ctx, res);
         const txt = await res.text().catch(() => '');
@@ -1207,7 +1142,7 @@ function archiveCard(ctx, nandRo) {
     } catch (e) {
       const m = errS(e);
       eHost.appendChild(A('danger', '生成备份失败', m)); ctx.store.toast(`下载失败：${m}`, 'danger');
-    } finally { dlBtn.disabled = false; dlBtn.textContent = '下载完整备份'; }
+    } finally { dlBtn.disabled = false; dlBtn.textContent = '下载完整配置包'; }
   });
 
   function confirmRestore(file) {
@@ -1221,7 +1156,7 @@ function archiveCard(ctx, nandRo) {
       clr(mE); go.disabled = true; go.textContent = '恢复中…';
       try {
         const prevBootId = await readBootId();
-        await uploadBin(ctx, '/api/system/backup/restore', file, { ct: 'application/gzip' });
+        await uploadBin(ctx, restoreUrl, file, { ct: 'application/gzip' });
         ctx.store.closeModal();
         ctx.store.toast('配置已恢复，设备重启中…', 'warn');
         mountProbe(ctx, host, () => card, { waitSec: 60, prevBootId, title: '正在应用备份并重启，请勿断电！', detail: `已恢复 ${name} (${fmtBytes(sz)})，约 60 秒恢复。`, onBadge: setB });
@@ -1236,12 +1171,64 @@ function archiveCard(ctx, nandRo) {
   const rDis = locked || nandRo;
   host.appendChild(eHost);
   if (nandRo) host.appendChild(A('warn', 'NAND 只读守卫生效', '仅支持下载备份，已锁定覆写恢复。'));
-  host.appendChild(h('div', { class: 'spread', style: { gap: '12px', flexWrap: 'wrap' } },
-    h('div', null, h('div', { style: { fontWeight: 600, fontSize: '13.5px' } }, '完整实机配置归档 (sysupgrade -b/-r)'), hint(locked ? '回放态仅支持下载' : '含完整 /etc/config、SSH 与网络配置')),
-    mkB('上传 .tar.gz 恢复', '', () => { if (!rDis) fIn.click(); }, { disabled: rDis })
+  host.appendChild(h('div', { class: 'switch-row' },
+    h('div', null, h('div', { style: { fontWeight: 620 } }, '一键下载完整配置包 (.tar.gz)'), hint('通过 OpenWrt 原生 sysupgrade -b 打包完整 /etc/config/*、SSH、IPsec 与网络配置')),
+    dlBtn
   ));
-  card = C(hd(row(8, h('h3', null, '配置备份与恢复'), bdg), dlBtn), stk(12, fIn, host));
+  host.appendChild(h('div', { class: 'switch-row' },
+    h('div', null, h('div', { style: { fontWeight: 620 } }, '上传 .tar.gz 恢复配置'), hint(nandRo ? 'NAND 只读守卫已锁定覆写恢复' : locked ? '回放只读态已锁定恢复操作' : '上传先前导出的 .tar.gz / .tgz 备份包并重启生效')),
+    mkB('上传 .tar.gz 恢复', 'btn-sm', () => { if (!rDis) fIn.click(); }, { disabled: rDis })
+  ));
+  card = C(hd(h('h3', null, '系统配置备份与恢复（OpenWrt 原生 .tar.gz）'), bdg), stk(12, fIn, host));
   return card;
+}
+
+function uciSummaryCard(ctx, bk, bE, reload) {
+  if (bE) {
+    return C(
+      hd(row(8, h('h3', null, '原生 UCI 配置摘要 (/etc/config/*)'), B('warn', '读取异常')), mkB('刷新', 'btn-sm', reload)),
+      errRetry('读取原生 UCI 配置失败', bE, reload)
+    );
+  }
+  const pkgs = Array.isArray(bk?.packages) ? bk.packages : [];
+  const pkgCount = bk?.package_count != null && Number.isFinite(+bk.package_count) ? +bk.package_count : pkgs.length;
+  const failedPkgs = Array.isArray(bk?.failed_packages) ? bk.failed_packages : [];
+  const uciSha = String(bk?.uci_sha256 || '').trim();
+  const uciText = String(bk?.uci_snapshot || '');
+  const redacted = bk?.secrets_redacted !== false;
+  const lines = uciText ? uciText.split(/\r?\n/).length : 0;
+  const totalPkgBytes = pkgs.reduce((acc, p) => acc + Math.max(0, Number(p?.size_bytes || 0)), 0);
+  const snapBytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(uciText).length : uciText.length;
+
+  const previewBody = stk(12,
+    hint('仅用于只读查看与故障排查，明文密码与密钥已自动脱敏；备份恢复请使用上方 OpenWrt 原生 .tar.gz 归档。'),
+    uciSha ? kv([['完整 SHA-256 指纹', uciSha, MN_S]]) : null,
+    pkgs.length ? h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+      ...pkgs.map((p) => B('muted', `${p?.name || '--'} · ${fmtBytes(Number(p?.size_bytes || 0))}`))) : null,
+    h('div', { class: 'row', style: { gap: '8px', ...ST_END } },
+      mkB('复制配置', 'btn-sm', () => copyText(ctx, uciText, '已复制脱敏 UCI 配置')),
+      mkB('下载 .txt', 'btn-sm btn-primary', () => {
+        if (!uciText.trim()) { ctx.store.toast('暂无可下载的 UCI 配置内容', 'warn'); return; }
+        const fn = `ferroos-uci-${nowStamp()}.txt`;
+        const ok = saveTxt(fn, uciText);
+        ctx.store.toast(ok ? `已下载 ${fn}` : '浏览器不支持下载', ok ? 'ok' : 'warn');
+      })
+    ),
+    h('pre', { class: 'code-block', style: { maxHeight: '340px' } }, uciText || '暂无 UCI 配置内容')
+  );
+
+  return C(
+    hd(row(8, h('h3', null, '原生 UCI 配置摘要 (/etc/config/*)'), B(redacted ? 'ok' : 'info', redacted ? '只读 · 已脱敏' : '只读查看')), mkB('刷新', 'btn-sm', reload)),
+    stk(12,
+      failedPkgs.length ? A('warn', `部分配置文件读取失败 (${failedPkgs.length})`, failedPkgs.map((x) => (typeof x === 'string' ? x : (x?.name || String(x)))).join('、')) : null,
+      h('div', { class: 'stat-grid' },
+        S('配置文件数量', `${pkgCount} 个`, totalPkgBytes > 0 ? `/etc/config/* · ${fmtBytes(totalPkgBytes)}` : '/etc/config/* 原生配置', pkgCount > 0 ? 'ok' : 'neutral'),
+        S('指纹摘要 (SHA-256)', uciSha ? `${uciSha.slice(0, 12)}…` : '--', uciSha ? '实时汇总校验指纹' : '未生成指纹', uciSha ? 'info' : 'neutral'),
+        S('只读预览规模', `${lines} 行`, `${fmtBytes(snapBytes)} · ${redacted ? '敏感字段已脱敏' : '标准导出'}`, 'ok')
+      ),
+      det('展开只读脱敏 UCI 配置预览', B('muted', `${lines} 行 · 只读`), previewBody, false)
+    )
+  );
 }
 
 function maintCard(ctx, nandRo) {
@@ -1297,45 +1284,65 @@ function maintCard(ctx, nandRo) {
   return card;
 }
 
-async function backupTab(ctx, reload, { openLedger = false } = {}) {
-  const [bS, lS, gS] = await Promise.allSettled([ctx.api.get('/api/system/backup', T15), ctx.api.get('/api/tx/ledger', T15), ctx.api.get('/api/system/general', T15)]);
+function netTxLedgerCard(ctx, led, lE, reload) {
+  const locked = isRo(ctx);
+  const pend = led?.pending_tx && typeof led.pending_tx === 'object' ? led.pending_tx : null;
+  const phase = String(led?.current_phase || (pend ? 'pending_confirm' : 'idle'));
+  const sha = String(led?.live_config_sha256 || '').trim();
+  const pkgs = +(led?.package_count || 0);
+  const acts = [];
+  if (pend && !locked) {
+    acts.push(mkB('确认保留改动', 'btn-sm btn-primary', async () => {
+      try {
+        await ctx.api.post('/api/tx/confirm', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
+        ctx.store.toast('网络改动已确认生效', 'ok');
+        await ctx.store.refreshTxStatus();
+        await reload();
+      } catch (e) { ctx.store.toast(`确认失败：${errS(e)}`, 'danger'); }
+    }));
+    acts.push(mkB('立即回滚', 'btn-sm btn-danger', async () => {
+      try {
+        await ctx.api.post('/api/tx/rollback', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
+        ctx.store.toast('已受理回滚并恢复原配置', 'warn');
+        await ctx.store.refreshTxStatus();
+        await reload();
+      } catch (e) { ctx.store.toast(`回滚失败：${errS(e)}`, 'danger'); }
+    }));
+  }
+  const body = stk(12,
+    lE ? A('warn', '读取网络事务状态失败', lE) : null,
+    pend
+      ? A('warn', `存在待确认的网络变更（剩余 ${+(pend.remaining_sec || 0)} 秒自动回滚）`, `事务 ID：${pend.tx_id || '--'} · 阶段：${pend.phase || phase}。若连接正常请点击确认，超时将自动恢复 /etc/config/network。`)
+      : A('ok', '当前无待确认的网络回滚事务', '所有网络与系统配置均直接以 OpenWrt 原生 /etc/config/* 为准；危险改网操作自动启用限时回滚保护。'),
+    h('div', { class: 'stat-grid' },
+      S('当前状态', pend ? '待确认' : '空闲', pend ? `ID ${pend.tx_id || '--'}` : phase, pend ? 'warn' : 'ok'),
+      S('原生 UCI 包', `${pkgs} 个`, '/etc/config/*', 'info'),
+      S('配置摘要', sha ? sha.slice(0, 12) : '--', '原生 UCI SHA-256', 'neutral')
+    ),
+    acts.length ? row(...acts) : null
+  );
+  return C(hd(h('h3', null, '网络事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), body);
+}
+
+async function backupTab(ctx, reload, { showLedger = false } = {}) {
+  const reqs = [ctx.api.get('/api/system/backup', T15), ctx.api.get('/api/system/general', T15)];
+  if (showLedger) reqs.push(ctx.api.get('/api/tx/ledger', T15));
+  const [bS, gS, lS] = await Promise.allSettled(reqs);
   const bk = bS.status === 'fulfilled' ? bS.value : null;
   const bE = bS.status === 'rejected' ? errS(bS.reason) : '';
-  const led = lS.status === 'fulfilled' ? lS.value : null;
-  const lE = lS.status === 'rejected' ? errS(lS.reason) : '';
   const nandRo = Boolean((gS.status === 'fulfilled' ? gS.value : null)?.heyang_nand_read_only_guard);
-  const locked = isRo(ctx);
-  const toml = String(bk?.toml || '');
-  const lines = toml ? toml.split(/\r?\n/).length : 0;
-  const bytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(toml).length : toml.length;
-  const genN = +(led?.head_generation || 0);
-  const ents = Array.isArray(led?.entries) ? led.entries : [];
+  const led = lS && lS.status === 'fulfilled' ? lS.value : null;
+  const lE = lS && lS.status === 'rejected' ? errS(lS.reason) : '';
+  const archiveUrl = typeof bk?.archive_endpoint === 'string' && bk.archive_endpoint.startsWith('/api/') ? bk.archive_endpoint : '/api/system/backup/archive';
+  const restoreUrl = typeof bk?.restore_endpoint === 'string' && bk.restore_endpoint.startsWith('/api/') ? bk.restore_endpoint : '/api/system/backup/restore';
 
-  const body = stk(12,
-    bE ? A('warn', '读取 TOML 失败', bE) : null,
-    lE ? A('warn', '读取台账失败', lE) : null,
-    A('info', '脱敏声明式快照', '已自动隐藏明文密码，用于预检审计；完整实机备份请优先使用上方 .tar.gz。'),
-    h('div', { class: 'stat-grid' },
-      S('事务版本', genN > 0 ? `#${genN}` : '基线', fTx(led?.current_phase), 'info'),
-      S('快照规模', `${lines} 行`, `${fmtBytes(bytes)} · TOML`, 'neutral'),
-      S('凭据安全', bk?.secrets_redacted !== false ? '零明文' : '标准', '敏感密钥已脱敏', 'ok')
-    ),
-    ents.length ? T([
-      { key: 'generation', label: '代际', mono: true, render: (r) => `#${r.generation ?? '--'}` },
-      { key: 'tx_id', label: '事务 ID', mono: true, render: (r) => r.tx_id || '--' },
-      { key: 'config_sha256', label: '指纹', mono: true, render: (r) => (r.config_sha256 ? `${String(r.config_sha256).slice(0, 16)}…` : '--') },
-      { key: 'status', label: '状态', align: 'right', render: (r) => B(r.status === 'confirmed' ? 'ok' : 'info', fTx(r.status)) },
-    ], ents, '暂无台账') : null,
-    h('div', { class: 'row', style: { gap: '8px', ...ST_END } },
-      mkB('复制快照', 'btn-sm', () => copyText(ctx, toml, '已复制配置')),
-      mkB('下载 .toml', 'btn-sm', () => { const fn = `ferroos-config-${nowStamp()}.toml`; const ok = saveTxt(fn, toml); ctx.store.toast(ok ? `已下载 ${fn}` : '不支持下载', ok ? 'ok' : 'warn'); }),
-      mkB('导入 / 预检配置', 'btn-sm btn-primary', () => openImportModal(ctx, toml, genN, reload), { disabled: locked })
-    ),
-    h('pre', { class: 'code-block', style: { maxHeight: '320px' } }, toml || '暂无快照')
+  return stk(
+    16,
+    showLedger ? netTxLedgerCard(ctx, led, lE, reload) : null,
+    archiveCard(ctx, nandRo, archiveUrl, restoreUrl),
+    uciSummaryCard(ctx, bk, bE, reload),
+    maintCard(ctx, nandRo)
   );
-
-  return stk(16, archiveCard(ctx, nandRo), maintCard(ctx, nandRo),
-    det('高级：脱敏配置快照 (TOML) 与事务台账', B('muted', genN > 0 ? `#${genN}` : 'TOML'), body, openLedger));
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,7 +1367,7 @@ export async function renderView(ctx, subRoute) {
       else if (act === 'services') host.appendChild(await svcCronTab(ctx, st, st.svcTab));
       else if (act === 'logs') host.appendChild(await logsTab(ctx, subRoute === 'processes' ? 'processes' : 'syslog'));
       else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, paint, st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));
-      else host.appendChild(await backupTab(ctx, paint, { openLedger: subRoute === 'transactions' || subRoute === 'ledger' }));
+      else host.appendChild(await backupTab(ctx, paint, { showLedger: subRoute === 'ledger' || subRoute === 'transactions' }));
     } catch (e) { host.appendChild(A('danger', '加载失败', errS(e))); }
   }
 

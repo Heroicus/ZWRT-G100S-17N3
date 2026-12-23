@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Real backend subsystem integrations for `ferro-apid` (zero stubs, zero AI/MCP):
-//! - `zwrt-txcfg`: generational WAL transactions, `evaluate_tx_diff`, `SecretVault`
-//!   zero-plaintext sealing (`save_atomic_sealed` / `seal_config_secrets`), `TxGuardHandshake`,
-//!   3-class authority, and external drift detection
+//! - `ferro-net-tx` (`wan_mode`): native OpenWrt `/etc/config/network` transactional
+//!   confirm/rollback guard with automatic watchdog recovery
 //! - `zte-sqm-ctl`: 32-slot ZX279133 NPU hardware MAC rate-limit manager (strict reject on 33rd)
 //! - `zte-npu-ctl` + `zwrt-netd`: Multi-WAN physical topology, Patch 749 binding + ioctl flush, FTTR matrix
 //! - `zwrt-fw`: PolicyMetadataContract (`ct mark` SQM-exclusive vs disjoint `meta mark` planes)
@@ -17,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zte_npu_ctl::fttr::{
+    clear_stale_olt_owner_lock_with_root, disable_uci_stack_with_root,
     inspect_olt_ownership_with_root, probe_fttr_capabilities_with,
     resolve_olt_conflict_with_root, FttrSupportTier, OltControllerStack,
 };
@@ -39,21 +39,15 @@ use zte_sqm_ctl::hw_slots::{
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sqm_ctl::uci::UciDoc;
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{cstr_from_buf, monotonic_ms, realtime_sec, signal, SIGINT, SIGTERM};
+use zte_sys::libc_ffi::{cstr_from_buf, monotonic_ms, signal, SIGINT, SIGTERM};
 use zwrt_fw::PolicyMetadataContract;
 use zwrt_netd::multiwan::MULTIWAN_FWMARK_MASK;
-use zwrt_txcfg::{
-    adopt_external_drift, begin_tx_at, check_expired_at, confirm_tx_at, detect_external_drift,
-    evaluate_tx_diff, recover_incomplete_tx_at, rollback_tx_at, seal_config_secrets, tx_status,
-    write_file_atomic, AuthorityRegistry, HeadManifest, SecretVault, TxDiffRequest, TxError,
-    TxGuardHandshake, TxGuardState, TxOptions, TxPhase, ZwrtConfig,
-};
 
 use crate::auth::AuthConfig;
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
-use crate::infra::sys::is_live_openwrt_sysroot;
+use crate::infra::sys::{is_live_openwrt_sysroot, write_file_atomic};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D,
 };
@@ -342,209 +336,29 @@ fn is_live_zte_core() -> bool {
     is_live_openwrt_sysroot(None) && Path::new("/usr/sbin/zte-core").exists()
 }
 
-/// Read authoritative `(head_valid, config_gen, phase_str)` from `zwrt-txcfg`.
-pub fn read_tx_health(state_dir: &Path, config_path: &Path) -> (bool, u64, String) {
-    let head = HeadManifest::load(state_dir);
-    let status = tx_status(state_dir);
-    match (head, status) {
-        (Ok(Some(h)), Ok(st)) => {
-            let valid = !st.phase.is_in_flight() || config_path.exists();
-            (valid, h.generation, st.phase.as_str().to_string())
-        }
-        (Ok(None), Ok(st)) => {
-            let valid = !matches!(st.phase, TxPhase::Staging | TxPhase::Journaled);
-            (valid, st.generation, st.phase.as_str().to_string())
-        }
-        _ => (false, 0, "corrupt".to_string()),
+/// Read authoritative `(head_valid, config_gen, phase_str)` from native OpenWrt UCI and `ferro-net-tx`.
+pub fn read_tx_health(sysroot: Option<&Path>) -> (bool, u64, String) {
+    let cfg_dir = resolve_in_sysroot(sysroot, "/etc/config");
+    let cfg_ok = if is_live_openwrt_sysroot(sysroot) {
+        fs::read_dir(&cfg_dir).is_ok()
+            && fs::metadata(cfg_dir.join("system")).is_ok()
+            && fs::metadata(cfg_dir.join("network")).is_ok()
+    } else if cfg_dir.exists() {
+        fs::read_dir(&cfg_dir).is_ok()
+    } else {
+        true
+    };
+    if !cfg_ok {
+        return (false, 0, "degraded".to_string());
+    }
+    if crate::wan_mode::net_tx_status(sysroot).is_some() {
+        (true, 0, "applied".to_string())
+    } else {
+        (true, 0, "idle".to_string())
     }
 }
 
-fn load_or_default_config(config_path: &Path) -> ZwrtConfig {
-    ZwrtConfig::load_file(config_path).unwrap_or_default()
-}
-
-/// Parse a candidate `ZwrtConfig` from request body (`config_toml`, or structured patch fields).
-fn build_candidate_config(current: &ZwrtConfig, body_str: &str) -> Result<ZwrtConfig, String> {
-    if let Some(toml_str) = extract_json_string(body_str, "config_toml") {
-        return ZwrtConfig::from_toml(&toml_str).map_err(|e| format!("invalid config_toml: {e}"));
-    }
-    let mut cand = current.clone();
-    let mut mutated = false;
-    if let Some(h) = extract_json_string(body_str, "hostname") {
-        cand.system.hostname = h;
-        mutated = true;
-    }
-    if let Some(tz) = extract_json_string(body_str, "timezone") {
-        cand.system.timezone = tz;
-        mutated = true;
-    }
-    if let Some(ip) = extract_json_string(body_str, "lan_ipaddr") {
-        cand.lan.ipaddr = ip.clone();
-        if !ip.contains('/') {
-            cand.lan.cidr = format!("{ip}/24");
-        }
-        mutated = true;
-    }
-    if let Some(cidr) = extract_json_string(body_str, "lan_cidr") {
-        cand.lan.cidr = cidr;
-        mutated = true;
-    }
-    if let Some(pw) = extract_json_string(body_str, "wan_password") {
-        if let Some(w) = cand.wan.get_mut("wan0") {
-            w.password = pw;
-            mutated = true;
-        }
-    }
-    if let Some(wk) = extract_json_string(body_str, "wifi_key") {
-        if let Some(r) = cand.wifi.get_mut("radio0") {
-            r.key = wk;
-            mutated = true;
-        }
-    }
-    if let Some(up) = extract_json_u64(body_str, "sqm_upload_kbps") {
-        cand.sqm.upload_kbps = up as u32;
-        mutated = true;
-    }
-    if let Some(down) = extract_json_u64(body_str, "sqm_download_kbps") {
-        cand.sqm.download_kbps = down as u32;
-        mutated = true;
-    }
-    if let Some(en) = extract_json_bool(body_str, "sqm_enabled") {
-        cand.sqm.enabled = en;
-        mutated = true;
-    }
-    if let Some(mhz) = extract_json_u64(body_str, "cpu_max_mhz") {
-        cand.system.cpu_max_mhz = mhz as u32;
-        mutated = true;
-    }
-    if let Some(app_name) = extract_json_string(body_str, "external_sandbox_app") {
-        cand.sandbox
-            .insert(app_name, zwrt_txcfg::SandboxAppConfig::default());
-        mutated = true;
-    }
-    if !mutated {
-        return Err(
-            "request body must contain 'config_toml' or at least one recognized config field"
-                .to_string(),
-        );
-    }
-    Ok(cand)
-}
-
-fn map_tx_error(err: &TxError, request_id: &str) -> HttpResponse {
-    match err {
-        TxError::ExternalDrift(report) => HttpResponse::error_json_with_details(
-            409,
-            "EXTERNAL_DRIFT_DETECTED",
-            &err.to_string(),
-            request_id,
-            &report.to_json(),
-        ),
-        TxError::AuthorityViolation(v) => {
-            let mut d = JsonWriter::with_capacity(256);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_str("target", &v.target);
-            d.kv_str("authority", v.authority.as_str());
-            d.kv_str("reason", &v.reason);
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                409,
-                "AUTHORITY_VIOLATION",
-                &err.to_string(),
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::StaleGeneration { expected, actual } => {
-            let mut d = JsonWriter::with_capacity(128);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_u64("expected_generation", *expected);
-            d.kv_u64("actual_generation", *actual);
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                409,
-                "STALE_GENERATION",
-                &err.to_string(),
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::TransactionAlreadyPending { tx_id, phase } => {
-            let mut d = JsonWriter::with_capacity(128);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_str("tx_id", tx_id);
-            d.kv_str("phase", phase.as_str());
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                409,
-                "TX_CONFLICT",
-                &err.to_string(),
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::PreflightFailed(report) => {
-            let mut d = JsonWriter::with_capacity(256);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_str("report", &report.to_text());
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                400,
-                "VALIDATION_ERROR",
-                "preflight validation rejected candidate configuration",
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::InvalidTransition {
-            current_phase,
-            attempted,
-        } => {
-            let mut d = JsonWriter::with_capacity(128);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_str("current_phase", current_phase.as_str());
-            d.kv_str("attempted", attempted);
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                409,
-                "TX_CONFLICT",
-                &err.to_string(),
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::IntegrityMismatch {
-            path,
-            expected_sha256,
-            actual_sha256,
-        } => {
-            let mut d = JsonWriter::with_capacity(256);
-            d.begin_obj();
-            d.kv_str("tx_error", err.code());
-            d.kv_str("path", path);
-            d.kv_str("expected_sha256", expected_sha256);
-            d.kv_str("actual_sha256", actual_sha256);
-            d.end_obj();
-            HttpResponse::error_json_with_details(
-                500,
-                "WAL_INTEGRITY_MISMATCH",
-                &err.to_string(),
-                request_id,
-                &d.into_string(),
-            )
-        }
-        TxError::Io(_) => {
-            HttpResponse::error_json(500, "INTERNAL_ERROR", &err.to_string(), request_id)
-        }
-    }
-}
-
-fn publish_tx_state_event(
+pub(crate) fn publish_tx_state_event(
     sse: &Arc<SseBus>,
     tx_kind: &str,
     tx_id: &str,
@@ -555,8 +369,10 @@ fn publish_tx_state_event(
     drift_detected: bool,
     cap_rev: &str,
 ) {
+    let is_pending =
+        deadline_remaining_s > 0 || matches!(phase, "pending_confirm" | "applied" | "pending");
     sse.publish_with_id("tx.state", |seq| {
-        let mut w = JsonWriter::with_capacity(320);
+        let mut w = JsonWriter::with_capacity(384);
         w.begin_obj();
         w.kv_u64("seq", seq);
         w.kv_u64("mono_ms", monotonic_ms());
@@ -568,6 +384,7 @@ fn publish_tx_state_event(
         w.kv_str("tx_id", tx_id);
         w.kv_str("phase", phase);
         w.kv_str("state", phase);
+        w.kv_bool("pending", is_pending);
         w.kv_u64("head_gen", head_gen);
         match pending_gen {
             Some(g) => w.kv_u64("pending_gen", g),
@@ -575,554 +392,186 @@ fn publish_tx_state_event(
         }
         w.kv_u64("deadline_remaining_s", deadline_remaining_s);
         w.kv_bool("drift_detected", drift_detected);
+        w.key_arr("affected_domains");
+        if is_pending {
+            w.val_str("network");
+        }
+        w.end_arr();
         w.end_obj();
         w.into_string()
     });
 }
 
 // ---------------------------------------------------------------------------
-// Transactional Config Endpoints (`/api/tx/*`) backed by real `zwrt-txcfg`
+// Native Network Transaction Endpoints (`/api/tx/*`) backed by `wan_mode` (`ferro-net-tx`)
 // ---------------------------------------------------------------------------
 
-pub fn handle_tx_status(
-    state_dir: &Path,
-    config_path: &Path,
-    sysroot: Option<&Path>,
-    request_id: &str,
-) -> HttpResponse {
-    let now = realtime_sec();
-    let _ = check_expired_at(state_dir, now);
-    let st = match tx_status(state_dir) {
-        Ok(s) => s,
-        Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
-    };
-    let head = HeadManifest::load(state_dir).ok().flatten();
-    let drift = detect_external_drift(state_dir, config_path, &[]).ok();
-    let txguard = TxGuardHandshake::load(state_dir).ok().flatten();
-
-    let head_gen = head.as_ref().map(|h| h.generation).unwrap_or(0);
-    let drift_detected = drift.as_ref().map(|d| d.has_drift).unwrap_or(false);
-
+pub fn handle_tx_status(sysroot: Option<&Path>, request_id: &str) -> HttpResponse {
+    let _ = request_id;
+    let mut w = JsonWriter::with_capacity(384);
+    w.begin_obj();
+    w.kv_str("tx_kind", "net_tx");
     if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
-        let mut w = JsonWriter::with_capacity(384);
-        w.begin_obj();
+        w.kv_str("tx_id", &net.tx_id);
+        w.kv_str("net_tx_id", &net.tx_id);
         w.kv_str("status", "pending");
         w.kv_str("phase", "pending_confirm");
         w.kv_str("state", &net.phase);
-        w.kv_str("tx_kind", "net_tx");
-        w.kv_str("tx_id", &net.tx_id);
-        w.kv_str("net_tx_id", &net.tx_id);
-        w.kv_u64("head_generation", head_gen);
-        w.kv_u64("generation", st.generation);
+        w.kv_bool("pending", true);
+        w.kv_bool("confirmation_required", true);
         w.kv_u64("deadline_sec", net.deadline_sec);
         w.kv_u64("deadline_remaining_s", net.remaining_sec);
-        w.kv_bool("drift_detected", drift_detected);
-        w.kv_bool("head_valid", head.is_some());
+        w.kv_u64("head_generation", 0);
+        w.kv_u64("generation", 0);
+        w.kv_bool("drift_detected", false);
+        w.kv_bool("head_valid", true);
         w.kv_opt_str("txguard_state", Some("observing"));
-        w.end_obj();
-        return HttpResponse::json(200, w.into_string());
-    }
-
-    let remaining = if st.phase == TxPhase::Applied && st.deadline_sec > now {
-        st.deadline_sec - now
     } else {
-        0
-    };
-
-    let mut w = JsonWriter::with_capacity(512);
-    w.begin_obj();
-    w.kv_str("status", st.status.as_str());
-    w.kv_str("phase", st.phase.as_str());
-    w.kv_str("tx_kind", "txcfg");
-    w.kv_str("tx_id", &st.tx_id);
-    w.kv_u64("head_generation", head_gen);
-    w.kv_u64("generation", st.generation);
-    w.kv_u64("deadline_sec", st.deadline_sec);
-    w.kv_u64("deadline_remaining_s", remaining);
-    w.kv_bool("drift_detected", drift_detected);
-    w.kv_bool("head_valid", head.is_some() || !st.phase.is_in_flight());
-    w.kv_opt_str("txguard_state", txguard.as_ref().map(|g| g.state.as_str()));
+        w.kv_str("tx_id", "");
+        w.kv_str("status", "idle");
+        w.kv_str("phase", "idle");
+        w.kv_str("state", "idle");
+        w.kv_bool("pending", false);
+        w.kv_bool("confirmation_required", false);
+        w.kv_u64("deadline_sec", 0);
+        w.kv_u64("deadline_remaining_s", 0);
+        w.kv_u64("head_generation", 0);
+        w.kv_u64("generation", 0);
+        w.kv_bool("drift_detected", false);
+        w.kv_bool("head_valid", true);
+        w.kv_null("txguard_state");
+    }
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
-/// Real `zwrt_txcfg::evaluate_tx_diff` preview returning canonical OpenAPI `TxDiffResponse`.
-pub fn handle_tx_diff(
-    req: &HttpRequest,
-    state_dir: &Path,
-    config_path: &Path,
-    board: &BoardCapabilities,
-    request_id: &str,
-) -> HttpResponse {
-    let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-    let current = load_or_default_config(config_path);
-    let candidate = match build_candidate_config(&current, body_str) {
-        Ok(c) => c,
-        Err(msg) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id),
-    };
-
-    let head_gen = HeadManifest::load(state_dir)
-        .ok()
-        .flatten()
-        .map(|h| h.generation)
-        .unwrap_or(0);
-    let req_base_gen = extract_json_u64(body_str, "base_generation").unwrap_or(head_gen);
-    let cap_rev = extract_json_string(body_str, "capability_revision")
-        .unwrap_or_else(|| board.capability_rev_str());
-
-    let diff_req = TxDiffRequest {
-        base_generation: req_base_gen,
-        capability_revision: cap_rev,
-        request_id: request_id.to_string(),
-        changes: Vec::new(),
-    };
-    let reg = AuthorityRegistry::ferro_default();
-    let resp = evaluate_tx_diff(&current, &candidate, &diff_req, head_gen, &reg);
-
-    if let Some(auth_conflict) = resp
-        .conflicts
-        .iter()
-        .find(|c| c.code == "AUTHORITY_VIOLATION")
-    {
-        return HttpResponse::error_json_with_details(
-            409,
-            "AUTHORITY_VIOLATION",
-            &auth_conflict.message,
-            request_id,
-            &resp.to_json(),
-        );
+fn parse_net_tx_request(body: &str, request_id: &str) -> Result<Option<String>, HttpResponse> {
+    let tx_id = extract_json_string(body, "tx_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kind = extract_json_string(body, "tx_kind")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(k) = kind.as_deref() {
+        if k != "net_tx" {
+            return Err(HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "tx_kind must be 'net_tx'",
+                request_id,
+            ));
+        }
     }
-    if let Some(gen_conflict) = resp
-        .conflicts
-        .iter()
-        .find(|c| c.path == "base_generation" || c.code == "TX_CONFLICT")
-    {
-        return HttpResponse::error_json_with_details(
-            409,
-            "STALE_GENERATION",
-            &gen_conflict.message,
-            request_id,
-            &resp.to_json(),
-        );
-    }
-
-    // Emit canonical OpenAPI TxDiffResponse (includes normalized_changes, projection_diff,
-    // impact.{affected_domains,affected_executors,shared_fault_domain_warnings},
-    // required_capabilities, warnings, conflicts, rollback_class, estimated_disruption,
-    // confirmation_required, expected_management_path, plan_revision, txguard) plus preflight_ok.
-    let raw = resp.to_json();
-    let preflight_ok = !resp.has_conflicts();
-    if let Some(inner) = raw.strip_prefix('{') {
-        let enriched = format!("{{\"preflight_ok\":{preflight_ok},{inner}");
-        HttpResponse::json(200, enriched)
-    } else {
-        HttpResponse::json(200, raw)
-    }
+    Ok(tx_id)
 }
 
-pub fn handle_tx_commit(
-    req: &HttpRequest,
-    state_dir: &Path,
-    config_path: &Path,
+fn net_tx_action_resp(
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
-    request_id: &str,
+    tx_id: &str,
+    phase: &str,
+    flag: &str,
 ) -> HttpResponse {
-    let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-    let now_sec = realtime_sec();
-    let now_ms = monotonic_ms();
-    let vault_dir = state_dir.join("vault");
-
-    // Open Mode A encrypted 0600 SecretVault so zero plaintext secrets ever reach flash!
-    let mut vault = match SecretVault::open_or_init_auto(&vault_dir) {
-        Ok(v) => v,
-        Err(e) => {
-            return HttpResponse::error_json(
-                500,
-                "INTERNAL_ERROR",
-                &format!("failed to initialize encrypted secret vault: {e}"),
-                request_id,
-            );
-        }
+    publish_tx_state_event(
+        sse,
+        "net_tx",
+        tx_id,
+        phase,
+        0,
+        None,
+        0,
+        false,
+        &board.capability_rev_str(),
+    );
+    let is_rollback = phase == "rolled_back";
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: !is_rollback,
+        hw_programmed: HwProgrammed::NotApplicable,
+        evidence_verified: if is_rollback {
+            EvidenceLevel::Correlated
+        } else {
+            EvidenceLevel::Direct
+        },
+        rollback_ready: false,
+        stage: if is_rollback {
+            ExecutionStage::Accepted
+        } else {
+            ExecutionStage::Observed
+        },
+        health: HealthStatus::Healthy,
+        evidence: if is_rollback {
+            EvidenceLevel::Correlated
+        } else {
+            EvidenceLevel::Direct
+        },
+        freshness: Freshness::Fresh,
+        support: board.board_maturity,
+        sampled_mono_ms: monotonic_ms(),
+        ttl_ms: 5000,
+        summary: format!("native net_tx '{tx_id}' {phase}"),
     };
-
-    // Ensure baseline config file exists (sealed with zero plaintext) before first WAL commit
-    if !config_path.exists() {
-        let base = ZwrtConfig::default();
-        if let Err(e) = base.save_atomic_sealed(config_path, &mut vault, now_sec) {
-            return HttpResponse::error_json(
-                500,
-                "INTERNAL_ERROR",
-                &format!("failed to initialize sealed active config: {e}"),
-                request_id,
-            );
-        }
-    }
-
-    let _ = check_expired_at(state_dir, now_sec);
-    let current = load_or_default_config(config_path);
-    let raw_candidate = match build_candidate_config(&current, body_str) {
-        Ok(c) => c,
-        Err(msg) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id),
-    };
-
-    // Seal all plaintext credentials in candidate into versioned SecretRef URIs before WAL write
-    let (candidate, sealed_migrations) =
-        match seal_config_secrets(&raw_candidate, &mut vault, now_sec) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return HttpResponse::error_json(
-                    500,
-                    "INTERNAL_ERROR",
-                    &format!("failed to seal credentials into SecretVault: {e}"),
-                    request_id,
-                );
-            }
-        };
-
-    let mut opts = TxOptions::default();
-    if let Some(timeout) = extract_json_u64(body_str, "timeout_secs") {
-        opts.timeout_secs = timeout.clamp(15, 600);
-    }
-    if let Some(exp_gen) = extract_json_u64(body_str, "expected_generation")
-        .or_else(|| extract_json_u64(body_str, "base_generation"))
-    {
-        opts.expected_generation = Some(exp_gen);
-    }
-
-    match begin_tx_at(state_dir, config_path, &candidate, &opts, now_sec) {
-        Ok((st, auth_sum)) => {
-            if auth_sum.requires_confirmed_tx {
-                let mut hs = TxGuardHandshake::arm_ready(
-                    state_dir,
-                    &st.tx_id,
-                    st.generation,
-                    std::process::id(),
-                    now_sec,
-                    opts.timeout_secs,
-                    format!("https://{}:443", candidate.lan.ipaddr),
-                );
-                if let Ok(ref mut guard) = hs {
-                    let _ = guard.transition(state_dir, TxGuardState::Observing);
-                }
-            }
-            let head_gen = HeadManifest::load(state_dir)
-                .ok()
-                .flatten()
-                .map(|h| h.generation)
-                .unwrap_or(0);
-            let remaining = st.deadline_sec.saturating_sub(now_sec);
-            publish_tx_state_event(
-                sse,
-                "txcfg",
-                &st.tx_id,
-                st.phase.as_str(),
-                head_gen,
-                Some(st.generation),
-                remaining,
-                false,
-                &board.capability_rev_str(),
-            );
-            let receipt = Receipt5D {
-                config_saved: true,
-                runtime_applied: true,
-                hw_programmed: HwProgrammed::NotApplicable,
-                evidence_verified: EvidenceLevel::Direct,
-                rollback_ready: true,
-                stage: ExecutionStage::Observed,
-                health: HealthStatus::Healthy,
-                evidence: EvidenceLevel::Direct,
-                freshness: Freshness::Fresh,
-                support: board.board_maturity,
-                sampled_mono_ms: now_ms,
-                ttl_ms: 5000,
-                summary: format!(
-                    "sealed WAL tx '{}' applied (gen={}, sealed_secrets={}, confirm_required={})",
-                    st.tx_id,
-                    st.generation,
-                    sealed_migrations.len(),
-                    auth_sum.requires_confirmed_tx
-                ),
-            };
-            let mut w = JsonWriter::with_capacity(512);
-            w.begin_obj();
-            w.kv_str("tx_id", &st.tx_id);
-            w.kv_str("status", st.status.as_str());
-            w.kv_str("phase", st.phase.as_str());
-            w.kv_u64("generation", st.generation);
-            w.kv_u64("deadline_sec", st.deadline_sec);
-            w.kv_bool("confirmation_required", auth_sum.requires_confirmed_tx);
-            w.kv_u64("sealed_secret_count", sealed_migrations.len() as u64);
-            w.kv_bool("zero_plaintext_on_disk", !candidate.has_plaintext_secrets());
-            w.key("receipt");
-            receipt.write_json(&mut w);
-            w.end_obj();
-            HttpResponse::json(200, w.into_string())
-        }
-        Err(err) => map_tx_error(&err, request_id),
-    }
-}
-
-fn parse_tx_selector(body: &str, sysroot: Option<&Path>, request_id: &str) -> Result<(Option<String>, bool), HttpResponse> {
-    let tx_id = extract_json_string(body, "tx_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let kind = extract_json_string(body, "tx_kind").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let use_net = match kind.as_deref() {
-        Some("net_tx") => true,
-        Some("txcfg") => false,
-        Some(_) => return Err(HttpResponse::error_json(400, "VALIDATION_ERROR", "tx_kind must be 'net_tx' or 'txcfg'", request_id)),
-        None => tx_id.as_deref().map_or_else(|| crate::wan_mode::net_tx_status(sysroot).is_some(), |id| id.starts_with("net-")),
-    };
-    Ok((tx_id, use_net))
-}
-
-fn check_txcfg_id(state_dir: &Path, req_tx_id: Option<&str>, request_id: &str) -> Option<HttpResponse> {
-    let want = req_tx_id?;
-    let st = tx_status(state_dir).ok();
-    let actual = st.as_ref().map(|s| s.tx_id.as_str()).unwrap_or("");
-    (!st.as_ref().is_some_and(|s| s.phase.is_in_flight()) || actual != want).then(|| {
-        HttpResponse::error_json(409, "TX_MISMATCH", &format!("待处理事务为 '{actual}'，与请求 '{want}' 不一致"), request_id)
-    })
-}
-
-fn net_tx_action_resp(sse: &Arc<SseBus>, state_dir: &Path, board: &BoardCapabilities, tx_id: &str, phase: &str, flag: &str) -> HttpResponse {
-    let head_gen = HeadManifest::load(state_dir).ok().flatten().map(|h| h.generation).unwrap_or(0);
-    publish_tx_state_event(sse, "net_tx", tx_id, phase, head_gen, None, 0, false, &board.capability_rev_str());
-    let mut w = JsonWriter::with_capacity(256);
+    let mut w = JsonWriter::with_capacity(512);
     w.begin_obj();
-    w.kv_bool("ok", true); w.kv_str("tx_kind", "net_tx"); w.kv_str("tx_id", tx_id);
-    w.kv_str("status", phase); w.kv_str("phase", phase); w.kv_bool(flag, true);
-    w.kv_u64("head_generation", head_gen); w.kv_u64("generation", head_gen);
+    w.kv_bool("ok", true);
+    w.kv_str("tx_kind", "net_tx");
+    w.kv_str("tx_id", tx_id);
+    w.kv_str("status", phase);
+    w.kv_str("phase", phase);
+    w.kv_bool(flag, true);
+    w.kv_u64("head_generation", 0);
+    w.kv_u64("generation", 0);
+    w.key("receipt");
+    receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
 pub fn handle_tx_confirm(
     req: &HttpRequest,
-    state_dir: &Path,
     sysroot: Option<&Path>,
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let now_sec = realtime_sec();
-    let now_ms = monotonic_ms();
-    let (req_tx_id, use_net) = match parse_tx_selector(std::str::from_utf8(&req.body).unwrap_or(""), sysroot, request_id) {
+    let req_tx_id = match parse_net_tx_request(
+        std::str::from_utf8(&req.body).unwrap_or(""),
+        request_id,
+    ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if use_net {
-        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
-            Ok(g) => g,
-            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-        };
-        return match crate::wan_mode::confirm_net_tx(sysroot, req_tx_id.as_deref()) {
-            Ok(tx_id) => net_tx_action_resp(sse, state_dir, board, &tx_id, "confirmed", "confirmed"),
-            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
-        };
-    }
-    if let Some(resp) = check_txcfg_id(state_dir, req_tx_id.as_deref(), request_id) {
-        return resp;
-    }
-
-    match confirm_tx_at(state_dir, now_sec) {
-        Ok(st) => {
-            if let Ok(Some(mut hs)) = TxGuardHandshake::load(state_dir) {
-                let _ = hs.transition(state_dir, TxGuardState::DisarmedConfirmed);
-            }
-            publish_tx_state_event(
-                sse,
-                "txcfg",
-                &st.tx_id,
-                st.phase.as_str(),
-                st.generation,
-                None,
-                0,
-                false,
-                &board.capability_rev_str(),
-            );
-            let receipt = Receipt5D {
-                config_saved: true,
-                runtime_applied: true,
-                hw_programmed: HwProgrammed::NotApplicable,
-                evidence_verified: EvidenceLevel::Direct,
-                rollback_ready: true,
-                stage: ExecutionStage::Proven,
-                health: HealthStatus::Healthy,
-                evidence: EvidenceLevel::Direct,
-                freshness: Freshness::Fresh,
-                support: board.board_maturity,
-                sampled_mono_ms: now_ms,
-                ttl_ms: 5000,
-                summary: format!("HEAD atomically committed to generation {}", st.generation),
-            };
-            let mut w = JsonWriter::with_capacity(512);
-            w.begin_obj();
-            w.kv_str("tx_kind", "txcfg");
-            w.kv_str("tx_id", &st.tx_id);
-            w.kv_str("status", st.status.as_str());
-            w.kv_str("phase", st.phase.as_str());
-            w.kv_u64("generation", st.generation);
-            w.key("receipt");
-            receipt.write_json(&mut w);
-            w.end_obj();
-            HttpResponse::json(200, w.into_string())
-        }
-        Err(err) => map_tx_error(&err, request_id),
+    let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+        Ok(g) => g,
+        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+    };
+    match crate::wan_mode::confirm_net_tx(sysroot, req_tx_id.as_deref()) {
+        Ok(tx_id) => net_tx_action_resp(sse, board, &tx_id, "confirmed", "confirmed"),
+        Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
     }
 }
 
 pub fn handle_tx_rollback(
     req: &HttpRequest,
-    state_dir: &Path,
     sysroot: Option<&Path>,
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-    let reason = extract_json_string(body_str, "reason").unwrap_or_else(|| "operator_rollback".to_string());
-    let (now_sec, now_ms) = (realtime_sec(), monotonic_ms());
-    let (req_tx_id, use_net) = match parse_tx_selector(body_str, sysroot, request_id) {
+    let req_tx_id = match parse_net_tx_request(
+        std::str::from_utf8(&req.body).unwrap_or(""),
+        request_id,
+    ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if use_net {
-        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
-            Ok(g) => g,
-            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-        };
-        return match crate::wan_mode::rollback_net_tx(sysroot, req_tx_id.as_deref(), sysroot.is_none()) {
-            Ok(tx_id) => net_tx_action_resp(sse, state_dir, board, &tx_id, "rolled_back", "rolled_back"),
-            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
-        };
-    }
-    if let Some(resp) = check_txcfg_id(state_dir, req_tx_id.as_deref(), request_id) {
-        return resp;
-    }
-
-    match rollback_tx_at(state_dir, TxPhase::RolledBack, &reason, now_sec) {
-        Ok(st) => {
-            if let Ok(Some(mut hs)) = TxGuardHandshake::load(state_dir) {
-                let _ = hs.transition(state_dir, TxGuardState::TriggeredAutoRollback);
-            }
-            let head_gen = HeadManifest::load(state_dir)
-                .ok()
-                .flatten()
-                .map(|h| h.generation)
-                .unwrap_or(0);
-            publish_tx_state_event(
-                sse,
-                "txcfg",
-                &st.tx_id,
-                st.phase.as_str(),
-                head_gen,
-                None,
-                0,
-                false,
-                &board.capability_rev_str(),
-            );
-            let receipt = Receipt5D {
-                config_saved: true,
-                runtime_applied: true,
-                hw_programmed: HwProgrammed::NotApplicable,
-                evidence_verified: EvidenceLevel::Direct,
-                rollback_ready: true,
-                stage: ExecutionStage::Proven,
-                health: HealthStatus::Healthy,
-                evidence: EvidenceLevel::Direct,
-                freshness: Freshness::Fresh,
-                support: board.board_maturity,
-                sampled_mono_ms: now_ms,
-                ttl_ms: 5000,
-                summary: format!("rolled back to confirmed generation {head_gen}"),
-            };
-            let mut w = JsonWriter::with_capacity(512);
-            w.begin_obj();
-            w.kv_str("tx_kind", "txcfg");
-            w.kv_str("tx_id", &st.tx_id);
-            w.kv_str("status", st.status.as_str());
-            w.kv_str("phase", st.phase.as_str());
-            w.kv_u64("head_generation", head_gen);
-            w.key("receipt");
-            receipt.write_json(&mut w);
-            w.end_obj();
-            HttpResponse::json(200, w.into_string())
-        }
-        Err(err) => map_tx_error(&err, request_id),
-    }
-}
-
-pub fn handle_tx_recover(
-    state_dir: &Path,
-    board: &BoardCapabilities,
-    request_id: &str,
-) -> HttpResponse {
-    let now_sec = realtime_sec();
-    let now_ms = monotonic_ms();
-    match recover_incomplete_tx_at(state_dir, now_sec, false) {
-        Ok(rep) => {
-            let receipt = Receipt5D {
-                config_saved: true,
-                runtime_applied: true,
-                hw_programmed: HwProgrammed::NotApplicable,
-                evidence_verified: EvidenceLevel::Direct,
-                rollback_ready: true,
-                stage: ExecutionStage::Proven,
-                health: HealthStatus::Healthy,
-                evidence: EvidenceLevel::Direct,
-                freshness: Freshness::Fresh,
-                support: board.board_maturity,
-                sampled_mono_ms: now_ms,
-                ttl_ms: 5000,
-                summary: format!("WAL recovery completed: {}", rep.action.as_str()),
-            };
-            let mut w = JsonWriter::with_capacity(512);
-            w.begin_obj();
-            w.kv_raw("recovery", &rep.to_json());
-            w.key("receipt");
-            receipt.write_json(&mut w);
-            w.end_obj();
-            HttpResponse::json(200, w.into_string())
-        }
-        Err(err) => map_tx_error(&err, request_id),
-    }
-}
-
-pub fn handle_tx_drift(state_dir: &Path, config_path: &Path, request_id: &str) -> HttpResponse {
-    match detect_external_drift(state_dir, config_path, &[]) {
-        Ok(rep) => HttpResponse::json(200, rep.to_json()),
-        Err(err) => HttpResponse::error_json(500, "INTERNAL_ERROR", &err, request_id),
-    }
-}
-
-pub fn handle_tx_drift_resolve(
-    req: &HttpRequest,
-    state_dir: &Path,
-    config_path: &Path,
-    request_id: &str,
-) -> HttpResponse {
-    let body_str = std::str::from_utf8(&req.body).unwrap_or("");
-    let action = extract_json_string(body_str, "action").unwrap_or_else(|| "import".to_string());
-    let now_sec = realtime_sec();
-    match action.as_str() {
-        "import" => match adopt_external_drift(state_dir, config_path, &[], now_sec) {
-            Ok(head) => {
-                let mut w = JsonWriter::with_capacity(256);
-                w.begin_obj();
-                w.kv_str("action", "import");
-                w.kv_u64("generation", head.generation);
-                w.kv_str("active_sha256", &head.active_fingerprint.sha256);
-                w.end_obj();
-                HttpResponse::json(200, w.into_string())
-            }
-            Err(err) => HttpResponse::error_json(500, "INTERNAL_ERROR", &err, request_id),
-        },
-        _ => HttpResponse::error_json(
-            400,
-            "VALIDATION_ERROR",
-            "unsupported drift resolution action; expected 'import'",
-            request_id,
-        ),
+    let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+        Ok(g) => g,
+        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+    };
+    match crate::wan_mode::rollback_net_tx(sysroot, req_tx_id.as_deref(), sysroot.is_none()) {
+        Ok(tx_id) => net_tx_action_resp(sse, board, &tx_id, "rolled_back", "rolled_back"),
+        Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
     }
 }
 
@@ -2123,7 +1572,7 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         return None;
     }
     let hw_ready = extract_json_bool(trimmed, "hw_ready")?;
-    let laser_on = extract_json_bool(trimmed, "laser_on").unwrap_or(false);
+    let laser_on_opt = extract_json_bool(trimmed, "laser_on");
     let laser_guard_bool = extract_json_bool(trimmed, "laser_guard")
         .or_else(|| extract_json_u64(trimmed, "laser_guard").map(|v| v != 0));
     let laser_guard_str = if laser_guard_bool.is_none() {
@@ -2230,15 +1679,17 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
         .and_then(|o| o.olt_rx_dbm)
         .filter(|&v| v < -0.5);
 
-    let run_state = if hw_ready || laser_on {
+    let run_state = if hw_ready || laser_on_opt == Some(true) {
         "running"
     } else {
         "stopped"
     };
     let optical_health = if rogue_alarm {
         "严重告警"
-    } else if !laser_on {
+    } else if laser_on_opt == Some(false) {
         "激光关闭"
+    } else if laser_on_opt.is_none() {
+        "状态未知"
     } else if calibrated && hw_ready {
         "正常"
     } else {
@@ -2333,9 +1784,19 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     w.kv_bool("已初始化", hw_ready);
     w.kv_str("运行状态", run_state);
     w.kv_bool("故障状态", rogue_alarm);
-    w.kv_bool("下行激光已开启", laser_on);
-    w.kv_str("激光状态", if laser_on { "on" } else { "off" });
-    w.kv_bool("激光状态已知", true);
+    match laser_on_opt {
+        Some(v) => w.kv_bool("下行激光已开启", v),
+        None => w.kv_null("下行激光已开启"),
+    }
+    w.kv_str(
+        "激光状态",
+        match laser_on_opt {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        },
+    );
+    w.kv_bool("激光状态已知", laser_on_opt.is_some());
     w.kv_str("业务模式", "FTTR 自动桥接");
     w.kv_bool("客户端横向隔离", false);
     w.kv_u64("已登记从光猫总数", onus.len() as u64);
@@ -2344,7 +1805,10 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     w.kv_u64("当前活跃告警数", if rogue_alarm { 1 } else { 0 });
     // Direct zte-fttrd English telemetry fields
     w.kv_bool("hw_ready", hw_ready);
-    w.kv_bool("laser_on", laser_on);
+    match laser_on_opt {
+        Some(v) => w.kv_bool("laser_on", v),
+        None => w.kv_null("laser_on"),
+    }
     if let Some(v) = laser_guard_bool {
         w.kv_bool("laser_guard", v);
     } else if let Some(ref s) = laser_guard_str {
@@ -2387,7 +1851,10 @@ fn build_zte_fttrd_olt_live_json(raw_ubus: &str) -> Option<String> {
     w.key_obj("光模块");
     w.kv_str("光模块型号", "UX3326S");
     w.kv_bool("硬件就绪", hw_ready);
-    w.kv_bool("激光已开启", laser_on);
+    match laser_on_opt {
+        Some(v) => w.kv_bool("激光已开启", v),
+        None => w.kv_null("激光已开启"),
+    }
     w.kv_bool("标定已加载", calibrated);
     w.kv_bool("初始化校验通过", hw_ready);
     match olt_tx_dbm {
@@ -2477,10 +1944,49 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
         .as_deref()
         .and_then(|j| extract_json_string(j, "运行状态"))
         .is_some_and(|s| s == "running");
-    let enabled = running_from_olt
-        || laser_on == Some(true)
-        || !ownership.enabled_in_uci.is_empty()
-        || ownership.holder_alive;
+    let configured_enabled = !ownership.enabled_in_uci.is_empty();
+    let service_running = ownership.holder_alive || running_from_olt;
+    let enabled = configured_enabled || service_running || laser_on == Some(true);
+    let state = if ownership.has_conflict {
+        "conflict"
+    } else if service_running && laser_on == Some(true) {
+        "running_laser_on"
+    } else if service_running && laser_on == Some(false) {
+        "running_laser_off"
+    } else if service_running {
+        "running_laser_unknown"
+    } else if configured_enabled {
+        "configured_stopped"
+    } else if laser_on == Some(true) {
+        "laser_only"
+    } else {
+        "stopped"
+    };
+    let olt_controller = olt_json
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "controller"));
+    let supports_laser_only_off = match ownership.active_owner {
+        Some(OltControllerStack::ZteFttrd) => true,
+        Some(_) => false,
+        None => match olt_controller.as_deref() {
+            Some("zte-fttrd") => true,
+            Some(_) => false,
+            None => {
+                if ownership.enabled_in_uci.contains(&OltControllerStack::ZteFttrd) {
+                    true
+                } else if ownership
+                    .enabled_in_uci
+                    .iter()
+                    .any(|s| *s != OltControllerStack::ZteFttrd)
+                {
+                    false
+                } else {
+                    !resolve_in_sysroot(sysroot, "/etc/init.d/zwrt-olt").exists()
+                        || resolve_in_sysroot(sysroot, "/etc/init.d/zte-fttrd").exists()
+                }
+            }
+        },
+    };
 
     let now_ms = monotonic_ms();
     let receipt = Receipt5D {
@@ -2495,7 +2001,7 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
         },
         evidence_verified: EvidenceLevel::Direct,
         rollback_ready: true,
-        stage: if running_from_olt && laser_on == Some(true) {
+        stage: if service_running && laser_on == Some(true) {
             ExecutionStage::Proven
         } else {
             ExecutionStage::Observed
@@ -2517,6 +2023,10 @@ pub fn handle_fttr_status(sysroot: Option<&Path>, board: &BoardCapabilities) -> 
     w.kv_str("board_id", &board.board_id);
     w.kv_str("compatible", &board.compatible);
     w.kv_bool("enabled", enabled);
+    w.kv_bool("configured_enabled", configured_enabled);
+    w.kv_bool("service_running", service_running);
+    w.kv_str("state", state);
+    w.kv_bool("supports_laser_only_off", supports_laser_only_off);
     match laser_on {
         Some(v) => w.kv_bool("laser_on", v),
         None => w.kv_null("laser_on"),
@@ -2604,6 +2114,7 @@ fn execute_fttr_laser_action(
     let mut detail = format!("FTTR OLT action '{action}' validated");
 
     let mut resolution_json: Option<String> = None;
+    let mut observed_laser: Option<bool> = None;
 
     if action == "resolve_conflict" {
         if live {
@@ -2642,7 +2153,15 @@ fn execute_fttr_laser_action(
         let has_fttrd = Path::new("/etc/init.d/zte-fttrd").exists();
         let has_zwrt_olt = Path::new("/etc/init.d/zwrt-olt").exists();
         let use_fttrd = has_fttrd
-            && (!has_zwrt_olt || ownership.active_owner != Some(OltControllerStack::ZwrtOlt));
+            && (!has_zwrt_olt
+                || (ownership.active_owner != Some(OltControllerStack::ZwrtOlt)
+                    && (ownership.active_owner == Some(OltControllerStack::ZteFttrd)
+                        || ownership
+                            .enabled_in_uci
+                            .contains(&OltControllerStack::ZteFttrd)
+                        || !ownership
+                            .enabled_in_uci
+                            .contains(&OltControllerStack::ZwrtOlt))));
 
         let res: Result<(i32, String), String> = if use_fttrd {
             // Helper for real `ubus call zte.fttr action '{"cmd":"..."}'` hot-control
@@ -2665,6 +2184,118 @@ fn execute_fttr_laser_action(
                     ));
                 }
                 Ok((0, out))
+            };
+            // Persist `zte_fttr` enabled flag reliably across named `global` and anonymous `@fttr[i]` sections.
+            let set_zte_fttr_enabled = |want_enabled: bool| -> Result<(), String> {
+                let val = if want_enabled { "1" } else { "0" };
+                let has_global = crate::live_hw::run_cmd_capture_timeout(
+                    uci,
+                    &["-q", "get", "zte_fttr.global"],
+                    3000,
+                )
+                .map(|(c, _, _)| c == 0)
+                .unwrap_or(false);
+                if want_enabled {
+                    if !has_global {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["set", "zte_fttr.global=fttr"],
+                            3000,
+                        );
+                    }
+                    let (sc, sout, serr) = crate::live_hw::run_cmd_capture_timeout(
+                        uci,
+                        &["set", "zte_fttr.global.enabled=1"],
+                        3000,
+                    )?;
+                    if sc != 0 {
+                        let msg = if serr.trim().is_empty() { sout } else { serr };
+                        return Err(format!(
+                            "uci set zte_fttr.global.enabled=1 failed (exit={sc}): {}",
+                            msg.trim()
+                        ));
+                    }
+                    for idx in 0..8 {
+                        let sec_ref = format!("zte_fttr.@fttr[{idx}]");
+                        let exists = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["-q", "get", &sec_ref],
+                            3000,
+                        )
+                        .map(|(c, _, _)| c == 0)
+                        .unwrap_or(false);
+                        if !exists {
+                            break;
+                        }
+                        let opt_ref = format!("zte_fttr.@fttr[{idx}].enabled=1");
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["set", &opt_ref],
+                            3000,
+                        );
+                    }
+                } else {
+                    let mut wrote_any = false;
+                    if has_global {
+                        let (sc, sout, serr) = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["set", &format!("zte_fttr.global.enabled={val}")],
+                            3000,
+                        )?;
+                        if sc != 0 {
+                            let msg = if serr.trim().is_empty() { sout } else { serr };
+                            return Err(format!(
+                                "uci set zte_fttr.global.enabled={val} failed (exit={sc}): {}",
+                                msg.trim()
+                            ));
+                        }
+                        wrote_any = true;
+                    }
+                    for idx in 0..8 {
+                        let sec_ref = format!("zte_fttr.@fttr[{idx}]");
+                        let exists = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["-q", "get", &sec_ref],
+                            3000,
+                        )
+                        .map(|(c, _, _)| c == 0)
+                        .unwrap_or(false);
+                        if !exists {
+                            break;
+                        }
+                        let opt_ref = format!("zte_fttr.@fttr[{idx}].enabled={val}");
+                        let (sc, sout, serr) = crate::live_hw::run_cmd_capture_timeout(
+                            uci,
+                            &["set", &opt_ref],
+                            3000,
+                        )?;
+                        if sc != 0 {
+                            let msg = if serr.trim().is_empty() { sout } else { serr };
+                            return Err(format!(
+                                "uci set {opt_ref} failed (exit={sc}): {}",
+                                msg.trim()
+                            ));
+                        }
+                        wrote_any = true;
+                    }
+                    if !wrote_any {
+                        let _ = disable_uci_stack_with_root(sysroot, OltControllerStack::ZteFttrd);
+                        return Ok(());
+                    }
+                }
+                let (cc, cout, cerr) =
+                    crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000)?;
+                if cc != 0 {
+                    let msg = if cerr.trim().is_empty() { cout } else { cerr };
+                    return Err(format!(
+                        "uci commit zte_fttr failed (exit={cc}): {}",
+                        msg.trim()
+                    ));
+                }
+                if !want_enabled {
+                    let _ = disable_uci_stack_with_root(sysroot, OltControllerStack::ZteFttrd);
+                }
+                Ok(())
             };
             // Best-effort scoped notification so zmeshd refreshes fttr0 without
             // triggering unrelated UCI package reloads.
@@ -2689,32 +2320,32 @@ fn execute_fttr_laser_action(
                         Ok((c, msg))
                             if c == 4 || msg.contains("Not found") || msg.contains("not found") =>
                         {
-                            let _ = crate::live_hw::run_cmd_capture_timeout(
-                                uci,
-                                &["set", "zte_fttr.global.enabled=1"],
-                                3000,
-                            );
-                            let _ = crate::live_hw::run_cmd_capture_timeout(
-                                uci,
-                                &["commit", "zte_fttr"],
-                                3000,
-                            );
-                            let res = crate::live_hw::run_cmd_capture_timeout(
-                                "/etc/init.d/zte-fttrd",
-                                &["restart"],
-                                8000,
-                            )
-                            .map(|(rc, out, err)| {
-                                (rc, if err.trim().is_empty() { out } else { err })
-                            });
-                            notify_fttr_config_change();
-                            res
+                            match set_zte_fttr_enabled(true) {
+                                Err(e) => Err(e),
+                                Ok(()) => {
+                                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                                        "/etc/init.d/zte-fttrd",
+                                        &["enable"],
+                                        5000,
+                                    );
+                                    let res = crate::live_hw::run_cmd_capture_timeout(
+                                        "/etc/init.d/zte-fttrd",
+                                        &["restart"],
+                                        10_000,
+                                    )
+                                    .map(|(rc, out, err)| {
+                                        (rc, if err.trim().is_empty() { out } else { err })
+                                    });
+                                    notify_fttr_config_change();
+                                    res
+                                }
+                            }
                         }
                         other => other,
                     }
                 }
                 "laser_off" => {
-                    // P0 hot-control: disable laser via ubus WITHOUT writing enabled=0 or stopping
+                    // Hot-control: disable laser via ubus WITHOUT writing enabled=0 or stopping
                     // zte-fttrd, preserving daemon monitoring & optical telemetry!
                     match ubus_fttr_cmd("laser_off") {
                         Ok((0, out)) => Ok((0, out)),
@@ -2741,39 +2372,51 @@ fn execute_fttr_laser_action(
                     }
                 }
                 "rescan" => ubus_fttr_cmd("rescan"),
-                "start" => {
-                    let _ = crate::live_hw::run_cmd_capture_timeout(
-                        uci,
-                        &["set", "zte_fttr.global.enabled=1"],
-                        3000,
-                    );
-                    let _ =
-                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
-                    let res = crate::live_hw::run_cmd_capture_timeout(
-                        "/etc/init.d/zte-fttrd",
-                        &["restart"],
-                        8000,
-                    )
-                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }));
-                    notify_fttr_config_change();
-                    res
-                }
+                "start" => match set_zte_fttr_enabled(true) {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zte-fttrd",
+                            &["enable"],
+                            5000,
+                        );
+                        let res = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zte-fttrd",
+                            &["restart"],
+                            10_000,
+                        )
+                        .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }));
+                        notify_fttr_config_change();
+                        res
+                    }
+                },
                 "stop" => {
-                    let _ = crate::live_hw::run_cmd_capture_timeout(
-                        uci,
-                        &["set", "zte_fttr.global.enabled=0"],
-                        3000,
-                    );
-                    let _ =
-                        crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zte_fttr"], 3000);
-                    let res = crate::live_hw::run_cmd_capture_timeout(
-                        "/etc/init.d/zte-fttrd",
-                        &["stop"],
-                        8000,
-                    )
-                    .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }));
-                    notify_fttr_config_change();
-                    res
+                    // Best-effort immediate laser shutoff before stopping the daemon.
+                    let _ = ubus_fttr_cmd("laser_off");
+                    match set_zte_fttr_enabled(false) {
+                        Err(e) => Err(e),
+                        Ok(()) => {
+                            let res = crate::live_hw::run_cmd_capture_timeout(
+                                "/etc/init.d/zte-fttrd",
+                                &["stop"],
+                                10_000,
+                            )
+                            .map(|(c, out, err)| {
+                                (c, if err.trim().is_empty() { out } else { err })
+                            });
+                            let _ = crate::live_hw::run_cmd_capture_timeout(
+                                "/etc/init.d/zte-fttrd",
+                                &["disable"],
+                                5000,
+                            );
+                            let _ = clear_stale_olt_owner_lock_with_root(
+                                sysroot,
+                                OltControllerStack::ZteFttrd,
+                            );
+                            notify_fttr_config_change();
+                            res
+                        }
+                    }
                 }
                 _ => Ok((0, String::new())),
             }
@@ -2788,10 +2431,15 @@ fn execute_fttr_laser_action(
                     let _ =
                         crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
                     if has_zwrt_olt {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zwrt-olt",
+                            &["enable"],
+                            5000,
+                        );
                         crate::live_hw::run_cmd_capture_timeout(
                             "/etc/init.d/zwrt-olt",
                             &["restart"],
-                            5000,
+                            8000,
                         )
                         .map(|(c, out, err)| (c, if err.trim().is_empty() { out } else { err }))
                     } else {
@@ -2807,17 +2455,23 @@ fn execute_fttr_laser_action(
                     );
                     let _ =
                         crate::live_hw::run_cmd_capture_timeout(uci, &["commit", "zwrt-olt"], 3000);
+                    let _ = disable_uci_stack_with_root(sysroot, OltControllerStack::ZwrtOlt);
                     let mut code = 0;
                     let mut msg = String::new();
                     if has_zwrt_olt {
                         if let Ok((c, out, err)) = crate::live_hw::run_cmd_capture_timeout(
                             "/etc/init.d/zwrt-olt",
                             &["stop"],
-                            5000,
+                            8000,
                         ) {
                             code = c;
                             msg = if err.trim().is_empty() { out } else { err };
                         }
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zwrt-olt",
+                            &["disable"],
+                            5000,
+                        );
                     }
                     if Path::new("/usr/sbin/zwrt-olt").exists() {
                         if let Ok((c, _, err)) = crate::live_hw::run_cmd_capture_timeout(
@@ -2831,6 +2485,8 @@ fn execute_fttr_laser_action(
                             }
                         }
                     }
+                    let _ =
+                        clear_stale_olt_owner_lock_with_root(sysroot, OltControllerStack::ZwrtOlt);
                     Ok((code, msg))
                 }
                 "laser_off" => {
@@ -2860,9 +2516,11 @@ fn execute_fttr_laser_action(
                         let _ = crate::live_hw::run_cmd_capture_timeout(
                             "/etc/init.d/zwrt-olt",
                             &["stop"],
-                            5000,
+                            8000,
                         );
                     }
+                    let _ =
+                        clear_stale_olt_owner_lock_with_root(sysroot, OltControllerStack::ZwrtOlt);
                     Ok((code, msg))
                 }
                 "rescan" => {
@@ -2897,25 +2555,92 @@ fn execute_fttr_laser_action(
                 return HttpResponse::error_json(502, "FTTR_ACTION_FAILED", &e, request_id);
             }
         }
+        // Refresh ownership snapshot after live mutations so the response reflects real
+        // post-action UCI config, daemon PID liveness, and OLT lock release.
+        let target_stack = if use_fttrd {
+            OltControllerStack::ZteFttrd
+        } else {
+            OltControllerStack::ZwrtOlt
+        };
+        ownership = inspect_olt_ownership_with_root(sysroot);
+        if action == "stop" {
+            for _ in 0..10 {
+                if !ownership.holder_alive || ownership.active_owner != Some(target_stack) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                ownership = inspect_olt_ownership_with_root(sysroot);
+            }
+            let _ = clear_stale_olt_owner_lock_with_root(sysroot, target_stack);
+            ownership = inspect_olt_ownership_with_root(sysroot);
+            if ownership.holder_alive && ownership.active_owner == Some(target_stack) {
+                return HttpResponse::error_json(
+                    502,
+                    "FTTR_ACTION_FAILED",
+                    &format!(
+                        "FTTR OLT stop completed but {} (pid={:?}) is still alive",
+                        target_stack.as_str(),
+                        ownership.holder_pid
+                    ),
+                    request_id,
+                );
+            }
+        } else if matches!(action, "start" | "laser_on") && !ownership.holder_alive {
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(50));
+                ownership = inspect_olt_ownership_with_root(sysroot);
+                if ownership.holder_alive {
+                    break;
+                }
+            }
+        }
+        let post_olt_json = fetch_zte_fttrd_live_json(sysroot, &ownership)
+            .or_else(|| crate::live_hw::fetch_fttr_olt_json(sysroot));
+        observed_laser = post_olt_json.as_deref().and_then(|j| {
+            extract_json_bool(j, "laser_on")
+                .or_else(|| extract_json_bool(j, "下行激光已开启"))
+                .or_else(|| extract_json_bool(j, "tx_laser"))
+        });
     }
+
+    let configured_enabled = !ownership.enabled_in_uci.is_empty();
+    let service_running = ownership.holder_alive;
+    let start_not_alive = live && matches!(action, "start" | "laser_on") && !service_running;
+    let action_ok = exit_code == 0 && !start_not_alive;
+    if start_not_alive {
+        detail = format!(
+            "FTTR OLT action '{action}' command exited 0, but controller daemon is not running"
+        );
+    }
+    let hw_confirmed = live
+        && executed
+        && action_ok
+        && match action {
+            "start" | "laser_on" => service_running && observed_laser == Some(true),
+            "stop" => !service_running && observed_laser != Some(true),
+            "laser_off" => observed_laser == Some(false),
+            _ => false,
+        };
 
     let now_ms = monotonic_ms();
     let receipt = Receipt5D {
         config_saved: true,
-        runtime_applied: !live || (executed && exit_code == 0) || action == "status",
-        hw_programmed: if executed && exit_code == 0 {
+        runtime_applied: !live || (executed && action_ok) || action == "status",
+        hw_programmed: if hw_confirmed {
             HwProgrammed::True
         } else {
             HwProgrammed::Unknown
         },
         evidence_verified: EvidenceLevel::Direct,
         rollback_ready: true,
-        stage: if executed {
+        stage: if executed && hw_confirmed {
+            ExecutionStage::Proven
+        } else if executed {
             ExecutionStage::Observed
         } else {
             ExecutionStage::Accepted
         },
-        health: if exit_code == 0 {
+        health: if action_ok {
             HealthStatus::Healthy
         } else {
             HealthStatus::Degraded
@@ -2928,11 +2653,11 @@ fn execute_fttr_laser_action(
         summary: detail.clone(),
     };
 
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     w.kv_str("board_id", &board.board_id);
     w.kv_str("compatible", &board.compatible);
-    w.kv_bool("ok", exit_code == 0);
+    w.kv_bool("ok", action_ok);
     w.kv_str("action", action);
     if action == "resolve_conflict" {
         w.kv_bool("resolved", !ownership.has_conflict);
@@ -2941,8 +2666,65 @@ fn execute_fttr_laser_action(
         }
     }
     if matches!(action, "start" | "laser_on" | "stop" | "laser_off") {
-        w.kv_bool("enabled", matches!(action, "start" | "laser_on"));
+        let effective_enabled = match action {
+            "start" => {
+                if live {
+                    configured_enabled || service_running
+                } else {
+                    true
+                }
+            }
+            "stop" => {
+                if live {
+                    configured_enabled || service_running
+                } else {
+                    false
+                }
+            }
+            "laser_on" => {
+                if live {
+                    configured_enabled || service_running || observed_laser == Some(true)
+                } else {
+                    true
+                }
+            }
+            "laser_off" => configured_enabled || service_running,
+            _ => configured_enabled || service_running,
+        };
+        let laser_after: Option<bool> = if !live {
+            Some(matches!(action, "start" | "laser_on"))
+        } else {
+            match action {
+                "start" | "laser_on" => {
+                    if !service_running {
+                        if observed_laser == Some(false) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    } else {
+                        observed_laser
+                    }
+                }
+                "stop" => {
+                    if !service_running && observed_laser.is_none() {
+                        Some(false)
+                    } else {
+                        observed_laser
+                    }
+                }
+                "laser_off" => observed_laser,
+                _ => observed_laser,
+            }
+        };
+        w.kv_bool("enabled", effective_enabled);
+        match laser_after {
+            Some(v) => w.kv_bool("laser_on", v),
+            None => w.kv_null("laser_on"),
+        }
     }
+    w.kv_bool("configured_enabled", configured_enabled);
+    w.kv_bool("service_running", service_running);
     w.kv_bool("executed", executed);
     w.kv_i64("exit_code", exit_code as i64);
     w.kv_str("message", &detail);
@@ -3322,7 +3104,7 @@ fn print_cli_usage() {
         b"ferro-apid 4.2.0 (FerroOS deterministic control-plane API daemon)\n\
 Usage:\n\
   ferro-apid [--socket <path>] [--listen-http <addr>] [--www-root <dir>]\n\
-             [--sysroot <dir>] [--tx-state-dir <dir>] [--tx-config <path>]\n\
+             [--sysroot <dir>] [--tx-state-dir <dir>]\n\
              [--shadow-file <path> | --hash-file <path>] [--allow-http] [--check-config]\n\
   ferro-apid --version | --help\n",
     );
@@ -3394,14 +3176,6 @@ pub fn run_cli(args: &[String]) -> i32 {
                     return 2;
                 };
                 cfg.tx_state_dir = Some(PathBuf::from(v));
-            }
-            "--tx-config" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = io::stderr().write_all(b"ferro-apid: --tx-config requires a path\n");
-                    return 2;
-                };
-                cfg.tx_config_path = Some(PathBuf::from(v));
             }
             "--shadow-file" => {
                 i += 1;
@@ -3668,6 +3442,124 @@ mod tests {
     }
 
     #[test]
+    fn fttr_status_and_laser_off_preserve_layered_config_service_laser_semantics() {
+        let dir = PathBuf::from(format!("/tmp/fa4_be_fttr_layers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("var/lock")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::create_dir_all(dir.join("proc/1")).unwrap();
+        fs::write(dir.join("proc/1/comm"), "procd\n").unwrap();
+        fs::write(dir.join("proc/1/status"), "Name:\tprocd\nState:\tS (sleeping)\n").unwrap();
+
+        let board = BoardCapabilities::g100p_17n6();
+
+        // 1. Stopped state: UCI enabled=0 + stale dead lock -> enabled=false, configured_enabled=false, service_running=false
+        fs::write(
+            dir.join("etc/config/zte_fttr"),
+            "config fttr 'global'\n\toption enabled '0'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("var/lock/ferro-olt-owner.lock"),
+            "owner=zte-fttrd\npid=8070\nperipheral=/dev/peripheral\nacquired_at=1\n",
+        )
+        .unwrap();
+        let st_stopped = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(st_stopped.status, 200);
+        let b_stopped = String::from_utf8_lossy(&st_stopped.body);
+        assert!(b_stopped.contains(r#""enabled":false"#), "{b_stopped}");
+        assert!(b_stopped.contains(r#""configured_enabled":false"#), "{b_stopped}");
+        assert!(b_stopped.contains(r#""service_running":false"#), "{b_stopped}");
+        assert!(b_stopped.contains(r#""state":"stopped""#), "{b_stopped}");
+        assert!(b_stopped.contains(r#""holder_alive":false"#), "{b_stopped}");
+        assert!(b_stopped.contains(r#""enabled_in_uci":[]"#), "{b_stopped}");
+
+        // 2. Service running with laser_off: UCI enabled=1 + live zte-fttrd + laser_on=false
+        fs::write(
+            dir.join("etc/config/zte_fttr"),
+            "config fttr 'global'\n\toption enabled '1'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("proc/8070")).unwrap();
+        fs::write(dir.join("proc/8070/comm"), "zte-fttrd\n").unwrap();
+        fs::write(dir.join("proc/8070/cmdline"), b"/usr/sbin/zte-fttrd\0").unwrap();
+        fs::write(
+            dir.join("proc/8070/status"),
+            "Name:\tzte-fttrd\nState:\tS (sleeping)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"laser_on":false,"calibrated":true,"olt_tx_dbm":-40.0,"online_count":0,"onus":[]}"#,
+        )
+        .unwrap();
+        let st_loff = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(st_loff.status, 200);
+        let b_loff = String::from_utf8_lossy(&st_loff.body);
+        assert!(b_loff.contains(r#""enabled":true"#), "{b_loff}");
+        assert!(b_loff.contains(r#""configured_enabled":true"#), "{b_loff}");
+        assert!(b_loff.contains(r#""service_running":true"#), "{b_loff}");
+        assert!(b_loff.contains(r#""laser_on":false"#), "{b_loff}");
+        assert!(b_loff.contains(r#""state":"running_laser_off""#), "{b_loff}");
+
+        // POST action=laser_off while service is running reports enabled=true + laser_on=false
+        // consistently with GET /api/wireless/fttr (never falsely claims service disabled).
+        let post_loff = handle_fttr_laser_req(
+            &make_req(
+                "POST",
+                "/api/wireless/fttr/laser",
+                "",
+                r#"{"action":"laser_off","confirm":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "req-fttr-loff",
+        );
+        assert_eq!(post_loff.status, 200);
+        let b_post_loff = String::from_utf8_lossy(&post_loff.body);
+        assert!(b_post_loff.contains(r#""enabled":true"#), "{b_post_loff}");
+        assert!(b_post_loff.contains(r#""laser_on":false"#), "{b_post_loff}");
+        assert!(b_post_loff.contains(r#""configured_enabled":true"#), "{b_post_loff}");
+        assert!(b_post_loff.contains(r#""service_running":true"#), "{b_post_loff}");
+
+        // 3. Configured enabled in UCI but process stopped -> state="configured_stopped"
+        let _ = fs::remove_dir_all(dir.join("proc/8070"));
+        let _ = fs::remove_file(dir.join("tmp/zte_fttr_status.json"));
+        let st_cfg_only = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(st_cfg_only.status, 200);
+        let b_cfg_only = String::from_utf8_lossy(&st_cfg_only.body);
+        assert!(b_cfg_only.contains(r#""enabled":true"#), "{b_cfg_only}");
+        assert!(b_cfg_only.contains(r#""configured_enabled":true"#), "{b_cfg_only}");
+        assert!(b_cfg_only.contains(r#""service_running":false"#), "{b_cfg_only}");
+        assert!(b_cfg_only.contains(r#""state":"configured_stopped""#), "{b_cfg_only}");
+        assert!(b_cfg_only.contains(r#""supports_laser_only_off":true"#), "{b_cfg_only}");
+
+        // 4. Service running but ubus JSON omits laser_on -> running_laser_unknown (never fabricated false)
+        fs::create_dir_all(dir.join("proc/8070")).unwrap();
+        fs::write(dir.join("proc/8070/comm"), "zte-fttrd\n").unwrap();
+        fs::write(dir.join("proc/8070/cmdline"), b"/usr/sbin/zte-fttrd\0").unwrap();
+        fs::write(
+            dir.join("proc/8070/status"),
+            "Name:\tzte-fttrd\nState:\tS (sleeping)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tmp/zte_fttr_status.json"),
+            r#"{"hw_ready":true,"calibrated":true,"online_count":0,"onus":[]}"#,
+        )
+        .unwrap();
+        let st_unk = handle_fttr_status(Some(&dir), &board);
+        assert_eq!(st_unk.status, 200);
+        let b_unk = String::from_utf8_lossy(&st_unk.body);
+        assert!(b_unk.contains(r#""state":"running_laser_unknown""#), "{b_unk}");
+        assert!(b_unk.contains(r#""laser_on":null"#), "{b_unk}");
+        assert!(b_unk.contains(r#""激光状态已知":false"#), "{b_unk}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wan_multiwan_exposes_pppoe_account_carrier_and_real_redial_validates_safely() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_mwan_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3918,43 +3810,97 @@ mod tests {
     }
 
     #[test]
-    fn tx_endpoints_route_net_tx_and_txcfg() {
+    fn tx_endpoints_route_native_net_tx() {
         let dir = PathBuf::from(format!("/tmp/fa4_be_tx_bind_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let (state_dir, config_path, net_path) = (dir.join("tx_state"), dir.join("zwrt.toml"), dir.join("etc/config/network"));
-        fs::create_dir_all(&state_dir).unwrap();
+        let net_path = dir.join("etc/config/network");
         fs::create_dir_all(net_path.parent().unwrap()).unwrap();
         let baseline = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n";
         fs::write(&net_path, baseline).unwrap();
         let (sse, board) = (Arc::new(SseBus::new(4, 16)), BoardCapabilities::g100s_17n3());
-        let base_cfg = ZwrtConfig::default();
-        base_cfg.save_atomic(&config_path).unwrap();
-        let mut cand_cfg = base_cfg.clone();
-        cand_cfg.system.hostname = "ferro-test-tx".to_string();
-        let (txcfg_st, _) = begin_tx_at(&state_dir, &config_path, &cand_cfg, &TxOptions::default(), realtime_sec()).unwrap();
+
+        assert_eq!(read_tx_health(Some(&dir)), (true, 0, "idle".to_string()));
+        let s0 = String::from_utf8_lossy(&handle_tx_status(Some(&dir), "s0").body).to_string();
+        assert!(
+            s0.contains(r#""tx_kind":"net_tx""#)
+                && s0.contains(r#""status":"idle""#)
+                && s0.contains(r#""pending":false"#)
+                && s0.contains(r#""confirmation_required":false"#)
+                && s0.contains(r#""head_generation":0"#)
+                && s0.contains(r#""drift_detected":false"#),
+            "{s0}"
+        );
+
         let net_tx = crate::wan_mode::begin_net_tx(Some(&dir), &net_path, baseline, false).unwrap();
         fs::write(&net_path, baseline.replace("lan1", "lan2")).unwrap();
 
-        let sn = String::from_utf8_lossy(&handle_tx_status(&state_dir, &config_path, Some(&dir), "s1").body).to_string();
-        assert!(sn.contains(r#""tx_kind":"net_tx""#) && sn.contains(&net_tx.tx_id), "{sn}");
-        assert_eq!(handle_tx_rollback(&make_req("POST", "/api/tx/rollback", "", r#"{"tx_kind":"bad"}"#), &state_dir, Some(&dir), &sse, &board, "bk").status, 400);
-        assert_eq!(handle_tx_confirm(&make_req("POST", "/api/tx/confirm", "", &format!(r#"{{"tx_kind":"net_tx","tx_id":"{}"}}"#, txcfg_st.tx_id)), &state_dir, Some(&dir), &sse, &board, "bn").status, 409);
+        assert_eq!(read_tx_health(Some(&dir)), (true, 0, "applied".to_string()));
+        let sn = String::from_utf8_lossy(&handle_tx_status(Some(&dir), "s1").body).to_string();
+        assert!(
+            sn.contains(r#""tx_kind":"net_tx""#)
+                && sn.contains(&net_tx.tx_id)
+                && sn.contains(r#""pending":true"#)
+                && sn.contains(r#""confirmation_required":true"#),
+            "{sn}"
+        );
+        assert_eq!(
+            handle_tx_rollback(
+                &make_req("POST", "/api/tx/rollback", "", r#"{"tx_kind":"bad"}"#),
+                Some(&dir),
+                &sse,
+                &board,
+                "bk"
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            handle_tx_confirm(
+                &make_req("POST", "/api/tx/confirm", "", r#"{"tx_kind":"net_tx","tx_id":"wrong-id"}"#),
+                Some(&dir),
+                &sse,
+                &board,
+                "bn"
+            )
+            .status,
+            409
+        );
 
         let sub = sse.subscribe("sess-tx".to_string(), None).unwrap();
-        let r_rb = handle_tx_rollback(&make_req("POST", "/api/tx/rollback", "", "{}"), &state_dir, Some(&dir), &sse, &board, "rb");
+        let r_rb = handle_tx_rollback(
+            &make_req("POST", "/api/tx/rollback", "", "{}"),
+            Some(&dir),
+            &sse,
+            &board,
+            "rb",
+        );
         assert_eq!(r_rb.status, 200);
-        assert!(String::from_utf8_lossy(&r_rb.body).contains(r#""tx_kind":"net_tx""#));
+        let rb_body = String::from_utf8_lossy(&r_rb.body);
+        assert!(rb_body.contains(r#""tx_kind":"net_tx""#) && rb_body.contains(r#""rolled_back":true"#), "{rb_body}");
         assert_eq!(fs::read_to_string(&net_path).unwrap(), baseline);
-        assert!(tx_status(&state_dir).unwrap().phase.is_in_flight());
         match sub.recv_timeout(std::time::Duration::from_millis(50)) {
-            crate::sse::SseRecv::Event(ev) => assert!(ev.event == "tx.state" && ev.data.contains(r#""tx_kind":"net_tx""#) && ev.data.contains(&net_tx.tx_id)),
+            crate::sse::SseRecv::Event(ev) => assert!(
+                ev.event == "tx.state"
+                    && ev.data.contains(r#""tx_kind":"net_tx""#)
+                    && ev.data.contains(&net_tx.tx_id)
+            ),
             other => panic!("expected tx.state SSE event, got {other:?}"),
         }
 
-        assert!(String::from_utf8_lossy(&handle_tx_status(&state_dir, &config_path, Some(&dir), "s2").body).contains(r#""tx_kind":"txcfg""#));
-        let r_cf = handle_tx_confirm(&make_req("POST", "/api/tx/confirm", "", &format!(r#"{{"tx_id":"{}"}}"#, txcfg_st.tx_id)), &state_dir, Some(&dir), &sse, &board, "cf");
+        let net_tx2 = crate::wan_mode::begin_net_tx(Some(&dir), &net_path, baseline, false).unwrap();
+        let r_cf = handle_tx_confirm(
+            &make_req("POST", "/api/tx/confirm", "", &format!(r#"{{"tx_id":"{}"}}"#, net_tx2.tx_id)),
+            Some(&dir),
+            &sse,
+            &board,
+            "cf",
+        );
         assert_eq!(r_cf.status, 200);
-        assert!(String::from_utf8_lossy(&r_cf.body).contains(r#""tx_kind":"txcfg""#));
+        let cf_body = String::from_utf8_lossy(&r_cf.body);
+        assert!(cf_body.contains(r#""tx_kind":"net_tx""#) && cf_body.contains(r#""confirmed":true"#), "{cf_body}");
+        assert_eq!(read_tx_health(Some(&dir)), (true, 0, "idle".to_string()));
+        let s2 = String::from_utf8_lossy(&handle_tx_status(Some(&dir), "s2").body).to_string();
+        assert!(s2.contains(r#""status":"idle""#) && s2.contains(r#""pending":false"#), "{s2}");
         let _ = fs::remove_dir_all(&dir);
     }
 

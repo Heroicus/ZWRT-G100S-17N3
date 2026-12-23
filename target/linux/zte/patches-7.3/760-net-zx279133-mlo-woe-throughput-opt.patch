@@ -1,0 +1,280 @@
+From: FerroOS Kernel <kernel@ferroos.local>
+Subject: [PATCH] net: zx279133: optimize MLO/WOE datapath throughput and slot allocation
+
+Reduce per-packet CPU overhead and flowtable churn for Wi-Fi 7 MLO/WOE traffic:
+- Consolidate reserved MLD child IDM egress ownership verification into a
+  single wifi_sta_lock critical section instead of three lock acquisitions
+  per Q11-punted frame.
+- Expand reserved MLD dynamic vport capacity from 15 to 23 (retaining 8
+  dynamic vports for ordinary VAP interfaces) and cap active 2.4 GHz MLD
+  bindings at 8 so 5 GHz / MLO peers always retain at least 15 dedicated
+  hardware slots even with dense 2.4 GHz IoT devices.
+- Trigger full NPU topology reset only on real MLD peer topology changes
+  (admission, withdrawal, vport/band change, or programming failure), not on
+  in-place Make-Before-Break ZCAM payload refreshes.
+- Refresh the WOE CPU DMAD read pointer from MMIO lazily in
+  woe_get_num_of_ept_cpu_dmad() and zte_woe_alloc_cpu_dmad() only when the
+  cached ring appears full, preserving exact epoch reads in
+  zte_woe_cpu_dmad_epoch() and the TX completion IRQ.
+
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -692,6 +692,12 @@
+ 	return true;
+ }
+ 
++static bool
++zx279133_wifi_sta_ready(const struct zx279133_wifi_sta_entry *sta);
++static bool
++zx279133_mld5_policy_ready(struct zx279133_eth *eth,
++			   const struct zx279133_wifi_slot *sl);
++
+ void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
+ 				   struct sk_buff *skb, u8 vport)
+ {
+@@ -709,14 +715,6 @@
+ 
+ 	idx = vport - ZX279133_WIFI_VPORT_BASE;
+ 	slot = &eth->wifi_slots[idx];
+-	wifi_ndev = zx279133_wifi_vport_ndev_rcu(eth, vport);
+-	if (unlikely(!wifi_ndev || !netif_running(wifi_ndev) ||
+-		     !netif_carrier_ok(wifi_ndev))) {
+-		atomic64_inc(&slot->dn_drop_packets);
+-		dev_kfree_skb_any(skb);
+-		return;
+-	}
+-
+ 	if (unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
+ 		atomic64_inc(&slot->dn_drop_packets);
+ 		dev_kfree_skb_any(skb);
+@@ -725,16 +723,65 @@
+ 	/* Late IDM completions identify the output by number, not by
+ 	 * generation. A recycled link slot must still own this exact DA. */
+ 	if (unlikely(READ_ONCE(slot->mld5_reserved))) {
+-		u16 selected = vport;
++		const struct zx279133_wifi_slot *parent;
++		const struct zx279133_wifi_sta_entry *sta;
++		unsigned long flags;
+ 
+-		if (!is_valid_ether_addr(skb->data) ||
+-		    zx279133_wifi_peer_port(eth, skb->data, &selected) ||
+-		    selected != vport ||
+-		    wifi_ndev != zx279133_wifi_vport_ndev_rcu(eth, vport)) {
+-			atomic64_inc(&slot->dn_drop_packets);
+-			dev_kfree_skb_any(skb);
+-			return;
++		wifi_ndev = NULL;
++		if (vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
++		    is_valid_ether_addr(skb->data) &&
++		    READ_ONCE(eth->woe_ops) == &zx279133_mtk_woe_ops &&
++		    READ_ONCE(slot->mld5_pinned)) {
++			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++			if (slot->mld5_pinned && slot->mld5_reserved &&
++			    !slot->mld5_draining &&
++			    slot->mld5_wcid < ZX279133_WIFI_MAX_WCIDS) {
++				sta = &eth->wifi_stas[slot->mld5_wcid];
++				if (sta->mld5 &&
++				    zx279133_wifi_sta_ready(sta) &&
++				    ether_addr_equal(sta->mac, skb->data) &&
++				    sta->wcid == slot->mld5_wcid &&
++				    sta->vport == vport &&
++				    sta->mld5_parent >= ZX279133_WIFI_VPORT_BASE &&
++				    sta->mld5_parent <= ZX279133_WIFI_DYN_VPORT_MAX &&
++				    sta->mld5_parent != sta->vport) {
++					parent = &eth->wifi_slots[
++						sta->mld5_parent -
++						ZX279133_WIFI_VPORT_BASE];
++					if (parent->mld5_pinned &&
++					    slot->mld5_parent == sta->mld5_parent &&
++					    READ_ONCE(slot->hw_programmed) &&
++					    !READ_ONCE(slot->used) &&
++					    READ_ONCE(parent->used) &&
++					    READ_ONCE(parent->up) &&
++					    !READ_ONCE(parent->is_usb) &&
++					    !READ_ONCE(parent->is_wan) &&
++					    READ_ONCE(eth->wifi_woe_hw_active) &&
++					    READ_ONCE(eth->wifi_woe_ppu_armed) &&
++					    zx279133_mld5_policy_ready(eth, parent))
++						wifi_ndev = rcu_dereference_bh(
++							parent->ndev);
++				}
++			}
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		}
++	} else {
++		wifi_ndev = zx279133_wifi_vport_ndev_rcu(eth, vport);
++		if (unlikely(wifi_ndev && READ_ONCE(slot->mld5_reserved))) {
++			u16 selected = vport;
++
++			if (!is_valid_ether_addr(skb->data) ||
++			    zx279133_wifi_peer_port(eth, skb->data, &selected) ||
++			    selected != vport ||
++			    wifi_ndev != zx279133_wifi_vport_ndev_rcu(eth, vport))
++				wifi_ndev = NULL;
+ 		}
++	}
++	if (unlikely(!wifi_ndev || !netif_running(wifi_ndev) ||
++		     !netif_carrier_ok(wifi_ndev))) {
++		atomic64_inc(&slot->dn_drop_packets);
++		dev_kfree_skb_any(skb);
++		return;
+ 	}
+ 	{
+ 		unsigned int hroom = READ_ONCE(wifi_ndev->needed_headroom);
+@@ -2503,7 +2550,7 @@
+ 	struct zx279133_wifi_slot *sl, *child;
+ 	struct zx279133_eth *eth;
+ 	unsigned long flags, slot;
+-	unsigned int i, reserved;
++	unsigned int i, reserved, active_2g;
+ 	int ret = -ENODEV;
+ 
+ 	if (!dev || !net_eq(dev_net(dev), &init_net) || band_idx > 1 ||
+@@ -2566,15 +2613,24 @@
+ 	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++)
+ 		if (eth->wifi_slots[i].mld5_draining)
+ 			goto release;
+-	/* Keep at least half the dynamic slots available to ordinary
+-	 * interfaces. Reserved outputs are recycled only by this path. */
++	/* Keep at least 8 dynamic slots available to ordinary interfaces,
++	 * and cap active 2.4 GHz MLD bindings so 5 GHz / MLO peers retain
++	 * at least 15 dedicated slots even with dense 2.4 GHz IoT clients. */
+ 	ret = -ENOSPC;
+-	for (i = 0, reserved = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++)
+-		if (eth->wifi_slots[i].mld5_reserved)
++	for (i = 0, reserved = 0, active_2g = 0;
++	     i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
++		if (eth->wifi_slots[i].mld5_reserved) {
+ 			reserved++;
++			if (eth->wifi_slots[i].mld5_pinned &&
++			    !eth->wifi_slots[i].band_idx)
++				active_2g++;
++		}
++	}
++	if (!band_idx && active_2g >= 8U)
++		goto release;
+ 	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+ 		child = &eth->wifi_slots[i];
+-		if (!child->mld5_reserved && reserved >= 15U)
++		if (!child->mld5_reserved && reserved >= 23U)
+ 			continue;
+ 		if (!child->used && !child->vport && !child->mld5_pinned &&
+ 		    !child->is_usb && !rcu_access_pointer(child->ndev))
+@@ -3181,7 +3237,6 @@
+ 			}
+ 			snap = eth->wifi_stas[i];
+ 			eth->wifi_stas[i].dirty = false;
+-			peer_changed |= snap.mld5;
+ 			if (snap.valid) {
+ 				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
+ 					if (eth->wifi_bas[b].valid &&
+@@ -3206,6 +3261,7 @@
+ 			 * releasing the address back to the ZCAM allocator.
+ 			 */
+ 			if (!snap.valid) {
++				peer_changed |= snap.mld5;
+ 				if (snap.zcam_valid) {
+ 					if (!zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
+ 								  snap.zaddr, zeros, 8)) {
+@@ -3303,6 +3359,7 @@
+ 				bool mul_still_live = snap.mul_zcam_valid;
+ 
+ 				if (!valid_target) {
++					peer_changed |= snap.mld5;
+ 					if (snap.zcam_valid) {
+ 						if (!zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
+ 									  snap.zaddr, zeros, 8)) {
+@@ -3379,6 +3436,7 @@
+ 					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 					zx279133_mld5_retire(eth, &eth->wifi_stas[i], "program", ret);
+ 					spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++					peer_changed = true;
+ 					retry = true;
+ 					retry_fast = true;
+ 					continue;
+@@ -3525,6 +3583,7 @@
+ 						eth->wifi_stas[i].hw_programmed = false;
+ 						eth_zero_addr(eth->wifi_stas[i].zcam_mac);
+ 						spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++						peer_changed = true;
+ 						retry = true;
+ 						retry_fast = true;
+ 						continue;
+@@ -3624,6 +3683,9 @@
+ 
+ 					if (topo_delta)
+ 						sta_changed = true;
++					if (snap.mld5 &&
++					    (topo_delta || !snap.hw_programmed))
++						peer_changed = true;
+ 
+ 					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 					eth->wifi_stas[i].zblock = zb;
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -3263,17 +3263,21 @@
+ 		return 0;
+ 
+ 	spin_lock_irqsave(&p->tx_lock, flags);
+-	rd = zte_woe_is_132(w) ?
+-	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
+-	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
+-	if (likely(rd < ZTE_WOE_CPU_RING_DEPTH)) {
+-		p->cpu_dmad_consumed +=
+-			(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
+-			ZTE_WOE_CPU_RING_DEPTH;
+-		p->cpu_dmad_rd = rd;
+-	}
+ 	empty = zte_woe_ring_empty(p->cpu_dmad_wr, p->cpu_dmad_rd,
+ 				   ZTE_WOE_CPU_RING_DEPTH);
++	if (unlikely(!empty)) {
++		rd = zte_woe_is_132(w) ?
++		     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
++		     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
++		if (likely(rd < ZTE_WOE_CPU_RING_DEPTH)) {
++			p->cpu_dmad_consumed +=
++				(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
++				ZTE_WOE_CPU_RING_DEPTH;
++			p->cpu_dmad_rd = rd;
++		}
++		empty = zte_woe_ring_empty(p->cpu_dmad_wr, p->cpu_dmad_rd,
++					   ZTE_WOE_CPU_RING_DEPTH);
++	}
+ 	spin_unlock_irqrestore(&p->tx_lock, flags);
+ 	return empty;
+ }
+@@ -3325,20 +3329,22 @@
+ 		return NULL;
+ 
+ 	spin_lock_irqsave(&p->tx_lock, flags);
+-	rd = zte_woe_is_132(w) ?
+-	     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
+-	     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
+-	if (likely(rd < ZTE_WOE_CPU_RING_DEPTH)) {
+-		p->cpu_dmad_consumed +=
+-			(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
+-			ZTE_WOE_CPU_RING_DEPTH;
+-		p->cpu_dmad_rd = rd;
+-	}
+ 	cur = p->cpu_dmad_wr;
+ 	next = (cur + 1U) % ZTE_WOE_CPU_RING_DEPTH;
+-	if (next == p->cpu_dmad_rd) {
+-		spin_unlock_irqrestore(&p->tx_lock, flags);
+-		return NULL;
++	if (unlikely(next == p->cpu_dmad_rd)) {
++		rd = zte_woe_is_132(w) ?
++		     zte_woe_readl(p, ZX132_WOE_TX_CPU_DMAD_RD) :
++		     readl(w->base + ZX133_WOE_TX_CPU_DMAD_RD(zte_woe_133_band(woe_id)));
++		if (likely(rd < ZTE_WOE_CPU_RING_DEPTH)) {
++			p->cpu_dmad_consumed +=
++				(rd - p->cpu_dmad_rd + ZTE_WOE_CPU_RING_DEPTH) %
++				ZTE_WOE_CPU_RING_DEPTH;
++			p->cpu_dmad_rd = rd;
++		}
++		if (next == p->cpu_dmad_rd) {
++			spin_unlock_irqrestore(&p->tx_lock, flags);
++			return NULL;
++		}
+ 	}
+ 	WRITE_ONCE(p->cpu_dmad_wr, next);
+ 	p->cpu_dmad_submitted++;

@@ -113,6 +113,83 @@ pub fn parse_tagh0201_mac(buf: &[u8]) -> Option<[u8; 6]> {
     }
 }
 
+/// Parse factory Wi-Fi MACs from ZTE `paramtag` (`TAGH0201`):
+/// tag `257` (`0x0101`) = Band 0 (2.4G @ 0x04), tag `258` (`0x0102`) = Band 1 (5G @ 0x0a).
+pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>) {
+    const MAGIC: &[u8; 8] = b"TAGH0201";
+    if buf.len() < 26 {
+        return (None, None);
+    }
+
+    let mut pos: Option<usize> = None;
+    for i in 0..=buf.len() - 20 {
+        if &buf[i..i + 8] == MAGIC {
+            pos = Some(i + 20);
+        }
+    }
+    let Some(mut cur) = pos else {
+        return (None, None);
+    };
+
+    let mut mac0: Option<[u8; 6]> = None;
+    let mut mac1: Option<[u8; 6]> = None;
+
+    while cur + 6 <= buf.len() {
+        if !tagh_valid_hdr(buf, cur) {
+            if tagh_valid_hdr(buf, cur + 1) {
+                cur += 1;
+            } else if tagh_valid_hdr(buf, cur + 2) {
+                cur += 2;
+            } else if tagh_valid_hdr(buf, cur + 3) {
+                cur += 3;
+            } else {
+                break;
+            }
+        }
+        let tag = u16::from_le_bytes([buf[cur], buf[cur + 1]]);
+        let vlen = u16::from_le_bytes([buf[cur + 2], buf[cur + 3]]) as usize;
+        let val = &buf[cur + 6..cur + 6 + vlen];
+
+        if tag == 257 && vlen >= 6 && is_valid_unicast_mac(val) {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&val[..6]);
+            mac0 = Some(m);
+        } else if tag == 258 && vlen >= 6 && is_valid_unicast_mac(val) {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&val[..6]);
+            mac1 = Some(m);
+        }
+        cur += 6 + vlen;
+    }
+
+    (mac0, mac1)
+}
+
+/// Apply factory Wi-Fi MAC overrides parsed from ZTE `paramtag` (`0x0101`/`0x0102`)
+/// into EEPROM Band 0 (`0x04`) and Band 1 (`0x0a`) slots, matching `11-mt76-caldata`.
+pub fn apply_paramtag_wifi_macs(cal_buf: &mut [u8], paramtag: &[u8]) -> Vec<String> {
+    let mut logs = Vec::new();
+    if cal_buf.len() < MT_EE_MAC_ADDR2 + 6 {
+        return logs;
+    }
+    let (mac0, mac1) = parse_tagh0201_wifi_macs(paramtag);
+    if let Some(m0) = mac0 {
+        logs.push(format!(
+            "zte-wlan-caldata: patched Band0 MAC (0x04) from wlan:/paramtag -> {}",
+            fmt_mac(&m0)
+        ));
+        cal_buf[MT_EE_MAC_ADDR..MT_EE_MAC_ADDR + 6].copy_from_slice(&m0);
+    }
+    if let Some(m1) = mac1 {
+        logs.push(format!(
+            "zte-wlan-caldata: patched Band1 MAC (0x0a) from wlan:/paramtag -> {}",
+            fmt_mac(&m1)
+        ));
+        cal_buf[MT_EE_MAC_ADDR2..MT_EE_MAC_ADDR2 + 6].copy_from_slice(&m1);
+    }
+    logs
+}
+
 /// Parse a colon-separated hex MAC address (`aa:bb:cc:dd:ee:ff`) from sysfs.
 pub fn parse_sysfs_mac(line: &str) -> Option<[u8; 6]> {
     let trimmed = line.trim();

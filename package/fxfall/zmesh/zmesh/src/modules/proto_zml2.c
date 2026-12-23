@@ -64,7 +64,7 @@ static zmesh_err_t zml2_decode(const struct zmesh_rx_frame *rx,
 	(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZML2-Peer");
 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zml2");
 	ev->node.role = ZMESH_ROLE_AGENT;
-	ev->node.backhaul = ZMESH_LINK_WIRED;
+	ev->node.backhaul = ZMESH_LINK_UNKNOWN;
 	ev->node.online = true;
 	ev->node.last_seen_ms = zmesh_mono_ms();
 	(void)snprintf(ev->summary, sizeof(ev->summary),

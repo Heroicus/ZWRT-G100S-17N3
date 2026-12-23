@@ -287,7 +287,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     let after = extract_json_u64(&b_max, "after_score").unwrap();
     assert!(after > before + 50, "expected huge score jump {before}->{after}: {b_max}");
 
-    // 2. gaming: 95% headroom (950/95), autorate=on, AQL=gaming
+    // 2. gaming: 95% headroom (950/95), autorate=on, AQL=auto (adaptive gaming AQL without throttling idle 5G/MLO)
     let r_game = handle_setup_optimize(
         &post_req(
             r#"{"profile":"gaming","down_mbps":1000,"up_mbps":100,"wan_action":"keep","dns_preset":"isp"}"#,
@@ -302,7 +302,7 @@ fn optimize_three_profiles_compute_expected_params_and_raise_score() {
     assert_eq!(extract_json_string(&b_game, "profile").as_deref(), Some("gaming"));
     assert!(b_game.contains("下行 950 Mbps / 上行 95 Mbps"), "{b_game}");
     assert!(b_game.contains("autorate=开启"), "{b_game}");
-    assert!(b_game.contains("AQL=gaming"), "{b_game}");
+    assert!(b_game.contains("AQL=auto"), "{b_game}");
     assert!(b_game.contains("运营商原生 DNS"), "{b_game}");
 
     // 3. balanced: 100% bandwidth, autorate=on, AQL=auto

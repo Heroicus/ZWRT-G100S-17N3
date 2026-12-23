@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
- * VID 11 shares the 512 MiB partition map, fixed-rail clock policy and
- * MT7993 firmware request, not the G100S TCF DMA arena.
+ * VID 11 shares the 512 MiB partition map and fixed-rail clock policy,
+ * requests its own MT7993 EEPROM filename, and omits the G100S TCF DMA arena.
  */
 #define G100_NO_TCF
 #define G100_IS_17N6
@@ -38,4 +38,12 @@
 	/* GN28L96: advertise only modes with distinct factory calibration. */
 	zte,symmetric-10g-bosa;
 	zte,supported-pon-modes = "xgpon", "xgspon", "10gepon_sym";
+};
+
+&pcie0 {
+	pcie@0,0 {
+		wifi@0,0 {
+			mediatek,eeprom-file = "mediatek/mt7996/g100p-17n6-eeprom.bin";
+		};
+	};
 };

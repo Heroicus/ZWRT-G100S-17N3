@@ -480,6 +480,32 @@ def gate_4_routes_and_contracts(require_dist: bool) -> tuple[bool, dict[str, Any
         errors.append(f"expected >= 45 routes in route-registry.yaml, found {len(routes)}")
 
     api_paths = set(api["paths"].keys())
+    for retired_path in (
+        "/api/v2/tx/diff",
+        "/api/v2/tx/preview",
+        "/api/v2/tx/commit",
+        "/api/v2/tx/recover",
+        "/api/v2/tx/drift",
+        "/api/v2/tx/drift-resolve",
+        "/api/v2/tx/import-report",
+        "/api/v2/artifacts/ferrofile",
+        "/api/v2/artifacts/ferroprofile",
+        "/api/v2/artifacts/recovery",
+        "/api/v2/artifacts/migrate-plan",
+    ):
+        if retired_path in api_paths:
+            errors.append(f"openapi.yaml must not expose retired txcfg/TOML path: {retired_path}")
+    for native_path in (
+        "/api/v2/tx/status",
+        "/api/v2/tx/confirm",
+        "/api/v2/tx/rollback",
+        "/api/v2/tx/ledger",
+        "/api/v2/system/backup",
+        "/api/v2/system/backup/archive",
+        "/api/v2/system/backup/restore",
+    ):
+        if native_path not in api_paths:
+            errors.append(f"openapi.yaml missing native UCI / ferro-net-tx path: {native_path}")
     for item in routes:
         for pref in item["api_prefixes"]:
             norm = re.sub(r":([a-zA-Z0-9_]+)", r"{\1}", pref)

@@ -138,8 +138,9 @@ class ReleaseTests(unittest.TestCase):
         board = b"zte,g100p-17n6"
         rom = {"lib/preinit/05_zte_ubi_overlay_prepare": board, "lib/upgrade/platform.sh": board,
                "lib/upgrade/zte-g100-image.sh": board, VERIFY["OTA_KEY"]: b"pinned",
-               "etc/hotplug.d/firmware/11-mt76-caldata": board + b" mount_jffs2_ro /caldata 7680 9379"}
-        rescue = {k: v for k, v in rom.items() if k.startswith("lib/")}
+               "lib/preinit/92_zte_mt76_caldata": board + b" mediatek/mt7996/g100p-17n6-eeprom.bin 11-mt76-caldata",
+               "etc/hotplug.d/firmware/11-mt76-caldata": board + b" mediatek/mt7996/g100p-17n6-eeprom.bin mount_jffs2_ro /caldata 7680 9379"}
+        rescue = {k: v for k, v in rom.items() if k.startswith("lib/") and k != "lib/preinit/92_zte_mt76_caldata"}
         rescue["rom/" + VERIFY["OTA_KEY"]] = b"pinned"
         rescue["usr/bin/usign"] = b"\x7fELF"
         check(N6, rom.__getitem__, rescue)

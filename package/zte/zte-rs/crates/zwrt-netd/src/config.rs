@@ -558,7 +558,7 @@ pub fn parse_toml_config(text: &str) -> NetConfig {
                 }
             }
 
-            // Capture Multi-WAN settings emitted inside `[wan.*]` by build-rootfs.sh & zwrt-txcfg
+            // Capture Multi-WAN settings emitted inside `[wan.*]` by build-rootfs.sh
             if enabled {
                 if let Some(fm) = kv.get("failover_mode") {
                     let parsed_mode = MultiWanMode::parse(&unquote(fm));

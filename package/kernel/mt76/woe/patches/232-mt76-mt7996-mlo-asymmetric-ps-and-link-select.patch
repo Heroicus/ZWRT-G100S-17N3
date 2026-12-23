@@ -473,7 +473,7 @@ per-link RX PM fast gating and ALL_STA WOE data-rate refresh on bound
  
  	if (!is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
 -	    !mt7996_zte_tcf_active(dev) || !sta || sta->mlo ||
-+	    !mt7996_zte_tcf_active(dev) || !sta ||
++	    !sta ||
  	    !wcid->idx || wcid->idx > MT7996_WTBL_STA ||
  	    wcid->def_wcid != wcid || wcid->sta_disabled || wcid->offchannel ||
  	    !wcid->link_valid || wcid->phy_idx != MT_BAND1 ||

@@ -583,7 +583,7 @@ guest_isolated = true
     }
 
     #[test]
-    fn parses_firewall_dmz_host_from_zwrt_txcfg_schema() {
+    fn parses_firewall_dmz_host_from_config_toml_schema() {
         let with_dmz = r#"
 [firewall]
 fullcone = 2

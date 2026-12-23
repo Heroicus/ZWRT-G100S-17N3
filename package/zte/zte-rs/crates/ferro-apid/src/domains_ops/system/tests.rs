@@ -18,13 +18,14 @@ use super::ota::{
 };
 use super::super::shared::{make_post, resp_body, tmp_dir};
 use super::{
-    handle_system_cron_get, handle_system_cron_post, handle_system_general_get,
-    handle_system_general_post, handle_system_power_action, handle_system_service_action,
-    handle_system_services_get,
+    handle_system_backup_status, handle_system_cron_get, handle_system_cron_post,
+    handle_system_general_get, handle_system_general_post, handle_system_power_action,
+    handle_system_service_action, handle_system_services_get, handle_tx_ledger,
 };
 use crate::crypto::{bytes_to_hex, sha256};
-use crate::http::HttpRequest;
+use crate::http::{extract_json_string, HttpRequest};
 use crate::snapshot::BoardCapabilities;
+use crate::wan_mode::{abort_net_tx, begin_net_tx};
 
 #[test]
 fn system_services_rc_d_general_and_reset_work_in_isolated_sysroot() {
@@ -919,5 +920,162 @@ fn tar_tvzf_rejects_links_and_devices_and_logs_redact_secrets_and_ntp_roundtrips
         "ntp-ok",
     );
     assert_eq!(ok_ntp.status, 200);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn system_backup_status_reads_native_uci_redacts_secrets_and_reports_sha256() {
+    let dir = tmp_dir("backup_native_uci");
+    let sysroot = dir.join("sys");
+    let etc_cfg = sysroot.join("etc/config");
+    fs::create_dir_all(&etc_cfg).unwrap();
+
+    let system_uci = "config system\n\toption hostname 'iStoreOS'\n\toption timezone 'CST-8'\n";
+    let network_uci = "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.5.1'\n\toption netmask '255.255.255.0'\n\n\
+         config interface 'wan'\n\toption device 'pon.1644'\n\toption proto 'pppoe'\n\toption username 'user@isp'\n\toption password 'UltraSecretPppoe!'\n";
+    let wireless_uci = "config wifi-device 'radio0'\n\toption band '2g'\n\toption channel '1'\n\toption htmode 'HE20'\n\n\
+         config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'LiveHome2G'\n\toption encryption 'sae-mixed'\n\toption key 'UltraSecretWifi!'\n\toption sae_password \"UltraSecretSae!\"\n";
+    let wg_uci = "config wireguard_wg0\n\toption private_key 'WgPrivSecretKey='\n\toption preshared_key 'WgPskSecretKey='\n\toption token 'ApiTokSecret99'\n";
+
+    fs::write(etc_cfg.join("system"), system_uci).unwrap();
+    fs::write(etc_cfg.join("network"), network_uci).unwrap();
+    fs::write(etc_cfg.join("wireless"), wireless_uci).unwrap();
+    fs::write(etc_cfg.join("wireguard"), wg_uci).unwrap();
+
+    // Ignored noise entries: hidden, .bak, .tmp, ~, and subdirectory
+    fs::write(etc_cfg.join(".hidden"), "config foo\n\toption password 'IgnoredSecret'\n").unwrap();
+    fs::write(etc_cfg.join("network.bak"), "backup\n").unwrap();
+    fs::write(etc_cfg.join("wireless.tmp"), "temp\n").unwrap();
+    fs::write(etc_cfg.join("system~"), "tilde\n").unwrap();
+    fs::create_dir_all(etc_cfg.join("nested_dir")).unwrap();
+    fs::write(etc_cfg.join("nested_dir/inside"), "nested\n").unwrap();
+
+    // Unreadable non-UTF-8 file surfaces in failed_packages and Degraded health
+    fs::write(etc_cfg.join("corrupt_bin"), [0xffu8, 0xfe, 0xfd]).unwrap();
+
+    let board = BoardCapabilities::g100p_17n6();
+    let deg_resp = handle_system_backup_status(Some(&sysroot), &board);
+    assert_eq!(deg_resp.status, 200);
+    let deg_body = resp_body(&deg_resp);
+    assert!(deg_body.contains(r#""board_id":"g100p-17n6""#), "{deg_body}");
+    assert!(deg_body.contains(r#""compatible":"zte,g100p-17n6""#), "{deg_body}");
+    assert!(deg_body.contains(r#""config_source":"native_uci""#), "{deg_body}");
+    assert!(deg_body.contains(r#""backup_format":"openwrt_tar_gz""#), "{deg_body}");
+    assert!(deg_body.contains(r#""secrets_redacted":true"#), "{deg_body}");
+    assert!(deg_body.contains(r#""package_count":4"#), "{deg_body}");
+    assert!(deg_body.contains(r#""failed_packages":["corrupt_bin"]"#), "{deg_body}");
+    assert!(deg_body.contains(r#""health":"Degraded""#), "{deg_body}");
+    assert!(
+        deg_body.contains(r#""archive_endpoint":"/api/system/backup/archive""#),
+        "{deg_body}"
+    );
+    assert!(
+        deg_body.contains(r#""restore_endpoint":"/api/system/backup/restore""#),
+        "{deg_body}"
+    );
+
+    // Zero plaintext secret leakage across all sensitive UCI keys
+    for leaked in [
+        "UltraSecretPppoe!",
+        "UltraSecretWifi!",
+        "UltraSecretSae!",
+        "WgPrivSecretKey=",
+        "WgPskSecretKey=",
+        "ApiTokSecret99",
+        "IgnoredSecret",
+    ] {
+        assert!(!deg_body.contains(leaked), "leaked secret {leaked}: {deg_body}");
+    }
+    for skipped in [".hidden", "network.bak", "wireless.tmp", "system~", "nested_dir"] {
+        assert!(!deg_body.contains(skipped), "should skip {skipped}: {deg_body}");
+    }
+
+    // Remove unreadable binary file -> Healthy receipt and verifiable uci_sha256
+    fs::remove_file(etc_cfg.join("corrupt_bin")).unwrap();
+    let ok_resp = handle_system_backup_status(Some(&sysroot), &board);
+    assert_eq!(ok_resp.status, 200);
+    let ok_body = resp_body(&ok_resp);
+    assert!(ok_body.contains(r#""failed_packages":[]"#), "{ok_body}");
+    assert!(ok_body.contains(r#""health":"Healthy""#), "{ok_body}");
+    assert!(ok_body.contains(r#""package_count":4"#), "{ok_body}");
+    assert!(
+        ok_body.contains(&format!(r#"{{"name":"network","size_bytes":{}}}"#, network_uci.len())),
+        "{ok_body}"
+    );
+    assert!(
+        ok_body.contains(&format!(r#"{{"name":"system","size_bytes":{}}}"#, system_uci.len())),
+        "{ok_body}"
+    );
+
+    let snapshot = extract_json_string(&ok_body, "uci_snapshot").expect("uci_snapshot");
+    let reported_sha = extract_json_string(&ok_body, "uci_sha256").expect("uci_sha256");
+    assert_eq!(reported_sha.len(), 64);
+    assert_eq!(reported_sha, bytes_to_hex(&sha256(snapshot.as_bytes())));
+    assert!(snapshot.contains("# === /etc/config/network ===\n"), "{snapshot}");
+    assert!(snapshot.contains("# === /etc/config/system ===\n"), "{snapshot}");
+    assert!(snapshot.contains("# === /etc/config/wireguard ===\n"), "{snapshot}");
+    assert!(snapshot.contains("# === /etc/config/wireless ===\n"), "{snapshot}");
+    assert!(snapshot.contains("option password '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option key '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option sae_password '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option private_key '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option preshared_key '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option token '***REDACTED***'"), "{snapshot}");
+    assert!(snapshot.contains("option hostname 'iStoreOS'"), "{snapshot}");
+    assert!(snapshot.contains("option ssid 'LiveHome2G'"), "{snapshot}");
+    assert!(snapshot.contains("option ipaddr '192.168.5.1'"), "{snapshot}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tx_ledger_reports_native_uci_fingerprint_and_live_net_tx_state() {
+    let dir = tmp_dir("tx_ledger_native");
+    let sysroot = dir.join("sys");
+    let etc_cfg = sysroot.join("etc/config");
+    fs::create_dir_all(&etc_cfg).unwrap();
+
+    let net_path = etc_cfg.join("network");
+    let net_raw = "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n";
+    fs::write(&net_path, net_raw).unwrap();
+    fs::write(
+        etc_cfg.join("system"),
+        "config system\n\toption hostname 'Ferro-G100S'\n",
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::g100s_17n3();
+    let backup_body = resp_body(&handle_system_backup_status(Some(&sysroot), &board));
+    let expected_sha = extract_json_string(&backup_body, "uci_sha256").expect("uci_sha256");
+
+    // 1. Idle state: zero pending tx, matches native /etc/config count & SHA-256
+    let idle_resp = handle_tx_ledger(Some(&sysroot), &board);
+    assert_eq!(idle_resp.status, 200);
+    let idle_body = resp_body(&idle_resp);
+    assert!(idle_body.contains(r#""board_id":"g100s-17n3""#), "{idle_body}");
+    assert!(idle_body.contains(r#""config_source":"native_uci""#), "{idle_body}");
+    assert!(idle_body.contains(r#""package_count":2"#), "{idle_body}");
+    assert!(
+        idle_body.contains(&format!(r#""live_config_sha256":"{expected_sha}""#)),
+        "{idle_body}"
+    );
+    assert!(idle_body.contains(r#""current_phase":"idle""#), "{idle_body}");
+    assert!(idle_body.contains(r#""pending_tx":null"#), "{idle_body}");
+    assert!(idle_body.contains(r#""entries":[]"#), "{idle_body}");
+
+    // 2. Active ferro-net-tx: surfaces applied phase and pending_tx details
+    let tx = begin_net_tx(Some(&sysroot), &net_path, net_raw, false).unwrap();
+    let active_resp = handle_tx_ledger(Some(&sysroot), &board);
+    assert_eq!(active_resp.status, 200);
+    let active_body = resp_body(&active_resp);
+    assert!(active_body.contains(r#""current_phase":"applied""#), "{active_body}");
+    assert!(
+        active_body.contains(&format!(r#""tx_id":"{}""#, tx.tx_id)),
+        "{active_body}"
+    );
+    assert!(active_body.contains(r#""rollback_timeout_s":90"#), "{active_body}");
+    assert!(active_body.contains(r#""entries":[]"#), "{active_body}");
+
+    abort_net_tx(Some(&sysroot), &tx.tx_id);
     let _ = fs::remove_dir_all(&dir);
 }

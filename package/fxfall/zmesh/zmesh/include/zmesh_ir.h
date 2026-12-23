@@ -31,7 +31,8 @@ typedef enum {
 	ZMESH_LINK_WIRED        = 0,
 	ZMESH_LINK_WIFI_4ADDR   = 1,
 	ZMESH_LINK_WIFI_MTK_IE  = 2,
-	ZMESH_LINK_L2TUN        = 3
+	ZMESH_LINK_L2TUN        = 3,
+	ZMESH_LINK_UNKNOWN      = 4
 } zmesh_backhaul_tier_t;
 
 typedef enum {
@@ -102,6 +103,7 @@ struct zmesh_radio_ir {
 	uint8_t         mld_addr[6];    /* Non-zero iff AP radio belongs to a Wi-Fi 7 MLD */
 	int8_t          mld_link_id;    /* -1 if non-MLD or unknown; 0..15 valid link ID */
 	bool            bssid_verified; /* FG-ZRM-10: true only when verified unicast AP MAC */
+	bool            ruid_inferred;  /* true when ruid came from Device Info iface MAC, not real RUID */
 	uint8_t         band;           /* 0=2.4G, 1=5G, 2=6G */
 	uint8_t         channel;
 	uint16_t        bw_mhz;

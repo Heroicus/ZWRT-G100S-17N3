@@ -66,7 +66,7 @@ struct zx279133_eth {
 static struct zx279133_eth state;
 static struct zte_nppt np;
 static struct zx279133_wifi_sta_entry *const s=&state.wifi_stas[1];
-static bool withdraw_at_lookup,locked,fixture_retry,fail_lookup,fail_erase,visible,reserved,fail_alloc;
+static bool withdraw_at_lookup,locked,fixture_retry,fixture_peer_changed,fail_lookup,fail_erase,visible,reserved,fail_alloc;
 static int failed_tid,changed_owner,returned,mask,early,attempts,cleaned;
 static int zte_nppt_begin(struct zte_nppt *p) {assert(p==&np && !locked);return 0;}
 static void zte_nppt_end(struct zte_nppt *p) {assert(p==&np && !locked);}
@@ -159,7 +159,7 @@ static void init(void)
     state.wifi_bas[5]=(struct zx279133_wifi_ba_entry){.valid=true,.hw_programmed=true,
                                                        .vport=16,.wcid=1,.tid=3};
     failed_tid=changed_owner=-1;
-    locked=fixture_retry=fail_lookup=fail_erase=visible=reserved=fail_alloc=false;
+    locked=fixture_retry=fixture_peer_changed=fail_lookup=fail_erase=visible=reserved=fail_alloc=false;
     returned=mask=early=attempts=cleaned=0;
 }
 static void sync_sta(void){zx279133_wifi_sta_work_fn(NULL);assert(!locked);}
@@ -231,8 +231,8 @@ int main(void)
 
     init(); s->mld5=true; s->mld5_parent=16; s->vport=17; state.wifi_bas[5].vport=17; withdraw_at_lookup=fail_erase=true; sync_sta();
     assert(visible && reserved && !s->valid && s->zcam_valid);
-    sync_sta(); assert(!restores && !returned && s->dirty);
-    fail_erase=false; sync_sta(); assert(restores==1 && returned==1 && !visible);
+    sync_sta(); assert(!restores && !returned && s->dirty && fixture_peer_changed);
+    fail_erase=false; sync_sta(); assert(restores==1 && returned==1 && !visible && fixture_peer_changed);
 
     /* Same two-pass worker, this time running actual G100S TCF leases.
      * A TID failure must leave the old lease fenced and no live ZCAM.
@@ -247,20 +247,24 @@ int main(void)
     read_error=false;sync_sta();
     assert(returned==1 && !state.tcf.busy[65] && !s->dirty);
     init();state.tcf.enabled=true;s->mld5=true;s->mld5_parent=16;
-    s->vport=17;state.wifi_bas[5].vport=17;sync_sta();assert(visible);
-    fail_erase=true;remove_sta();assert(visible && state.tcf.busy[65] && !returned);
+    s->vport=17;state.wifi_bas[5].vport=17;sync_sta();assert(visible && fixture_peer_changed);
+    fail_erase=true;remove_sta();assert(visible && state.tcf.busy[65] && !returned && fixture_peer_changed);
     fail_erase=false;sync_sta();
-    assert(state.tcf.busy[65] && state.tcf.retired_port[65]==17 && !visible);
+    assert(state.tcf.busy[65] && state.tcf.retired_port[65]==17 && !visible && fixture_peer_changed);
     assert(zx133_tcf_reap(&state.tcf,65,17,false)==-EAGAIN);
     assert(!zx133_tcf_reap(&state.tcf,65,17,true) && !state.tcf.busy[65]);
     /* Make-Before-Break in-place ZCAM update (same MAC key): 0 ns blackhole,
-     * never erases/releases live slot, increments wifi_zcam_inplace. */
-    init(); sync_sta();
+     * never erases/releases live slot, increments wifi_zcam_inplace, and does
+     * not trigger full NPU topology reset for an already-programmed MLD peer. */
+    init(); s->mld5 = true; s->mld5_parent = 16; s->vport = 17; state.wifi_bas[5].vport = 17;
+    sync_sta();
     assert(zx279133_wifi_sta_ready(s) && visible && reserved && attempts == 1 && state.wifi_zcam_inplace == 0);
+    assert(fixture_peer_changed);
     s->dl_plcr_en = true; s->dl_plcr_bucket = 3; s->dirty = true;
     sync_sta();
     assert(zx279133_wifi_sta_ready(s) && visible && reserved && attempts == 2 && state.wifi_zcam_inplace == 1);
-    remove_sta(); assert(!visible && !reserved && !mask && returned == 1);
+    assert(!fixture_peer_changed);
+    remove_sta(); assert(!visible && !reserved && !mask && returned == 1 && fixture_peer_changed);
 
     return 0;
 }

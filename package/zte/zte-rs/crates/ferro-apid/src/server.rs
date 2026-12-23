@@ -23,7 +23,6 @@ use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec, umask};
 use zwrt_flight::{sample_unattended_o1, BlackboxEngine, UnattendedPaths};
-use zwrt_txcfg::write_file_atomic;
 
 use crate::auth::{
     has_forbidden_query_token, validate_same_origin_with_proxy, AuthConfig, AuthEngine, AuthError,
@@ -32,10 +31,9 @@ use crate::auth::{
 use crate::backend::{
     handle_fttr_laser_req, handle_fttr_status, handle_ota_apply_guard, handle_ota_status_req,
     handle_policy_metadata, handle_traffic_limits_delete, handle_traffic_limits_get,
-    handle_traffic_limits_set, handle_tx_commit, handle_tx_confirm, handle_tx_diff,
-    handle_tx_drift, handle_tx_drift_resolve, handle_tx_recover, handle_tx_rollback,
-    handle_tx_status, handle_wan_flush, handle_wan_multiwan, handle_wan_multiwan_redial,
-    init_hw_slot_manager, read_tx_health,
+    handle_traffic_limits_set, handle_tx_confirm, handle_tx_rollback, handle_tx_status,
+    handle_wan_flush, handle_wan_multiwan, handle_wan_multiwan_redial, init_hw_slot_manager,
+    publish_tx_state_event, read_tx_health,
 };
 use crate::domains_net::{
     build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
@@ -49,7 +47,7 @@ use crate::domains_net::{
     handle_wireless_ssids_get, handle_wireless_state_post, has_pon_hardware_node,
 };
 use crate::domains_ops::{
-    handle_artifacts_export, handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
+    handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
     handle_lab_experiment_abort, handle_lab_hwdiag, handle_security_access_get,
     handle_security_access_post, handle_security_firewall_get, handle_security_firewall_post,
     handle_security_ipsec_get, handle_security_ipsec_post, handle_security_ipsets,
@@ -59,17 +57,18 @@ use crate::domains_ops::{
     handle_services_ddns_post, handle_services_dhcp_get, handle_services_dhcp_post,
     handle_services_dns_get, handle_services_dns_post, handle_services_files, handle_services_lan,
     handle_services_netports, handle_services_routes_get, handle_services_routes_post,
-    handle_services_tools_get, handle_services_tools_run, handle_system_cron_get,
-    handle_system_cron_post, handle_system_general_get, handle_system_general_post,
-    handle_system_logs, handle_system_ota_flash, handle_system_ota_upload,
-    handle_system_ota_upload_clear, handle_system_power_action, handle_system_processes,
-    handle_system_service_action, handle_system_services_get, handle_task_cancel, handle_task_get,
-    handle_tx_ledger, handle_upnp_get, handle_upnp_post,
+    handle_services_tools_get, handle_services_tools_run, handle_system_backup_status,
+    handle_system_cron_get, handle_system_cron_post, handle_system_general_get,
+    handle_system_general_post, handle_system_logs, handle_system_ota_flash,
+    handle_system_ota_upload, handle_system_ota_upload_clear, handle_system_power_action,
+    handle_system_processes, handle_system_service_action, handle_system_services_get,
+    handle_task_cancel, handle_task_get, handle_tx_ledger, handle_upnp_get, handle_upnp_post,
 };
 use crate::http::{
     extract_json_string, next_request_id, normalize_api_path, read_http_request, HttpRequest,
     HttpResponse, ReadHttpError,
 };
+use crate::infra::sys::write_file_atomic;
 use crate::receipt::EvidenceLevel;
 use crate::setup_wizard::{handle_setup_audit, handle_setup_optimize};
 use crate::snapshot::{
@@ -83,6 +82,7 @@ use crate::sse::{
 
 pub const DEFAULT_UNIX_SOCK_PATH: &str = "/run/ferro/apid.sock";
 pub const DEFAULT_READY_MARKER_PATH: &str = "/run/ferro/control-plane.ready";
+pub const DEFAULT_STATE_DIR: &str = "/run/zwrt/tx";
 pub const DEFAULT_WWW_ROOT: &str = "/www";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
@@ -98,7 +98,7 @@ fn build_overview_payload_json(
     sysroot: Option<&Path>,
     now_ms: u64,
 ) -> String {
-    let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+    let (_, config_gen, _) = read_tx_health(sysroot);
     let (snap, hits) = shared.snapshots.get_or_refresh();
     let mut body = snap.to_json_with_gen(hits, now_ms, config_gen);
     if sysroot.is_none() && body.ends_with('}') {
@@ -243,7 +243,6 @@ pub struct ApidConfig {
     pub ready_marker_path: Option<PathBuf>,
     pub sysroot: Option<PathBuf>,
     pub tx_state_dir: Option<PathBuf>,
-    pub tx_config_path: Option<PathBuf>,
     pub auth: AuthConfig,
     pub snapshot_ttl_ms: u64,
     pub conntrack_scan_cap: usize,
@@ -259,15 +258,7 @@ impl ApidConfig {
         if let Some(ref d) = self.tx_state_dir {
             d.clone()
         } else {
-            resolve_in_sysroot(self.sysroot.as_deref(), zwrt_txcfg::DEFAULT_STATE_DIR)
-        }
-    }
-
-    pub fn resolved_tx_config_path(&self) -> PathBuf {
-        if let Some(ref p) = self.tx_config_path {
-            p.clone()
-        } else {
-            resolve_in_sysroot(self.sysroot.as_deref(), zwrt_txcfg::DEFAULT_CONFIG_PATH)
+            resolve_in_sysroot(self.sysroot.as_deref(), DEFAULT_STATE_DIR)
         }
     }
 
@@ -297,7 +288,6 @@ impl Default for ApidConfig {
             ready_marker_path: None,
             sysroot: None,
             tx_state_dir: None,
-            tx_config_path: None,
             auth: AuthConfig::default(),
             snapshot_ttl_ms: DEFAULT_SNAPSHOT_TTL_MS,
             conntrack_scan_cap: DEFAULT_CONNTRACK_SCAN_CAP,
@@ -334,15 +324,13 @@ fn should_tighten_parent_dir(parent: &Path) -> bool {
 /// `zte_ota::probe_local_control_plane_marker` evaluate identical authoritative facts.
 fn build_healthz_payload(
     sysroot: Option<&Path>,
-    tx_state_dir: &Path,
-    tx_config_path: &Path,
     boot_id: &str,
     active_sse_clients: usize,
     blackbox_frames: usize,
     now_ms: u64,
 ) -> String {
     let board = BoardCapabilities::detect(sysroot);
-    let (head_valid, config_gen, tx_phase) = read_tx_health(tx_state_dir, tx_config_path);
+    let (head_valid, config_gen, tx_phase) = read_tx_health(sysroot);
     let lan_ready = probe_netdev_ready(sysroot, "br-lan");
     // Anti-brick P1 #6: Ethernet-only WAN devices have NO PON DTB node and NO `pon` netdev;
     // return `null` (not `false`) so `zte-ota::evaluate_healthz_payload` never trips RAM rescue!
@@ -399,7 +387,6 @@ fn inject_board_into_json_obj(raw_json: String, board: &BoardCapabilities) -> St
 struct SharedState {
     cfg: ApidConfig,
     tx_state_dir: PathBuf,
-    tx_config_path: PathBuf,
     auth: AuthEngine,
     sse: Arc<SseBus>,
     snapshots: SharedSnapshotCache,
@@ -576,7 +563,6 @@ impl ApidServer {
         };
 
         let tx_state_dir = cfg.resolved_tx_state_dir();
-        let tx_config_path = cfg.resolved_tx_config_path();
         let ready_marker_path = cfg.resolved_ready_marker_path();
         let sse = Arc::new(SseBus::new(cfg.max_sse_clients, cfg.sse_client_queue));
         let snapshots = SharedSnapshotCache::new(
@@ -590,7 +576,6 @@ impl ApidServer {
         let shared = Arc::new(SharedState {
             cfg: cfg.clone(),
             tx_state_dir: tx_state_dir.clone(),
-            tx_config_path: tx_config_path.clone(),
             auth,
             sse,
             snapshots,
@@ -640,8 +625,6 @@ impl ApidServer {
         }
         let marker_payload = build_healthz_payload(
             cfg.sysroot.as_deref(),
-            &tx_state_dir,
-            &tx_config_path,
             &cfg.boot_id,
             0,
             0,
@@ -687,17 +670,17 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     let mut last_overview_hash: u64 = 0;
     let mut last_clients_ms: u64 = 0;
     let mut last_clients_hash: u64 = 0;
+    let mut last_net_tx_id: Option<String> = None;
     let mut stopped = lock.lock().unwrap();
     while !*stopped && !shared.stop.load(Ordering::Acquire) {
         drop(stopped);
 
         let active_viewers = shared.sse.active_clients();
         let sysroot = shared.snapshots.sysroot();
-        let _ = zwrt_txcfg::check_expired(&shared.tx_state_dir);
         crate::live_hw::sample_wan_throughput_tick(sysroot);
         crate::traffic_stats::sample_tick(sysroot);
         crate::ikuai_ctrl::schedule_tick(sysroot);
-        let (_, config_gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+        let (_, config_gen, _) = read_tx_health(sysroot);
         let mut raw = sample_unattended_o1(
             &bb_paths,
             config_gen.min(u32::MAX as u64) as u32,
@@ -738,6 +721,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             prev_viewers = 0;
             last_overview_ms = 0;
             last_clients_ms = 0;
+            last_net_tx_id = None;
         } else {
             let mut frame_json = JsonWriter::with_capacity(256);
             frame.write_json(&mut frame_json);
@@ -791,6 +775,33 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                     last_clients_hash = h;
                 }
                 last_clients_ms = now_ms;
+            }
+
+            if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
+                publish_tx_state_event(
+                    &shared.sse,
+                    "net_tx",
+                    &net.tx_id,
+                    "pending_confirm",
+                    0,
+                    None,
+                    net.remaining_sec,
+                    false,
+                    &cap_rev_str,
+                );
+                last_net_tx_id = Some(net.tx_id);
+            } else if let Some(prev_id) = last_net_tx_id.take() {
+                publish_tx_state_event(
+                    &shared.sse,
+                    "net_tx",
+                    &prev_id,
+                    "idle",
+                    0,
+                    None,
+                    0,
+                    false,
+                    &cap_rev_str,
+                );
             }
         }
 
@@ -1753,8 +1764,6 @@ fn dispatch_rest(
         let bb_len = shared.blackbox.lock().unwrap().ring().len();
         let payload = build_healthz_payload(
             sysroot,
-            &shared.tx_state_dir,
-            &shared.tx_config_path,
             &shared.cfg.boot_id,
             shared.sse.active_clients(),
             bb_len,
@@ -2167,66 +2176,21 @@ fn dispatch_rest(
             }
         }
 
-        // --- Transactional Config & Artifacts (`zwrt-txcfg` + `ferro-net-tx`) ---
-        ("GET", "/api/tx/status") => handle_tx_status(
-            &shared.tx_state_dir,
-            &shared.tx_config_path,
-            shared.cfg.sysroot.as_deref(),
-            req_id,
-        ),
-        ("POST", "/api/tx/diff") | ("POST", "/api/tx/preview") => {
-            handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
+        // --- Native Network Transaction (`ferro-net-tx`) & OpenWrt Backup ---
+        ("GET", "/api/tx/status") => handle_tx_status(sysroot, req_id),
+        ("POST", "/api/tx/confirm") => {
+            handle_tx_confirm(req, sysroot, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/tx/commit") => handle_tx_commit(
-            req,
-            &shared.tx_state_dir,
-            &shared.tx_config_path,
-            &shared.sse,
-            &board,
-            req_id,
-        ),
-        ("POST", "/api/tx/confirm") => handle_tx_confirm(
-            req,
-            &shared.tx_state_dir,
-            shared.cfg.sysroot.as_deref(),
-            &shared.sse,
-            &board,
-            req_id,
-        ),
-        ("POST", "/api/tx/rollback") => handle_tx_rollback(
-            req,
-            &shared.tx_state_dir,
-            shared.cfg.sysroot.as_deref(),
-            &shared.sse,
-            &board,
-            req_id,
-        ),
-        ("POST", "/api/tx/recover") => handle_tx_recover(&shared.tx_state_dir, &board, req_id),
-        ("GET", "/api/tx/drift") => {
-            handle_tx_drift(&shared.tx_state_dir, &shared.tx_config_path, req_id)
+        ("POST", "/api/tx/rollback") => {
+            handle_tx_rollback(req, sysroot, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/tx/drift-resolve") => {
-            handle_tx_drift_resolve(req, &shared.tx_state_dir, &shared.tx_config_path, req_id)
-        }
-        ("GET", "/api/tx/ledger") | ("GET", "/api/tx/import-report") => {
-            handle_tx_ledger(&shared.tx_state_dir, &shared.tx_config_path, &board)
-        }
-        ("GET", "/api/artifacts/ferrofile") | ("GET", "/api/system/backup") => {
-            handle_artifacts_export(false, &shared.tx_config_path, &board)
-        }
+        ("GET", "/api/tx/ledger") => handle_tx_ledger(sysroot, &board),
+        ("GET", "/api/system/backup") => handle_system_backup_status(sysroot, &board),
         ("GET", "/api/system/backup/archive") => {
             crate::domains_ops::handle_system_backup_archive(&board, req_id)
         }
         ("POST", "/api/system/backup/restore") => {
             crate::domains_ops::handle_system_backup_restore(req, &board, req_id)
-        }
-        ("GET", "/api/artifacts/ferroprofile") => {
-            handle_artifacts_export(true, &shared.tx_config_path, &board)
-        }
-        ("POST", "/api/artifacts/recovery")
-        | ("POST", "/api/artifacts/migrate-plan")
-        | ("POST", "/api/system/backup") => {
-            handle_tx_diff(req, &shared.tx_state_dir, &shared.tx_config_path, &board, req_id)
         }
 
         // --- M2 WAN (`zte-npu-ctl` + `zwrt-netd` + OpenWrt UCI) ---
@@ -2297,7 +2261,7 @@ fn dispatch_rest(
             handle_traffic_limits_delete(req, &shared.hw_slots, req_id)
         }
         ("GET", "/api/traffic/routing") => {
-            let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+            let (_, gen, _) = read_tx_health(sysroot);
             handle_policy_metadata(gen, &board)
         }
         ("POST", "/api/traffic/routing") => {
@@ -2360,7 +2324,7 @@ fn dispatch_rest(
 
         // --- M6 Security & VPN ---
         ("GET", "/api/security/firewall") => {
-            let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+            let (_, gen, _) = read_tx_health(sysroot);
             handle_security_firewall_get(sysroot, gen, &board)
         }
         ("POST", "/api/security/firewall") => {
@@ -2383,7 +2347,7 @@ fn dispatch_rest(
         }
         ("GET", "/api/security/ipsets") => handle_security_ipsets(sysroot, &board),
         ("GET", "/api/security/nftables") => {
-            let (_, gen, _) = read_tx_health(&shared.tx_state_dir, &shared.tx_config_path);
+            let (_, gen, _) = read_tx_health(sysroot);
             handle_security_nftables(sysroot, gen, &board)
         }
         ("GET", "/api/security/ipsec") | ("GET", "/api/security/vpn") => {

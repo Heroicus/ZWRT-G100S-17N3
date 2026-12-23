@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Unified ZWRT-OS 2.0 / ZTE ZX279133 & ZX279132 Pure-Rust multi-call binary
-//! (`/sbin/zwrt-core`, `/usr/sbin/zte-core`, `/sbin/init`).
+//! Unified FerroOS / ZTE ZX279133 & ZX279132 Pure-Rust multi-call binary
+//! (`/usr/sbin/zte-core`, `/sbin/zwrt-core`).
 
-#[cfg(feature = "cockpit")]
-mod adapters;
 mod dispatch;
 
 use dispatch::{Action, Applet, ENGINE_BANNER};
@@ -48,10 +46,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "cockpit")]
-    use std::collections::HashSet;
 
-    #[cfg(all(not(feature = "native-os"), not(feature = "ferro-api")))]
+    #[cfg(not(feature = "ferro-api"))]
     #[test]
     fn production_has_no_alternate_init_or_flash_path() {
         assert_eq!(APPLETS.len(), 25);
@@ -69,7 +65,7 @@ mod tests {
         assert!(dispatch::find_applet(APPLETS, "zwrt-olt").is_some());
     }
 
-    #[cfg(all(feature = "ferro-api", not(feature = "native-os")))]
+    #[cfg(feature = "ferro-api")]
     #[test]
     fn ferro_api_registers_ferro_apid_and_excludes_ai_mcp_and_alternate_init() {
         assert_eq!(APPLETS.len(), 26);
@@ -101,90 +97,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cockpit")]
-    #[test]
-    fn registers_all_41_unique_applets_and_preserves_all_legacy_symlinks() {
-        let expected_len = if cfg!(feature = "ferro-api") { 42 } else { 41 };
-        assert_eq!(APPLETS.len(), expected_len);
-        let expected_2_0 = [
-            "init",
-            "zwrt-init",
-            "zte-agentd",
-            "zwrt-netd",
-            "zwrt-dnsdhcp",
-            "zwrt-fw",
-            "zwrt-wifid",
-            "zte-mesh",
-            "zte-miniolt",
-            "zte-mcp",
-            "zwrt-cfg",
-            "zwrt-flight",
-            "zwrt-sandbox",
-            "zwrt-sysupgrade",
-            "zwrt-hal",
-            "zwrt-cockpit",
-            "zte-ota",
-            "zwrt-olt",
-        ];
-        let expected_legacy = [
-            "npu-qos",
-            "client-limits",
-            "zx279133-wan-ports",
-            "cpupin",
-            "zte-lowlat",
-            "sqm-npu-ctl",
-            "sqm-npu-autorate",
-            "zte-pon-calibrate",
-            "zte-pond",
-            "zte-pondctl",
-            "pondctl",
-            "zte-ponctl",
-            "zte-pon-mgr",
-            "zte-npu-status",
-            "zte-mru",
-            "zte-wifi7",
-            "zte-diag",
-            "zte-fwslot",
-            "zte-wlan-caldata",
-            "zx-sec-ctl",
-            "zte-iptv-omcproxy",
-            "zte-iptv-msd",
-            "zte-iptv-ctl",
-        ];
-        let names: HashSet<&str> = APPLETS.iter().map(|a| a.name).collect();
-        assert_eq!(names.len(), expected_len);
-        for name in expected_2_0.iter().chain(expected_legacy.iter()) {
-            assert!(names.contains(name), "missing applet: {name}");
-        }
-
-        // Verify all extra legacy & convenience symlink aliases resolve cleanly
-        for alias in [
-            "sysupgrade",
-            "zte-pon-omci",
-            "zte-sqm-ctl",
-            "omcproxy",
-            "msd",
-        ] {
-            assert!(
-                dispatch::find_applet(APPLETS, alias).is_some(),
-                "alias failed to resolve: {alias}"
-            );
-        }
-    }
-
     #[test]
     fn master_dispatch_accepts_both_zwrt_core_and_zte_core() {
         assert_eq!(run(&["zwrt-core".into(), "--version".into()]), 0);
         assert_eq!(run(&["zte-core".into(), "--version".into()]), 0);
         assert_eq!(run(&["zwrt-core".into(), "--list".into()]), 0);
         assert_eq!(run(&["zte-core".into(), "--list".into()]), 0);
-        #[cfg(feature = "cockpit")]
-        assert_eq!(run(&["/sbin/zwrt-cockpit".into(), "verify".into()]), 0);
-        #[cfg(feature = "native-os")]
-        assert_eq!(
-            run(&["/sbin/zwrt-core".into(), "zwrt-hal".into(), "boards".into(), "--json".into()]),
-            0
-        );
         assert_eq!(
             run(&["/usr/sbin/zte-ota".into(), "--help".into()]),
             0

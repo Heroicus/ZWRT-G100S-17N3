@@ -529,7 +529,7 @@ pub const BOARD_G100P_17N6: BoardProfile = BoardProfile {
         standard: "Wi-Fi 7 BE3600",
         pci_id: "14c3:7993",
         caldata_source: "jffs2:mtd:wlan:/caldata",
-        eeprom_file: BOARD_G100S_17N3.wifi.eeprom_file,
+        eeprom_file: "mediatek/mt7996/g100p-17n6-eeprom.bin",
         woe_supported: true,
         woe_tcf_supported: false,
         woe_ext_desc_32b: false,

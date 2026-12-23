@@ -204,6 +204,12 @@ test: bins plugins
 		tests/test_zmesh_mld_coex.c -lpthread $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_zmesh_mld_coex
 	$(BUILD_DIR)/tests/test_zmesh_mld_coex
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(BUILTIN_FLAGS) \
+		$(COMMON_SRCS) $(TRANS_SRCS) $(BUILTIN_SRCS) \
+		src/daemon/zmeshd_net.c src/daemon/zmeshd_datapath.c src/daemon/zmeshd_local_hapd.c src/daemon/zmeshd_roam.c \
+		tests/test_zmesh_topo_disc.c $(EXPORT_FLAG) $(DL_LIBS) \
+		-o $(BUILD_DIR)/tests/test_zmesh_topo_disc
+	$(BUILD_DIR)/tests/test_zmesh_topo_disc
 
 
 cross-aarch64:

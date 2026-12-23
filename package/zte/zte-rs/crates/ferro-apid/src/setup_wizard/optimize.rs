@@ -763,7 +763,7 @@ pub fn handle_setup_optimize(
                     eff_up_mbps.saturating_mul(950),
                     true,
                     "gaming",
-                    "gaming",
+                    "auto",
                 ),
                 OptimizeProfile::Balanced => (
                     eff_down_mbps.saturating_mul(1000),

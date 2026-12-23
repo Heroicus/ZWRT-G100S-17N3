@@ -304,7 +304,14 @@ static void gate_tests(void) {
     REJECT(secondary.wcid.sta_disabled=true);
     REJECT(client.link[3]=&partner);
     REJECT(client.valid_links=BIT(3));
-    REJECT(client.eml_cap=IEEE80211_EML_CAP_EMLSR_SUPP);
+    /* Static eMLSR/eMLMR capability bits in ML IE do not activate eMLSR;
+     * dual-link MLO peers advertising them must still admit into HW WOE. */
+    setup(true);
+    client.eml_cap=IEEE80211_EML_CAP_EMLSR_SUPP | IEEE80211_EML_CAP_EMLMR_SUPPORT;
+    publish();
+    assert(adds==1 && owner.deflink.woe_vport==19);
+    mt7996_zte_woe_sta_update(&device,&iface,&client,false);
+    assert(withdrawals==1 && !owner.deflink.woe_vport);
     REJECT(iface.active_links=BIT(3));
     REJECT(bss[0].csa_active=true);
     REJECT(bss[1].enable_beacon=false);

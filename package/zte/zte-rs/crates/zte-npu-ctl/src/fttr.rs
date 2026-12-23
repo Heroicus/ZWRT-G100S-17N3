@@ -721,28 +721,51 @@ fn pid_is_alive(pid: u32) -> bool {
     err != ESRCH
 }
 
-fn uci_stack_target(stack: OltControllerStack) -> (&'static str, &'static str) {
+fn parse_uci_bool_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "enabled"
+    )
+}
+
+fn uci_stack_target(stack: OltControllerStack) -> (&'static str, &'static str, &'static str) {
     match stack {
-        OltControllerStack::ZteFttrd => ("/etc/config/zte_fttr", "global"),
-        OltControllerStack::ZwrtOlt => ("/etc/config/zwrt-olt", "main"),
-        OltControllerStack::ZteMiniolt => ("/etc/config/zte-miniolt", "main"),
+        OltControllerStack::ZteFttrd => ("/etc/config/zte_fttr", "fttr", "global"),
+        OltControllerStack::ZwrtOlt => ("/etc/config/zwrt-olt", "olt", "main"),
+        OltControllerStack::ZteMiniolt => ("/etc/config/zte-miniolt", "miniolt", "main"),
     }
 }
 
 fn uci_stack_enabled(root: Option<&Path>, stack: OltControllerStack) -> bool {
-    let (file, sec_name) = uci_stack_target(stack);
+    let (file, sec_type, sec_name) = uci_stack_target(stack);
     let path = resolve_root_path(root, file);
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
     let pkg = UciPackage::parse(&text);
-    pkg.sections.iter().any(|s| {
-        s.name.as_deref() == Some(sec_name)
-            && matches!(
-                s.get("enabled"),
-                Some("1" | "true" | "yes" | "on" | "enabled")
-            )
-    })
+    // UCI merges duplicate named sections sequentially (last option wins).
+    // Prefer explicit `enabled` in the canonical named section; fall back to
+    // anonymous sections of matching type if the named section omits `enabled`.
+    let mut named_state: Option<bool> = None;
+    for s in &pkg.sections {
+        if s.name.as_deref() == Some(sec_name) {
+            if let Some(v) = s.get("enabled") {
+                named_state = Some(parse_uci_bool_value(v));
+            }
+        }
+    }
+    if let Some(enabled) = named_state {
+        return enabled;
+    }
+    let mut anon_state: Option<bool> = None;
+    for s in &pkg.sections {
+        if s.name.is_none() && s.stype == sec_type {
+            if let Some(v) = s.get("enabled") {
+                anon_state = Some(parse_uci_bool_value(v));
+            }
+        }
+    }
+    anon_state.unwrap_or(false)
 }
 
 fn parse_uci_tokens_simple(line: &str) -> Vec<String> {
@@ -777,11 +800,21 @@ fn parse_uci_tokens_simple(line: &str) -> Vec<String> {
     out
 }
 
+/// Disable an OLT controller stack in UCI (`option enabled '0'`) while losslessly
+/// preserving comments and all other options. Handles both canonical named sections
+/// (`global`/`main`) and anonymous sections of matching type (`fttr`/`olt`/`miniolt`).
+pub fn disable_uci_stack_with_root(
+    root: Option<&Path>,
+    stack: OltControllerStack,
+) -> Result<bool, OltOwnershipError> {
+    disable_uci_stack(root, stack)
+}
+
 fn disable_uci_stack(root: Option<&Path>, stack: OltControllerStack) -> Result<bool, OltOwnershipError> {
     if !uci_stack_enabled(root, stack) {
         return Ok(false);
     }
-    let (file, sec_name) = uci_stack_target(stack);
+    let (file, sec_type, sec_name) = uci_stack_target(stack);
     let path = resolve_root_path(root, file);
     let text = fs::read_to_string(&path).map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
     let existing_perms = fs::metadata(&path).ok().map(|m| m.permissions());
@@ -798,7 +831,9 @@ fn disable_uci_stack(root: Option<&Path>, stack: OltControllerStack) -> Result<b
         }
         let tokens = parse_uci_tokens_simple(trimmed);
         if tokens.first().map(|s| s.as_str()) == Some("config") && tokens.len() >= 2 {
-            in_target = tokens.get(2).map(|s| s.as_str()) == Some(sec_name);
+            in_target = tokens.get(2).map(|s| s.as_str()) == Some(sec_name)
+                || (tokens.get(2).is_none()
+                    && tokens.get(1).map(|s| s.as_str()) == Some(sec_type));
             out_lines.push(raw_line.to_string());
             continue;
         }
@@ -909,6 +944,70 @@ pub fn stack_process_alive_in_proc(root: Option<&Path>, stack: OltControllerStac
     Some(false)
 }
 
+fn owner_pid_matches_proc(comm: &str, cmdline_bytes: &[u8], owner: OltControllerStack) -> bool {
+    if proc_matches_stack(comm, cmdline_bytes, owner) {
+        return true;
+    }
+    let cmd_str = String::from_utf8_lossy(cmdline_bytes);
+    match owner {
+        OltControllerStack::ZteFttrd => cmd_str.contains("zte-fttrd"),
+        OltControllerStack::ZwrtOlt => cmd_str.contains("zwrt-olt"),
+        OltControllerStack::ZteMiniolt => {
+            cmd_str.contains("zte-miniolt")
+                || cmd_str.contains("run-miniolt")
+                || cmd_str.contains("xpondrvARM32")
+                || cmd_str.contains("zwrt-miniolt")
+        }
+    }
+}
+
+/// Verify whether the PID recorded in `ferro-olt-owner.lock` is genuinely alive for `owner`.
+///
+/// Cross-checks `<root>/proc/<pid>` when present so zombie processes (`State: Z`/`X`) and
+/// recycled PIDs belonging to unrelated binaries are never misreported as `holder_alive=true`.
+fn owner_record_pid_is_alive(root: Option<&Path>, owner: OltControllerStack, pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let pid_dir = resolve_root_path(root, &format!("/proc/{pid}"));
+    if pid_dir.is_dir() {
+        if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
+            if status.lines().any(|l| {
+                l.strip_prefix("State:")
+                    .map(|rest| {
+                        let st = rest.trim_start();
+                        st.starts_with('Z') || st.starts_with('X')
+                    })
+                    .unwrap_or(false)
+            }) {
+                return false;
+            }
+        }
+        let comm = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let cmdline = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
+        if !comm.trim().is_empty() || !cmdline.is_empty() {
+            return owner_pid_matches_proc(&comm, &cmdline, owner);
+        }
+        return true;
+    }
+    // In a synthetic sysroot where `<root>/proc` contains numeric PID directories (mocked
+    // `/proc` tree), absence of `<root>/proc/<pid>` means that PID is dead.
+    if root.is_some() {
+        let proc_dir = resolve_root_path(root, "/proc");
+        if let Ok(rd) = fs::read_dir(&proc_dir) {
+            let has_numeric_pid = rd.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if has_numeric_pid {
+                return false;
+            }
+        }
+    }
+    pid_is_alive(pid)
+}
+
 fn legacy_lock_present(root: Option<&Path>, stack: OltControllerStack) -> Option<String> {
     let rel = match stack {
         OltControllerStack::ZteFttrd => LEGACY_FTTRD_LOCK_DIR,
@@ -923,7 +1022,7 @@ fn legacy_lock_present(root: Option<&Path>, stack: OltControllerStack) -> Option
     let pid_file = path.join("pid");
     if let Ok(raw) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
-            return if pid_is_alive(pid) {
+            return if owner_record_pid_is_alive(root, stack, pid) {
                 Some(rel.to_string())
             } else {
                 None
@@ -978,6 +1077,33 @@ fn remove_lock_entry(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Remove `OLT_OWNER_LOCK_PATH` if and only if it belongs to `stack` and its recorded PID
+/// is verified dead (or zombie/recycled). Never removes a lock held by a live process or a
+/// different OLT controller stack.
+pub fn clear_stale_olt_owner_lock_with_root(
+    root: Option<&Path>,
+    stack: OltControllerStack,
+) -> Result<bool, OltOwnershipError> {
+    let lock_path = resolve_root_path(root, OLT_OWNER_LOCK_PATH);
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    let Some(rec) = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|t| OltOwnerRecord::decode(&t))
+    else {
+        return Ok(false);
+    };
+    if rec.owner != stack || owner_record_pid_is_alive(root, rec.owner, rec.pid) {
+        return Ok(false);
+    }
+    match remove_lock_entry(&lock_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(OltOwnershipError::IoError(e.to_string())),
+    }
+}
+
 /// Resolve OLT controller ownership conflicts under `root` while keeping `preferred_owner` as
 /// the primary stack:
 /// 1. Removes stale/corrupt `OLT_OWNER_LOCK_PATH` when the recorded PID is dead (never steals
@@ -1000,7 +1126,7 @@ pub fn resolve_olt_conflict_with_root(
         let live_holder = fs::read_to_string(&owner_lock_path)
             .ok()
             .and_then(|t| OltOwnerRecord::decode(&t))
-            .map(|r| pid_is_alive(r.pid))
+            .map(|r| owner_record_pid_is_alive(root, r.owner, r.pid))
             .unwrap_or(false);
         if !live_holder {
             remove_lock_entry(&owner_lock_path)
@@ -1021,7 +1147,7 @@ pub fn resolve_olt_conflict_with_root(
         let pid_state = fs::read_to_string(path.join("pid"))
             .ok()
             .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .map(pid_is_alive);
+            .map(|pid| owner_record_pid_is_alive(root, stack, pid));
         let should_remove = match pid_state {
             Some(false) => true,
             Some(true) => false,
@@ -1062,7 +1188,7 @@ pub fn inspect_olt_ownership_with_root(root: Option<&Path>) -> OltOwnershipSnaps
         .and_then(|t| OltOwnerRecord::decode(&t));
     let (active_owner, holder_pid, holder_alive, peripheral_device) = match record {
         Some(r) => {
-            let alive = pid_is_alive(r.pid);
+            let alive = owner_record_pid_is_alive(root, r.owner, r.pid);
             (Some(r.owner), Some(r.pid), alive, r.peripheral_device)
         }
         None => (None, None, false, OLT_PERIPHERAL_DEV_PATH.to_string()),
@@ -1189,7 +1315,7 @@ pub fn acquire_olt_ownership_with_root(
                     .ok()
                     .and_then(|t| OltOwnerRecord::decode(&t));
                 if let Some(cur) = existing {
-                    if pid_is_alive(cur.pid) {
+                    if owner_record_pid_is_alive(root, cur.owner, cur.pid) {
                         return Err(OltOwnershipError::OwnerConflict {
                             requested,
                             current_owner: cur.owner,
@@ -1773,5 +1899,147 @@ mod tests {
         assert_eq!(res2.snapshot.holder_pid, Some(my_pid));
         assert!(root.0.join("var/lock/ferro-olt-owner.lock").is_file());
         drop(live_guard);
+    }
+
+    #[test]
+    fn uci_enabled_handles_quotes_defaults_multisection_and_anonymous() {
+        let root = TempFttrRoot::new("uci_edges");
+
+        // Missing file -> disabled
+        assert!(inspect_olt_ownership_with_root(Some(&root.0))
+            .enabled_in_uci
+            .is_empty());
+
+        // Single-quoted, double-quoted, unquoted zero, and omitted default -> all disabled
+        for cfg in [
+            "config fttr 'global'\n\toption enabled '0'\n",
+            "config fttr 'global'\n\toption enabled \"0\"\n",
+            "config fttr 'global'\n\toption enabled 0\n",
+            "config fttr 'global'\n\toption auth_mode 'auto'\n",
+            // Duplicate named section: later '0' overrides earlier '1'
+            "config fttr 'global'\n\toption enabled '1'\n\nconfig fttr 'global'\n\toption enabled '0'\n",
+            // Unrelated ONU section with enabled '1' must not enable global fttr
+            "config fttr 'global'\n\toption enabled '0'\n\nconfig onu 'onu0'\n\toption enabled '1'\n",
+        ] {
+            root.write("etc/config/zte_fttr", cfg.as_bytes());
+            let snap = inspect_olt_ownership_with_root(Some(&root.0));
+            assert!(
+                snap.enabled_in_uci.is_empty(),
+                "expected empty enabled_in_uci for:\n{cfg}\ngot: {:?}",
+                snap.enabled_in_uci
+            );
+        }
+
+        // Single-quoted, double-quoted, unquoted 1, and case-insensitive boolean truthy values
+        for cfg in [
+            "config fttr 'global'\n\toption enabled '1'\n",
+            "config fttr 'global'\n\toption enabled \"1\"\n",
+            "config fttr 'global'\n\toption enabled 1\n",
+            "config fttr 'global'\n\toption enabled 'TRUE'\n",
+            "config fttr 'global'\n\toption enabled 'Yes'\n",
+            // Anonymous section fallback
+            "config fttr\n\toption enabled '1'\n",
+        ] {
+            root.write("etc/config/zte_fttr", cfg.as_bytes());
+            let snap = inspect_olt_ownership_with_root(Some(&root.0));
+            assert_eq!(
+                snap.enabled_in_uci,
+                vec![OltControllerStack::ZteFttrd],
+                "expected zte-fttrd enabled for:\n{cfg}"
+            );
+            assert!(disable_uci_stack_with_root(Some(&root.0), OltControllerStack::ZteFttrd)
+                .expect("disable_uci_stack_with_root must succeed"));
+            assert!(
+                inspect_olt_ownership_with_root(Some(&root.0))
+                    .enabled_in_uci
+                    .is_empty(),
+                "expected zte-fttrd disabled after rewrite for:\n{cfg}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_zombie_and_recycled_owner_lock_never_report_holder_alive() {
+        let root = TempFttrRoot::new("stale_owner_lock");
+        // Seed synthetic /proc with PID 1 so mocked proc inspection is active.
+        root.write("proc/1/comm", b"procd\n");
+        root.write("proc/1/cmdline", b"/sbin/procd\0");
+        root.write("proc/1/status", b"Name:\tprocd\nState:\tS (sleeping)\n");
+
+        // 1. Dead PID missing from /proc -> holder_alive=false, clearable for own stack only
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zte-fttrd\npid=5200\nperipheral=/dev/peripheral\nacquired_at=1\n",
+        );
+        let snap_dead = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(!snap_dead.holder_alive);
+        assert_eq!(snap_dead.active_owner, None);
+        assert_eq!(snap_dead.holder_pid, None);
+        // Must not remove lock belonging to a different stack
+        assert!(!clear_stale_olt_owner_lock_with_root(
+            Some(&root.0),
+            OltControllerStack::ZwrtOlt
+        )
+        .unwrap());
+        assert!(root.0.join("var/lock/ferro-olt-owner.lock").is_file());
+        assert!(clear_stale_olt_owner_lock_with_root(
+            Some(&root.0),
+            OltControllerStack::ZteFttrd
+        )
+        .unwrap());
+        assert!(!root.0.join("var/lock/ferro-olt-owner.lock").exists());
+
+        // 2. Zombie zte-fttrd PID -> holder_alive=false and clearable
+        root.write("proc/5201/comm", b"zte-fttrd\n");
+        root.write("proc/5201/cmdline", b"/usr/sbin/zte-fttrd\0");
+        root.write("proc/5201/status", b"Name:\tzte-fttrd\nState:\tZ (zombie)\n");
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zte-fttrd\npid=5201\nperipheral=/dev/peripheral\nacquired_at=2\n",
+        );
+        let snap_zombie = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(!snap_zombie.holder_alive);
+        assert_eq!(snap_zombie.active_owner, None);
+        assert!(clear_stale_olt_owner_lock_with_root(
+            Some(&root.0),
+            OltControllerStack::ZteFttrd
+        )
+        .unwrap());
+
+        // 3. Recycled PID now owned by unrelated binary (ntpd) -> holder_alive=false and clearable
+        root.write("proc/5202/comm", b"ntpd\n");
+        root.write("proc/5202/cmdline", b"/usr/sbin/ntpd\0-n\0");
+        root.write("proc/5202/status", b"Name:\tntpd\nState:\tS (sleeping)\n");
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zte-fttrd\npid=5202\nperipheral=/dev/peripheral\nacquired_at=3\n",
+        );
+        let snap_recycled = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(!snap_recycled.holder_alive);
+        assert_eq!(snap_recycled.active_owner, None);
+        assert!(clear_stale_olt_owner_lock_with_root(
+            Some(&root.0),
+            OltControllerStack::ZteFttrd
+        )
+        .unwrap());
+
+        // 4. Genuine live zte-fttrd process -> holder_alive=true and MUST NOT be cleared
+        root.write("proc/5203/comm", b"zte-fttrd\n");
+        root.write("proc/5203/cmdline", b"/usr/sbin/zte-fttrd\0");
+        root.write("proc/5203/status", b"Name:\tzte-fttrd\nState:\tS (sleeping)\n");
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zte-fttrd\npid=5203\nperipheral=/dev/peripheral\nacquired_at=4\n",
+        );
+        let snap_live = inspect_olt_ownership_with_root(Some(&root.0));
+        assert!(snap_live.holder_alive);
+        assert_eq!(snap_live.active_owner, Some(OltControllerStack::ZteFttrd));
+        assert_eq!(snap_live.holder_pid, Some(5203));
+        assert!(!clear_stale_olt_owner_lock_with_root(
+            Some(&root.0),
+            OltControllerStack::ZteFttrd
+        )
+        .unwrap());
+        assert!(root.0.join("var/lock/ferro-olt-owner.lock").is_file());
     }
 }

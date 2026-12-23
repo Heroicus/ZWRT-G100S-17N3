@@ -80,7 +80,7 @@ luci_packages:
   - id: pkg.luci.base
     legacy: {package: "luci-base", category: "base", manifest_line: 309}
     replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitShell"}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -120,7 +120,7 @@ luci_packages:
   - id: pkg.luci.mod_admin_full
     legacy: {package: "luci-mod-admin-full", category: "base", manifest_line: 340}
     replacement: {domain: "F1", menu_id: "M1", route: "overview", component: "FerroCockpitShell"}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -130,7 +130,7 @@ luci_packages:
   - id: pkg.luci.ssl_openssl
     legacy: {package: "luci-ssl-openssl", category: "base", manifest_line: 349}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "HttpsTlsConfig"}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -141,7 +141,7 @@ luci_packages:
   - id: pkg.luci.mod_network
     legacy: {package: "luci-mod-network", category: "module", manifest_line: 341}
     replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "NetworkCoreWorkbench"}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -197,7 +197,7 @@ luci_packages:
     disposition: "replace"
     status: "Specified"
     cutover_gate: "G15"
-    notes: "Full ddns-scripts lifecycle, IPv6/interface binding, force update, logs, SecretRef vault"
+    notes: "Full ddns-scripts lifecycle, IPv6/interface binding, force update, logs, native UCI credential handling"
 
   - id: pkg.luci.app_diskman
     legacy: {package: "luci-app-diskman", category: "app", manifest_line: 291}
@@ -222,7 +222,7 @@ luci_packages:
   - id: pkg.luci.app_firewall
     legacy: {package: "luci-app-firewall", category: "app", manifest_line: 293}
     replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "FirewallWorkbench"}
-    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-firewall", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -352,7 +352,7 @@ luci_packages:
   - id: pkg.luci.app_zte_pon
     legacy: {package: "luci-app-zte-pon", category: "app", manifest_line: 306}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/pon", component: "PonAndMultidialConsole"}
-    ownership: {mode: "managed", adapter: "txcfg-pon", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-pon", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -383,7 +383,7 @@ luci_packages:
   - id: pkg.luci.proto_gre
     legacy: {package: "luci-proto-gre", category: "protocol", manifest_line: 344}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "TunnelProtocolEditor"}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -393,7 +393,7 @@ luci_packages:
   - id: pkg.luci.proto_ipv6
     legacy: {package: "luci-proto-ipv6", category: "protocol", manifest_line: 345}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/ipv6", component: "Ipv6ProtocolEditor"}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -403,7 +403,7 @@ luci_packages:
   - id: pkg.luci.proto_ppp
     legacy: {package: "luci-proto-ppp", category: "protocol", manifest_line: 346}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/multiwan", component: "PppoeProtocolEditor"}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -706,7 +706,7 @@ istoreos_files_assets:
   - id: istoreos.fullcone_and_upnp
     legacy: {package: "istoreos-files", file: "/etc/uci-defaults/99_fullcone_nat_fw4 + 41_upnp_force"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "FullConeAndUpnpDefaults"}
-    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-firewall", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "keep"
     status: "Specified"
@@ -733,7 +733,7 @@ istoreos_files_assets:
   - id: istoreos.failsafe_and_wan_input
     legacy: {package: "istoreos-files", file: "/lib/preinit/99_11_failsafe_dropbear_quick + 19-fw-wan-input + /usr/sbin/curl"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "FailsafeAndWanIsolation"}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -792,7 +792,7 @@ feature_migrations:
   - id: X05
     legacy: {package: "luci-mod-system", route: "admin/system/admin/dropbear", view: "system/dropbear", backend: "dropbear"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "DropbearInstances", capabilities: ["list", "create", "update", "interface", "port", "password_auth"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -801,7 +801,7 @@ feature_migrations:
   - id: X06
     legacy: {package: "luci-mod-system", route: "admin/system/admin/sshkeys", view: "system/sshkeys", backend: "dropbear"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "AuthorizedKeys", capabilities: ["list", "import", "remove", "fingerprint"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -810,7 +810,7 @@ feature_migrations:
   - id: X07
     legacy: {package: "luci-mod-system", route: "admin/system/admin/uhttpd", view: "system/uhttpd", backend: "uhttpd"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "UhttpdHttpsConfig", capabilities: ["listen_ports", "redirect_https", "cert_lifecycle"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -967,7 +967,7 @@ feature_migrations:
   - id: X24
     legacy: {package: "luci-proto-gre", route: "admin/network/network", view: "protocol/gre*.js", backend: "gre"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "GreTunnelEditor", capabilities: ["gre", "gretap", "grev6", "grev6tap"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -976,7 +976,7 @@ feature_migrations:
   - id: X25
     legacy: {package: "luci-proto-ipv6", route: "admin/network/network", view: "protocol/dslite.js", backend: "ds-lite"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "DsLiteTunnelEditor", capabilities: ["aftr_peer", "tunlink", "mtu"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -985,7 +985,7 @@ feature_migrations:
   - id: X26
     legacy: {package: "luci-proto-ipv6", route: "admin/network/network", view: "protocol/6in4+6rd.js", backend: "6in4/6rd"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "Ipv6TunnelEditor", capabilities: ["6in4", "6rd"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -994,7 +994,7 @@ feature_migrations:
   - id: X27
     legacy: {package: "luci-app-firewall", route: "admin/network/firewall/snats", view: "firewall/snats", backend: "firewall4"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "CustomSnatEditor", capabilities: ["list", "create", "src_rewrite", "port_rewrite"]}
-    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-firewall", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1003,7 +1003,7 @@ feature_migrations:
   - id: X28
     legacy: {package: "luci-app-firewall", route: "admin/network/firewall/ipsets", view: "firewall/ipsets", backend: "firewall4"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/firewall", component: "IndependentIpSetManager", capabilities: ["create", "family", "match_type", "entries", "timeout", "counters", "loadfile"]}
-    ownership: {mode: "managed", adapter: "txcfg-firewall", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-firewall", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1057,7 +1057,7 @@ feature_migrations:
   - id: X34
     legacy: {package: "luci-mod-network", route: "admin/network/routes", view: "network/routes", backend: "netifd"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "PolicyRoutingRulesEditor", capabilities: ["static_routes", "ip_rules", "priority", "table", "src_dst_mark_selectors"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1066,7 +1066,7 @@ feature_migrations:
   - id: X35
     legacy: {package: "luci-mod-network", route: "admin/network/wireless", view: "network/wireless", backend: "hostapd/wpad-openssl"}
     replacement: {domain: "F5", menu_id: "M5", route: "wireless/wifi7", component: "MultiRoleWirelessEditor", capabilities: ["ap", "sta_join_scan", "repeater", "80211s_mesh_if", "multi_ssid"]}
-    ownership: {mode: "managed", adapter: "txcfg-wireless", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-wireless", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1076,7 +1076,7 @@ feature_migrations:
   - id: C01
     legacy: {package: "luci-base", route: "first-boot", backend: "ferro-base"}
     replacement: {domain: "F9", menu_id: "M9", route: "system/setup", component: "OfflineSetupWizard", capabilities: ["first_boot_detect", "set_password", "board_lan_ip", "failure_recovery"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1085,7 +1085,7 @@ feature_migrations:
   - id: C02
     legacy: {package: "luci-mod-system", route: "admin/system/admin/password", view: "system/password", backend: "shadow"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "AdminPasswordRotation", capabilities: ["rotate_password", "session_invalidation", "root_account_policy"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1094,7 +1094,7 @@ feature_migrations:
   - id: C03
     legacy: {package: "luci-base", route: "session-mgmt", backend: "ferro-apid"}
     replacement: {domain: "F6", menu_id: "M6", route: "security/access", component: "ActiveSessionsManager", capabilities: ["list_sessions", "revoke_single", "revoke_all_others", "sse_disconnect"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1148,7 +1148,7 @@ feature_migrations:
   - id: C09
     legacy: {package: "luci-mod-system", route: "admin/system/flash", view: "system/flash", backend: "sysupgrade"}
     replacement: {domain: "F9", menu_id: "M9", route: "system/artifacts", component: "SysupgradeBackupAndImport", capabilities: ["sysupgrade_conf_edit", "legacy_tar_import_report", "three_artifacts"]}
-    ownership: {mode: "managed", adapter: "txcfg-access", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-access", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1184,7 +1184,7 @@ feature_migrations:
   - id: C13
     legacy: {package: "luci-mod-network", route: "admin/network/network", view: "network/interfaces", backend: "netifd"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/interfaces", component: "GenericInterfaceLifecycle", capabilities: ["create_delete", "up_down_auto", "proto_switch", "mtu_mac_forcelink_metric", "zone_binding"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1193,7 +1193,7 @@ feature_migrations:
   - id: C14
     legacy: {package: "luci-mod-network", route: "admin/network/network#devices", view: "tools/network.js", backend: "netifd"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "BridgeDeviceEditor", capabilities: ["bridge_members", "stp", "igmp_snooping", "vlan_filtering"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1202,7 +1202,7 @@ feature_migrations:
   - id: C15
     legacy: {package: "luci-mod-network", route: "admin/network/network#devices", view: "tools/network.js", backend: "8021q"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/lan", component: "Vlan8021qFullEditor", capabilities: ["tagged_untagged_pvid", "cpu_local_member", "ssid_sync", "mgmt_lockout_guard"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1211,7 +1211,7 @@ feature_migrations:
   - id: C16
     legacy: {package: "luci-mod-network", route: "admin/network/dhcp", view: "network/dhcp", backend: "dnsmasq-full"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/dhcp", component: "DhcpAdvancedEditor", capabilities: ["ignore_if_force_relay", "duid_hostid_tag_lease", "vendorclass_userclass_tftp_pxe"]}
-    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-dhcp-dns", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1220,7 +1220,7 @@ feature_migrations:
   - id: C17
     legacy: {package: "luci-mod-network", route: "admin/network/network", view: "network/interfaces", backend: "odhcpd"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/ipv6", component: "Ipv6RaAndMultiPrefix", capabilities: ["ra_mode_flags_interval_prio_mtu", "ndp_proxy", "multi_isp_pd_source_routing", "prefix_lifetime"]}
-    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-dhcp-dns", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1229,7 +1229,7 @@ feature_migrations:
   - id: C18
     legacy: {package: "luci-mod-network", route: "admin/network/dhcp", view: "network/dns", backend: "dnsmasq-full"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/dns", component: "DnsFullPolicyEditor", capabilities: ["listen_port_resolvfile_strictorder_cache_ttl", "hosts_srv_mx_cname_rr", "dnssec_rebind_filter_aaaa_boguspriv", "nftset_ownership"]}
-    ownership: {mode: "managed", adapter: "txcfg-dhcp-dns", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-dhcp-dns", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1301,7 +1301,7 @@ feature_migrations:
   - id: C26
     legacy: {package: "luci-mod-network", route: "admin/network/wireless", view: "network/wireless", backend: "hostapd"}
     replacement: {domain: "F5", menu_id: "M5", route: "wireless/wifi7", component: "WirelessAdvancedOptions", capabilities: ["mac_filter", "bssid", "wmm", "mcast_to_ucast", "dtim_beacon", "enterprise_vlan_11r"]}
-    ownership: {mode: "managed", adapter: "txcfg-wireless", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-wireless", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1310,7 +1310,7 @@ feature_migrations:
   - id: C27
     legacy: {package: "luci-app-zte-pon", route: "admin/ont/{config,multidial,diagnostics}", backend: "zte-pon-omci/mgr"}
     replacement: {domain: "F2", menu_id: "M2", route: "wan/pon", component: "PonFourObjectGroups", capabilities: ["pon_auth_config", "service_binding", "omci_oam_diag", "field_maint_backup"]}
-    ownership: {mode: "managed", adapter: "txcfg-pon", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-pon", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"
@@ -1382,7 +1382,7 @@ feature_migrations:
   - id: C35
     legacy: {package: "luci-mod-network", route: "admin/network/network#globals", view: "network/interfaces", backend: "netifd"}
     replacement: {domain: "F7", menu_id: "M7", route: "services/devices", component: "NetworkGlobalParams", capabilities: ["ula_prefix", "packet_steering", "steering_flows", "ipv4_ipv6_global"]}
-    ownership: {mode: "managed", adapter: "txcfg-network", rollback_class: "txguard_auto_rollback"}
+    ownership: {mode: "managed", adapter: "native-uci-network", rollback_class: "ferro_net_tx_auto_rollback"}
     boards: {g100s-17n3: "supported", g100p-17n3-256m: "supported", g100p-17n6: "experimental"}
     disposition: "replace"
     status: "Specified"

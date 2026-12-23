@@ -9,8 +9,8 @@
 //! - WHATWG EventSource SSE bus (`/api/stream`) aligned 1:1 with `events.yaml`
 //! - Unified TTL-shared truth snapshot with strict `hw=0` anti-fake-green-light guard
 //! - Flat five-dimensional deterministic execution receipts (`Receipt5D`)
-//! - Real backend wiring to `zwrt-txcfg`, `zte-sqm-ctl`, `zte-npu-ctl`, `zwrt-fw`,
-//!   `zwrt-netd`, `zte-ota`, `zte-hal`, and `zwrt-flight`
+//! - Real backend wiring to OpenWrt native `/etc/config/*` (UCI) & `ferro-net-tx`,
+//!   `zte-sqm-ctl`, `zte-npu-ctl`, `zwrt-fw`, `zwrt-netd`, `zte-ota`, `zte-hal`, and `zwrt-flight`
 
 pub mod app_store;
 pub mod auth;
@@ -58,7 +58,8 @@ pub use receipt::{
     TopStatus,
 };
 pub use server::{
-    ApidConfig, ApidHandle, ApidServer, DEFAULT_READY_MARKER_PATH, DEFAULT_UNIX_SOCK_PATH,
+    ApidConfig, ApidHandle, ApidServer, DEFAULT_READY_MARKER_PATH, DEFAULT_STATE_DIR,
+    DEFAULT_UNIX_SOCK_PATH,
 };
 pub use snapshot::{
     scan_conntrack_bounded, BoardCapabilities, ConntrackScan, SharedSnapshotCache, TruthSnapshot,
@@ -336,7 +337,7 @@ mod tests {
     fn http_parser_blocks_transfer_encoding_and_duplicate_content_length_smuggling() {
         // 1. Transfer-Encoding: chunked MUST be rejected with 501
         let mut te_req = io::Cursor::new(
-            b"POST /api/tx/commit HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"POST /api/tx/confirm HTTP/1.1\r\nHost: 192.168.100.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
         );
         match http::read_http_request(&mut te_req) {
             Err(http::ReadHttpError::Http(501, "VALIDATION_ERROR", _)) => {}
@@ -641,7 +642,6 @@ mod tests {
             socket_path: sock.clone(),
             sysroot: Some(sysroot.clone()),
             tx_state_dir: None,
-            tx_config_path: None,
             auth: AuthConfig::for_test_only("root", "S3cretFerro!"),
             snapshot_ttl_ms: 5000,
             conntrack_scan_cap: 1024,
@@ -933,96 +933,101 @@ mod tests {
     }
 
     #[test]
-    fn e2e_real_workspace_txcfg_32slots_wan_fttr_ota_integration() {
+    fn e2e_real_workspace_net_tx_32slots_wan_fttr_ota_integration() {
         let dir = make_test_dir("w2_int");
         let sysroot = dir.join("sys");
         let sock = dir.join("apid.sock");
         setup_sysroot(&sysroot, "zte,g100p-17n6", "", true);
+        let etc_cfg = sysroot.join("etc/config");
+        fs::create_dir_all(&etc_cfg).unwrap();
+        let net_path = etc_cfg.join("network");
+        let net_baseline = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\nconfig interface 'wan'\n\toption proto 'pppoe'\n\toption username 'isp_u'\n\toption password 'SuperSecretPppoe99!'\n";
+        fs::write(&net_path, net_baseline).unwrap();
+        fs::write(
+            etc_cfg.join("wireless"),
+            "config wifi-iface 'default_radio0'\n\toption ssid 'FerroTest'\n\toption key 'WifiSecretKey#88'\n",
+        )
+        .unwrap();
 
         let cfg = ApidConfig {
             socket_path: sock.clone(),
             sysroot: Some(sysroot.clone()),
             tx_state_dir: None,
-            tx_config_path: None,
             auth: AuthConfig::for_test_only("root", "Wave2Pass!"),
             blackbox_interval_ms: 500,
             ..ApidConfig::default()
         };
-        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         let (_resp, cookie, csrf) = login_helper(&sock, "Wave2Pass!");
 
-        // 1. Real `zwrt-txcfg`: diff -> commit -> confirm -> healthz reports real config_gen=1
-        let diff_resp = post_authed(
+        // 1. Native `ferro-net-tx` status/confirm/rollback + native `/api/system/backup` & `/api/tx/ledger`
+        let st_idle = get_authed(&sock, "/api/tx/status", &cookie);
+        assert!(st_idle.starts_with("HTTP/1.1 200 OK"), "tx status: {st_idle}");
+        assert!(st_idle.contains("\"tx_kind\":\"net_tx\""), "{st_idle}");
+        assert!(st_idle.contains("\"status\":\"idle\""), "{st_idle}");
+        assert!(st_idle.contains("\"pending\":false"), "{st_idle}");
+        assert!(st_idle.contains("\"confirmation_required\":false"), "{st_idle}");
+        assert!(st_idle.contains("\"head_generation\":0"), "{st_idle}");
+        assert!(st_idle.contains("\"drift_detected\":false"), "{st_idle}");
+
+        let backup = get_authed(&sock, "/api/system/backup", &cookie);
+        assert!(backup.starts_with("HTTP/1.1 200 OK"), "backup: {backup}");
+        assert!(backup.contains("\"config_source\":\"native_uci\""), "{backup}");
+        assert!(backup.contains("\"backup_format\":\"openwrt_tar_gz\""), "{backup}");
+        assert!(backup.contains("\"secrets_redacted\":true"), "{backup}");
+        assert!(!backup.contains("SuperSecretPppoe99!"), "PPPoE secret leaked: {backup}");
+        assert!(!backup.contains("WifiSecretKey#88"), "Wi-Fi key leaked: {backup}");
+
+        let ledger = get_authed(&sock, "/api/tx/ledger", &cookie);
+        assert!(ledger.starts_with("HTTP/1.1 200 OK"), "ledger: {ledger}");
+        assert!(ledger.contains("\"config_source\":\"native_uci\""), "{ledger}");
+
+        // Deprecated TOML tx/artifact routes MUST return 404 NOT_FOUND
+        for dead_post in ["/api/tx/diff", "/api/tx/commit"] {
+            let r = post_authed(&sock, dead_post, &cookie, &csrf, "{}");
+            assert!(r.starts_with("HTTP/1.1 404 "), "{dead_post}: {r}");
+        }
+        let dead_ff = get_authed(&sock, "/api/artifacts/ferrofile", &cookie);
+        assert!(dead_ff.starts_with("HTTP/1.1 404 "), "ferrofile: {dead_ff}");
+
+        // Pending `ferro-net-tx` -> status reports pending -> rollback restores baseline
+        let tx1 = crate::wan_mode::begin_net_tx(Some(&sysroot), &net_path, net_baseline, false).unwrap();
+        fs::write(&net_path, net_baseline.replace("lan1", "lan2")).unwrap();
+
+        let st_pend = get_authed(&sock, "/api/tx/status", &cookie);
+        assert!(st_pend.starts_with("HTTP/1.1 200 OK"), "{st_pend}");
+        assert!(st_pend.contains(&tx1.tx_id), "{st_pend}");
+        assert!(st_pend.contains("\"pending\":true"), "{st_pend}");
+        assert!(st_pend.contains("\"confirmation_required\":true"), "{st_pend}");
+
+        let rb_resp = post_authed(
             &sock,
-            "/api/tx/diff",
+            "/api/tx/rollback",
             &cookie,
             &csrf,
-            "{\"hostname\":\"Ferro-Wave2\"}",
+            &format!("{{\"tx_id\":\"{}\"}}", tx1.tx_id),
         );
-        assert!(diff_resp.starts_with("HTTP/1.1 200 OK"), "diff: {diff_resp}");
-        assert!(diff_resp.contains("\"preflight_ok\":true"));
+        assert!(rb_resp.starts_with("HTTP/1.1 200 OK"), "rollback: {rb_resp}");
+        assert!(rb_resp.contains("\"rolled_back\":true"), "{rb_resp}");
+        assert_eq!(fs::read_to_string(&net_path).unwrap(), net_baseline);
 
-        // External sandbox mutation via declarative tx/diff MUST be rejected (409 AUTHORITY_VIOLATION)
-        let ext_resp = post_authed(
+        // Second `ferro-net-tx` -> confirm clears pending state cleanly
+        let tx2 = crate::wan_mode::begin_net_tx(Some(&sysroot), &net_path, net_baseline, false).unwrap();
+        let confirm_resp = post_authed(
             &sock,
-            "/api/tx/diff",
+            "/api/tx/confirm",
             &cookie,
             &csrf,
-            "{\"external_sandbox_app\":\"mihomo\"}",
+            &format!("{{\"tx_id\":\"{}\"}}", tx2.tx_id),
         );
-        assert!(ext_resp.starts_with("HTTP/1.1 409 "), "ext_resp: {ext_resp}");
-        assert!(ext_resp.contains("\"code\":\"AUTHORITY_VIOLATION\""));
-
-        let commit_resp = post_authed(
-            &sock,
-            "/api/tx/commit",
-            &cookie,
-            &csrf,
-            "{\"hostname\":\"Ferro-Wave2\"}",
-        );
-        assert!(commit_resp.starts_with("HTTP/1.1 200 OK"), "commit: {commit_resp}");
-        assert!(commit_resp.contains("\"generation\":1"));
-        assert!(commit_resp.contains("\"top_status\":\"Experimental\"")); // 17N6 board_maturity=Experimental
-
-        let confirm_resp = post_authed(&sock, "/api/tx/confirm", &cookie, &csrf, "{}");
         assert!(confirm_resp.starts_with("HTTP/1.1 200 OK"), "confirm: {confirm_resp}");
-        assert!(confirm_resp.contains("\"phase\":\"confirmed\""));
+        assert!(confirm_resp.contains("\"phase\":\"confirmed\""), "{confirm_resp}");
+        assert!(confirm_resp.contains("\"confirmed\":true"), "{confirm_resp}");
 
         let health_after = send_raw_uds(&sock, "GET /api/healthz HTTP/1.1\r\nHost: router\r\n\r\n");
-        assert!(health_after.contains("\"config_gen\":1"));
-        assert!(health_after.contains("\"head_valid\":true"));
-
-        // Out-of-band external tamper of active config.toml -> 409 EXTERNAL_DRIFT_DETECTED!
-        let active_cfg = sysroot.join("etc/zwrt/config.toml");
-        let mut raw_cfg = fs::read_to_string(&active_cfg).unwrap();
-        raw_cfg.push_str("\n# external script edit\n");
-        fs::write(&active_cfg, raw_cfg).unwrap();
-
-        let drift_get = get_authed(&sock, "/api/tx/drift", &cookie);
-        assert!(drift_get.starts_with("HTTP/1.1 200 OK"));
-        assert!(drift_get.contains("\"has_drift\":true"));
-
-        let drift_blocked = post_authed(
-            &sock,
-            "/api/tx/commit",
-            &cookie,
-            &csrf,
-            "{\"hostname\":\"ShouldBlock\"}",
-        );
-        assert!(drift_blocked.starts_with("HTTP/1.1 409 "), "drift: {drift_blocked}");
-        assert!(drift_blocked.contains("\"code\":\"EXTERNAL_DRIFT_DETECTED\""));
-
-        // Adopt external drift -> gen=2
-        let resolved = post_authed(
-            &sock,
-            "/api/tx/drift-resolve",
-            &cookie,
-            &csrf,
-            "{\"action\":\"import\"}",
-        );
-        assert!(resolved.starts_with("HTTP/1.1 200 OK"), "resolve: {resolved}");
-        assert!(resolved.contains("\"generation\":2"));
+        assert!(health_after.contains("\"config_gen\":0"), "{health_after}");
+        assert!(health_after.contains("\"head_valid\":true"), "{health_after}");
+        assert!(health_after.contains("\"tx_phase\":\"idle\""), "{health_after}");
 
         // 2. Real `zte-sqm-ctl` 32-slot HW rate-limit manager: 33rd unique MAC -> 409 HARDWARE_SLOTS_EXHAUSTED
         for idx in 1u8..=32u8 {
@@ -1165,7 +1170,6 @@ mod tests {
             blackbox_interval_ms: 30,
             ..ApidConfig::default()
         };
-        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         thread::sleep(Duration::from_millis(120));
 
@@ -1294,7 +1298,6 @@ mod tests {
             boot_id: "w3-eth-boot-999".to_string(),
             ..ApidConfig::default()
         };
-        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         let marker = handle.ready_marker_path().to_path_buf();
         assert!(marker.exists(), "control-plane.ready marker must exist immediately after start");
@@ -1327,11 +1330,23 @@ mod tests {
     }
 
     #[test]
-    fn e2e_wave3_tx_diff_schema_vault_zero_plaintext_and_atomic_sse() {
+    fn e2e_wave3_native_backup_redaction_net_tx_and_atomic_sse() {
         let dir = make_test_dir("w3_vault_sse");
         let sysroot = dir.join("sys");
         let sock = dir.join("apid.sock");
         setup_sysroot(&sysroot, "zte,g100s-17n3", "", true);
+        let etc_cfg = sysroot.join("etc/config");
+        fs::create_dir_all(&etc_cfg).unwrap();
+        fs::write(
+            etc_cfg.join("network"),
+            "config interface 'wan'\n\toption proto 'pppoe'\n\toption password 'SuperSecretPppoe99!'\n",
+        )
+        .unwrap();
+        fs::write(
+            etc_cfg.join("wireless"),
+            "config wifi-iface 'default_radio0'\n\toption ssid 'Ferro-W3'\n\toption key 'WifiSecretKey#88'\n",
+        )
+        .unwrap();
 
         let cfg = ApidConfig {
             socket_path: sock.clone(),
@@ -1342,54 +1357,30 @@ mod tests {
             sse_client_queue: 8,
             ..ApidConfig::default()
         };
-        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
-        let (_resp, cookie, csrf) = login_helper(&sock, "VaultPass#40");
+        let (_resp, cookie, _csrf) = login_helper(&sock, "VaultPass#40");
 
-        // 1. Real evaluate_tx_diff full OpenAPI TxDiffResponse fields
-        let diff = post_authed(
-            &sock,
-            "/api/tx/diff",
-            &cookie,
-            &csrf,
-            "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
-        );
-        assert!(diff.starts_with("HTTP/1.1 200 OK"), "diff: {diff}");
-        assert!(diff.contains("\"normalized_changes\":["), "diff: {diff}");
-        assert!(diff.contains("\"projection_diff\":["), "diff: {diff}");
-        assert!(diff.contains("\"affected_executors\":["), "diff: {diff}");
-        assert!(diff.contains("\"required_capabilities\":["), "diff: {diff}");
-        assert!(diff.contains("\"plan_revision\":"), "diff: {diff}");
-        assert!(diff.contains("\"txguard\":{"), "diff: {diff}");
+        // 1. Native `/api/system/backup` reads `/etc/config/*` directly with zero plaintext secret leak
+        let backup = get_authed(&sock, "/api/system/backup", &cookie);
+        assert!(backup.starts_with("HTTP/1.1 200 OK"), "backup: {backup}");
+        assert!(backup.contains("\"config_source\":\"native_uci\""), "{backup}");
+        assert!(backup.contains("\"secrets_redacted\":true"), "{backup}");
+        assert!(backup.contains("\"package_count\":2"), "{backup}");
+        assert!(!backup.contains("SuperSecretPppoe99!"));
+        assert!(!backup.contains("WifiSecretKey#88"));
 
-        // 2. Commit via Mode A SecretVault -> ZERO plaintext secrets written to flash!
-        let commit = post_authed(
-            &sock,
-            "/api/tx/commit",
-            &cookie,
-            &csrf,
-            "{\"hostname\":\"Ferro-W3\",\"wan_password\":\"SuperSecretPppoe99!\",\"wifi_key\":\"WifiSecretKey#88\"}",
-        );
-        assert!(commit.starts_with("HTTP/1.1 200 OK"), "commit: {commit}");
-        assert!(commit.contains("\"confirmation_required\":true"), "commit: {commit}");
-        assert!(commit.contains("\"sealed_secret_count\":2"), "commit: {commit}");
-        assert!(commit.contains("\"zero_plaintext_on_disk\":true"), "commit: {commit}");
+        // 2. Native `/api/tx/ledger` & `/api/tx/status` reflect native UCI + `ferro-net-tx`
+        let ledger = get_authed(&sock, "/api/tx/ledger", &cookie);
+        assert!(ledger.starts_with("HTTP/1.1 200 OK"), "ledger: {ledger}");
+        assert!(ledger.contains("\"config_source\":\"native_uci\""), "{ledger}");
+        assert!(ledger.contains("\"live_config_sha256\":"), "{ledger}");
 
-        let on_disk = fs::read_to_string(sysroot.join("etc/zwrt/config.toml")).unwrap();
-        assert!(!on_disk.contains("SuperSecretPppoe99!"), "plaintext PPPoE password leaked to disk!");
-        assert!(!on_disk.contains("WifiSecretKey#88"), "plaintext Wi-Fi key leaked to disk!");
-        assert!(on_disk.contains("secret://"), "sealed SecretRef URI secret:// must exist in config.toml");
-        let vault_toml = fs::read_to_string(&_vault_toml_path).unwrap();
-        assert!(!vault_toml.contains("SuperSecretPppoe99!"), "plaintext leaked into vault.toml!");
-        assert!(!vault_toml.contains("WifiSecretKey#88"), "plaintext leaked into vault.toml!");
+        let tx_st = get_authed(&sock, "/api/tx/status", &cookie);
+        assert!(tx_st.starts_with("HTTP/1.1 200 OK"), "tx_st: {tx_st}");
+        assert!(tx_st.contains("\"tx_kind\":\"net_tx\""), "{tx_st}");
+        assert!(tx_st.contains("\"pending\":false"), "{tx_st}");
 
-        // 3. Ferrofile / FerroProfile export also contains ZERO plaintext secrets
-        let ff = get_authed(&sock, "/api/artifacts/ferrofile", &cookie);
-        assert!(ff.starts_with("HTTP/1.1 200 OK"));
-        assert!(!ff.contains("SuperSecretPppoe99!"));
-        assert!(!ff.contains("WifiSecretKey#88"));
-
-        // 4. Atomic SSE publish_with_id: 8 concurrent publishers -> data.seq == id: ALWAYS!
+        // 3. Atomic SSE publish_with_id: 8 concurrent publishers -> data.seq == id: ALWAYS!
         let bus = Arc::new(SseBus::new(4, 256));
         let sub = bus.subscribe("s1".into(), None).unwrap();
         let mut threads = Vec::new();
@@ -1432,11 +1423,11 @@ mod tests {
         assert!(bb_json.contains("\"board_id\":\"g100s-17n3\""));
         assert!(bb_json.contains("\"compatible\":\"zte,g100s-17n3\""));
 
-        // 6. Overview includes top-level board_id, compatible, config_gen, receipt
+        // 5. Overview includes top-level board_id, compatible, config_gen, receipt
         let ov = get_authed(&sock, "/api/overview", &cookie);
         assert!(ov.starts_with("HTTP/1.1 200 OK"));
         assert!(ov.contains("\"board_id\":\"g100s-17n3\""));
-        assert!(ov.contains("\"config_gen\":1"));
+        assert!(ov.contains("\"config_gen\":0"));
         assert!(ov.contains("\"receipt\":{"));
 
         handle.stop();
@@ -1513,7 +1504,6 @@ mod tests {
             blackbox_interval_ms: 500,
             ..ApidConfig::default()
         };
-        let _vault_toml_path = cfg.resolved_tx_state_dir().join("vault/vault.toml");
         let handle = ApidServer::start(cfg).unwrap();
         let (_resp, cookie, csrf) = login_helper(&sock, "DomainPass!");
 

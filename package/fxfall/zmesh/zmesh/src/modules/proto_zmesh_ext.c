@@ -50,7 +50,6 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 		return ZMESH_ERR_INVAL;
 	memset(ev, 0, sizeof(*ev));
 	memcpy(ev->src_mac, rx->src_mac, 6U);
-	memcpy(ev->node.al_mac, rx->src_mac, 6U);
 	ev->node.role = ZMESH_ROLE_AGENT;
 	ev->node.ssh_managed = true;
 	ev->node.online = true;
@@ -58,32 +57,71 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 	ev->node.light_state = -1;
 	ev->node.last_seen_ms = zmesh_mono_ms();
 	(void)snprintf(ev->source_proto, sizeof(ev->source_proto), "zmesh_ext");
-	(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZMesh-Agent");
-	(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZMesh-Ext-v1");
 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zmesh_ext");
-	ev->node.caps_mask |= (ZMESH_CAP_STEER | ZMESH_CAP_11R_FT);
+	ev->node.backhaul = ZMESH_LINK_UNKNOWN;
 
 	if (rx->tlvs) {
+		bool has_al = false;
+
 		al = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_AL_MAC);
-		if (al && al->len >= 6U) {
+		if (al && al->len >= 6U && !zmesh_mac_is_zero(al->val) &&
+		    (al->val[0] & 0x01U) == 0U) {
 			memcpy(ev->node.al_mac, al->val, 6U);
+			has_al = true;
 		} else {
 			dev = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_DEVICE_INFO);
-			if (dev && dev->len >= 6U)
+			if (dev && dev->len >= 6U && !zmesh_mac_is_zero(dev->val) &&
+			    (dev->val[0] & 0x01U) == 0U) {
 				memcpy(ev->node.al_mac, dev->val, 6U);
+				has_al = true;
+			}
+		}
+		if (!has_al) {
+			if (rx->payload && rx->payload_len >= ZMESH_1905_HDR_LEN &&
+			    (rx->payload[7] & ZMESH_1905_FLAG_RELAY) != 0U)
+				return ZMESH_ERR_UNSUPPORTED;
+			memcpy(ev->node.al_mac, rx->src_mac, 6U);
 		}
 
 		/*
-		 * FG-QWRT-011: Always extract standard IEEE 1905.1 / EasyMesh topology TLVs
+		 * Always extract standard IEEE 1905.1 / EasyMesh topology TLVs
 		 * (0x03 Device Info, 0x15 Device ID, 0x83 Operational BSS, 0x8F Oper Chan)
-		 * BEFORE checking ZMesh-Ext sub-TLVs so multi-radio QWRT state is preserved!
+		 * BEFORE setting fallback vendor/model so real TLV 0x15 metadata is preserved.
 		 */
 		zmesh_1905_extract_topo_tlvs(rx->tlvs, &ev->node);
+		if (!ev->node.vendor[0])
+			(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZMesh-Agent");
+		if (!ev->node.model[0])
+			(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZMesh-Ext-v1");
+
+		dev = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_DEVICE_INFO);
+		if (dev && dev->len >= 7U) {
+			size_t pos = 7U;
+			uint8_t nif = dev->val[6];
+			uint8_t k;
+			for (k = 0U; k < nif && pos + 9U <= dev->len; ++k) {
+				uint16_t mtype = (uint16_t)(((uint16_t)dev->val[pos + 6U] << 8) |
+							    (uint16_t)dev->val[pos + 7U]);
+				uint8_t mlen = dev->val[pos + 8U];
+				pos += 9U;
+				if (pos + mlen > dev->len)
+					break;
+				if (mtype >= 0x0100U && mtype <= 0x010FU && mlen >= 10U &&
+				    ((dev->val[pos + 6U] >> 4) & 0x0FU) == 0x04U &&
+				    !zmesh_mac_is_zero(dev->val + pos)) {
+					ev->node.backhaul = ZMESH_LINK_WIFI_4ADDR;
+					break;
+				}
+				pos += mlen;
+			}
+		}
 
 		p = zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_TELEMETRY, NULL, &plen);
 		if (p && zmesh_ext_parse_telemetry(p, plen, &tel) == ZMESH_OK) {
 			if (ev->node.radio_count == 0U && tel.radio_count > 0U)
 				ev->node.radio_count = tel.radio_count;
+			if (tel.link_tier <= (uint8_t)ZMESH_LINK_L2TUN)
+				ev->node.backhaul = (zmesh_backhaul_tier_t)tel.link_tier;
 		}
 
 		p = zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_PORT_STATE, NULL, &plen);
@@ -144,6 +182,13 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 				       (unsigned)tel.chan_util);
 			return ZMESH_OK;
 		}
+	} else {
+		if (rx->payload && rx->payload_len >= ZMESH_1905_HDR_LEN &&
+		    (rx->payload[7] & ZMESH_1905_FLAG_RELAY) != 0U)
+			return ZMESH_ERR_UNSUPPORTED;
+		memcpy(ev->node.al_mac, rx->src_mac, 6U);
+		(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZMesh-Agent");
+		(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZMesh-Ext-v1");
 	}
 
 	ev->kind = ZMESH_IR_EV_NODE_SEEN;

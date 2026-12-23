@@ -29,7 +29,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{self, kill, pid_t, signal, SIGHUP, SIGINT, SIGTERM, SIGUSR1};
@@ -65,7 +65,11 @@ const PIN_SWEEP_INTERVAL_SEC: u32 = 30;
 const STATE_FLUSH_INTERVAL_SEC: u32 = 30;
 const MLO_CHECK_INTERVAL_SEC: u32 = 5;
 const FW4_DEBOUNCE_SEC: u32 = 4;
+const FW4_BRIDGE_RETRY_SEC: u32 = 2;
+const FW4_BRIDGE_RETRY_MAX: u32 = 3;
 const POST_FW4_REPIN_SEC: u32 = 6;
+const WIFI_BRIDGE_WAIT_MAX_MS: u64 = 2_500;
+const WIFI_BRIDGE_WAIT_STEP_MS: u64 = 100;
 const MLO_START_GRACE_SEC: u32 = 90;
 const MLO_DEGRADED_TRIGGER_SEC: u32 = 15;
 const MLO_HEAL_COOLDOWN_SEC: u32 = 120;
@@ -2246,6 +2250,72 @@ fn firewall_flow_offloading_enabled(paths: &LowlatPaths) -> bool {
     false
 }
 
+fn initial_fw4_debounce_sec(paths: &LowlatPaths) -> u32 {
+    if firewall_flow_offloading_enabled(paths) {
+        FW4_DEBOUNCE_SEC
+    } else {
+        0
+    }
+}
+
+fn is_wifi_bridge_wait_candidate(name: &str) -> bool {
+    name.starts_with("zte-mld")
+}
+
+fn wifi_netdevs_pending_bridge(net_root: &Path, target_iface: Option<&str>) -> bool {
+    if let Some(iface) = target_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        let dev_dir = net_root.join(iface);
+        if dev_dir.is_dir() && !dev_dir.join("master").exists() {
+            return true;
+        }
+    }
+    let Ok(entries) = fs::read_dir(net_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if is_wifi_bridge_wait_candidate(name)
+            && entry.path().is_dir()
+            && !entry.path().join("master").exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_for_wifi_bridge_master(
+    net_root: &Path,
+    target_iface: Option<&str>,
+    max_wait_ms: u64,
+) -> bool {
+    if !wifi_netdevs_pending_bridge(net_root, target_iface) {
+        return true;
+    }
+    if max_wait_ms == 0 {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(WIFI_BRIDGE_WAIT_STEP_MS));
+        if !wifi_netdevs_pending_bridge(net_root, target_iface) {
+            return true;
+        }
+    }
+    !wifi_netdevs_pending_bridge(net_root, target_iface)
+}
+
+fn decide_fw4_debounce_expiry(net_root: &Path, retries_used: u32) -> (bool, u32, u32) {
+    if wifi_netdevs_pending_bridge(net_root, None) && retries_used < FW4_BRIDGE_RETRY_MAX {
+        (false, FW4_BRIDGE_RETRY_SEC, retries_used + 1)
+    } else {
+        (true, 0, 0)
+    }
+}
+
 fn trigger_fw4_reload_if_offloading(paths: &LowlatPaths) {
     if !firewall_flow_offloading_enabled(paths) {
         return;
@@ -2342,7 +2412,11 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut mlo_tick_sec = 0u32;
     let mut mlo_hour_bucket_start = now_unix_sec();
     let mut mlo_heals_in_hour = 0u32;
-    let mut fw4_debounce_countdown = 0u32;
+    // Cold-boot / restart safety net: `hostapd` creates `zte-mld0` before `netifd`
+    // enslaves it into `br-lan` and before `g100s-lowlat` (START=99) starts. Arm one
+    // debounced `fw4 reload` when flow offloading is enabled so `zte-mld0` enters `@ft`.
+    let mut fw4_debounce_countdown = initial_fw4_debounce_sec(paths);
+    let mut fw4_bridge_retries = 0u32;
     let mut post_fw4_repin_countdown = 0u32;
     let mut uptime_sec = 0u32;
     let mut pin_tick = 0u32;
@@ -2490,13 +2564,22 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             cpu_ok = c_ok;
             irq_ok = i_ok;
             fw4_debounce_countdown = FW4_DEBOUNCE_SEC;
+            fw4_bridge_retries = 0;
             state_dirty = true;
         } else if dt_sec > 0 && fw4_debounce_countdown > 0 {
             fw4_debounce_countdown = fw4_debounce_countdown.saturating_sub(dt_sec);
             if fw4_debounce_countdown == 0 {
-                trigger_fw4_reload_if_offloading(paths);
-                reloaded = true;
-                post_fw4_repin_countdown = POST_FW4_REPIN_SEC;
+                let net_root = sysfs::resolve_path("/sys/class/net");
+                let (do_reload, next_cd, next_retries) =
+                    decide_fw4_debounce_expiry(&net_root, fw4_bridge_retries);
+                fw4_bridge_retries = next_retries;
+                if do_reload {
+                    trigger_fw4_reload_if_offloading(paths);
+                    reloaded = true;
+                    post_fw4_repin_countdown = POST_FW4_REPIN_SEC;
+                } else {
+                    fw4_debounce_countdown = next_cd;
+                }
             }
         } else if dt_sec > 0 && post_fw4_repin_countdown > 0 {
             post_fw4_repin_countdown = post_fw4_repin_countdown.saturating_sub(dt_sec);
@@ -2949,7 +3032,23 @@ fn cmd_notify_wifi_add(paths: &LowlatPaths, fw4_only: bool) -> i32 {
         return 0;
     }
     // Fallback if supervisor is not running (or fw4-only when g100s-lowlat is disabled/stopped):
-    // bind flowtable directly without re-enabling lowlat pinning/AQL.
+    // wait briefly for newly created `INTERFACE` / `zte-mld*` netdevs to join `br-lan`
+    // (`sys/class/net/<dev>/master`) before reloading `fw4`, preventing `@ft` from missing
+    // `zte-mld0` during cold-boot `wdev_add` -> `wdev_mark_up` races.
+    if firewall_flow_offloading_enabled(paths) {
+        let net_root = sysfs::resolve_path("/sys/class/net");
+        let target_iface = env::var("INTERFACE").ok();
+        if !wait_for_wifi_bridge_master(
+            &net_root,
+            target_iface.as_deref(),
+            WIFI_BRIDGE_WAIT_MAX_MS,
+        ) {
+            eprintln!(
+                "zte-lowlat: timed out waiting for {} bridge master before fw4 reload",
+                target_iface.as_deref().unwrap_or("zte-mld*")
+            );
+        }
+    }
     trigger_fw4_reload_if_offloading(paths);
     if apply_lowlat {
         let _ = cmd_apply_once(paths);
@@ -3671,6 +3770,66 @@ ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=1
         let verbatim = "{\"ok\":true,\"error\":\"\",\"running\":false,\"aql_mode\":\"auto\",\"aql_effective\":\"throughput\",\"active_game_flows\":0}";
         fs::write(&paths.state_path, format!("{verbatim}\n")).unwrap();
         assert_eq!(status_json_for(&paths), verbatim);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cold_boot_fw4_debounce_and_mld_bridge_master_wait() {
+        let tmp = env::temp_dir().join(format!("zte_lowlat_mld_fw4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fw_uci = tmp.join("firewall");
+        let paths = LowlatPaths {
+            state_path: tmp.join("zte-lowlat.json"),
+            pid_path: tmp.join("zte-lowlat.pid"),
+            stopped_path: tmp.join("g100s-lowlat.stopped"),
+            aql_root: tmp.join("aql"),
+            proc_root: tmp.join("proc"),
+            pci_root: tmp.join("pci"),
+            sqm_uci_path: tmp.join("sqm-npu"),
+            firewall_uci_path: fw_uci.clone(),
+            wireless_uci_path: tmp.join("wireless"),
+            dhcp_leases_path: tmp.join("dhcp.leases"),
+        };
+
+        // Flow offloading missing / disabled -> no spurious startup fw4 debounce.
+        assert_eq!(initial_fw4_debounce_sec(&paths), 0);
+        fs::write(&fw_uci, "config defaults\n\toption flow_offloading '0'\n").unwrap();
+        assert_eq!(initial_fw4_debounce_sec(&paths), 0);
+
+        // Flow offloading enabled -> startup arms one debounced fw4 reload to catch cold-boot MLD.
+        fs::write(
+            &fw_uci,
+            "config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_hw '1'\n",
+        )
+        .unwrap();
+        assert_eq!(initial_fw4_debounce_sec(&paths), FW4_DEBOUNCE_SEC);
+
+        // Bridge readiness detection & supervisor retry cap for `zte-mld0` and `INTERFACE`.
+        let net_root = tmp.join("sys_net");
+        fs::create_dir_all(net_root.join("zte-mld0")).unwrap();
+        assert!(wifi_netdevs_pending_bridge(&net_root, Some("zte-mld0")));
+        assert!(wifi_netdevs_pending_bridge(&net_root, None));
+        assert!(!wait_for_wifi_bridge_master(&net_root, Some("zte-mld0"), 0));
+        // Supervisor defers up to FW4_BRIDGE_RETRY_MAX (3 x 2s), then reloads and resets counter.
+        assert_eq!(decide_fw4_debounce_expiry(&net_root, 0), (false, FW4_BRIDGE_RETRY_SEC, 1));
+        assert_eq!(decide_fw4_debounce_expiry(&net_root, 1), (false, FW4_BRIDGE_RETRY_SEC, 2));
+        assert_eq!(decide_fw4_debounce_expiry(&net_root, 2), (false, FW4_BRIDGE_RETRY_SEC, 3));
+        assert_eq!(decide_fw4_debounce_expiry(&net_root, 3), (true, 0, 0));
+
+        // Once enslaved into br-lan (`master` exists), wait & supervisor expiry fire immediately.
+        fs::create_dir_all(net_root.join("zte-mld0/master")).unwrap();
+        assert!(!wifi_netdevs_pending_bridge(&net_root, Some("zte-mld0")));
+        assert!(wait_for_wifi_bridge_master(&net_root, Some("zte-mld0"), 0));
+        assert_eq!(decide_fw4_debounce_expiry(&net_root, 0), (true, 0, 0));
+
+        // Unbridged target `INTERFACE` (e.g. phy0.1-ap0) is also detected until bridged.
+        fs::create_dir_all(net_root.join("phy0.1-ap0")).unwrap();
+        assert!(wifi_netdevs_pending_bridge(&net_root, Some("phy0.1-ap0")));
+        assert!(!wifi_netdevs_pending_bridge(&net_root, None));
+        fs::create_dir_all(net_root.join("phy0.1-ap0/master")).unwrap();
+        assert!(!wifi_netdevs_pending_bridge(&net_root, Some("phy0.1-ap0")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

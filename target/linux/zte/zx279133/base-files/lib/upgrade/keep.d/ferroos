@@ -1,6 +1,5 @@
 /etc/ferro/
 /etc/ferro-setup.done
-/etc/zwrt/config.toml
 /etc/frp/frpc.toml
 /etc/frp/frpc.ini
 /etc/mihomo/config.yaml

@@ -2270,9 +2270,7 @@ static bool mt7996_mld5_members(struct mt7996_dev *dev,
 	    msta->woe_setup_wcid != msta->deflink.wcid.idx ||
 	    !msta->deflink.woe_mld_secure || msta->deflink.wcid.hw_key_idx ||
 	    !sta->deflink.eht_cap.has_eht || sta->deflink.sta != sta ||
-	    !is_valid_ether_addr(sta->deflink.addr) ||
-	    (sta->eml_cap & (IEEE80211_EML_CAP_EMLSR_SUPP |
-			     IEEE80211_EML_CAP_EMLMR_SUPPORT)))
+	    !is_valid_ether_addr(sta->deflink.addr))
 		return false;
 
 	ls = mt7996_sta_link_protected(dev, msta, other);

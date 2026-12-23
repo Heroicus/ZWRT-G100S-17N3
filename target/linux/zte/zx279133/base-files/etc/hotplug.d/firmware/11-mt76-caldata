@@ -1,13 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Extract per-unit MT7993 factory RF calibration (/caldata[0:7680]) and
-# factory Wi-Fi MACs (/paramtag tags 0x0101/0x0102) from read-only JFFS2
-# mtd:wlan on G100 boards, with safe ROM EEPROM fallback.
-
-[ -e "/lib/firmware/$FIRMWARE" ] && exit 0
+# factory Wi-Fi MACs (/paramtag tags 0x0101/0x0102) from read-only mtd:wlan
+# on G100 boards, preferring the userspace read-only JFFS2 extractor before
+# falling back to read-only JFFS2 mount and safe ROM EEPROM fallback.
 
 case "$FIRMWARE" in
-"mediatek/mt7996/g100s-17n3-eeprom.bin") ;;
+"mediatek/mt7996/g100s-17n3-eeprom.bin"|\
+"mediatek/mt7996/g100p-17n6-eeprom.bin") ;;
 *) exit 0 ;;
 esac
 
@@ -15,10 +15,32 @@ esac
 . /lib/functions/system.sh
 . /lib/functions/caldata.sh
 
-case "$(board_name)" in
-zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,g100p-17n6) ;;
+board="$(board_name 2>/dev/null)"
+if { [ -z "$board" ] || [ "$board" = "generic" ]; } && [ -r /proc/device-tree/compatible ]; then
+	board="$(tr '\0' '\n' < /proc/device-tree/compatible | head -n1)"
+fi
+
+case "$board:$FIRMWARE" in
+zte,g100s-17n3:mediatek/mt7996/g100s-17n3-eeprom.bin|\
+zte,zxen-g100s-17n3:mediatek/mt7996/g100s-17n3-eeprom.bin|\
+zte,g100p-17n3-256m:mediatek/mt7996/g100s-17n3-eeprom.bin|\
+zte,g100p-17n6:mediatek/mt7996/g100p-17n6-eeprom.bin) ;;
 *) exit 0 ;;
 esac
+
+caldata_file_valid() {
+	local file="$1"
+	local sz
+
+	[ -s "$file" ] || return 1
+	sz="$(wc -c < "$file" 2>/dev/null)"
+	[ "${sz:-0}" -eq 7680 ] && caldata_valid "9379" "$file"
+}
+
+fw_dst="/lib/firmware/$FIRMWARE"
+if caldata_file_valid "$fw_dst"; then
+	exit 0
+fi
 
 tmp="/tmp/mt76-caldata.$$"
 mnt="$tmp/mnt"
@@ -33,6 +55,26 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$mnt" || exit 0
+
+extract_wlan_userspace() {
+	local dst="$1"
+	local caldata_bin="${ZTE_WLAN_CALDATA_BIN:-/usr/sbin/zte-wlan-caldata}"
+	local core_bin="${ZTE_CORE_BIN:-/usr/sbin/zte-core}"
+
+	if [ -x "$caldata_bin" ]; then
+		if "$caldata_bin" -e "$dst" >/dev/null 2>&1 && caldata_file_valid "$dst"; then
+			return 0
+		fi
+		rm -f "$dst" 2>/dev/null || true
+	fi
+	if [ -x "$core_bin" ]; then
+		if "$core_bin" zte-wlan-caldata -e "$dst" >/dev/null 2>&1 && caldata_file_valid "$dst"; then
+			return 0
+		fi
+		rm -f "$dst" 2>/dev/null || true
+	fi
+	return 1
+}
 
 mount_jffs2_ro() {
 	local part_name="$1"
@@ -125,19 +167,22 @@ END {
 }
 
 extracted=0
-if mount_jffs2_ro "wlan" "$mnt"; then
-	if [ -r "$mnt/caldata" ]; then
-		dd if="$mnt/caldata" of="$out" bs=512 count=15 2>/dev/null || rm -f "$out"
+used_userspace=0
+if extract_wlan_userspace "$out" && caldata_file_valid "$out"; then
+	extracted=1
+	used_userspace=1
+else
+	rm -f "$out" 2>/dev/null || true
+	if mount_jffs2_ro "wlan" "$mnt"; then
+		if [ -r "$mnt/caldata" ]; then
+			dd if="$mnt/caldata" of="$out" bs=512 count=15 2>/dev/null || rm -f "$out"
+		fi
+		if [ -r "$mnt/paramtag" ]; then
+			cp "$mnt/paramtag" "$ptag" 2>/dev/null || rm -f "$ptag"
+		fi
+		umount "$mnt" 2>/dev/null || true
 	fi
-	if [ -r "$mnt/paramtag" ]; then
-		cp "$mnt/paramtag" "$ptag" 2>/dev/null || rm -f "$ptag"
-	fi
-	umount "$mnt" 2>/dev/null || true
-fi
-
-if [ -s "$out" ]; then
-	size="$(wc -c < "$out" 2>/dev/null)"
-	if [ "${size:-0}" -eq 7680 ] && caldata_valid "9379" "$out"; then
+	if caldata_file_valid "$out"; then
 		extracted=1
 	fi
 fi
@@ -170,24 +215,28 @@ if [ "$extracted" -eq 1 ]; then
 		fi
 	fi
 
-	fw_dst="/lib/firmware/$FIRMWARE"
 	fw_tmp="${fw_dst}.tmp.$$"
 	if mkdir -p "$(dirname "$fw_dst")" 2>/dev/null && \
 	   cp "$out" "$fw_tmp" 2>/dev/null && \
+	   chmod 0644 "$fw_tmp" 2>/dev/null && \
 	   mv -f "$fw_tmp" "$fw_dst" 2>/dev/null; then
-		logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan"
+		if [ "$used_userspace" -eq 1 ]; then
+			logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (userspace)" 2>/dev/null || true
+		else
+			logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan" 2>/dev/null || true
+		fi
 		exit 0
 	fi
 	rm -f "$fw_tmp" 2>/dev/null || true
 	if sysfs_load_fw "$out"; then
-		logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (sysfs)"
+		logger -t mt76-caldata "loaded MT7993 factory caldata from mtd:wlan (sysfs)" 2>/dev/null || true
 		exit 0
 	fi
 fi
 
 logger -t mt76-caldata -p daemon.warn \
-	"mtd:wlan caldata unavailable or invalid; falling back to ROM mt7990_eeprom_2i5i.bin"
-if [ -r "$fallback_fw" ]; then
+	"mtd:wlan caldata unavailable or invalid; falling back to ROM mt7990_eeprom_2i5i.bin" 2>/dev/null || true
+if [ -n "$DEVPATH" ] && [ -r "$fallback_fw" ]; then
 	sysfs_load_fw "$fallback_fw" || true
 fi
 

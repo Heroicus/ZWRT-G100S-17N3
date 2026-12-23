@@ -46,7 +46,7 @@ frame_envelope:
   data_payload_common_fields:
     seq: {type: integer, description: "Monotonically increasing stream sequence matching SSE id"}
     mono_ms: {type: integer, description: "CLOCK_MONOTONIC timestamp in milliseconds"}
-    config_gen: {type: integer, description: "Current confirmed HEAD generation"}
+    config_gen: {type: integer, description: "Monotonic native UCI / control-plane revision counter"}
     capability_rev: {type: string, description: "Active board capability fingerprint"}
     evidence_state: {type: string, enum: ["Direct", "Correlated", "Unknown"]}
     ttl_ms: {type: integer, description: "Freshness TTL after which UI must mark Stale"}
@@ -79,8 +79,8 @@ events:
 
   - event: "tx.state"
     topic: "tx"
-    cadence: "event_driven + 1 Hz countdown while Pending"
-    fields: ["state", "head_gen", "pending_gen", "deadline_remaining_s", "drift_detected", "affected_domains"]
+    cadence: "event_driven + 1 Hz countdown while ferro-net-tx is pending"
+    fields: ["tx_kind", "tx_id", "state", "phase", "pending", "deadline_remaining_s", "affected_domains"]
 
   - event: "task.progress"
     topic: "tasks"

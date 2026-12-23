@@ -1,0 +1,115 @@
+From: FerroOS <ferroos@zwrt.local>
+Subject: [PATCH] WPA: allow benign RSNXE mismatch in EAPOL-Key msg 2/4
+
+Some Wi-Fi 6 repeaters and wireless bridge clients include an RSNXE
+element in (Re)AssocReq (for example Protected TWT or mirrored AP RSNXE
+capabilities) while omitting RSNXE or differing on unsupported
+capability bits in EAPOL-Key msg 2/4. Hostapd's strict byte-for-byte
+comparison rejects these clients with WLAN_REASON_PREV_AUTH_NOT_VALID in
+an endless reconnect loop.
+
+Keep strict byte-for-byte enforcement whenever any non-SAE AP feature
+relying on RSNXE capabilities (secure_ltf, secure_rtt, prot_range_neg,
+ssid_protection, spp_amsdu) is enabled, and keep full SAE H2E and SAE-PK
+downgrade protection by rejecting any SAE handshake where the
+MIC-authenticated msg 2/4 asserts H2E or SAE-PK bits absent from
+(Re)AssocReq. Otherwise log the benign mismatch at DEBUG level and allow
+the 4-way handshake to complete.
+
+---
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -3721,6 +3721,54 @@ static int wpa_auth_validate_ml_kdes_m2(struct wpa_sta
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	return 0;
++}
++
++
++static bool wpa_rsnxe_has_capab(const u8 *rsnxe, size_t rsnxe_len,
++				unsigned int capab)
++{
++	if (!rsnxe || rsnxe_len < 2 || (size_t) rsnxe[1] + 2 > rsnxe_len)
++		return false;
++	return ieee802_11_rsnx_capab(rsnxe, capab);
++}
++
++
++static bool wpa_rsnxe_mismatch_allowed(struct wpa_authenticator *wpa_auth,
++				       struct wpa_state_machine *sm,
++				       const u8 *msg_rsnxe,
++				       size_t msg_rsnxe_len)
++{
++	const struct wpa_auth_config *conf = &wpa_auth->conf;
++
++	/* Enforce exact RSNXE equality whenever any non-SAE AP feature that
++	 * depends on negotiated RSNXE bits is enabled. */
++	if (conf->secure_ltf || conf->secure_rtt || conf->prot_range_neg ||
++	    conf->ssid_protection || conf->spp_amsdu)
++		return false;
++
++	if (msg_rsnxe &&
++	    (msg_rsnxe_len < 2 || (size_t) msg_rsnxe[1] + 2 > msg_rsnxe_len))
++		return false;
++
++	if (!wpa_key_mgmt_sae(sm->wpa_key_mgmt))
++		return true;
++
++	/* Preserve SAE H2E and SAE-PK downgrade protection: reject if the
++	 * MIC-authenticated msg 2/4 advertises H2E or PK support that was
++	 * absent from (Re)AssocReq. */
++	if (wpa_rsnxe_has_capab(msg_rsnxe, msg_rsnxe_len,
++				WLAN_RSNX_CAPAB_SAE_H2E) &&
++	    !wpa_rsnxe_has_capab(sm->rsnxe, sm->rsnxe_len,
++				 WLAN_RSNX_CAPAB_SAE_H2E))
++		return false;
++
++	if (wpa_rsnxe_has_capab(msg_rsnxe, msg_rsnxe_len,
++				WLAN_RSNX_CAPAB_SAE_PK) &&
++	    !wpa_rsnxe_has_capab(sm->rsnxe, sm->rsnxe_len,
++				 WLAN_RSNX_CAPAB_SAE_PK))
++		return false;
++
++	return true;
+ }
+ 
+ 
+@@ -3951,16 +3999,28 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
+ 	    (sm->rsnxe && kde.rsnxe &&
+ 	     (sm->rsnxe_len != kde.rsnxe_len ||
+ 	      os_memcmp(sm->rsnxe, kde.rsnxe, sm->rsnxe_len) != 0))) {
+-		wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm), LOGGER_INFO,
+-				"RSNXE from (Re)AssocReq did not match the one in EAPOL-Key msg 2/4");
+-		wpa_hexdump(MSG_DEBUG, "RSNXE in AssocReq",
+-			    sm->rsnxe, sm->rsnxe_len);
+-		wpa_hexdump(MSG_DEBUG, "RSNXE in EAPOL-Key msg 2/4",
+-			    kde.rsnxe, kde.rsnxe_len);
+-		/* MLME-DEAUTHENTICATE.request */
+-		wpa_sta_disconnect(wpa_auth, sm->addr,
+-				   WLAN_REASON_PREV_AUTH_NOT_VALID);
+-		goto out;
++		if (wpa_rsnxe_mismatch_allowed(wpa_auth, sm, kde.rsnxe,
++					       kde.rsnxe_len)) {
++			wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
++					LOGGER_DEBUG,
++					"Allowing benign RSNXE mismatch between (Re)AssocReq and EAPOL-Key msg 2/4");
++			wpa_hexdump(MSG_DEBUG, "RSNXE in AssocReq",
++				    sm->rsnxe, sm->rsnxe_len);
++			wpa_hexdump(MSG_DEBUG, "RSNXE in EAPOL-Key msg 2/4",
++				    kde.rsnxe, kde.rsnxe_len);
++		} else {
++			wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
++					LOGGER_INFO,
++					"RSNXE from (Re)AssocReq did not match the one in EAPOL-Key msg 2/4");
++			wpa_hexdump(MSG_DEBUG, "RSNXE in AssocReq",
++				    sm->rsnxe, sm->rsnxe_len);
++			wpa_hexdump(MSG_DEBUG, "RSNXE in EAPOL-Key msg 2/4",
++				    kde.rsnxe, kde.rsnxe_len);
++			/* MLME-DEAUTHENTICATE.request */
++			wpa_sta_disconnect(wpa_auth, sm->addr,
++					   WLAN_REASON_PREV_AUTH_NOT_VALID);
++			goto out;
++		}
+ 	}
+ #ifdef CONFIG_OCV
+ 	if (wpa_auth_uses_ocv(sm)) {

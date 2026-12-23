@@ -30,10 +30,10 @@ function iface_setup(config) {
 
 	config.bridge = config.network_bridge;
 	config.snoop_iface = config.network_ifname;
-	if (!config.wds)
-		config.wds_bridge = null;
-	else
+	if (config.wds || config.wds_sta || ((config.multi_ap ?? 0) & 1))
 		config.wds_sta = true;
+	else
+		config.wds_bridge = null;
 
 	if (!config.idx)
 		append('interface', config.ifname);

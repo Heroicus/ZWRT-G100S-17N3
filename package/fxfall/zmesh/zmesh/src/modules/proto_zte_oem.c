@@ -18,6 +18,10 @@
 
 static const uint8_t ZTE_OUI[3] = { 0x00, 0x19, 0xC6 };
 static uint16_t g_zte_mid = 200U;
+static uint8_t g_zte_local_al_mac[6];
+
+#define ZTE_TLV_TX_LINK_METRIC 0x09U
+#define ZTE_TLV_RX_LINK_METRIC 0x0AU
 
 /*
  * ACD vendor message: TLV 0x0B value = OUI(3) | 0x01 | band | msgtype |
@@ -347,6 +351,8 @@ static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
 	int rc;
 
 	(void)flags;
+	if (host && !zmesh_mac_is_zero(host->local_al_mac))
+		memcpy(g_zte_local_al_mac, host->local_al_mac, 6U);
 	/* fronthaul is NULL while zmesh.global.zte_acd is 0: no ACD at all */
 	if (!host || !host->is_controller || !host->fronthaul || !host->send_cmdu_frag ||
 	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf || !src_mac)
@@ -433,6 +439,130 @@ static bool is_zml2_payload(const struct zmesh_tlv_span *vt)
 	return vt && vt->len >= 7U && memcmp(vt->val + 3, "ZML2", 4U) == 0;
 }
 
+static bool zte_is_valid_unicast_mac(const uint8_t mac[6])
+{
+	return mac && !zmesh_mac_is_zero(mac) && (mac[0] & 0x01U) == 0U;
+}
+
+static bool zte_is_relayed(const struct zmesh_rx_frame *rx)
+{
+	return rx && rx->payload && rx->payload_len >= ZMESH_1905_HDR_LEN &&
+	       (rx->payload[7] & ZMESH_1905_FLAG_RELAY) != 0U;
+}
+
+static bool zte_find_explicit_al_mac(const struct zmesh_tlv_index *tlvs, uint8_t al_out[6])
+{
+	const struct zmesh_tlv_span *sp;
+
+	if (!tlvs)
+		return false;
+	sp = zmesh_tlv_find(tlvs, ZMESH_TLV_AL_MAC);
+	if (sp && sp->len >= 6U && zte_is_valid_unicast_mac(sp->val)) {
+		if (al_out)
+			memcpy(al_out, sp->val, 6U);
+		return true;
+	}
+	sp = zmesh_tlv_find(tlvs, ZMESH_TLV_DEVICE_INFO);
+	if (sp && sp->len >= 6U && zte_is_valid_unicast_mac(sp->val)) {
+		if (al_out)
+			memcpy(al_out, sp->val, 6U);
+		return true;
+	}
+	sp = zmesh_tlv_find(tlvs, ZTE_TLV_TX_LINK_METRIC);
+	if (sp && sp->len >= 12U && zte_is_valid_unicast_mac(sp->val)) {
+		if (al_out)
+			memcpy(al_out, sp->val, 6U);
+		return true;
+	}
+	sp = zmesh_tlv_find(tlvs, ZTE_TLV_RX_LINK_METRIC);
+	if (sp && sp->len >= 12U && zte_is_valid_unicast_mac(sp->val)) {
+		if (al_out)
+			memcpy(al_out, sp->val, 6U);
+		return true;
+	}
+	return false;
+}
+
+static void zte_detect_backhaul_from_tlvs(const struct zmesh_tlv_index *tlvs,
+					  const uint8_t local_al[6],
+					  struct zmesh_node_ir *node)
+{
+	uint16_t ti;
+	bool saw_local_wifi = false, saw_local_eth = false;
+	bool saw_any_wifi = false, saw_any_eth = false;
+	bool has_local = !zmesh_mac_is_zero(local_al);
+
+	if (!tlvs || !node)
+		return;
+
+	for (ti = 0U; ti < tlvs->count; ++ti) {
+		const struct zmesh_tlv_span *t = &tlvs->items[ti];
+
+		if (t->type == ZMESH_TLV_DEVICE_INFO && t->len >= 7U) {
+			size_t pos = 7U;
+			uint8_t nif = t->val[6];
+			uint8_t k;
+
+			for (k = 0U; k < nif && pos + 9U <= t->len; ++k) {
+				uint16_t mtype = zte_rd_be16(t->val + pos + 6U);
+				uint8_t mlen = t->val[pos + 8U];
+
+				pos += 9U;
+				if (pos + mlen > t->len)
+					break;
+				if (mtype >= 0x0100U && mtype <= 0x010FU && mlen >= 10U) {
+					uint8_t wifi_role = (uint8_t)((t->val[pos + 6U] >> 4) & 0x0FU);
+					if (wifi_role == 0x04U && !zmesh_mac_is_zero(t->val + pos)) {
+						node->backhaul = ZMESH_LINK_WIFI_4ADDR;
+						return;
+					}
+				}
+				pos += mlen;
+			}
+		} else if ((t->type == ZTE_TLV_TX_LINK_METRIC || t->type == ZTE_TLV_RX_LINK_METRIC) &&
+			   t->len >= 12U) {
+			size_t stride = (t->type == ZTE_TLV_TX_LINK_METRIC) ? 29U : 23U;
+			bool to_local = has_local && memcmp(t->val + 6U, local_al, 6U) == 0;
+			size_t pos = 12U;
+
+			while (pos + stride <= t->len) {
+				uint16_t itype = zte_rd_be16(t->val + pos + 12U);
+				bool is_wifi = (itype >= 0x0100U && itype <= 0x010FU);
+				bool is_eth  = (itype <= 0x0001U);
+
+				if (is_wifi) {
+					saw_any_wifi = true;
+					if (to_local)
+						saw_local_wifi = true;
+				} else if (is_eth) {
+					saw_any_eth = true;
+					if (to_local)
+						saw_local_eth = true;
+				}
+				if (t->type == ZTE_TLV_TX_LINK_METRIC &&
+				    (to_local || !has_local) && node->link_tx_mbps == 0U) {
+					uint16_t phy = zte_rd_be16(t->val + pos + 27U);
+					uint16_t cap = zte_rd_be16(t->val + pos + 23U);
+					if (phy > 0U && phy != 0xFFFFU)
+						node->link_tx_mbps = phy;
+					else if (cap > 0U && cap != 0xFFFFU)
+						node->link_tx_mbps = cap;
+				}
+				pos += stride;
+			}
+		}
+	}
+
+	if (saw_local_wifi && !saw_local_eth)
+		node->backhaul = ZMESH_LINK_WIFI_4ADDR;
+	else if (saw_local_eth && !saw_local_wifi)
+		node->backhaul = ZMESH_LINK_WIRED;
+	else if (!saw_local_eth && saw_any_wifi && !saw_any_eth)
+		node->backhaul = ZMESH_LINK_WIFI_4ADDR;
+	else if (!saw_local_wifi && saw_any_eth && !saw_any_wifi)
+		node->backhaul = ZMESH_LINK_WIRED;
+}
+
 static int zte_oem_match(const struct zmesh_rx_frame *rx)
 {
 	const struct zmesh_tlv_span *vt;
@@ -441,12 +571,16 @@ static int zte_oem_match(const struct zmesh_rx_frame *rx)
 		return 0;
 	if (rx->tlvs) {
 		vt = zmesh_tlv_find_vendor(rx->tlvs, ZTE_OUI);
-		if (vt && !is_zml2_payload(vt))
-			return 90;
-	}
-	if (rx->has_oui && memcmp(rx->oui, ZTE_OUI, 3U) == 0) {
-		if (rx->payload_len >= 7U && rx->payload &&
-		    memcmp(rx->payload + 3, "ZML2", 4U) == 0)
+		if (!vt || is_zml2_payload(vt) || vt->len < 4U)
+			return 0;
+		/* ZTE OEM vendor TLV carries version 0x01 (ACD) or 0x02+ in val[3] */
+		if (vt->val[3] == 0x00U || vt->val[3] > 0x0FU)
+			return 0;
+		if (zte_is_relayed(rx) && !zte_find_explicit_al_mac(rx->tlvs, NULL))
+			return 0;
+		return 90;
+	} else if (rx->has_oui && memcmp(rx->oui, ZTE_OUI, 3U) == 0) {
+		if (zte_is_relayed(rx))
 			return 0;
 		return 90;
 	}
@@ -456,38 +590,50 @@ static int zte_oem_match(const struct zmesh_rx_frame *rx)
 static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
 				  struct zmesh_ir_event *ev)
 {
-	const struct zmesh_tlv_span *al, *vt;
+	const struct zmesh_tlv_span *vt;
+	uint8_t explicit_al[6];
+	bool has_explicit_al = false;
 	uint8_t ver = 0U, cls = 0U;
 
 	if (!rx || !ev)
 		return ZMESH_ERR_INVAL;
 	memset(ev, 0, sizeof(*ev));
+	ev->node.backhaul = ZMESH_LINK_UNKNOWN;
 	memcpy(ev->src_mac, rx->src_mac, 6U);
-	memcpy(ev->node.al_mac, rx->src_mac, 6U);
 
 	if (rx->tlvs) {
-		al = zmesh_tlv_find(rx->tlvs, ZMESH_TLV_AL_MAC);
-		if (al && al->len >= 6U)
-			memcpy(ev->node.al_mac, al->val, 6U);
+		has_explicit_al = zte_find_explicit_al_mac(rx->tlvs, explicit_al);
+		if (has_explicit_al)
+			memcpy(ev->node.al_mac, explicit_al, 6U);
+	}
+	if (!has_explicit_al) {
+		if (zte_is_relayed(rx) || !zte_is_valid_unicast_mac(rx->src_mac))
+			return ZMESH_ERR_UNSUPPORTED;
+		memcpy(ev->node.al_mac, rx->src_mac, 6U);
+	}
+
+	if (rx->tlvs) {
 		vt = zmesh_tlv_find_vendor(rx->tlvs, ZTE_OUI);
-		if (vt && vt->len >= 6U) {
+		if (vt && vt->len >= 4U) {
 			ver = vt->val[3];
-			cls = vt->val[5];
+			if (vt->len >= 6U)
+				cls = vt->val[5];
 		}
 		zmesh_1905_extract_topo_tlvs(rx->tlvs, &ev->node);
+		zte_detect_backhaul_from_tlvs(rx->tlvs, g_zte_local_al_mac, &ev->node);
 	}
 
 	ev->kind = (rx->msg_type == ZMESH_CMDU_VENDOR_SPECIFIC) ?
 		   ZMESH_IR_EV_OEM_TELEMETRY : ZMESH_IR_EV_NODE_SEEN;
 	(void)snprintf(ev->source_proto, sizeof(ev->source_proto), "zte_oem");
-	(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZTE");
+	if (!ev->node.vendor[0])
+		(void)snprintf(ev->node.vendor, sizeof(ev->node.vendor), "ZTE");
 	if (!ev->node.model[0])
 		(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZTE-OEM-v%u", (unsigned)ver);
 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zte_oem");
 	ev->node.role = ZMESH_ROLE_AGENT;
 	ev->node.light_state = -1;
 	ev->node.caps_mask |= ZMESH_CAP_STEER;
-	ev->node.backhaul = ZMESH_LINK_WIRED;
 	ev->node.online = true;
 	ev->node.last_seen_ms = zmesh_mono_ms();
 	(void)snprintf(ev->summary, sizeof(ev->summary),

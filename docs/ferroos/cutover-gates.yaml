@@ -114,7 +114,7 @@ gates:
     domains: ["F9"]
     criteria:
       - "Managed/Structured/External three-class authority enforced with zero duplicate managed writers"
-      - "Staging->Precheck->WAL->Applied->Confirmed|RolledBack survives disconnect, crash, partial apply, and power loss"
+      - "Native OpenWrt /etc/config/* atomic writes + ferro-net-tx timed confirm/auto-rollback survives disconnect, partial apply, and recovery"
       - "Lossless UCI importer (real pon/sqm-npu/zwrt-olt/zte_fttr/zte-miniolt names) with 0 undeclared field drops"
 
   - id: G10
@@ -124,7 +124,7 @@ gates:
     criteria:
       - "zte-ota boot confirmation decoupled from luci.zte-ota and zte.pon (probes ferro-apid /api/v2/healthz)"
       - "Strict separation of -sysupgrade.bin daily flash and -transit.itb RAM recovery; Heyang 256M write blocked"
-      - "Protected HEAD + SecretRef + Vault cross-/overlay migration validated; single-UBI physical boundary honestly disclosed"
+      - "Native OpenWrt /etc/config/* + .tar.gz sysupgrade backup cross-/overlay migration validated; single-UBI physical boundary honestly disclosed"
 
   - id: G11
     title: "完整系统运维、存储、软件包与终端工具"

@@ -1764,8 +1764,8 @@ fail_threshold = 3
     }
 
     #[test]
-    fn parses_shipped_build_rootfs_and_txcfg_contract_config_toml() {
-        // Exact shipped schema from tools/zwrt-os-2.0/build-rootfs.sh & zwrt-txcfg
+    fn parses_shipped_build_rootfs_contract_config_toml() {
+        // Exact shipped schema from tools/zwrt-os-2.0/build-rootfs.sh
         let shipped = r#"
 [lan]
 bridge = "br-lan"

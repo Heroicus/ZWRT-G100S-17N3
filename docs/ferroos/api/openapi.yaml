@@ -45,14 +45,12 @@ x-api-classes:
       - "/api/v2/wan/lines"
       - "/api/v2/ota/status"
   config_transaction:
-    side_effects: "governed_by_zwrt_txcfg_authority_class"
+    side_effects: "governed_by_native_uci_and_ferro_net_tx"
     entry_points:
-      - "/api/v2/tx/diff"
-      - "/api/v2/tx/preview"
-      - "/api/v2/tx/commit"
+      - "/api/v2/tx/status"
       - "/api/v2/tx/confirm"
       - "/api/v2/tx/rollback"
-      - "/api/v2/tx/recover"
+      - "/api/v2/tx/ledger"
   action_task:
     side_effects: "governed_by_task_lifecycle_or_safety_state_machine"
     entry_points:
@@ -142,10 +140,7 @@ components:
             - RATE_LIMITED
             - TX_CONFLICT
             - TX_MISMATCH
-            - EXTERNAL_DRIFT_DETECTED
             - AUTHORITY_VIOLATION
-            - STALE_GENERATION
-            - WAL_INTEGRITY_MISMATCH
             - HARDWARE_SLOTS_EXHAUSTED
             - METADATA_MASK_CONFLICT
             - BOARD_CAPABILITY_UNSUPPORTED
@@ -338,75 +333,6 @@ components:
         boot_confirmed: {type: boolean}
         receipt: {$ref: "#/components/schemas/Receipt5D"}
 
-    TxChangeItem:
-      type: object
-      required: [domain, object_type, object_id, operation, values]
-      properties:
-        domain: {type: string}
-        object_type: {type: string}
-        object_id: {type: string}
-        operation: {type: string, enum: ["create", "update", "delete", "reorder"]}
-        values:
-          type: object
-          additionalProperties: true
-
-    TxDiffRequest:
-      type: object
-      required: [base_generation, capability_revision, request_id, changes]
-      properties:
-        base_generation: {type: integer, minimum: 0}
-        capability_revision: {type: string}
-        request_id: {type: string}
-        changes:
-          type: array
-          minItems: 1
-          items:
-            $ref: "#/components/schemas/TxChangeItem"
-
-    TxDiffResponse:
-      type: object
-      required:
-        - normalized_changes
-        - projection_diff
-        - impact
-        - required_capabilities
-        - warnings
-        - conflicts
-        - rollback_class
-        - estimated_disruption
-        - confirmation_required
-        - expected_management_path
-        - plan_revision
-      properties:
-        normalized_changes:
-          type: array
-          items: {type: object, additionalProperties: true}
-        projection_diff:
-          type: array
-          items: {type: object, additionalProperties: true}
-        impact:
-          type: object
-          properties:
-            affected_domains: {type: array, items: {type: string}}
-            affected_executors: {type: array, items: {type: string}}
-            shared_fault_domain_warnings: {type: array, items: {type: string}}
-        required_capabilities:
-          type: array
-          items: {type: string}
-        warnings:
-          type: array
-          items: {type: string}
-        conflicts:
-          type: array
-          items: {type: object, additionalProperties: true}
-        rollback_class:
-          type: string
-          enum: ["txguard_auto_rollback", "snapshot_compensate", "multi_file_compensate", "optical_safety_state_machine", "device_validated_compensate"]
-        estimated_disruption: {type: string}
-        confirmation_required: {type: boolean}
-        expected_management_path: {type: string}
-        plan_revision: {type: string}
-
     TaskRecord:
       type: object
       required: [task_id, domain, state, cancelable, retryable, created_mono_ms]
@@ -423,15 +349,75 @@ components:
         result: {type: object, additionalProperties: true}
         error: {$ref: "#/components/schemas/ApiError"}
 
-    ImportReport:
+    SystemBackupStatusResponse:
       type: object
-      required: [mapped_fields, passthrough_preserved_fields, unknown_unmanaged_fields, undeclared_dropped_count, warnings]
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required:
+        - board_id
+        - compatible
+        - config_source
+        - backup_format
+        - secrets_redacted
+        - package_count
+        - packages
+        - failed_packages
+        - uci_sha256
+        - uci_snapshot
+        - archive_endpoint
+        - restore_endpoint
+        - receipt
       properties:
-        mapped_fields: {type: array, items: {type: string}}
-        passthrough_preserved_fields: {type: array, items: {type: string}}
-        unknown_unmanaged_fields: {type: array, items: {type: string}}
-        undeclared_dropped_count: {type: integer, const: 0}
-        warnings: {type: array, items: {type: string}}
+        board_id: {type: string}
+        compatible: {type: string}
+        config_source: {type: string, const: "native_uci"}
+        backup_format: {type: string, const: "openwrt_tar_gz"}
+        secrets_redacted: {type: boolean, const: true}
+        package_count: {type: integer, minimum: 0}
+        packages:
+          type: array
+          items:
+            type: object
+            required: [name, size_bytes]
+            properties:
+              name: {type: string}
+              size_bytes: {type: integer, minimum: 0}
+        failed_packages:
+          type: array
+          items: {type: string}
+        uci_sha256: {type: string}
+        uci_snapshot: {type: string}
+        archive_endpoint: {type: string, const: "/api/system/backup/archive"}
+        restore_endpoint: {type: string, const: "/api/system/backup/restore"}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
+
+    TxLedgerResponse:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/BoardIdentity"
+      required:
+        - board_id
+        - compatible
+        - config_source
+        - package_count
+        - live_config_sha256
+        - current_phase
+        - entries
+        - receipt
+      properties:
+        board_id: {type: string}
+        compatible: {type: string}
+        config_source: {type: string, const: "native_uci"}
+        package_count: {type: integer, minimum: 0}
+        live_config_sha256: {type: string}
+        current_phase: {type: string}
+        pending_tx:
+          type: [object, "null"]
+          additionalProperties: true
+        entries:
+          type: array
+          items: {type: object, additionalProperties: true}
+        receipt: {$ref: "#/components/schemas/Receipt5D"}
 
     RateLimitSpec:
       type: object
@@ -596,28 +582,29 @@ components:
 
     TxStatusResponse:
       type: object
-      required: [status, phase, tx_id, head_generation, generation, deadline_sec]
+      required: [status, phase, tx_kind, tx_id, head_generation, deadline_remaining_s]
       properties:
         status: {type: string}
         phase: {type: string}
         state: {type: string}
         detail: {type: string}
-        tx_kind: {type: string, enum: ["txcfg", "net_tx"]}
+        tx_kind: {type: string, enum: ["net_tx"]}
         tx_id: {type: string}
         net_tx_id: {type: string}
+        pending: {type: boolean}
+        confirmation_required: {type: boolean}
         head_generation: {type: integer, minimum: 0}
         generation: {type: integer, minimum: 0}
         deadline_sec: {type: integer, minimum: 0}
         deadline_remaining_s: {type: integer, minimum: 0}
         drift_detected: {type: boolean}
         head_valid: {type: boolean}
-        txguard_state: {type: [string, "null"]}
 
     TxControlRequest:
       type: object
       properties:
         tx_id: {type: string}
-        tx_kind: {type: string, enum: ["txcfg", "net_tx"]}
+        tx_kind: {type: string, enum: ["net_tx"]}
         reason: {type: string}
 
     TxControlResponse:
@@ -625,7 +612,7 @@ components:
       required: [tx_id, status, phase]
       properties:
         ok: {type: boolean}
-        tx_kind: {type: string, enum: ["txcfg", "net_tx"]}
+        tx_kind: {type: string, enum: ["net_tx"]}
         tx_id: {type: string}
         status: {type: string}
         phase: {type: string}
@@ -1058,7 +1045,7 @@ paths:
       security: []
       responses:
         "200":
-          description: "Control plane healthy with dual board_id/compatible, boot_id, and zwrt-txcfg HEAD readiness"
+          description: "Control plane healthy with dual board_id/compatible, boot_id, and native UCI / ferro-net-tx readiness"
           content:
             application/json:
               schema: {$ref: "#/components/schemas/HealthResponse"}
@@ -1244,73 +1231,20 @@ paths:
       responses:
         "200": {description: "Dry-run candidate plan"}
 
-  # --- Transactions & Artifacts ---
+  # --- Native ferro-net-tx Transactions & Recovery ---
   /api/v2/tx/status:
     get:
-      summary: "Current HEAD generation, Pending WAL / net_tx status, txguard countdown, tx_kind, and lock flags"
+      summary: "Current native ferro-net-tx status, pending rollback countdown, tx_kind (net_tx), and lock flags"
       responses:
         "200":
-          description: "Transaction state (txcfg or net_tx)"
+          description: "Transaction state (net_tx)"
           content:
             application/json:
               schema: {$ref: "#/components/schemas/TxStatusResponse"}
         default: {$ref: "#/components/responses/ErrorResponse"}
-  /api/v2/tx/diff:
-    post:
-      summary: "Validate and preview structured changes across Managed/Structured domains"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/TxDiffRequest"}
-      responses:
-        "200":
-          description: "Normalized diff and impact preview"
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/TxDiffResponse"}
-        "409":
-          description: "Conflict, external drift, metadata mask overlap, 33rd HW slot exhaustion, or replay read-only"
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/ApiError"}
-  /api/v2/tx/preview:
-    post:
-      summary: "Preview transactional changes and impact without committing (alias of /api/v2/tx/diff backed by zwrt-txcfg)"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: "#/components/schemas/TxDiffRequest"}
-      responses:
-        "200":
-          description: "Normalized diff and impact preview"
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/TxDiffResponse"}
-        "409":
-          $ref: "#/components/responses/ErrorResponse"
-        default:
-          $ref: "#/components/responses/ErrorResponse"
-  /api/v2/tx/commit:
-    post:
-      summary: "Persist candidate WAL, arm independent txguard (if Managed), and apply projection"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      responses:
-        "200": {description: "Applied (Observing or ReadbackVerified) with flat Receipt5D"}
-        "409": {$ref: "#/components/responses/ErrorResponse"}
-        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/tx/confirm:
     post:
-      summary: "Explicitly confirm Observing Managed or net_tx transaction (bound by tx_id and tx_kind)"
+      summary: "Explicitly confirm active ferro-net-tx transaction (bound by tx_id and tx_kind=net_tx)"
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
@@ -1321,7 +1255,7 @@ paths:
             schema: {$ref: "#/components/schemas/TxControlRequest"}
       responses:
         "200":
-          description: "HEAD or net_tx committed"
+          description: "net_tx confirmed"
           content:
             application/json:
               schema: {$ref: "#/components/schemas/TxControlResponse"}
@@ -1330,7 +1264,7 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/tx/rollback:
     post:
-      summary: "Abort Pending txcfg or net_tx transaction (bound by tx_id and tx_kind)"
+      summary: "Abort pending ferro-net-tx transaction and restore prior /etc/config/network snapshot (bound by tx_id and tx_kind=net_tx)"
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
@@ -1348,68 +1282,16 @@ paths:
         "404": {$ref: "#/components/responses/ErrorResponse"}
         "409": {$ref: "#/components/responses/ErrorResponse"}
         default: {$ref: "#/components/responses/ErrorResponse"}
-  /api/v2/tx/recover:
-    post:
-      summary: "Recover incomplete WAL transaction after power-loss or daemon crash via zwrt-txcfg"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      responses:
-        "200": {description: "WAL recovery completed with flat Receipt5D"}
-        "409": {$ref: "#/components/responses/ErrorResponse"}
-        default: {$ref: "#/components/responses/ErrorResponse"}
-  /api/v2/tx/drift:
-    get:
-      summary: "Inspect three-way drift (Last Confirmed / Current Observed / New Candidate)"
-      responses:
-        "200": {description: "Three-way drift report"}
-  /api/v2/tx/drift-resolve:
-    post:
-      summary: "Explicitly choose Import Drift -> Gen N+1 or Reconcile -> Gen N"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      responses:
-        "200": {description: "Drift resolved"}
   /api/v2/tx/ledger:
     get:
-      summary: "Immutable confirmed generation history"
-      responses:
-        "200": {description: "Ledger list"}
-  /api/v2/tx/import-report:
-    get:
-      summary: "Lossless v3.3.0 UCI import report showing mapped, passthrough, and unknown fields"
+      summary: "Native /etc/config/* UCI digest and active ferro-net-tx status summary"
       responses:
         "200":
-          description: "Import report"
+          description: "Native UCI digest and ferro-net-tx status"
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ImportReport"}
-  /api/v2/artifacts/ferrofile:
-    get:
-      summary: "Export private Ferrofile.toml with versioned SecretRef (zero plaintext secrets)"
-      responses:
-        "200": {description: "Ferrofile artifact"}
-  /api/v2/artifacts/ferroprofile:
-    get:
-      summary: "Export redacted shareable FerroProfile.toml intent template"
-      responses:
-        "200": {description: "FerroProfile artifact"}
-  /api/v2/artifacts/recovery:
-    post:
-      summary: "Export/import board-bound FerroRecovery archive with protected Vault material"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-        - $ref: "#/components/parameters/ViewMode"
-      responses:
-        "200": {description: "Recovery bundle operation result"}
-  /api/v2/artifacts/migrate-plan:
-    post:
-      summary: "Generate <=15s cross-board capability recompile plan (never copies caldata/factory identity)"
-      parameters:
-        - $ref: "#/components/parameters/CsrfToken"
-      responses:
-        "200": {description: "Cross-board migration plan"}
+              schema: {$ref: "#/components/schemas/TxLedgerResponse"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
 
   # --- Domain Read & Action Endpoints ---
   /api/v2/wan/pon:
@@ -2317,17 +2199,47 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/backup:
     get:
-      summary: "Export redacted configuration archive or inspect backup readiness"
+      summary: "Read-only OpenWrt native /etc/config/* UCI summary, SHA-256 digest, redacted snapshot, and .tar.gz archive/restore endpoints"
       responses:
-        "200": {description: "OK"}
+        "200":
+          description: "Native OpenWrt UCI backup summary with redacted snapshot"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SystemBackupStatusResponse"}
         default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/system/backup/archive:
+    get:
+      summary: "Download native OpenWrt sysupgrade .tar.gz configuration backup archive"
+      responses:
+        "200":
+          description: "OpenWrt native .tar.gz configuration backup archive"
+          content:
+            application/gzip:
+              schema:
+                type: string
+                format: binary
+        default: {$ref: "#/components/responses/ErrorResponse"}
+  /api/v2/system/backup/restore:
     post:
-      summary: "Import/restore validated configuration archive with lossless check"
+      summary: "Upload and restore a validated OpenWrt native .tar.gz configuration backup archive"
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
       responses:
-        "200": {description: "Backup import/restore completed with flat Receipt5D"}
+        "200": {description: "OpenWrt .tar.gz backup restore completed with flat Receipt5D"}
+        "400": {$ref: "#/components/responses/ErrorResponse"}
+        "409": {$ref: "#/components/responses/ErrorResponse"}
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/ota/status:
     get:

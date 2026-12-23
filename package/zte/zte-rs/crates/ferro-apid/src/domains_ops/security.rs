@@ -10,7 +10,6 @@ use std::sync::Arc;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::realtime_sec;
 use zwrt_fw::PolicyMetadataContract;
-use zwrt_txcfg::write_file_atomic;
 
 use crate::auth::AuthEngine;
 use crate::crypto::{bytes_to_hex, sha256};
@@ -19,6 +18,7 @@ use crate::domains_net::{
     save_tsv_map, save_tsv_rows, write_board_header, UciSection,
 };
 use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
+use crate::infra::sys::write_file_atomic;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 use crate::sse::SseBus;

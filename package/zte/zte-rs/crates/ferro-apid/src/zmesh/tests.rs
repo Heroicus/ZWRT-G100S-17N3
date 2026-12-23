@@ -1660,3 +1660,56 @@ fn zmesh_agent_role_wsc_managed_light_state_int_and_suffix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_mesh_remote_clients_infers_band_handles_wired_and_prefers_managed() {
+    let raw = r#"{"nodes":[
+        {"node_id":"unmanaged","al_mac":"c0:51:5c:00:00:01","online":true,"managed":false,
+         "clients":[
+           {"mac":"aa:bb:cc:dd:ee:10","conn_type":"wifi","band":"5G","signal":-40}
+         ]},
+        {"node_id":"fttr-room","al_mac":"78:52:37:00:00:01","online":true,"managed":true,
+         "radios":[
+           {"ruid":"4d:41:50:32:34:47","bssid":"78:52:37:00:00:11","band":"5G","channel":0,"ssid":"Home2G"},
+           {"ruid":"4d:41:50:35:47:4c","bssid":"78:52:37:00:00:12","band":"5G","channel":36,"ssid":"Home5G"}
+         ],
+         "clients":[
+           {"mac":"aa:bb:cc:dd:ee:10","bssid":"78:52:37:00:00:11","conn_type":"wifi","band":"","signal":-65},
+           {"mac":"aa:bb:cc:dd:ee:11","bssid":"e2:0d:5c:00:00:99","conn_type":"wifi","band":"","signal":0},
+           {"mac":"aa:bb:cc:dd:ee:12","conn_type":"wired","port_label":"LAN3","tx_mbps":1000}
+         ]}
+    ]}"#;
+    let map = super::topology::parse_mesh_remote_clients_json(raw);
+
+    let c10 = map.get("aa:bb:cc:dd:ee:10").expect("managed wins over unmanaged");
+    assert!(c10.managed_node);
+    assert!(c10.is_wireless);
+    assert_eq!(c10.band, "2.4G");
+    assert_eq!(c10.node_al_mac, "78:52:37:00:00:01");
+    assert_eq!(c10.bssid, "78:52:37:00:00:11");
+
+    let c11 = map.get("aa:bb:cc:dd:ee:11").expect("unknown bssid stays empty band");
+    assert!(c11.managed_node);
+    assert!(c11.is_wireless);
+    assert_eq!(c11.band, "");
+
+    let c12 = map.get("aa:bb:cc:dd:ee:12").expect("wired behind mesh node included");
+    assert!(c12.managed_node);
+    assert!(!c12.is_wireless);
+    assert_eq!(c12.port_label, "LAN3");
+    assert_eq!(c12.node_al_mac, "78:52:37:00:00:01");
+
+    // BUG 10: partition_nodes_list passes through parent_mac and backhaul_port
+    let topo_raw = r#"{"nodes":[
+        {"node_id":"sub-1","al_mac":"78:52:37:00:00:01","online":true,"enrolled":true,"managed":true,
+         "backhaul_type":"wifi_4addr","parent_mac":"d8:b2:aa:00:00:01","backhaul_port":"lan1","hops":2}
+    ]}"#;
+    let part = super::topology::normalize_and_partition_nodes(
+        topo_raw,
+        &std::collections::BTreeMap::new(),
+        None,
+    );
+    assert_eq!(part.managed_json.len(), 1);
+    assert!(part.managed_json[0].contains(r#""parent_mac":"d8:b2:aa:00:00:01""#));
+    assert!(part.managed_json[0].contains(r#""backhaul_port":"lan1""#));
+}
