@@ -85,7 +85,7 @@ class TestGenOtaManifest(unittest.TestCase):
         include_sums: bool = True,
         g100s_alias: bool = True,
         payload_suffix: bytes = b"v2.0.0",
-        release_ver: str = "4.6.4",
+        release_ver: str = "4.6.5",
     ) -> tuple[Path, dict[str, dict]]:
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
@@ -211,7 +211,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "FerroOS-G100-17N6-4.6.4.bin"
+        path = release / "FerroOS-G100-17N6-4.6.5.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
                         {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
@@ -488,7 +488,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "FerroOS-G100-17N3-4.6.4.bin" in line:
+            if "FerroOS-G100-17N3-4.6.5.bin" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -506,7 +506,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-4.6.4.bin" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-4.6.5.bin" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -595,9 +595,9 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
         expected = {
-            "zte,g100s-17n3": ("FerroOS-G100-17N3-4.6.4.bin", "2.0"),
-            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-4.6.4-256M-ota-bridge.bin", "1.0"),
-            "zte,g100p-17n6": ("FerroOS-G100-17N6-4.6.4.bin", "2.0"),
+            "zte,g100s-17n3": ("FerroOS-G100-17N3-4.6.5.bin", "2.0"),
+            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-4.6.5-256M-ota-bridge.bin", "1.0"),
+            "zte,g100p-17n6": ("FerroOS-G100-17N6-4.6.5.bin", "2.0"),
         }
         self.assertEqual(boards.keys(), expected.keys())
         for board, (name, compat) in expected.items():

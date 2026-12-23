@@ -239,19 +239,46 @@ clear_routes() {
 	ip -6 route flush table "$CFG_TABLE" 2>/dev/null || true
 }
 
-# Replace or prune stale literal IPv6 local_addrs in any active swanctl profile
-# so dynamic PPPoE IPv6 rotation/reboot never leaves charon looping on EINVAL.
+wan_global_v6() {
+	[ -n "${CFG_WAN_DEV:-}" ] && [ "$CFG_WAN_DEV" != "lo" ] || return 0
+	ip -6 -o addr show dev "$CFG_WAN_DEV" scope global 2>/dev/null \
+		| awk '$3=="inet6" && $0 !~ /(deprecated|tentative|dadfailed)/ {split($4,a,"/"); addr=tolower(a[1]); if (addr != "" && addr !~ /^fe[89ab]/ && addr !~ /^f[cd]/) {print addr; exit}}'
+}
+
+conf_is_ipv6_only_remote() {
+	local conf="$1" line tok has_v6=0 has_v4=0
+	[ -n "$conf" ] && [ -f "$conf" ] || return 1
+	line="$(awk -F= '/^[[:space:]]*remote_addrs[[:space:]]*=/{print $2; exit}' "$conf" 2>/dev/null | tr ',' ' ')"
+	for tok in $line; do
+		tok="$(echo "$tok" | tr -d ' \t\r\n"')"
+		case "$tok" in
+			*:*) has_v6=1 ;;
+			*.*.*.*) has_v4=1 ;;
+		esac
+	done
+	[ "$has_v6" -eq 1 ] && [ "$has_v4" -eq 0 ]
+}
+
+# Keep literal IPv6 local_addrs aligned with the live WAN global unicast IPv6:
+# - On IPv6-only remotes with multi-prefix PPPoE (where br-lan also holds a public /60),
+#   pinning local_addrs to the live WAN IPv6 prevents strongSwan from picking br-lan or
+#   getting stuck retransmitting from ::[500] on boot.
+# - On dual-stack / IPv4 remotes, prune stale literal IPv6 addresses to live WAN IPv6 or %any.
 sanitize_stale_local_addrs() {
-	local conf="$1" ip_out live_v6 old_umask new rc=0
+	local conf="$1" wan_v6 ip_out live_v6 v6_only=0 old_umask new rc=0
 	[ -f "$conf" ] || return 0
 	grep -q '^[[:space:]]*local_addrs[[:space:]]*=' "$conf" 2>/dev/null || return 0
+	wan_v6="$(wan_global_v6)"
+	if conf_is_ipv6_only_remote "$conf"; then
+		v6_only=1
+	fi
 	ip_out="$(ip -6 -o addr show scope global 2>/dev/null)" || return 0
-	live_v6="$(printf '%s\n' "$ip_out" | awk '$3=="inet6" && $0 !~ /(deprecated|tentative|dadfailed)/ {split($4,a,"/"); addr=tolower(a[1]); if (addr != "" && addr !~ /^fe[89ab]/) print addr}')"
-	[ -n "$live_v6" ] || return 0
+	live_v6="$(printf '%s\n' "$ip_out" | awk '$3=="inet6" && $0 !~ /(deprecated|tentative|dadfailed)/ {split($4,a,"/"); addr=tolower(a[1]); if (addr != "" && addr !~ /^fe[89ab]/ && addr !~ /^f[cd]/) print addr}')"
+	[ -n "$live_v6" ] || [ -n "$wan_v6" ] || return 0
 	old_umask="$(umask)"
 	umask 077
 	new="${TMPDIR:-/tmp}/ipsec-gw-conf.$$"
-	printf '%s\n' "$live_v6" | awk '
+	printf '%s\n' "$live_v6" | awk -v wan_v6="$wan_v6" -v v6_only="$v6_only" '
 		BEGIN { changed = 0 }
 		NR==FNR {
 			if ($0 != "") live[tolower($0)] = 1
@@ -263,6 +290,18 @@ sanitize_stale_local_addrs() {
 			lhs = substr(line, 1, eq - 1)
 			rhs = substr(line, eq + 1)
 			sub(/[[:space:]]*#.*/, "", rhs)
+			sub(/[[:space:]]+$/, "", lhs)
+			if (v6_only == 1 && wan_v6 != "") {
+				cur = rhs
+				gsub(/[[:space:]"\047\r]/, "", cur)
+				if (tolower(cur) != tolower(wan_v6)) {
+					print lhs " = " wan_v6
+					changed = 1
+					next
+				}
+				print
+				next
+			}
 			n = split(rhs, toks, ",")
 			has_any = 0
 			removed = 0
@@ -298,9 +337,10 @@ sanitize_stale_local_addrs() {
 				}
 			}
 			if (!has_any && removed) {
-				sub(/[[:space:]]+$/, "", lhs)
 				if (kept_count > 0) {
 					print lhs " = " kept
+				} else if (wan_v6 != "") {
+					print lhs " = " wan_v6
 				} else {
 					print lhs " = %any"
 				}
@@ -315,7 +355,7 @@ sanitize_stale_local_addrs() {
 	' - "$conf" > "$new" || rc=$?
 	if [ "$rc" -eq 0 ] && [ -s "$new" ]; then
 		if cat "$new" > "$conf"; then
-			logger -t ipsec-gw "Sanitized stale local_addrs in $conf" 2>/dev/null || true
+			logger -t ipsec-gw "Updated local_addrs in $conf" 2>/dev/null || true
 		else
 			rc=1
 		fi
@@ -560,20 +600,41 @@ cmd_boot() (
 	fi
 	[ -f "$FLAG" ] || exit 0
 	load_cfg
-	local conf
+	local conf ike wan_v6 sa_out v6_only=0
 	conf="$(active_swanctl_conf || true)"
 	[ -n "$conf" ] && discover_remotes_from_conf "$conf"
+	ike="$(discover_ike_name "${conf:-}")"
+	[ -n "$ike" ] || ike="ferro_gw"
 
 	setup_xfrm_dev
 	setup_routes
 	apply_nft_rules 2>/dev/null || true
 	run_fw_hook
 
+	if conf_is_ipv6_only_remote "$conf"; then
+		v6_only=1
+		wan_v6="$(wan_global_v6)"
+		# Defer initiating IPv6-only IKE until wan6 has a global unicast address
+		# so charon does not lock onto a ::[500] retransmit cycle during boot.
+		[ -n "$wan_v6" ] || exit 0
+	fi
+
 	sanitize_all_swanctl_confs
 	if ! pidof charon >/dev/null 2>&1 && ! pidof charon-systemd >/dev/null 2>&1; then
 		/etc/init.d/swanctl start >/dev/null 2>&1 9>&- || true
 		sleep 1
 	fi
+
+	sa_out="$(swanctl --list-sas --ike "$ike" 2>/dev/null || true)"
+	if printf '%s\n' "$sa_out" | grep -q 'ESTABLISHED'; then
+		if [ "$v6_only" -eq 0 ] || printf '%s\n' "$sa_out" | grep -Fqi "@ ${wan_v6}["; then
+			exit 0
+		fi
+	fi
+
+	# Clear any half-open/stuck CONNECTING SA (e.g. from ::[500] or rotated IPv6)
+	# before reloading and initiating immediately on the live WAN source address.
+	swanctl --terminate --ike "$ike" >/dev/null 2>&1 9>&- || true
 	swanctl --load-all >/dev/null 2>&1 9>&- || true
 	swanctl --initiate --child xfrm0 --timeout 8 </dev/null >/dev/null 2>&1 9>&- &
 )

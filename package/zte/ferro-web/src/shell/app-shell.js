@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.6.4 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
+// FerroOS 4.6.5 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField } from '../lib/ui-kit.js';
 import {
@@ -501,7 +501,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.4';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.5';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -530,7 +530,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '4.6.4')
+      h('span', { class: 'sb-ver' }, '4.6.5')
     );
 
     const groups = [
@@ -608,7 +608,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.4');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 4.6.5');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
