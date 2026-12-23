@@ -42,7 +42,7 @@ index 764b9fc..1ebbef8 100644
 + */
 +function is_tun_tap_device(devname) {
 +	return fs.access(`/sys/class/net/${devname}/tun_flags`) ||
-+		!!match(devname, /^(tun|tap|zt)/);
++		(!match(devname, /^zte-/) && !!match(devname, /^(tun|tap|zt)/));
 +}
 +
 +/* Tunnel and VPN netdevs: point-to-point L3 devices (wireguard, ovpn,
@@ -53,7 +53,7 @@ index 764b9fc..1ebbef8 100644
 +	let type = trim(fs.readfile(`/sys/class/net/${devname}/type`) ?? '');
 +
 +	return (type in [ '65534', '768', '769', '776', '778', '823' ]) ||
-+		!!match(devname, /^(tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm|ipsec|vti|ovpn|vxlan|geneve|zt)/);
++		(!match(devname, /^zte-/) && !!match(devname, /^(tun|tap|wg|sit|ip6tnl|ip6gre|gre|xfrm|ipsec|vti|ovpn|vxlan|geneve|zt)/));
 +}
 +
  function nft_json_command(...args) {
