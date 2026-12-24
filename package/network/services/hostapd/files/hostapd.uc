@@ -1,6 +1,6 @@
 let libubus = require("ubus");
 import { open, readfile, access } from "fs";
-import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_up } from "common";
+import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_txpower, txpower_min, wdev_set_up } from "common";
 
 let ubus = libubus.connect(null, 60);
 
@@ -69,6 +69,19 @@ function iface_remove(cfg)
 	for (let bss in cfg.bss)
 		if (!bss.mld_ap)
 			wdev_remove(bss.ifname);
+}
+
+function bss_set_txpower(name)
+{
+	let txpower;
+
+	/* only an MLD is in the config of more than one radio */
+	for (let phy, config in hostapd.data.config)
+		for (let bss in config?.bss)
+			if (bss.ifname == name)
+				txpower = txpower_min(txpower, config.txpower);
+
+	wdev_set_txpower(name, txpower);
 }
 
 function iface_gen_config(config, start_disabled)
@@ -202,6 +215,7 @@ function __iface_pending_next(pending, state, ret, data)
 			let err = phydev.wdev_add(bss.ifname, {
 				mode: "ap",
 				radio: phydev.radio,
+				txpower: config.txpower,
 			});
 			if (err) {
 				hostapd.printf(`Failed to create ${bss.ifname} on phy ${phy}: ${err}`);
@@ -868,6 +882,8 @@ function iface_apply_config(name, config)
 		let ret = iface_reload_config(name, phydev, config, old_config);
 		if (ret) {
 			iface_update_supplicant_macaddr(phydev, config);
+			for (let bss in config.bss)
+				bss_set_txpower(bss.ifname);
 			hostapd.printf(`Reloaded settings for phy ${name}`);
 			return 0;
 		}
@@ -942,6 +958,12 @@ function iface_load_config(phy, radio, filename)
 
 		if (val[0] == "channel") {
 			config.radio.channel = val[1];
+			continue;
+		}
+
+		/* not part of the radio data: a change does not need a restart */
+		if (val[0] == "#txpower") {
+			config.txpower = int(val[1]);
 			continue;
 		}
 
@@ -1419,6 +1441,9 @@ return {
 		// An MLD already has the combined mask from bss_check_mld().
 		if (!hostapd.data.mld[name] && phy.radio_idx != null && phy.radio_idx >= 0)
 			wdev_set_radio_mask(name, 1 << phy.radio_idx);
+
+		/* every BSS passes here before it beacons, also OWE transition */
+		bss_set_txpower(name);
 	},
 	bss_add: function(phy, name, obj) {
 		bss_event("add", name);

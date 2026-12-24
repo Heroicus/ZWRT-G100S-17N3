@@ -154,6 +154,7 @@ struct zmesh_node_renew {
 	uint8_t  bands;     /* ZMESH_RENEW_BANDS it got an M2 for since the profile was loaded */
 	bool     assumed_all; /* non-ZTE single-band M1 before topology reveals 2nd band */
 	bool     all_bss;   /* stock ZTE: with zte_acd its M2s carry Guest and IoT too */
+	bool     bh;        /* its M2s carry the wireless backhaul settings */
 	bool     online;    /* as of the last tick */
 	uint8_t  tries;     /* unicast Renews since the profile was loaded */
 	uint64_t next_ms;
@@ -241,6 +242,8 @@ struct zmeshd_state {
 	bool                       node_wsc_m2_sent[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	uint32_t                   profile_crc; /* names and keys node_renew[] is about */
 	uint32_t                   profile_crc_all; /* the same with what zte_acd adds */
+	uint32_t                   profile_crc_bh; /* wireless backhaul settings */
+	struct zmesh_wsc_backhaul  bh;	/* for the slaves, present: not wired only */
 	uint64_t                   ft_transitions;
 	uint64_t                   last_hapd_poll_ms;
 	uint64_t                   nr_sync_pushes;
@@ -909,6 +912,26 @@ static bool load_json_config_ex(struct zmeshd_state *st, const char *conf_path,
 	if (json_get_bool(buf, "wps_gate_1905", &bv))
 		st->wps_gate = bv;
 	parse_trusted_ports_json(buf, st->trusted_ports, &st->trusted_port_count);
+
+	memset(&st->bh, 0, sizeof(st->bh));
+	if (json_get_str(buf, "backhaul_policy", s, sizeof(s)))
+		st->bh.mode = strcmp(s, "auto") == 0 ? ZMESH_BH_MODE_AUTO :
+			      strcmp(s, "wireless") == 0 ? ZMESH_BH_MODE_WIRELESS :
+			      ZMESH_BH_MODE_WIRED;
+	if (json_get_int(buf, "backhaul_channel", &iv) && iv > 0 && iv <= 255)
+		st->bh.channel = (uint8_t)iv;
+	if (json_get_str(buf, "mesh_id", s, sizeof(s)))
+		(void)snprintf(st->bh.mesh_id, sizeof(st->bh.mesh_id), "%.32s", s);
+	if (json_get_str(buf, "mesh_key", s, sizeof(s)))
+		(void)snprintf(st->bh.key, sizeof(st->bh.key), "%.63s", s);
+	st->bh.present = st->bh.mode != ZMESH_BH_MODE_WIRED &&
+			 zmesh_bh_channel_ok(st->bh.channel) && st->bh.mesh_id[0] &&
+			 strlen(st->bh.key) >= 8U;
+	if (st->bh.mode != ZMESH_BH_MODE_WIRED && !st->bh.present)
+		fprintf(stderr, "zmeshd: wireless backhaul not usable: channel %u has to be 36-48 or 149-165, the key 8 characters or longer\n",
+			(unsigned)st->bh.channel);
+	if (!st->bh.present)
+		zmesh_wipe_secret(&st->bh, sizeof(st->bh));
 
 	load_fronthaul_config(st, buf);
 
@@ -1761,7 +1784,12 @@ static int upsert_node_idx(struct zmeshd_state *st,
 		if (in->tx_status[0])
 			(void)snprintf(dst->tx_status, sizeof(dst->tx_status), "%s", in->tx_status);
 		dst->role = eff_role;
-		if (in->backhaul != ZMESH_LINK_UNKNOWN) {
+		/* Only the node itself knows; other frames say wired or unknown */
+		if (in->link_tier != 0U) {
+			dst->link_tier = in->link_tier;
+			dst->backhaul = (zmesh_backhaul_tier_t)(dst->link_tier - 1U);
+			st->node_backhaul_inferred[idx] = false;
+		} else if (in->backhaul != ZMESH_LINK_UNKNOWN && dst->link_tier == 0U) {
 			dst->backhaul = in->backhaul;
 			st->node_backhaul_inferred[idx] = false;
 		}
@@ -5161,6 +5189,16 @@ static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int w
 	send_radio_queries_to(st, src_mac);
 }
 
+static bool wsc_m1_has_cap(const struct zmesh_tlv_index *tlvs, uint32_t cap)
+{
+	struct zmesh_ext_caps_msg caps;
+	size_t plen = 0U;
+	const uint8_t *p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_CAPS, NULL, &plen);
+
+	return p && zmesh_ext_parse_caps(p, plen, &caps) == ZMESH_OK &&
+	       (caps.caps_bitmap & cap) != 0U;
+}
+
 ZMESH_NOINLINE
 static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			     uint16_t mid, const struct zmesh_tlv_index *tlvs)
@@ -5223,6 +5261,15 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(unsigned)st->wsc_sess.peer_rf_bands,
 		st->wsc_sess.m1_len);
 	fflush(stdout);
+
+	/* With the gate off nobody has admitted this node: no key for it */
+	if (st->wps_gate && wsc_m1_has_cap(tlvs, ZMESH_EXT_CAP_BACKHAUL)) {
+		int sidx = find_node_idx(st, src_mac);
+
+		st->wsc_sess.bh = st->bh;
+		if (sidx >= 0 || widx >= 0)
+			st->node_renew[sidx >= 0 ? sidx : widx].bh = true;
+	}
 
 	{
 		int per_band_rc = wsc_m2_per_band(st, src_mac, ruid, mid, tlvs);
@@ -5742,6 +5789,7 @@ static const char *backhaul_name(zmesh_backhaul_tier_t b)
 	case ZMESH_LINK_WIFI_4ADDR: return "wifi_4addr";
 	case ZMESH_LINK_WIFI_MTK_IE:return "wifi_ie";
 	case ZMESH_LINK_L2TUN:      return "l2tun";
+	case ZMESH_LINK_80211S:     return "80211s";
 	case ZMESH_LINK_UNKNOWN:
 	default:                    return "";
 	}
@@ -6097,7 +6145,7 @@ static bool profile_is_set(const struct zmeshd_state *st)
  */
 static void renew_profile_loaded(struct zmeshd_state *st)
 {
-	uint32_t crc = 0xFFFFFFFFU, crc_all;
+	uint32_t crc = 0xFFFFFFFFU, crc_all, crc_bh;
 	bool changed;
 	size_t i;
 
@@ -6111,9 +6159,11 @@ static void renew_profile_loaded(struct zmeshd_state *st)
 	}
 	crc_all = !st->fh_cfg.zte_acd ? crc :
 		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
+	crc_bh = nr_crc32_step(0xFFFFFFFFU, &st->bh, sizeof(st->bh));
 	changed = crc != st->profile_crc;
 	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
-		if (changed || (crc_all != st->profile_crc_all && st->node_renew[i].all_bss)) {
+		if (changed || (crc_all != st->profile_crc_all && st->node_renew[i].all_bss) ||
+		    (crc_bh != st->profile_crc_bh && st->node_renew[i].bh)) {
 			bool keep_all = !changed && st->node_renew[i].all_bss;
 			memset(&st->node_renew[i], 0, sizeof(st->node_renew[i]));
 			st->node_renew[i].all_bss = keep_all;
@@ -6121,6 +6171,7 @@ static void renew_profile_loaded(struct zmeshd_state *st)
 	}
 	st->profile_crc     = crc;
 	st->profile_crc_all = crc_all;
+	st->profile_crc_bh  = crc_bh;
 }
 
 /* A 1905 agent whose M1 comes to handle_rx_wsc_m1() and would be answered */

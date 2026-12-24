@@ -28,11 +28,11 @@ extern "C" fn on_omc_signal(_sig: c_int) {
 
 pub fn main_zte_iptv_omcproxy(args: &[String]) -> i32 {
     let (prog, rest) = strip_applet_argv0(args, "zte-iptv-omcproxy");
-    let cfg = match parse_omc_args(rest) {
+    let mut cfg = match parse_omc_args(rest) {
         Ok(c) => c,
         Err(OmcCliError::Usage) => {
             eprintln!(
-                "Usage: {} -u <uplink> -d <downlink> [-d <dl2> ...] [-L] [-2] [-6 scope] [-q sec] [-r rob] [-s status.json]",
+                "Usage: {} -u <uplink> [-g <igmp_uplink>] -d <downlink> [-d <dl2> ...] [-L] [-2] [-6 scope] [-q sec] [-r rob] [-s status.json]",
                 prog
             );
             return 1;
@@ -58,6 +58,22 @@ pub fn main_zte_iptv_omcproxy(args: &[String]) -> i32 {
         return 1;
     }
 
+    let igmp_up_ifindex = if !cfg.igmp_up_name.is_empty() {
+        let idx = libc_ffi::ifname_to_index(&cfg.igmp_up_name) as i32;
+        if idx <= 0 {
+            syslog_msg(
+                LOG_ERR,
+                &format!("IGMP uplink interface {} does not exist", cfg.igmp_up_name),
+            );
+            syslog_close();
+            return 1;
+        }
+        idx
+    } else {
+        cfg.igmp_up_name = cfg.up_name.clone();
+        up_ifindex
+    };
+
     let mut downs = Vec::with_capacity(cfg.down_names.len());
     for name in &cfg.down_names {
         let idx = libc_ffi::ifname_to_index(name) as i32;
@@ -77,6 +93,7 @@ pub fn main_zte_iptv_omcproxy(args: &[String]) -> i32 {
     }
 
     let mut rt = OmcRuntime::new(cfg, up_ifindex, downs);
+    rt.igmp_up_ifindex = igmp_up_ifindex;
     rt.ep_fd = unsafe { libc_ffi::epoll_create1(EPOLL_CLOEXEC) };
     if rt.ep_fd < 0 {
         syslog_close();
@@ -118,8 +135,9 @@ pub fn main_zte_iptv_omcproxy(args: &[String]) -> i32 {
     syslog_msg(
         LOG_INFO,
         &format!(
-            "Started pure-fw4 multicast proxy: uplink={} downlinks={} igmpv{} quickleave={}",
+            "Started pure-fw4 multicast proxy: uplink={} igmp_uplink={} downlinks={} igmpv{} quickleave={}",
             rt.cfg.up_name,
+            rt.effective_igmp_up_name(),
             rt.downs.len(),
             if rt.cfg.force_igmpv2 { 2 } else { 3 },
             if rt.cfg.quickleave { 1 } else { 0 }

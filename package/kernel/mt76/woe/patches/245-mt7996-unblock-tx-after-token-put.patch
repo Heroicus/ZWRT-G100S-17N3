@@ -1,0 +1,20 @@
+From: ZWRT <dev@openwrt.org>
+Subject: [PATCH] mt76: mt7996: unblock TX when a reset puts all tokens back
+
+mt76_token_consume() blocks the software TX queues while fewer than 64 tokens
+are free, and only the release of a token unblocks them.
+mt7996_tx_token_put() frees every token at a reset but left the block set.
+With no token in flight nothing clears it: TX from the CPU stays stopped after
+an SER that hit a full pool.
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2873,6 +2873,8 @@
+ 		mt7996_txwi_free(dev, txwi, NULL, NULL, NULL);
+ 		dev->mt76.token_count--;
+ 	}
++	/* no token is left whose release could unblock TX */
++	__mt76_set_tx_blocked(&dev->mt76, false);
+ 	spin_unlock_bh(&dev->mt76.token_lock);
+ 	idr_destroy(&dev->mt76.token);
+ 

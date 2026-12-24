@@ -251,12 +251,12 @@ pub fn parse_conntrack_diag(text: &str, vip_ips: &[String]) -> (Option<f64>, Opt
         if l3 != "ipv4" || proto != "udp" {
             continue;
         }
+        if line.contains("[UNREPLIED]") {
+            continue;
+        }
         udp_total += 1;
         if line.contains("[HW_OFFLOAD]") {
             udp_hw += 1;
-        }
-        if line.contains("[UNREPLIED]") {
-            continue;
         }
 
         let mut src: Option<&str> = None;
@@ -608,11 +608,21 @@ mod tests {
     #[test]
     fn udp_percentage_counts_connections_not_wifi_completions() {
         let hw = "ipv4 2 udp 17 120 [HW_OFFLOAD]\n";
-        let other = "ipv4 2 udp 17 10 [UNREPLIED]\n";
+        let other = "ipv4 2 udp 17 10 [ASSURED]\n";
         for (installed, remaining, expected) in [(1, 7, 12.5), (17, 1, 94.4)] {
             let snapshot = hw.repeat(installed) + &other.repeat(remaining);
             assert_eq!(parse_conntrack_diag(&snapshot, &[]).0, Some(expected));
         }
+    }
+
+    #[test]
+    fn unreplied_udp_flows_do_not_skew_hw_offload_pct() {
+        let hw = "ipv4 2 udp 17 120 [HW_OFFLOAD]\n";
+        let assured = "ipv4 2 udp 17 60 [ASSURED]\n";
+        let unreplied = "ipv4 2 udp 17 10 [UNREPLIED]\n";
+        let mixed = format!("{}{}{}", hw.repeat(3), assured, unreplied.repeat(20));
+        assert_eq!(parse_conntrack_diag(&mixed, &[]).0, Some(75.0));
+        assert_eq!(parse_conntrack_diag(&unreplied.repeat(5), &[]).0, None);
     }
 
     #[test]

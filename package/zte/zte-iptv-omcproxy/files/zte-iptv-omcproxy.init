@@ -90,7 +90,7 @@ cleanup_legacy_nft_hooks() {
 }
 
 write_fw4_nft_hooks() {
-	local up_dev="$1" down_devs="$2" v6_scope="$3" d csv="" cnt=0 down_match=""
+	local up_dev="$1" down_devs="$2" v6_scope="$3" igmp_up_dev="$4" d csv="" cnt=0 down_match=""
 	local tmp_in="${NFT_HOOK_IN}.tmp.$$" tmp_fwd="${NFT_HOOK}.tmp.$$"
 	cleanup_legacy_nft_hooks
 	mkdir -p /usr/share/nftables.d/chain-pre/forward /usr/share/nftables.d/chain-pre/input
@@ -110,6 +110,11 @@ write_fw4_nft_hooks() {
 	iifname "$up_dev" meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow upstream IGMP"
 	iifname $down_match meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow downstream IGMP"
 	EOF
+	if [ -n "$igmp_up_dev" ] && [ "$igmp_up_dev" != "$up_dev" ]; then
+		cat >> "$tmp_in" <<-EOF
+		iifname "$igmp_up_dev" meta nfproto ipv4 meta l4proto igmp counter accept comment "!zte-iptv-omcproxy: allow asymmetric IGMP uplink"
+		EOF
+	fi
 
 	cat > "$tmp_fwd" <<-EOF
 	# Managed by zte-iptv-omcproxy (pure fw4)
@@ -122,6 +127,11 @@ write_fw4_nft_hooks() {
 		iifname "$up_dev" meta nfproto ipv6 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow upstream MLD"
 		iifname $down_match meta nfproto ipv6 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow downstream MLD"
 		EOF
+		if [ -n "$igmp_up_dev" ] && [ "$igmp_up_dev" != "$up_dev" ]; then
+			cat >> "$tmp_in" <<-EOF
+			iifname "$igmp_up_dev" meta nfproto ipv6 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept comment "!zte-iptv-omcproxy: allow asymmetric MLD uplink"
+			EOF
+		fi
 		cat >> "$tmp_fwd" <<-EOF
 		iifname "$up_dev" oifname $down_match meta nfproto ipv6 meta l4proto udp ip6 daddr ff00::/8 counter accept comment "!zte-iptv-omcproxy: forward IPv6 multicast"
 		EOF
@@ -145,7 +155,7 @@ remove_fw4_nft_hooks() {
 }
 
 service_triggers() {
-	local enabled uplink downlinks link
+	local enabled uplink igmp_uplink downlinks link
 	procd_add_reload_trigger "zte_omcproxy" "network"
 
 	config_load zte_omcproxy
@@ -161,6 +171,11 @@ service_triggers() {
 		procd_add_interface_trigger "interface.*" "$uplink" /etc/init.d/zte-iptv-omcproxy reload
 	fi
 
+	config_get igmp_uplink main igmp_uplink ""
+	if [ -n "$igmp_uplink" ] && [ "$igmp_uplink" != "auto" ] && [ "$igmp_uplink" != "$uplink" ]; then
+		procd_add_interface_trigger "interface.*" "$igmp_uplink" /etc/init.d/zte-iptv-omcproxy reload
+	fi
+
 	config_get downlinks main downlink "lan"
 	for link in $downlinks; do
 		procd_add_interface_trigger "interface.*" "$link" /etc/init.d/zte-iptv-omcproxy reload
@@ -168,7 +183,7 @@ service_triggers() {
 }
 
 start_service() {
-	local enabled uplink auto_up=0 up_pair up_net up_dev downlinks dl dl_pair dl_net dl_dev
+	local enabled uplink auto_up=0 up_pair up_net up_dev igmp_uplink igmp_up_pair igmp_up_net="" igmp_up_dev="" downlinks dl dl_pair dl_net dl_dev
 	local down_devs="" down_nets="" igmp_ver quickleave qint robust v6_scope snoop_guard
 	local up_zone dl_zone
 
@@ -205,6 +220,20 @@ start_service() {
 		return 0
 	fi
 
+	config_get igmp_uplink main igmp_uplink ""
+	if [ -n "$igmp_uplink" ] && [ "$igmp_uplink" != "auto" ]; then
+		igmp_up_pair="$(resolve_net_or_dev "$igmp_uplink" || true)"
+		igmp_up_net="${igmp_up_pair%%|*}"
+		igmp_up_dev="${igmp_up_pair#*|}"
+		if [ -z "$igmp_up_dev" ] || [ ! -d "/sys/class/net/$igmp_up_dev" ]; then
+			remove_fw4_nft_hooks
+			rm -rf "$STATE_DIR"
+			logger -t zte-iptv-omcproxy -p daemon.warn "IGMP uplink $igmp_uplink is not ready yet; waiting for interface trigger"
+			return 0
+		fi
+		[ "$igmp_up_dev" = "$up_dev" ] && igmp_up_dev=""
+	fi
+
 	config_get downlinks main downlink "lan"
 	for dl in $downlinks; do
 		dl_pair="$(resolve_net_or_dev "$dl" || true)"
@@ -212,6 +241,7 @@ start_service() {
 		dl_dev="${dl_pair#*|}"
 		[ -n "$dl_dev" ] && [ -d "/sys/class/net/$dl_dev" ] || continue
 		[ "$dl_dev" = "$up_dev" ] && continue
+		[ -n "$igmp_up_dev" ] && [ "$dl_dev" = "$igmp_up_dev" ] && continue
 		case " $down_devs " in *" $dl_dev "*) ;; *) down_devs="${down_devs:+$down_devs }$dl_dev" ;; esac
 		[ -n "$dl_net" ] && case " $down_nets " in *" $dl_net "*) ;; *) down_nets="${down_nets:+$down_nets }$dl_net" ;; esac
 	done
@@ -230,12 +260,16 @@ start_service() {
 	config_get v6_scope main ipv6_scope "none"
 	config_get_bool snoop_guard main snooping_guard 1
 
-	local up_l2_dev="" igmp_devs=""
+	local up_l2_dev="" igmp_up_l2_dev="" igmp_devs=""
 	if [ -n "$up_net" ]; then
 		up_l2_dev="$(uci -q get "network.$up_net.device" 2>/dev/null || true)"
 		[ "$up_l2_dev" = "$up_dev" ] && up_l2_dev=""
 	fi
-	igmp_devs="$up_dev${up_l2_dev:+ $up_l2_dev} $down_devs"
+	if [ -n "$igmp_up_net" ] && [ -n "$igmp_up_dev" ]; then
+		igmp_up_l2_dev="$(uci -q get "network.$igmp_up_net.device" 2>/dev/null || true)"
+		[ "$igmp_up_l2_dev" = "$igmp_up_dev" ] && igmp_up_l2_dev=""
+	fi
+	igmp_devs="$up_dev${up_l2_dev:+ $up_l2_dev}${igmp_up_dev:+ $igmp_up_dev}${igmp_up_l2_dev:+ $igmp_up_l2_dev} $down_devs"
 
 	mkdir -p "$STATE_DIR"
 	[ -w /proc/sys/net/ipv4/igmp_max_memberships ] && echo 256 > /proc/sys/net/ipv4/igmp_max_memberships 2>/dev/null || true
@@ -264,10 +298,11 @@ start_service() {
 		fi
 	done
 
-	write_fw4_nft_hooks "$up_dev" "$down_devs" "$v6_scope"
+	write_fw4_nft_hooks "$up_dev" "$down_devs" "$v6_scope" "$igmp_up_dev"
 
 	procd_open_instance "main"
 	procd_set_param command "$PROG" -u "$up_dev" -q "$qint" -r "$robust" -s "$STATE_DIR/status.json"
+	[ -n "$igmp_up_dev" ] && procd_append_param command -g "$igmp_up_dev"
 	for dl_dev in $down_devs; do
 		procd_append_param command -d "$dl_dev"
 	done
@@ -275,7 +310,7 @@ start_service() {
 	[ "$igmp_ver" = "2" ] && procd_append_param command -2
 	[ -n "$v6_scope" ] && [ "$v6_scope" != "none" ] && procd_append_param command -6 "$v6_scope"
 
-	procd_set_param netdev "$up_dev" $down_devs
+	procd_set_param netdev "$up_dev" ${igmp_up_dev:+$igmp_up_dev} $down_devs
 	procd_set_param respawn 3600 3 5
 
 	up_zone="$(resolve_fw4_zone "$up_net" "$up_dev")"

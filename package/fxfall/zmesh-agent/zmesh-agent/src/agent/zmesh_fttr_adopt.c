@@ -1005,7 +1005,7 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 	 */
 	n = snprintf(buf, cap,
 		"BR='%s'; PON='%s';"
-		"rm -f /etc/zte-mesh-net-pending;"
+		"rm -f /etc/zte-mesh-net-pending /etc/zmesh/backhaul;"
 		"HAD_BAK=0;"
 		"if [ -d /etc/zmesh-adopt-backup ]; then "
 		"  for f in network dhcp firewall wireless zmesh zte_mesh; do "

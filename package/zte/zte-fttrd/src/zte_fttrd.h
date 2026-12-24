@@ -126,6 +126,23 @@ enum fttr_lease_state {
 #define ZX201_REG_URX_IND_CMD		0x030205U /* urx_ind_cmd: [28]=rw(0=WR,1=RD),[27:20]=mem_id,[19:0]=addr */
 #define ZX201_REG_URX_IND_STA		0x030206U /* urx_ind_sta: BIT0=indirect_access_done */
 #define ZX201_REG_URX_IND_DATA0		0x030207U /* urx_ind_data0 */
+#define ZX201_URX_MEM_ONU_INFO		0x0U	/* per ONU, 24 words each; read-to-clear */
+#define ZX201_URX_ONU_INFO_WORDS	24U
+#define ZX201_URX_INFO_PLOAM_VLD	0x00U
+#define ZX201_URX_INFO_PLOAM_ERR	0x01U
+#define ZX201_URX_INFO_PLOAM_FULL	0x02U
+#define ZX201_URX_INFO_FEC_ERR_BLK	0x05U
+#define ZX201_URX_INFO_FEC_ERR_BIT	0x06U
+#define ZX201_URX_INFO_FEC_COR_BLK	0x07U
+#define ZX201_URX_INFO_FEC_BLK		0x08U
+#define ZX201_URX_INFO_BURST		0x0cU	/* [31:16]=detected, [15:0]=lost */
+#define ZX201_URX_INFO_BIP		0x0dU
+#define ZX201_URX_INFO_GEM_HDR		0x0fU	/* [31:16]=ogsl [15:0]=ocg */
+#define ZX201_URX_INFO_GEM_BYTES	0x10U	/* 5-byte GEM headers included */
+#define ZX201_REG_DTX_IND_CMD		0x030405U /* dtx_ind_cmd, same layout as urx_ind_cmd */
+#define ZX201_REG_DTX_IND_STA		0x030406U
+#define ZX201_REG_DTX_IND_DATA0		0x030407U
+#define ZX201_DTX_MEM_ONU		0x3U	/* per ONU: GEM frames, payload bytes */
 #define ZX201_REG_URX_TRDIS		0x030220U /* logic distance: [31:16]=bytes, [3:0]=frames */
 #define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT7=rx_bit_order_cfg */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
@@ -264,6 +281,31 @@ struct fttr_uni_port {
 	uint64_t drop_events;
 };
 
+/*
+ * Counters since the previous read. The hardware clears them when they are
+ * read. up_gem_ocg and up_gem_ogsl are 16 bits wide and wrap without notice.
+ * So do the burst counts, after about 8 s of one burst per frame, unless the
+ * poll loop reads them in between. up_gem_bytes includes the 5-byte header
+ * of every GEM frame or fragment, down_payload_bytes does not.
+ */
+struct zx201_onu_stats {
+	uint32_t up_ploam_valid;
+	uint32_t up_ploam_errors;
+	uint32_t up_ploam_fifo_full;
+	uint32_t up_fec_error_blocks;
+	uint32_t up_fec_error_bits;
+	uint32_t up_fec_corrected_blocks;
+	uint32_t up_fec_code_blocks;
+	uint64_t up_burst_detected;
+	uint64_t up_burst_lost;
+	uint64_t up_bip_errors;
+	uint32_t up_gem_ocg;
+	uint32_t up_gem_ogsl;
+	uint32_t up_gem_bytes;
+	uint32_t down_gem_frames;
+	uint32_t down_payload_bytes;
+};
+
 struct fttr_onu {
 	bool present;
 	bool online;
@@ -372,6 +414,15 @@ struct fttr_onu {
 	uint8_t pm322_created_mask;
 	bool pm_use_get;
 	uint8_t pm_cursor;
+	/* Burst / BIP accumulators shared between poll loop and onu_stats ubus */
+	bool burst_valid;
+	uint32_t burst_det_pend;	/* read since the last poll */
+	uint32_t burst_det_delta;	/* last poll */
+	uint32_t burst_det_o5;		/* since O5 */
+	/* Read by the poll since the last onu_stats call */
+	uint64_t stats_burst_det;
+	uint64_t stats_burst_lost;
+	uint64_t stats_bip;
 };
 
 struct ux3326_ctx {
@@ -416,6 +467,10 @@ struct fttr_ctx {
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;
+	uint32_t chip_id;
+	bool urx_ind_ok;
+	uint8_t dba_fail_streak;	/* static DBA: consecutive BWmap commit failures */
+	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
 	bool force_rescan;	/* explicit ubus rescan forces an immediate Quiet Window */
 	int64_t discovery_boost_until_mono; /* fast 6s QW window until this monotonic deadline */
 	uint16_t us_data_grant_bytes; /* per-ONU steady-state data grant bytes per 125us frame */
@@ -468,6 +523,8 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
 void zx201_olt_relight_complete(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
+int zx201_olt_onu_stats(struct fttr_ctx *ctx, unsigned int id,
+			struct zx201_onu_stats *stats);
 void zx201_olt_refresh_dba(struct fttr_ctx *ctx);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);
 int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id);

@@ -99,7 +99,7 @@ const safeWeb = (p, wp = '/') => {
   return `${HTTP}${host}:${n}${path.startsWith('/') ? path : `/${path}`}`;
 };
 const safeExt = (u) => { const s = String(u || '').trim(); return !s || /\s/.test(s) ? '' : (s.startsWith(HTTPS) || s.startsWith(HTTP) ? s : ''); };
-const openTab = (u) => { if (u && typeof window !== 'undefined' && window.open) window.open(u, '_blank', 'noopener,noreferrer'); };
+const extA = (href, text, cls = 'btn btn-sm') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', class: cls }, text);
 
 function secFld(lbl, has, ph, dis, allowClr) {
   const input = h('input', { class: 'input', type: 'password', autocomplete: 'new-password', disabled: dis, placeholder: has ? '已保存，留空不改' : ph });
@@ -166,7 +166,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const configFiles = Array.isArray(base?.config_files) && base.config_files.length ? base.config_files : (Array.isArray(pkgInfo?.config_files) ? pkgInfo.config_files : []);
     const binPaths = Array.isArray(base?.bin_paths) && base.bin_paths.length ? base.bin_paths : (Array.isArray(pkgInfo?.bin_paths) ? pkgInfo.bin_paths : []);
     const webuiPort = +(rt?.webui_port || base?.webui_port || pkgInfo?.webui_port || 0);
-    const webuiPath = String(rt?.webui_path || base?.webui_path || pkgInfo?.webui_path || (webuiPort > 0 ? '/' : ''));
+    const webuiPath = String(rt?.webui_path || base?.webui_path || pkgInfo?.webui_path || (webuiPort > 0 ? (appId === 'mihomo' ? '/ui/' : '/') : ''));
     items.push({
       ...base, name, appId, installedPkg, removePkg,
       zh_name: base?.zh_name || pkgInfo?.zh_name || rt?.zh_name || fb[0],
@@ -376,7 +376,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           lUrl ? h('div', { class: 'ota-box ota-box-hi stack' },
             h('strong', { style: { color: 'var(--accent)', fontSize: '13.5px' } }, '等待浏览器授权登录 (AuthURL)'),
             h('a', { href: lUrl, target: '_blank', rel: 'noopener noreferrer', class: 'mono', style: S_BRK12 }, lUrl),
-            row(8, btn('打开授权页', 'btn-sm btn-primary', () => openTab(lUrl)), btn('复制链接', 'btn-sm', () => copyText(ctx, lUrl, '已复制链接')), btn('刷新状态', 'btn-sm btn-ghost', load))) : null,
+            row(8, extA(lUrl, '打开授权页', 'btn btn-sm btn-primary'), btn('复制链接', 'btn-sm', () => copyText(ctx, lUrl, '已复制链接')), btn('刷新状态', 'btn-sm btn-ghost', load))) : null,
           fg(fld('设备主机名', hIn, '字母、数字与 -'), fld('通告子网路由 (CIDR)', rIn, '逗号分隔如 192.168.10.0/24')),
           authF.node,
           stk(8, swRow('作为出口节点 (Exit Node)', '允许对端经本机访问公网', exSw), swRow('接收对端路由 (accept_routes)', '自动接收对端通告子网', acSw)),
@@ -498,7 +498,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const area = h('textarea', { class: 'textarea mono', rows: '10', disabled: locked, placeholder: id === 'mihomo' ? 'YAML 配置…' : 'JSON 配置…' });
         const origCfg = String(d.config_content ?? d.config_text ?? cfg.config_content ?? '');
         area.value = origCfg;
-        const webUrl = inst && rawW > 0 ? safeWeb(rawW, d.webui_path || '/ui') : '';
+        const webUrl = inst && rawW > 0 ? safeWeb(rawW, d.webui_path || (id === 'mihomo' ? '/ui/' : '/ui')) : '';
         const tpNote = alrt('info', `TPROXY 防环契约 · self_mark ${mark}`, `透明代理将接管 br-lan 至 :${tpIn.value}，出站须设置路由标记 ${mark} 防回环。`);
         const syncTp = () => { tpNote.style.display = mS.value === 'tproxy' ? 'block' : 'none'; };
         mS.addEventListener('change', syncTp); syncTp();
@@ -521,7 +521,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         body.appendChild(stk(10,
           !inst ? alrt('warn', '内核程序未安装，历史配置已安全保留', '配置文件与订阅信息已完整保留，点击「一键恢复内核」即可无损恢复，不会覆盖已有配置。') : null,
           hd(row(8, dot(!inst ? 'warn' : run ? 'ok' : ''), bdg(!inst ? 'warn' : run ? 'ok' : 'muted', !inst ? '待恢复内核' : run ? '运行中' : '已停止'), d.config_path ? h('span', { class: 'hint mono' }, `${d.config_path}${+(d.config_bytes || 0) > 0 ? ` (${fmtBytes(d.config_bytes)})` : ''}`) : null),
-            row(6, recBtn, btn('前往全局代理', 'btn-sm', () => { store.closeModal(); store.navigate('security/proxy'); }), run && webUrl ? btn('打开面板', 'btn-sm', () => openTab(webUrl)) : null)),
+            row(6, recBtn, btn('前往全局代理', 'btn-sm', () => { store.closeModal(); store.navigate('security/proxy'); }), run && webUrl ? extA(webUrl, '打开面板', 'btn btn-sm') : null)),
           inst ? svcRow(true) : null, swRow('开机启用此核心', '与全局代理页面同步', enSw),
           fg(fld('运行模式', mS), fld('TPROXY 端口', tpIn, `默认 ${defTp} · mark ${mark}`), fld('面板端口', wIn, '0 为关闭')),
           tpNote, fld(`配置 (${id === 'mihomo' ? 'YAML' : 'JSON'})`, area), lB));
@@ -546,7 +546,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           h('div', { class: 'soft-panel spread' },
             row(8, dot(run ? 'ok' : ''), bdg(run ? 'ok' : 'muted', run ? '运行中' : '已停止'),
               h('span', { class: 'hint' }, d.summary || (port > 0 ? `:${port}` : (svc || it.name)))),
-            run && wUrl ? btn(`打开管理台 (:${port})`, 'btn-sm btn-primary', () => openTab(wUrl)) : null),
+            run && wUrl ? extA(wUrl, `打开管理台 (:${port})`, 'btn btn-sm btn-primary') : null),
         ];
         if (svc) {
           const enSw = chk(d.enabled ?? it.enabled, locked);
@@ -602,7 +602,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         body.appendChild(stk(12,
           h('div', { class: 'soft-panel spread' },
             row(8, dot(run ? 'ok' : ''), bdg(run ? 'ok' : 'muted', run ? '运行中' : '已停止'), h('span', { class: 'hint' }, d.summary || `:${port}`)),
-            run && wUrl ? btn(`打开管理台 (:${port})`, 'btn-sm btn-primary', () => openTab(wUrl)) : null),
+            run && wUrl ? extA(wUrl, `打开管理台 (:${port})`, 'btn btn-sm btn-primary') : null),
           svcRow(false), lB));
         setFoot(logBtn, unBtn);
       }
@@ -667,7 +667,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       fR = btn('配置', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.hasGenericModal) {
       const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
-      fL = wUrl ? btn(`打开 :${it.webuiPort}`, 'btn-sm', () => openTab(wUrl))
+      fL = wUrl ? extA(wUrl, `打开 :${it.webuiPort}`, 'btn btn-sm')
         : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : h('span', { class: 'hint', style: { fontSize: '12px' } }, cLbl));
       fR = btn('管理', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.routeTarget) {

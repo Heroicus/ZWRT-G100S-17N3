@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),24,4)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),25,4)
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=

@@ -367,6 +367,7 @@ pub fn parse_mld_packet(buf: &[u8]) -> Option<MldPacketEvent> {
 #[derive(Debug, Clone)]
 pub struct OmcConfig {
     pub up_name: String,
+    pub igmp_up_name: String,
     pub down_names: Vec<String>,
     pub quickleave: bool,
     pub force_igmpv2: bool,
@@ -380,6 +381,7 @@ impl Default for OmcConfig {
     fn default() -> Self {
         Self {
             up_name: String::new(),
+            igmp_up_name: String::new(),
             down_names: Vec::new(),
             quickleave: false,
             force_igmpv2: false,
@@ -423,7 +425,7 @@ fn c_atoi_prefix(s: &str) -> i32 {
     acc.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Parse getopt-compatible CLI flags: `-u -d -q -r -s -6 -L -2 -h`.
+/// Parse getopt-compatible CLI flags: `-u -g -d -q -r -s -6 -L -2 -h`.
 pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
     let mut cfg = OmcConfig::default();
     let mut i = 0usize;
@@ -442,7 +444,7 @@ pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
         while ci < chars.len() {
             let ch = chars[ci];
             ci += 1;
-            let takes_val = matches!(ch, 'u' | 'd' | 'q' | 'r' | 's' | '6');
+            let takes_val = matches!(ch, 'u' | 'g' | 'd' | 'q' | 'r' | 's' | '6');
             let val_str: Option<String> = if takes_val {
                 if ci < chars.len() {
                     let rest: String = chars[ci..].iter().collect();
@@ -463,6 +465,11 @@ pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
                     let mut v = val_str.unwrap_or_default();
                     v.truncate(crate::net_ffi::IFNAMSIZ - 1);
                     cfg.up_name = v;
+                }
+                'g' => {
+                    let mut v = val_str.unwrap_or_default();
+                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
+                    cfg.igmp_up_name = v;
                 }
                 'd' => {
                     if cfg.down_names.len() < MAX_DOWNLINKS {

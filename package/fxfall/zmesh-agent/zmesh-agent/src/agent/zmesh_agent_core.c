@@ -520,9 +520,12 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_MULTI_SSID_VLAN |
 			ZMESH_EXT_CAP_UDP_FALLBACK;
 
-	(void)ag;
 #ifndef ZMESH_NO_WSC
 	caps |= ZMESH_EXT_CAP_WSC_M1M2;
+	if (ag->backhaul_capable)
+		caps |= ZMESH_EXT_CAP_BACKHAUL;
+#else
+	(void)ag;
 #endif
 	return caps;
 }
@@ -1071,6 +1074,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				ag->pending_2pc_armed = false;
 			}
 			applied++;
+		}
+		if (applied > 0U && ag->backhaul_capable) {
+			/* Every M2 carries them, unless there is nothing to use */
+			ag->backhaul     = ag->wsc.bh;
+			ag->backhaul_new = true;
 		}
 		if (found == 0U)
 			return ZMESH_ERR_PARSE;

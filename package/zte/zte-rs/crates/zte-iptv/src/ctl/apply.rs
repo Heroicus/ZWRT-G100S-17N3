@@ -23,6 +23,25 @@ use crate::ctl::sys_ops::{
     write_sysfs_quiet, STATE_DIR,
 };
 
+pub(crate) fn iptv_vlan_dev_uci_kvs(
+    sec: &str,
+    wan_dev: &str,
+    vid: u16,
+    subif: &str,
+) -> [String; 8] {
+    [
+        format!("network.{sec}=device"),
+        format!("network.{sec}.type=8021q"),
+        format!("network.{sec}.ifname={wan_dev}"),
+        format!("network.{sec}.vid={vid}"),
+        format!("network.{sec}.name={subif}"),
+        // Explicitly pin 802.1Q parent MTU to 1500 so PPPoE over pon.<vid> does not stall (Ref #293).
+        format!("network.{sec}.mtu=1500"),
+        format!("network.{sec}.rpfilter=0"),
+        format!("network.{sec}.ipv6=0"),
+    ]
+}
+
 fn configure_8021q_pcp(sec: &str, prio: &str) {
     if matches!(prio, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7") {
         for idx in 0..=7 {
@@ -488,13 +507,9 @@ pub fn apply_config(boot_mode: bool) -> Result<ApplyResult, String> {
 
     // Step 3: Upstream 802.1q subinterface(s)
     let wan_subif = format!("{wan_dev}.{vlan_id}");
-    let _ = uci_set("network.zte_iptv_wan_dev=device");
-    let _ = uci_set("network.zte_iptv_wan_dev.type=8021q");
-    let _ = uci_set(&format!("network.zte_iptv_wan_dev.ifname={wan_dev}"));
-    let _ = uci_set(&format!("network.zte_iptv_wan_dev.vid={vlan_id}"));
-    let _ = uci_set(&format!("network.zte_iptv_wan_dev.name={wan_subif}"));
-    let _ = uci_set("network.zte_iptv_wan_dev.rpfilter=0");
-    let _ = uci_set("network.zte_iptv_wan_dev.ipv6=0");
+    for kv in iptv_vlan_dev_uci_kvs("zte_iptv_wan_dev", &wan_dev, vlan_id, &wan_subif) {
+        let _ = uci_set(&kv);
+    }
     if mode != "ipoe_bridge" && !eff_mac.is_empty() {
         let _ = uci_set(&format!("network.zte_iptv_wan_dev.macaddr={eff_mac}"));
     }
@@ -502,13 +517,9 @@ pub fn apply_config(boot_mode: bool) -> Result<ApplyResult, String> {
 
     let mcast_subif = if let Some(mv) = mcast_vlan {
         let msub = format!("{wan_dev}.{mv}");
-        let _ = uci_set("network.zte_iptv_mcast_dev=device");
-        let _ = uci_set("network.zte_iptv_mcast_dev.type=8021q");
-        let _ = uci_set(&format!("network.zte_iptv_mcast_dev.ifname={wan_dev}"));
-        let _ = uci_set(&format!("network.zte_iptv_mcast_dev.vid={mv}"));
-        let _ = uci_set(&format!("network.zte_iptv_mcast_dev.name={msub}"));
-        let _ = uci_set("network.zte_iptv_mcast_dev.rpfilter=0");
-        let _ = uci_set("network.zte_iptv_mcast_dev.ipv6=0");
+        for kv in iptv_vlan_dev_uci_kvs("zte_iptv_mcast_dev", &wan_dev, mv, &msub) {
+            let _ = uci_set(&kv);
+        }
         configure_8021q_pcp("zte_iptv_mcast_dev", &mcast_prio);
         msub
     } else {

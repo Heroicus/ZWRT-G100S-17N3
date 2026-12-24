@@ -1,0 +1,27 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: keep a TXQ scheduled when a reset skips it
+
+ieee80211_next_txq() takes the TXQ off the active list.
+mt76_txq_schedule_list() then skips it while MT76_RESET is set without
+returning it, so frames wait until mac80211 queues another frame. Return
+the TXQ during MT76_RESET so the worker finds it after an L1 SER.
+
+--- a/tx.c
++++ b/tx.c
+@@ -807,7 +807,15 @@
+ 		}
+ 
+ 		phy = mt76_dev_phy(dev, wcid->phy_idx);
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		/* Nothing schedules the TXQ again after the reset. mac80211
++		 * does not hand it out twice in one round, so this ends.
++		 */
++		if (test_bit(MT76_RESET, &phy->state)) {
++			ieee80211_return_txq(phy->hw, txq, false);
++			continue;
++		}
++
++		if (phy->offchannel)
+ 			continue;
+ 
+ 		q = phy->q_tx[qid];

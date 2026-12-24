@@ -1,0 +1,50 @@
+Subject: [PATCH] mt7996: clear stale non-MLO WOE PS from PS_SYNC bitmap
+
+MT7993 firmware emits UNI_PS_MULTI_CLIENT_INFO_BITMAP periodically for all
+stations, including single-link (non-MLO) peers bound to a WOE vport. When
+a non-MLO WOE peer enters PS via RX PM=1 fallback and later wakes via
+PS-Poll, management frame, or hdr_trans without GROUP_4, ignoring clear
+bits in the bitmap leaves ps_active=1 stuck until another CPU-visible
+data frame with PM=0 arrives.
+
+Keep ignoring bitmap sleep bits (asleep=1) for non-MLO peers and keep
+incrementing woe_ps_not_mlo for observability. For bound MT7993 (!sta->mlo)
+WOE stations currently marked asleep, accept bitmap awake (!asleep) sync to
+clear stale PS. Guard RX-fallback holds with a 40 ms window from rx_pm_at so
+an in-flight pre-sleep bitmap cannot race a fresh RX PM=1 transition.
+
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1036,7 +1036,8 @@
+ 	atomic_inc(&link->woe_ps_tag[tag][asleep]);
+ 	if (tag == UNI_PS_MULTI_CLIENT_INFO_BITMAP && !sta->mlo) {
+ 		atomic_inc(&link->woe_ps_not_mlo);
+-		return;
++		if (asleep || !is_mt7990(&dev->mt76) || !READ_ONCE(link->woe_vport))
++			return;
+ 	}
+ 	if (tag == UNI_PS_CLIENT_INFO) {
+ 		if (!asleep)
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -586,6 +586,20 @@
+ 	    mt76_wcid_ptr(dev, wcid->idx) != wcid ||
+ 	    (asleep && READ_ONCE(link->twt.flowid_mask)))
+ 		goto out;
++
++	/* Non-MLO MT7993 WOE STAs may wake via PS-Poll, mgmt, or hdr_trans
++	 * without GROUP_4. Accept bitmap awake sync only to clear stale PS,
++	 * never to race a fresh RX PM=1 sleep.
++	 */
++	if (source == MT7996_PS_BITMAP && !sta->mlo) {
++		if (asleep || !is_mt7990(&dev->mt76) ||
++		    !READ_ONCE(link->woe_vport) ||
++		    !test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++			goto out;
++		if (link->woe_rx_ps &&
++		    time_before(jiffies, link->rx_pm_at + msecs_to_jiffies(40)))
++			goto out;
++	}
+ 
+ 	/* Serialize the RX cache and firmware invalidation with PS transitions.
+ 	 * A pre-wake PM-set must never reappear when the link is rebound.

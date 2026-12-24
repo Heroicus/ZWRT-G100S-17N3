@@ -1,0 +1,21 @@
+From: ZWRT <dev@openwrt.org>
+Subject: [PATCH] mt76: mt7996: reset the MT7990 family at probe too
+
+mt7996_wfsys_reset() returned early on this chip family unless a full reset was
+running. When the driver was loaded again, the new firmware ran on a chip with
+old state and the first station to associate could miss its EAPOL frame.
+Reset the chip at probe, as for the other families. Verified on G100P (same
+MT7993 / is_mt7990 family as G100S-17N3) on both reload and cold boot.
+
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -804,9 +804,6 @@
+ 		return;
+ 	}
+ 
+-	if (!dev->recovery.hw_full_reset)
+-		return;
+-
+ 	mt76_set(dev, MT_WF_SUBSYS_RST,
+ 		 MT_WF_SUBSYS_RST_WHOLE_PATH_RST_REVERT |
+ 		 MT_WF_SUBSYS_RST_BYPASS_WFDMA_SLP_PROT |

@@ -497,7 +497,7 @@ int main(void)
         self.assertIn('uci -q set "wireless.${_dev}.tx_burst=0"', mesh_src)
         self.assertIn('set_wifi_default "wireless.${_dev}.vht_txop_ps" 0', mesh_src)
         self.assertIn('set_wifi_default "wireless.${_iface}.dtim_period" 1', mesh_src)
-        self.assertIn('uci -q set "wireless.${_iface}.uapsd=0"', mesh_src)
+        self.assertIn('uci -q set "wireless.${_iface}.uapsd=1"', mesh_src)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):
         params = extract_modparams_mt7996e(MT76_MAKEFILE.read_text())

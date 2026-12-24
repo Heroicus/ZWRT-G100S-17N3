@@ -412,9 +412,9 @@ json_get_var() {
             self.assertNotIn("wireless.radio0.tx_burst", out)
             self.assertNotIn("wireless.radio0.vht_txop_ps", out)
 
-            # 5G AP default_radio1 gets dtim_period=1 & uapsd=0; 2.4G default_radio0 remains unset
+            # 5G AP default_radio1 gets dtim_period=1 & uapsd=1; 2.4G default_radio0 remains unset
             self.assertEqual(out.get("wireless.default_radio1.dtim_period"), "1", board)
-            self.assertEqual(out.get("wireless.default_radio1.uapsd"), "0", board)
+            self.assertEqual(out.get("wireless.default_radio1.uapsd"), "1", board)
             self.assertNotIn("wireless.default_radio0.dtim_period", out)
             self.assertNotIn("wireless.default_radio0.uapsd", out)
 
@@ -461,6 +461,7 @@ json_get_var() {
         kv = {
             "system.@system[0].g100s_wifi_mesh_init": "1",
             "system.@system[0].g100s_wifi_lowlat_v213": "1",
+            "wireless.radio0": "wifi-device",
             "wireless.zte_wifi7_mlo.zte_owner": "zte-wifi7-v2",
         }
         stamp = "system.@system[0].g100s_wifi_mlo_lowlat_v221"
@@ -522,7 +523,8 @@ json_get_var() {
         self.assertEqual(out.get("wireless.radio1.tx_burst"), "0")
         self.assertEqual(out.get("wireless.radio1.vht_txop_ps"), "0")
         self.assertEqual(out.get("wireless.guest_5g.dtim_period"), "1")
-        self.assertEqual(out.get("wireless.guest_5g.uapsd"), "0")
+        self.assertEqual(out.get("wireless.guest_5g.uapsd"), "1")
+        self.assertEqual(out.get("wireless.default_radio1.uapsd"), "1")
         # Even a verified, managed section belongs to the Wi-Fi 7 engine.
         for state in (out, run_once()):
             self.assertEqual(
@@ -564,7 +566,7 @@ json_get_var() {
         self.assertEqual(out_v150.get("wireless.radio1.tx_burst"), "0")
         self.assertEqual(out_v150.get("wireless.radio1.vht_txop_ps"), "0")
         self.assertEqual(out_v150.get("wireless.default_radio1.dtim_period"), "1")
-        self.assertEqual(out_v150.get("wireless.default_radio1.uapsd"), "0")
+        self.assertEqual(out_v150.get("wireless.default_radio1.uapsd"), "1")
         self.assertNotIn("wireless.default_radio0.dtim_period", out_v150)
         self.assertNotIn("wireless.default_radio0.uapsd", out_v150)
 
@@ -722,10 +724,10 @@ json_get_var() {
         self.assertNotIn("wireless.wifi24.tx_burst", out)
         self.assertNotIn("wireless.wifi24.vht_txop_ps", out)
 
-        # 5G APs (named and anonymous with empty mode) get dtim_period=1 & uapsd=0; STA and 2.4G AP skipped
+        # 5G APs (named and anonymous with empty mode) get dtim_period=1 & uapsd=1; STA and 2.4G AP skipped
         for ap5 in ("ap5a", "@wifi-iface[3]"):
             self.assertEqual(out.get(f"wireless.{ap5}.dtim_period"), "1", ap5)
-            self.assertEqual(out.get(f"wireless.{ap5}.uapsd"), "0", ap5)
+            self.assertEqual(out.get(f"wireless.{ap5}.uapsd"), "1", ap5)
         for untouched_if in ("ap24", "sta5a", "ap6g"):
             self.assertNotIn(f"wireless.{untouched_if}.dtim_period", out)
             self.assertNotIn(f"wireless.{untouched_if}.uapsd", out)
@@ -750,7 +752,7 @@ json_get_var() {
         mutated.pop("wireless.radio1.he_mu_edca_ac_be_timer")
         mutated.pop("wireless.radio1.hostapd_options")
         mutated.pop("wireless.radio1.tx_burst")
-        mutated["wireless.default_radio1.uapsd"] = "1"
+        mutated["wireless.default_radio1.uapsd"] = "0"
         mutated["wireless.radio1.vht_txop_ps"] = "1"
         mutated["wireless.radio1.htmode"] = "EHT80"
         write_state(mutated)
@@ -1008,8 +1010,8 @@ json_get_var() {
             self.assertNotIn("wireless.zte_wifi7_mlo.dtim_period", out, case_name)
             self.assertNotIn("wireless.zte_wifi7_mlo.uapsd", out, case_name)
 
-        # 2. Matching 2.4 GHz peer AP with explicit dtim_period=3 and uapsd=1 must prevent
-        #    96-g100s-wifi-mesh from injecting conflicting dtim_period=1/uapsd=0 on 5 GHz peer AP,
+        # 2. Matching 2.4 GHz peer AP with explicit dtim_period=3 and uapsd=0 must prevent
+        #    96-g100s-wifi-mesh from injecting conflicting dtim_period=1/uapsd=1 on 5 GHz peer AP,
         #    while unrelated 5 GHz guest AP still gets lowlat defaults.
         kv_peer = self.factory_wireless()
         kv_peer.update(
@@ -1018,7 +1020,7 @@ json_get_var() {
                 "wireless.default_radio0.ssid": "DualHome",
                 "wireless.default_radio0.network": "lan",
                 "wireless.default_radio0.dtim_period": "3",
-                "wireless.default_radio0.uapsd": "1",
+                "wireless.default_radio0.uapsd": "0",
                 "wireless.default_radio1.ssid": "DualHome",
                 "wireless.default_radio1.network": "lan",
                 "wireless.guest_5g": "wifi-iface",
@@ -1032,17 +1034,17 @@ json_get_var() {
         self.assertNotIn("wireless.default_radio1.dtim_period", out_peer)
         self.assertNotIn("wireless.default_radio1.uapsd", out_peer)
         self.assertEqual(out_peer.get("wireless.default_radio0.dtim_period"), "3")
-        self.assertEqual(out_peer.get("wireless.default_radio0.uapsd"), "1")
+        self.assertEqual(out_peer.get("wireless.default_radio0.uapsd"), "0")
         self.assertEqual(out_peer.get("wireless.guest_5g.dtim_period"), "1")
-        self.assertEqual(out_peer.get("wireless.guest_5g.uapsd"), "0")
+        self.assertEqual(out_peer.get("wireless.guest_5g.uapsd"), "1")
 
-        # 2b. 2.4 GHz peer with uapsd_advertisement_enabled=on only -> 5 GHz skips uapsd=0, fills dtim_period=1
+        # 2b. 2.4 GHz peer with uapsd_advertisement_enabled=off only -> 5 GHz skips uapsd=1, fills dtim_period=1
         kv_peer_u = self.factory_wireless()
         kv_peer_u.update(
             {
                 "system.@system[0].g100s_wifi_mesh_init": "1",
                 "wireless.default_radio0.ssid": "DualHome",
-                "wireless.default_radio0.uapsd_advertisement_enabled": "on",
+                "wireless.default_radio0.uapsd_advertisement_enabled": "off",
                 "wireless.default_radio1.ssid": "DualHome",
             }
         )

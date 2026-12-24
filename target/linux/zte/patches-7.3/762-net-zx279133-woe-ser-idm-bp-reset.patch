@@ -1,0 +1,182 @@
+From: FerroOS <dev@openwrt.org>
+Subject: [PATCH] net: zx279133: fix WOE SER IDM BP reset strobe and RX ring quiesce
+
+Port the verified ZX279133 WOE SER recovery fixes from upstream 9af2f68bb6
+on top of patches 428/737/745/746/758/760 without modifying them in place:
+
+- Fix ZX133_IDM_WOE_BP_RPTR_RST(b) strobe from 1U to BIT(16)
+  (ZX133_IDM_WOE_BP_RPTR_RST_EN) so IDM actually loads 0 into BP_RD_PTR
+  instead of leaving it stale after SER (which shrank the TX BP ring to
+  4095 - stale_rd).
+- Pulse per-band active-low CRM IDM WOE reset (0x2c0010, BIT(25+b)|BIT(28+b))
+  and poll IDM prefetch FIFO left (0x04d8+4*b) to 0, then poll BP_RD_PTR==0.
+- Log post-SER bp_rd/bp_wr/bp_fifo/tok_rd/tok_wr telemetry after releasing
+  locks.
+- Clear ZX133_WOE_RX_RING_EN (0x5000) before pulsing 0x4ffc RX pointer reset
+  and zero RX_DESC_Q_WR last; clear ZX133_WOE_PTR_SET_EN (0x4d98) before
+  releasing 0x4ffc gate/ptr_clr in woe_set_ser_mode(..., 0).
+
+Preserve 745 paired_ports/ser_held/needs_tx_reset and 746 cpu_dmad_consumed
+invariants.
+
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -262,6 +262,9 @@
+ #define ZX133_IDM_WOE_BP_SER		0x047cU
+ #define ZX133_IDM_WOE_BP_FILL_MAX_LEN	0x04c4U
+ #define ZX133_IDM_WOE_BP_RPTR_RST(b)	(0x04ccU + 0x04U * (b))
++#define   ZX133_IDM_WOE_BP_RPTR_RST_EN	((u32)BIT(16)) /* [16]=load_en, [15:0]=target rptr */
++#define ZX133_IDM_WOE_BP_FIFO_LEFT(b)	(0x04d8U + 0x04U * (b)) /* [8:0]=IDM prefetch FIFO count */
++#define ZX133_CRM_IDM_WOE_RST		0x2c0010U /* active-low BIT(25+b)|BIT(28+b) per-band IDM WOE reset */
+ #define ZX_IDM_REORDER_RLS_ACK01	0x007cU /* [15:0]=ring0, [31:16]=ring1 */
+ #define ZX_IDM_REORDER_RLS_CNT0		0x008cU
+ #define ZX_IDM_REORDER_RLS_CNT1		0x00f8U
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -2665,6 +2665,14 @@
+ 		writel(v, w->base + ZX133_WOE_RX_RING_SER_EN);
+ 		(void)readl(w->base + ZX133_WOE_RX_RING_SER_EN);
+ 		if (!mode) {
++			/*
++			 * OEM np.ko:woe_rx_ring_ser_part2 (@0x138f0): clear
++			 * 0x5004 (already done above) -> ensure 0x4d98 BIT(r)=0
++			 * -> clear 0x4ffc gate/ptr_clr before woe_enable() sets
++			 * 0x5000 RX_RING_EN BIT(r)=1.
++			 */
++			v = readl(w->base + ZX133_WOE_PTR_SET_EN);
++			writel(v & ~BIT(ring), w->base + ZX133_WOE_PTR_SET_EN);
+ 			v = readl(w->base + ZX133_WOE_RX_SER_CTRL);
+ 			writel(v & ~(ZX133_WOE_RX_SER_GATE(ring) |
+ 				     ZX133_WOE_RX_SER_PTR_CLR(ring)),
+@@ -2723,6 +2731,9 @@
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+ 	struct zte_woe_port_ctx *p;
+ 	unsigned long flags;
++	bool log_tx_reset = false;
++	u32 pre_bp_rd = 0, pre_fifo = 0, post_bp_rd = 0;
++	u32 post_bp_wr = 0, post_fifo = 0, post_tok_rd = 0, post_tok_wr = 0;
+ 	u32 v = 0;
+ 
+ 	if (!zte_woe_port_valid(w, woe_id))
+@@ -2773,6 +2784,7 @@
+ 	} else {
+ 		u32 band = zte_woe_133_band(woe_id);
+ 		u32 ring = zte_woe_133_ring(woe_id);
++		void __iomem *nppt = zx279133_wifi_get_nppt_base();
+ 		void __iomem *idm = zte_woe_idm_base();
+ 		u32 clr_bits = BIT(6U + ring) | BIT(12U + band) |
+ 			       BIT(17U + band);
+@@ -2790,19 +2802,61 @@
+ 		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_RD_UPD(band));
+ 		writel(0U, w->base + ZX133_WOE_TX_TXD_RING_RD(ring));
+ 		if (idm) {
++			u32 v_poll = 0;
++
++			pre_bp_rd = readl(idm + ZX133_IDM_WOE_BP_RD_PTR(band));
++			pre_fifo = readl(idm + ZX133_IDM_WOE_BP_FIFO_LEFT(band)) &
++				   0x1ffU;
+ 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
+ 			       idm + ZX133_IDM_WOE_BP_SER);
+-			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++			if (nppt) {
++				u32 crm_bits = BIT(25U + band) | BIT(28U + band);
++
++				/*
++				 * OEM np.ko:woe_demo_tx_idm_ser (@0x12888..0x12930):
++				 * pulse per-band active-low CRM IDM WOE reset
++				 * until IDM prefetch FIFO drains to 0.
++				 */
++				writel(readl(nppt + ZX133_CRM_IDM_WOE_RST) &
++				       ~crm_bits,
++				       nppt + ZX133_CRM_IDM_WOE_RST);
++				(void)readl_poll_timeout_atomic(
++					idm + ZX133_IDM_WOE_BP_FIFO_LEFT(band),
++					v_poll, (v_poll & 0x1ffU) == 0U,
++					10, 5000);
++				writel(readl(nppt + ZX133_CRM_IDM_WOE_RST) |
++				       crm_bits,
++				       nppt + ZX133_CRM_IDM_WOE_RST);
++			}
++			/*
++			 * OEM np.ko:idm_woe_set_band_bp_rptr_cfg (@0x32408):
++			 * BIT(16) loads [15:0] (0) into BP_RD_PTR; writing 1U
++			 * left BP_RD_PTR stale and shrank the TX BP ring to
++			 * (4095 - stale_rd) after SER.
++			 */
++			writel(ZX133_IDM_WOE_BP_RPTR_RST_EN,
++			       idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+ 			udelay(5);
+ 			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++			(void)readl_poll_timeout_atomic(
++				idm + ZX133_IDM_WOE_BP_RD_PTR(band),
++				v_poll, v_poll == 0U, 5, 1000);
+ 		}
+ 		zte_woe_seed_tx_rings_locked(p);
+-		if (idm)
++		if (idm) {
++			post_bp_rd = readl(idm + ZX133_IDM_WOE_BP_RD_PTR(band));
++			post_bp_wr = readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++			post_fifo = readl(idm + ZX133_IDM_WOE_BP_FIFO_LEFT(band)) &
++				    0x1ffU;
+ 			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
+ 			       idm + ZX133_IDM_WOE_BP_SER);
++		}
++		post_tok_rd = readl(w->base + ZX133_WOE_TX_TOK_RING_RD(band));
++		post_tok_wr = readl(w->base + ZX133_WOE_TX_TOK_RING_WR(band));
+ 		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
+ 		       w->base + ZX133_WOE_PTR_SET_EN);
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++		log_tx_reset = true;
+ 	}
+ 	p->deferred_head = 0;
+ 	p->deferred_tail = 0;
+@@ -2821,6 +2875,12 @@
+ 	if (w->paired_ports && !READ_ONCE(p->enabled) && READ_ONCE(p->ser_held))
+ 		WRITE_ONCE(p->needs_tx_reset, false);
+ 	spin_unlock_irqrestore(&p->tx_lock, flags);
++	if (log_tx_reset)
++		dev_info_ratelimited(w->dev,
++				     "WOE%u SER tx_reset: bp_rd %u->%u bp_wr=%u bp_fifo %u->%u tok_rd=%u tok_wr=%u\n",
++				     woe_id, pre_bp_rd, post_bp_rd, post_bp_wr,
++				     pre_fifo, post_fifo, post_tok_rd,
++				     post_tok_wr);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(woe_ser_reset_tx);
+@@ -2863,13 +2923,24 @@
+ 		u32 v;
+ 
+ 		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		/*
++		 * OEM np.ko:woe_rx_ring_ser_part1 (@0x13634): MUST clear
++		 * 0x5000 RX_RING_EN BIT(ring) BEFORE pulsing 0x4ffc BIT(6+ring)
++		 * rptr_clear and zeroing RX pointers; otherwise active RXQM
++		 * retains its pre-SER internal read cursor. woe_enable(i, 1)
++		 * restores 0x5000 BIT(ring) after woe_set_ser_mode(i, 0).
++		 */
++		v = readl(w->base + ZX133_WOE_RX_RING_EN);
++		writel(v & ~BIT(ring), w->base + ZX133_WOE_RX_RING_EN);
++		(void)readl(w->base + ZX133_WOE_RX_RING_EN);
++
+ 		/* Keep 0x4ffc BIT(12+ring) read-empty gate held until SER exit */
+ 		v = readl(w->base + ZX133_WOE_RX_SER_CTRL) |
+ 		    ZX133_WOE_RX_SER_GATE(ring);
+ 		writel(v | ZX133_WOE_RX_SER_PTR_CLR(ring),
+ 		       w->base + ZX133_WOE_RX_SER_CTRL);
+ 		(void)readl(w->base + ZX133_WOE_RX_SER_CTRL);
+-		udelay(5);
++		udelay(10);
+ 		writel(v & ~ZX133_WOE_RX_SER_PTR_CLR(ring),
+ 		       w->base + ZX133_WOE_RX_SER_CTRL);
+ 		(void)readl(w->base + ZX133_WOE_RX_SER_CTRL);
+@@ -2878,9 +2949,9 @@
+ 		       w->base + ZX133_WOE_PTR_SET_EN);
+ 		writel(0U, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
+ 		writel(0U, w->base + ZX133_WOE_RX_RD_UPD_WOE(ring));
+-		writel(0U, w->base + ZX133_WOE_RX_DESC_Q_WR(ring));
+ 		writel(0U, w->base + ZX133_WOE_RX_DESC_Q_RD(ring));
+ 		writel(0U, w->base + ZX133_WOE_RX_CUR_PTR(ring));
++		writel(0U, w->base + ZX133_WOE_RX_DESC_Q_WR(ring));
+ 		(void)readl(w->base + ZX133_WOE_RX_CUR_PTR(ring));
+ 		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(ring),
+ 		       w->base + ZX133_WOE_PTR_SET_EN);

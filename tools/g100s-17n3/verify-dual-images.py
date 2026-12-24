@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "5.0.6"
-WIRE_VERSION = "5.0.6"
-SEQUENCE = 506
+VERSION = "5.0.7"
+WIRE_VERSION = "5.0.7"
+SEQUENCE = 507
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -477,7 +477,7 @@ def manifest(path):
         require(sep and name and version and name not in packages, f"Bad manifest line: {line}")
         packages[name] = version
     for name in ("kernel", COMPANION, "kmod-mt7996e", "kmod-zte-npu", "kmod-zte-npu-pon",
-                 "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
+                 "kmod-cfg80211", "kmod-mac80211", "kmod-nf-flow", "kmod-nft-offload", "wpad-openssl",
                  "hostapd-common", "wifi-scripts",
                  "usteer", "zte-core", "ferro-web", "ferro-base-defaults", "zte-miniolt",
                  "netifd", "kmod-npu-tun", "rpcd", "uhttpd",
@@ -499,7 +499,7 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
-                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 5.0.6 manifest: {pkg_name}")
+                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 5.0.7 manifest: {pkg_name}")
     for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
@@ -508,7 +508,7 @@ def manifest(path):
     for feed_only in sorted(FEED_COMPAT_PACKAGES):
         require(feed_only not in packages, f"Feed-only compat package in ROM manifest: {feed_only}")
     # Kernel and in-tree Linux kmods share LINUX_RELEASE for this build;
-    # out-of-tree kmod-mac80211 (PKG_RELEASE:=11) and kmod-mt7996e
+    # out-of-tree kmod-mac80211 and kmod-mt7996e
     # carry their own package release counters.
     for name, minimum in (("kernel", 31), ("kmod-zte-npu", 31), ("kmod-zte-npu-pon", 31),
                           ("kmod-zte-zx279201", 31), ("kmod-nf-flow", 31),
@@ -516,23 +516,24 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 31),
                           ("kmod-fs-cifs", 31), ("kmod-fs-netfs", 31),
                           ("kmod-fs-ntfs3", 31),
-                          ("kmod-mt7996e", 24), ("kmod-mac80211", 12), ("wpad-openssl", 13),
-                          ("hostapd-common", 13), ("wifi-scripts", 7),
-                          ("usteer", 5), ("zte-core", 2), ("ferro-web", 1), ("zte-miniolt", 6),
+                          ("kmod-mt7996e", 25), ("kmod-cfg80211", 13), ("kmod-mac80211", 13),
+                          ("wpad-openssl", 14),
+                          ("hostapd-common", 14), ("wifi-scripts", 8),
+                          ("usteer", 5), ("zte-core", 3), ("ferro-web", 1), ("zte-miniolt", 6),
                           ("netifd", 3), ("firewall4", 6), ("zte-pon-core", 19), ("zte-pon-tools", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
-                          ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 6),
+                          ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 7),
                           ("sqm-npu-policy", 31), ("zte-iptv-msd", 6),
-                          ("zmeshd", 16), ("zmeshd-ir", 16), ("zmesh-ctl", 16),
-                          ("zmesh-agent", 7),
-                          ("zte-fttrd", 22), ("ferro-ipsec-gw", 7), ("nftables-json", 4),
+                          ("zmeshd", 17), ("zmeshd-ir", 17), ("zmesh-ctl", 17),
+                          ("zmesh-agent", 8),
+                          ("zte-fttrd", 23), ("ferro-ipsec-gw", 7), ("nftables-json", 4),
                           ("strongswan-mod-x509", 1), ("odhcpd-ipv6only", 3)):
         suffix = re.search(r"(?:^|-r)(\d+)$", packages[name])
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            "zte-core and ferro-web are not from the FerroOS 5.0.6 release")
+            "zte-core and ferro-web are not from the FerroOS 5.0.7 release")
     return packages
 
 
@@ -631,8 +632,8 @@ def check_ui_helpers(listing, read):
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
     defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v5.0.6/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v5.0.6 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
+    require(b"kmods/v5.0.7/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
+            "Missing v5.0.7 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
     require(b"/etc/init.d/ttyd disable" not in defaults_95,
             "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
     require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
@@ -670,7 +671,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 5.0.6)")
+            "Missing or unexpected etc/zwrt_version (expected 5.0.7)")
     series = ".".join(VERSION.split(".")[:2])
     require(f"FerroOS {series} · 铁核 · ZFP V4.0".encode() in read("etc/banner"),
             "Stale FerroOS banner in base-files")
@@ -680,13 +681,13 @@ def check_ui_helpers(listing, read):
     defaults_96 = read("etc/uci-defaults/96-ferro-apid")
     require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
             b"uhttpd.main.home='/www'" in defaults_96,
-            "Missing FerroOS 5.0.6 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
+            "Missing FerroOS 5.0.7 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
     root_idx = read("www/index.html")
     require(b"/ferro/" in root_idx and b"location.replace" in root_idx,
             "Missing / -> /ferro/ instant redirect in www/index.html")
     ferro_idx = read("www/ferro/index.html")
-    require(b"FerroOS 5.0.6" in ferro_idx and b"./main.js" in ferro_idx,
-            "Missing FerroOS 5.0.6 cockpit www/ferro/index.html")
+    require(b"FerroOS 5.0.7" in ferro_idx and b"./main.js" in ferro_idx,
+            "Missing FerroOS 5.0.7 cockpit www/ferro/index.html")
     require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
             "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
@@ -694,7 +695,7 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
-            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 5.0.6 ROM")
+            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 5.0.7 ROM")
     for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
         pattern = mod.replace("_", "[-_]")
         require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),
@@ -1016,6 +1017,8 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
                            b"mld5_ptk_ready=%u woe_vport=%u", b"zte_mld5_mlo:",
                            b"zte_mld5_direct:", b"zte_mld5_all:", b"zte_mld2:",
                            b"ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u",
+                           b"mlo_fl=%u host_cross=%u host_fl_cross=%u hw_cross_band=%u",
+                           b"no_try=%u no_try_ps=%u",
                            b"ps_gate: rx=", b"ps_drain: capped=", b"ps_timing: queue_max_us=",
                            b"wake_suppressed=%u", *(symbol + b"\0" for symbol in MLD_LEASE_SYMBOLS),
                            b"ieee80211_sta_ps_aql_limit\0", b"ieee80211_sta_ps_backlog\0",

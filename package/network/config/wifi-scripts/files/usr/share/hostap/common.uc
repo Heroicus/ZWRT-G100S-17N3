@@ -82,6 +82,33 @@ function wdev_set_radio_mask(name, mask)
 	});
 }
 
+/* limit in dBm, < 0: no limit ("auto"), null: do not touch it */
+function wdev_set_txpower(name, txpower)
+{
+	if (txpower == null)
+		return;
+
+	let req = {
+		dev: name,
+		wiphy_tx_power_setting: 0, /* NL80211_TX_POWER_AUTOMATIC */
+	};
+	if (txpower >= 0) {
+		req.wiphy_tx_power_setting = 2; /* NL80211_TX_POWER_FIXED */
+		req.wiphy_tx_power_level = txpower * 100;
+	}
+
+	nl80211.request(nl80211.const.NL80211_CMD_SET_WIPHY, 0, req);
+}
+
+/* An MLD has one limit for all its links: use the lowest of its radios */
+function txpower_min(a, b)
+{
+	if (a == null || b == null)
+		return a ?? b;
+
+	return a < 0 || b < 0 ? max(a, b) : min(a, b);
+}
+
 function wdev_create(phy, name, data)
 {
 	let phyidx = int(readfile(`/sys/class/ieee80211/${phy}/index`));
@@ -130,6 +157,12 @@ function wdev_create(phy, name, data)
 		nl80211.request(nl80211.const.NL80211_CMD_SET_POWER_SAVE, 0,
 			{ dev: name, ps_state: data.powersave ? 1 : 0});
 	}
+
+	/*
+	 * Before the interface has a channel: without a limit of its own it
+	 * would lift the one of the radio for the other interfaces.
+	 */
+	wdev_set_txpower(name, data.txpower);
 
 	return null;
 }
@@ -413,6 +446,11 @@ function is_equal(val1, val2) {
 	}
 }
 
+/* A new txpower alone does not need a new interface */
+function wdev_config_equal(old_config, new_config) {
+	return is_equal({ ...old_config, txpower: new_config.txpower }, new_config);
+}
+
 function vlist_new(cb) {
 	return proto({
 		cb: cb,
@@ -420,4 +458,4 @@ function vlist_new(cb) {
 	}, vlist_proto);
 }
 
-export { wdev_remove, wdev_create, wdev_set_mesh_params, wdev_set_radio_mask, wdev_set_up, is_equal, vlist_new, phy_is_fullmac, phy_open };
+export { wdev_remove, wdev_create, wdev_set_mesh_params, wdev_set_radio_mask, wdev_set_txpower, txpower_min, wdev_set_up, is_equal, wdev_config_equal, vlist_new, phy_is_fullmac, phy_open };

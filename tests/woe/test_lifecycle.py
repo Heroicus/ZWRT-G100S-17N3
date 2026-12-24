@@ -215,11 +215,10 @@ int main(void) {
             subprocess.run(["tar", "-xf", "-", "--strip-components=1"], cwd=tmp, input=raw, check=True)
             for folder in (MT76 / "patches", WOE / "patches"):
                 for patch in sorted(folder.glob("*.patch")):
-                    cmd = ["patch", "-f", "-p1", "-i", str(patch)]
-                    if folder.parent == WOE:
-                        cmd.extend(["-F", "0"])
+                    cmd = ["patch", "-p1", "-f", "-F", "0", "-i", str(patch)]
                     result = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, f"{patch.name}: {result.stdout} {result.stderr}")
+                    self.assertNotRegex(result.stdout + result.stderr, r"(?i)\b(offset|fuzz)\b", patch.name)
             base = Path(tmp)
             self.assertIn("mt76_chip(dev) == 0x7993", (base / "mt76_connac.h").read_text())
             init = (base / "mt7996/init.c").read_text()

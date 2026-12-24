@@ -815,6 +815,50 @@ int main(void) {
 """
 
 
+NONMLO_WAKE = TCF_SETUP + r"""
+static void tick(unsigned int delta) {
+    struct delayed_work *w=&ctx.ps.work;
+    assert(w->queued);
+    jiffies+=delta; w->queued=false;
+    w->work.fn(&w->work);
+    assert(!held && !readers && !ctx.ps.io.busy);
+}
+int main(void) {
+    struct mt7996_woe_ps_peer *p=&ctx.ps.peers[1];
+    attach();
+    notify(&a,true,false);
+    assert(p->holding && stas[7].hold && stas[7].cap==MT7996_PS_AQL_US);
+    assert(drain()==1 && target[17]);
+
+    /* Non-MLO 5G STA wake uses 8 ms debounce instead of 40 ms MLO hold. */
+    notify(&a,false,true);
+    tick(0);
+    assert(target[17] && p->pending && ctx.ps.work.delay==MT7996_PS_WAKE_HOLD_NONMLO_MS);
+    tick(MT7996_PS_WAKE_HOLD_NONMLO_MS - 1);
+    assert(target[17] && p->pending && ctx.ps.work.delay==1);
+
+    /* Micro-doze inside 8 ms increments woe_wake_suppressed and stays asleep. */
+    notify(&a,true,false);
+    assert(dev.woe_wake_suppressed==1);
+    tick(0);
+    assert(target[17] && !p->pending && p->holding);
+
+    /* After 8 ms with empty queue, IDM/DMAD drain clears promptly to HW direct TX. */
+    mock_hw.valid=true; mock_hw.idm_started=10; mock_hw.idm_done=10;
+    mock_hw.idm_pending=0; mock_hw.dmad_submitted=5; mock_hw.dmad_consumed=5;
+    notify(&a,false,true);
+    tick(0);
+    assert(ctx.ps.work.delay==MT7996_PS_WAKE_HOLD_NONMLO_MS);
+    tick(MT7996_PS_WAKE_HOLD_NONMLO_MS);
+    assert(target[17] && p->hold_zero && p->pending);
+    tick(1);
+    assert(!target[17] && !p->holding && !stas[7].hold && !stas[7].cap && p->quiet==1);
+    finish();
+    return 0;
+}
+"""
+
+
 class PowerDispatchTests(unittest.TestCase):
     def run_case(self, case):
         with tempfile.TemporaryDirectory() as tmp:
@@ -827,6 +871,9 @@ class PowerDispatchTests(unittest.TestCase):
                             '-x', 'c', '-', '-o', exe], input=pre+TYPES+FIXTURE+LOGIC+HELPERS+case,
                            text=True, check=True)
             subprocess.run([exe], cwd=tmp, check=True, timeout=6)
+
+    def test_non_mlo_fast_wake_hold(self):
+        self.run_case(NONMLO_WAKE)
 
     def test_mlo_wake_hold_drain_and_qualified_rearm(self):
         self.run_case(MLO)

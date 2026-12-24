@@ -246,11 +246,10 @@ class RoamUciSafetyTests(unittest.TestCase):
             h_usteer_before = hashlib.sha256(usteer_cfg.read_bytes()).hexdigest()
             h_wireless_before = hashlib.sha256(wireless_cfg.read_bytes()).hexdigest()
 
-            def run_load(roam_content):
+            def run_load(roam_content, mesh=False):
                 zte_roam_cfg.write_text(roam_content)
                 log = root / 'ubus.log'
-                if log.exists():
-                    log.unlink()
+                log.write_text("")
                 # Extract functions from usteer.init and run with minimal stubs
                 script = f"""
 set -e
@@ -263,6 +262,7 @@ uci() {{
     case "$key" in
         usteer.@usteer[-1].network) echo "lan" ;;
         usteer.@usteer[-1].enabled) echo "1" ;;
+        zte_mesh.global.enabled) echo "{int(mesh)}" ;;
         zte_roam.global.*)
             opt="${{key#zte_roam.global.}}"
             sed -nE "s/^[[:space:]]*option[[:space:]]+$opt[[:space:]]+'([^']*)'/\\1/p" "$CFG_DIR/zte_roam" | head -n 1
@@ -300,8 +300,10 @@ load_config
                 subprocess.run(['sh', '-c', script], check=True)
                 return [l for l in log.read_text().splitlines() if l.strip()]
 
-            # Case A: enabled='0' -> ONLY set_config, NEVER update_config
-            calls_off = run_load(cfg_text)
+            # No active role: a standalone AP must not touch usteer.
+            self.assertEqual(run_load(cfg_text), [])
+            # Mesh still needs set_config, but not the disabled roam overlay.
+            calls_off = run_load(cfg_text, mesh=True)
             self.assertEqual(len(calls_off), 1)
             self.assertTrue(calls_off[0].startswith('call usteer set_config '))
 

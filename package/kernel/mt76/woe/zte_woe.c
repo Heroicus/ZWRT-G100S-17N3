@@ -89,6 +89,7 @@ struct mt7996_woe_band {
 #define MT7996_PS_DRAIN_MS      100U
 #define MT7996_PS_CLEAR_MS      250U
 #define MT7996_PS_WAKE_HOLD_MS  40U
+#define MT7996_PS_WAKE_HOLD_NONMLO_MS 8U
 #define MT7996_MLO_REARMS       2U
 struct mt7996_ps_hw_snap {
 	u64 idm_started, idm_done;
@@ -134,6 +135,13 @@ struct mt7996_woe_ps_peer {
 	unsigned long wake_at;
 	u8 retries;
 };
+
+static inline unsigned int
+mt7996_ps_wake_hold_ms(const struct mt7996_woe_ps_peer *peer)
+{
+	return peer->mlo ? MT7996_PS_WAKE_HOLD_MS :
+			   MT7996_PS_WAKE_HOLD_NONMLO_MS;
+}
 
 struct mt7996_woe_ps {
 	struct delayed_work work;
@@ -310,7 +318,8 @@ static void mt7996_woe_ps_request(struct mt7996_woe_ps *ps,
 		return;
 	if (asleep) {
 		if (peer->pending && peer->applied &&
-		    ktime_us_delta(ktime_get(), peer->queued_at) < MT7996_PS_WAKE_HOLD_MS * 1000)
+		    ktime_us_delta(ktime_get(), peer->queued_at) <
+			mt7996_ps_wake_hold_ms(peer) * 1000)
 			atomic_inc(&ps->dev->woe_wake_suppressed);
 		/* A wake racing an undispatched sleep must still cross IDM. */
 		peer->sleep_pending = true;
@@ -697,7 +706,7 @@ static bool mt7996_ps_wake_ready(struct mt7996_woe_ps *ps,
 	bool ready;
 	s64 left;
 
-	left = MT7996_PS_WAKE_HOLD_MS * 1000 -
+	left = mt7996_ps_wake_hold_ms(peer) * 1000 -
 		ktime_us_delta(ktime_get(), peer->queued_at);
 	if (left > 0) {
 		mt7996_ps_defer(peer, msecs_to_jiffies((left + 999) / 1000));
@@ -2043,7 +2052,8 @@ void mt7996_zte_woe_exit(struct mt7996_dev *dev)
 	dev->mt76.woe_ops = NULL;
 }
 
-bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id)
+bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id,
+				   struct mt76_wcid *wcid)
 {
 	struct mt7996_zte_woe_ctx *ctx = dev->mt76.woe;
 	struct mt7996_zte_woe_free_batch *batch;
@@ -2060,6 +2070,15 @@ bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id)
 		if (!b->configured)
 			continue;
 		if (token_id >= b->token_start && token_id <= b->token_end) {
+			/* The token range identifies the ingress WOE ring;
+			 * the TX_FREE PAIR need not name that radio.
+			 */
+			if (unlikely(wcid && wcid->sta && wcid->phy_idx != i)) {
+				struct mt7996_sta_link *link;
+
+				link = container_of(wcid, struct mt7996_sta_link, wcid);
+				atomic_inc(&link->hw_cross_band);
+			}
 			batch->tokens[i][batch->count[i]++] = token_id;
 			if (batch->count[i] == MT7996_ZTE_WOE_BATCH_MAX)
 				mt7996_woe_drain_free(b, batch, true);

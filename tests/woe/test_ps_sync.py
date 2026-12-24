@@ -47,13 +47,14 @@ def prepare(work):
     sources(work)
     if os.environ.get('MT76_ARCHIVE', '-') == '-':
         src = Path(os.environ['MT76_AFTER_212'])
-        for name in ('mt76.h', 'mt76_connac_mcu.h', 'mt76_connac3_mac.h',
+        for name in ('mt76.h', 'mt76_connac.h', 'mt76_connac_mcu.h', 'mt76_connac3_mac.h',
                      'tx.c', 'mac80211.c', 'mt7996/mcu.c',
                      'mt7996/mcu.h', 'mt7996/mac.c', 'mt7996/mmio.c',
                      'mt7996/debugfs.c'):
             (work / name).write_bytes((src / name).read_bytes())
-    for n in (*range(215, 221), 222, 223, 224, 225, 226, 227, 228, 230, 231, 232, 233, 234, 235):
-        apply_patch(next(PATCHES.glob(f'{n}-*.patch')), work)
+    for path in sorted(PATCHES.glob('*.patch')):
+        if int(path.name.split('-', 1)[0]) >= 215:
+            apply_patch(path, work)
 
 
 PRE = r"""
@@ -419,6 +420,60 @@ int main(void) {
     assert(d->fw_bad+d->fw_exact+d->fw_plus4+d->fw_other==d->frames-3);
     assert(d->bm_first==chip.woe_ps_uni[2] && d->bm_plus4==8);
     assert(d->bad_hdr+d->bad_span+d->bad_body+d->bad_count==chip.woe_ps_bad);
+    return 0;
+}
+"""
+
+BITMAP_CASES = r"""
+int main(void)
+{
+    u8 packet[124] = { [0]=124, [32]=92, [48]=2, [50]=69, [52]=BIT(6) };
+    struct sk_buff skb = {.data=packet, .len=sizeof(packet)};
+    struct mt7996_ps_frame_stats *d = &chip.woe_ps_frame;
+    struct ieee80211_sta *sta = &stas[1].sta;
+    struct mt7996_sta *m = &mstas[1];
+    struct mt7996_sta_link *hi = &m->deflink, *lo = &links[2];
+
+    init();
+    dev->wcid[4]=NULL;
+    sta->valid_links=3;
+    m->deflink_id=1; m->seclink_id=0;
+    m->link[1]=hi; m->link[0]=lo;
+    hi->wcid=(struct mt76_wcid){.sta=true,.link_valid=true,.idx=5,.link_id=1,
+        .peer=sta,.phy_idx=1,.def_wcid=&hi->wcid};
+    lo->wcid=(struct mt76_wcid){.sta=true,.link_valid=true,.idx=6,.link_id=0,
+        .peer=sta,.phy_idx=0,.def_wcid=&hi->wcid};
+    dev->wcid[5]=&hi->wcid; dev->wcid[6]=&lo->wcid;
+
+    for (unsigned i=0; i<1677; i++)
+        mt7996_mcu_rx_ps_sync(&chip,&skb);
+    assert(d->bm69_zero7==1677 && d->bm69_in7==1677 && !d->bm69_bad7);
+    assert(!chip.woe_ps_bad && !d->bad_hdr && !d->bad_after2);
+    assert(hi->woe_ps_wake==1677 && lo->woe_ps_sleep==1677);
+    assert(!test_bit(MT_WCID_FLAG_PS,&hi->wcid.flags) && asleep(2));
+    assert(test_bit(MT_WCID_FLAG_MLO_AWAKE,&hi->wcid.flags));
+    packet[52]=BIT(5);
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    assert(test_bit(MT_WCID_FLAG_PS,&hi->wcid.flags) && !asleep(2));
+    packet[52]=BIT(5)|BIT(6);
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    assert(!test_bit(MT_WCID_FLAG_MLO_AWAKE,&hi->wcid.flags));
+
+    /* Non-zero inner tail, mismatched lengths and other chips stay errors.
+     * A real second TLV still runs, even after an odd-length bitmap. */
+    packet[123]=1;
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    packet[123]=0; packet[0]=123;
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    packet[0]=124; packet[32]=91;
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    packet[32]=92; match_chip=false;
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    assert(d->bad_hdr==4 && d->bad_after2==4 && d->bm69_bad7==1);
+    match_chip=true; packet[117]=2; packet[119]=5; packet[121]=0;
+    mt7996_mcu_rx_ps_sync(&chip,&skb);
+    assert(!asleep(2) && !test_bit(MT_WCID_FLAG_PS,&hi->wcid.flags));
+    assert(chip.woe_ps_bad==4 && !in_rcu && !in_bh);
     return 0;
 }
 """
@@ -956,7 +1011,76 @@ int main(void)
 """
 
 
+NONMLO_BITMAP_CASES = PS_HELPERS + r"""
+int main(void)
+{
+    const u8 bm_sleep[] = {2, 0, 5, 0, BIT(3)};
+    const u8 bm_awake[] = {2, 0, 5, 0, 0};
+    struct mt7996_sta_link *l = &links[0]; /* non-MLO, wcid=3 */
+
+    init();
+    dev->wcid[4] = NULL;
+    dev->wcid[5] = NULL;
+    match_chip = true;
+    l->woe_vport = 20;
+    l->woe_pm_fallback = true;
+    l->wcid.phy_idx = 1;
+
+    /* Unbound or non-MT7993 non-MLO ignores bitmap awake/sleep. */
+    observation(0, true);
+    assert(asleep(0) && l->woe_rx_ps && l->rx_pm == 2);
+    l->woe_vport = 0;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(asleep(0) && l->woe_ps_not_mlo == 1 && !l->woe_ps_wake);
+    l->woe_vport = 20;
+    match_chip = false;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(asleep(0) && l->woe_ps_not_mlo == 2 && !l->woe_ps_wake);
+    match_chip = true;
+
+    /* Bitmap sleep (t2_1) stays ignored for non-MLO even when bound. */
+    l->rx_pm_at = jiffies;
+    jiffies += 50;
+    observation(0, false);
+    assert(!asleep(0));
+    report(bm_sleep, sizeof(bm_sleep), 0);
+    assert(!asleep(0) && l->woe_ps_not_mlo == 3 && !l->woe_ps_sleep);
+
+    /* Fresh RX PM=1 (<40 ms): in-flight pre-sleep bitmap awake must not race. */
+    observation(0, true);
+    int ev0 = events;
+    jiffies += 39;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(asleep(0) && l->woe_rx_ps && l->rx_pm == 2 && events == ev0 && !l->woe_ps_wake);
+
+    /* At >=40 ms, bitmap awake clears stale ps_active=1 (e.g. PS-Poll/hdr_trans wake). */
+    jiffies += 1;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && !l->woe_rx_ps && l->rx_pm == 0);
+    assert(l->woe_ps_wake == 1 && events == ev0 + 1 && last_mcu);
+
+    /* Subsequent periodic bitmap awake while already awake must not inflate wake count. */
+    jiffies += 100;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && l->woe_ps_wake == 1 && events == ev0 + 1);
+
+    /* MCU-owned sleep (!woe_rx_ps) can be cleared by bitmap awake immediately. */
+    const u8 mcu_sleep[] = {1, 0, 8, 0, 1, 0, 3, 0x80};
+    report(mcu_sleep, sizeof(mcu_sleep), 0);
+    assert(asleep(0) && !l->woe_rx_ps);
+    ev0 = events;
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && l->woe_ps_wake == 2 && events == ev0 + 1 && last_mcu);
+    assert(!in_rcu && !in_bh);
+    return 0;
+}
+"""
+
+
 class PowerSaveTests(unittest.TestCase):
+    def test_non_mlo_woe_bitmap_clears_stale_ps(self):
+        self.run_events(NONMLO_BITMAP_CASES)
+
     def test_events_and_fallback(self):
         self.run_events(PS_CASES)
 
@@ -968,6 +1092,9 @@ class PowerSaveTests(unittest.TestCase):
 
     def test_fw_rxd_bounds_and_bitmap_trailers(self):
         self.run_events(FRAME_CASES)
+
+    def test_dual_link_bitmap_zero_tail(self):
+        self.run_events(BITMAP_CASES)
 
     def run_events(self, cases):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1069,10 +1196,11 @@ unlock:
             funcs += ''.join(function(tx, name) for name in
                             ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition',
                              'mt76_tx_accounting_wcid', 'mt76_wcid_ps_throttled',
-                             'mt76_ps_tx_complete',
+                             'mt76_ps_tx_complete', 'mt76_txq_sw_stopped',
                              'mt76_txq_send_burst', 'mt76_txq_schedule_list',
                              'mt76_txq_schedule'))
             compile_run(work, PRE + aql() + '#define __mt76_tx_queue_skb queue_stub\n' +
+                        '#define ieee80211_queue_stopped(h,q) 0\n' +
                         funcs + scenarios)
 
     def test_sleeping_airtime_and_queue_fairness(self):
@@ -1181,10 +1309,11 @@ int main(void)
                               'mt76_ps_tx_complete',
                               'mt76_tx_status_skb_add',
                               'mt76_tx_check_host_inflight',
-                              '__mt76_tx_queue_skb',
+                              '__mt76_tx_queue_skb', 'mt76_txq_sw_stopped',
                               'mt76_txq_send_burst',
                               'mt76_txq_schedule_list'))
-            compile_run(work, PRE + aql() + funcs + cases)
+            compile_run(work, PRE + aql() + '#define ieee80211_queue_stopped(h,q) 0\n' +
+                        funcs + cases)
 
     def test_mlo_accounting_and_unpublish(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1367,6 +1496,7 @@ int main(void)
                              ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition',
                               'mt76_tx_accounting_wcid', 'mt76_wcid_ps_throttled',
                               'mt76_wcid_unthrottle_ps_drain', 'mt76_ps_tx_complete',
+                              'mt76_txq_sw_stopped',
                               'mt76_txq_send_burst', 'mt76_txq_schedule_list'))
             funcs += ''.join(function(ops, name) for name in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
@@ -1375,6 +1505,8 @@ int main(void)
                               'mt7996_mac_reset_sta_ps',
                               'mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))
             compile_run(work, PRE + aql() + '#define __mt76_tx_queue_skb queue_stub\n' +
+                        '#define ieee80211_queue_stopped(h,q) 0\n' +
+                        '#define is_mt7990(d) 1\n' +
                         funcs + cases)
 
     def test_patch232_all_tids_prefer_awake_5g_and_patch900_removed(self):

@@ -21,8 +21,8 @@ use crate::net_ffi::{
     cmsg_align, cmsg_len, cmsg_space, fetch_iface_ipv4, fetch_iface_ipv6_ll, group_req,
     in6_pktinfo, ipv4_to_in_addr, ipv6_to_in6_addr, last_errno, mf6cctl, mfcctl, mif6ctl, mifi_t,
     parse_cmsg_ifindex, setsockopt_bytes, setsockopt_val, sioc_sg_req, syslog_msg, vifctl, vifi_t,
-    EADDRINUSE, IPPROTO_IP, IP_OPTIONS, LOG_ERR, MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP, MSG_DONTWAIT,
-    SIOCGETSGCNT, VIFF_USE_IFINDEX,
+    EADDRINUSE, IPPROTO_IP, IP_OPTIONS, LOG_ERR, LOG_WARNING, MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP,
+    MSG_DONTWAIT, SIOCGETSGCNT, VIFF_USE_IFINDEX,
 };
 use crate::omcproxy::proto::{
     encode_igmp_query, encode_mldv2_query, is_proxyable_v4_group, is_proxyable_v6_group,
@@ -126,6 +126,7 @@ impl Default for MfcV6 {
 pub struct OmcRuntime {
     pub cfg: OmcConfig,
     pub up_ifindex: i32,
+    pub igmp_up_ifindex: i32,
     pub up_vif4: vifi_t,
     pub up_mif6: mifi_t,
     pub downs: Vec<DownlinkIface>,
@@ -157,6 +158,7 @@ impl OmcRuntime {
         Self {
             cfg,
             up_ifindex,
+            igmp_up_ifindex: up_ifindex,
             up_vif4: 0,
             up_mif6: 0,
             downs,
@@ -187,6 +189,14 @@ impl OmcRuntime {
         self.downs.iter().position(|d| d.ifindex == ifindex)
     }
 
+    pub fn effective_igmp_up_name(&self) -> &str {
+        if !self.cfg.igmp_up_name.is_empty() {
+            &self.cfg.igmp_up_name
+        } else {
+            &self.cfg.up_name
+        }
+    }
+
     fn upstream_join_v4(&mut self, idx: usize, join: bool) {
         if self.up_sub4_fd < 0 {
             return;
@@ -198,7 +208,7 @@ impl OmcRuntime {
         if !join && !g.upstream_joined {
             return;
         }
-        let gr = group_req::for_ipv4(self.up_ifindex as u32, g.grp);
+        let gr = group_req::for_ipv4(self.igmp_up_ifindex as u32, g.grp);
         let opt = if join {
             MCAST_JOIN_GROUP
         } else {
@@ -208,7 +218,17 @@ impl OmcRuntime {
             Ok(()) => g.upstream_joined = join,
             Err(e) if join && e.raw_os_error() == Some(EADDRINUSE) => g.upstream_joined = true,
             Err(_) if !join => g.upstream_joined = false,
-            Err(_) => {}
+            Err(e) => {
+                let ifname = if !self.cfg.igmp_up_name.is_empty() {
+                    self.cfg.igmp_up_name.as_str()
+                } else {
+                    self.cfg.up_name.as_str()
+                };
+                syslog_msg(
+                    LOG_WARNING,
+                    &format!("MCAST_JOIN_GROUP {} on {} failed: {}", g.grp, ifname, e),
+                );
+            }
         }
     }
 
@@ -469,7 +489,7 @@ impl OmcRuntime {
         }
         let mr = ipv6_mreq {
             ipv6mr_multiaddr: ipv6_to_in6_addr(g.grp),
-            ipv6mr_interface: self.up_ifindex as u32,
+            ipv6mr_interface: self.igmp_up_ifindex as u32,
         };
         let opt = if join {
             IPV6_ADD_MEMBERSHIP
@@ -480,7 +500,17 @@ impl OmcRuntime {
             Ok(()) => g.upstream_joined = join,
             Err(e) if join && e.raw_os_error() == Some(EADDRINUSE) => g.upstream_joined = true,
             Err(_) if !join => g.upstream_joined = false,
-            Err(_) => {}
+            Err(e) => {
+                let ifname = if !self.cfg.igmp_up_name.is_empty() {
+                    self.cfg.igmp_up_name.as_str()
+                } else {
+                    self.cfg.up_name.as_str()
+                };
+                syslog_msg(
+                    LOG_WARNING,
+                    &format!("IPV6_ADD_MEMBERSHIP {} on {} failed: {}", g.grp, ifname, e),
+                );
+            }
         }
     }
 
@@ -942,6 +972,7 @@ impl OmcRuntime {
         w.kv_i64("pid", i64::from(unsafe { libc_ffi::getpid() }));
         w.kv_u64("uptime", now.saturating_sub(self.start_mono));
         w.kv_str("uplink", &self.cfg.up_name);
+        w.kv_str("igmp_uplink", self.effective_igmp_up_name());
 
         w.key_arr("downlinks");
         for dl in &self.downs {

@@ -587,6 +587,7 @@ export function setup(data) {
 		append('\n#num_global_macaddr', data.config.num_global_macaddr);
 	if (data.config.macaddr_base)
 		append('\n#macaddr_base', data.config.macaddr_base);
+	append('\n#txpower', data.config.radio_txpower);
 
 	let has_ap;
 	for (let k, interface in data.interfaces) {

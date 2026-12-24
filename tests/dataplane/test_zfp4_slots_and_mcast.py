@@ -125,10 +125,17 @@ class Zfp4SlotsAndHardeningTests(unittest.TestCase):
         self.assertIn("+\t\tt->skb = NULL;", p236)
 
         mk = (MT76_DIR / "Makefile").read_text()
-        self.assertIn("PKG_RELEASE:=$(if $(CONFIG_TARGET_zte_zx279133),21,3)", mk)
+        release = re.search(r"^PKG_RELEASE:=\$\(if \$\(CONFIG_TARGET_zte_zx279133\),(\d+),4\)$", mk, re.M)
+        self.assertIsNotNone(release)
+        self.assertGreaterEqual(int(release[1]), 25)
+        gate = (ROOT / "tools/g100s-17n3/verify-dual-images.py").read_text()
+        self.assertIn(f'("kmod-mt7996e", {release[1]})', gate)
 
         zte_mk = (ROOT / "target/linux/zte/Makefile").read_text()
-        self.assertIn("LINUX_RELEASE:=24", zte_mk)
+        kernel = re.search(r"^LINUX_RELEASE:=(\d+)$", zte_mk, re.M)
+        self.assertIsNotNone(kernel)
+        self.assertGreaterEqual(int(kernel[1]), 31)
+        self.assertIn(f'("kernel", {kernel[1]})', gate)
 
 
 if __name__ == "__main__":

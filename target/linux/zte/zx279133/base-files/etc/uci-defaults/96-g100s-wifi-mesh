@@ -4,7 +4,8 @@
 # Safe first-boot Wi-Fi / roaming defaults for ZTE ZXEN G100 boards.
 # Strictly idempotent and sysupgrade-safe:
 #   - Guarded by persistent markers system.@system[0].g100s_wifi_mesh_init,
-#     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213 and g100s_wifi_mlo_lowlat_v221
+#     g100s_mt7996e_mru_init, g100s_wifi_lowlat_v213, g100s_wifi_mlo_lowlat_v221
+#     and g100s_wifi_uapsd_v507
 #   - Never overwrites user-modified /etc/config/usteer
 #   - Never overwrites user-configured /etc/config/wireless (SSID/key/enc/state/country/txpower/lowlat)
 #   - On fresh untouched installs only, enables default 2.4G/5G APs as open SSID 'ZWRT'
@@ -307,13 +308,13 @@ peer_dtim_conflicts_with_one() {
 	[ -n "$_dt" ] && [ "$_dt" != "1" ]
 }
 
-peer_uapsd_conflicts_with_zero() {
+peer_uapsd_conflicts_with_one() {
 	local _u
 	for _u in \
 		"$(uci -q get "wireless.${1}.uapsd")" \
 		"$(uci -q get "wireless.${1}.uapsd_advertisement_enabled")"; do
 		case "$_u" in
-		''|0|off|false|no) ;;
+		''|1|on|true|yes) ;;
 		*) return 0 ;;
 		esac
 	done
@@ -431,7 +432,7 @@ fi
 #   - Tightens 5 GHz & 2.4 GHz HE MU-EDCA to low-latency monotonic VO <= VI <= BE <= BK
 #     ONLY when unset or matching a complete recognized legacy profile (never overwrites custom values)
 #   - Sets tx_burst='0' and vht_txop_ps='0' on 5 GHz radios only when unset
-#   - Sets dtim_period='1' and uapsd='0' on single-band 5 GHz APs compatible with any 2.4 GHz peer.
+#   - Sets dtim_period='1' and uapsd='1' on single-band 5 GHz APs compatible with any 2.4 GHz peer.
 #     Only the Wi-Fi 7 engine may change managed MLO settings and their ownership data.
 if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" != "1" ]; then
 	wait_for_wireless_if_needed
@@ -533,7 +534,7 @@ if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" != "1" ]; then
 				[ -z "$_p_net" ] && _p_net="lan"
 				if [ "$_p_net" = "$_if_net" ] && [ "$_p_ssid" = "$_if_ssid" ]; then
 					peer_dtim_conflicts_with_one "$_peer" && _skip_dtim=1
-					peer_uapsd_conflicts_with_zero "$_peer" && _skip_uapsd=1
+					peer_uapsd_conflicts_with_one "$_peer" && _skip_uapsd=1
 				fi
 			done
 
@@ -543,9 +544,9 @@ if [ "$(uci -q get system.@system[0].g100s_wifi_lowlat_v213)" != "1" ]; then
 			if [ "$_skip_uapsd" -eq 0 ] && \
 			   [ -z "$(uci -q get "wireless.${_iface}.uapsd")" ] && \
 			   [ -z "$(uci -q get "wireless.${_iface}.uapsd_advertisement_enabled")" ]; then
-				if uci -q set "wireless.${_iface}.uapsd=0"; then
+				if uci -q set "wireless.${_iface}.uapsd=1"; then
 					_ll_changed=1
-					_ll_checks="${_ll_checks} wireless.${_iface}.uapsd=0"
+					_ll_checks="${_ll_checks} wireless.${_iface}.uapsd=1"
 				else
 					_ll_err=1
 				fi
@@ -595,13 +596,119 @@ migrate_managed_mlo() (
 		json_get_var success ok && [ "$success" = 1 ]
 )
 
+_mlo_migrated=0
 if [ "$_defer" -eq 0 ] && \
    [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" != "1" ] && \
    [ "$(uci -q get wireless.zte_wifi7_mlo.zte_owner)" = "zte-wifi7-v2" ]; then
-	if ! { migrate_managed_mlo && \
-	       uci -q set system.@system[0].g100s_wifi_mlo_lowlat_v221='1' && \
-	       uci -q commit system && \
-	       [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" = "1" ]; }; then
+	if migrate_managed_mlo && \
+	   uci -q set system.@system[0].g100s_wifi_mlo_lowlat_v221='1' && \
+	   uci -q commit system && \
+	   [ "$(uci -q get system.@system[0].g100s_wifi_mlo_lowlat_v221)" = "1" ]; then
+		_mlo_migrated=1
+	else
+		_defer=1
+	fi
+fi
+
+# Part E: One-time idempotent sysupgrade migration from v5.0.6 -> v5.0.7 restoring WMM U-APSD (uapsd='1').
+# Older g100s_wifi_lowlat_v213 / g100s_wifi_mlo_lowlat_v221 forced uapsd='0', causing ~96ms Beacon
+# TIM stalls on Apple devices under 802.11 power save. Runs once; post-v5.0.7 user edits are preserved.
+if [ "$_defer" -eq 0 ] && \
+   [ "$(uci -q get system.@system[0].g100s_wifi_uapsd_v507)" != "1" ]; then
+	wait_for_wireless_if_needed
+	if has_committed_wifi_device; then
+		_ll_changed=0
+		_ll_err=0
+		_ll_checks=""
+		_dev_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')"
+		_iface_secs="$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p')"
+		_5g_devs=""
+		_2g_devs=""
+		for _dev in $_dev_secs; do
+			_band="$(wifi_device_band "$_dev" || true)"
+			case "$_band" in
+			2g) _2g_devs="${_2g_devs} ${_dev}" ;;
+			5g) _5g_devs="${_5g_devs} ${_dev}" ;;
+			esac
+		done
+		for _iface in $_iface_secs; do
+			case "$(uci -q get "wireless.${_iface}.mode")" in
+			""|ap) ;;
+			*) continue ;;
+			esac
+			[ "$_iface" = "zte_wifi7_mlo" ] && continue
+			case "$(uci -q get "wireless.${_iface}.mlo")" in
+			1|true|on|yes) continue ;;
+			esac
+			_iface_devs="$(uci -q get "wireless.${_iface}.device")"
+			case "$_iface_devs" in
+			*" "*) continue ;;
+			esac
+			_is_5g_ap=0
+			case " $_5g_devs " in
+			*" ${_iface_devs} "*) _is_5g_ap=1 ;;
+			esac
+			[ "$_is_5g_ap" -eq 1 ] || continue
+			[ "$(uci -q get "wireless.${_iface}.uapsd")" = "0" ] || continue
+			[ -z "$(uci -q get "wireless.${_iface}.uapsd_advertisement_enabled")" ] || continue
+
+			_if_ssid="$(uci -q get "wireless.${_iface}.ssid")"
+			_if_net="$(uci -q get "wireless.${_iface}.network")"
+			[ -z "$_if_net" ] && _if_net="lan"
+			_skip_uapsd=0
+			for _peer in $_iface_secs; do
+				[ "$_peer" = "$_iface" ] && continue
+				case "$(uci -q get "wireless.${_peer}.mode")" in
+				""|ap) ;;
+				*) continue ;;
+				esac
+				_p_dev="$(uci -q get "wireless.${_peer}.device")"
+				case " $_2g_devs " in
+				*" ${_p_dev} "*) ;;
+				*) continue ;;
+				esac
+				_p_ssid="$(uci -q get "wireless.${_peer}.ssid")"
+				_p_net="$(uci -q get "wireless.${_peer}.network")"
+				[ -z "$_p_net" ] && _p_net="lan"
+				if [ "$_p_net" = "$_if_net" ] && [ "$_p_ssid" = "$_if_ssid" ]; then
+					peer_uapsd_conflicts_with_one "$_peer" && _skip_uapsd=1
+				fi
+			done
+			if [ "$_skip_uapsd" -eq 0 ]; then
+				if uci -q set "wireless.${_iface}.uapsd=1"; then
+					_ll_changed=1
+					_ll_checks="${_ll_checks} wireless.${_iface}.uapsd=1"
+				else
+					_ll_err=1
+				fi
+			fi
+		done
+
+		if [ "$_ll_err" -ne 0 ]; then
+			[ "$_ll_changed" -eq 1 ] && uci -q revert wireless 2>/dev/null || true
+			_defer=1
+		elif [ "$_ll_changed" -eq 1 ]; then
+			if ! { uci -q commit wireless && [ ! -s /tmp/.uci/wireless ] && verify_uci_checks "$_ll_checks"; }; then
+				uci -q revert wireless 2>/dev/null || true
+				_defer=1
+			fi
+		fi
+
+		if [ "$_defer" -eq 0 ] && [ "$_mlo_migrated" -eq 0 ] && \
+		   [ "$(uci -q get wireless.zte_wifi7_mlo.zte_owner)" = "zte-wifi7-v2" ]; then
+			if ! migrate_managed_mlo; then
+				_defer=1
+			fi
+		fi
+
+		if [ "$_defer" -eq 0 ]; then
+			if ! { uci -q set system.@system[0].g100s_wifi_uapsd_v507='1' && \
+			       uci -q commit system && \
+			       [ "$(uci -q get system.@system[0].g100s_wifi_uapsd_v507)" = "1" ]; }; then
+				_defer=1
+			fi
+		fi
+	else
 		_defer=1
 	fi
 fi

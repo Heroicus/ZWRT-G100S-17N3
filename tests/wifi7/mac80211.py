@@ -25,6 +25,77 @@ def compile_run(program):
 
 
 class Mac80211(unittest.TestCase):
+    def test_mld_rate_sources_and_station_airtime(self):
+        patch, = SUBSYS.glob('701-*.patch')
+        post = '\n'.join(line[1:] for line in patch.read_text().splitlines()
+                         if line.startswith((' ', '+')) and not line.startswith('+++'))
+        # Run the actual initializers and branches; omit unrelated BSS, signal,
+        # traffic and per-TID accounting that isn't in the patch.
+        start = post[post.index('static bool\n'):post.index('for_each_valid_link')]
+        idle = post[post.index('/* Track inactivity'):post.index('if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM)')]
+        rates = post[post.index('/* Compare against'):post.index('init++;')]
+        compile_run(r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint64_t u64;
+#define BIT_ULL(x) (1ULL << (x))
+enum {NL80211_STA_INFO_INACTIVE_TIME=1,NL80211_STA_INFO_TX_BITRATE,
+      NL80211_STA_INFO_RX_BITRATE,NL80211_STA_INFO_TX_DURATION=33,NL80211_STA_INFO_RX_DURATION};
+#define RX BIT_ULL(NL80211_STA_INFO_RX_BITRATE)
+#define TX BIT_ULL(NL80211_STA_INFO_TX_BITRATE)
+#define IDLE BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME)
+#define TXTIME BIT_ULL(NL80211_STA_INFO_TX_DURATION)
+#define RXTIME BIT_ULL(NL80211_STA_INFO_RX_DURATION)
+#define FIELDS u64 filled, tx_duration, rx_duration; unsigned inactive_time,txrate,rxrate
+struct link_station_info { FIELDS; };
+struct station_info { FIELDS; int signal; struct link_station_info *links[3]; };
+@START@
+    (void)init;
+    for (link_id=0; link_id<3; link_id++) {
+        link_sinfo=sinfo->links[link_id];
+        if (!link_sinfo) continue;
+        @IDLE@
+        @RATES@
+    }
+}
+int main(void)
+{
+    struct link_station_info a={.filled=IDLE|TX|RX|TXTIME|RXTIME,.inactive_time=10460,
+        .txrate=60,.rxrate=1720,.tx_duration=7541612,.rx_duration=9};
+    struct link_station_info b={.filled=a.filled,.inactive_time=40,
+        .txrate=12009,.rxrate=9608,.tx_duration=7541612,.rx_duration=9};
+    struct station_info out={.filled=TXTIME|RXTIME,.tx_duration=7541612,.rx_duration=9,.links={&a,&b}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==12009 && out.rxrate==9608 && out.inactive_time==40);
+    assert(out.tx_duration==7541612 && out.rx_duration==9 && out.filled==a.filled);
+
+    /* Not a max-rate rule. Keep a valid rate if the busiest link lacks it. */
+    a.inactive_time=1;
+    out=(struct station_info){.links={&b,NULL,&a}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==60 && out.rxrate==1720 && out.inactive_time==1);
+    assert(out.tx_duration==15083224 && out.rx_duration==18);
+    a.filled=IDLE|RX;
+    out=(struct station_info){.links={&a,&b}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==12009 && out.rxrate==1720);
+    a.filled=TX|RX; /* missing time must not beat a known sample */
+    out=(struct station_info){.links={&a,&b}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==12009 && out.rxrate==9608);
+    a.inactive_time=b.inactive_time; a.filled=IDLE|TX|RX;
+    out=(struct station_info){.links={&a,&b}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==60 && out.rxrate==1720);
+    a.filled=IDLE;
+    out=(struct station_info){.filled=TX,.txrate=42,.links={&a}};
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(out.txrate==42 && out.filled==(IDLE|TX));
+}
+""".replace('@START@', start).replace('@IDLE@', idle).replace('@RATES@', rates))
+
     def test_airtime_follows_txq_on_both_completion_paths(self):
         tx = hunk(320, 'tx.c', 'encap_out:')
         charge = tx[tx.index('info->tx_time_mc ='):tx.index('info->tx_time_mc);') + len('info->tx_time_mc);')]

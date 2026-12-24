@@ -1,0 +1,27 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: keep the station of frames that a reset flushes
+
+woe/patches/236 drops the wcid index of every frame that a flush takes out of
+the TX status idr. That is right for a wcid that goes away, but DMA resets
+flush while the stations stay. Dropping cb->wcid leaves mac80211's per-station
+aql_tx_pending inflated, starving a station in power save.
+
+Drop the index only if dev->wcid[cb->wcid] no longer points at this wcid.
+
+--- a/tx.c
++++ b/tx.c
+@@ -333,7 +333,13 @@
+ 		 * and stop waiting for TXS callback.
+ 		 */
+ 		idr_remove(&wcid->pktid, cb->pktid);
+-		if (pktid < 0)
++		/* The index of a wcid that goes away can be in use again when
++		 * the frame completes. Keep it if the wcid stays, as in a
++		 * reset: mac80211 needs the station to take the frame off its
++		 * pending airtime.
++		 */
++		if (pktid < 0 && cb->wcid < ARRAY_SIZE(dev->wcid) &&
++		    rcu_access_pointer(dev->wcid[cb->wcid]) != wcid)
+ 			cb->wcid = U16_MAX;
+ 		__mt76_tx_status_skb_done(dev, skb, MT_TX_CB_TXS_FAILED |
+ 						    MT_TX_CB_TXS_DONE, list);

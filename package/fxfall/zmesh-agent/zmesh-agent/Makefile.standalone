@@ -50,6 +50,10 @@ QWRT_SRCS := \
 	$(BASE_SRCS) \
 	src/backends/backend_qwrt.c
 
+BH_SRCS := \
+	src/agent/zmesh_backhaul.c \
+	src/agent/zmesh_backhaul_sys.c
+
 ZWRT_SRCS := \
 	$(BASE_SRCS) \
 	src/backends/backend_zwrt.c
@@ -102,6 +106,17 @@ test:
 		$(ZWRT_SRCS) tests/test_zwrt_fttr.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_fttr
 	$(BUILD_DIR)/tests/test_zwrt_fttr
+	# 8. Wireless backhaul: simulated slaves (netns test is Linux-only)
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) src/agent/zmesh_backhaul.c tests/test_backhaul.c \
+		-o $(BUILD_DIR)/tests/test_backhaul
+	$(BUILD_DIR)/tests/test_backhaul
+ifeq ($(shell uname -s),Linux)
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(ZWRT_SRCS) $(BH_SRCS) tests/test_backhaul_netns.c \
+		-o $(BUILD_DIR)/tests/test_backhaul_netns
+	$(BUILD_DIR)/tests/test_backhaul_netns
+endif
 
 cross-aarch64:
 	@mkdir -p $(BUILD_DIR)/aarch64/su_full $(BUILD_DIR)/aarch64/su_nowsc

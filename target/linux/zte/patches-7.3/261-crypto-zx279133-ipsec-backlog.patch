@@ -1,0 +1,352 @@
+From: D Zhang <difanz@users.noreply.github.com>
+Subject: [PATCH] crypto: zx279133: queue requests when the SEC ring is full (#533)
+
+zx_enqueue_async_req() returned -EBUSY when PD0 had no free slot or while
+the engine was being reset, dropping the request. In the crypto API,
+-EBUSY means a request with CRYPTO_TFM_REQ_MAY_BACKLOG set was accepted
+and will complete later (kTLS/ksmbd then wait forever).
+
+Queue backlogged requests per direction and submit them from the
+completion tasklet as slots free up (after signalling -EINPROGRESS),
+return -ENOSPC for non-backlogged requests, resume queued requests after
+reset, and fail queued requests with -ESHUTDOWN on quiesce/remove.
+Also update the stale spin_us default comment from 15 to 150 us.
+
+Ported from upstream cedee3152c on top of 259-crypto-zx279133-ipsec-lazy-bpool.
+---
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -503,6 +503,7 @@
+ 	u32 inflight_enc;
+ 	u32 inflight_dec;
+ 	atomic_t pd0_async_inflight;
++	struct list_head backlog[2];	/* per direction, under ring_lock */
+ 	u32 pd_int_en_shadow;
+ 	bool pd0_tasklet_active;
+ 
+@@ -760,6 +761,15 @@
+ 	u16 icv_offset;
+ 	u16 icv_len;
+ 	u32 dst_phys;
++};
++
++/* A request accepted with -EBUSY, waiting for a free PD0 slot */
++struct zx_backlog_req {
++	struct list_head list;
++	struct zx_slot_state prep;
++	struct zx_hw_desc_req hw;
++	u8 iv[AES_BLOCK_SIZE];
++	u8 inline_aad[ZX_CTX_AAD_MAX];
+ };
+ 
+ /* Per-TFM contexts */
+@@ -2270,64 +2280,37 @@
+ 	}
+ }
+ 
+-static int zx_enqueue_async_req(struct zx279133_ipsec_dev *priv,
++static int zx_slot_claim_locked(struct zx279133_ipsec_dev *priv,
+ 				const struct zx_slot_state *prep,
+-				const struct zx_hw_desc_req *hw)
+-{
+-	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
+-	u32 max_depth, hw_depth, pd_phys;
++				u16 *slot_idx)
++{
++	u32 hw_depth = prep->dir ? priv->inflight_dec : priv->inflight_enc;
++	int ret;
++
++	if (unlikely(hw_depth >= zx_pd0_max_inflight(priv)))
++		return -EBUSY;
++
++	ret = zx_slot_alloc_locked(priv, slot_idx);
++	if (ret)
++		return ret;
++
++	priv->slots[*slot_idx] = *prep;
++	priv->slots[*slot_idx].in_use = true;
++	if (prep->dir == 0)
++		priv->inflight_enc++;
++	else
++		priv->inflight_dec++;
++	atomic_inc(&priv->pd0_async_inflight);
++	return 0;
++}
++
++/* Hand a claimed slot to the engine. The caller holds hw_reset_sem. */
++static void zx_slot_push(struct zx279133_ipsec_dev *priv, u16 slot_idx,
++			 enum zx_stat_id stat_id,
++			 const struct zx_hw_desc_req *hw)
++{
+ 	unsigned long flags;
+-	u16 slot_idx;
+-	int ret;
+-
+-	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
+-		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
+-		     hw->iv_len > AES_BLOCK_SIZE)) {
+-		zx_unmap_slot_dma(priv, prep);
+-		zx_release_slot_buf(priv, prep, true);
+-		return -EINVAL;
+-	}
+-
+-	if (unlikely(!down_read_trylock(&priv->hw_reset_sem))) {
+-		zx_unmap_slot_dma(priv, prep);
+-		zx_release_slot_buf(priv, prep, true);
+-		return -EBUSY;
+-	}
+-
+-	spin_lock_irqsave(&priv->ring_lock, flags);
+-	max_depth = zx_pd0_max_inflight(priv);
+-	hw_depth = hw->dir ? priv->inflight_dec : priv->inflight_enc;
+-	if (unlikely(hw_depth >= max_depth)) {
+-		ret = -EBUSY;
+-	} else {
+-		ret = zx_slot_alloc_locked(priv, &slot_idx);
+-		if (!ret) {
+-			priv->slots[slot_idx] = *prep;
+-			priv->slots[slot_idx].in_use = true;
+-			if (hw->dir == 0)
+-				priv->inflight_enc++;
+-			else
+-				priv->inflight_dec++;
+-			atomic_inc(&priv->pd0_async_inflight);
+-		}
+-	}
+-	spin_unlock_irqrestore(&priv->ring_lock, flags);
+-
+-	if (unlikely(ret)) {
+-		if (ret == -EBUSY) {
+-			u32 done_off = hw->dir ? ZX_CTRL_DONE_DEC(0) :
+-						 ZX_CTRL_DONE_ENC(0);
+-
+-			if (readl_relaxed(priv->ctrl_base + done_off) ||
+-			    READ_ONCE(priv->pd0_mux_count) > 0)
+-				tasklet_schedule(&priv->done_tasklet);
+-			atomic64_inc(&priv->ring_full_cnt);
+-		}
+-		up_read(&priv->hw_reset_sem);
+-		zx_unmap_slot_dma(priv, prep);
+-		zx_release_slot_buf(priv, prep, true);
+-		return ret;
+-	}
++	u32 pd_phys;
+ 
+ 	/* Stage descriptor & WC ring writes lock-free outside ring_lock */
+ 	pd_phys = zx_ipsec_stage_desc(priv, slot_idx, hw);
+@@ -2343,11 +2326,143 @@
+ 	wmb();
+ 	spin_unlock_irqrestore(&priv->fifo0_lock, flags);
+ 	zx_pd0_irq_kick_async(priv);
++
++	if (stat_id < ZX_STAT_MAX)
++		atomic64_inc(&priv->stats[stat_id].enqueued);
++}
++
++/*
++ * No slot is available. As the crypto API requires, only a request that may
++ * be backlogged gets -EBUSY, and it is then submitted once a slot is free.
++ */
++static int zx_backlog_async_req(struct zx279133_ipsec_dev *priv,
++				const struct zx_slot_state *prep,
++				const struct zx_hw_desc_req *hw)
++{
++	u32 req_flags = prep->areq->flags;
++	struct zx_backlog_req *bl;
++	unsigned long flags;
++
++	atomic64_inc(&priv->ring_full_cnt);
++
++	if (!(req_flags & CRYPTO_TFM_REQ_MAY_BACKLOG))
++		return -ENOSPC;
++
++	bl = kmalloc(sizeof(*bl), (req_flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
++				  GFP_KERNEL : GFP_ATOMIC);
++	if (!bl)
++		return -ENOMEM;
++
++	bl->prep = *prep;
++	bl->hw = *hw;
++	/* The IV and the inline AAD may live on the caller's stack */
++	if (hw->iv && hw->iv_len) {
++		memcpy(bl->iv, hw->iv, hw->iv_len);
++		bl->hw.iv = bl->iv;
++	}
++	if (hw->inline_aad && hw->inline_aad_len) {
++		memcpy(bl->inline_aad, hw->inline_aad, hw->inline_aad_len);
++		bl->hw.inline_aad = bl->inline_aad;
++	}
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	list_add_tail(&bl->list, &priv->backlog[prep->dir]);
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++	/* The slots may all have completed before the request was listed */
++	tasklet_schedule(&priv->done_tasklet);
++	return -EBUSY;
++}
++
++/* Submit backlogged requests while slots are free. Runs from done_tasklet. */
++static void zx_submit_backlog(struct zx279133_ipsec_dev *priv)
++{
++	struct zx_backlog_req *bl;
++	unsigned long flags;
++	unsigned int dir;
++	u16 slot_idx;
++
++	for (dir = 0; dir < ARRAY_SIZE(priv->backlog); dir++) {
++		while (!list_empty(&priv->backlog[dir])) {
++			/* zx_ipsec_abort_inflight() reschedules the tasklet */
++			if (!down_read_trylock(&priv->hw_reset_sem))
++				return;
++
++			spin_lock_irqsave(&priv->ring_lock, flags);
++			bl = list_first_entry_or_null(&priv->backlog[dir],
++						      struct zx_backlog_req,
++						      list);
++			if (bl && zx_slot_claim_locked(priv, &bl->prep,
++						       &slot_idx))
++				bl = NULL;
++			if (bl)
++				list_del(&bl->list);
++			spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++			if (!bl) {
++				up_read(&priv->hw_reset_sem);
++				break;
++			}
++
++			/* Must come before the request can complete */
++			crypto_request_complete(bl->prep.areq, -EINPROGRESS);
++			zx_slot_push(priv, slot_idx, bl->prep.stat_id, &bl->hw);
++			up_read(&priv->hw_reset_sem);
++			kfree_sensitive(bl);
++		}
++	}
++}
++
++static int zx_enqueue_async_req(struct zx279133_ipsec_dev *priv,
++				const struct zx_slot_state *prep,
++				const struct zx_hw_desc_req *hw)
++{
++	u32 key_total = (u32)hw->cipher_key_len + (u32)hw->auth_key_len;
++	unsigned long flags;
++	u16 slot_idx;
++	int ret;
++
++	if (unlikely(key_total > ZX_CTX_KEY_MAX ||
++		     hw->inline_aad_len > ZX_CTX_AAD_MAX ||
++		     hw->iv_len > AES_BLOCK_SIZE)) {
++		ret = -EINVAL;
++		goto release;
++	}
++
++	if (unlikely(!down_read_trylock(&priv->hw_reset_sem))) {
++		ret = zx_backlog_async_req(priv, prep, hw);
++		goto release;
++	}
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	/* Do not overtake requests that are already waiting */
++	ret = list_empty(&priv->backlog[prep->dir]) ?
++	      zx_slot_claim_locked(priv, prep, &slot_idx) : -EBUSY;
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++	if (unlikely(ret)) {
++		u32 done_off = hw->dir ? ZX_CTRL_DONE_DEC(0) :
++					 ZX_CTRL_DONE_ENC(0);
++
++		if (readl_relaxed(priv->ctrl_base + done_off) ||
++		    READ_ONCE(priv->pd0_mux_count) > 0)
++			tasklet_schedule(&priv->done_tasklet);
++		up_read(&priv->hw_reset_sem);
++		ret = zx_backlog_async_req(priv, prep, hw);
++		goto release;
++	}
++
++	zx_slot_push(priv, slot_idx, prep->stat_id, hw);
+ 	up_read(&priv->hw_reset_sem);
+-
+-	if (prep->stat_id < ZX_STAT_MAX)
+-		atomic64_inc(&priv->stats[prep->stat_id].enqueued);
+ 	return -EINPROGRESS;
++
++release:
++	/* A backlogged request keeps its buffers until it completes */
++	if (ret != -EBUSY) {
++		zx_unmap_slot_dma(priv, prep);
++		zx_release_slot_buf(priv, prep, true);
++	}
++	return ret;
+ }
+ 
+ static int zx_decode_pd_status(struct zx279133_ipsec_dev *priv, u16 hw_slot)
+@@ -2553,6 +2668,25 @@
+ 	}
+ }
+ 
++static void zx_ipsec_fail_backlog(struct zx279133_ipsec_dev *priv, int err)
++{
++	struct zx_backlog_req *bl, *tmp;
++	unsigned long flags;
++	LIST_HEAD(list);
++
++	spin_lock_irqsave(&priv->ring_lock, flags);
++	list_splice_tail_init(&priv->backlog[0], &list);
++	list_splice_tail_init(&priv->backlog[1], &list);
++	spin_unlock_irqrestore(&priv->ring_lock, flags);
++
++	list_for_each_entry_safe(bl, tmp, &list, list) {
++		list_del(&bl->list);
++		crypto_request_complete(bl->prep.areq, -EINPROGRESS);
++		zx_complete_one_slot(priv, &bl->prep, err);
++		kfree_sensitive(bl);
++	}
++}
++
+ static void zx_pd1_slot_free_locked(struct zx279133_ipsec_dev *priv, u16 rel_idx,
+ 				    u8 dir)
+ {
+@@ -2618,6 +2752,7 @@
+ 	tasklet_kill(&priv->done_tasklet);
+ 	zx_ipsec_reset_mux_ring(priv);
+ 	zx_ipsec_reclaim_pd0_slots(priv, -ESHUTDOWN);
++	zx_ipsec_fail_backlog(priv, -ESHUTDOWN);
+ 	zx_pd1_reclaim_all_slots(priv, -ESHUTDOWN);
+ }
+ 
+@@ -2641,6 +2776,8 @@
+ 	}
+ 	tasklet_enable(&priv->done_tasklet);
+ 	up_write(&priv->hw_reset_sem);
++	/* Resume requests that were backlogged during the reset */
++	tasklet_schedule(&priv->done_tasklet);
+ 	mutex_unlock(&priv->recovery_lock);
+ }
+ 
+@@ -2889,6 +3026,7 @@
+ 
+ 		if (unlikely(zx_pd0_mux_active(priv)))
+ 			zx_drain_pd0_mux_ring(priv);
++		zx_submit_backlog(priv);
+ 
+ 		done_dec = readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(0));
+ 		done_enc = readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(0));
+@@ -5335,7 +5473,7 @@
+ 
+ /*
+  * Shared adaptive completion wait for PD1..PD3 dedicated or PD0 1Q-Mux:
+- *   Phase 1: Microsecond spin-poll (sec_spin_us, default 15 us -> 0 IRQs).
++ *   Phase 1: Microsecond spin-poll (sec_spin_us, default 150 us -> 0 IRQs).
+  *   Phase 2: Dedicated queue IRQ sleep (when sec_irq_ok) or gentle micro-sleep
+  *            poll fallback, with signal-safe uninterruptible DMA drain and
+  *            TOP_RESET_IPSEC recovery on 1.5s hardware hang.
+@@ -10424,6 +10562,8 @@
+ 	mutex_init(&priv->bench_lock);
+ 	mutex_init(&priv->recovery_lock);
+ 	init_rwsem(&priv->hw_reset_sem);
++	INIT_LIST_HEAD(&priv->backlog[0]);
++	INIT_LIST_HEAD(&priv->backlog[1]);
+ 
+ 	for (i = 0; i < ZX_PD0_SLOTS; i++)
+ 		priv->free_ring[i] = (u16)i;

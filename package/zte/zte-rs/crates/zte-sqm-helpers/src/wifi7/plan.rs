@@ -1105,7 +1105,7 @@ pub(super) fn resolve_lowlat_copy_opts(
     };
     let resolved_uapsd = parse_uapsd(chosen_sec)
         .or_else(|| parse_uapsd(other_sec))
-        .unwrap_or_else(|| ("uapsd".to_string(), "0".to_string()));
+        .unwrap_or_else(|| ("uapsd".to_string(), "1".to_string()));
     out.push(resolved_uapsd);
 
     out

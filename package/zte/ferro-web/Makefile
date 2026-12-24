@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ferro-web
-PKG_VERSION:=5.0.6
+PKG_VERSION:=5.0.7
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/index.html $(CURDIR)/src $(CURDIR)/scripts $(CURDIR)/files
@@ -12,13 +12,13 @@ include $(INCLUDE_DIR)/package.mk
 define Package/ferro-web
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=FerroOS 5.0.6 Iron-Core Workbench Static Web Assets
+  TITLE:=FerroOS 5.0.7 Iron-Core Workbench Static Web Assets
   DEPENDS:=+uhttpd
   PKGARCH:=all
 endef
 
 define Package/ferro-web/description
-  FerroOS 5.0.6 decoupled zero-dependency ES2022 web workbench (Ferro Cockpit)
+  FerroOS 5.0.7 decoupled zero-dependency ES2022 web workbench (Ferro Cockpit)
   with pre-compressed gzip assets installed directly to /www/ferro for uhttpd
   static delivery and HTTP-over-UDS API proxying. Zero LuCI runtime dependency.
 endef

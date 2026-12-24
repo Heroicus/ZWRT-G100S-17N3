@@ -1,0 +1,58 @@
+From: ZWRT-Mod <dev@zwrt.local>
+Subject: [PATCH] mt76: do not lose the TXQ of a sleeping station during reset or error
+
+Hunks 1 and 2 of upstream #468 patch 237 (re-arming PS TXQs after airtime
+return in mt76_tx_status_unlock() and __mt76_tx_complete_skb()) are already
+implemented and MLO-enhanced by woe/patches/219, 222, and 232.
+
+Port the missing Hunk 3 cleanly on top of mt76_wcid_ps_throttled(): return a
+PS station's TXQ when the mac80211 queue is stopped (before or after dequeue)
+or when mt76_txq_send_burst() returns an error.
+
+--- a/tx.c
++++ b/tx.c
+@@ -760,6 +760,13 @@
+ 	spin_unlock(&q->lock);
+ 
+ 	return n_frames;
++}
++
++/* mac80211 gives out no frame while the driver has its queues stopped */
++static bool
++mt76_txq_sw_stopped(struct mt76_phy *phy, struct ieee80211_txq *txq)
++{
++	return ieee80211_queue_stopped(phy->hw, txq->vif->hw_queue[txq->ac]);
+ }
+ 
+ static int
+@@ -821,18 +828,27 @@
+ 		q = phy->q_tx[qid];
+ 
+ 		if (mt76_wcid_ps_throttled(dev, wcid)) {
++			bool stopped;
++
+ 			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
+ 				continue;
+ 
++			/* look before the dequeue too: a wake after it does
++			 * not put the TXQ back, it only runs the worker again
++			 */
++			stopped = mt76_txq_sw_stopped(phy, txq);
+ 			if (!mt76_txq_stopped(q))
+ 				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
+-			if (unlikely(n_frames < 0))
+-				return n_frames;
+ 
+ 			/* Do not pin a blocked PS queue at the DRR head.
+ 			 * Completion or PS leave will re-arm it. */
+-			if (n_frames || mt76_txq_stopped(q))
++			if (n_frames || mt76_txq_stopped(q) || stopped ||
++			    mt76_txq_sw_stopped(phy, txq))
+ 				ieee80211_return_txq(phy->hw, txq, false);
++
++			if (unlikely(n_frames < 0))
++				return n_frames;
++
+ 			goto account;
+ 		}
+ 

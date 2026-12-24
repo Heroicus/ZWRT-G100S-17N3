@@ -25,7 +25,8 @@ void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 void mt7996_zte_woe_quiesce(struct mt7996_dev *dev, bool probe_failed);
 void mt7996_zte_woe_exit(struct mt7996_dev *dev);
 
-bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id);
+bool mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id,
+				   struct mt76_wcid *wcid);
 void mt7996_zte_woe_check_tx_ba(struct mt7996_dev *dev,
 				struct mt76_wcid *wcid, u8 tid);
 bool mt7996_zte_woe_should_poll_sta(struct mt7996_dev *dev, u16 wcid);
@@ -77,10 +78,12 @@ static inline void mt7996_zte_woe_attach_queues(struct mt7996_dev *dev,
 static inline void mt7996_zte_woe_quiesce(struct mt7996_dev *dev, bool probe_failed) { }
 static inline void mt7996_zte_woe_exit(struct mt7996_dev *dev) { (void)dev; }
 static inline bool
-mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id)
+mt7996_zte_woe_tx_free_collect(struct mt7996_dev *dev, u16 token_id,
+				   struct mt76_wcid *wcid)
 {
 	(void)dev;
 	(void)token_id;
+	(void)wcid;
 	return false;
 }
 static inline void

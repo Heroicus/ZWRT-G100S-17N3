@@ -1090,3 +1090,69 @@ fn test_ctl_pppoe_mac_derivation_ubus_parse_and_status() {
     std::env::remove_var("ZTE_SYSROOT");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_omcproxy_asymmetric_igmp_uplink_and_vlan_mtu() {
+    use crate::ctl::apply::iptv_vlan_dev_uci_kvs;
+    use crate::omcproxy::mroute::{DownlinkIface, OmcRuntime};
+
+    // 1. CLI parsing: -g optional, sets igmp_up_name; missing arg -> Usage
+    let args_asym: Vec<String> = ["-u", "pon.51", "-g", "pon.45", "-d", "br-lan"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let cfg = parse_omc_args(&args_asym).unwrap();
+    assert_eq!(cfg.up_name, "pon.51");
+    assert_eq!(cfg.igmp_up_name, "pon.45");
+    assert_eq!(cfg.down_names, vec!["br-lan"]);
+
+    let args_missing_g: Vec<String> = ["-u", "pon.51", "-d", "br-lan", "-g"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(parse_omc_args(&args_missing_g).unwrap_err(), OmcCliError::Usage);
+
+    let args_default: Vec<String> = ["-u", "pon.45", "-d", "br-lan"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let cfg_def = parse_omc_args(&args_default).unwrap();
+    assert_eq!(cfg_def.igmp_up_name, "");
+
+    // 2. Status JSON exposes igmp_uplink (defaults to uplink when omitted)
+    let downs = vec![DownlinkIface {
+        name: "br-lan".into(),
+        ifindex: 5,
+        vif4: 1,
+        mif6: 1,
+        addr4: Ipv4Addr::new(192, 168, 1, 1),
+        addr6_ll: None,
+    }];
+    let mut rt_def = OmcRuntime::new(cfg_def, 3, downs.clone());
+    assert_eq!(rt_def.up_ifindex, 3);
+    assert_eq!(rt_def.igmp_up_ifindex, 3);
+    assert_eq!(rt_def.effective_igmp_up_name(), "pon.45");
+    let json_def = rt_def.render_status_json();
+    assert!(is_valid_json_object(&json_def), "{json_def}");
+    assert!(json_def.contains(r#""uplink":"pon.45","igmp_uplink":"pon.45""#), "{json_def}");
+
+    let mut rt_asym = OmcRuntime::new(cfg, 4, downs);
+    rt_asym.igmp_up_ifindex = 3;
+    assert_eq!(rt_asym.up_ifindex, 4);
+    assert_eq!(rt_asym.igmp_up_ifindex, 3);
+    assert_eq!(rt_asym.effective_igmp_up_name(), "pon.45");
+    let json_asym = rt_asym.render_status_json();
+    assert!(is_valid_json_object(&json_asym), "{json_asym}");
+    assert!(json_asym.contains(r#""uplink":"pon.51","igmp_uplink":"pon.45""#), "{json_asym}");
+
+    // 3. IPTV 802.1Q VLAN subinterfaces explicitly set mtu=1500 (Ref #293)
+    let wan_kvs = iptv_vlan_dev_uci_kvs("zte_iptv_wan_dev", "pon", 45, "pon.45");
+    assert!(wan_kvs.iter().any(|kv| kv == "network.zte_iptv_wan_dev.mtu=1500"));
+    assert!(wan_kvs.iter().any(|kv| kv == "network.zte_iptv_wan_dev.name=pon.45"));
+    assert!(wan_kvs.iter().any(|kv| kv == "network.zte_iptv_wan_dev.vid=45"));
+
+    let mcast_kvs = iptv_vlan_dev_uci_kvs("zte_iptv_mcast_dev", "pon", 51, "pon.51");
+    assert!(mcast_kvs.iter().any(|kv| kv == "network.zte_iptv_mcast_dev.mtu=1500"));
+    assert!(mcast_kvs.iter().any(|kv| kv == "network.zte_iptv_mcast_dev.name=pon.51"));
+    assert!(mcast_kvs.iter().any(|kv| kv == "network.zte_iptv_mcast_dev.vid=51"));
+}

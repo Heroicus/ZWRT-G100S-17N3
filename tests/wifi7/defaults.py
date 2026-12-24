@@ -97,7 +97,7 @@ config wifi-iface 'default_radio{i}'
         }
         expected_ap = {
             "wireless.default_radio1.dtim_period": "1",
-            "wireless.default_radio1.uapsd": "0",
+            "wireless.default_radio1.uapsd": "1",
         }
 
         for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):

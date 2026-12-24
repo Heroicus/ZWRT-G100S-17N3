@@ -144,13 +144,13 @@ fn parse_pair(extra_2g: &str, extra_5g: &str) -> (UciOrderedSection, UciOrderedS
 
 #[test]
 fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
-    // 1. Both unset -> defaults dtim_period='1', uapsd='0'
+    // 1. Both unset -> defaults dtim_period='1', uapsd='1'
     let (src, low) = parse_pair("", "");
     assert_eq!(
         resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
-            ("uapsd".to_string(), "0".to_string()),
+            ("uapsd".to_string(), "1".to_string()),
         ]
     );
 
@@ -219,7 +219,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
         resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
-            ("uapsd".to_string(), "0".to_string()),
+            ("uapsd".to_string(), "1".to_string()),
         ]
     );
 
@@ -256,7 +256,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
             resolve_lowlat_copy_opts(&src, &low),
             vec![
                 ("dtim_period".to_string(), "1".to_string()),
-                ("uapsd".to_string(), "0".to_string()),
+                ("uapsd".to_string(), "1".to_string()),
             ]
         );
     }
@@ -671,7 +671,7 @@ printf '%s\n' "$2"
 fn interrupted_live_reload_waits_for_writer_and_restores_runtime_before_unlink() {
     let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let env = TestEnvGuard::new("wifi7-reload-crash-");
-    let mut ctx = managed_ap(&env, &[("dtim_period", "3")]);
+    let mut ctx = managed_ap(&env, &[("dtim_period", "3"), ("uapsd", "0")]);
     let before = migration_files();
     ctx.migrate_lowlat().unwrap();
     let after = migration_files();
@@ -684,25 +684,25 @@ fn interrupted_live_reload_waits_for_writer_and_restores_runtime_before_unlink()
     ]));
     mock_live_ap(&env);
     for id in 0..2 {
-        env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n3\n0\n"), false);
+        env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n3\n1\n"), false);
     }
     env.write("wifi", r#"#!/bin/sh
 [ "$1" = reload ] || exit 1
 [ -f "$ZTE_SYSROOT/etc/config/.zte-wifi7-original/migrate-lowlat.undo" ] || exit 1
 for id in 0 1; do
-    printf 'zte-mld0\n%s\nENABLED\n3\n1\n' "$id" > "$ZTE_SYSROOT/status$id"
+    printf 'zte-mld0\n%s\nENABLED\n3\n0\n' "$id" > "$ZTE_SYSROOT/status$id"
 done
 "#, true);
     assert_eq!(crate::wifi7::run(&["status".into()]), 0);
     assert_eq!(migration_files(), after);
     assert!(journal.exists());
-    assert!(hostapd_lowlat_matches((3, false)));
+    assert!(hostapd_lowlat_matches((3, true)));
 
     let mut restarted = Wifi7Context::new();
     restarted.prepare_for_write();
     assert!(restarted.state.supported && restarted.state.active);
     assert_eq!(migration_files(), before);
-    assert!(hostapd_lowlat_matches((3, true)));
+    assert!(hostapd_lowlat_matches((3, false)));
     assert!(!journal.exists());
 }
 
@@ -712,6 +712,9 @@ fn migrate_preserves_matching_metadata_after_concurrent_radio_edit() {
     let env = TestEnvGuard::new("wifi7-edited-");
     let mut ctx = managed_ap(&env, &[]);
     mock_live_ap(&env);
+    for id in 0..2 {
+        env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n1\n1\n"), false);
+    }
     ctx.prepare();
     assert!(ctx.state.active);
     env.write("wifi", r#"#!/bin/sh
@@ -726,7 +729,7 @@ exit 1
     assert!(recheck.state.supported, "{}", recheck.state.reason);
     assert!(!resolve_path(BACKUP_DIR).join(MIGRATION_UNDO).exists());
     let ap = recheck.plan.snapshot_doc.section_by_name(SECTION).unwrap();
-    assert_eq!(lowlat_settings(ap), Some((1, false)));
+    assert_eq!(lowlat_settings(ap), Some((1, true)));
     assert!(recheck.valid_backup(ap));
     assert!(recheck.make_candidate(0));
     assert!(String::from_utf8(recheck.candidate_bytes).unwrap().contains("EHT40"));
@@ -738,6 +741,9 @@ fn migrate_checks_both_live_links_and_rejects_ineffective_reload() {
     let env = TestEnvGuard::new("wifi7-running-");
     let mut ctx = managed_ap(&env, &[]);
     mock_live_ap(&env);
+    for id in 0..2 {
+        env.write(&format!("status{id}"), &format!("zte-mld0\n{id}\nENABLED\n1\n1\n"), false);
+    }
     ctx.prepare();
     assert!(ctx.state.active);
     let before = migration_files();
@@ -752,12 +758,12 @@ fn migrate_checks_both_live_links_and_rejects_ineffective_reload() {
     ctx = Wifi7Context::new();
     ctx.prepare_for_write();
     assert!(!ctx.state.pending && !journal.exists());
-    env.write("status1", "zte-mld0\n1\nENABLED\n1\n1\n", false);
-    assert!(!hostapd_lowlat_matches((1, false)));
     env.write("status1", "zte-mld0\n1\nENABLED\n1\n0\n", false);
-    env.write("status0", "zte-mld0\n0\nENABLED\n3\n0\n", false);
-    assert!(!hostapd_lowlat_matches((1, false)));
-    env.write("status0", "zte-mld0\n0\nENABLED\n1\n0\n", false);
+    assert!(!hostapd_lowlat_matches((1, true)));
+    env.write("status1", "zte-mld0\n1\nENABLED\n1\n1\n", false);
+    env.write("status0", "zte-mld0\n0\nENABLED\n3\n1\n", false);
+    assert!(!hostapd_lowlat_matches((1, true)));
+    env.write("status0", "zte-mld0\n0\nENABLED\n1\n1\n", false);
     ctx.migrate_lowlat().unwrap();
     env.write("status1", "zte-mld0\n1\nENABLED\n1\n", false);
     assert!(ctx.migrate_lowlat().is_err()); // idempotent path must not falsely stamp
@@ -791,10 +797,67 @@ fn migrate_respects_explicit_dtim_and_both_uapsd_aliases() {
             assert!(sec.get_entry("uapsd").is_none());
             assert_eq!(sec.get_option("dtim_period"), Some("1"));
         } else {
-            assert_eq!(sec.get_option("uapsd"), Some("0"));
+            assert_eq!(sec.get_option("uapsd"), Some("1"));
         }
         assert_eq!(doc.section_by_name("guest").unwrap().entries.len(), 1);
     }
+}
+
+#[test]
+fn migrate_upgrades_v506_uapsd_zero_to_one_idempotently() {
+    let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Single-quoted, double-quoted, and unquoted option uapsd 0 upgrade cleanly to 1.
+    for (line, expected_sub) in [
+        ("\toption uapsd '0'\n", "\toption uapsd '1'\n"),
+        ("\toption uapsd \"0\"\n", "\toption uapsd \"1\"\n"),
+        ("\toption uapsd 0\n", "\toption uapsd 1\n"),
+    ] {
+        let env = TestEnvGuard::new("wifi7-uapsd-v507-");
+        let _seed = managed_ap(&env, &[("dtim_period", "1"), ("uapsd", "0")]);
+        let cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap();
+        assert!(cfg.contains("\toption uapsd '0'\n"), "seed missing uapsd '0':\n{cfg}");
+        let cfg_with_guest = cfg
+            .replace("\toption uapsd '0'\n", line)
+            .replace(
+                "config wifi-iface 'guest'\n option mode 'ap'\n",
+                "config wifi-iface 'guest'\n option mode 'ap'\n\toption uapsd '0'\n",
+            );
+        assert_ne!(cfg_with_guest, cfg, "guest section edit failed");
+        env.write("etc/config/wireless", &cfg_with_guest, false);
+        let doc = UciDoc::parse_strict(&cfg_with_guest).unwrap();
+        let sec = doc.section_by_name(SECTION).unwrap();
+        let backup = resolve_path(BACKUP_DIR);
+        let owner = format!("{}\n", Wifi7Context::owner_digest(sec));
+        let old_manifest = fs::read(backup.join("manifest")).unwrap();
+        let include_merged = Wifi7Context::manifest_has_merged_creds(&old_manifest);
+        let manifest =
+            Wifi7Context::backup_manifest(&backup, owner.as_bytes(), include_merged).unwrap();
+        fs::write(backup.join("owner"), owner.as_bytes()).unwrap();
+        fs::write(backup.join("manifest"), manifest.as_bytes()).unwrap();
+
+        let mut ctx = Wifi7Context::new();
+        ctx.prepare();
+        ctx.migrate_lowlat().expect("upgrade uapsd 0 -> 1");
+        let after_cfg = fs::read_to_string(resolve_path(CFG_PATH)).unwrap();
+        let after_doc = UciDoc::parse_strict(&after_cfg).unwrap();
+        let after_sec = after_doc.section_by_name(SECTION).unwrap();
+        assert_eq!(after_sec.get_option("uapsd"), Some("1"));
+        assert!(after_cfg.contains(expected_sub), "expected {expected_sub:?} in:\n{after_cfg}");
+        assert_eq!(after_doc.section_by_name("guest").unwrap().get_option("uapsd"), Some("0"));
+        assert!(ctx.valid_backup(after_sec));
+
+        // Second run is strictly idempotent.
+        let snapshot = migration_files();
+        ctx.migrate_lowlat().expect("idempotent second run");
+        assert_eq!(migration_files(), snapshot);
+    }
+
+    // 2. Canonical uapsd_advertisement_enabled='off' is NOT overwritten by migrate_lowlat.
+    let env = TestEnvGuard::new("wifi7-uapsd-alias-");
+    let mut ctx = managed_ap(&env, &[("dtim_period", "1"), ("uapsd_advertisement_enabled", "off")]);
+    let before = migration_files();
+    ctx.migrate_lowlat().expect("keep explicit canonical alias");
+    assert_eq!(migration_files(), before);
 }
 
 #[test]
@@ -874,7 +937,7 @@ fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
             .expect("valid candidate uci");
     let mlo = cand_doc.section_by_name(SECTION).expect("mlo section");
     assert_eq!(mlo.get_option("dtim_period"), Some("1"));
-    assert_eq!(mlo.get_option("uapsd"), Some("0"));
+    assert_eq!(mlo.get_option("uapsd"), Some("1"));
     let _ = fs::remove_dir_all(&backup);
 
     // Case C: User custom dtim_period='3' and uapsd='1' respected on zte_wifi7_mlo
@@ -945,8 +1008,8 @@ fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
     fs::write(backup.join("owner"), &owner_bytes).expect("owner");
     fs::write(backup.join("manifest"), manifest_str.as_bytes()).expect("manifest");
 
-    // Adding dtim_period='1' / uapsd='0' WITHOUT updating recorded owner digest MUST fail verification
-    let migrated_str = format!("{legacy_mlo_str}\toption dtim_period '1'\n\toption uapsd '0'\n");
+    // Adding dtim_period='1' / uapsd='1' WITHOUT updating recorded owner digest MUST fail verification
+    let migrated_str = format!("{legacy_mlo_str}\toption dtim_period '1'\n\toption uapsd '1'\n");
     let migrated_doc = UciDoc::parse_strict(&migrated_str).expect("migrated doc");
     let migrated_sec = migrated_doc.section_by_name(SECTION).expect("migrated sec");
     let ctx = Wifi7Context::new();
@@ -988,7 +1051,7 @@ fn test_mlo_merge_allows_5g_dtim1_uapsd0_and_preserves_custom_values() {
 
     // Subsequent user edits must still invalidate the automatic migration digest.
     let tampered_dtim = UciDoc::parse_strict(&format!(
-        "{legacy_mlo_str}\toption dtim_period '3'\n\toption uapsd '0'\n"
+        "{legacy_mlo_str}\toption dtim_period '3'\n\toption uapsd '1'\n"
     ))
     .expect("tampered doc");
     assert!(
