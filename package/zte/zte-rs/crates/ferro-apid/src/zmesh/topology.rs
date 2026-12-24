@@ -81,7 +81,8 @@ pub(crate) struct MeshRemoteClient {
 const MAX_REMOTE_STA_AGE_MS: u64 = 120_000;
 
 fn is_stale_remote_client(cobj: &str) -> bool {
-    extract_json_u64(cobj, "age_ms").is_some_and(|age| age > MAX_REMOTE_STA_AGE_MS)
+    extract_top_json_bool_flex(cobj, "online") == Some(false)
+        || extract_json_u64(cobj, "age_ms").is_some_and(|age| age > MAX_REMOTE_STA_AGE_MS)
 }
 
 fn normalize_mesh_mac(raw: &str) -> String {
@@ -226,10 +227,10 @@ pub(crate) fn parse_mesh_remote_clients_json(
         return out;
     };
     for obj in split_json_array_objects(arr_body) {
-        if extract_json_bool(obj, "online") == Some(false) {
+        if extract_top_json_bool_flex(obj, "online") == Some(false) {
             continue;
         }
-        let managed_node = extract_json_bool(obj, "managed").unwrap_or(true);
+        let managed_node = extract_top_json_bool_flex(obj, "managed").unwrap_or(true);
         let node_al_mac = extract_json_string(obj, "al_mac")
             .or_else(|| extract_json_string(obj, "mac"))
             .map(|s| normalize_mesh_mac(&s))
@@ -293,11 +294,18 @@ pub(crate) fn parse_mesh_remote_clients_json(
                 .filter(|&v| (-120..0).contains(&v))
                 .map(|v| v as i32);
 
+            // A bridge label alone is not evidence of a physical port on the remote node.
+            let port = port_label.to_ascii_lowercase();
+            let physical_port = port == "mesh-eth"
+                || ["lan", "eth"].iter().any(|prefix| {
+                    port.strip_prefix(prefix).is_some_and(|n| n.trim().parse::<u8>().is_ok())
+                });
             let is_wired_conn = conn_type.starts_with("wired")
+                || matches!(conn_type.as_str(), "mesh_eth" | "mesh-eth")
                 || conn_type.starts_with("lan")
                 || conn_type.starts_with("eth")
                 || (conn_type.is_empty()
-                    && !port_label.is_empty()
+                    && physical_port
                     && signal_dbm.is_none()
                     && band_raw.trim().is_empty()
                     && bssid.is_empty());

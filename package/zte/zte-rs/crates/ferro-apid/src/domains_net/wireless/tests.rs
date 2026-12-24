@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 
+use crate::live_hw::client_access::AccessKind;
 use crate::snapshot::BoardCapabilities;
 
 use super::super::clients::collect_clients;
@@ -631,7 +632,7 @@ fn v423_mesh_remote_wifi_clients_classified_as_wifi_and_n6_ap_ord_skips_disabled
         "IP address       HW type     Flags       HW address            Mask     Device\n\
              192.168.5.108    0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n\
              192.168.5.109    0x1         0x2         aa:bb:cc:dd:ee:02     *        br-lan\n\
-             192.168.5.110    0x1         0x2         aa:bb:cc:dd:ee:03     *        br-lan\n",
+             192.168.5.110    0x1         0x2         aa:bb:cc:dd:ee:03     *        lan2\n",
     )
     .unwrap();
     fs::write(
@@ -658,18 +659,18 @@ fn v423_mesh_remote_wifi_clients_classified_as_wifi_and_n6_ap_ord_skips_disabled
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:01")
         .expect("mesh wifi client present");
-    assert_eq!(c_mesh_wifi.access_type, "wifi");
+    assert_eq!(c_mesh_wifi.access.kind, AccessKind::Wifi);
     assert_eq!(c_mesh_wifi.signal_dbm, Some(-58));
-    assert_eq!(c_mesh_wifi.wifi_standard, "Wi-Fi 6");
+    assert_eq!(c_mesh_wifi.access.wifi_standard, "Wi-Fi 6");
     assert_eq!(c_mesh_wifi.interface, "mesh-5g");
 
     let c_mesh_wired = clients
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:02")
         .expect("mesh wired client present");
-    assert_eq!(c_mesh_wired.access_type, "wired");
+    assert_eq!(c_mesh_wired.access.kind, AccessKind::Wired);
     assert_eq!(c_mesh_wired.interface, "mesh-eth");
-    assert_eq!(c_mesh_wired.connection, "mesh_eth");
+    assert_eq!(c_mesh_wired.access.connection(c_mesh_wired.online, c_mesh_wired.via_mesh), "mesh_eth");
     assert!(c_mesh_wired.via_mesh);
     assert_eq!(c_mesh_wired.mesh_node, "11:22:33:44:55:66");
 
@@ -677,20 +678,20 @@ fn v423_mesh_remote_wifi_clients_classified_as_wifi_and_n6_ap_ord_skips_disabled
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:03")
         .expect("offline node must not reclassify direct lan client");
-    assert_eq!(c_direct_lan.access_type, "wired");
-    assert_eq!(c_direct_lan.interface, "br-lan");
+    assert_eq!(c_direct_lan.access.kind, AccessKind::Wired);
+    assert_eq!(c_direct_lan.interface, "lan2");
     assert!(!c_direct_lan.via_mesh);
 
     let c_pure_mesh = clients
         .iter()
         .find(|c| c.mac == "aa:bb:cc:dd:ee:04")
         .expect("pure mesh wifi client without arp/lease included");
-    assert_eq!(c_pure_mesh.access_type, "wifi");
+    assert_eq!(c_pure_mesh.access.kind, AccessKind::Wifi);
     assert_eq!(c_pure_mesh.interface, "mesh-2g");
-    assert_eq!(c_pure_mesh.band, "2.4G");
-    assert_eq!(c_pure_mesh.connection, "mesh_2g");
+    assert_eq!(c_pure_mesh.access.band, "2.4G");
+    assert_eq!(c_pure_mesh.access.connection(c_pure_mesh.online, c_pure_mesh.via_mesh), "mesh_2g");
     assert!(c_pure_mesh.via_mesh);
-    assert_eq!(c_pure_mesh.wifi_standard, "Mesh 2.4G");
+    assert_eq!(c_pure_mesh.access.wifi_standard, "Mesh 2.4G");
     assert_eq!(c_pure_mesh.signal_dbm, Some(-64));
 
     // 2. N6 6-section wireless layout: disabled default_radio0/1 must NOT shift ap_ord of active zmesh_ap_radio0/1!
@@ -994,7 +995,7 @@ fn pass3_p1a_p1c_p1e_p25_fixes() {
     fs::write(
         sys.join("proc/net/arp"),
         "IP address       HW type     Flags       HW address            Mask     Device\n\
-             192.168.5.50     0x1         0x2         aa:bb:cc:dd:ee:10     *        br-lan\n",
+             192.168.5.50     0x1         0x2         aa:bb:cc:dd:ee:10     *        lan2\n",
     )
     .unwrap();
     fs::write(
@@ -1012,8 +1013,8 @@ fn pass3_p1a_p1c_p1e_p25_fixes() {
     let (clients, present) = collect_clients(Some(&sys), &tx, &hw_slots);
     assert!(present);
     let c_wired = clients.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:10").expect("wired client");
-    assert_eq!(c_wired.access_type, "wired", "unmanaged node must not flip wired to wifi");
-    assert_eq!(c_wired.interface, "br-lan", "unmanaged node must not overwrite interface to mesh-*");
+    assert_eq!(c_wired.access.kind, AccessKind::Wired, "unmanaged node must not flip wired to wifi");
+    assert_eq!(c_wired.interface, "lan2", "unmanaged node must not overwrite interface to mesh-*");
     assert!(c_wired.signal_dbm.is_none(), "unmanaged node must not inject radio telemetry");
     assert!(
         !clients.iter().any(|c| c.mac == "aa:bb:cc:dd:ee:11"),

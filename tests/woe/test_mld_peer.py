@@ -264,6 +264,20 @@ static void gate_tests(void) {
     mt7996_zte_woe_sta_update(&device,&iface,&client,false);
     assert(withdrawals==1 && !owner.deflink.woe_vport);
     setup(false); zte_mld5_mlo=false; publish(); assert(adds==1);
+    /* A non-HE WMM STA still has exactly one confirmed WCID. Link ID 3
+     * is deliberately not the band index. Never relax MLO or PTK gates. */
+    setup(false); low_band(); zte_mld2=true;
+    client.deflink.he_cap.has_he=client.deflink.eht_cap.has_eht=false;
+    client.wme=false; publish(); assert(!checks);
+    client.wme=true; owner.deflink.woe_ptk_ready=false; publish(); assert(!checks);
+    owner.deflink.woe_ptk_ready=true; client.valid_links |= BIT(0); publish(); assert(!checks);
+    client.valid_links=BIT(3); vlinks[0].mt76.band_idx=1; publish(); assert(!checks);
+    vlinks[0].mt76.band_idx=0; publish(); assert(adds==1 && owner.deflink.woe_vport==18);
+    mt7996_zte_woe_sta_update(&device,&iface,&client,false);
+    assert(withdrawals==1 && !owner.deflink.woe_vport);
+    setup(false); client.deflink.he_cap.has_he=client.deflink.eht_cap.has_eht=false;
+    publish(); assert(adds==1 && owner.deflink.woe_vport==19);
+    REJECT(client.deflink.he_cap.has_he=false);
     /* Single-link 2.4 GHz peer still admits under zte_mld2, while dual-link
      * MLO setup on 2.4 GHz is strictly rejected to avoid trapping MLO downlink
      * on a sleeping 20 MHz 2.4 GHz link instead of awake 5 GHz.
@@ -587,6 +601,71 @@ static void lifecycle_tests(void) {
 
 
 class MldPeerTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("MT76_ARCHIVE", "-") != "-", "requires mt76 source archive")
+    def test_txpower_uses_requested_link_not_first_radio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sources(work)
+            for patch in sorted(PATCHES.glob("*.patch")):
+                if int(patch.name.split("-")[0]) > 214:
+                    apply_patch(patch, work)
+            getter = function((work / "mt7996/main.c").read_text(), "mt7996_get_txpower")
+            compile_run(work, r"""
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#define BIT(i) (1U << (i))
+#define IEEE80211_MLD_MAX_NUM_LINKS 15
+#define DIV_ROUND_UP(n, d) (((n)+(d)-1)/(d))
+#define hweight16(x) __builtin_popcount(x)
+#define mt76_tx_power_path_delta(n) ((n) == 2 ? 6 : 0)
+#define mt7996_hw_dev(h) ((h)->dev)
+#define ieee80211_vif_is_mld(v) (!!(v)->valid_links)
+#define ieee80211_vif_to_wdev(v) (&(v)->wdev)
+#define mutex_lock(m) do { assert(!*(m)); *(m)=1; } while (0)
+#define mutex_unlock(m) do { assert(*(m)); *(m)=0; } while (0)
+struct mt76_phy { int chainmask, txpower_cur; };
+struct mt7996_phy { struct mt76_phy *mt76; };
+struct mt7996_vif_link { struct mt7996_phy *phy; };
+struct mt7996_dev { struct { int mutex; } mt76; struct mt7996_phy *radio_phy[2]; };
+struct wiphy { int n_radio; };
+struct ieee80211_hw { struct mt7996_dev *dev; struct wiphy *wiphy; };
+struct wireless_dev { unsigned radio_mask; };
+struct ieee80211_vif {
+    unsigned valid_links;
+    struct wireless_dev wdev;
+    struct mt7996_vif_link *links[15];
+};
+static struct mt7996_vif_link *mt7996_vif_link(struct mt7996_dev *d,
+                                               struct ieee80211_vif *v, int id) {
+    assert(d->mt76.mutex && id >= 0 && id < 15);
+    return v->links[id];
+}
+#define mt7996_vif_link_phy(l) ((l)->phy)
+""" + getter + r"""
+int main(void) {
+    struct mt76_phy m[2] = {{3,46}, {3,40}};
+    struct mt7996_phy phy[2] = {{&m[0]}, {&m[1]}};
+    struct mt7996_dev dev = {.radio_phy={&phy[0], &phy[1]}};
+    struct wiphy w = {2};
+    struct ieee80211_hw hw = {&dev, &w};
+    struct mt7996_vif_link lo = {&phy[0]}, hi = {&phy[1]};
+    struct ieee80211_vif vif = {.valid_links=BIT(0)|BIT(3), .wdev={3},
+                                .links={[0]=&lo, [3]=&hi}};
+    int dbm = 0;
+    assert(!mt7996_get_txpower(&hw, &vif, 0, &dbm) && dbm == 26);
+    assert(!mt7996_get_txpower(&hw, &vif, 3, &dbm) && dbm == 23);
+    hi.phy = NULL;
+    assert(mt7996_get_txpower(&hw, &vif, 3, &dbm) == -EINVAL);
+    vif.links[3] = NULL;
+    assert(mt7996_get_txpower(&hw, &vif, 3, &dbm) == -EINVAL);
+    assert(mt7996_get_txpower(&hw, &vif, 31, &dbm) == -EINVAL);
+    vif.valid_links = 0; vif.wdev.radio_mask = 2; lo.phy = NULL;
+    assert(!mt7996_get_txpower(&hw, &vif, 0, &dbm) && dbm == 23);
+    assert(!dev.mt76.mutex);
+}
+""")
+
     def test_two_link_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             code = DEFS + GATE + FIXTURE + "int main(void) { gate_tests(); }"

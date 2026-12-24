@@ -7,6 +7,7 @@ import {
   fmtBytes, fmtDuration, renderAlert, renderBadge, renderCard, renderDataTable,
   renderStatTile,
 } from '../../lib/ui-kit.js';
+import { openMihomoUpload } from '../../lib/mihomo-upload.js';
 
 export const ROW_END = { justifyContent: 'flex-end', gap: '6px' };
 export const SOFT_BOX = { padding: '12px 14px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)' };
@@ -334,13 +335,6 @@ const PROXY_CORES = [
 const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明代理（推荐）' }, { value: 'tun', label: 'TUN 网卡' }, { value: 'mixed', label: 'Mixed 混合端口' }];
 const validSubUrl = (u) => { const s = String(u || '').trim(); const l = s.toLowerCase(); return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
 
-function openMihomoModal(ctx) {
-  ctx.store.openModal('手动上传 Mihomo', stk(
-    renderAlert('info', '离线部署说明', '也可点「一键安装 Mihomo」自动下载 ARM64 二进制。'),
-    h('div', { class: 'stack', style: { gap: '8px', ...SOFT_BOX } }, h('pre', { class: 'code-block' }, 'chmod +x /usr/bin/mihomo\n/usr/bin/mihomo -v'), muted('配置：/etc/mihomo/config.yaml（0600）'))
-  ), rowBox(8, mkBtn('关闭', 'btn-primary', () => ctx.store.closeModal())));
-}
-
 async function installMihomo(ctx, btn, reload) {
   if (isReplay(ctx)) return;
   const o = btn.textContent; btn.disabled = true; btn.textContent = '安装中…';
@@ -405,7 +399,7 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         spread(rowBox(8, h('strong', { style: { fontSize: '13.5px' } }, c.rec ? 'Clash 订阅导入' : '订阅导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
         hasSub && subPrev ? muted(subPrev, true) : null,
         h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } }, subIn, subB),
-        muted(c.rec ? '拉取 Clash YAML（<=2 MiB，Token 脱敏），运行中自动重载。' : '拉取 JSON 订阅（<=2 MiB）或下方手填。')
+        muted(c.rec ? '拉取 Clash YAML（最大 2 MiB），按已保存的 TPROXY 设置同步端口和标记，运行中自动重载。' : '拉取 JSON 订阅（<=2 MiB）或下方手填。')
       );
 
       const enSw = mkSwitch('开机自启动', '重启自动拉起', cfg.enabled ?? d?.enabled ?? false, null, rp);
@@ -458,6 +452,9 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         : (!run
           ? [sBtn('启动核心', 'btn-sm btn-primary', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'start' }, '启动', true, b)); }, rp)]
           : [sBtn('重启', 'btn-sm', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'restart' }, '重启', true, b)); }, rp), sBtn('停止', 'btn-sm btn-danger', (e) => applyCore({ action: 'stop' }, '停止', false, e?.currentTarget), rp)]);
+      if (!inst && c.id === 'mihomo') {
+        ctls.push(sBtn('离线恢复', 'btn-sm', () => openMihomoUpload(ctx, recoverReload, track), rp));
+      }
       if (webH) ctls.push(extA(webH, '打开面板'));
 
       const s1 = sBtn('保存配置', '', () => doSave(false, s1), rp);
@@ -507,7 +504,7 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
           hasSaved ? mkBtn('查看配置', 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)) : null].filter(Boolean)
         : [(() => { const b = sBtn(hasSaved ? '一键恢复内核' : '一键安装 Mihomo', 'btn-sm btn-primary', () => wrap(() => installMihomo(ctx, b, reload)), rp); return b; })(),
           hasSaved ? mkBtn('查看配置', 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)) : null,
-          mkBtn('手动上传', 'btn-sm btn-ghost', () => openMihomoModal(ctx))].filter(Boolean))
+          sBtn('离线恢复', 'btn-sm btn-ghost', () => openMihomoUpload(ctx, reload, track), rp)].filter(Boolean))
       : [c.rec ? mkBtn('导入订阅', 'btn-sm btn-primary', () => openProxyDrawer(ctx, c, reload, ipsecOn, true, track)) : null, mkBtn('配置与启停', run && !c.rec ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)), href ? extA(href, '打开面板', 'btn btn-sm btn-ghost') : null].filter(Boolean);
     const meta = [mode.toUpperCase(), mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : '', mode === 'tproxy' ? `self_mark ${a.self_mark || '0xff'}` : '', c.wu && wp > 0 ? `UI :${wp}` : ''].filter(Boolean).join(' · ');
     const savedInfo = !inst && hasSaved

@@ -17,7 +17,7 @@ pub struct DiagClient {
     pub hostname: String,
     pub ip: String,
     pub mac_suffix: String,
-    pub band: String, // "2.4g" | "5g" | "mlo"
+    pub band: String, // "2.4g" | "5g" | "mlo" | "unknown"
     pub rssi_dbm: Option<i64>,
     pub tx_mbps: Option<f64>,
     pub rx_mbps: Option<f64>,
@@ -471,12 +471,21 @@ pub fn classify_verdict(rep: &DiagReport) -> (VerdictKind, Vec<DiagSuggestion>) 
         });
     }
 
+    // A vendor substring (e.g. "xiaomi" or "pc" in "ipc") is only a
+    // fallback hint. It cannot establish a household-wide 2 GHz bottleneck
+    // in the presence of actual 5 GHz or multi-link associations.
+    let using_5g = rep
+        .wifi
+        .clients
+        .iter()
+        .any(|c| matches!(c.band.as_str(), "5g" | "mlo"));
     let primary_on_2g = rep.wifi.radio5g_channel.is_none()
-        || rep
-            .wifi
-            .clients
-            .iter()
-            .any(|c| c.band == "2.4g" && is_dual_band_primary_hostname(&c.hostname));
+        || (!using_5g
+            && rep
+                .wifi
+                .clients
+                .iter()
+                .any(|c| c.band == "2.4g" && is_dual_band_primary_hostname(&c.hostname)));
     if primary_on_2g {
         push_sug(DiagSuggestion {
             id: "move_client_5g",
@@ -595,6 +604,16 @@ pub fn classify_verdict(rep: &DiagReport) -> (VerdictKind, Vec<DiagSuggestion>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_percentage_counts_connections_not_wifi_completions() {
+        let hw = "ipv4 2 udp 17 120 [HW_OFFLOAD]\n";
+        let other = "ipv4 2 udp 17 10 [UNREPLIED]\n";
+        for (installed, remaining, expected) in [(1, 7, 12.5), (17, 1, 94.4)] {
+            let snapshot = hw.repeat(installed) + &other.repeat(remaining);
+            assert_eq!(parse_conntrack_diag(&snapshot, &[]).0, Some(expected));
+        }
+    }
 
     #[test]
     fn verdict_classifies_all_seven_scenarios_deterministically() {

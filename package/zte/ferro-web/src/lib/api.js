@@ -155,6 +155,9 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     if (body !== undefined && body !== null) {
       if (typeof FormData !== 'undefined' && body instanceof FormData) {
         payload = body;
+      } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        headers['Content-Type'] = headers['Content-Type'] || 'application/octet-stream';
+        payload = body;
       } else if (typeof body === 'string') {
         headers['Content-Type'] = headers['Content-Type'] || 'application/json';
         payload = body;

@@ -1,0 +1,31 @@
+Subject: [PATCH] hostapd: leave the procd-owned control directory in place
+
+wpad.init creates the shared directory before dropping privileges. Remove
+the sockets as usual, but only attempt rmdir for private control paths.
+
+--- a/hostapd/ctrl_iface.c
++++ b/hostapd/ctrl_iface.c
+@@ -5104,6 +5104,7 @@
+ 		}
+ 
+ 		if (mld->ctrl_interface &&
++		    os_strcmp(mld->ctrl_interface, "/var/run/hostapd") != 0 &&
+ 		    rmdir(mld->ctrl_interface) < 0) {
+ 			if (errno == ENOTEMPTY) {
+ 				wpa_printf(MSG_DEBUG,
+@@ -5444,6 +5445,7 @@
+ 		os_free(fname);
+ 
+ 		if (hapd->conf->ctrl_interface &&
++		    os_strcmp(hapd->conf->ctrl_interface, "/var/run/hostapd") != 0 &&
+ 		    rmdir(hapd->conf->ctrl_interface) < 0) {
+ 			if (errno == ENOTEMPTY) {
+ 				wpa_printf(MSG_DEBUG, "Control interface "
+@@ -6202,6 +6204,7 @@
+ 		}
+ 
+ 		if (interfaces->global_iface_path &&
++		    os_strcmp(interfaces->global_iface_path, "/var/run/hostapd") != 0 &&
+ 		    rmdir(interfaces->global_iface_path) < 0) {
+ 			if (errno == ENOTEMPTY) {
+ 				wpa_printf(MSG_DEBUG, "Control interface "

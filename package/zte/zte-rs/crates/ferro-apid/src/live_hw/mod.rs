@@ -5,6 +5,7 @@
 //! module declarations and compatibility re-exports (zero business logic).
 
 mod cache;
+pub(crate) mod client_access;
 mod home;
 mod network;
 mod pon;

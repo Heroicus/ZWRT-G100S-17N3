@@ -2,10 +2,15 @@
 //! Global transparent proxy engines (`sing-box`, `xray-core`, `mihomo`):
 //! SSRF/subscription checks, Mihomo installation, TPROXY nftables hooks, and action handler.
 
+mod mihomo;
+mod subscription;
+
+pub(crate) use mihomo::{expire_mihomo_upload, handle_mihomo_upload};
+
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use zte_ota::config::{join_mirror_prefix, validate_url, OtaConfig, BUILTIN_MIRROR_PREFIXES};
 use zte_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use zte_sys::json::JsonWriter;
 
@@ -34,8 +40,7 @@ const MAX_SUB_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const MIN_TMP_FREE_BYTES_MIHOMO: u64 = 72 * 1024 * 1024;
 const MIN_OVERLAY_FREE_BYTES_MIHOMO: u64 = 48 * 1024 * 1024;
 const MAX_MIHOMO_GZ_BYTES: usize = 25 * 1024 * 1024;
-const MAX_MIHOMO_BIN_BYTES: usize = 64 * 1024 * 1024;
-const MIHOMO_MIRROR_PREFIX: &str = "https://ota.heroicus.cn/";
+const MAX_MIHOMO_BIN_BYTES: usize = 80 * 1024 * 1024;
 const MIHOMO_RELEASE_BASE: &str = "https://github.com/MetaCubeX/mihomo/releases";
 const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
@@ -413,9 +418,7 @@ fn parse_sha256_checksums(text: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn parse_mihomo_release_json_assets(
-    json_str: &str,
-) -> Option<(String, Vec<MihomoAsset>, Vec<String>)> {
+fn parse_mihomo_release_json_assets(json_str: &str) -> Option<MihomoRelease> {
     let root = JsonParser::parse(json_str)?;
     let tag = root.get("tag_name").and_then(|v| v.as_str())?.trim();
     if !is_valid_release_tag(tag) {
@@ -433,7 +436,8 @@ fn parse_mihomo_release_json_assets(
         let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !url.starts_with("https://github.com/MetaCubeX/mihomo/releases/download/")
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || url != format!("{MIHOMO_RELEASE_BASE}/download/{tag}/{name}")
             || validate_sub_url(url).is_err()
         {
             continue;
@@ -449,7 +453,8 @@ fn parse_mihomo_release_json_assets(
             continue;
         }
         if !name.ends_with(".gz")
-            || !name.starts_with("mihomo-linux-arm64")
+            || !name.starts_with("mihomo-linux-arm64-")
+            || lower.contains("gvisor")
             || name.contains("cgo")
             || name.contains("go120")
             || name.contains("go122")
@@ -465,16 +470,16 @@ fn parse_mihomo_release_json_assets(
             url: url.to_string(),
             sha256,
         };
-        if name.starts_with("mihomo-linux-arm64-compatible-v") && compat.is_none() {
+        if name == format!("mihomo-linux-arm64-compatible-{tag}.gz") {
             compat = Some(item);
-        } else if name.starts_with("mihomo-linux-arm64-v") && std_a.is_none() {
+        } else if name == format!("mihomo-linux-arm64-{tag}.gz") {
             std_a = Some(item);
         } else if fallback.is_none() {
             fallback = Some(item);
         }
     }
     let mut out = Vec::new();
-    for item in [compat, std_a, fallback].into_iter().flatten() {
+    for item in [std_a, compat, fallback].into_iter().flatten() {
         if !out.iter().any(|x: &MihomoAsset| x.url == item.url) {
             out.push(item);
         }
@@ -530,11 +535,15 @@ start_service() {\n\
     .to_string()
 }
 
-fn ensure_mihomo_init_script() {
-    let p = Path::new(MIHOMO_INIT_SCRIPT);
-    if !p.exists() {
-        let _ = write_atomic_mode(p, render_mihomo_init_script().as_bytes(), 0o755);
+fn ensure_mihomo_init_script(sysroot: Option<&Path>) -> Result<(), String> {
+    let path = resolve_path(sysroot, MIHOMO_INIT_SCRIPT);
+    if !path.exists() {
+        write_atomic_mode(&path, render_mihomo_init_script().as_bytes(), 0o755)?;
     }
+    if !path.is_file() || !path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
+        return Err("Mihomo 启动脚本不可执行，请检查 /etc/init.d/mihomo".into());
+    }
+    Ok(())
 }
 
 fn check_overlay_space_mihomo() -> Result<(), String> {
@@ -675,8 +684,8 @@ fn run_curl_to_file_bounded(
     let writer = thread::spawn(move || -> Result<usize, String> {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .mode(0o600)
             .open(&dest_owned)
             .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
         let mut total: usize = 0;
@@ -746,9 +755,8 @@ fn gunzip_file_bounded(
 ) -> Result<usize, String> {
     let mut child = Command::new("gzip")
         .arg("-dc")
-        .arg(src_gz)
         .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
+        .stdin(fs::File::open(src_gz).map_err(|e| format!("打开压缩包失败: {e}"))?)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -762,8 +770,8 @@ fn gunzip_file_bounded(
     let writer = thread::spawn(move || -> Result<usize, String> {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .mode(0o600)
             .open(&dst_owned)
             .map_err(|e| format!("创建解压文件失败: {e}"))?;
         let mut total: usize = 0;
@@ -774,7 +782,7 @@ fn gunzip_file_bounded(
                 Ok(n) => {
                     total = total.saturating_add(n);
                     if total > max_bytes {
-                        return Err("解压后的二进制超过 64 MiB 安全上限".to_string());
+                        return Err("解压后超过 80 MiB 上限或可用闪存空间不足".to_string());
                     }
                     f.write_all(&chunk[..n])
                         .map_err(|e| format!("写入解压文件失败: {e}"))?;
@@ -874,86 +882,145 @@ fn fetch_sub_live(app: &str, url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn fetch_mihomo_release_api(api_direct: &str) -> Option<(String, Vec<MihomoAsset>, Vec<String>)> {
-    let api_mirror = format!("{MIHOMO_MIRROR_PREFIX}{api_direct}");
-    for aurl in [api_mirror.as_str(), api_direct] {
-        if let Ok(bytes) = run_curl_bounded_bytes(
-            &[
-                "--disable",
-                "-fsSL",
-                "--globoff",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-redirs",
-                "5",
-                "--connect-timeout",
-                "8",
-                "--max-time",
-                "20",
-                "--max-filesize",
-                "524288",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-A",
-                "FerroOS-AppStore/4.2",
-                "--",
-                aurl,
-            ],
-            524_288,
-            25_000,
-            "mihomo-release-api",
-        ) {
-            if let Ok(s) = std::str::from_utf8(&bytes) {
-                if let Some(parsed) = parse_mihomo_release_json_assets(s) {
-                    return Some(parsed);
-                }
+// OTA's artifact_candidates deliberately does not proxy api.github.com. Use its
+// prefix list and URL joiner for both origins, but only for this repository.
+// A custom manifest is NOT a mirror. Explicit direct mode remains direct-only.
+fn mihomo_candidates(cfg: &OtaConfig, direct: &str) -> Vec<String> {
+    if !(direct == MIHOMO_API_LATEST
+        || direct.strip_prefix(MIHOMO_API_TAGS)
+            .and_then(|s| s.strip_prefix('/')).is_some_and(is_valid_release_tag)
+        || direct.starts_with("https://github.com/MetaCubeX/mihomo/releases/"))
+        || direct.contains("..") || validate_url(direct, false).is_err()
+    {
+        return Vec::new();
+    }
+    let mut urls = Vec::new();
+    if cfg.mirror_mode != "direct" {
+        for prefix in std::iter::once(cfg.mirror_prefix.as_str())
+            .chain(BUILTIN_MIRROR_PREFIXES.iter().copied())
+        {
+            if validate_url(prefix, false).is_err() || validate_sub_url(prefix).is_err()
+                || prefix.contains(['#', '%']) || prefix.split('/').any(|part| part == "..")
+            {
+                continue;
+            }
+            let url = join_mirror_prefix(prefix, direct);
+            if !urls.contains(&url) {
+                urls.push(url);
             }
         }
     }
-    None
+    urls.push(direct.to_string());
+    urls
 }
 
-fn fetch_checksum_text(direct_urls: &[String]) -> Option<String> {
-    for direct in direct_urls {
-        let mirror = format!("{MIHOMO_MIRROR_PREFIX}{direct}");
-        for url in [mirror.as_str(), direct.as_str()] {
-            if let Ok(bytes) = run_curl_bounded_bytes(
+struct MihomoSources {
+    ota: OtaConfig,
+    deadline: Instant,
+    request: fn(&[&str], usize, u64, &str) -> Result<Vec<u8>, String>,
+}
+
+impl MihomoSources {
+    // One budget for the entire chain, not a fresh multi-minute allowance per mirror.
+    // Leave the balance of the Web client's 180s for decompression, probing and startup.
+    fn remaining_ms(&self, cap: u64) -> Option<u64> {
+        let left = self.deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        (left > 0).then_some(left.min(cap))
+    }
+
+    fn text<T>(
+        &self,
+        direct: &str,
+        limit: usize,
+        label: &str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        for url in mihomo_candidates(&self.ota, direct) {
+            let timeout = self.remaining_ms(12_000)?;
+            let accept = if direct.starts_with("https://api.github.com/") {
+                "Accept: application/vnd.github+json"
+            } else {
+                "Accept: */*"
+            };
+            let Ok(bytes) = (self.request)(
                 &[
-                    "--disable",
-                    "-fsSL",
-                    "--globoff",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-redirs",
-                    "5",
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    "15",
-                    "--max-filesize",
-                    "65536",
-                    "-A",
-                    "FerroOS-AppStore/4.2",
-                    "--",
-                    url,
+                    "--disable", "-fsSL", "--globoff", "--proto", "=https",
+                    "--proto-redir", "=https", "--max-redirs", "5",
+                    "--connect-timeout", "5", "--max-time", "10",
+                    "--max-filesize", &limit.to_string(), "-H", accept,
+                    "-A", "FerroOS-AppStore", "--", &url,
                 ],
-                65_536,
-                20_000,
-                "mihomo-checksums",
-            ) {
-                if let Ok(s) = String::from_utf8(bytes) {
-                    if !s.trim().is_empty() {
-                        return Some(s);
-                    }
-                }
+                limit,
+                timeout,
+                label,
+            ) else {
+                continue;
+            };
+            // Reject HTML/error pages returned with status 200 and keep trying.
+            if let Some(parsed) = std::str::from_utf8(&bytes).ok().and_then(&parse) {
+                return Some(parsed);
             }
         }
+        None
     }
-    None
+}
+
+type MihomoRelease = (String, Vec<MihomoAsset>, Vec<String>);
+
+fn fetch_mihomo_release_api(sources: &MihomoSources, direct: &str) -> Option<MihomoRelease> {
+    sources.text(direct, 2 * 1024 * 1024, "mihomo-release-api", |json| {
+        let parsed = parse_mihomo_release_json_assets(json)?;
+        (direct == MIHOMO_API_LATEST || direct == format!("{MIHOMO_API_TAGS}/{}", parsed.0))
+            .then_some(parsed)
+    })
+}
+
+fn fetch_checksum_text(
+    sources: &MihomoSources,
+    direct_urls: &[String],
+    assets: &[MihomoAsset],
+) -> Option<String> {
+    direct_urls.iter().find_map(|url| {
+        sources.text(url, 65_536, "mihomo-checksums", |text| {
+            assets.iter()
+                .any(|a| a.sha256.is_none() && parse_sha256_checksums(text, &a.name).is_some())
+                .then(|| text.to_string())
+        })
+    })
+}
+
+fn resolve_mihomo_release(
+    sources: &MihomoSources,
+    requested_tag: Option<&str>,
+) -> Result<MihomoRelease, String> {
+    let tag = if let Some(tag) = requested_tag {
+        if !is_valid_release_tag(tag) {
+            return Err("Mihomo 版本号无效".into());
+        }
+        tag.to_string()
+    } else {
+        if let Some(latest) = fetch_mihomo_release_api(sources, MIHOMO_API_LATEST) {
+            return Ok(latest);
+        }
+        let version = format!("{MIHOMO_RELEASE_BASE}/latest/download/version.txt");
+        sources.text(&version, 256, "mihomo-version", |s| {
+            is_valid_release_tag(s.trim()).then(|| s.trim().to_string())
+        }).ok_or_else(|| "无法获取 Mihomo 版本，请检查 OTA 镜像或使用离线恢复".to_string())?
+    };
+    if let Some(release) = fetch_mihomo_release_api(sources, &format!("{MIHOMO_API_TAGS}/{tag}")) {
+        return Ok(release);
+    }
+    // A mirror may carry release files but not the API. These candidates still
+    // require a matching SHA-256 entry before a download can be installed.
+    let assets = [
+        format!("mihomo-linux-arm64-{tag}.gz"),
+        format!("mihomo-linux-arm64-compatible-{tag}.gz"),
+    ].into_iter().map(|name| MihomoAsset {
+        url: format!("{MIHOMO_RELEASE_BASE}/download/{tag}/{name}"),
+        name,
+        sha256: None,
+    }).collect();
+    Ok((tag, assets, Vec::new()))
 }
 
 fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
@@ -964,22 +1031,21 @@ fn install_mihomo_live_inner(
     requested_tag: Option<&str>,
     skip_if_present: bool,
 ) -> Result<String, String> {
-    let _ctl_guard = lock_proxy_ctl();
-    if skip_if_present {
-        let (_, bins, _, _, _) = proxy_engine_defaults("mihomo");
-        if let Some(bin) = first_existing_path(None, bins) {
-            ensure_mihomo_init_script();
-            let probed = run_capture_clean(&bin, &["-v"])
-                .and_then(|out| {
-                    out.lines()
-                        .next()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                })
-                .unwrap_or_else(|| "existing".to_string());
-            return Ok(probed);
-        }
+    // Never hold the global proxy-control lock across DNS, TLS or mirror retries.
+    // Offline recovery and stop/start must still work during a network outage.
+    static DOWNLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _download = DOWNLOAD.try_lock()
+        .map_err(|_| "Mihomo 已在后台下载，可稍后刷新或直接选择离线恢复".to_string())?;
+    let (_, bins, _, _, _) = proxy_engine_defaults("mihomo");
+    let initially_missing = first_existing_path(None, bins).is_none();
+    if skip_if_present && !initially_missing {
+        return Ok("已安装".into());
     }
+    let sources = MihomoSources {
+        ota: OtaConfig::load(None),
+        request: run_curl_bounded_bytes,
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
     if let Some(avail) = crate::live_hw::fs_avail_bytes(Path::new("/tmp")) {
         if avail < MIN_TMP_FREE_BYTES_MIHOMO {
             return Err(format!(
@@ -990,109 +1056,18 @@ fn install_mihomo_live_inner(
     }
     check_overlay_space_mihomo()?;
 
-    let mut tag_resolved = String::new();
-    let mut assets: Vec<MihomoAsset> = Vec::new();
-    let mut checksum_urls: Vec<String> = Vec::new();
-
-    if let Some(req_tag) = requested_tag {
-        let api_tag = format!("{MIHOMO_API_TAGS}/{req_tag}");
-        if let Some((tag, parsed_assets, cs_urls)) = fetch_mihomo_release_api(&api_tag) {
-            tag_resolved = tag;
-            assets = parsed_assets;
-            checksum_urls = cs_urls;
-        } else {
-            tag_resolved = req_tag.to_string();
-            for name in [
-                format!("mihomo-linux-arm64-compatible-{req_tag}.gz"),
-                format!("mihomo-linux-arm64-{req_tag}.gz"),
-            ] {
-                let url = format!("{MIHOMO_RELEASE_BASE}/download/{req_tag}/{name}");
-                assets.push(MihomoAsset {
-                    name,
-                    url,
-                    sha256: None,
-                });
-            }
-        }
-    } else if let Some((tag, parsed_assets, cs_urls)) = fetch_mihomo_release_api(MIHOMO_API_LATEST) {
-        tag_resolved = tag;
-        assets = parsed_assets;
-        checksum_urls = cs_urls;
-    } else {
-        // Fallback: resolve latest tag via `version.txt`, then query its release API metadata.
-        let ver_direct = format!("{MIHOMO_RELEASE_BASE}/latest/download/version.txt");
-        let ver_mirror = format!("{MIHOMO_MIRROR_PREFIX}{ver_direct}");
-        for vurl in [ver_mirror.as_str(), ver_direct.as_str()] {
-            if let Ok(bytes) = run_curl_bounded_bytes(
-                &[
-                    "--disable",
-                    "-fsSL",
-                    "--globoff",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-redirs",
-                    "5",
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    "15",
-                    "--max-filesize",
-                    "256",
-                    "-A",
-                    "FerroOS-AppStore/4.2",
-                    "--",
-                    vurl,
-                ],
-                256,
-                18_000,
-                "mihomo-version",
-            ) {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    let cand = s.trim();
-                    if is_valid_release_tag(cand) {
-                        let api_tag = format!("{MIHOMO_API_TAGS}/{cand}");
-                        if let Some((tag, parsed_assets, cs_urls)) =
-                            fetch_mihomo_release_api(&api_tag)
-                        {
-                            tag_resolved = tag;
-                            assets = parsed_assets;
-                            checksum_urls = cs_urls;
-                        } else {
-                            tag_resolved = cand.to_string();
-                            for name in [
-                                format!("mihomo-linux-arm64-compatible-{cand}.gz"),
-                                format!("mihomo-linux-arm64-{cand}.gz"),
-                            ] {
-                                let url = format!("{MIHOMO_RELEASE_BASE}/download/{cand}/{name}");
-                                assets.push(MihomoAsset {
-                                    name,
-                                    url,
-                                    sha256: None,
-                                });
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if assets.is_empty() {
-        return Err("无法获取 Mihomo 最新版本信息，请检查路由器外网连通性或稍后重试".to_string());
-    }
+    let (tag_resolved, mut assets, mut checksum_urls) =
+        resolve_mihomo_release(&sources, requested_tag)?;
 
     // Fill missing SHA-256 digests from official checksum file assets (fail closed if unavailable).
-    if assets.iter().any(|a| a.sha256.is_none()) {
+    if assets.first().is_some_and(|a| a.sha256.is_none()) {
         for cname in ["checksums.txt", "sha256sum.txt", "sha256sums.txt"] {
             let cu = format!("{MIHOMO_RELEASE_BASE}/download/{tag_resolved}/{cname}");
             if !checksum_urls.iter().any(|u| u == &cu) {
                 checksum_urls.push(cu);
             }
         }
-        if let Some(cs_text) = fetch_checksum_text(&checksum_urls) {
+        if let Some(cs_text) = fetch_checksum_text(&sources, &checksum_urls, &assets) {
             for a in &mut assets {
                 if a.sha256.is_none() {
                     a.sha256 = parse_sha256_checksums(&cs_text, &a.name);
@@ -1111,18 +1086,16 @@ fn install_mihomo_live_inner(
         );
     }
 
-    let tmp_gz = PathBuf::from("/tmp/mihomo.new.gz");
-    let tmp_bin = PathBuf::from("/tmp/mihomo.new");
+    let tmp_gz = PathBuf::from(format!("/tmp/.mihomo-{}.gz", random_hex_token()));
     let _gz_guard = TempPathGuard(tmp_gz.clone());
-    let _bin_guard = TempPathGuard(tmp_bin.clone());
 
     let mut downloaded = false;
     let mut last_err = String::from("下载 Mihomo 安装包失败");
     'outer: for (asset, expected_sha) in verified_assets {
-        let mirror_url = format!("{MIHOMO_MIRROR_PREFIX}{}", asset.url);
-        for url in [mirror_url.as_str(), asset.url.as_str()] {
+        for url in mihomo_candidates(&sources.ota, &asset.url) {
+            let timeout = sources.remaining_ms(50_000)
+                .ok_or_else(|| "下载 Mihomo 超时，可选择本地文件离线恢复".to_string())?;
             let _ = fs::remove_file(&tmp_gz);
-            let label = redact_sub_url(url);
             match run_curl_to_file_bounded(
                 &[
                     "--disable",
@@ -1139,16 +1112,16 @@ fn install_mihomo_live_inner(
                     "--max-time",
                     "45",
                     "--max-filesize",
-                    "26214400",
+                    &MAX_MIHOMO_GZ_BYTES.to_string(),
                     "-A",
-                    "FerroOS-AppStore/4.2",
+                    "FerroOS-AppStore",
                     "--",
-                    url,
+                    &url,
                 ],
                 &tmp_gz,
                 MAX_MIHOMO_GZ_BYTES,
-                50_000,
-                &label,
+                timeout,
+                "mihomo-release",
             ) {
                 Ok(sz) if sz >= 1024 => {
                     let mut magic = [0u8; 2];
@@ -1186,52 +1159,12 @@ fn install_mihomo_live_inner(
         return Err(last_err);
     }
 
-    let bin_sz = gunzip_file_bounded(&tmp_gz, &tmp_bin, MAX_MIHOMO_BIN_BYTES, 30_000)?;
-    let _ = fs::remove_file(&tmp_gz);
-    if bin_sz < 100 * 1024 {
-        return Err("解压后的 Mihomo 二进制体积异常偏小，已中止安装".to_string());
+    let _ctl_guard = lock_proxy_ctl();
+    if initially_missing && first_existing_path(None, bins).is_some() {
+        // Another path (notably an offline upload) won while we were downloading.
+        return Ok("已安装".into());
     }
-
-    let mut hdr = [0u8; 64];
-    {
-        let mut f =
-            fs::File::open(&tmp_bin).map_err(|e| format!("无法打开解压后的 Mihomo 文件: {e}"))?;
-        f.read_exact(&mut hdr)
-            .map_err(|e| format!("无法读取 Mihomo ELF 文件头: {e}"))?;
-    }
-    verify_elf64_aarch64(&hdr)?;
-    check_overlay_space_mihomo()?;
-
-    // Stage inside /usr/bin on the same filesystem for atomic rename (avoids EXDEV across tmpfs->overlay).
-    let stage_path = PathBuf::from(format!(
-        "/usr/bin/.mihomo.new.{}.{}",
-        std::process::id(),
-        &random_hex_token()[..8]
-    ));
-    let _stage_guard = TempPathGuard(stage_path.clone());
-    fs::copy(&tmp_bin, &stage_path).map_err(|e| {
-        format!("写入 /usr/bin 失败（请检查 overlay 剩余闪存空间）: {e}")
-    })?;
-    fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("设置 Mihomo 可执行权限失败: {e}"))?;
-    if let Ok(f) = fs::File::open(&stage_path) {
-        let _ = f.sync_all();
-    }
-    fs::rename(&stage_path, Path::new("/usr/bin/mihomo"))
-        .map_err(|e| format!("原子替换 /usr/bin/mihomo 失败: {e}"))?;
-    let _ = fs::create_dir_all("/etc/mihomo");
-    let _ = fs::remove_file(&tmp_bin);
-    ensure_mihomo_init_script();
-
-    let probed_ver = run_capture_clean("/usr/bin/mihomo", &["-v"])
-        .and_then(|out| {
-            out.lines()
-                .next()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-        })
-        .unwrap_or_else(|| tag_resolved.clone());
-    Ok(probed_ver)
+    mihomo::install_file(&tmp_gz, None, mihomo::probe_version)
 }
 
 pub(super) fn proxy_engine_defaults(app: &str) -> (&'static str, &'static [&'static str], &'static [&'static str], u16, u16) {
@@ -2024,12 +1957,15 @@ fn spawn_mihomo_boot_recovery() {
             }
 
             if installed_ok {
+                // An offline upload can finish while the boot worker is waiting for WAN.
+                // Re-check installation and liveness under the same lock used by the uploader.
+                let _ctl_guard = lock_proxy_ctl();
                 let meta = load_proxy_meta(None, "mihomo");
-                if meta.enabled
+                if meta.enabled && first_existing_path(None, bins).is_some()
                     && ensure_proxy_config_nonempty(None, "mihomo").is_ok()
                     && scan_proc_for_names(Path::new("/proc"), procs).is_none()
                 {
-                    match control_proxy_engine_live("mihomo", "start", &meta) {
+                    match control_proxy_engine_locked("mihomo", "start", &meta) {
                         Ok(_) => {
                             append_mihomo_recovery_log("Mihomo 已按保留配置自动拉起运行");
                         }
@@ -2042,7 +1978,7 @@ fn spawn_mihomo_boot_recovery() {
                 }
             } else {
                 append_mihomo_recovery_log(
-                    "自动拉回未完成（已保留全部配置与订阅，请联网后在「安全与代理 → 全局代理」点击「一键恢复内核」）",
+                    "自动拉回未完成（已保留配置与订阅，请在「全局代理」一键恢复内核或上传本地文件离线恢复）",
                 );
             }
         });
@@ -2114,7 +2050,7 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
             continue;
         }
         if core == "mihomo" {
-            ensure_mihomo_init_script();
+            let _ = ensure_mihomo_init_script(None);
         }
         if ensure_proxy_config_nonempty(None, core).is_err() {
             continue;
@@ -2183,9 +2119,17 @@ fn control_proxy_engine_live(
     meta: &ProxyEngineMeta,
 ) -> Result<Option<String>, String> {
     let _ctl_guard = lock_proxy_ctl();
+    control_proxy_engine_locked(app, action, meta)
+}
+
+fn control_proxy_engine_locked(
+    app: &str,
+    action: &str,
+    meta: &ProxyEngineMeta,
+) -> Result<Option<String>, String> {
     let (cfg_path, bins, proc_names, _, _) = proxy_engine_defaults(app);
     if app == "mihomo" && matches!(action, "start" | "restart") {
-        ensure_mihomo_init_script();
+        ensure_mihomo_init_script(None)?;
     }
     let init_opt = proxy_init_script(app);
     let pid_path = format!("/var/run/ferro-{app}.pid");
@@ -2444,6 +2388,7 @@ pub(super) fn handle_proxy_engine_post(
         }
         return match install_mihomo_live(requested_tag.as_deref()) {
             Ok(ver) => {
+                let _ctl_guard = lock_proxy_ctl();
                 let meta = load_proxy_meta(None, "mihomo");
                 let has_cfg = ensure_proxy_config_nonempty(None, "mihomo").is_ok();
                 let (_, _, procs, _, _) = proxy_engine_defaults("mihomo");
@@ -2451,7 +2396,7 @@ pub(super) fn handle_proxy_engine_post(
                     && has_cfg
                     && scan_proc_for_names(Path::new("/proc"), procs).is_none()
                 {
-                    match control_proxy_engine_live("mihomo", "start", &meta) {
+                    match control_proxy_engine_locked("mihomo", "start", &meta) {
                         Ok(Some(note)) => format!(
                             "Mihomo ({ver}) 已安装至 /usr/bin/mihomo，并已按保留配置自动启动（{note}）"
                         ),
@@ -2559,12 +2504,15 @@ pub(super) fn handle_proxy_engine_post(
             Ok(p) => p,
             Err(e) => return Err(HttpResponse::error_json(502, "SUB_FETCH_ERROR", &e, req_id)),
         };
-        let kb = (payload.len() + 1023) / 1024;
-        let (prev_cfg, prev_meta, updated_meta) = {
+        let (prev_cfg, prev_meta, updated_meta, kb, sync_note) = {
             let _guard = lock_store();
             let full_cfg_path = resolve_path(None, cfg_path);
             let prev_cfg = fs::read_to_string(&full_cfg_path).ok();
             let prev_meta = load_proxy_meta(None, app);
+            // Use the settings current at write time, not the snapshot before the network fetch.
+            let (payload, sync_note) = subscription::sync_tproxy(app, payload, &prev_meta)
+                .map_err(|e| HttpResponse::error_json(422, "SUB_CONFIG_ERROR", e, req_id))?;
+            let kb = payload.len().div_ceil(1024);
             if let Err(e) = write_atomic_0600(&full_cfg_path, &payload) {
                 return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
@@ -2579,7 +2527,7 @@ pub(super) fn handle_proxy_engine_post(
                 }
                 return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
-            (prev_cfg, prev_meta, meta)
+            (prev_cfg, prev_meta, meta, kb, sync_note)
         };
 
         let was_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
@@ -2616,6 +2564,7 @@ pub(super) fn handle_proxy_engine_post(
         } else {
             format!("订阅已拉取（{kb} KB · {preview}）并写入 {cfg_path}，点击「启动核心」生效")
         };
+        msg.push_str(sync_note);
         if let Some(note) = npu_note {
             msg.push_str(&format!("（{note}）"));
         }
@@ -2951,6 +2900,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mihomo_release_and_download_share_ota_mirror_order_and_filters() {
+        let dir = super::super::shared::make_sysroot("mirror_order");
+        fs::write(dir.join("etc/config/zte_ota"),
+            "config ota 'main'\n option mirror_mode 'auto'\n option mirror_prefix 'https://mirror.example.org/cache/'\n").unwrap();
+        let mut cfg = OtaConfig::load(Some(&dir));
+        for mode in ["auto", "proxy", "custom"] {
+            cfg.mirror_mode = mode.to_string();
+            for url in [
+                MIHOMO_API_LATEST,
+                &format!("{MIHOMO_API_TAGS}/v1"),
+                &format!("{MIHOMO_RELEASE_BASE}/latest/download/version.txt"),
+                &format!("{MIHOMO_RELEASE_BASE}/download/v1/checksums.txt"),
+                &format!("{MIHOMO_RELEASE_BASE}/download/v1/mihomo-linux-arm64-v1.gz"),
+            ] {
+                let urls = mihomo_candidates(&cfg, url);
+                assert_eq!(urls[0], format!("https://mirror.example.org/cache/{url}"));
+                assert_eq!(urls.last().unwrap(), url);
+                assert_eq!(urls.len(), BUILTIN_MIRROR_PREFIXES.len() + 2);
+            }
+        }
+        cfg.mirror_mode = "direct".into();
+        assert_eq!(mihomo_candidates(&cfg, MIHOMO_API_LATEST), [MIHOMO_API_LATEST]);
+        cfg.mirror_mode = "auto".into();
+        for bad in ["http://mirror.example.org/", "https://localhost/", "https://gateway.lan/",
+                    "https://mirror.example.org/../", "https://mirror.example.org/?url=",
+                    "https://mirror.example.org/#x", BUILTIN_MIRROR_PREFIXES[0]] {
+            cfg.mirror_prefix = bad.into();
+            let candidates = mihomo_candidates(&cfg, MIHOMO_API_LATEST);
+            assert_eq!(candidates.len(), BUILTIN_MIRROR_PREFIXES.len() + 1);
+            assert_eq!(candidates[0], join_mirror_prefix(BUILTIN_MIRROR_PREFIXES[0], MIHOMO_API_LATEST));
+        }
+        for bad in ["https://github.com.example.org/MetaCubeX/mihomo/releases/",
+                    "https://api.github.com/repos/other/release", "http://github.com/"] {
+            assert!(mihomo_candidates(&cfg, bad).is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mihomo_metadata_retries_invalid_mirrors_then_uses_verified_release_paths() {
+        fn mock(args: &[&str], _: usize, timeout: u64, label: &str) -> Result<Vec<u8>, String> {
+            assert!(timeout > 0 && timeout <= 12_000);
+            assert!(args.windows(2).any(|p| p == ["--proto", "=https"]));
+            assert!(args.windows(2).any(|p| p == ["--proto-redir", "=https"]));
+            let url = *args.last().unwrap();
+            if url.starts_with("https://mirror.example.org/") {
+                return Ok(b"<html>unavailable</html>".to_vec());
+            }
+            if url.starts_with(BUILTIN_MIRROR_PREFIXES[0]) && label == "mihomo-version" {
+                return Ok(b"v1\n".to_vec());
+            }
+            if url.starts_with(BUILTIN_MIRROR_PREFIXES[1]) && label == "mihomo-checksums" {
+                return Ok(format!("{}  mihomo-linux-arm64-v1.gz\n", "a".repeat(64)).into_bytes());
+            }
+            Err("offline".into())
+        }
+        let mut sources = MihomoSources {
+            ota: OtaConfig { mirror_prefix: "https://mirror.example.org/".into(), ..OtaConfig::default() },
+            deadline: Instant::now() + Duration::from_secs(30),
+            request: mock,
+        };
+        let (tag, assets, _) = resolve_mihomo_release(&sources, None).unwrap();
+        assert_eq!(tag, "v1");
+        assert_eq!(assets[0].name, "mihomo-linux-arm64-v1.gz");
+        let urls = [format!("{MIHOMO_RELEASE_BASE}/download/v1/checksums.txt")];
+        let sums = fetch_checksum_text(&sources, &urls, &assets).unwrap();
+        assert_eq!(parse_sha256_checksums(&sums, &assets[0].name), Some("a".repeat(64)));
+        sources.deadline = Instant::now();
+        assert!(fetch_checksum_text(&sources, &urls, &assets).is_none());
+        assert!(resolve_mihomo_release(&sources, None).is_err());
+    }
+
+    #[test]
+    fn mihomo_standard_arm64_beats_variants_and_rejects_mismatched_paths() {
+        let json = r#"{"tag_name":"v1","assets":[
+            {"name":"mihomo-linux-arm64-v1-with_gvisor.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1/mihomo-linux-arm64-v1-with_gvisor.gz"},
+            {"name":"mihomo-linux-arm64-compatible-v1.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1/mihomo-linux-arm64-compatible-v1.gz"},
+            {"name":"mihomo-linux-arm64-v1.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1/mihomo-linux-arm64-v1.gz"},
+            {"name":"mihomo-linux-arm64-v1.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v2/other.gz"}
+        ]}"#;
+        let (_, assets, _) = parse_mihomo_release_json_assets(json).unwrap();
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "mihomo-linux-arm64-v1.gz");
+        assert!(assets[1].name.contains("compatible"));
+    }
+
+    #[test]
     fn proxy_sub_url_validation_ssrf_and_payload_checks() {
         // Valid Clash / Sing-box subscription URLs
         for ok in [
@@ -3036,7 +3072,7 @@ mod tests {
         assert!(verify_elf64_aarch64(b"#!/bin/sh\necho hi").is_err());
         assert!(verify_elf64_aarch64(&good_elf[..10]).is_err());
 
-        // Mihomo release JSON parser prefers `-compatible` and falls back to standard arm64 `.gz`
+        // Mihomo release JSON parser prefers the exact standard arm64 asset, then compatible
         let rel_json = r#"{"tag_name":"v1.19.15","assets":[
             {"name":"mihomo-linux-amd64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-v1.19.15.gz"},
             {"name":"mihomo-linux-arm64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-v1.19.15.gz"},
@@ -3044,8 +3080,8 @@ mod tests {
         ]}"#;
         let (tag, urls) = parse_mihomo_release_json(rel_json).expect("parse release json");
         assert_eq!(tag, "v1.19.15");
-        assert!(urls[0].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
-        assert!(urls[1].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
+        assert!(urls[0].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
+        assert!(urls[1].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
     }
 
     #[test]

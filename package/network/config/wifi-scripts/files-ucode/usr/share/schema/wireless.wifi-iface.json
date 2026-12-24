@@ -915,6 +915,13 @@
 				"type": "string"
 			}
 		},
+		"radio_macaddr": {
+			"description": "Per-link MAC addresses in the order of the MLD devices",
+			"type": "array",
+			"items": {
+				"type": "string"
+			}
+		},
 		"radios": {
 			"type": "array",
 			"items": {

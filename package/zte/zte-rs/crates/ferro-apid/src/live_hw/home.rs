@@ -21,6 +21,9 @@ use super::cache::{
     cached_string, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64,
     read_i32_file, read_line_trimmed, read_u64_file, CACHE_PON_HOME, TTL_PON_HOME_MS,
 };
+use super::client_access::{
+    count_access, is_lan_neighbor_dev, is_local_wifi_dev, AccessKind, ClientAccess,
+};
 use super::network::{
     fetch_ip_neighbors, is_optical_bridge_active, latest_wan_rate_kbps, netdev_is_up,
     read_home_wan, read_sfp_combo_state, LiveNeighbor,
@@ -652,16 +655,12 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.kv_str("ip", &c.ip);
             w.kv_str("mac", &c.mac);
             w.kv_str("hostname", &c.hostname);
-            w.kv_str("kind", if c.is_wifi { "wireless" } else { "wired" });
-            w.kv_str("access_type", if c.is_wifi { "wifi" } else { "wired" });
             w.kv_str("interface", &c.interface);
-            w.kv_str("band", &c.band);
-            w.kv_str("connection", &c.connection);
+            c.access.write_json(&mut w, c.online, c.via_mesh);
             w.kv_bool("via_mesh", c.via_mesh);
             w.kv_str("mesh_node", &c.mesh_node);
             w.kv_str("ap_mac", &c.ap_mac);
             w.kv_str("parent_mac", &c.parent_mac);
-            w.kv_str("port_label", &c.port_label);
             w.kv_str("vendor", &c.vendor);
             w.kv_str("device_model", &c.device_model);
             w.kv_str("device_category", &c.device_category);
@@ -774,20 +773,16 @@ struct HomeClientEntry {
     ip: String,
     hostname: String,
     interface: String,
-    band: String,
-    connection: String,
-    is_wifi: bool,
+    access: ClientAccess,
     via_mesh: bool,
     mesh_node: String,
     ap_mac: String,
     parent_mac: String,
-    port_label: String,
     vendor: String,
     device_model: String,
     device_category: String,
     name_source: String,
     randomized_mac: bool,
-    mld_sta: bool,
     online: bool,
 }
 
@@ -802,31 +797,6 @@ struct HomeClientsSnapshot {
     wired_total: u64,
     wireless_total: u64,
     list: Vec<HomeClientEntry>,
-}
-
-fn is_lan_home_dev(dev: &str) -> bool {
-    let d = dev.trim();
-    if d.is_empty() {
-        return true;
-    }
-    if d == "lo"
-        || d.starts_with("pon")
-        || d.starts_with("pppoe-")
-        || d.starts_with("wan")
-        || d.starts_with("sit")
-        || d.starts_with("gre")
-        || d.starts_with("xfrm")
-        || d.starts_with("wg")
-    {
-        return false;
-    }
-    d == "br-lan"
-        || d.starts_with("lan")
-        || d.starts_with("eth")
-        || d.starts_with("phy")
-        || d.starts_with("wl")
-        || d.starts_with("ra")
-        || d.starts_with("zte-mld")
 }
 
 fn is_usable_lan_ip(ip: &str) -> bool {
@@ -848,88 +818,6 @@ fn is_usable_lan_ip(ip: &str) -> bool {
             && !v4.is_link_local();
     }
     false
-}
-
-fn is_local_wifi_dev(dev: &str) -> bool {
-    dev.starts_with("phy")
-        || dev.starts_with("wl")
-        || dev.starts_with("ra")
-        || dev.starts_with("zte-mld")
-}
-
-fn infer_home_band_from_interface(iface: &str) -> &'static str {
-    let lo = iface.trim().to_ascii_lowercase();
-    if lo.is_empty() {
-        return "";
-    }
-    if let Some(rest) = lo.strip_prefix("mesh-") {
-        return match rest {
-            "6g" => "6G",
-            "5g" => "5G",
-            "2g" | "2.4g" | "24g" => "2.4G",
-            _ => "",
-        };
-    }
-    if let Some(rest) = lo.strip_prefix("phy") {
-        let digits_end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        let phy_idx = &rest[..digits_end];
-        let after_num = &rest[digits_end..];
-        if let Some(after_dot) = after_num.strip_prefix('.') {
-            let band_tok = after_dot.split('-').next().unwrap_or("");
-            return match band_tok {
-                "0" => "2.4G",
-                "1" => "5G",
-                "2" => "6G",
-                _ => "",
-            };
-        }
-        return match phy_idx {
-            "0" => "2.4G",
-            "1" => "5G",
-            "2" => "6G",
-            _ => "",
-        };
-    }
-    if lo.starts_with("radio2") || lo.starts_with("wlan2") {
-        return "6G";
-    }
-    if lo.starts_with("radio1")
-        || lo.starts_with("wlan1")
-        || lo.starts_with("rax")
-        || lo.starts_with("ra1")
-    {
-        return "5G";
-    }
-    if lo.starts_with("radio0") || lo.starts_with("wlan0") || lo.starts_with("ra0") {
-        return "2.4G";
-    }
-    ""
-}
-
-fn home_mesh_wifi_spec(band_raw: &str) -> (&'static str, &'static str, &'static str) {
-    match crate::zmesh::normalize_mesh_band(band_raw) {
-        "2.4G" => ("mesh-2g", "2.4G", "mesh_2g"),
-        "5G" => ("mesh-5g", "5G", "mesh_5g"),
-        "6G" => ("mesh-6g", "6G", "mesh_6g"),
-        _ => ("mesh-wifi", "", "mesh_wifi"),
-    }
-}
-
-fn home_local_connection(is_wifi: bool, mld_sta: bool, band: &str) -> &'static str {
-    if !is_wifi {
-        return "wired";
-    }
-    if mld_sta {
-        return "wifi_mlo";
-    }
-    match crate::zmesh::normalize_mesh_band(band) {
-        "2.4G" => "wifi_2g",
-        "5G" => "wifi_5g",
-        "6G" => "wifi_6g",
-        _ => "wifi",
-    }
 }
 
 fn collect_active_conntrack_src_ips(sysroot: Option<&Path>) -> BTreeSet<String> {
@@ -998,9 +886,6 @@ fn collect_home_clients_with_inputs(
                     mac,
                     ip,
                     hostname,
-                    interface: "br-lan".to_string(),
-                    is_wifi: false,
-                    online: false,
                     ..Default::default()
                 },
             );
@@ -1034,7 +919,7 @@ fn collect_home_clients_with_inputs(
                 continue;
             };
             let iface = toks[5];
-            if !is_lan_home_dev(iface) {
+            if !is_lan_neighbor_dev(iface) {
                 continue;
             }
             let mac = format_mac_str(&mac_bytes);
@@ -1044,22 +929,18 @@ fn collect_home_clients_with_inputs(
             if !arp_complete && !by_mac.contains_key(&mac) {
                 continue;
             }
-            let is_wifi = is_local_wifi_dev(iface);
             let entry = by_mac.entry(mac.clone()).or_insert_with(|| HomeClientEntry {
                 mac,
                 ip: toks[0].to_string(),
-                interface: iface.to_string(),
-                is_wifi,
-                online: reachable,
                 ..Default::default()
             });
             if entry.ip.is_empty() {
                 entry.ip = toks[0].to_string();
             }
-            if reachable {
+            if reachable || (arp_complete && entry.access.kind == AccessKind::Unknown) {
+                entry.access = ClientAccess::from_interface(iface);
                 entry.interface = iface.to_string();
-                entry.is_wifi = is_wifi;
-                entry.online = true;
+                entry.online |= reachable;
             }
         }
     }
@@ -1080,40 +961,26 @@ fn collect_home_clients_with_inputs(
         let norm_mac = parse_mac_str(&mac)
             .map(|mb| format_mac_str(&mb))
             .unwrap_or(mac);
-        let default_if = if !winfo.ifname.is_empty() {
-            winfo.ifname.clone()
-        } else {
-            "br-lan".to_string()
-        };
-        if winfo.is_wireless && !winfo.associated {
+        if !winfo.is_wireless {
+            continue;
+        }
+        if !winfo.associated {
             if let Some(e) = by_mac.get_mut(&norm_mac) {
-                if e.online && !e.is_wifi {
-                    e.is_wifi = true;
-                    if !winfo.ifname.is_empty()
-                        && (e.interface.is_empty() || e.interface == "br-lan")
-                    {
-                        e.interface = winfo.ifname;
-                    }
+                if e.online && e.access.kind == AccessKind::Unknown {
+                    e.access = ClientAccess::station(&winfo);
+                    e.interface = winfo.ifname;
                 }
             }
             continue;
         }
         let e = by_mac.entry(norm_mac.clone()).or_insert_with(|| HomeClientEntry {
             mac: norm_mac.clone(),
-            interface: default_if,
-            is_wifi: winfo.is_wireless,
-            online: winfo.associated,
             ..Default::default()
         });
-        if winfo.is_wireless && winfo.associated {
-            local_wifi_macs.insert(norm_mac);
-            e.is_wifi = true;
-            if !winfo.ifname.is_empty() {
-                e.interface = winfo.ifname;
-            }
-            e.online = true;
-        }
-        e.mld_sta = winfo.mld_sta;
+        local_wifi_macs.insert(norm_mac);
+        e.access = ClientAccess::station(&winfo);
+        e.interface = winfo.ifname;
+        e.online = true;
     }
 
     // 5. Join remote managed Mesh / FTTR sub-node clients (Wi-Fi STAs & sub-node wired clients)
@@ -1137,18 +1004,10 @@ fn collect_home_clients_with_inputs(
         } else {
             rinfo.node_id.clone()
         };
-        let (mesh_if, norm_band, mesh_conn) = if rinfo.is_wireless {
-            home_mesh_wifi_spec(&rinfo.band)
-        } else {
-            ("mesh-eth", "", "mesh_eth")
-        };
         let e = by_mac.entry(norm_mac.clone()).or_insert_with(|| HomeClientEntry {
             mac: norm_mac.clone(),
             ip: rinfo.ip.clone(),
             hostname: rinfo.hostname.clone(),
-            interface: mesh_if.to_string(),
-            is_wifi: rinfo.is_wireless,
-            online: true,
             ..Default::default()
         });
         if e.ip.is_empty() && !rinfo.ip.is_empty() {
@@ -1159,17 +1018,13 @@ fn collect_home_clients_with_inputs(
         }
         e.online = true;
         if !local_wifi_macs.contains(&norm_mac) {
-            e.is_wifi = rinfo.is_wireless;
+            let (mesh_if, access) = ClientAccess::mesh(&rinfo);
+            e.access = access;
             e.interface = mesh_if.to_string();
-            e.band = norm_band.to_string();
-            e.connection = mesh_conn.to_string();
             e.via_mesh = true;
             e.mesh_node = node_ref;
             e.parent_mac = rinfo.node_al_mac.clone();
             e.ap_mac = rinfo.bssid.clone();
-            if !rinfo.port_label.is_empty() {
-                e.port_label = rinfo.port_label.clone();
-            }
         }
     }
 
@@ -1189,20 +1044,22 @@ fn collect_home_clients_with_inputs(
             if online_state {
                 e.online = true;
             }
-        } else if valid_state && usable_ip && is_lan_home_dev(&nb.device) {
-            let iface = if nb.device.is_empty() {
-                "br-lan".to_string()
-            } else {
-                nb.device
-            };
-            let is_wifi = is_local_wifi_dev(&iface);
+            // A lease may already exist; only fill missing link evidence.
+            if valid_state && e.access.kind == AccessKind::Unknown && is_lan_neighbor_dev(&nb.device) {
+                let access = ClientAccess::from_interface(&nb.device);
+                if access.kind != AccessKind::Unknown {
+                    e.interface = nb.device;
+                    e.access = access;
+                }
+            }
+        } else if valid_state && usable_ip && is_lan_neighbor_dev(&nb.device) {
             by_mac.insert(
                 norm.clone(),
                 HomeClientEntry {
                     mac: norm,
                     ip: nb.ip,
-                    interface: iface,
-                    is_wifi,
+                    access: ClientAccess::from_interface(&nb.device),
+                    interface: nb.device,
                     online: online_state,
                     ..Default::default()
                 },
@@ -1226,11 +1083,8 @@ fn collect_home_clients_with_inputs(
             }
             if let Some(port_if) = wired_ports.get(mac) {
                 e.interface = port_if.clone();
-                e.is_wifi = false;
+                e.access = ClientAccess::from_interface(port_if);
                 e.online = true;
-                if e.port_label.is_empty() {
-                    e.port_label = super::wireless::format_wired_port_label(port_if);
-                }
             } else {
                 e.online = false;
             }
@@ -1260,39 +1114,7 @@ fn collect_home_clients_with_inputs(
         } else if !e.hostname.is_empty() && e.name_source.is_empty() {
             e.name_source = "dhcp".to_string();
         }
-        let iface_lo = e.interface.to_ascii_lowercase();
-        let iface_is_mesh_wifi = iface_lo.starts_with("mesh-") && iface_lo != "mesh-eth";
-        let iface_is_local_wifi = is_local_wifi_dev(&iface_lo);
-        e.is_wifi = if iface_lo == "mesh-eth" {
-            false
-        } else {
-            e.is_wifi || iface_is_mesh_wifi || iface_is_local_wifi
-        };
-        if e.is_wifi {
-            if e.band.is_empty() {
-                if e.mld_sta {
-                    e.band = "MLO".to_string();
-                } else {
-                    let inferred = infer_home_band_from_interface(&e.interface);
-                    if !inferred.is_empty() {
-                        e.band = inferred.to_string();
-                    }
-                }
-            }
-        } else {
-            e.band.clear();
-        }
-        if e.connection.is_empty() {
-            if e.via_mesh {
-                e.connection = if e.is_wifi {
-                    home_mesh_wifi_spec(&e.band).2.to_string()
-                } else {
-                    "mesh_eth".to_string()
-                };
-            } else {
-                e.connection = home_local_connection(e.is_wifi, e.mld_sta, &e.band).to_string();
-            }
-        }
+        e.access.resolve(sysroot, mac, e.online, &mut e.interface);
         if let Some(nick) = client_meta.notes.get(mac).filter(|n| !n.trim().is_empty()) {
             e.hostname = nick.clone();
             e.name_source = "custom".to_string();
@@ -1300,15 +1122,7 @@ fn collect_home_clients_with_inputs(
     }
 
     let total_records = by_mac.len() as u64;
-    let online = by_mac.values().filter(|c| c.online).count() as u64;
-    let offline = total_records.saturating_sub(online);
-    let wireless = by_mac
-        .values()
-        .filter(|c| c.online && c.is_wifi)
-        .count() as u64;
-    let wired = online.saturating_sub(wireless);
-    let wireless_total = by_mac.values().filter(|c| c.is_wifi).count() as u64;
-    let wired_total = total_records.saturating_sub(wireless_total);
+    let counts = count_access(by_mac.values().map(|c| (c.online, c.access.kind)));
     let list = by_mac
         .into_values()
         .filter(|c| c.online)
@@ -1316,14 +1130,14 @@ fn collect_home_clients_with_inputs(
         .collect();
 
     HomeClientsSnapshot {
-        total: online,
-        online,
-        offline,
+        total: counts.online,
+        online: counts.online,
+        offline: total_records - counts.online,
         total_records,
-        wired,
-        wireless,
-        wired_total,
-        wireless_total,
+        wired: counts.wired,
+        wireless: counts.wireless,
+        wired_total: counts.wired_total,
+        wireless_total: counts.wireless_total,
         list,
     }
 }
@@ -1411,7 +1225,7 @@ mod tests {
         fs::create_dir_all(dir.join("tmp")).unwrap();
         fs::create_dir_all(dir.join("proc/net")).unwrap();
 
-        // Offline DHCP lease + online ARP wired + local Wi-Fi STA missing ARP + WAN ARP (ignored)
+        // Offline DHCP lease + online bridge ARP + local Wi-Fi STA missing ARP + WAN ARP (ignored)
         fs::write(
             dir.join("tmp/dhcp.leases"),
             "1798059986 02:11:32:00:00:01 192.168.5.172 homeassistant *\n\
@@ -1485,7 +1299,7 @@ mod tests {
             },
         );
 
-        // IPv6-only REACHABLE wired LAN client (online) + STALE IPv6 client (offline)
+        // IPv6-only REACHABLE LAN client behind a bridge (online) + STALE IPv6 client (offline)
         let neighbors = vec![
             LiveNeighbor {
                 ip: "fdea:1234::700".to_string(),
@@ -1504,48 +1318,110 @@ mod tests {
         ];
 
         let snap = collect_home_clients_with_inputs(Some(&dir), wifi_map, mesh_clients, neighbors);
-        // Online = 6: LivingTV (ARP wired), ESP_NoArp (local wifi), c6:51:5c (mesh-2g),
-        //             0e:e2:ac (mesh-wifi), 6c:b1:58 (mesh-eth), 08:62:66 (IPv6 wired)
+        // Online = 6: LivingTV (bridge ARP), ESP_NoArp (local wifi), c6:51:5c (mesh-2g),
+        //             0e:e2:ac (mesh-wifi), 6c:b1:58 (mesh-eth), 08:62:66 (IPv6 bridge)
         // Offline = 2: homeassistant (DHCP lease), e0:b6:68 (STALE IPv6)
         assert_eq!(snap.online, 6);
         assert_eq!(snap.total, 6);
         assert_eq!(snap.offline, 2);
         assert_eq!(snap.total_records, 8);
         assert_eq!(snap.wireless, 3);
-        assert_eq!(snap.wired, 3);
+        assert_eq!(snap.wired, 1);
         assert_eq!(snap.wireless_total, 3);
-        assert_eq!(snap.wired_total, 5);
+        assert_eq!(snap.wired_total, 1);
         assert_eq!(snap.list.len(), 6);
         assert!(!snap.list.iter().any(|c| c.mac == "aa:bb:cc:00:00:99"));
         assert!(!snap.list.iter().any(|c| c.mac == "aa:bb:cc:00:00:98"));
 
         let c_mesh2 = snap.list.iter().find(|c| c.mac == "c6:51:5c:00:00:04").unwrap();
         assert_eq!(c_mesh2.interface, "mesh-2g");
-        assert_eq!(c_mesh2.band, "2.4G");
-        assert_eq!(c_mesh2.connection, "mesh_2g");
+        assert_eq!(c_mesh2.access.band, "2.4G");
+        assert_eq!(c_mesh2.access.connection(c_mesh2.online, c_mesh2.via_mesh), "mesh_2g");
         assert!(c_mesh2.via_mesh);
         assert_eq!(c_mesh2.mesh_node, "e0:b6:68:00:00:aa");
 
         let c_mesh_unk = snap.list.iter().find(|c| c.mac == "0e:e2:ac:00:00:05").unwrap();
         assert_eq!(c_mesh_unk.interface, "mesh-wifi");
-        assert_eq!(c_mesh_unk.band, "");
-        assert_eq!(c_mesh_unk.connection, "mesh_wifi");
-        assert!(c_mesh_unk.is_wifi);
+        assert_eq!(c_mesh_unk.access.band, "");
+        assert_eq!(c_mesh_unk.access.connection(c_mesh_unk.online, c_mesh_unk.via_mesh), "mesh_wifi");
+        assert_eq!(c_mesh_unk.access.kind, AccessKind::Wifi);
 
         let c_mesh_eth = snap.list.iter().find(|c| c.mac == "6c:b1:58:00:00:06").unwrap();
         assert_eq!(c_mesh_eth.interface, "mesh-eth");
-        assert_eq!(c_mesh_eth.connection, "mesh_eth");
-        assert!(!c_mesh_eth.is_wifi);
+        assert_eq!(c_mesh_eth.access.connection(c_mesh_eth.online, c_mesh_eth.via_mesh), "mesh_eth");
+        assert_eq!(c_mesh_eth.access.kind, AccessKind::Wired);
         assert!(c_mesh_eth.via_mesh);
-        assert_eq!(c_mesh_eth.port_label, "LAN2");
+        assert_eq!(c_mesh_eth.access.port_label, "LAN2");
 
         let c_local_wifi = snap.list.iter().find(|c| c.mac == "44:23:7c:00:00:03").unwrap();
         assert_eq!(c_local_wifi.interface, "phy0.0-ap0");
-        assert_eq!(c_local_wifi.band, "2.4G");
-        assert_eq!(c_local_wifi.connection, "wifi_2g");
+        assert_eq!(c_local_wifi.access.band, "2.4G");
+        assert_eq!(c_local_wifi.access.connection(c_local_wifi.online, c_local_wifi.via_mesh), "wifi_2g");
         assert!(!c_local_wifi.via_mesh);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_mlo_then_offline_keeps_history_across_home_and_client_list_only_for_same_root() {
+        use crate::snapshot::BoardCapabilities;
+        use zte_sqm_ctl::hw_slots::HwRateSlotManager;
+
+        let dir = std::env::temp_dir().join(format!("ferro_access_mlo_{}", std::process::id()));
+        let other = dir.join("other");
+        let lease = "1798059986 02:aa:bb:cc:dd:ee 192.168.5.18 Xiaomi-Pad-7-Ultra *\n";
+        for root in [&dir, &other] {
+            fs::create_dir_all(root.join("tmp")).unwrap();
+            fs::write(root.join("tmp/dhcp.leases"), lease).unwrap();
+        }
+        let wifi = WifiClientInfo {
+            is_wireless: true,
+            associated: true,
+            ifname: "zte-mld0".into(),
+            mld_sta: true,
+            wifi_standard: "Wi-Fi 7 MLO".into(),
+            signal_dbm: Some(-43),
+            rx_rate_mbps: Some(1201.0),
+            ..Default::default()
+        };
+        let snap = collect_home_clients_with_inputs(
+            Some(&dir),
+            BTreeMap::from([("02:AA:BB:CC:DD:EE".into(), wifi)]),
+            BTreeMap::new(),
+            vec![],
+        );
+        assert_eq!((snap.online, snap.wireless, snap.wired), (1, 1, 0));
+        assert_eq!(snap.list[0].access.connection(true, false), "wifi_mlo");
+
+        let hw = Mutex::new(HwRateSlotManager::new());
+        let board = BoardCapabilities::g100s_17n3();
+        let list = |root: &Path| {
+            crate::domains_net::build_clients_list_json(Some(root), &root.join("tx"), &hw, &board)
+        };
+        let offline = list(&dir);
+        for field in [
+            r#""online":false"#,
+            r#""connection":"offline""#,
+            r#""access_type":"wifi""#,
+            r#""kind":"wireless""#,
+            r#""band":"MLO""#,
+            r#""mld_sta":true"#,
+            r#""wifi_standard":"Wi-Fi 7 MLO""#,
+            r#""signal_dbm":null"#,
+            r#""rx_rate_mbps":null"#,
+            r#""tx_rate_mbps":null"#,
+            r#""wireless_total":1"#,
+            r#""wired_total":0"#,
+        ] {
+            assert!(offline.contains(field), "missing {field}: {offline}");
+        }
+        assert!(list(&other).contains(r#""access_type":"unknown""#));
+        let snap =
+            collect_home_clients_with_inputs(Some(&dir), BTreeMap::new(), BTreeMap::new(), vec![]);
+        assert_eq!((snap.online, snap.offline, snap.total_records), (0, 1, 1));
+        assert_eq!((snap.wireless_total, snap.wired_total), (1, 0));
+        assert!(snap.list.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1645,12 +1521,13 @@ mod tests {
         assert_eq!(snap.online, 2, "only Mac (Wi-Fi) and WiredNAS (lan2 FDB) should be online");
         assert_eq!(snap.wireless, 1);
         assert_eq!(snap.wired, 1);
+        assert_eq!((snap.wireless_total, snap.wired_total), (1, 1));
         assert!(!snap.list.iter().any(|c| c.mac == "a2:a7:08:a3:e0:29"), "departed iPhone must not appear online");
         assert!(!snap.list.iter().any(|c| c.mac == "00:e0:4c:00:00:12"), "unplugged lan1 PC must not appear online");
         let nas = snap.list.iter().find(|c| c.mac == "00:e0:4c:00:00:11").unwrap();
         assert_eq!(nas.interface, "lan2");
-        assert_eq!(nas.port_label, "LAN2");
-        assert!(!nas.is_wifi);
+        assert_eq!(nas.access.port_label, "LAN2");
+        assert_eq!(nas.access.kind, AccessKind::Wired);
 
         let _ = fs::remove_dir_all(&dir);
     }

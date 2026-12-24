@@ -268,7 +268,10 @@ include /lib/upgrade
 
 append_upgrade_preserved_binaries() {
 	local file="$1"
-	local p bin rc_link bin_kb tmp_free_kb
+	local p bin rc_link bin_kb tmp_free_kb mem_kb packed_kb reason
+	local selected_kb=0 reserve_kb=24576 max_kb=81920
+	local report=/etc/backup/upgrade-preserved-skipped.txt
+	rm -f "$report" || return 1
 
 	# Preserve generated/manual init scripts & enable links for bare-binary apps
 	# only during real firmware sysupgrade (never in `sysupgrade -b` Web backups).
@@ -285,30 +288,80 @@ append_upgrade_preserved_binaries() {
 		fi
 	done
 
-	# Preserve non-ROM bare binaries offline so post-upgrade boot works without
-	# external GitHub downloads (skipped in -b/-l so Web backup stays < 8 MiB).
-	for bin in /usr/bin/mihomo /usr/sbin/mihomo /usr/bin/lucky /usr/sbin/lucky; do
+	# /tmp is tmpfs. Charge the whole selection against BOTH free blocks and
+	# MemAvailable; leave room for configs, tar padding, gzip and running services.
+	tmp_free_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+	case "$tmp_free_kb" in ''|*[!0-9]*) tmp_free_kb=0 ;; esac
+	mem_kb="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null)"
+	case "$mem_kb" in
+		''|*[!0-9]*) ;;
+		*) [ "$mem_kb" -ge "$tmp_free_kb" ] || tmp_free_kb="$mem_kb" ;;
+	esac
+
+	for bin in $(upgrade_preserved_paths); do
 		[ -f "$bin" ] && [ ! -L "$bin" ] || continue
 		if [ -f "/rom$bin" ] && cmp -s "$bin" "/rom$bin" 2>/dev/null; then
 			continue
 		fi
+		reason=""
 		bin_kb="$(wc -c < "$bin" 2>/dev/null | awk '{print int(($1 + 1023) / 1024)}')"
-		case "$bin_kb" in ''|*[!0-9]*) continue ;; esac
-		[ "$bin_kb" -gt 0 ] && [ "$bin_kb" -le 65536 ] || continue
-		tmp_free_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
-		case "$tmp_free_kb" in
-			''|*[!0-9]*) ;;
+		case "$bin_kb" in
+			''|*[!0-9]*) reason="cannot determine size" ;;
+			0) continue ;;
 			*)
-				if [ "$tmp_free_kb" -lt $(( bin_kb / 2 + 16384 )) ]; then
-					v "Skipping offline binary preserve for $bin: low /tmp space (${tmp_free_kb} KiB)"
-					continue
+				if [ "$bin_kb" -gt "$max_kb" ]; then
+					reason="size ${bin_kb} KiB exceeds ${max_kb} KiB limit"
+				elif [ "$tmp_free_kb" -le $((selected_kb + reserve_kb)) ]; then
+					reason="low /tmp or RAM: ${tmp_free_kb} KiB available, ${selected_kb} selected + ${reserve_kb} reserve KiB"
+				else
+					# Measure the actual gzip stream without storing a second archive.
+					# Already-compressed Geo data may be almost incompressible.
+					packed_kb="$(
+						# BusyBox ash supports pipefail; some host /bin/sh versions do not.
+						if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
+						gzip -c < "$bin" | wc -c | awk '{print int(($1 + 1023) / 1024)}'
+					)" ||
+						packed_kb=$((bin_kb + bin_kb / 100 + 1))
+					case "$packed_kb" in ''|0|*[!0-9]*) packed_kb=$((bin_kb + bin_kb / 100 + 1)) ;; esac
+					packed_kb=$((packed_kb + 2))
+					if [ $((selected_kb + packed_kb + reserve_kb)) -gt "$tmp_free_kb" ]; then
+						reason="low /tmp or RAM: ${tmp_free_kb} KiB available, ${selected_kb} selected + ${packed_kb} gzip + ${reserve_kb} reserve KiB"
+					fi
 				fi
 				;;
 		esac
-		echo "$bin" >> "$file"
+		if [ -n "$reason" ]; then
+			reason="Skipping offline preserve for $bin: $reason"
+			logger -t sysupgrade -p user.warn "$reason" || :
+			printf '%s\n' "$reason" >&2
+			mkdir -p "${report%/*}" && printf '%s\n' "$reason" >> "$report" || return 1
+			continue
+		fi
+		selected_kb=$((selected_kb + packed_kb))
+		echo "$bin" >> "$file" || return 1
 	done
-
+	if [ -s "$report" ]; then
+		echo "$report" >> "$file" || return 1
+	fi
 	sort -u "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+}
+
+upgrade_preserved_paths() {
+	printf '%s\n' /usr/bin/mihomo /usr/sbin/mihomo /usr/bin/lucky /usr/sbin/lucky \
+		/etc/mihomo/country.mmdb /etc/mihomo/Country.mmdb /etc/mihomo/geoip.metadb \
+		/etc/mihomo/geoip.dat /etc/mihomo/geosite.dat /etc/mihomo/ASN.mmdb \
+		/etc/sing-box/geoip.db /etc/sing-box/geosite.db /etc/xray/geoip.dat /etc/xray/geosite.dat
+}
+
+# Broad keep.d entries, -c/-o and old reports must not bypass the flash-only
+# budget or leak large files into the 8 MiB Web backup.
+filter_upgrade_preserved() {
+	local file="$1"
+	upgrade_preserved_paths | awk '
+		NR == FNR { omit[$0] = 1; next }
+		{ path = "/" $0; gsub(/\/+/, "/", path); gsub(/\/\.\//, "/", path) }
+		path != "/etc/backup/upgrade-preserved-skipped.txt" && !(path in omit)
+	' - "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
 }
 
 create_backup_archive() {
@@ -324,8 +377,11 @@ create_backup_archive() {
 		return 0
 	}
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	[ "$include_upgrade_bins" -eq 1 ] && append_upgrade_preserved_binaries "$CONFFILES"
 	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
+	filter_upgrade_preserved "$CONFFILES" || return 1
+	if [ "$include_upgrade_bins" -eq 1 ]; then
+		append_upgrade_preserved_binaries "$CONFFILES" || return 1
+	fi
 
 	[ "$conf_tar" != "-" ] || conf_tar=""
 
@@ -422,6 +478,7 @@ create_backup_archive() {
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
+	filter_upgrade_preserved "$CONFFILES" || exit 1
 	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"

@@ -283,12 +283,12 @@ class Upgrade(unittest.TestCase):
         self.pub.write_bytes(pub_bytes)
         raw_17n3 = self.d / "raw-17n3.bin"
         raw_17n3.write_bytes(fixtures["image"]("zte,g100s-17n3"))
-        unified = self.d / "FerroOS-G100-17N3-5.0.5.bin"
-        bridge = self.d / "FerroOS-G100-17N3-5.0.5-256M-ota-bridge.bin"
-        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.5", "a" * 40, 505)
+        unified = self.d / "FerroOS-G100-17N3-5.0.6.bin"
+        bridge = self.d / "FerroOS-G100-17N3-5.0.6-256M-ota-bridge.bin"
+        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.6", "a" * 40, 506)
         u_desc = ota["verify_image"](unified, pub_bytes)
         b_desc = ota["repack_256m_ota_bridge"](
-            unified, bridge, pub_bytes, secret, "pynacl", "5.0.5", "a" * 40, 505
+            unified, bridge, pub_bytes, secret, "pynacl", "5.0.6", "a" * 40, 506
         )
         self.assertEqual(b_desc["board"], "zte,g100p-17n3-256m")
         self.assertEqual(b_desc["compat_version"], "1.0")
@@ -491,6 +491,22 @@ g100_stage_auth
         self.assertEqual(events, [])
         self.assertEqual(self.invoke('platform_do_upgrade() { return 23; }\n' + stage + '\nevent reboot'), ["reboot"])
 
+    def test_preflight_rejects_geo_binaries_and_skip_report_without_config(self):
+        self.make(keep=True)
+        with tarfile.open(self.d / "tmp/sysupgrade.tgz", "w:gz") as out:
+            for name in (
+                "etc/mihomo/country.mmdb", "etc/mihomo/Country.mmdb", "etc/mihomo/geoip.metadb",
+                "etc/mihomo/geoip.dat", "etc/mihomo/geosite.dat", "etc/mihomo/ASN.mmdb",
+                "etc/sing-box/geoip.db", "etc/sing-box/geosite.db", "etc/xray/geoip.dat",
+                "etc/xray/geosite.dat", "etc/backup/upgrade-preserved-skipped.txt",
+                "etc/init.d/mihomo", "etc/rc.d/S99mihomo", "usr/sbin/lucky", "usr/bin/mihomo",
+            ):
+                ti = tarfile.TarInfo("./" + name)
+                ti.size = 4
+                out.addfile(ti, io.BytesIO(b"data"))
+        self.assertEqual(self.invoke('platform_do_upgrade "$IMG"', online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
+
     def test_preflight_rejects_lone_zero_block_and_metadata_only_backup(self):
         self.make(keep=True)
         # 1. Legacy lone-zero-block backup (user_world_packages.txt size=0 + 512B zero + etc/config/network)
@@ -553,6 +569,7 @@ g100_stage_auth
                 ("etc/backup/installed_packages.txt", b"base-files\trom\n"),
                 ("etc/config/network", b"config interface 'lan'\n"),
                 ("etc/mihomo/config.yaml", b"mixed-port: 7890\n"),
+                ("etc/mihomo/country.mmdb", b"data"),
                 ("etc/init.d/mihomo", b"#!/bin/sh /etc/rc.common\n"),
                 ("usr/bin/mihomo", b"\x7fELFmihomo"),
             ):

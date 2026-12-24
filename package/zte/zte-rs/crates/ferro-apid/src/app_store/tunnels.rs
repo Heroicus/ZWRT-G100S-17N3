@@ -31,6 +31,7 @@ pub(super) struct TailscalePref {
     pub(super) advertise_routes: String,
     pub(super) advertise_exit_node: bool,
     pub(super) accept_routes: bool,
+    pub(super) accept_dns: bool,
     pub(super) has_auth_key: bool,
 }
 
@@ -194,6 +195,10 @@ pub(super) fn load_tailscale_pref(sysroot: Option<&Path>) -> TailscalePref {
             .get("accept_routes")
             .and_then(|v| v.as_bool_flex())
             .unwrap_or(false),
+        accept_dns: root
+            .get("accept_dns")
+            .and_then(|v| v.as_bool_flex())
+            .unwrap_or(false),
         has_auth_key: root
             .get("has_auth_key")
             .and_then(|v| v.as_bool_flex())
@@ -211,6 +216,7 @@ fn save_tailscale_pref(sysroot: Option<&Path>, pref: &TailscalePref) -> Result<(
     w.kv_str("advertise_routes", &pref.advertise_routes);
     w.kv_bool("advertise_exit_node", pref.advertise_exit_node);
     w.kv_bool("accept_routes", pref.accept_routes);
+    w.kv_bool("accept_dns", pref.accept_dns);
     w.kv_bool("has_auth_key", pref.has_auth_key);
     w.end_obj();
     write_atomic_0600(
@@ -230,6 +236,7 @@ pub(super) fn build_tailscale_up_args(pref: &TailscalePref, auth_key: Option<&st
     let mut args: Vec<String> = vec![
         "up".to_string(),
         timeout_arg.to_string(),
+        format!("--accept-dns={}", pref.accept_dns),
         format!(
             "--accept-routes={}",
             if pref.accept_routes { "true" } else { "false" }
@@ -739,6 +746,11 @@ pub(super) fn handle_tailscale_post(
                 if let Some(b) = root.get("accept_routes").and_then(|v| v.as_bool_flex()) {
                     pref.accept_routes = b;
                 }
+            }
+            if let Some(value) = root.get("accept_dns") {
+                pref.accept_dns = value.as_bool_flex().ok_or_else(|| {
+                    HttpResponse::error_json(400, "VALIDATION_ERROR", "invalid accept_dns", req_id)
+                })?;
             }
             let clear_auth_key = root
                 .get("clear_auth_key")

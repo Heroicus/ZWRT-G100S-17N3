@@ -531,6 +531,12 @@ function iface_reload_config(name, phydev, config, old_config)
 	if (!old_config.bss || !old_config.bss[0])
 		return false;
 
+	// Never rename the shared MLD netdev into an ordinary BSS or vice versa.
+	let first = config.bss[0], old_first = old_config.bss[0];
+	if ((first.mld_ap || old_first.mld_ap) &&
+	    (first.mld_ap != old_first.mld_ap || first.ifname != old_first.ifname))
+		return false;
+
 	let iface = hostapd.interfaces[name];
 	let iface_name = old_config.bss[0].ifname;
 	if (!iface) {
@@ -795,13 +801,13 @@ function bss_check_mld(phydev, iface_name, bss)
 		macaddr: mld_data.macaddr,
 		radio_mask: mld_data.radio_mask,
 	});
-	wdev_set_up(bss.ifname, true);
 	if (err) {
 		hostapd.printf(`Failed to create MLD ${bss.ifname} on phy ${phydev.name}: ${err}`);
 		delete mld_data.iface[iface_name];
 		return;
 	}
 
+	wdev_set_up(bss.ifname, true);
 	mld_data.has_wdev = true;
 
 	return true;
@@ -824,28 +830,27 @@ function iface_check_mld(phydev, name, config)
 			splice(config.bss, i--, 1);
 		}
 	}
-
-	for (let mld_name, mld_data in hostapd.data.mld) {
-		if (length(mld_data.iface) > 0)
-			continue;
-
-		hostapd.printf(`Remove MLD interface ${mld_name}`);
-		wdev_remove(mld_name);
-		delete mld_data.has_wdev;
-	}
 }
 
 function iface_config_remove(name, old_config)
 {
+	let pending = hostapd.data.pending_config[name];
+	if (pending)
+		pending.abort();
 	hostapd.remove_iface(name);
 	return iface_remove(old_config);
 }
 
-function iface_set_config(name, config)
+function iface_apply_config(name, config)
 {
 	let old_config = hostapd.data.config[name];
 
 	hostapd.data.config[name] = config;
+	if (!config) {
+		for (let mld_name, mld_data in hostapd.data.mld)
+			delete mld_data.iface[name];
+		return iface_config_remove(name, old_config);
+	}
 
 	let phy = config.phy;
 	let phydev = phy_open(phy, config.radio_idx);
@@ -873,6 +878,21 @@ function iface_set_config(name, config)
 	hostapd.printf(`Restart interface for phy ${name}`);
 	let ret = iface_restart(phydev, config, old_config);
 
+	return ret;
+}
+
+function iface_set_config(name, config)
+{
+	// remove_iface() needs the netdev for its final beacon and DEL_LINK.
+	let ret = iface_apply_config(name, config);
+	for (let mld_name, mld_data in hostapd.data.mld) {
+		if (!mld_data.has_wdev || length(mld_data.iface))
+			continue;
+
+		hostapd.printf(`Remove MLD interface ${mld_name}`);
+		wdev_remove(mld_name);
+		delete mld_data.has_wdev;
+	}
 	return ret;
 }
 
@@ -1098,6 +1118,9 @@ function mld_set_config(config)
 		if (!data.ifname)
 			continue;
 
+		// Include pending starts which have no entry in hostapd.bss yet.
+		for (let iface in data.iface)
+			reload_iface[iface] = true;
 		for (let iface, bss_list in hostapd.bss) {
 			if (!bss_list[name])
 				continue;
@@ -1393,7 +1416,8 @@ return {
 		if (!phy)
 			return;
 
-		if (phy.radio_idx != null && phy.radio_idx >= 0)
+		// An MLD already has the combined mask from bss_check_mld().
+		if (!hostapd.data.mld[name] && phy.radio_idx != null && phy.radio_idx >= 0)
 			wdev_set_radio_mask(name, 1 << phy.radio_idx);
 	},
 	bss_add: function(phy, name, obj) {

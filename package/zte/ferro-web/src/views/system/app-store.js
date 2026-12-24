@@ -17,6 +17,7 @@ import {
   renderSelect as sel,
   renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
+import { openMihomoUpload } from '../../lib/mihomo-upload.js';
 import { renderUiIconSvg } from '../../lib/icons.js';
 
 const CORE = new Set('base-files zte-core ferro-web ferro-base-defaults uhttpd netifd busybox dropbear kernel procd procd-ujail ubus ubox uci dnsmasq dnsmasq-full firewall4 libc libgcc1 fstools mtd apk-mbedtls apk-openssl rpcd'.split(' '));
@@ -364,6 +365,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const rIn = tIn(Array.isArray(cfg.advertise_routes) ? cfg.advertise_routes.join(',') : cfg.advertise_routes, '192.168.10.0/24');
         const exSw = chk(cfg.advertise_exit_node, locked);
         const acSw = chk(cfg.accept_routes, locked);
+        const dnsSw = chk(cfg.accept_dns === true, locked);
 
         body.appendChild(stk(12,
           h('div', { class: 'soft-panel stack', style: { gap: '8px' } },
@@ -378,6 +380,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           fg(fld('设备主机名', hIn, '字母、数字与 -'), fld('通告子网路由 (CIDR)', rIn, '逗号分隔如 192.168.10.0/24')),
           authF.node,
           stk(8, swRow('作为出口节点 (Exit Node)', '允许对端经本机访问公网', exSw), swRow('接收对端路由 (accept_routes)', '自动接收对端通告子网', acSw)),
+          swRow('接管路由器 DNS (accept-dns)', '默认关闭，保留路由器本机解析。与 Mihomo 等透明代理共用时建议保持关闭，避免 DNS 冲突。', dnsSw),
           h('strong', { style: S_F13 }, `对等节点 (${peers.length})`),
           tbl([
             { key: 'hostname', label: '节点', render: (p) => p.hostname || p.name || p.dns_name || '--' },
@@ -387,7 +390,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           ], peers, '暂无对等节点'),
           lB));
         const upB = dBtn('应用并上线', 'btn-primary', () => {
-          const pl = { action: 'save', hostname: hIn.value.trim(), advertise_routes: rIn.value.trim(), advertise_exit_node: exSw.checked, accept_routes: acSw.checked };
+          const pl = { action: 'save', hostname: hIn.value.trim(), advertise_routes: rIn.value.trim(), advertise_exit_node: exSw.checked, accept_routes: acSw.checked, accept_dns: dnsSw.checked };
           if (authF.input.value.trim()) pl.auth_key = authF.input.value.trim();
           act(pl, 'Tailscale 已应用', upB);
         });
@@ -646,7 +649,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       fR = fb;
     } else if (!it.installed) {
       if (it.appId === 'mihomo') {
-        fL = it.hasSavedConfig ? btn('查看配置', 'btn-sm', () => openModal(it)) : btn('手动指引', 'btn-sm btn-ghost', () => openGuide(it));
+        fL = row(6, it.hasSavedConfig ? btn('查看配置', 'btn-sm', () => openModal(it)) : null,
+          dBtn('离线恢复', 'btn-sm btn-ghost', () => openMihomoUpload(ctx, reload)));
         const ib = dBtn(it.hasSavedConfig ? '一键恢复内核' : '一键安装', 'btn-sm btn-primary', () => installMihomoApp(ib));
         fR = ib;
       } else if (it.hasSavedConfig && PROXIES.has(it.appId)) {

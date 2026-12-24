@@ -16,6 +16,7 @@ import { build } from '../../package/zte/ferro-web/scripts/build.mjs';
 import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-web/src/lib/ui-kit.js';
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
 import { createApiClient, ApiError } from '../../package/zte/ferro-web/src/lib/api.js';
+import { openMihomoUpload, uploadMihomo } from '../../package/zte/ferro-web/src/lib/mihomo-upload.js';
 import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
 import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
@@ -319,6 +320,73 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
     const clText = dom.collectText(clNode);
     assert.ok(clText.includes('Workstation'));
     assert.ok(clText.includes('1/32'));
+  } finally {
+    dom.restore();
+  }
+});
+
+test('clients: offline bridge-only lease is neutral and never matches the wired tab', async () => {
+  const dom = installMiniDom();
+  try {
+    const clients = [{
+      mac: '02:00:00:00:00:01', hostname: 'Xiaomi-Pad-7-Ultra', ip: '192.168.5.18',
+      online: false, access_type: 'unknown', kind: 'unknown', connection: 'offline',
+      interface: 'br-lan', rx_bytes: 2048,
+    }];
+    const ctx = { store: createStore(), api: { get: async (url) => url === '/api/clients/list' ? { clients } : {} } };
+    const view = await renderClientsView(ctx, 'list');
+    const text = dom.collectText(view);
+    assert.match(text, /Xiaomi-Pad-7-Ultra/);
+    assert.ok(dom.findAll(view, (n) => n.className === 'badge badge-muted' && dom.collectText(n) === '已离线').length);
+    assert.match(text, /暂无连接/);
+    assert.doesNotMatch(text, /有线网口|有线直连|br-lan|含离线共/);
+    assert.match(text, /全部 \(1\).*Wi-Fi \(0\).*有线 \(0\)/);
+    assert.match(text, /有线接入 0 /);
+    assert.equal(dom.findAll(view, (n) => n.tagName === 'CIRCLE' && n.attrs.cx === '29' && n.attrs.cy === '29').length, 0);
+    const [manage] = dom.findAll(view, (n) => n.tagName === 'BUTTON' && dom.collectText(n) === '管理');
+    await manage.click();
+    const drawer = dom.collectText(ctx.store.getState().drawer.content);
+    assert.match(drawer, /已离线.*暂无连接/);
+    assert.doesNotMatch(drawer, /有线网口|有线直连|br-lan|已关联/);
+    ctx.store.closeDrawer();
+    const [wired] = dom.findAll(view, (n) => n.attrs?.role === 'tab' && dom.collectText(n) === '有线 (0)');
+    await wired.click();
+    assert.doesNotMatch(dom.collectText(view), /Xiaomi-Pad-7-Ultra/);
+    assert.match(dom.collectText(view), /暂无终端/);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('clients and overview count known links only, with offline history separate from live telemetry', async () => {
+  const dom = installMiniDom();
+  try {
+    const clients = [
+      { mac: '02:00:00:00:00:01', hostname: 'Tablet', online: false, access_type: 'wifi', mld_sta: true, wifi_standard: 'Wi-Fi 7 MLO', signal_dbm: -53, rx_rate_mbps: 1201 },
+      { mac: '02:00:00:00:00:02', hostname: 'DeskPC', online: false, access_type: 'wired', port_label: 'LAN2', connection: 'offline' },
+      { mac: '02:00:00:00:00:03', hostname: 'BridgeOnly', online: true, interface: 'br-lan' },
+      { mac: '02:00:00:00:00:04', hostname: 'NAS', online: true, interface: 'lan3' },
+      { mac: '02:00:00:00:00:05', hostname: 'TV', online: true, connection: 'mesh_eth' },
+    ];
+    const store = createStore({ clients, overview: { home: {} } });
+    const ctx = { store, board: {}, api: { get: async (url) => url === '/api/clients/list' ? { clients } : {} } };
+    const view = await renderClientsView(ctx, 'list');
+    const text = dom.collectText(view);
+    assert.match(text, /上次 Wi-Fi 7 MLO/);
+    assert.match(text, /上次 LAN2/);
+    assert.doesNotMatch(text, /协商|-53 dBm/);
+    assert.match(text, /无线接入 0 含离线共 1 台/);
+    assert.match(text, /有线接入 2 含离线共 3 台/);
+    const tab = (name) => dom.findAll(view, (n) => n.attrs?.role === 'tab' && dom.collectText(n) === name)[0];
+    await tab('有线 (3)').click();
+    assert.doesNotMatch(dom.collectText(view), /Tablet|BridgeOnly/);
+    assert.match(dom.collectText(view), /DeskPC/);
+    await tab('Wi-Fi (1)').click();
+    assert.match(dom.collectText(view), /Tablet/);
+    assert.doesNotMatch(dom.collectText(view), /DeskPC|BridgeOnly/);
+    const overview = dom.collectText(await renderOverviewView(ctx, 'overview'));
+    assert.match(overview, /3 台 · 无线 0 \/ 有线 2/);
+    assert.doesNotMatch(overview, /Tablet|DeskPC/);
   } finally {
     dom.restore();
   }
@@ -1730,7 +1798,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.5',
+            current_version: '5.0.6',
             boot_confirmed: true,
             phase: 'idle',
             update_available: false,
@@ -1741,7 +1809,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota?check=1') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.5',
+            current_version: '5.0.6',
             boot_confirmed: true,
             phase: 'idle',
             checked_at: 1700000100,
@@ -1781,7 +1849,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
 
     const bannerBefore = dom.findAll(host, (n) => String(n.className).includes('alert-ok'))[0];
     assert.ok(bannerBefore, 'check-update result banner must render');
-    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.5'));
+    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.6'));
 
     // Fire sys_general.delta and verify surgical in-place update without DOM rebuild
     listeners.get('sys_general.delta')({
@@ -1854,7 +1922,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              latest_version: '5.0.5',
+              latest_version: '5.0.6',
               boot_confirmed: true,
               phase: 'error',
               state_error: '上次下载超时',
@@ -1887,7 +1955,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              latest_version: '5.0.5',
+              latest_version: '5.0.6',
               boot_confirmed: true,
               phase: 'idle',
               update_available: true,
@@ -1913,7 +1981,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              state_version: '5.0.5',
+              state_version: '5.0.6',
               boot_confirmed: true,
               phase: 'ready',
               ready_to_flash: true,
@@ -1944,7 +2012,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              state_version: '5.0.5',
+              state_version: '5.0.6',
               boot_confirmed: true,
               phase: 'ready',
               ready_to_flash: true,
@@ -2068,6 +2136,11 @@ test('global proxy and app-store preserve & expose saved Mihomo config/subscript
     assert.ok(txt.includes('一键恢复内核'), `must show prominent kernel recovery CTA: ${txt}`);
     assert.ok(txt.includes('查看配置'), `must keep view-config entrypoint when !installed: ${txt}`);
 
+    const offline = (node) => dom.findAll(node, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '离线恢复')[0];
+    await offline(host).click();
+    assert.ok(dom.findAll(store.getState().modal.content, (n) => n.attrs?.type === 'file').length);
+    store.closeModal();
+
     // Clicking 查看配置 opens drawer showing saved YAML content + 一键恢复内核 button
     const viewBtn = dom.findAll(host, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '查看配置')[0];
     assert.ok(viewBtn, '查看配置 button must exist');
@@ -2075,6 +2148,7 @@ test('global proxy and app-store preserve & expose saved Mihomo config/subscript
     const drawer = store.getState().drawer;
     assert.ok(drawer && drawer.open && drawer.content, 'drawer must open for preserved uninstalled Mihomo');
     const dText = dom.collectText(drawer.content);
+    assert.ok(offline(drawer.content));
     assert.ok(dText.includes('历史配置已安全保留'), `drawer must explain preserved config: ${dText}`);
     assert.ok(dText.includes('一键恢复内核'), `drawer must offer recovery button: ${dText}`);
     const textarea = dom.findAll(drawer.content, (n) => n.tagName === 'TEXTAREA')[0];
@@ -2089,10 +2163,96 @@ test('global proxy and app-store preserve & expose saved Mihomo config/subscript
       { mkPills: (opts) => document.createElement('div') },
     );
     const sTxt = dom.collectText(storeNode);
+    await offline(storeNode).click();
+    assert.ok(dom.collectText(store.getState().modal.content).includes('SCP'));
+    assert.equal(posts.length, 0, 'opening an upload dialog must not trigger an install');
     assert.ok(sTxt.includes('待恢复'), `app-store must show 待恢复 status: ${sTxt}`);
     assert.ok(sTxt.includes('内核未安装 · 已保留配置与订阅'), `app-store must show preserved summary: ${sTxt}`);
     assert.ok(sTxt.includes('查看配置'), `app-store must provide 查看配置: ${sTxt}`);
     assert.ok(sTxt.includes('一键恢复内核'), `app-store must provide 一键恢复内核: ${sTxt}`);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Mihomo offline dialog streams Blob slices through the regular live client and checks each receipt', async () => {
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const chunks = [];
+    const mib = 1024 * 1024;
+    let refreshed = 0;
+    const api = createApiClient({ store, fetchImpl: async (url, opts) => {
+      assert.ok(url.startsWith('/api/system/app-config/mihomo-upload?'));
+      assert.equal(opts.method, 'POST');
+      assert.equal(opts.credentials, 'same-origin');
+      assert.equal(opts.headers['X-Ferro-View-Mode'], 'live');
+      assert.equal(opts.headers['Content-Type'], 'application/octet-stream');
+      assert.ok(opts.body instanceof Blob);
+      const q = new URLSearchParams(url.split('?')[1]);
+      assert.equal(+q.get('generation'), chunks.length ? 42 : 0);
+      assert.equal(+q.get('offset'), chunks.length * mib);
+      assert.equal(+q.get('total'), 2 * mib + 37);
+      chunks.push(opts.body.size);
+      const last = q.get('final') === '1';
+      return new Response(JSON.stringify({
+        ok: true, final: last, received_bytes: +q.get('offset') + opts.body.size,
+        generation: 42, message: '已按保留配置恢复',
+      }), { headers: { 'Content-Type': 'application/json' } });
+    } });
+    openMihomoUpload({ store, api }, async () => { refreshed += 1; });
+    const { content, footer } = store.getState().modal;
+    const chooser = dom.findAll(content, (n) => n.attrs?.type === 'file')[0];
+    const submit = dom.findAll(footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n) === '上传并恢复')[0];
+    chooser.files = [{ size: 80 * mib + 1 }];
+    await submit.click();
+    assert.match(dom.collectText(content), /80 MiB/);
+    assert.equal(chunks.length, 0);
+    chooser.files = [new Blob([new Uint8Array(2 * mib + 37)])];
+    await submit.click();
+    assert.deepEqual(chunks, [mib, mib, 37]);
+    assert.equal(dom.findAll(content, (n) => n.tagName === 'PROGRESS')[0].value, 100);
+    assert.match(dom.collectText(content), /已按保留配置恢复/);
+    assert.equal(refreshed, 1);
+    assert.equal(submit.disabled, true);
+    await assert.rejects(uploadMihomo({ post: async () => ({ ok: true, received_bytes: 0 }) },
+      chooser.files[0], () => {}), /进度不匹配/);
+    store.closeModal();
+    store.setState({ viewMode: 'replay' });
+    openMihomoUpload({ store, api }, () => {});
+    assert.equal(store.getState().modal.open, false);
+  } finally {
+    dom.restore();
+  }
+});
+
+test('Tailscale defaults router DNS control off, supports opt-in and renders saved value', async () => {
+  const dom = installMiniDom();
+  try {
+    for (const enabled of [undefined, true]) {
+      const store = createStore();
+      let saved = null;
+      const api = {
+        get: async (url) => {
+          if (url === '/api/system/packages') return { packages: [], catalog: [] };
+          if (url.endsWith('app=all')) return { apps: [{ id: 'tailscale', installed: true, zh_name: 'Tailscale' }] };
+          return { app: 'tailscale', installed: true, accept_dns: enabled };
+        },
+        post: async (_url, body) => { saved = body; return { ok: true, app: 'tailscale', ...body }; },
+      };
+      const host = await renderAppStoreTab({ api, store }, async () => {}, {}, { mkPills: () => document.createElement('div') });
+      const button = (node, text) => dom.findAll(node, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === text)[0];
+      await button(host, '配置').click();
+      const { content, footer } = store.getState().modal;
+      const label = dom.findAll(content, (n) => n.tagName === 'LABEL' && dom.collectText(n).includes('accept-dns'))[0];
+      assert.match(dom.collectText(label), /透明代理/);
+      const toggle = dom.findAll(label, (n) => n.tagName === 'INPUT')[0];
+      assert.equal(toggle.checked, Boolean(enabled));
+      toggle.checked = !toggle.checked;
+      await button(footer, '应用并上线').click();
+      assert.equal(saved.accept_dns, !enabled);
+      assert.equal(saved.action, 'save');
+    }
   } finally {
     dom.restore();
   }

@@ -28,7 +28,8 @@ mod tunnels;
 pub use catalog::{handle_app_config_get, handle_app_config_post};
 pub(crate) use npu_tun::apply_sec_tuning;
 pub(crate) use proxy::{
-    disarm_active_proxy_npu_locked, reconcile_proxy_npu_offload_locked,
+    disarm_active_proxy_npu_locked, expire_mihomo_upload, handle_mihomo_upload,
+    reconcile_proxy_npu_offload_locked,
     refresh_proxy_npu_cn_ranges_locked, restore_on_boot, spawn_reconcile_if_triggered,
     with_proxy_ctl_lock, write_reconcile_trigger,
 };

@@ -289,6 +289,7 @@ pub struct PondCtx {
     pub olt_reboot_guard: OltRebootGuard,
     pub epon_oam_reset_seq_seen: u64,
 
+    /// Mirror ring events to procd's stdio streams (disabled in offline contexts).
     pub log_to_stderr: bool,
 }
 
@@ -357,13 +358,20 @@ impl PondCtx {
     }
 
     pub fn log_event(&mut self, kind: &str, msg: impl Into<String>) {
-        let detail = msg.into();
-        let norm = zte_pon_core::types::normalize_event_kind(kind);
-        self.rt
-            .log_event_prio(LOG_INFO, kind, detail.clone(), realtime_ms());
+        self.write_event(kind, msg.into(), std::io::stderr());
+    }
+
+    pub(crate) fn log_info(&mut self, kind: &str, detail: String) {
+        self.write_event(kind, detail, std::io::stdout());
+    }
+
+    fn write_event(&mut self, kind: &str, detail: String, mut out: impl std::io::Write) {
+        // procd assigns severity by stream, independently of the ring record.
         if self.log_to_stderr {
-            eprintln!("zte-pond: [{norm}] {detail}");
+            let norm = zte_pon_core::types::normalize_event_kind(kind);
+            let _ = writeln!(out, "zte-pond: [{norm}] {detail}");
         }
+        self.rt.log_event_prio(LOG_INFO, kind, detail, realtime_ms());
     }
 
     pub fn used_mib_count(&self) -> usize {

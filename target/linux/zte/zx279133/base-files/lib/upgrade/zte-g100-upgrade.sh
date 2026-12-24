@@ -135,11 +135,16 @@ g100_preflight() {
 			return 1
 		fi
 		if ! awk '
-			{ sub(/^\.\//, ""); sub(/^\//, "") }
+			{ gsub(/\/+/, "/"); sub(/^(\.\/|\/)+/, ""); gsub(/\/\.\//, "/") }
 			$0 == "" || $0 ~ /\/$/ { next }
 			$0 == "etc/uci-defaults/10_disable_services" { next }
 			$0 == "etc/backup/installed_packages.txt" { next }
 			$0 == "etc/backup/user_world_packages.txt" { next }
+			$0 == "etc/backup/upgrade-preserved-skipped.txt" { next }
+			$0 ~ /^etc\/mihomo\/([cC]ountry\.mmdb|geoip\.metadb|geoip\.dat|geosite\.dat|ASN\.mmdb)$/ { next }
+			$0 ~ /^etc\/sing-box\/(geoip|geosite)\.db$/ { next }
+			$0 ~ /^etc\/xray\/(geoip|geosite)\.dat$/ { next }
+			$0 ~ /^etc\/(init\.d\/|rc\.d\/S[0-9]*)(mihomo|lucky)$/ { next }
 			$0 ~ /^usr\/s?bin\// { next }
 			{ found = 1; exit 0 }
 			END { exit !found }

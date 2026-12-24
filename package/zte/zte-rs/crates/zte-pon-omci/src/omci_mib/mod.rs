@@ -438,6 +438,19 @@ pub fn pop_avc_pdu(ctx: &mut PondCtx, dev_id: u8, tx: &mut [u8]) -> usize {
     44
 }
 
+fn log_anig_result(ctx: &mut PondCtx, tci: u16, live: bool) {
+    let detail = format!(
+        "ANI-G Test(0x07) -> queued TestResult (TCI=0x{tci:04x}, ddm={})",
+        if live { "live" } else { "default" }
+    );
+    if live {
+        ctx.log_info("omci", detail);
+    } else {
+        // Failed DDM read: keep the fallback visible on the error stream.
+        ctx.log_event("omci", detail);
+    }
+}
+
 fn mib_queue_test_result(
     ctx: &mut PondCtx,
     tci: u16,
@@ -2077,13 +2090,7 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                 let anig_idx = mib_find_aliased_idx(ctx, 263, entity_id);
                 let live = anig_read_and_encode_ddm(ctx, anig_idx, Some(&mut tlv));
                 mib_queue_test_result(ctx, tci, dev_id, class_id, entity_id, &tlv);
-                ctx.log_event(
-                    "omci",
-                    format!(
-                        "ANI-G Test(0x07) -> queued TestResult (TCI=0x{tci:04x}, ddm={})",
-                        if live { "live" } else { "default" }
-                    ),
-                );
+                log_anig_result(ctx, tci, live);
             } else if class_id == 256 && test_type == 0x07 {
                 mib_queue_test_result(ctx, tci, dev_id, class_id, entity_id, &[0x55]);
             }
@@ -2311,6 +2318,32 @@ mod dedup_tests {
             .iter()
             .filter(|e| e.detail.contains(needle))
             .count()
+    }
+
+    #[test]
+    fn anig_result_routes_live_and_fallback_to_distinct_procd_streams() {
+        const CHILD: &str = "ZTE_TEST_ANIG_STDIO";
+        if std::env::var_os(CHILD).is_some() {
+            let mut ctx = PondCtx::new_boxed();
+            log_anig_result(&mut ctx, 1, true);
+            log_anig_result(&mut ctx, 2, false);
+            assert_eq!(count_events_containing(&ctx, "queued TestResult"), 2);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let info = String::from_utf8(out.stdout).unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(info.contains("ddm=live") && !info.contains("ddm=default"));
+        assert!(err.contains("ddm=default") && !err.contains("ddm=live"));
     }
 
     #[test]

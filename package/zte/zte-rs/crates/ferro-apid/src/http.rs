@@ -337,6 +337,7 @@ pub const fn status_reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -663,6 +664,17 @@ mod tests {
         assert_eq!(extract_json_u64(r#"{"cachesize":8000}"#, "cachesize"), Some(8000));
         assert_eq!(extract_json_u64(r#"{"cachesize":"8000"}"#, "cachesize"), Some(8000));
         assert_eq!(extract_json_u64(r#"{"cachesize":"8000ms"}"#, "cachesize"), None);
+    }
+
+    #[test]
+    fn mihomo_upload_keeps_one_mib_body_limit_even_on_v2() {
+        for prefix in ["/api", "/api/v2"] {
+            let raw = format!(
+                "POST {prefix}/system/app-config/mihomo-upload?offset=0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            );
+            assert!(matches!(read_http_request(&mut raw.as_bytes()), Err(ReadHttpError::Http(413, _, _))));
+        }
     }
 
     #[test]

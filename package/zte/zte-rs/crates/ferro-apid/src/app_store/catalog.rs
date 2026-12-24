@@ -535,6 +535,7 @@ fn render_app_detail_json_ex(
             w.kv_str("advertise_routes", &pref.advertise_routes);
             w.kv_bool("advertise_exit_node", pref.advertise_exit_node);
             w.kv_bool("accept_routes", pref.accept_routes);
+            w.kv_bool("accept_dns", pref.accept_dns);
             w.kv_bool("has_auth_key", pref.has_auth_key);
             w.key_arr("peers");
             for p in &live.peers {
@@ -1090,6 +1091,33 @@ mod tests {
     };
 
     #[test]
+    fn tailscale_dns_defaults_off_and_persists_explicit_choice() {
+        let dir = make_sysroot("tailscale_dns");
+        let board = BoardCapabilities::g100s_17n3();
+        let path = dir.join("etc/ferro/app-tailscale.json");
+        fs::write(&path, r#"{"accept_routes":true}"#).unwrap();
+        let args = || build_tailscale_up_args(&load_tailscale_pref(Some(&dir)), None);
+        assert!(args().iter().any(|a| a == "--accept-dns=false"));
+        for (action, expected) in [
+            (r#""action":"start""#, false),
+            (r#""action":"save","accept_dns":true"#, true),
+            (r#""action":"restart""#, true),
+            (r#""action":"save","accept_dns":false"#, false),
+        ] {
+            let body = format!(r#"{{"app":"tailscale",{action}}}"#);
+            let resp = handle_app_config_post(&make_post(&body), Some(&dir), &board, "dns");
+            assert_eq!(resp.status, 200);
+            let field = format!(r#""accept_dns":{expected}"#);
+            assert!(String::from_utf8_lossy(&resp.body).contains(&field));
+            assert!(fs::read_to_string(&path).unwrap().contains(&field));
+            assert!(args().contains(&format!("--accept-dns={expected}")));
+        }
+        let invalid = make_post(r#"{"app":"tailscale","action":"save","accept_dns":"invalid"}"#);
+        assert_eq!(handle_app_config_post(&invalid, Some(&dir), &board, "dns").status, 400);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn app_all_returns_11_apps_with_live_runtime_status() {
         let dir = make_sysroot("all");
         let board = BoardCapabilities::g100s_17n3();
@@ -1411,11 +1439,13 @@ mod tests {
             advertise_routes: "192.168.10.0/24".to_string(),
             advertise_exit_node: false,
             accept_routes: true,
+            accept_dns: false,
             has_auth_key: false,
         };
         let args_interactive = build_tailscale_up_args(&ts_pref, None);
         assert!(args_interactive.iter().any(|a| a == "--timeout=5s"), "{args_interactive:?}");
         let args_with_key = build_tailscale_up_args(&ts_pref, Some("tskey-auth-abc"));
+        assert!(args_with_key.iter().any(|a| a == "--accept-dns=false"));
         assert!(args_with_key.iter().any(|a| a == "--timeout=8s"), "{args_with_key:?}");
         assert_eq!(
             extract_tailscale_auth_url(

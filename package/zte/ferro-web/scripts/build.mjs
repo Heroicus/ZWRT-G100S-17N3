@@ -24,6 +24,7 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'main.js',
   'lib/dom.js',
   'lib/ui-kit.js',
+  'lib/client-access.js',
   'lib/icons.js',
   'lib/app-icons-map.js',
   'lib/store.js',

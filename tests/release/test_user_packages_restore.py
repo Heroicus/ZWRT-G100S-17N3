@@ -335,8 +335,8 @@ class UserPackageRestoreContract(unittest.TestCase):
             conffiles = root / "conffiles"
             conffiles.write_text("/etc/config/network\n")
             # Redirect root paths to our temp root while keeping df -Pk /tmp functional
-            patched = fn_src
-            for prefix in ("/etc/init.d/", "/etc/rc.d/", "/usr/bin/", "/usr/sbin/", "/rom"):
+            patched = "logger() { :; }\n" + fn_src
+            for prefix in ("/etc/", "/usr/bin/", "/usr/sbin/", "/rom"):
                 patched = patched.replace(prefix, f"{root}{prefix}")
             # 1. Normal headroom: mihomo, init.d/mihomo, S99mihomo, lucky, init.d/lucky all appended
             subprocess.run(
@@ -362,6 +362,74 @@ class UserPackageRestoreContract(unittest.TestCase):
             self.assertIn(f"{root}/etc/init.d/mihomo", entries_low)
             self.assertNotIn(f"{root}/usr/bin/mihomo", entries_low)
             self.assertNotIn(f"{root}/usr/bin/lucky", entries_low)
+
+    def test_offline_geo_budget_and_skip_receipt_never_enter_config_backup(self):
+        geo = [
+            "etc/mihomo/country.mmdb", "etc/mihomo/Country.mmdb", "etc/mihomo/geoip.metadb",
+            "etc/mihomo/geoip.dat", "etc/mihomo/geosite.dat", "etc/mihomo/ASN.mmdb",
+            "etc/sing-box/geoip.db", "etc/sing-box/geosite.db", "etc/xray/geoip.dat",
+            "etc/xray/geosite.dat",
+        ]
+        report = "etc/backup/upgrade-preserved-skipped.txt"
+        config = "etc/mihomo/config.yaml"
+        binary = "usr/bin/mihomo"
+        lucky = "usr/bin/lucky"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in [*geo, config, binary, lucky, report]:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(b"fixture")
+            src = SYSUPGRADE[SYSUPGRADE.index("append_upgrade_preserved_binaries()"):
+                             SYSUPGRADE.index("create_backup_archive()")]
+            for prefix in ("/etc/", "/usr/", "/rom", "/proc/meminfo"):
+                src = src.replace(prefix, f"{root}{prefix}")
+            self.assertEqual(SYSUPGRADE.count('filter_upgrade_preserved "$CONFFILES"'), 2)
+
+            def collect(flash, free):
+                listing = root / "list"
+                listing.write_text("".join(f"{root}/{rel}\n" for rel in [*geo, config, binary, lucky, report]))
+                cmd = src + """
+df() { echo 'header'; echo "tmpfs 0 0 $FREE"; }
+logger() { echo "$*" >> logs; }
+filter_upgrade_preserved list || exit 1
+if [ "$FLASH" = 1 ]; then append_upgrade_preserved_binaries list || exit 1; fi
+"""
+                run = subprocess.run(["sh", "-c", cmd], cwd=root, capture_output=True, text=True,
+                                     env=dict(os.environ, FREE=str(free), FLASH=str(int(flash))))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                members = [str(Path(line).relative_to(root)) for line in listing.read_text().splitlines()]
+                subprocess.run(["tar", "czf", "backup.tgz", *members], cwd=root, check=True)
+                with tarfile.open(root / "backup.tgz") as tf:
+                    if report in tf.getnames():
+                        self.assertEqual(tf.extractfile(report).read().decode(), run.stderr)
+                    return set(tf.getnames()), run.stderr
+
+            # Even a broad user keep-list cannot leak offline payloads or a stale receipt.
+            self.assertEqual(collect(False, 999999), ({config}, ""))
+            with (root / binary).open("wb") as f:
+                f.truncate(55 * 1024 * 1024)
+            self.assertEqual(collect(True, 40000), ({config, binary, lucky, *geo}, ""))
+            self.assertFalse((root / report).exists())
+            # Individually both files fit, but not together. The second one must be reported.
+            for rel in (binary, lucky):
+                (root / rel).write_bytes(os.urandom(1024 * 1024))
+            with (root / geo[-1]).open("wb") as f:
+                f.truncate(81920 * 1024 + 1)
+            names, stderr = collect(True, 24576 + 1500)
+            self.assertIn(binary, names)
+            self.assertNotIn(lucky, names)
+            self.assertNotIn(geo[-1], names)
+            self.assertIn(report, names)
+            self.assertIn("low /tmp", stderr)
+            self.assertIn("exceeds 81920 KiB", stderr)
+            for line in stderr.splitlines():
+                self.assertIn(line, (root / "logs").read_text())
+            self.assertEqual(collect(False, 999999), ({config}, ""))
+            (root / geo[-1]).unlink()
+            names, stderr = collect(True, 999999)
+            self.assertNotIn(report, names)
+            self.assertEqual(stderr, "")
+            self.assertFalse((root / report).exists())
 
     def test_restore_user_packages_starts_enabled_services_and_signals_ferro_apid(self):
         restore_script = BASE / "usr/sbin/restore-user-packages"

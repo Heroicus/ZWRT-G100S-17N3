@@ -2342,6 +2342,9 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	vl = mt7996_vif_link(dev, vif, id);
 	conf = link_conf_dereference_protected(vif, id);
 	peer = link_sta_dereference_protected(sta, id);
+	/* A WMM station on one AP link need not support HE. Its confirmed
+	 * PTK and link WCID identify the route; BA has its own HT/HE gate.
+	 */
 	if (ls != &msta->deflink || !vl || !conf || !peer ||
 	    !ls->woe_ptk_ready || ls->sta != msta ||
 	    ls->wcid.idx >= MT7996_ZTE_WOE_WTBL_MAX ||
@@ -2352,7 +2355,8 @@ static int mt7996_mld5_vport(struct mt7996_dev *dev, struct ieee80211_vif *vif,
 	    vl->mt76.offchannel || vl->mt76.band_idx != band ||
 	    peer != &sta->deflink || peer->sta != sta || peer->link_id != id ||
 	    (!sta->mlo && !ether_addr_equal(peer->addr, sta->addr)) ||
-	    !peer->he_cap.has_he || conf->link_id != id || conf->csa_active ||
+	    (sta->mlo && !peer->he_cap.has_he) ||
+	    conf->link_id != id || conf->csa_active ||
 	    !conf->enable_beacon || !conf->bssid ||
 	    !ether_addr_equal(conf->addr, conf->bssid) || !is_valid_ether_addr(conf->addr) ||
 	    ether_addr_equal(conf->addr, vif->addr))

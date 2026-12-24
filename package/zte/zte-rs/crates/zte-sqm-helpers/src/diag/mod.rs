@@ -284,34 +284,78 @@ fn find_woe_tx_text() -> Option<String> {
         .or_else(|| read_text("/sys/kernel/debug/zx279133_wifi"))
 }
 
-fn parse_woe_hw_pct_map() -> HashMap<String, f64> {
-    let mut map = HashMap::new();
-    let Some(text) = find_woe_tx_text() else {
-        return map;
-    };
+// Masks represent physical bands, never logical MLD link numbers.
+const BAND_2G: u8 = 1;
+const BAND_5G: u8 = 2;
+const BOTH: u8 = BAND_2G | BAND_5G;
+
+fn band_name(bands: u8) -> &'static str {
+    match bands {
+        BAND_2G => "2.4g",
+        BAND_5G => "5g",
+        BOTH => "mlo",
+        _ => "unknown",
+    }
+}
+
+fn frequency_band(mhz: u32) -> u8 {
+    match mhz {
+        2400..=2499 => BAND_2G,
+        4900..=5924 => BAND_5G,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct WoeSta {
+    bands: u8,
+    hw: u64,
+    host: u64,
+}
+
+impl WoeSta {
+    fn hw_pct(&self) -> Option<f64> {
+        let total = self.hw.saturating_add(self.host);
+        (total > 0).then(|| (self.hw as f64 * 1000.0 / total as f64).round() / 10.0)
+    }
+}
+
+fn parse_woe_stations(text: &str) -> HashMap<String, WoeSta> {
+    let mut map = HashMap::<String, WoeSta>::new();
     for line in text.lines() {
-        let mut mac: Option<String> = None;
-        let mut hw: u64 = 0;
-        let mut host: u64 = 0;
+        let mut mac = None;
+        let mut row = WoeSta::default();
+        let mut peer_mlo = false;
+        let mut valid_links = 0u16;
         for (idx, tok) in line.split_ascii_whitespace().enumerate() {
             if let Some(m) = tok.strip_prefix("mac=") {
-                mac = Some(m.to_ascii_lowercase());
-            } else if idx == 0 && tok.len() == 17 && tok.bytes().filter(|&b| b == b':').count() == 5
-            {
-                mac = Some(tok.to_ascii_lowercase());
+                mac = Some(m);
+            } else if idx == 0 && tok.len() == 17 && tok.matches(':').count() == 5 {
+                mac = Some(tok);
             } else if let Some(v) = tok.strip_prefix("sta_hw=") {
-                hw = v.parse::<u64>().unwrap_or(0);
+                row.hw = v.parse().unwrap_or(0);
             } else if let Some(v) = tok.strip_prefix("sta_host=") {
-                host = v.parse::<u64>().unwrap_or(0);
+                row.host = v.parse().unwrap_or(0);
+            } else if let Some(v) = tok.strip_prefix("valid_links=") {
+                valid_links = v.parse().unwrap_or(0);
+            } else if tok == "peer_mlo=1" {
+                peer_mlo = true;
+            } else if tok == "band=0" {
+                row.bands = BAND_2G;
+            } else if tok == "band=1" {
+                row.bands = BAND_5G;
             }
         }
-        if let Some(m) = mac {
-            let tot = hw.saturating_add(host);
-            if tot > 0 {
-                let pct = ((hw as f64) * 1000.0 / (tot as f64)).round() / 10.0;
-                map.insert(m, pct);
-            }
-        }
+        let Some(mac) = mac else { continue };
+        // mt76 reports one row per WCID, including peers with no WOE port.
+        let sta = map.entry(mac.to_ascii_lowercase()).or_default();
+        sta.bands |= if peer_mlo && valid_links.count_ones() > 1 {
+            BOTH
+        } else {
+            row.bands
+        };
+        sta.hw = sta.hw.saturating_add(row.hw);
+        sta.host = sta.host.saturating_add(row.host);
     }
     map
 }
@@ -351,115 +395,161 @@ fn load_leases_map() -> HashMap<String, LeaseInfo> {
     map
 }
 
+#[derive(Default)]
 struct RawSta {
     mac: String,
-    band: String,
+    mld_ap: bool,
+    bands: u8,
     rssi_dbm: Option<i64>,
     tx_mbps: Option<f64>,
     rx_mbps: Option<f64>,
 }
 
-fn collect_iw_ap_ifaces() -> Vec<(String, String)> {
-    let Some(out) = run_cmd_stdout("iw", &["dev"]) else {
-        return Vec::new();
-    };
-    let mut res = Vec::new();
-    let mut cur_if: Option<String> = None;
-    let mut is_ap = false;
-    let mut is_mld = false;
-    let mut band = String::from("5g");
-
-    let flush = |cur_if: &mut Option<String>,
-                 is_ap: &mut bool,
-                 is_mld: &mut bool,
-                 band: &mut String,
-                 res: &mut Vec<(String, String)>| {
-        if let Some(ifn) = cur_if.take() {
-            if *is_ap {
-                let b = if *is_mld {
-                    "mlo".to_string()
-                } else {
-                    band.clone()
-                };
-                res.push((ifn, b));
-            }
-        }
-        *is_ap = false;
-        *is_mld = false;
-        *band = "5g".to_string();
-    };
-
-    for raw in out.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("Interface ") {
-            flush(&mut cur_if, &mut is_ap, &mut is_mld, &mut band, &mut res);
-            cur_if = Some(rest.trim().to_string());
-        } else if line == "type AP" {
-            is_ap = true;
-        } else if line.starts_with("link ") && line.ends_with(':') {
-            is_mld = true;
-        } else if let Some(rest) = line.strip_prefix("channel ") {
-            if let Some(ch) = rest.split_ascii_whitespace().next().and_then(|s| s.parse::<u32>().ok())
-            {
-                if ch <= 14 {
-                    band = "2.4g".to_string();
-                } else {
-                    band = "5g".to_string();
-                }
-            }
-        }
-    }
-    flush(&mut cur_if, &mut is_ap, &mut is_mld, &mut band, &mut res);
-    res
+#[derive(Default)]
+struct ApIface {
+    name: String,
+    mld: bool,
+    bands: u8,
+    links: HashMap<u8, u8>,
+    channel_5g: Option<u64>,
 }
 
-fn collect_raw_stations(ap_ifaces: &[(String, String)]) -> Vec<RawSta> {
+fn iw_link_id(line: &str) -> Option<u8> {
+    let lower = line.trim_start_matches("- ").to_ascii_lowercase();
+    let label = lower
+        .strip_prefix("assoc ")
+        .or_else(|| lower.strip_prefix("assoc_"))
+        .unwrap_or(&lower);
+    let id = label
+        .strip_prefix("link id")
+        .or_else(|| label.strip_prefix("link_id"))
+        .or_else(|| label.strip_prefix("link "))?;
+    id.trim_start_matches(':')
+        .split_ascii_whitespace()
+        .next()?
+        .trim_end_matches([':', ','])
+        .parse::<u8>()
+        .ok()
+        .filter(|id| *id < 15)
+}
+
+fn parse_iw_ap_ifaces(text: &str) -> Vec<ApIface> {
     let mut out = Vec::new();
-    for (ifname, iface_band) in ap_ifaces {
-        let Some(dump) = run_cmd_stdout("iw", &["dev", ifname, "station", "dump"]) else {
-            continue;
-        };
-        let mut cur: Option<RawSta> = None;
-        for raw in dump.lines() {
-            let line = raw.trim();
-            if let Some(rest) = line.strip_prefix("Station ") {
-                if let Some(s) = cur.take() {
-                    out.push(s);
+    let mut name = "";
+    let mut is_ap = false;
+    let mut link = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(ifname) = line.strip_prefix("Interface ") {
+            name = ifname.trim();
+            is_ap = false;
+            link = None;
+        } else if line.starts_with("phy#") {
+            is_ap = false;
+        } else if line == "type AP" && !name.is_empty() {
+            is_ap = true;
+            out.push(ApIface {
+                name: name.into(),
+                mld: name == crate::wifi7::parsers::IFNAME,
+                ..Default::default()
+            });
+        } else if is_ap {
+            let Some(ap) = out.last_mut() else { continue };
+            if line.starts_with("MLD with links")
+                || line.starts_with("- link ")
+                || line.starts_with("link ")
+            {
+                ap.mld = true;
+                link = iw_link_id(line);
+            } else if let Some(rest) = line.strip_prefix("channel ") {
+                let mut fields = rest.split_ascii_whitespace();
+                let ch = fields.next().and_then(|s| s.parse().ok());
+                let freq = fields
+                    .next()
+                    .and_then(|s| s.strip_prefix('('))
+                    .and_then(|s| s.parse::<u32>().ok());
+                let band = match (freq, ch) {
+                    (Some(mhz), _) => frequency_band(mhz),
+                    (None, Some(1..=14)) => BAND_2G,
+                    (None, Some(36..=177)) => BAND_5G,
+                    _ => continue,
+                };
+                if band == BAND_5G {
+                    ap.channel_5g = ch;
                 }
-                if let Some(mac) = rest.split_ascii_whitespace().next() {
-                    cur = Some(RawSta {
-                        mac: mac.to_ascii_lowercase(),
-                        band: iface_band.clone(),
-                        rssi_dbm: None,
-                        tx_mbps: None,
-                        rx_mbps: None,
-                    });
+                ap.bands |= band;
+                if let Some(id) = link {
+                    ap.links.insert(id, band);
                 }
-                continue;
             }
-            let Some(st) = cur.as_mut() else { continue };
-            if let Some(rest) = line.strip_prefix("signal:") {
-                st.rssi_dbm = rest
-                    .split_ascii_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<i64>().ok());
-            } else if let Some(rest) = line.strip_prefix("tx bitrate:") {
-                st.tx_mbps = rest
-                    .split_ascii_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<f64>().ok());
-            } else if let Some(rest) = line.strip_prefix("rx bitrate:") {
-                st.rx_mbps = rest
-                    .split_ascii_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<f64>().ok());
-            }
-        }
-        if let Some(s) = cur.take() {
-            out.push(s);
         }
     }
     out
+}
+
+fn parse_stations(ap: &ApIface, dump: &str) -> Vec<RawSta> {
+    let mut out = Vec::new();
+    for line in dump.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Station ") {
+            if let Some(mac) = rest.split_ascii_whitespace().next() {
+                let mld_ap = ap.mld || ap.bands == BOTH;
+                out.push(RawSta {
+                    mac: mac.to_ascii_lowercase(),
+                    mld_ap,
+                    bands: if mld_ap { 0 } else { ap.bands },
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
+        let Some(st) = out.last_mut() else { continue };
+        let number = |s: &str| s.split_ascii_whitespace().next()?.parse().ok();
+        if let Some(rest) = line.strip_prefix("signal:") {
+            st.rssi_dbm = rest
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("tx bitrate:") {
+            st.tx_mbps = number(rest);
+        } else if let Some(rest) = line.strip_prefix("rx bitrate:") {
+            st.rx_mbps = number(rest);
+        } else if st.mld_ap {
+            if let Some(freq) = line
+                .strip_prefix("freq:")
+                .or_else(|| line.strip_prefix("frequency:"))
+            {
+                if let Some(mhz) = freq
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                {
+                    st.bands |= frequency_band(mhz);
+                }
+            } else if let Some(band) = iw_link_id(line).and_then(|id| ap.links.get(&id)) {
+                st.bands |= *band;
+            }
+        }
+    }
+    out
+}
+
+fn collect_raw_stations(ap_ifaces: &[ApIface]) -> Vec<RawSta> {
+    let mut out = Vec::new();
+    for ap in ap_ifaces {
+        if let Some(dump) = run_cmd_stdout("iw", &["dev", &ap.name, "station", "dump"]) {
+            out.extend(parse_stations(ap, &dump));
+        }
+    }
+    out
+}
+
+impl RawSta {
+    fn band(&self, woe: Option<&WoeSta>) -> &'static str {
+        // An association ID alone is just the setup link of a true MLO peer.
+        match woe {
+            Some(w) if self.bands == 0 || (self.mld_ap && w.bands == BOTH) => band_name(w.bands),
+            _ => band_name(self.bands),
+        }
+    }
 }
 
 fn detect_pppoe_gateway() -> Option<String> {
@@ -584,8 +674,9 @@ pub fn run_diag_fresh() -> DiagReport {
     let mut w7 = Wifi7Context::new();
     w7.prepare();
     let leases = load_leases_map();
-    let ap_ifaces = collect_iw_ap_ifaces();
+    let ap_ifaces = parse_iw_ap_ifaces(&run_cmd_stdout("iw", &["dev"]).unwrap_or_default());
     let raw_stas = collect_raw_stations(&ap_ifaces);
+    let woe = parse_woe_stations(&find_woe_tx_text().unwrap_or_default());
     let active_sta_macs: Vec<String> = raw_stas.iter().map(|s| s.mac.clone()).collect();
     let (sqm_enabled, autorate_active, vip_rules, vip_mac_mismatch, vip_ips) =
         analyze_sqm_vip(&leases, &active_sta_macs);
@@ -610,16 +701,19 @@ pub fn run_diag_fresh() -> DiagReport {
         .bands
         .iter()
         .filter_map(|b| b.radio.as_ref())
-        .find(|r| r.channel >= 36)
-        .map(|r| (Some(r.channel), r.width_mhz))
-        .unwrap_or((None, None));
+        .find(|r| r.band == 1)
+        .map(|r| match r.ap_state.as_deref() {
+            Some("ENABLED") | None => (Some(r.channel), r.width_mhz),
+            _ => (None, None),
+        })
+        .unwrap_or_else(|| (ap_ifaces.iter().find_map(|ap| ap.channel_5g), None));
 
     let (radio5g_busy_pct, radio5g_noise_dbm) = if rem_ms() > 100 {
         ap_ifaces
             .iter()
-            .find(|(_, b)| b == "5g" || b == "mlo")
-            .and_then(|(ifn, _)| {
-                run_cmd_timeout("iw", &["dev", ifn, "survey", "dump"], rem_ms().min(500))
+            .find(|ap| ap.bands & BAND_5G != 0)
+            .and_then(|ap| {
+                run_cmd_timeout("iw", &["dev", &ap.name, "survey", "dump"], rem_ms().min(500))
             })
             .map(|s| parse_iw_survey_5g(&s))
             .unwrap_or((None, None))
@@ -661,7 +755,6 @@ pub fn run_diag_fresh() -> DiagReport {
     // 4. Second pm_changes snapshot AFTER probes -> compute exact pm_rate_per_s.
     let pm_after = read_pm_changes_map();
     let pm_dt_s = ((monotonic_ms().saturating_sub(pm_t0)).max(1) as f64) / 1000.0;
-    let hw_pct_map = parse_woe_hw_pct_map();
 
     let clients: Vec<DiagClient> = raw_stas
         .into_iter()
@@ -685,12 +778,12 @@ pub fn run_diag_fresh() -> DiagReport {
                 },
                 ip,
                 mac_suffix: format_mac_suffix(&s.mac),
-                band: s.band,
+                band: s.band(woe.get(&s.mac)).into(),
                 rssi_dbm: s.rssi_dbm,
                 tx_mbps: s.tx_mbps,
                 rx_mbps: s.rx_mbps,
                 pm_rate_per_s: pm_rate,
-                hw_offload_pct: hw_pct_map.get(&s.mac).copied(),
+                hw_offload_pct: woe.get(&s.mac).and_then(WoeSta::hw_pct),
             }
         })
         .collect();
@@ -777,6 +870,98 @@ pub fn run(cli_args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mld_clients_use_station_phy_even_without_a_woe_port() {
+        let aps = parse_iw_ap_ifaces(
+            "Interface zte-mld0\n type AP\n MLD with links:\n\
+             - link ID  3 link addr omitted\n channel 6 (2437 MHz)\n\
+             - link ID  0 link addr omitted\n channel 36 (5180 MHz)\n",
+        );
+        assert_eq!(aps[0].bands, BOTH);
+        let peers = parse_woe_stations(
+            "polls=2 deferred=0\n\
+             02:00:00:00:00:01 wcid=1 band=0 sta_hw=0 sta_host=2 woe_vport=0\n\
+             02:00:00:00:00:02 wcid=2 band=0 sta_hw=0 sta_host=0 woe_vport=0\n\
+             02:00:00:00:00:03 wcid=3 band=0 sta_hw=0 sta_host=7 woe_vport=0\n\
+             02:00:00:00:00:04 wcid=4 band=1 sta_hw=61 sta_host=39 woe_vport=19\n",
+        );
+        let rows = parse_stations(
+            &aps[0],
+            "Station 02:00:00:00:00:01 (on zte-mld0)\n tx bitrate: 6.0 MBit/s\n rx bitrate: 54.0 MBit/s\n\
+             Station 02:00:00:00:00:02\n tx bitrate: 6.0 MBit/s\n rx bitrate: 72.2 MBit/s\n\
+             Station 02:00:00:00:00:03\n tx bitrate: 6.0 MBit/s\n\
+             Station 02:00:00:00:00:04\n tx bitrate: 6.0 MBit/s\n",
+        );
+        let bands: Vec<_> = rows.iter().map(|s| s.band(peers.get(&s.mac))).collect();
+        assert_eq!(bands, ["2.4g", "2.4g", "2.4g", "5g"]);
+        assert_eq!(peers[&rows[0].mac].hw_pct(), Some(0.0));
+        assert_eq!(peers[&rows[1].mac].hw_pct(), None);
+        assert_eq!(peers[&rows[3].mac].hw_pct(), Some(61.0));
+        assert_eq!(rows[1].rx_mbps, Some(72.2));
+    }
+
+    #[test]
+    fn mld_link_ids_are_local_and_multi_wcid_totals_are_weighted() {
+        let aps = parse_iw_ap_ifaces(
+            "Interface ap-mld\n type AP\n link 0:\n channel 44 (5220 MHz)\n\
+             link 3:\n channel 1 (2412 MHz)\n",
+        );
+        let rows = parse_stations(
+            &aps[0],
+            "Station a\n assoc link ID: 3\nStation b\n link 0:\n\
+             Station c\n tx bitrate: 6.0 MBit/s\nStation d\n link ID: 0\n link ID: 3\n\
+             Station e\n freq: 2412 MHz\n",
+        );
+        assert_eq!(rows[0].band(None), "2.4g");
+        assert_eq!(rows[1].band(None), "5g");
+        assert_eq!(rows[2].band(None), "unknown");
+        assert_eq!(rows[3].band(None), "mlo");
+        assert_eq!(rows[4].band(None), "2.4g");
+        let peers = parse_woe_stations(
+            "mac=b band=1 sta_hw=9 sta_host=1 peer_mlo=1 valid_links=9\n\
+             mac=b band=0 sta_hw=0 sta_host=2 peer_mlo=1 valid_links=9\n",
+        );
+        assert_eq!(rows[1].band(peers.get("b")), "mlo");
+        assert_eq!(peers["b"].hw_pct(), Some(75.0));
+        let split = parse_iw_ap_ifaces("Interface ap0\n type AP\n channel 36 (5180 MHz)\n");
+        let sta = parse_stations(&split[0], "Station b\n");
+        assert_eq!(sta[0].band(peers.get("b")), "5g");
+    }
+
+    #[test]
+    fn split_radios_do_not_blame_iot_clients_for_household_latency() {
+        let aps = parse_iw_ap_ifaces(
+            "Interface phy0.0-ap0\n type AP\n channel 6 (2437 MHz)\n\
+             Interface phy0.1-ap0\n type AP\n channel 149 (5745 MHz)\n",
+        );
+        let mut rep = DiagReport::default();
+        rep.npu_sqm.sqm_enabled = true;
+        rep.npu_sqm.sqm_active = true;
+        rep.wifi.radio5g_channel = aps[1].channel_5g;
+        for (ap, hosts) in [
+            (&aps[0], &["xiaomi-plug", "ipc-camera", "huawei-lamp"][..]),
+            (&aps[1], &["phone", "laptop"][..]),
+        ] {
+            for host in hosts {
+                let rows = parse_stations(ap, "Station test\n");
+                rep.wifi.clients.push(DiagClient {
+                    hostname: host.to_string(),
+                    band: rows[0].band(None).into(),
+                    ..Default::default()
+                });
+            }
+        }
+        let (v, suggestions) = classify_verdict(&rep);
+        assert_eq!(v, VerdictKind::Optimal);
+        assert!(!suggestions.iter().any(|s| s.id == "move_client_5g"));
+        rep.wifi.radio5g_channel = None;
+        assert_eq!(classify_verdict(&rep).0, VerdictKind::LocalWifi2g);
+        rep.wifi.radio5g_channel = Some(149);
+        rep.wifi.mlo_configured = true;
+        rep.wifi.mlo_links = 1;
+        assert_eq!(classify_verdict(&rep).0, VerdictKind::LocalWifi2g);
+    }
 
     #[test]
     fn render_report_json_emits_full_contract_including_pon_and_suggestions() {

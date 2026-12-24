@@ -748,6 +748,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             // O(1) tmpfs unlink check to reconcile newly restored APK apps (e.g. sing-box/xray/frpc)
             // immediately after `restore-user-packages` (START=99) completes.
             let _ = crate::app_store::spawn_reconcile_if_triggered(None);
+            crate::app_store::expire_mihomo_upload();
             // Strictly O(1), zero-fork, zero-SHM-viewer-touch live enrichment so the 17-min
             // unattended flight recorder captures real CPU/temp/mem/WAN/ZCAM fields.
             crate::live_hw::enrich_blackbox_raw_o1(&mut raw);
@@ -1768,6 +1769,7 @@ impl<'a> UploadTimeoutReader<'a> {
                         norm_path.as_str(),
                         "/api/services/filetransfer"
                             | "/api/system/ota/upload"
+                            | "/api/system/app-config/mihomo-upload"
                             | "/api/system/backup/restore"
                     )
                 {
@@ -2928,6 +2930,14 @@ fn dispatch_rest(
         }
         ("POST", "/api/system/app-config") => {
             crate::app_store::handle_app_config_post(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/system/app-config/mihomo-upload") => {
+            let Some(session) = session_opt.as_ref() else {
+                return HttpResponse::error_json(401, "UNAUTHORIZED", "请先登录管理界面", req_id);
+            };
+            crate::app_store::handle_mihomo_upload(
+                req, sysroot, req_id, crate::crypto::sha256(session.session_id.as_bytes()),
+            )
         }
         ("POST", "/api/system/reboot") => {
             handle_system_power_action("reboot", req, &board, req_id)
