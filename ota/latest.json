@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-24T16:11:48Z",
+  "generated_at": "2026-12-24T17:14:47Z",
   "channels": {
     "stable": {
-      "version": "5.0.7",
-      "published_at": "2026-12-24T16:11:48Z",
-      "notes": "FerroOS v5.0.7：全面根治 Wi-Fi 7 MLO 与苹果 5G 终端游戏高延迟及语音卡顿（iPhone 双链固定清醒 5G 防错链丢包、cfg80211 MLO 速率/空口修正、恢复 WMM U-APSD=1 与升级自动迁移、非 MLO WOE 固件唤醒同步与 40ms→8ms 快速恢复）；同步合入上游 ZWRT 共享 wiphy 独立功率、ZX279133 硬件 SEC 满环排队、WOE SER IDM BIT(16) 复位修复、NPU/CCI/NPPT 调频 sysfs、MT76/MT7996 TX/休眠 STA/reset 加固、FTTR 单 ONU 计数与 DBA 自恢复、ZMesh 无线回程及 IPTV 双 VLAN 控制上行与 MTU 1500。",
+      "version": "5.0.8",
+      "published_at": "2026-12-24T17:14:47Z",
+      "notes": "FerroOS v5.0.8：从架构根源重构 MT7993 Wi-Fi 7 MLO 转发与硬件 WOE 双成员省电门控（mt7996e r26）：彻底解耦建链顺序与发射链，无论终端先连 2.4G 还是 5G 建链，只要 5G 清醒即统一固定 5G 发射（MT_TXD5_FL + APPLY_TXD），彻底杜绝 2.4G 建链下固件将 5G 流量劫持回休眠 2.4G 导致视频/游戏跌速；硬件 WOE 改为双成员任一休眠即回退 Host 统一选链、双清醒排空后恢复直发；修复直发 QoS 地址提前改写与跨链 PID 回收；回溯上游 mt76 禁用 MLD 不受支持的 iTWT，并新增逐链真实 ACK 数据帧速率采样。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-5.0.7-256M-ota-bridge.bin",
+          "filename": "FerroOS-G100-17N3-5.0.8-256M-ota-bridge.bin",
           "size": 31990081,
-          "sha256": "f68d86f75a74d299cc9f5e62a0ae27affeded7c123407043cb00cfd9f90beabe",
+          "sha256": "6e64efd090d36bb1ec5af84d7ce66a1e37014c3545b6d9512ac4b50538aad81f",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.7/FerroOS-G100-17N3-5.0.7-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.8/FerroOS-G100-17N3-5.0.8-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-5.0.7.bin",
+          "filename": "FerroOS-G100-17N6-5.0.8.bin",
           "size": 31990385,
-          "sha256": "3717760969321f6d04663b495a59487d7a0600d509b00bb37cf1b58f8dc3fcad",
+          "sha256": "37d45b36b9eae3e4ce6d11f3041da067ddd31cf1091accab23f5f126785d54f7",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.7/FerroOS-G100-17N6-5.0.7.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.8/FerroOS-G100-17N6-5.0.8.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-5.0.7.bin",
+          "filename": "FerroOS-G100-17N3-5.0.8.bin",
           "size": 31990427,
-          "sha256": "616bd9a3900f7df43626515e5633cbbd55af36da2b5f06192a5b175ad6f78dba",
+          "sha256": "5fe14d335e934a81d6730074d2f819fe1cc5d846ce5c4b16d6f683dccd7a84cd",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.7/FerroOS-G100-17N3-5.0.7.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.8/FerroOS-G100-17N3-5.0.8.bin"
         }
       },
-      "build_id": "7ec6948b33d3da942d0206e8ec7e2caccc800722",
-      "release_sequence": 507,
-      "expires_at": 1813680708
+      "build_id": "97939c600a23d262399b578b3a5f44f806ddde28",
+      "release_sequence": 508,
+      "expires_at": 1813684487
     },
     "beta": null
   }
