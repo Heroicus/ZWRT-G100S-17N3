@@ -2,7 +2,7 @@
 // FerroOS 4.2 Optical PON Hero, Progressive Auth Config & Diagnostics View
 
 import {
-  h, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,
+  h, createAutoRefresh, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import {
@@ -204,6 +204,14 @@ export async function renderPonTab(ctx) {
   const dis = ctx.api.isReplayMode();
   let curPon = null, curFttr = null, curEn = true;
 
+  async function refreshHeroOnly() {
+    const [p, f] = await Promise.all([ctx.api.get('/api/wan/pon'), ctx.api.get('/api/wireless/fttr').catch(() => curFttr)]);
+    curPon = p;
+    curFttr = f;
+    renderHero(p, f);
+  }
+  const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 6000, onTick: refreshHeroOnly });
+
   function renderHero(pon, fttr) {
     clearEl(heroHost);
     const ddm = pon.optical_ddm || {}, omci = pon.omci || {};
@@ -254,7 +262,7 @@ export async function renderPonTab(ctx) {
       : null;
 
     heroHost.appendChild(renderCard(
-      mkHead('光模块与 PON', renderBadge(st.tone, st.label), refB),
+      mkHead('光模块与 PON', renderBadge(st.tone, st.label), h('div', { class: 'row', style: { gap: '8px' } }, liveRef.el, refB)),
       h('div', { class: 'stack', style: { gap: '16px' } },
         renderGauge(ddm.rx_dbm),
         h('div', { class: 'grid-4', style: { gap: '10px' } },

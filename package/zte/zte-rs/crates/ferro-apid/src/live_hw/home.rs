@@ -662,6 +662,11 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.kv_str("ap_mac", &c.ap_mac);
             w.kv_str("parent_mac", &c.parent_mac);
             w.kv_str("port_label", &c.port_label);
+            w.kv_str("vendor", &c.vendor);
+            w.kv_str("device_model", &c.device_model);
+            w.kv_str("device_category", &c.device_category);
+            w.kv_str("name_source", &c.name_source);
+            w.kv_bool("randomized_mac", c.randomized_mac);
             w.kv_bool("online", c.online);
             w.end_obj();
         }
@@ -777,6 +782,11 @@ struct HomeClientEntry {
     ap_mac: String,
     parent_mac: String,
     port_label: String,
+    vendor: String,
+    device_model: String,
+    device_category: String,
+    name_source: String,
+    randomized_mac: bool,
     mld_sta: bool,
     online: bool,
 }
@@ -997,7 +1007,22 @@ fn collect_home_clients_with_inputs(
         }
     }
 
-    // 2. Parse /proc/net/arp (LAN interfaces only; flags & 0x2 => reachable/online)
+    // Build active/stale IPv4 neighbor lookup from rtnetlink so `/proc/net/arp` flags=0x2
+    // (which Linux also sets for STALE entries!) cannot resurrect offline clients.
+    let mut active_nb_ips: BTreeSet<String> = BTreeSet::new();
+    let mut stale_nb_ips: BTreeSet<String> = BTreeSet::new();
+    for nb in &neighbors {
+        if nb.family == "ipv4" && !nb.ip.is_empty() {
+            if matches!(nb.state.as_str(), "REACHABLE" | "DELAY" | "PROBE") {
+                active_nb_ips.insert(nb.ip.clone());
+            } else if matches!(nb.state.as_str(), "STALE" | "FAILED" | "INCOMPLETE") {
+                stale_nb_ips.insert(nb.ip.clone());
+            }
+        }
+    }
+    stale_nb_ips.retain(|ip| !active_nb_ips.contains(ip));
+
+    // 2. Parse /proc/net/arp (LAN interfaces only; filter out STALE entries known via rtnetlink)
     let arp_path = resolve_in_sysroot(sysroot, "/proc/net/arp");
     if let Ok(arp_text) = fs::read_to_string(&arp_path) {
         for line in arp_text.lines().skip(1) {
@@ -1014,8 +1039,9 @@ fn collect_home_clients_with_inputs(
             }
             let mac = format_mac_str(&mac_bytes);
             let flags = u32::from_str_radix(toks[2].trim_start_matches("0x"), 16).unwrap_or(0);
-            let reachable = (flags & 0x2) != 0;
-            if !reachable && !by_mac.contains_key(&mac) {
+            let arp_complete = (flags & 0x2) != 0;
+            let reachable = arp_complete && !stale_nb_ips.contains(toks[0]);
+            if !arp_complete && !by_mac.contains_key(&mac) {
                 continue;
             }
             let is_wifi = is_local_wifi_dev(iface);
@@ -1184,9 +1210,56 @@ fn collect_home_clients_with_inputs(
         }
     }
 
-    // 7. Apply nicknames from client-meta.json and finalize band/connection semantics
+    // 6b. Verify br-lan non-Wi-Fi/non-Mesh clients against actual link-up wired bridge ports
+    //     (`/sys/class/net/br-lan/brforward`) so disconnected Wi-Fi phones with lingering ARP
+    //     caches (including long NPU reachable timers) never show up as online wired devices.
+    if let Some(wired_ports) = super::wireless::fetch_bridge_wired_fdb(sysroot) {
+        for (mac, e) in by_mac.iter_mut() {
+            if local_wifi_macs.contains(mac) || e.via_mesh {
+                continue;
+            }
+            let iface_lo = e.interface.to_ascii_lowercase();
+            let check_br_lan =
+                iface_lo.is_empty() || iface_lo == "br-lan" || is_local_wifi_dev(&iface_lo);
+            if !check_br_lan {
+                continue;
+            }
+            if let Some(port_if) = wired_ports.get(mac) {
+                e.interface = port_if.clone();
+                e.is_wifi = false;
+                e.online = true;
+                if e.port_label.is_empty() {
+                    e.port_label = super::wireless::format_wired_port_label(port_if);
+                }
+            } else {
+                e.online = false;
+            }
+        }
+    }
+
+    // 7. Apply 5-tier device identity, nicknames from client-meta.json, and finalize band/connection
+    let discovered_map = crate::device_id::snapshot_discovered_devices(sysroot);
+    let dhcp_fp_map = crate::device_id::load_dhcp_fingerprints(sysroot);
     let client_meta = crate::domains_net::load_client_meta(sysroot);
     for (mac, e) in by_mac.iter_mut() {
+        let id = crate::device_id::resolve_identity(
+            mac,
+            &e.hostname,
+            discovered_map.get(mac),
+            dhcp_fp_map.get(mac),
+        );
+        e.vendor = id.vendor;
+        e.device_model = id.model;
+        e.device_category = id.category;
+        e.randomized_mac = id.randomized_mac;
+        if !id.best_name.is_empty()
+            && (e.hostname.is_empty() || id.name_source == "mdns" || id.name_source == "ssdp")
+        {
+            e.hostname = id.best_name;
+            e.name_source = id.name_source;
+        } else if !e.hostname.is_empty() && e.name_source.is_empty() {
+            e.name_source = "dhcp".to_string();
+        }
         let iface_lo = e.interface.to_ascii_lowercase();
         let iface_is_mesh_wifi = iface_lo.starts_with("mesh-") && iface_lo != "mesh-eth";
         let iface_is_local_wifi = is_local_wifi_dev(&iface_lo);
@@ -1222,6 +1295,7 @@ fn collect_home_clients_with_inputs(
         }
         if let Some(nick) = client_meta.notes.get(mac).filter(|n| !n.trim().is_empty()) {
             e.hostname = nick.clone();
+            e.name_source = "custom".to_string();
         }
     }
 
@@ -1470,6 +1544,113 @@ mod tests {
         assert_eq!(c_local_wifi.band, "2.4G");
         assert_eq!(c_local_wifi.connection, "wifi_2g");
         assert!(!c_local_wifi.via_mesh);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_clients_rejects_ghost_arp_wired_phone_and_verifies_carrier_up_wired_fdb() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_home_brfwd_gate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        // Create br-lan bridge sysfs: lan1 (carrier=0, port 1), lan2 (carrier=1, port 2), zte-mld0 (carrier=1, port 3)
+        for (port, pno, carrier) in [("lan1", "0x1", "0"), ("lan2", "0x2", "1"), ("zte-mld0", "0x3", "1")] {
+            fs::create_dir_all(dir.join(format!("sys/class/net/br-lan/brif/{port}"))).unwrap();
+            fs::write(dir.join(format!("sys/class/net/br-lan/brif/{port}/port_no")), format!("{pno}\n")).unwrap();
+            fs::create_dir_all(dir.join(format!("sys/class/net/{port}"))).unwrap();
+            fs::write(dir.join(format!("sys/class/net/{port}/carrier")), format!("{carrier}\n")).unwrap();
+        }
+        // Binary 16-byte brforward records:
+        //  - 00:e0:4c:00:00:11 on port 2 (lan2, carrier=1) -> genuine wired PC
+        //  - 00:e0:4c:00:00:12 on port 1 (lan1, carrier=0) -> unplugged cable stale FDB
+        //  - a2:a7:08:a3:e0:29 NOT in wired ports (only lingering ARP + optional stale Wi-Fi FDB) -> ghost phone!
+        let make_fdb = |mac: [u8; 6], pno: u16, is_local: u8| -> [u8; 16] {
+            let mut rec = [0u8; 16];
+            rec[0..6].copy_from_slice(&mac);
+            rec[6] = (pno & 0xff) as u8;
+            rec[7] = is_local;
+            rec[12] = ((pno >> 8) & 0xff) as u8;
+            rec
+        };
+        let mut brfwd = Vec::new();
+        brfwd.extend_from_slice(&make_fdb([0x00, 0xe0, 0x4c, 0x00, 0x00, 0x11], 2, 0));
+        brfwd.extend_from_slice(&make_fdb([0x00, 0xe0, 0x4c, 0x00, 0x00, 0x12], 1, 0));
+        brfwd.extend_from_slice(&make_fdb([0xa2, 0xa7, 0x08, 0xa3, 0xe0, 0x29], 3, 0));
+        fs::write(dir.join("sys/class/net/br-lan/brforward"), &brfwd).unwrap();
+
+        fs::write(
+            dir.join("tmp/dhcp.leases"),
+            "1798116234 a2:a7:08:a3:e0:29 192.168.10.149 iPhone *\n\
+             1798116234 00:e0:4c:00:00:11 192.168.10.20 WiredNAS *\n\
+             1798116234 00:e0:4c:00:00:12 192.168.10.21 UnpluggedPC *\n\
+             1798116234 ea:08:a1:c2:45:36 192.168.10.168 Mac *\n",
+        )
+        .unwrap();
+        // All 4 have flags=0x2 in /proc/net/arp (including iPhone & UnpluggedPC!)
+        fs::write(
+            dir.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.10.149   0x1         0x2         a2:a7:08:a3:e0:29     *        br-lan\n\
+             192.168.10.20    0x1         0x2         00:e0:4c:00:00:11     *        br-lan\n\
+             192.168.10.21    0x1         0x2         00:e0:4c:00:00:12     *        br-lan\n\
+             192.168.10.168   0x1         0x2         ea:08:a1:c2:45:36     *        br-lan\n",
+        )
+        .unwrap();
+
+        // Only Mac is truly associated on Wi-Fi; iPhone only has a non-associated FDB hint
+        let mut wifi_map = BTreeMap::new();
+        wifi_map.insert(
+            "ea:08:a1:c2:45:36".to_string(),
+            WifiClientInfo {
+                ifname: "zte-mld0".to_string(),
+                is_wireless: true,
+                associated: true,
+                mld_sta: true,
+                ..Default::default()
+            },
+        );
+        wifi_map.insert(
+            "a2:a7:08:a3:e0:29".to_string(),
+            WifiClientInfo {
+                ifname: "zte-mld0".to_string(),
+                is_wireless: true,
+                associated: false,
+                ..Default::default()
+            },
+        );
+
+        // Even with a 12-hour stuck REACHABLE ARP for iPhone + STALE ARP for WiredNAS!
+        let neighbors = vec![
+            LiveNeighbor {
+                ip: "192.168.10.149".to_string(),
+                device: "br-lan".to_string(),
+                mac: "a2:a7:08:a3:e0:29".to_string(),
+                state: "REACHABLE".to_string(),
+                family: "ipv4",
+            },
+            LiveNeighbor {
+                ip: "192.168.10.20".to_string(),
+                device: "br-lan".to_string(),
+                mac: "00:e0:4c:00:00:11".to_string(),
+                state: "STALE".to_string(),
+                family: "ipv4",
+            },
+        ];
+
+        let snap = collect_home_clients_with_inputs(Some(&dir), wifi_map, BTreeMap::new(), neighbors);
+        assert_eq!(snap.online, 2, "only Mac (Wi-Fi) and WiredNAS (lan2 FDB) should be online");
+        assert_eq!(snap.wireless, 1);
+        assert_eq!(snap.wired, 1);
+        assert!(!snap.list.iter().any(|c| c.mac == "a2:a7:08:a3:e0:29"), "departed iPhone must not appear online");
+        assert!(!snap.list.iter().any(|c| c.mac == "00:e0:4c:00:00:12"), "unplugged lan1 PC must not appear online");
+        let nas = snap.list.iter().find(|c| c.mac == "00:e0:4c:00:00:11").unwrap();
+        assert_eq!(nas.interface, "lan2");
+        assert_eq!(nas.port_label, "LAN2");
+        assert!(!nas.is_wifi);
 
         let _ = fs::remove_dir_all(&dir);
     }

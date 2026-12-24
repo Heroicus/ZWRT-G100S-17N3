@@ -1,16 +1,16 @@
-# FerroOS v5.0（铁核）· 中兴 G100 系列社区固件
+# FerroOS v5.0.1（铁核）· 中兴 G100 系列社区固件
 
-[![Release v5.0](https://img.shields.io/badge/release-v5.0-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
+[![Release v5.0.1](https://img.shields.io/badge/release-v5.0.1-2563eb)][release] [![OpenWrt 25.12.6](https://img.shields.io/badge/OpenWrt-25.12.6-0f766e)](https://openwrt.org/) [![0 LuCI · Pure Rust](https://img.shields.io/badge/Control%20Plane-Pure%20Rust%20%C2%B7%200%20LuCI-ea580c)][release] [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-334155)][kmods] ![技术交流 QQ 群 828206147](https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E4%BA%A4%E6%B5%81%20QQ%20%E7%BE%A4-828206147-0ea5e9)
 
 > [!IMPORTANT]
 > **独立非商业声明**：FerroOS（铁核）是完全免费、开源的独立第三方社区固件项目，与中兴通讯股份有限公司（ZTE）、中兴微电子（Sanechips）及任何电信运营商均无任何隶属、授权或合作关系。本项目仅供个人学习研究与自有设备自用，**严禁任何形式的商业预刷、打包售卖、收费下载或有偿代刷**；由此引发的一切法律责任与售后风险均由行为人自行承担。
 
 **FerroOS（铁核）** 是面向中兴 ZX279133 平台 G100 系列光猫的纯 Rust 驱动 Wi-Fi 7 & FTTR 全光路由社区固件（前身为 ZWRT G100 系列）。自 **`v4.0`** 起彻底告别 LuCI / iStoreOS / Lua，由纯 Rust 后台 **`ferro-apid`** 直接托管 Web 界面与原生硬件遥测，统一管理光纤接入、ZFP V4.0 硬件转发、Wi-Fi 7 MLO/MRU/WOE、下联 FTTR 光口与从光猫全量控制、交互式 Mesh 拓扑、全局代理（硬件 IPsec / Mihomo 订阅）、爱快风格流控认证与 DDNSTO。
 
-> **发布状态：`v5.0` 正式版** · OTA 稳定频道序号 `500`（`5.0.0`）· 内核 **`Linux 7.3.10 r31`**（里程碑大版本：**FTTR/EasyMesh 从光猫 5 标签居中大弹窗全控台**、`zte-fttrd r22` 全量 G.988 OMCI 控制与 MIB 浏览、`zmesh r16` EasyMesh `0x8003/0x8004/0x8006/0x8016` 射频/漫游/拒连/1905.1 帧诊断、`zte-pond` 华为/中兴 OLT OMCI ME `425/292/344/345/350/373` 零 `Get miss` 兼容、全站 ESM `?v=` + `ETag`/`304` 零缓存错乱升级，以及终端实时上下行速率/从猫标识/服务运行态等深度打磨）。
+> **发布状态：`v5.0.1` 正式版** · OTA 稳定频道序号 `501`（`5.0.1`）· 内核 **`Linux 7.3.10 r31`**（体验打磨更新：**纯 Rust 5 层内网与 Mesh 终端智能识别引擎**（mDNS/Bonjour + UPnP/SSDP + NetBIOS + DHCP Option 55/60 指纹 + 厂商 OUI，自动为无名设备与随机 MAC 补全真实型号/厂商/系统与设备图标）、**有线直连网桥 FDB 强校验 + `STALE` ARP 过滤**（彻底消除离家手机误显“在线 · 有线直连”幽灵终端），以及 **10 个监控页面统一实时自动刷新**（终端/活跃连接/光口/接口/多线/Mesh/FTTR/队列/应用/日志，支持一键暂停且零打断表单输入））。
 > **技术交流 QQ 群：`828206147`**（仅限固件技术探讨、使用反馈与排障交流，谢绝商业广告与预刷倒卖）。禾扬 256M（`01,25`）仍仅开放内存识别与只读备份。
 
-**[下载 v5.0][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
+**[下载 v5.0.1][release]** · **[常见问题与排障速查（提问前必看！）](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [SHA-256 校验清单][sums] · [安装与迁移指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · [OTA 清单][ota] · [v3.3.1 LuCI 传统版][v331]
 
 ---
 
@@ -20,8 +20,8 @@
    - **Web 入口**：直接访问 **`http://<管理IP>/`**（自动跳转 `/ferro/`，旧版 `/cgi-bin/luci` 书签在 4.0 已移除，遇缓存异常请 `Ctrl+F5`）。
    - **全新刷机默认 IP**：`G100S/P-17N3` 为 **`192.168.100.1`**；`G100P-17N6` 为 **`192.168.1.1`**（保留配置升级沿用你原设定的 LAN IP）。
    - **默认密码**：全新刷机 / 恢复出厂后 **`root` 为空密码**，登录页留空直接登录，进后台自动弹窗设密码；保留配置升级沿用原系统 `root` 密码。
-2. **5.0 与 3.3.1 怎么选？**
-   - **`v5.0`（推荐主力版）**：纯 Rust 零 LuCI 原生 UCI 架构 + **`Linux 7.3.10 r31`** + **FTTR/EasyMesh 从光猫 5 标签居中大弹窗全控台（`zte-fttrd r22` + `zmesh r16`：OMCI 软重启/MIB 复位与全量浏览/单口 UNI 锁定·速率·VLAN/单从猫限速/EasyMesh `0x8003/0x8004/0x8006/0x8016` 射频与漫游拒连/1905.1 报文诊断）** + **华为/中兴 OLT OMCI ME `425/292/344/345/350/373` 零 `Get miss` 兼容** + **全站 `?v=` + `ETag`/`304` 零缓存错乱** + **`firewall4 r6`（`zte-mld0` NPU 硬件流表卸载 + 零噪音日志）** + **Wi-Fi 7 MLO 硬件 WOE 吞吐优化（`mt76 r23` + 补丁 `760` + EHT Beamforming + MLO `ACK_SIGNAL` 信号显示）** + **`hostapd r12` / `wifi-scripts r6`（WDS 4addr 桥接与 RSNXE 兼容）** + **17N6 专用用户态 JFFS2 `preinit` 校准** + **`nftables-json 1.1.6-r4` 零开销 `nftset` 缓存过滤** + **G100P PON/`pon.<VLAN>` 网页 `macvlan` 多拨** + **通用软件商店自装扩展托管** + **IPTV IPoE 全协议认证拨号** + **ZFP4 NPU TUN/TPROXY 硬件卸载 + BTTL SEC 0-IRQ/`spin_us=150`** + **17N3/17N6 双统一固件动态识别任意闪存与扩容内存** + Web 一键在线 OTA；
+2. **5.0.1 与 3.3.1 怎么选？**
+   - **`v5.0.1`（推荐主力版）**：纯 Rust 零 LuCI 原生 UCI 架构 + **`Linux 7.3.10 r31`** + **5 层内网/Mesh 终端识别（mDNS/SSDP/NetBIOS/DHCP 指纹/OUI）+ 有线 FDB 真实链路核验 + 全监控页实时自动刷新** + **FTTR/EasyMesh 从光猫 5 标签居中大弹窗全控台（`zte-fttrd r22` + `zmesh r16`：OMCI 软重启/MIB 复位与全量浏览/单口 UNI 锁定·速率·VLAN/单从猫限速/EasyMesh `0x8003/0x8004/0x8006/0x8016` 射频与漫游拒连/1905.1 报文诊断）** + **华为/中兴 OLT OMCI ME `425/292/344/345/350/373` 零 `Get miss` 兼容** + **全站 `?v=` + `ETag`/`304` 零缓存错乱** + **`firewall4 r6`（`zte-mld0` NPU 硬件流表卸载 + 零噪音日志）** + **Wi-Fi 7 MLO 硬件 WOE 吞吐优化（`mt76 r23` + 补丁 `760` + EHT Beamforming + MLO `ACK_SIGNAL` 信号显示）** + **`hostapd r12` / `wifi-scripts r6`（WDS 4addr 桥接与 RSNXE 兼容）** + **17N6 专用用户态 JFFS2 `preinit` 校准** + **`nftables-json 1.1.6-r4` 零开销 `nftset` 缓存过滤** + **G100P PON/`pon.<VLAN>` 网页 `macvlan` 多拨** + **通用软件商店自装扩展托管** + **IPTV IPoE 全协议认证拨号** + **ZFP4 NPU TUN/TPROXY 硬件卸载 + BTTL SEC 0-IRQ/`spin_us=150`** + **17N3/17N6 双统一固件动态识别任意闪存与扩容内存** + Web 一键在线 OTA；
    - **[`v3.3.1`][v331]（LuCI / iStoreOS 传统版）**：若你强依赖 `luci-app-passwall`、`luci-app-daed` 等带 LuCI 网页界面的第三方插件，可继续使用保留在 Release 中的 `v3.3.1`（含完整 LuCI + eBPF/BTF 内核支持）。
 3. **遇到登录、光口拨号（`O2/O3/EPON_WAIT_LINK`）、获取不到 IP、装插件等问题**：请先查阅 **[常见问题与排障速查手册](docs/FAQ_TROUBLESHOOTING_ZH.md)**。
 
@@ -37,15 +37,15 @@
 
 | 正式固件 | 适用机型与动态硬件支持 | 日常升级 / 刷机 | 首次从原厂迁移（老用户勿下） |
 | --- | --- | --- | --- |
-| **FerroOS-G100-17N3-5.0.bin**<br>`zte,g100s-17n3` | **G100S-17N3 / G100P-17N3（256M / 512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>默认 IP `192.168.100.1` | [FerroOS-G100-17N3-5.0.bin][n3-bin] | [17N3 RAM 过渡包（仅首次迁移/救砖）][n3-ram] · [512M 指南](docs/INSTALL_GUIDE_ZH.md) · [256M 指南](docs/G100P_256M_PORT_ZH.md) |
-| **FerroOS-G100-17N6-5.0.bin**<br>`zte,g100p-17n6` | **G100P-17N6 / G100S-17N6（512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>`vid=11/13`，GN28L96 支持 `xgpon`/`xgspon`/`10gepon_sym`，默认 IP `192.168.1.1` | [FerroOS-G100-17N6-5.0.bin][n6-bin] | [17N6 RAM 过渡包（仅首次迁移/救砖）][n6-ram] · [17N6 指南](docs/INSTALL_GUIDE_ZH.md#n6-transit) |
+| **FerroOS-G100-17N3-5.0.1.bin**<br>`zte,g100s-17n3` | **G100S-17N3 / G100P-17N3（256M / 512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>默认 IP `192.168.100.1` | [FerroOS-G100-17N3-5.0.1.bin][n3-bin] | [17N3 RAM 过渡包（仅首次迁移/救砖）][n3-ram] · [512M 指南](docs/INSTALL_GUIDE_ZH.md) · [256M 指南](docs/G100P_256M_PORT_ZH.md) |
+| **FerroOS-G100-17N6-5.0.1.bin**<br>`zte,g100p-17n6` | **G100P-17N6 / G100S-17N6（512M / 1G / 2G+ 闪存，512M / 1G / 2G / 4G+ 内存全动态识别）**<br>`vid=11/13`，GN28L96 支持 `xgpon`/`xgspon`/`10gepon_sym`，默认 IP `192.168.1.1` | [FerroOS-G100-17N6-5.0.1.bin][n6-bin] | [17N6 RAM 过渡包（仅首次迁移/救砖）][n6-ram] · [17N6 指南](docs/INSTALL_GUIDE_ZH.md#n6-transit) |
 
-> **旧版 256M 设备升级提示**：仍停留在 `v4.0.7–v4.2.2`（`zte,g100p-17n3-256m`）的 256M 设备在网页端直接点「一键在线升级」即可，OTA 清单仍保留桥接过渡包 `FerroOS-G100-17N3-5.0-256M-ota-bridge.bin`（内核与根文件系统与 `FerroOS-G100-17N3-5.0.bin` 保持一致），重启后自动切入统一 `17N3` 架构；已是 `v4.3+` 统一架构的设备直接使用 `FerroOS-G100-17N3-5.0.bin`。
+> **旧版 256M 设备升级提示**：仍停留在 `v4.0.7–v4.2.2`（`zte,g100p-17n3-256m`）的 256M 设备在网页端直接点「一键在线升级」即可，OTA 清单仍保留桥接过渡包 `FerroOS-G100-17N3-5.0.1-256M-ota-bridge.bin`（内核与根文件系统与 `FerroOS-G100-17N3-5.0.1.bin` 保持一致），重启后自动切入统一 `17N3` 架构；已是 `v4.3+` 统一架构的设备直接使用 `FerroOS-G100-17N3-5.0.1.bin`。
 
 ### 刷机与硬件红线
 
 - **17N6 与 17N3 即使闪存容量相同也绝对不能互刷**；
-- **`*-transit.itb` 仅用于从原厂系统首次迁移或救砖时引导内存系统，老用户日常升级切勿下载，严禁上传到网页升级页面**；日常升级请直接在线 OTA 或上传对应机型的 `FerroOS-G100-17N3-5.0.bin` / `FerroOS-G100-17N6-5.0.bin`；
+- **`*-transit.itb` 仅用于从原厂系统首次迁移或救砖时引导内存系统，老用户日常升级切勿下载，严禁上传到网页升级页面**；日常升级请直接在线 OTA 或上传对应机型的 `FerroOS-G100-17N3-5.0.1.bin` / `FerroOS-G100-17N6-5.0.1.bin`；
 - 同一 ZX279133 主控不代表分区、网口和光模块相同，切勿将上表固件刷入其他型号光猫；
 - 本固件专注于光路由 / Wi-Fi 7 / 硬件转发与下联光口，**不支持也不计划适配模拟电话口（FXS / VoIP / RJ11）**。
 
@@ -53,7 +53,16 @@
 
 ## v5.0 / v4.x 系列更新日志
 
-### v5.0（当前最新 · `seq=500`）
+### v5.0.1（当前最新 · `seq=501`）
+- **纯 Rust 5 层局域网与 Mesh 终端智能识别引擎（零外部依赖、零云端上传）**：
+  - `ferro-apid` 新增 `device_id` 模块与后台轻量发现线程（开机延后 8s、120s 轮询，优雅退出），组合 **mDNS / DNS-SD（Bonjour / AirPlay / Google Cast / MiHome）+ UPnP / SSDP（严格 RFC1918 内网防 SSRF）+ NetBIOS NBSTAT（UDP/137）+ DHCP Option 55/60 指纹（`/etc/hotplug.d/dhcp/25-ferro-dhcp-fp` 写入 RAM `/tmp/ferro-dhcp-fp.tsv`）+ 精选厂商 OUI 表与 IEEE 随机隐私 MAC 检测**；
+  - 彻底解决内网与 Mesh 子节点下无 DHCP 主机名设备（如仅发送 `*` 的小米/IoT 设备）与随机 MAC 手机/电脑长期显示裸 MAC 的问题，自动向 `/api/clients/list`、`/api/overview` 与 `/api/wireless/mesh`（含从猫全控台终端页）同步补全 `vendor`、`device_model`、`os_hint`、`device_category`、`name_source`、`randomized_mac`，前端按设备类型精准渲染对应图标并展示厂商/型号与随机 MAC 标识。
+- **有线直连网桥 FDB 真实链路校验与 `STALE` ARP 幽灵终端过滤**：
+  - 采集客户端前过滤 `rtnetlink` 状态为 `STALE`/`FAILED` 的过时 ARP 表项，非 Wi-Fi / 非 Mesh 终端必须命中 `br-lan` 上真实 `carrier=1` 的非无线物理网口 FDB 条目（`lan1..lan5` / `fttr0`）才判定为在线有线直连，彻底消除离家手机被误显示为“在线 · 有线直连”的问题。
+- **全监控页统一实时自动刷新（零打断表单输入与弹窗操作）**：
+  - 新增统一 `createAutoRefresh` 控制器与可点击 `实时 Xs / 已暂停` 状态胶囊，自动接入 **终端列表（5s）、活跃连接（5s）、系统日志/内核/进程（5s）、光口遥测（6s，仅局部刷新光路 Hero 不碰认证表单）、智能流控 8 队列（6s，仅局部刷新硬件计数不碰表单）、实时应用分布（6s）、逻辑接口与多线状态（8s，自动避开表单页）、Mesh 拓扑（8s，配对倒计时或编辑设置时自动暂停）、FTTR 光网（8s）与流量统计趋势（10s）**；页面切后台、打开弹窗/抽屉或输入框聚焦时自动暂停，切换路由彻底回收零定时器泄漏。
+
+### v5.0（`seq=500`）
 - **FTTR / EasyMesh 从光猫 5 标签居中大弹窗全控台（零从猫刷机，原生 G.988 OMCI + IEEE 1905.1 全量硬控）**：
   - 统一打通 **Mesh 拓扑** 与 **FTTR 下联光口** 两个入口，升级为宽屏居中大弹窗（5 标签一字排开、4 列光路 KPI + 双栏资产/限速布局、确认弹窗层级独立防覆盖）；
   - **概览与光路**：实测收发光功率刻度条、硬件/双区固件/OMCC/GEM 资产信息、房间分组标签、单从猫上下行速率限制（OMCI ME 280 + DBA）与实时 OMCI 硬件告警拉取，诚实标示主光口未采样突发回光（不再展示虚假 `-40.00 dBm`）；
@@ -297,21 +306,21 @@
 
 ## 软件源与构建
 
-- **内核模块与可选官方插件源**：[v5.0 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r31`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
+- **内核模块与可选官方插件源**：[v5.0.1 签名软件源][kmods] 仅用于匹配的固件构建（`Linux 7.3.10 r31`，内置签名 `kmod-*`、`ddnsto`、`prplmesh`、`prplmesh-helper`、`libstdcpp6`、`kmod-fs-btrfs` 等）。旧版设备请保留原软件源，不要混装内核模块。
 - **OTA**：[更新清单][ota]与[签名][ota-sig]沿用固定地址（同时提供 `ota.heroicus.cn` 镜像加速）。两款统一固件共用[构建流程](.github/workflows/build-istoreos-g100s.yml)，分别提供软件包清单：[17N3][n3-pkgs] · [17N6][n6-pkgs]。
 - **技术交流**：QQ 群 **`828206147`**（纯技术交流、配置分享与问题反馈，非商业社区）。
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v5.0
+[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v5.0.1
 [v331]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v3.3.1
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/SHA256SUMS.txt
-[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N3-5.0.bin
-[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N3-5.0-transit.itb
-[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N3-5.0.manifest
-[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N6-5.0-transit.itb
-[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N6-5.0.bin
-[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0/FerroOS-G100-17N6-5.0.manifest
-[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0/packages.adb
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/SHA256SUMS.txt
+[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N3-5.0.1.bin
+[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N3-5.0.1-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N3-5.0.1.manifest
+[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N6-5.0.1-transit.itb
+[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N6-5.0.1.bin
+[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.1/FerroOS-G100-17N6-5.0.1.manifest
+[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.1/packages.adb
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig

@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=5.0
+PKG_VERSION:=5.0.1
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -20,7 +20,7 @@ define Package/zte-core
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 5.0 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 5.0.1 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef
@@ -65,7 +65,7 @@ core_links = $(shell awk '($$1=="production" || $$1=="ferro-api") && $$4=="$(1)"
 define Package/zte-core/install
 	$(INSTALL_DIR) $(1)/sbin $(1)/usr/sbin $(1)/usr/libexec \
 		$(1)/etc/config \
-		$(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
+		$(1)/etc/hotplug.d/dhcp $(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core $(1)/usr/sbin/zte-core
 	$(LN) /usr/sbin/zte-core $(1)/sbin/zwrt-core
 	$(foreach app,$(call core_links,sbin),$(LN) zte-core $(1)/usr/sbin/$(app);)
@@ -80,6 +80,7 @@ define Package/zte-core/install
 	fi
 	$(INSTALL_CONF) ./files/etc/config/zte_ota $(1)/etc/config/zte_ota
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/99-zte-ota-check $(1)/etc/hotplug.d/iface/99-zte-ota-check
+	$(INSTALL_BIN) ./files/etc/hotplug.d/dhcp/25-ferro-dhcp-fp $(1)/etc/hotplug.d/dhcp/25-ferro-dhcp-fp
 	$(INSTALL_BIN) ./files/etc/uci-defaults/96-ferro-apid $(1)/etc/uci-defaults/96-ferro-apid
 	$(INSTALL_BIN) ./files/etc/uci-defaults/97-ferro-fw4-clean $(1)/etc/uci-defaults/97-ferro-fw4-clean
 	$(INSTALL_BIN) ./files/etc/uci-defaults/98-zte-ota-mirror-migrate $(1)/etc/uci-defaults/98-zte-ota-mirror-migrate

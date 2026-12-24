@@ -293,42 +293,68 @@ function pad({ p, l, c }, body = W, key = '#63c') {
   c(28, 15, 1.6, '#fb3');
 }
 
-export function renderDeviceIconSvg(hostname, accessType, mldSta) {
+export function renderDeviceIconSvg(hostname, accessType, mldSta, category = '') {
   const a = tile(36, 'var(--paper-elev) var(--hl) var(--border-strong)'), { svg, r, p, c, l } = a;
   const host = String(hostname || '');
   const acc = String(accessType || '');
+  const cat = String(category || '').trim().toLowerCase();
   const has = (re) => re.test(host);
   const screen = '#95f9ff #268bff #4d39bd';
-  const tab = has(/pad|tablet|平板/i), mi = has(/xiaomi|小米|android|安卓|redmi/i);
-  if (has(/air.?condition|mibt|iot|空调/i)) {
+  const tab = cat === 'tablet' || has(/pad|tablet|平板/i);
+  const mi = has(/xiaomi|小米|android|安卓|redmi|poco|vivo|oppo|oneplus|realme|pixel|huawei|honor|samsung|galaxy/i);
+  if (cat === 'iot' || has(/air.?condition|mibt|iot|空调|智能|插座|扫地|净化/i)) {
     r(5, 8, 26, 14, 4, steel);
     r(6, 9, 24, 9, 3, glass);
     r(8, 18, 20, 2, 1, D);
     c(26, 14, 1, G);
     l('M11 23q0 3-2 4M17 23v5M23 23q0 3 2 4', B, 1.5);
-  } else if (has(/tv|电视|盒子/i)) {
+  } else if (cat === 'tv' || has(/tv|电视|盒子|appletv|chromecast|firetv/i)) {
     l('M18 23v4m-6 0h12', D);
     r(4, 8, 28, 16, 3, D);
     r(6, 10, 24, 12, 2, screen);
     p('M6 10h20L6 19Z', W, .2);
     p('M16 12L22 16L16 20Z');
-  } else if (has(/nas|server|linux|服务器/i)) {
+  } else if (cat === 'speaker' || has(/homepod|sonos|音箱|echo|xiaoai|小爱/i)) {
+    r(9, 6, 18, 24, 7, D);
+    r(11, 8, 14, 20, 5, '#41454a #1c2838');
+    c(18, 13, 2.5, A);
+    c(18, 22, 4.2, steel);
+    c(18, 22, 2, D);
+  } else if (cat === 'camera' || has(/camera|ipc|hikvision|dahua|ezviz|摄像/i)) {
+    r(6, 10, 24, 16, 6, steel);
+    c(18, 18, 6.2, D);
+    c(18, 18, 4, screen);
+    c(20, 16, 1.2, W);
+    c(26, 13, 1.1, G);
+  } else if (cat === 'printer' || has(/printer|epson|canon|brother|hp.*jet|打印/i)) {
+    r(10, 6, 16, 7, 1.5, W);
+    r(6, 12, 24, 11, 3, D);
+    r(9, 20, 18, 9, 1.5, glass);
+    l('M12 23h12M12 26h8', B, 1.3);
+    c(26, 15, 1.1, G);
+  } else if (cat === 'router' || has(/router|ap-|gateway|fttr|mesh|路由器/i)) {
+    r(5, 18, 26, 10, 3, D);
+    r(7, 20, 22, 6, 2, steel);
+    l('M11 18V10M18 18V8M25 18V10', D, 1.8);
+    c(10, 23, 1.2, G);
+    c(14, 23, 1.2, A);
+  } else if (cat === 'nas' || has(/nas|server|linux|synology|qnap|ugreen|fnos|pve|esxi|服务器/i)) {
     r(8, 6, 20, 24, 4, D);
     for (let y = 8; y < 28; y += 7) {
       r(10, y, 16, 6, 1.5, '#bccbe0 #7389a8 #536a8c');
       r(12, y + 2, 7, 2, 1, D);
       c(23, y + 3, 1, G);
     }
-  } else if (has(/game|ps5|switch|游戏/i)) {
+  } else if (cat === 'game' || has(/game|ps5|ps4|xbox|switch|steam|游戏/i)) {
     pad(a, has(/switch/i) ? '#ff715e #dc284a' : screen, W);
     r(16, 13, 6, 2, 1, W, .55);
-  } else if (has(/mac|laptop|book|笔记本/i)) {
+  } else if (cat === 'laptop' || cat === 'desktop' || has(/mac|laptop|book|desktop|windows|pc|imac|thinkpad|笔记本|电脑/i)) {
     r(6, 8, 24, 17, 3, D);
     r(8, 10, 20, 13, 1, screen);
     p('M8 10h20L8 20Z', W, .2);
     p('M3 25H33L30 28H6Z', steel);
     r(15, 25, 6, 1, 1, D);
-  } else if (tab || mi || has(/iphone|apple|苹果|手机/i)) {
+  } else if (cat === 'phone' || tab || mi || has(/iphone|apple|苹果|手机/i)) {
     const x = tab ? 8 : 10;
     r(x, 5, 36 - 2 * x, 26, 4, D);
     r(x + 1.5, 6.5, 33 - 2 * x, 23, 3, mi ? '#fc6 #f53 #b3a' : screen);

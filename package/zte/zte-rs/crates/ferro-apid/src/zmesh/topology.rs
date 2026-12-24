@@ -615,23 +615,30 @@ pub(super) fn load_mac_ip_map(sysroot: Option<&Path>) -> BTreeMap<String, String
     out
 }
 
-/// Build a normalized lowercase `mac -> hostname` map from `/tmp/dhcp.leases`.
+/// Build a normalized lowercase `mac -> hostname` map from `/tmp/dhcp.leases` + custom nicknames.
 /// Ignores placeholder `*`, `-`, and empty hostnames.
 fn load_dhcp_hostname_map(sysroot: Option<&Path>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let leases_path = resolve_in_sysroot(sysroot, "/tmp/dhcp.leases");
-    let Ok(raw) = fs::read_to_string(&leases_path) else {
-        return out;
-    };
-    for line in raw.lines() {
-        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
-        if toks.len() < 4 {
-            continue;
+    if let Ok(raw) = fs::read_to_string(&leases_path) {
+        for line in raw.lines() {
+            let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+            if toks.len() < 4 {
+                continue;
+            }
+            let mac = normalize_mesh_mac(toks[1]);
+            let host = toks[3].trim();
+            if !mac.is_empty() && !host.is_empty() && host != "*" && host != "-" {
+                out.insert(mac, host.to_string());
+            }
         }
-        let mac = normalize_mesh_mac(toks[1]);
-        let host = toks[3].trim();
-        if !mac.is_empty() && !host.is_empty() && host != "*" && host != "-" {
-            out.insert(mac, host.to_string());
+    }
+    let meta = crate::domains_net::load_client_meta(sysroot);
+    for (mac_raw, nick) in meta.notes {
+        let mac = normalize_mesh_mac(&mac_raw);
+        let n = nick.trim();
+        if !mac.is_empty() && !n.is_empty() {
+            out.insert(mac, n.to_string());
         }
     }
     out
@@ -670,6 +677,8 @@ fn enrich_client_json_obj(
     cobj: &str,
     mac_ip_map: &BTreeMap<String, String>,
     mac_hostname_map: &BTreeMap<String, String>,
+    discovered_map: &std::collections::HashMap<String, crate::device_id::DiscoveredDevice>,
+    dhcp_fp_map: &std::collections::HashMap<String, crate::device_id::DhcpFingerprintRecord>,
 ) -> String {
     let Some(mac_raw) = extract_top_json_string(cobj, "mac") else {
         return cobj.to_string();
@@ -686,20 +695,47 @@ fn enrich_client_json_obj(
         None
     };
     let cur_host = extract_top_json_string(cobj, "hostname").unwrap_or_default();
+    let dhcp_hint = mac_hostname_map.get(&mac).map(String::as_str).unwrap_or("");
+    let id = crate::device_id::resolve_identity(
+        &mac,
+        if !cur_host.trim().is_empty() {
+            cur_host.trim()
+        } else {
+            dhcp_hint
+        },
+        discovered_map.get(&mac),
+        dhcp_fp_map.get(&mac),
+    );
     let new_host = if cur_host.trim().is_empty() {
-        mac_hostname_map.get(&mac).map(String::as_str)
+        if !dhcp_hint.is_empty() && id.name_source != "mdns" && id.name_source != "ssdp" {
+            Some(dhcp_hint.to_string())
+        } else if !id.best_name.is_empty() {
+            Some(id.best_name.clone())
+        } else {
+            None
+        }
     } else {
         None
     };
-    if new_ip.is_none() && new_host.is_none() {
-        return cobj.to_string();
-    }
+
     let mut out = cobj.to_string();
     if let Some(ip) = new_ip {
         patch_empty_json_str_field(&mut out, "ip", ip);
     }
-    if let Some(host) = new_host {
+    if let Some(ref host) = new_host {
         patch_empty_json_str_field(&mut out, "hostname", host);
+    }
+    if !id.vendor.is_empty() {
+        patch_empty_json_str_field(&mut out, "vendor", &id.vendor);
+    }
+    if !id.model.is_empty() {
+        patch_empty_json_str_field(&mut out, "device_model", &id.model);
+    }
+    if !id.category.is_empty() {
+        patch_empty_json_str_field(&mut out, "device_category", &id.category);
+    }
+    if !id.name_source.is_empty() {
+        patch_empty_json_str_field(&mut out, "name_source", &id.name_source);
     }
     out
 }
@@ -848,6 +884,8 @@ pub(super) struct FttrOnuInfo {
 struct NodeEnrichCtx {
     mac_ip_map: BTreeMap<String, String>,
     mac_hostname_map: BTreeMap<String, String>,
+    discovered_map: std::collections::HashMap<String, crate::device_id::DiscoveredDevice>,
+    dhcp_fp_map: std::collections::HashMap<String, crate::device_id::DhcpFingerprintRecord>,
     fttr_onus: Vec<FttrOnuInfo>,
     local_lan_ip: Option<String>,
     local_ports: Vec<LocalEthPort>,
@@ -1591,7 +1629,15 @@ fn normalize_and_partition_nodes_with_ctx(
             let fresh_items: Vec<String> = split_json_array_objects(cb)
                 .into_iter()
                 .filter(|cobj| !is_stale_remote_client(cobj))
-                .map(|cobj| enrich_client_json_obj(cobj, &ctx.mac_ip_map, &ctx.mac_hostname_map))
+                .map(|cobj| {
+                    enrich_client_json_obj(
+                        cobj,
+                        &ctx.mac_ip_map,
+                        &ctx.mac_hostname_map,
+                        &ctx.discovered_map,
+                        &ctx.dhcp_fp_map,
+                    )
+                })
                 .collect();
             let count = fresh_items.len() as u64;
             let filtered = format!("[{}]", fresh_items.join(","));
@@ -2089,6 +2135,8 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     let enrich_ctx = if let Some(raw_nodes) = live_znodes.as_deref() {
         let mac_ip_map = load_mac_ip_map(sysroot);
         let mac_hostname_map = load_dhcp_hostname_map(sysroot);
+        let discovered_map = crate::device_id::snapshot_discovered_devices(sysroot);
+        let dhcp_fp_map = crate::device_id::load_dhcp_fingerprints(sysroot);
         let fttr_onus = if has_any_fttr_node(raw_nodes) {
             load_fttr_onu_info(sysroot)
         } else {
@@ -2097,6 +2145,8 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         NodeEnrichCtx {
             mac_ip_map,
             mac_hostname_map,
+            discovered_map,
+            dhcp_fp_map,
             fttr_onus,
             local_lan_ip: local_lan_ip.clone(),
             local_ports: local_ports.clone(),

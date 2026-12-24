@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FerroOS 5.0.1 lightweight DHCP Option 12/55/60 fingerprint recorder (RAM tmpfs only).
+# Triggered automatically by OpenWrt /usr/lib/dnsmasq/dhcp-script.sh on lease add/update.
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "update" ] || exit 0
+[ -n "$MACADDR" ] || exit 0
+
+FP_FILE="/tmp/ferro-dhcp-fp.tsv"
+TMP_FILE="/tmp/ferro-dhcp-fp.tsv.tmp.$$"
+
+mac="$(printf '%s' "$MACADDR" | tr 'A-F-' 'a-f:' | tr -cd '0-9a-f:')"
+[ ${#mac} -eq 17 ] || exit 0
+
+clean() {
+	printf '%s' "$1" | tr '\t\r\n' '   ' | cut -c1-96
+}
+
+vc="$(clean "${DNSMASQ_VENDOR_CLASS:-}")"
+opts="$(clean "${DNSMASQ_REQUESTED_OPTIONS:-}")"
+shost="$(clean "${DNSMASQ_SUPPLIED_HOSTNAME:-${HOSTNAME:-}}")"
+[ "$shost" = "*" ] && shost=""
+[ "$shost" = "-" ] && shost=""
+
+# Skip completely empty records with zero identifying metadata
+[ -n "$vc" ] || [ -n "$opts" ] || [ -n "$shost" ] || exit 0
+
+ts="$(date +%s 2>/dev/null || echo 0)"
+{
+	[ -f "$FP_FILE" ] && awk -F '\t' -v m="$mac" 'NF >= 4 && $1 != m { print }' "$FP_FILE" | tail -n 511
+	printf '%s\t%s\t%s\t%s\t%s\n' "$mac" "$vc" "$opts" "$shost" "$ts"
+} > "$TMP_FILE" 2>/dev/null && mv -f "$TMP_FILE" "$FP_FILE" 2>/dev/null || rm -f "$TMP_FILE"
+exit 0

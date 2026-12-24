@@ -2,7 +2,7 @@
 // FerroOS 4.2 Overview — Zero-Rebuild In-Place Patching & Honest Telemetry
 
 import {
-  h, clearEl, ponInfo, fmtBytes, fmtBitRate, fmtSpeedPair, fmtDuration,
+  h, clearEl, createAutoRefresh, ponInfo, fmtBytes, fmtBitRate, fmtSpeedPair, fmtDuration,
   fmtHwOffloadRatio, renderAlert, renderBadge, renderCard, renderDataTable,
   renderSignalBars, renderTabs,
 } from '../../lib/ui-kit.js';
@@ -391,9 +391,11 @@ function openClientModal(ctx, c) {
     ? (isFttrSubNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点')
     : c.wifi_standard || (m ? 'Wi-Fi 7 MLO' : w ? (c.band ? `${c.via_mesh ? 'Mesh' : 'Wi-Fi'} ${c.band}` : c.via_mesh ? 'Mesh Wi-Fi' : '无线 Wi-Fi') : (c.via_mesh || String(c.connection || '').toLowerCase() === 'mesh_eth' ? 'Mesh 有线' : '有线网口'));
   ctx.store.openModal(`设备 · ${n}`, el('div', 'stack',
-    modalHero(renderDeviceIconSvg(n, w ? 'wifi' : 'wired', m), n, `${c.ip || '--'} · ${c.mac || '--'}`, renderBadge(c.blocked ? 'danger' : 'ok', c.blocked ? '已断网' : '在线')),
+    modalHero(renderDeviceIconSvg(n || c.vendor, w ? 'wifi' : 'wired', m, c.device_category || ''), n, `${c.ip || '--'} · ${c.mac || '--'}`, renderBadge(c.blocked ? 'danger' : 'ok', c.blocked ? '已断网' : '在线')),
     kvDl([
       ['接入', accessText],
+      ...(c.vendor || c.device_model ? [['厂商 / 型号', [c.vendor, c.device_model].filter(Boolean).join(' · ')]] : []),
+      ...(c.os_hint ? [['系统指纹', c.os_hint]] : []),
       ['信号', c.signal_dbm != null ? `${c.signal_dbm} dBm${c.snr != null ? ` (SNR ${c.snr})` : ''}` : w ? '已关联' : '有线直连', 1],
       ['速率', link, 1], ['连接 / 硬解', `${c.active_conns ?? 0} · 硬解 ${c.hw_offload_conns ?? 0}`, 1],
       ['限速', lim ? `↓${fmtBitRate(c.download_bit_s)} / ↑${fmtBitRate(c.upload_bit_s)}` : '未限速', 1],
@@ -735,7 +737,7 @@ function createClientsCtrl(ctx) {
       return;
     }
     const list = [...on].sort((a, b) => (+(b.active_conns || 0) - +(a.active_conns || 0)) || (+(b.rx_bit_s || 0) - +(a.rx_bit_s || 0))).slice(0, 8);
-    const nk = `${on.length}|` + list.map((c) => [c.mac, c.ip, c.hostname, c.access_type || c.kind, c.is_mesh_node, c.interface, c.port_label, c.signal_dbm, c.rx_rate_mbps, c.tx_rate_mbps, c.active_conns, c.hw_offload_conns, c.download_bit_s, c.blocked].join()).join(';');
+    const nk = `${on.length}|` + list.map((c) => [c.mac, c.ip, c.hostname, c.vendor, c.device_model, c.device_category, c.access_type || c.kind, c.is_mesh_node, c.interface, c.port_label, c.signal_dbm, c.rx_rate_mbps, c.tx_rate_mbps, c.active_conns, c.hw_offload_conns, c.download_bit_s, c.blocked].join()).join(';');
     if (nk === key) return;
     key = nk; clearEl(host);
     if (!list.length) { host.appendChild(el('div', 'empty-box', '暂无在线终端')); return; }
@@ -745,10 +747,12 @@ function createClientsCtrl(ctx) {
         key: 'hostname', label: '设备',
         render: (c) => {
           const n = c.hostname && c.hostname !== '*' ? c.hostname : c.mac || '终端';
-          return h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:10px' }, renderDeviceIconSvg(n, isWifiClient(c) ? 'wifi' : 'wired', isMloClient(c)),
+          const tag = c.device_model || c.vendor || c.os_hint || '';
+          const subTag = tag && !n.toLowerCase().includes(tag.toLowerCase()) ? tag : '';
+          return h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:10px' }, renderDeviceIconSvg(n || c.vendor, isWifiClient(c) ? 'wifi' : 'wired', isMloClient(c), c.device_category || ''),
             h('div', { style: 'min-width:0' },
               h('div', { class: 'row', style: 'gap:6px;font-weight:620' }, el('span', null, n), c.download_bit_s > 0 || c.upload_bit_s > 0 ? renderBadge('warn', '限速') : null, c.blocked ? renderBadge('danger', '断网') : null),
-              h('div', { class: 'mono', style: 'font-size:11.5px;color:var(--muted)' }, c.mac || '--')));
+              h('div', { class: 'mono', style: 'font-size:11.5px;color:var(--muted)' }, [c.mac || '--', subTag].filter(Boolean).join(' · '))));
         },
       },
       { key: 'ip', label: 'IP', mono: true },
@@ -787,9 +791,9 @@ function createClientsCtrl(ctx) {
 
 /* ── Sub-View: Active Connections ── */
 
-async function renderConnectionsSub(ctx) {
+async function renderConnectionsSub(ctx, root) {
   let rows = [], ok = true, err = '', mode = 'all';
-  const bdg = renderBadge('info', '加载中…'), refB = btn('btn btn-sm', '刷新', () => load());
+  const bdg = renderBadge('info', '加载中…'), refB = btn('btn btn-sm', '刷新', () => load(false));
   const errH = el('div'), host = el('div'), sub = el('span', 'hint mono'), tabsH = el('div');
   const qIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '筛选 IP、端口或协议…', onInput: () => paint() });
   const tabs = [{ id: 'all', label: '全部' }, { id: 'hw', label: 'NPU 硬解' }, { id: 'sw', label: '软件快转' }, { id: 'cpu', label: 'CPU' }];
@@ -799,7 +803,7 @@ async function renderConnectionsSub(ctx) {
     clearEl(errH); clearEl(host);
     if (err) {
       setBadge(bdg, 'danger', '失败');
-      return errH.appendChild(el('div', 'stack', renderAlert('danger', '无法读取活跃连接', err), el('div', 'row', btn('btn btn-sm btn-primary', '重试', load))));
+      return errH.appendChild(el('div', 'stack', renderAlert('danger', '无法读取活跃连接', err), el('div', 'row', btn('btn btn-sm btn-primary', '重试', () => load(false)))));
     }
     const hw = rows.filter((r) => r.hw_offload).length, sw = rows.filter((r) => !r.hw_offload && r.sw_offload).length;
     setBadge(bdg, ok ? 'info' : 'warn', ok ? `共 ${rows.length} 条` : `前 ${rows.length} 条（截断）`);
@@ -817,17 +821,19 @@ async function renderConnectionsSub(ctx) {
     ], list, rows.length ? '无匹配连接' : '暂无活跃连接'));
   }
 
-  async function load() {
-    refB.disabled = true; txt(refB, '刷新中…'); err = '';
+  async function load(silent = false) {
+    if (!silent) { refB.disabled = true; txt(refB, '刷新中…'); }
+    err = '';
     try {
       const d = await ctx.api.get('/api/overview/connections?limit=200');
       rows = (Array.isArray(d?.connections) ? d.connections : []).sort((a, b) => +(b.bytes || 0) - +(a.bytes || 0));
       ok = d?.complete !== false;
-    } catch (e) { err = String(e?.message || e || '请求失败'); rows = []; }
-    finally { refB.disabled = false; txt(refB, '刷新'); paint(); }
+    } catch (e) { if (!silent) { err = String(e?.message || e || '请求失败'); rows = []; } }
+    finally { if (!silent) { refB.disabled = false; txt(refB, '刷新'); } paint(); }
   }
-  paintTabs(); await load();
-  return renderCard(cardHead('活跃连接', bdg, refB), el('div', 'stack', el('div', 'spread', el('div', 'row', tabsH, sub), qIn), errH, host));
+  const liveRef = createAutoRefresh({ root, ctx, intervalMs: 5000, onTick: () => load(true) });
+  paintTabs(); await load(false);
+  return renderCard(cardHead('活跃连接', bdg, el('div', 'row', liveRef.el, refB)), el('div', 'stack', el('div', 'spread', el('div', 'row', tabsH, sub), qIn), errH, host));
 }
 
 /* ── Sub-View: System Resources (Lean Declarative + Honest Telemetry) ── */
@@ -918,7 +924,7 @@ export async function renderView(ctx, subRoute) {
 
   const tab = subRoute === 'connections' ? 'connections' : subRoute === 'resources' ? 'resources' : 'overview';
   const wrap = el('div', 'stack');
-  if (tab === 'connections') { wrap.appendChild(await renderConnectionsSub(ctx)); return wrap; }
+  if (tab === 'connections') { wrap.appendChild(await renderConnectionsSub(ctx, wrap)); return wrap; }
 
   let ov = ctx.store.getState().overview || null, err = '';
   if (!(ov && (ov.home || ov.npu)) || typeof window === 'undefined') {

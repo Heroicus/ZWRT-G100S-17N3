@@ -1,9 +1,9 @@
 {
   "name": "ferro-web",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "private": true,
   "type": "module",
-  "description": "FerroOS 5.0 Precision Engineering Workbench (zero-dependency ES2022 frontend)",
+  "description": "FerroOS 5.0.1 Precision Engineering Workbench (zero-dependency ES2022 frontend)",
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test ../../../tests/ferroos/test_ferro_web.mjs"

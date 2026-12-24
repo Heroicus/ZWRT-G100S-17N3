@@ -2,7 +2,7 @@
 // FerroOS 4.2 Mesh Networking View — Interactive Multi-Level SVG Topology, Room Grouping & Engine Isolation
 
 import {
-  h, clearEl, renderAlert as alrt, renderBadge as bdg,
+  h, clearEl, createAutoRefresh, renderAlert as alrt, renderBadge as bdg,
   renderCard as crd, renderDataTable as tbl, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
@@ -568,11 +568,22 @@ function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp
 export async function renderMeshTab(ctx) {
   const wrap = cls('stack'), host = cls('stack');
   wrap.appendChild(host);
-  let pairTick = null, pollTick = null, topoView = 'graph';
+  let pairTick = null, pollTick = null, topoView = 'graph', formDirty = false;
   const expCli = new Set();
   const clearTimers = () => { if (pairTick) clearInterval(pairTick); if (pollTick) clearTimeout(pollTick); pairTick = pollTick = null; };
+  wrap._cleanup = clearTimers;
+  const liveRef = createAutoRefresh({
+    root: wrap,
+    ctx,
+    intervalMs: 8000,
+    shouldPause: () => Boolean(pollTick) || formDirty,
+    onTick: () => load(),
+  });
+  host.addEventListener('input', () => { formDirty = true; });
+  host.addEventListener('change', () => { formDirty = true; });
 
   async function load() {
+    formDirty = false;
     clearTimers();
     clearEl(host);
     const [mRes, cRes] = await Promise.allSettled([ctx.api.get(API), ctx.api.get('/api/clients/list')]);
@@ -633,7 +644,7 @@ export async function renderMeshTab(ctx) {
     host.appendChild(crd(topoHead, cls('stack', topoSlot,
       h('div', { class: 'spread', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
         h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
-        row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
+        row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, liveRef.el, btn('刷新拓扑', 'btn-sm', false, load))
       )
     )));
 

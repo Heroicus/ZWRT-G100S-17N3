@@ -2,7 +2,7 @@
 // FerroOS 4.2 Persistent Traffic Analytics & Client Leaderboard
 
 import {
-  h, clearEl, fmtBytes, fmtBitRate, fmtTimestamp,
+  h, clearEl, createAutoRefresh, fmtBytes, fmtBitRate, fmtTimestamp,
   renderAlert, renderBadge, renderButton, renderCard, renderDataTable,
   renderField, renderModalActions, renderSelect, renderStatTile, renderTabs,
 } from '../../lib/ui-kit.js';
@@ -93,6 +93,7 @@ function renderChart(series) {
 export async function renderHistoryTab(ctx, _reload, readOnly = false) {
   const host = h('div', { class: 'stack' });
   let range = '24h', reqSeq = 0;
+  const liveRef = createAutoRefresh({ root: host, ctx, intervalMs: 10000, onTick: () => load() });
 
   async function postHistory(body, okMsg, btn) {
     if (btn) btn.disabled = true;
@@ -179,7 +180,7 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
         renderStatTile('峰值瞬时速率', `↓${fmtBitRate(sum.peak_rx_bps ?? 0)} / ↑${fmtBitRate(sum.peak_tx_bps ?? 0)}`, `活跃终端 ${sum.client_count ?? clients.length} 台 · ${Math.max(1, Math.round(flushSec / 60))} 分钟落盘`, 'neutral')
       ),
       renderCard(
-        headRow('流量趋势', renderBadge('muted', rObj.label), renderButton('刷新', 'btn-sm', load)),
+        headRow('流量趋势', renderBadge('muted', rObj.label), h('div', { class: 'row', style: { gap: '8px' } }, liveRef.el, renderButton('刷新', 'btn-sm', load))),
         h('div', { class: 'stack', style: { gap: '10px' } },
           h('div', { class: 'spread', style: { fontSize: '12.5px', color: 'var(--ink-2)' } },
             h('div', { class: 'res-legend' },

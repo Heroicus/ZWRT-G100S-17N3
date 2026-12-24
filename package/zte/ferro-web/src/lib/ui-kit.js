@@ -329,3 +329,156 @@ export function renderRadarGrid(targets) {
       h('div', { class: 'rn-host mono' }, t?.host || '--'));
   }));
 }
+
+export function createAutoRefresh({
+  root,
+  ctx,
+  intervalMs = 5000,
+  enabled = true,
+  onTick,
+  shouldPause,
+  label,
+} = {}) {
+  let active = Boolean(enabled);
+  let stopped = false;
+  let running = false;
+  let timer = null;
+  let seenConnected = Boolean(root && root.isConnected);
+
+  const sec = Math.max(1, Math.round(intervalMs / 1000));
+  const liveText = label || `实时 ${sec}s`;
+  const dot = h('span', { class: `status-dot${active ? ' is-ok' : ''}` });
+  const textEl = h('span', null, active ? liveText : '已暂停');
+  const el = h(
+    'button',
+    {
+      type: 'button',
+      class: `live-refresh-pill${active ? ' is-live' : ''}`,
+      title: '点击暂停或恢复页面实时自动刷新',
+      'aria-pressed': active ? 'true' : 'false',
+      onClick: () => setEnabled(!active),
+    },
+    dot,
+    textEl
+  );
+
+  function syncUi() {
+    el.className = `live-refresh-pill${active ? ' is-live' : ''}`;
+    el.setAttribute('aria-pressed', active ? 'true' : 'false');
+    dot.className = `status-dot${active ? ' is-ok' : ''}`;
+    textEl.textContent = active ? liveText : '已暂停';
+  }
+
+  function isBrowserEnv() {
+    return typeof window !== 'undefined' && typeof document !== 'undefined' && typeof setTimeout === 'function';
+  }
+
+  function isRootGone() {
+    if (!root) return false;
+    if (root.isConnected) {
+      seenConnected = true;
+      return false;
+    }
+    return seenConnected;
+  }
+
+  function isPausedNow() {
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    const st = ctx?.store?.getState?.();
+    if (ctx?.api?.isReplayMode?.() || st?.viewMode === 'replay') return true;
+    if (st?.auth?.checked && st?.auth?.authenticated === false) return true;
+    if (st?.modal?.open || st?.drawer?.open) return true;
+    if (typeof document !== 'undefined' && root && document.activeElement && root.contains?.(document.activeElement)) {
+      const tag = String(document.activeElement.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    }
+    if (typeof shouldPause === 'function' && shouldPause()) return true;
+    return false;
+  }
+
+  function schedule(delay = intervalMs) {
+    if (stopped || !active || !isBrowserEnv()) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    timer = setTimeout(tick, delay);
+  }
+
+  async function tick() {
+    timer = null;
+    if (stopped || !active) return;
+    if (isRootGone()) {
+      stop();
+      return;
+    }
+    if (running || isPausedNow()) {
+      schedule();
+      return;
+    }
+    running = true;
+    try {
+      await onTick?.();
+    } catch {
+      // Background auto-refresh fails silently; manual refresh surfaces errors.
+    } finally {
+      running = false;
+      if (!stopped && active) {
+        if (isRootGone()) stop();
+        else schedule();
+      }
+    }
+  }
+
+  const onVis = () => {
+    if (stopped) return;
+    if (isRootGone()) {
+      stop();
+      return;
+    }
+    if (!document.hidden && active && !running) {
+      schedule(600);
+    }
+  };
+
+  function setEnabled(next) {
+    active = Boolean(next);
+    syncUi();
+    if (!active) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    } else if (!stopped) {
+      schedule(800);
+    }
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (isBrowserEnv() && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVis);
+    }
+  }
+
+  if (isBrowserEnv()) {
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    if (root && typeof root === 'object') {
+      const prev = root._cleanup;
+      root._cleanup = () => {
+        stop();
+        if (typeof prev === 'function') prev();
+      };
+    }
+    if (active) schedule();
+  }
+
+  return { el, stop, setEnabled, isEnabled: () => active, triggerNow: () => tick() };
+}

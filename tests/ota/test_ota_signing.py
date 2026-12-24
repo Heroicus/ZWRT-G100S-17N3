@@ -155,14 +155,14 @@ class SignedRelease(unittest.TestCase):
 
     def test_signed_channel_rejects_missing_or_swapped_n6(self):
         self.stage()
-        n6 = self.release / "FerroOS-G100-17N6-5.0.bin"
+        n6 = self.release / "FerroOS-G100-17N6-5.0.1.bin"
         missing = self.tmp / n6.name
         n6.rename(missing)
         args = [GEN, "--signed", "--release-dir", self.release, "--tag", "v3.3.1",
                 "--public", self.pub, "--output", self.tmp / "latest.json",
                 "--expires-at", int(time.time()) + 3600, *self.build]
         self.assertIn("three production boards", self.cli(*args, success=False).stderr)
-        s = self.release / "FerroOS-G100-17N3-5.0.bin"
+        s = self.release / "FerroOS-G100-17N3-5.0.1.bin"
         s.rename(n6)
         missing.rename(s)
         self.assertIn("Wrong signed artifact", self.cli(*args, success=False).stderr)

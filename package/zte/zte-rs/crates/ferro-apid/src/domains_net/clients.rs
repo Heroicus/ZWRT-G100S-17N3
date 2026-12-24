@@ -80,6 +80,12 @@ pub(super) struct ClientEntry {
     tx_rate_mbps: Option<f64>,
     pub(super) wifi_standard: String,
     mld_sta: bool,
+    vendor: String,
+    device_model: String,
+    os_hint: String,
+    device_category: String,
+    name_source: String,
+    randomized_mac: bool,
 }
 
 pub const CLIENT_META_REL_PATH: &str = "/etc/ferro/client-meta.json";
@@ -428,6 +434,12 @@ fn new_client_entry(mac: String, ip: String, hostname: String, interface: String
         tx_rate_mbps: None,
         wifi_standard: String::new(),
         mld_sta: false,
+        vendor: String::new(),
+        device_model: String::new(),
+        os_hint: String::new(),
+        device_category: String::new(),
+        name_source: String::new(),
+        randomized_mac: false,
     }
 }
 
@@ -953,6 +965,22 @@ pub(super) fn collect_clients(
         }
     }
 
+    // 1b. Fetch live IPv4/IPv6 neighbors upfront so `/proc/net/arp` flags=0x2 (which Linux sets
+    //     for STALE entries too) does not falsely resurrect offline devices.
+    let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
+    let mut active_nb_ips: BTreeSet<String> = BTreeSet::new();
+    let mut stale_nb_ips: BTreeSet<String> = BTreeSet::new();
+    for nb in &neighbors {
+        if nb.family == "ipv4" && !nb.ip.is_empty() {
+            if matches!(nb.state.as_str(), "REACHABLE" | "DELAY" | "PROBE") {
+                active_nb_ips.insert(nb.ip.clone());
+            } else if matches!(nb.state.as_str(), "STALE" | "FAILED" | "INCOMPLETE") {
+                stale_nb_ips.insert(nb.ip.clone());
+            }
+        }
+    }
+    stale_nb_ips.retain(|ip| !active_nb_ips.contains(ip));
+
     // 2. Parse /proc/net/arp: "<ip> <hwtype> <flags> <mac> <mask> <device>"
     let arp_path = resolve_in_sysroot(sysroot, "/proc/net/arp");
     if let Ok(raw) = fs::read_to_string(&arp_path) {
@@ -974,8 +1002,9 @@ pub(super) fn collect_clients(
                 continue;
             }
             let flags = u32::from_str_radix(toks[2].trim_start_matches("0x"), 16).unwrap_or(0);
-            let reachable = (flags & 0x2) != 0;
-            if !reachable && !by_mac.contains_key(&mac) {
+            let arp_complete = (flags & 0x2) != 0;
+            let reachable = arp_complete && !stale_nb_ips.contains(toks[0]);
+            if !arp_complete && !by_mac.contains_key(&mac) {
                 continue;
             }
             let access = if iface.starts_with("phy")
@@ -1264,7 +1293,6 @@ pub(super) fn collect_clients(
     }
 
     // 6b. Merge live IPv4/IPv6 neighbors (fills IP for Wi-Fi/static clients and discovers IPv6-only LAN clients)
-    let neighbors = crate::live_hw::fetch_ip_neighbors(sysroot);
     if merge_neighbors_into_clients(&mut by_mac, neighbors) {
         any_source = true;
     }
@@ -1290,6 +1318,37 @@ pub(super) fn collect_clients(
                 }
             } else if e.port_label.is_empty() {
                 e.port_label = "Mesh 节点".to_string();
+            }
+        }
+    }
+
+    // 6d. Verify br-lan non-Wi-Fi/non-Mesh clients against actual link-up wired bridge ports
+    //     (`/sys/class/net/br-lan/brforward`) so disconnected Wi-Fi phones with lingering ARP
+    //     caches (including long NPU reachable timers) never appear as online wired devices.
+    if let Some(wired_ports) = crate::live_hw::fetch_bridge_wired_fdb(sysroot) {
+        for (mac, e) in by_mac.iter_mut() {
+            if local_wifi_macs.contains(mac) || e.via_mesh || e.is_mesh_node {
+                continue;
+            }
+            let iface_lo = e.interface.to_ascii_lowercase();
+            let iface_is_local_wifi = iface_lo.starts_with("phy")
+                || iface_lo.starts_with("wl")
+                || iface_lo.starts_with("ra")
+                || iface_lo.starts_with("zte-mld");
+            let check_br_lan =
+                iface_lo.is_empty() || iface_lo == "br-lan" || iface_is_local_wifi;
+            if !check_br_lan {
+                continue;
+            }
+            if let Some(port_if) = wired_ports.get(mac) {
+                e.interface = port_if.clone();
+                e.access_type = "wired".to_string();
+                e.online = true;
+                if e.port_label.is_empty() {
+                    e.port_label = crate::live_hw::format_wired_port_label(port_if);
+                }
+            } else {
+                e.online = false;
             }
         }
     }
@@ -1352,10 +1411,43 @@ pub(super) fn collect_clients(
         }
     }
 
-    // Merge server-backed groups & friendly UTF-8 nicknames from `<sysroot>/etc/ferro/client-meta.json`
+    // Merge 5-tier LAN device identity (mDNS/SSDP/NetBIOS + DHCP Option 55/60 + OUI + keywords)
+    // and server-backed groups & friendly UTF-8 nicknames from `<sysroot>/etc/ferro/client-meta.json`
     // WITHOUT polluting dnsmasq `dhcp-host` hostnames!
+    let discovered_map = crate::device_id::snapshot_discovered_devices(sysroot);
+    let dhcp_fp_map = crate::device_id::load_dhcp_fingerprints(sysroot);
     let client_meta = load_client_meta(sysroot);
     for (mac, e) in by_mac.iter_mut() {
+        let id = crate::device_id::resolve_identity(
+            mac,
+            &e.dhcp_hostname,
+            discovered_map.get(mac),
+            dhcp_fp_map.get(mac),
+        );
+        e.vendor = id.vendor;
+        e.device_model = if !e.mesh_node_model.is_empty() {
+            e.mesh_node_model.clone()
+        } else {
+            id.model
+        };
+        e.os_hint = id.os_hint;
+        e.device_category = if e.is_mesh_node {
+            "router".to_string()
+        } else {
+            id.category
+        };
+        e.randomized_mac = id.randomized_mac;
+        if !id.best_name.is_empty()
+            && (e.hostname.is_empty()
+                || id.name_source == "mdns"
+                || id.name_source == "ssdp")
+        {
+            e.hostname = id.best_name;
+            e.name_source = id.name_source;
+        } else if !e.hostname.is_empty() && e.name_source.is_empty() {
+            e.name_source = "dhcp".to_string();
+        }
+
         // Normalize access_type strictly to "wifi" or "wired" and derive canonical band/connection
         let iface_lo = e.interface.to_ascii_lowercase();
         let iface_is_mesh_wifi = iface_lo.starts_with("mesh-") && iface_lo != "mesh-eth";
@@ -1409,6 +1501,7 @@ pub(super) fn collect_clients(
         if let Some(nick) = client_meta.notes.get(mac).filter(|n| !n.trim().is_empty()) {
             e.note = nick.clone();
             e.hostname = nick.clone();
+            e.name_source = "custom".to_string();
         }
     }
 
@@ -1418,6 +1511,7 @@ pub(super) fn collect_clients(
             if let Some(e) = by_mac.get_mut(mac) {
                 e.note = name.clone();
                 e.hostname = name.clone();
+                e.name_source = "custom".to_string();
             }
         }
     }
@@ -1499,6 +1593,12 @@ fn write_client_entry(w: &mut JsonWriter, c: &ClientEntry) {
     }
     w.kv_str("wifi_standard", &c.wifi_standard);
     w.kv_bool("mld_sta", c.mld_sta);
+    w.kv_str("vendor", &c.vendor);
+    w.kv_str("device_model", &c.device_model);
+    w.kv_str("os_hint", &c.os_hint);
+    w.kv_str("device_category", &c.device_category);
+    w.kv_str("name_source", &c.name_source);
+    w.kv_bool("randomized_mac", c.randomized_mac);
     w.end_obj();
 }
 
@@ -3665,6 +3765,67 @@ mod tests {
         assert_eq!(by_mac[&mac].tx_bytes, 60_000);
         assert_eq!(by_mac[&mac].rx_bit_s, 8_000_000);
         assert_eq!(by_mac[&mac].tx_bit_s, 400_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clients_list_demotes_ghost_arp_phone_when_brforward_has_no_wired_port() {
+        let dir = temp_dir("clients_brfwd_gate");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        for (port, pno, carrier) in [("lan1", "0x1", "0"), ("lan2", "0x2", "1"), ("zte-mld0", "0x3", "1")] {
+            fs::create_dir_all(sys.join(format!("sys/class/net/br-lan/brif/{port}"))).unwrap();
+            fs::write(sys.join(format!("sys/class/net/br-lan/brif/{port}/port_no")), format!("{pno}\n")).unwrap();
+            fs::create_dir_all(sys.join(format!("sys/class/net/{port}"))).unwrap();
+            fs::write(sys.join(format!("sys/class/net/{port}/carrier")), format!("{carrier}\n")).unwrap();
+        }
+        let make_fdb = |mac: [u8; 6], pno: u16, is_local: u8| -> [u8; 16] {
+            let mut rec = [0u8; 16];
+            rec[0..6].copy_from_slice(&mac);
+            rec[6] = (pno & 0xff) as u8;
+            rec[7] = is_local;
+            rec[12] = ((pno >> 8) & 0xff) as u8;
+            rec
+        };
+        let mut brfwd = Vec::new();
+        brfwd.extend_from_slice(&make_fdb([0x00, 0xe0, 0x4c, 0x00, 0x00, 0x11], 2, 0));
+        brfwd.extend_from_slice(&make_fdb([0x00, 0xe0, 0x4c, 0x00, 0x00, 0x12], 1, 0));
+        fs::write(sys.join("sys/class/net/br-lan/brforward"), &brfwd).unwrap();
+
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1798116234 a2:a7:08:a3:e0:29 192.168.10.149 iPhone *\n\
+             1798116234 00:e0:4c:00:00:11 192.168.10.20 WiredNAS *\n\
+             1798116234 00:e0:4c:00:00:12 192.168.10.21 UnpluggedPC *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("proc/net/arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.10.149   0x1         0x2         a2:a7:08:a3:e0:29     *        br-lan\n\
+             192.168.10.20    0x1         0x2         00:e0:4c:00:00:11     *        br-lan\n\
+             192.168.10.21    0x1         0x2         00:e0:4c:00:00:12     *        br-lan\n",
+        )
+        .unwrap();
+
+        let hw = Mutex::new(HwRateSlotManager::new());
+        let (list, _) = collect_clients(Some(&sys), &tx, &hw);
+        let iphone = list.iter().find(|c| c.mac == "a2:a7:08:a3:e0:29").unwrap();
+        assert!(!iphone.online, "departed iPhone with stale br-lan ARP must be offline");
+
+        let unplugged = list.iter().find(|c| c.mac == "00:e0:4c:00:00:12").unwrap();
+        assert!(!unplugged.online, "device on carrier=0 lan1 must be offline");
+
+        let nas = list.iter().find(|c| c.mac == "00:e0:4c:00:00:11").unwrap();
+        assert!(nas.online, "device on carrier=1 lan2 FDB must stay online");
+        assert_eq!(nas.interface, "lan2");
+        assert_eq!(nas.port_label, "LAN2");
+        assert_eq!(nas.access_type, "wired");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -77,6 +77,131 @@ pub(super) fn netdev_is_wireless(ifname: &str) -> bool {
     false
 }
 
+fn port_is_pure_local_ap_in(sysroot: Option<&Path>, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let lo = name.to_ascii_lowercase();
+    if lo.contains("wds")
+        || lo.contains(".sta")
+        || lo.contains("-sta")
+        || lo.starts_with("apcli")
+        || lo.starts_with("mesh")
+        || lo.starts_with("fttr")
+        || lo.contains("_bh")
+        || lo.contains("-bh")
+    {
+        return false;
+    }
+    let base = crate::snapshot::resolve_in_sysroot(sysroot, &format!("/sys/class/net/{name}"));
+    if base.join("phy80211").exists() || base.join("wireless").exists() {
+        return true;
+    }
+    if wifi_name_is_mld(name)
+        || name.starts_with("wlan")
+        || name.starts_with("wl")
+        || name.starts_with("phy")
+        || name.starts_with("rax")
+        || name.starts_with("ra")
+        || name.starts_with("ath")
+    {
+        return true;
+    }
+    if let Ok(uev) = fs::read_to_string(base.join("uevent")) {
+        if uev.lines().any(|l| l.trim() == "DEVTYPE=wlan") {
+            return true;
+        }
+    }
+    false
+}
+
+fn brport_has_link_up(sysroot: Option<&Path>, name: &str) -> bool {
+    let carrier_p =
+        crate::snapshot::resolve_in_sysroot(sysroot, &format!("/sys/class/net/{name}/carrier"));
+    if let Ok(raw) = fs::read_to_string(&carrier_p) {
+        return raw.trim() == "1";
+    }
+    let oper_p =
+        crate::snapshot::resolve_in_sysroot(sysroot, &format!("/sys/class/net/{name}/operstate"));
+    if let Ok(raw) = fs::read_to_string(&oper_p) {
+        let st = raw.trim();
+        return st.eq_ignore_ascii_case("up") || st.eq_ignore_ascii_case("unknown");
+    }
+    false
+}
+
+/// Format a physical bridge slave interface name into a clean UI port label.
+pub fn format_wired_port_label(ifname: &str) -> String {
+    let t = ifname.trim();
+    if t.is_empty() || t == "br-lan" {
+        return String::new();
+    }
+    let lo = t.to_ascii_lowercase();
+    if lo.starts_with("fttr") {
+        return "FTTR 光口".to_string();
+    }
+    if lo.starts_with("lan") || lo.starts_with("eth") {
+        return t.to_ascii_uppercase();
+    }
+    t.to_string()
+}
+
+/// Inspect `/sys/class/net/br-lan/{brif,brforward}` and return a map of non-local learned
+/// MAC addresses currently present on link-up non-AP bridge ports (e.g. `lan1`..`lan5`, `fttr0`).
+///
+/// Returns `None` when `br-lan` bridge sysfs is absent (e.g. legacy mock sysroot tests),
+/// allowing callers to fall back gracefully without breaking synthetic fixtures.
+pub fn fetch_bridge_wired_fdb(sysroot: Option<&Path>) -> Option<BTreeMap<String, String>> {
+    let brif_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/net/br-lan/brif");
+    let brfwd_path =
+        crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/net/br-lan/brforward");
+    let rd = fs::read_dir(&brif_dir).ok()?;
+    let raw = fs::read(&brfwd_path).ok()?;
+
+    let mut wired_ports: BTreeMap<u16, String> = BTreeMap::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || port_is_pure_local_ap_in(sysroot, &name) {
+            continue;
+        }
+        if !brport_has_link_up(sysroot, &name) {
+            continue;
+        }
+        let pno_path = brif_dir.join(&name).join("port_no");
+        let Ok(pno_raw) = fs::read_to_string(&pno_path) else {
+            continue;
+        };
+        let pno_s = pno_raw.trim();
+        let pno = u32::from_str_radix(pno_s.trim_start_matches("0x"), 16)
+            .or_else(|_| pno_s.parse::<u32>())
+            .unwrap_or(0);
+        if pno > 0 && pno <= 0xffff {
+            wired_ports.insert(pno as u16, name);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    if wired_ports.is_empty() {
+        return Some(out);
+    }
+    for chunk in raw.chunks_exact(16).take(4096) {
+        if chunk[7] != 0 {
+            // is_local (bridge's own interface MAC)
+            continue;
+        }
+        let pno = ((chunk[12] as u16) << 8) | (chunk[6] as u16);
+        if let Some(ifn) = wired_ports.get(&pno) {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&chunk[0..6]);
+            if m == [0; 6] || m == [0xff; 6] || (m[0] & 0x01) != 0 {
+                continue;
+            }
+            out.entry(format_mac_bytes(&m)).or_insert_with(|| ifn.clone());
+        }
+    }
+    Some(out)
+}
+
 fn is_pure_local_ap_brport(name: &str) -> bool {
     if name.is_empty() || !netdev_is_wireless(name) {
         return false;

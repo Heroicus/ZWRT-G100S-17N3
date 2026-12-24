@@ -2086,6 +2086,40 @@ label.switch-row { cursor: pointer; }
 .status-dot.is-danger { background: var(--red-dot); }
 .status-dot.is-info { background: var(--blue); }
 
+/* ── Live Auto-Refresh Pill ────────────────────────────────────────── */
+.live-refresh-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--paper-elev);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+.live-refresh-pill:hover {
+  border-color: var(--blue);
+  color: var(--ink);
+}
+.live-refresh-pill.is-live {
+  border-color: var(--mint-border);
+  background: var(--mint);
+  color: var(--green);
+}
+.live-refresh-pill.is-live .status-dot {
+  animation: livePulse 2s ease-in-out infinite;
+}
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
 /* ── Clients Sub-Node Icon Tile ────────────────────────────────────── */
 .cli-node-ic {
   width: 36px;

@@ -17,6 +17,7 @@ pub mod auth;
 pub mod backend;
 pub mod crypto;
 pub mod ddnsto;
+pub mod device_id;
 pub mod domains_net;
 pub mod domains_ops;
 pub mod gateway_opt;

@@ -4,6 +4,7 @@
 import {
   h,
   clearEl,
+  createAutoRefresh,
   fmtDuration,
   renderAlert as alrt,
   renderBadge as bdg,
@@ -380,6 +381,7 @@ export async function renderFttrTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack' });
   wrap.appendChild(host);
+  const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 8000, onTick: () => loadAndRender() });
 
   async function loadAndRender() {
     clearEl(host);
@@ -579,7 +581,7 @@ export async function renderFttrTab(ctx) {
           h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '配置 / 进程 / 激光'), h('span', { class: 'row', style: { gap: '4px', flexWrap: 'wrap' } }, bdg(configuredEnabled ? 'ok' : 'muted', configuredEnabled ? '配置开' : '配置关'), bdg(runState.tone, runState.running ? '运行中' : '已停'), bdg(laser.tone, `激光${laser.shortLabel}`))),
           h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '在线 / 已登记从光猫'), h('strong', { class: 'mono', style: { fontSize: '14px' } }, `${onlineCnt} / ${totalCnt} 台`)),
           h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '光模块温压与偏流'), h('span', { class: 'mono', style: { fontSize: '12.5px' } }, `${fmtNum(tempC, 1, '°C')} · ${fmtNum(vccV, 2, 'V')} · ${fmtNum(biasMa, 1, 'mA')}`)),
-          h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '4px' } }, mkBtn('刷新状态', 'btn-sm', false, loadAndRender))
+          h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '4px' } }, liveRef.el, mkBtn('刷新状态', 'btn-sm', false, loadAndRender))
         )
       )
     );

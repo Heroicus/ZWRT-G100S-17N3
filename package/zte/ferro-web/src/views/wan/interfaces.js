@@ -2,7 +2,7 @@
 // FerroOS 4.2 Network Interfaces, SFP/Devices & IPv6/Globals Console
 
 import {
-  h, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, createAutoRefresh, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderPasswordToggle, renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import {
@@ -990,7 +990,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
 
     wrap.appendChild(h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
       h('div', { class: 'subtabs', role: 'tablist' }, ...btns),
-      h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, renderBadge('muted', `接口 ${ifaces.length} · 设备 ${devs.length}`), renderButton('刷新', 'btn-sm', () => load()))));
+      h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, renderBadge('muted', `接口 ${ifaces.length} · 设备 ${devs.length}`), liveRef.el, renderButton('刷新', 'btn-sm', () => load()))));
     wrap.appendChild(slot);
     draw();
   }
@@ -1007,6 +1007,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
     }
   };
+  const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 8000, shouldPause: () => tab === 'ipv6', onTick: () => load() });
 
   await load();
   return wrap;

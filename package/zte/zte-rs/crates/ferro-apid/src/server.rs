@@ -407,6 +407,7 @@ pub struct ApidHandle {
     accept_thread: Option<JoinHandle<()>>,
     tcp_accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
+    discovery_thread: Option<JoinHandle<()>>,
 }
 
 impl ApidHandle {
@@ -497,6 +498,9 @@ impl ApidHandle {
             let _ = h.join();
         }
         if let Some(h) = self.sampler_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.discovery_thread.take() {
             let _ = h.join();
         }
         crate::traffic_stats::flush_on_shutdown(self.shared.snapshots.sysroot());
@@ -594,6 +598,18 @@ impl ApidServer {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || run_unattended_blackbox_loop(sampler_shared))?;
 
+        // 1b. Live-only low-priority LAN device discovery thread (mDNS / SSDP / NetBIOS, 120s cycle)
+        let discovery_thread = if shared.cfg.sysroot.is_none() {
+            let disc_shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("ferro-dev-id".to_string())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || run_device_discovery_worker(disc_shared))
+                .ok()
+        } else {
+            None
+        };
+
         // 2. Blocking HTTP/1.1-over-UDS accept loop (0 idle wakeups/sec)
         let accept_shared = Arc::clone(&shared);
         let accept_thread = thread::Builder::new()
@@ -643,7 +659,34 @@ impl ApidServer {
             accept_thread: Some(accept_thread),
             tcp_accept_thread,
             sampler_thread: Some(sampler_thread),
+            discovery_thread,
         })
+    }
+}
+
+fn run_device_discovery_worker(shared: Arc<SharedState>) {
+    let wait_or_stop = |secs: u64| -> bool {
+        let (mtx, cv) = &shared.stop_signal;
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if *g || shared.stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let (g2, _) = cv
+            .wait_timeout(g, Duration::from_secs(secs))
+            .unwrap_or_else(|e| e.into_inner());
+        *g2 || shared.stop.load(Ordering::Relaxed)
+    };
+    if wait_or_stop(crate::device_id::DEVICE_DISCOVERY_INITIAL_DELAY_SECS) {
+        return;
+    }
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        crate::device_id::run_device_discovery_cycle(&shared.stop);
+        if wait_or_stop(crate::device_id::DEVICE_DISCOVERY_INTERVAL_SECS) {
+            break;
+        }
     }
 }
 

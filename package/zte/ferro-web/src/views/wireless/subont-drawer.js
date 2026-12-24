@@ -1475,7 +1475,7 @@ export function openSubOntConsole(ctx, opts = {}) {
       clearEl(listHost);
       const qCur = state.clientSearch.trim().toLowerCase();
       const rows = qCur
-        ? list.filter((c) => [c.nickname, c.hostname, c.ip, c.mac, c.band].some((v) => String(v || '').toLowerCase().includes(qCur)))
+        ? list.filter((c) => [c.nickname, c.hostname, c.vendor, c.device_model, c.os_hint, c.ip, c.mac, c.band].some((v) => String(v || '').toLowerCase().includes(qCur)))
         : list;
 
       if (!rows.length) {
@@ -1590,11 +1590,13 @@ export function openSubOntConsole(ctx, opts = {}) {
             )
           : null;
 
+        const idBadgeText = [c.device_model || c.vendor || '', c.os_hint || ''].find((v) => v && !name.toLowerCase().includes(String(v).toLowerCase())) || '';
         listHost.appendChild(h('div', { class: 'subont-radio-card', style: { gap: '8px' } },
           spr(8,
             row(8,
               h('strong', { style: { fontSize: '13.5px' } }, name),
               bdg(isWired ? 'ok' : 'info', bText),
+              idBadgeText ? bdg('muted', idBadgeText) : null,
               c.blocked ? bdg('danger', '已禁网') : null
             ),
             okRssi ? renderSignalBars(Math.round(Number(rssi))) : bdg('muted', isWired ? '有线接入' : '信号未知')

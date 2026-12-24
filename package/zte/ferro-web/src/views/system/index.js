@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 5.0.1 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
   copyText,
+  createAutoRefresh,
   clearEl as clr,
   renderButton as mkB,
   renderSelect as mkSel,
@@ -1092,23 +1093,25 @@ async function logsTab(ctx, initMode = 'syslog') {
   }
 
   const tabs = mkTabs([['syslog', '系统日志'], ['dmesg', '内核 dmesg'], ['processes', '运行进程']], mode, '日志与进程', (id) => load(id, false));
-  async function load(t, force) {
+  async function load(t, force, silent = false) {
     mode = t; tabs.sync(mode);
     if (force || cache[mode] === null) {
-      clr(bHost); bHost.appendChild(h('div', { class: 'empty-box' }, '拉取数据中…'));
+      if (!silent) { clr(bHost); bHost.appendChild(h('div', { class: 'empty-box' }, '拉取数据中…')); }
       try {
         if (mode === 'syslog') { const r = await ctx.api.get('/api/system/logs', T15); cache.syslog = Array.isArray(r?.lines) ? r.lines : (r?.logs ? String(r.logs).split(/\r?\n/) : []); }
         else if (mode === 'dmesg') { const r = await ctx.api.get('/api/system/dmesg', T15); cache.dmesg = Array.isArray(r?.lines) ? r.lines : (r?.dmesg ? String(r.dmesg).split(/\r?\n/) : []); }
         else { const r = await ctx.api.get('/api/system/processes', T15); cache.processes = Array.isArray(r?.processes) ? r.processes : []; }
         stamp[mode] = clock();
-      } catch (e) { clr(bHost); bHost.appendChild(errRetry('加载失败', errS(e), () => load(mode, true))); return; }
+      } catch (e) { if (!silent) { clr(bHost); bHost.appendChild(errRetry('加载失败', errS(e), () => load(mode, true))); } return; }
     }
     paint();
   }
+  const liveRef = createAutoRefresh({ root, ctx, intervalMs: 5000, onTick: () => load(mode, true, true) });
 
   root.appendChild(h('div', { class: 'spread', style: ST_WRAP },
     tabs.el,
     row(8,
+      liveRef.el,
       mkB('复制', 'btn-sm', () => copyText(ctx, expTxt())),
       mkB('导出', 'btn-sm', () => {
         const t = expTxt();
@@ -1373,6 +1376,7 @@ export async function renderView(ctx, subRoute) {
     : 'ota';
 
   async function paint() {
+    for (const ch of host.children || []) ch?._cleanup?.();
     clr(host);
     try {
       if (act === 'setup') host.appendChild(await renderSetupWizardView(ctx));
@@ -1383,6 +1387,7 @@ export async function renderView(ctx, subRoute) {
       else host.appendChild(await backupTab(ctx, paint, { showLedger: subRoute === 'ledger' || subRoute === 'transactions' }));
     } catch (e) { host.appendChild(A('danger', '加载失败', errS(e))); }
   }
+  host._cleanup = () => { for (const ch of host.children || []) ch?._cleanup?.(); };
 
   await paint();
   return host;

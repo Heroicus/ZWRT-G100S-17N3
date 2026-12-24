@@ -5,6 +5,7 @@ import {
   h,
   clearEl,
   copyText,
+  createAutoRefresh,
   fmtBitRate,
   fmtBytes,
   fmtDuration,
@@ -95,7 +96,20 @@ const cliAct = (ctx, mac, body) => ctx.api.post(`/api/clients/${encodeURICompone
 const postGrp = (ctx, body) => ctx.api.post('/api/clients/groups', body);
 const cliIco = (c) => isMeshNode(c)
   ? h('span', { class: `cli-node-ic${isFttrNode(c) ? ' is-fttr' : ''}`, title: accLbl(c) }, renderTopoNodeSvg('router'))
-  : devIcon(c.display_name || c.hostname, isWifi(c) ? 'wifi' : 'wired', isMlo(c));
+  : devIcon(c.display_name || c.hostname || c.vendor, isWifi(c) ? 'wifi' : 'wired', isMlo(c), c.device_category || '');
+const idMeta = (c) => {
+  if (!c || isMeshNode(c)) return '';
+  const dn = String(c.display_name || '').toLowerCase();
+  const parts = [];
+  const mdl = String(c.device_model || '').trim();
+  const vnd = String(c.vendor || '').trim();
+  const os = String(c.os_hint || '').trim();
+  if (mdl && !dn.includes(mdl.toLowerCase())) parts.push(mdl);
+  else if (vnd && !dn.includes(vnd.toLowerCase())) parts.push(vnd);
+  if (os && !dn.includes(os.toLowerCase()) && !parts.some((p) => p.toLowerCase().includes(os.toLowerCase()))) parts.push(os);
+  if (c.randomized_mac) parts.push('随机 MAC');
+  return parts.join(' · ');
+};
 const cliDot = (c) => dot(c.blocked ? 'danger' : c.online === false ? '' : 'ok');
 const isMg = (c) => Boolean(c.blocked || isLim(c) || c.conn_limit_rule || c.schedule_count > 0);
 const badGrpSc = (x) => Boolean((x.group_id || x.group_name) && x.target_mac === 'all' && !arr(x.target_macs).length);
@@ -532,8 +546,12 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
           }))
         : el('div', 'spread', el('span', 'hint', '暂无分组'), B('创建分组 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('clients/policy'); }));
 
+      const srcLbl = { custom: '自定义备注', mdns: 'mDNS / Bonjour', ssdp: 'UPnP / SSDP', dhcp: 'DHCP 主机名', netbios: 'NetBIOS', dhcp_fp: 'DHCP 指纹', oui: '厂商 OUI' }[c.name_source] || c.name_source || '';
       const kvs = [
         ['DHCP 主机名', c.dhcp_hostname || c.raw_hostname || '--', 1], ['接口', c.interface || '--', 1],
+        ...(c.vendor || c.device_model ? [['厂商 / 型号', [c.vendor, c.device_model].filter(Boolean).join(' · '), 0]] : []),
+        ...(c.os_hint ? [['系统指纹', c.os_hint, 0]] : []),
+        ...(srcLbl ? [['识别来源', `${srcLbl}${c.randomized_mac ? ' · 随机 MAC' : ''}`, 0]] : (c.randomized_mac ? [['MAC 类型', '随机隐私 MAC', 0]] : [])),
         ...(isMeshNode(c) ? [['节点类型', isFttrNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点', 0]] : []),
         ...(c.port_label ? [['端口 / 链路', c.port_label, 1]] : []),
         ...(c.band ? [['频段', c.band, 1]] : []),
@@ -808,8 +826,9 @@ export async function renderView(ctx, subRoute) {
     const sIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '搜索名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
     const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { style: { width: '124px', height: '34px' }, onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     const refBtn = B('刷新', 'btn-sm', async () => { refBtn.disabled = true; try { await reload(); } finally { refBtn.disabled = false; } });
+    const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 5000, onTick: reload });
 
-    [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
+    [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, liveRef.el, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
     const openIns = (c, tab = 'info') => { drawer = openClientDrawer(ctx, s, c.mac, tab, reload, () => { drawer = null; }); };
 
     const paintTbl = () => {
@@ -825,15 +844,18 @@ export async function renderView(ctx, subRoute) {
         if (flt === 'wifi' && !isWifi(c)) return false;
         if (flt === 'wired' && isWifi(c)) return false;
         if (flt === 'managed' && !isMg(c)) return false;
-        return !q || `${c.display_name} ${c.raw_hostname} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${accLbl(c)} ${c.port_label || ''} ${c.interface || ''} ${c.model || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
+        return !q || `${c.display_name} ${c.raw_hostname} ${c.vendor || ''} ${c.device_model || ''} ${c.os_hint || ''} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${accLbl(c)} ${c.port_label || ''} ${c.interface || ''} ${c.model || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
       }).sort(cmp);
 
       clearEl(tHost);
       tHost.appendChild(tbl([
-        col('name', '终端设备', (r) => h('div', { class: 'row', style: { cursor: 'pointer' }, onClick: () => openIns(r, 'info') },
-          cliIco(r),
-          two(el('div', 'row', cliDot(r), el('span', 0, r.display_name), r.static_bound ? bdg('info', '静态') : null, r.member_groups.length ? bdg('muted', r.member_groups[0].name) : null), `${r.ip || '--'} · ${r.mac}`)
-        )),
+        col('name', '终端设备', (r) => {
+          const im = idMeta(r);
+          return h('div', { class: 'row', style: { cursor: 'pointer' }, onClick: () => openIns(r, 'info') },
+            cliIco(r),
+            two(el('div', 'row', cliDot(r), el('span', 0, r.display_name), r.static_bound ? bdg('info', '静态') : null, r.member_groups.length ? bdg('muted', r.member_groups[0].name) : null), [r.ip || '--', r.mac, im].filter(Boolean).join(' · '))
+          );
+        }),
         col('access', '接入与信号', (r) => {
           const phy = fmtPhy(r);
           const sub = nodeMeta(r) || phy || r.port_label || r.interface;

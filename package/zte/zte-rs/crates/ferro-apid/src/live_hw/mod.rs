@@ -35,6 +35,7 @@ pub use sqm::{
 };
 pub use system::fs_avail_bytes;
 pub use wireless::{
-    fetch_live_wifi_bands, fetch_mru_status_json, fetch_wifi7_status_json, fetch_wifi_clients_map,
-    LiveWifiBand, WifiClientInfo,
+    fetch_bridge_wired_fdb, fetch_live_wifi_bands, fetch_mru_status_json,
+    fetch_wifi7_status_json, fetch_wifi_clients_map, format_wired_port_label, LiveWifiBand,
+    WifiClientInfo,
 };

@@ -2,7 +2,7 @@
 // FerroOS 4.2 Smart QoS, Low-Latency Tuning & Unified App Control
 
 import {
-  h, clearEl, fmtBytes, fmtBitRate,
+  h, clearEl, createAutoRefresh, fmtBytes, fmtBitRate,
   renderAlert, renderBadge, renderButton, renderCard, renderDataTable,
   renderField, renderSelect, renderStatTile, renderSwitchRow, renderTabs,
 } from '../../lib/ui-kit.js';
@@ -404,9 +404,9 @@ async function renderQosView(ctx, reload, readOnly = false) {
   };
   paintQFoot(ar);
 
-  const qRefreshBtn = renderButton('刷新队列', 'btn-sm', async () => {
+  async function refreshQueues(silent = false) {
     const seq = ++qSeq;
-    qRefreshBtn.disabled = true;
+    if (!silent) qRefreshBtn.disabled = true;
     try {
       const fresh = await ctx.api.get('/api/traffic/qos');
       if (seq !== qSeq) return;
@@ -417,13 +417,16 @@ async function renderQosView(ctx, reload, readOnly = false) {
       qBadge.textContent = st.qosAvail ? '实时硬件计数' : '暂无采样';
       paintQFoot(fresh?.sqm_live?.autorate || {});
     } catch (err) {
-      if (seq === qSeq) ctx.store.toast(`刷新队列失败：${err?.message || err}`, 'danger');
+      if (!silent && seq === qSeq) ctx.store.toast(`刷新队列失败：${err?.message || err}`, 'danger');
     } finally {
-      if (seq === qSeq) qRefreshBtn.disabled = false;
+      if (!silent && seq === qSeq) qRefreshBtn.disabled = false;
     }
-  });
+  }
+  const qRefreshBtn = renderButton('刷新队列', 'btn-sm', () => refreshQueues(false));
 
-  return h('div', { class: 'stack' },
+  const qosWrap = h('div', { class: 'stack' });
+  const qLiveRef = createAutoRefresh({ root: qosWrap, ctx, intervalMs: 6000, onTick: () => refreshQueues(true) });
+  for (const child of [
     h('div', { class: 'scenario-bar' },
       h('div', null, h('div', { class: 'row', style: { gap: '8px' } }, h('strong', { style: { fontSize: '14px' } }, '流控运行场景'), dirtyBadge), scDesc),
       h('div', { class: 'scenario-pills' }, ...scBtns.values())
@@ -464,8 +467,9 @@ async function renderQosView(ctx, reload, readOnly = false) {
         ))
       )
     ),
-    renderCard(cardHead('NPU 8 队列实时流量', qBadge, qRefreshBtn), qBody, qFoot)
-  );
+    renderCard(cardHead('NPU 8 队列实时流量', qBadge, h('div', { class: 'row', style: { gap: '8px' } }, qLiveRef.el, qRefreshBtn)), qBody, qFoot)
+  ]) qosWrap.appendChild(child);
+  return qosWrap;
 }
 
 // ── View 2: 应用管控 (traffic/apps — 3 Clean Segmented Tabs) ──────────────
@@ -604,6 +608,7 @@ function openAppDrawer(ctx, { app, existing, apps, onDone, onJumpL7, readOnly })
 async function renderLiveAppsPane(ctx, readOnly, onJumpL7) {
   const pane = h('div', { class: 'stack' });
   let selCat = '全部', kw = '', reqSeq = 0;
+  const liveRef = createAutoRefresh({ root: pane, ctx, intervalMs: 6000, onTick: () => load() });
 
   async function load() {
     const seq = ++reqSeq;
@@ -665,7 +670,7 @@ async function renderLiveAppsPane(ctx, readOnly, onJumpL7) {
       renderStatTile('队列 / 限速覆盖', String(overrides.length), `覆盖 ${cats.size} 个分类`, overrides.length ? 'warn' : 'neutral')
     ));
     pane.appendChild(renderCard(
-      cardHead('实时应用分布', renderBadge('muted', `${apps.length} 项`), renderButton('刷新', 'btn-sm', load)),
+      cardHead('实时应用分布', renderBadge('muted', `${apps.length} 项`), h('div', { class: 'row', style: { gap: '8px' } }, liveRef.el, renderButton('刷新', 'btn-sm', load))),
       h('div', { class: 'stack', style: { gap: '12px' } }, shareBar, h('div', { class: 'spread', style: { gap: '10px' } }, catSel, searchIn), wall)
     ));
     pane.appendChild(renderCard(
@@ -712,6 +717,7 @@ async function renderAppsView(ctx, readOnly = false) {
 
   async function paintTab() {
     const my = ++seq;
+    for (const ch of body.children || []) ch?._cleanup?.();
     clearEl(bar);
     bar.appendChild(renderTabs(tabs, cur, (id) => { if (id !== cur) { cur = id; prefill = null; paintTab(); } }));
     clearEl(body);
@@ -728,8 +734,10 @@ async function renderAppsView(ctx, readOnly = false) {
         el = await renderIkuaiCustomTab(ctx, readOnly, { onCreatePolicyFor: (app) => { prefill = app; cur = 'policies'; paintTab(); } });
       }
       if (my === seq) body.appendChild(el);
+      else el?._cleanup?.();
     } catch (err) { if (my === seq) showErr(body, '加载应用管控失败', err, paintTab); }
   }
+  wrap._cleanup = () => { for (const ch of body.children || []) ch?._cleanup?.(); };
   wrap.appendChild(bar);
   wrap.appendChild(body);
   await paintTab();
@@ -760,11 +768,13 @@ export async function renderView(ctx, subRoute) {
         : active === 'history'
           ? await (await import('./history.js')).renderHistoryTab(ctx, paint, readOnly)
           : await renderQosView(ctx, paint, readOnly);
-      if (seq !== paintSeq) return;
+      if (seq !== paintSeq) { node?._cleanup?.(); return; }
+      for (const ch of host.children || []) ch?._cleanup?.();
       clearEl(host);
       host.appendChild(node);
     } catch (err) { if (seq === paintSeq) showErr(host, '加载流控页面失败', err, paint); }
   }
+  host._cleanup = () => { for (const ch of host.children || []) ch?._cleanup?.(); };
   await paint();
   return host;
 }
