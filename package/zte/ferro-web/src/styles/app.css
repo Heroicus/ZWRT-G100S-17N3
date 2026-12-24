@@ -2115,6 +2115,23 @@ label.switch-row { cursor: pointer; }
 .live-refresh-pill.is-live .status-dot {
   animation: livePulse 2s ease-in-out infinite;
 }
+.live-refresh-pill.is-warn {
+  border-color: var(--amber-border, rgba(224, 145, 31, 0.35));
+  background: var(--amber-soft, rgba(224, 145, 31, 0.1));
+  color: var(--amber);
+}
+.tb-live-pill {
+  height: 30px;
+  padding: 0 10px;
+}
+@media (max-width: 640px) {
+  .tb-live-pill span:last-child {
+    display: none;
+  }
+  .tb-live-pill {
+    padding: 0 8px;
+  }
+}
 @keyframes livePulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.85); }

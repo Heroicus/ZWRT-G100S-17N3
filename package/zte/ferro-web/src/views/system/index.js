@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.1 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 5.0.2 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
   copyText,
   createAutoRefresh,
+  preserveUiState,
   clearEl as clr,
   renderButton as mkB,
   renderSelect as mkSel,
@@ -596,6 +597,7 @@ function localFlashSec(ctx, ota, g) {
     ['硬件兼容', `${ota.compatible || ota.board_id || '--'} · ${ota.compat_version || '--'}`, MN],
     ['固件回退', ota.supports_automatic_slot_rollback ? '独立救援分区自动回退' : '单系统无自动固件回退（含预检防砖保护）'],
   ])), false);
+  wrap._uploadBusy = () => ph !== 'idle';
   return wrap;
 }
 
@@ -791,7 +793,11 @@ async function otaTab(ctx, reload) {
   ));
   if (st.update_available || (st.phase && st.phase !== 'idle')) { paintOta(st, ''); if (busyP(st.phase)) startPoll(); }
 
-  return stk(16, hero, h('div', { class: 'grid-2' }, genCard(ctx, g, gErr, ota, reload), cpuCard(ctx, g, gErr, reload)), localFlashSec(ctx, ota, g));
+  const flashSec = localFlashSec(ctx, ota, g);
+  const wrap = stk(16, hero, h('div', { class: 'grid-2' }, genCard(ctx, g, gErr, ota, reload), cpuCard(ctx, g, gErr, reload)), flashSec);
+  wrap._sseBusy = () => busyP(st.phase) || st.phase === 'flashing' || Boolean(flashSec._uploadBusy?.());
+  wrap._cleanup = () => { stopP(); if (stopRb) stopRb(); };
+  return wrap;
 }
 
 // ---------------------------------------------------------------------------
@@ -989,10 +995,12 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
   let tab = initTab === 'cron' ? 'cron' : 'services';
   stateRef.svcTab = tab;
   const root = stk(16); const body = stk(16);
+  root._sseBusy = () => tab === 'cron';
   const tabs = mkTabs([['services', '系统服务'], ['cron', '计划任务与定时重启']], tab, '服务与计划', (id) => paint(id));
 
   async function paint(t) {
     tab = t; stateRef.svcTab = t; tabs.sync(tab);
+    ctx.sse?.setTopics?.(tab === 'cron' ? [] : ['sys_services']);
     clr(body); body.appendChild(h('div', { class: 'empty-box' }, '加载中…'));
     const node = tab === 'cron' ? await cronPanel(ctx, () => paint('cron')) : await svcPanel(ctx, () => paint('services'), stateRef);
     clr(body); body.appendChild(node);
@@ -1095,6 +1103,7 @@ async function logsTab(ctx, initMode = 'syslog') {
   const tabs = mkTabs([['syslog', '系统日志'], ['dmesg', '内核 dmesg'], ['processes', '运行进程']], mode, '日志与进程', (id) => load(id, false));
   async function load(t, force, silent = false) {
     mode = t; tabs.sync(mode);
+    ctx.sse?.setTopics?.([mode === 'syslog' ? 'logs' : mode]);
     if (force || cache[mode] === null) {
       if (!silent) { clr(bHost); bHost.appendChild(h('div', { class: 'empty-box' }, '拉取数据中…')); }
       try {
@@ -1104,14 +1113,36 @@ async function logsTab(ctx, initMode = 'syslog') {
         stamp[mode] = clock();
       } catch (e) { if (!silent) { clr(bHost); bHost.appendChild(errRetry('加载失败', errS(e), () => load(mode, true))); } return; }
     }
-    paint();
+    if (silent) preserveUiState(bHost, paint);
+    else paint();
   }
-  const liveRef = createAutoRefresh({ root, ctx, intervalMs: 5000, onTick: () => load(mode, true, true) });
+  createAutoRefresh({
+    root,
+    ctx,
+    event: ['logs.delta', 'dmesg.delta', 'processes.delta'],
+    onData: (payload, ev) => {
+      if (!payload || typeof payload !== 'object') return;
+      if (ev === 'logs.delta' && mode === 'syslog') {
+        cache.syslog = Array.isArray(payload.lines) ? payload.lines : (payload.logs ? String(payload.logs).split(/\r?\n/) : []);
+        stamp.syslog = clock();
+        preserveUiState(bHost, paint);
+      } else if (ev === 'dmesg.delta' && mode === 'dmesg') {
+        cache.dmesg = Array.isArray(payload.lines) ? payload.lines : (payload.dmesg ? String(payload.dmesg).split(/\r?\n/) : []);
+        stamp.dmesg = clock();
+        preserveUiState(bHost, paint);
+      } else if (ev === 'processes.delta' && mode === 'processes') {
+        cache.processes = Array.isArray(payload.processes) ? payload.processes : [];
+        stamp.processes = clock();
+        preserveUiState(bHost, paint);
+      }
+    },
+    intervalMs: 5000,
+    onTick: () => load(mode, true, true),
+  });
 
   root.appendChild(h('div', { class: 'spread', style: ST_WRAP },
     tabs.el,
     row(8,
-      liveRef.el,
       mkB('复制', 'btn-sm', () => copyText(ctx, expTxt())),
       mkB('导出', 'btn-sm', () => {
         const t = expTxt();
@@ -1367,13 +1398,16 @@ async function backupTab(ctx, reload, { showLedger = false } = {}) {
 
 export async function renderView(ctx, subRoute) {
   const host = stk(16);
-  const st = { svcTab: subRoute === 'cron' ? 'cron' : 'services', serviceKeyword: '', serviceScope: 'all', pkgKeyword: '', pkgScope: 'all', pkgCat: 'all', storeKeyword: '', apkOpen: false };
+  const defSt = { svcTab: subRoute === 'cron' ? 'cron' : 'services', serviceKeyword: '', serviceScope: 'all', pkgKeyword: '', pkgScope: 'all', pkgCat: 'all', storeKeyword: '', apkOpen: false };
+  const st = ctx.viewState ? (ctx.viewState.sys ||= defSt) : defSt;
   const act = subRoute === 'setup' ? 'setup'
     : subRoute === 'extensions' || subRoute === 'packages' ? 'extensions'
     : subRoute === 'services' || subRoute === 'cron' ? 'services'
     : subRoute === 'logs' || subRoute === 'processes' ? 'logs'
     : subRoute === 'backup' || subRoute === 'artifacts' || subRoute === 'maintenance' || subRoute === 'transactions' || subRoute === 'ledger' ? 'backup'
     : 'ota';
+  if (act === 'logs') host._handlesSse = true;
+  host._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
 
   async function paint() {
     for (const ch of host.children || []) ch?._cleanup?.();
@@ -1385,6 +1419,7 @@ export async function renderView(ctx, subRoute) {
       else if (act === 'logs') host.appendChild(await logsTab(ctx, subRoute === 'processes' ? 'processes' : 'syslog'));
       else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, paint, st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));
       else host.appendChild(await backupTab(ctx, paint, { showLedger: subRoute === 'ledger' || subRoute === 'transactions' }));
+      if (host.firstChild?._handlesSse === true) host._handlesSse = true;
     } catch (e) { host.appendChild(A('danger', '加载失败', errS(e))); }
   }
   host._cleanup = () => { for (const ch of host.children || []) ch?._cleanup?.(); };

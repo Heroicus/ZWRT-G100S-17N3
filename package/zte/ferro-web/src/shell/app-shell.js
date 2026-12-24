@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.1 Clean Single-Level Shell (Zero Double Menus, Zero Jargon)
+// FerroOS 5.0.2 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
 
-import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField } from '../lib/ui-kit.js';
+import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import {
   NAV_DOMAINS,
   SIDEBAR_SUBMENUS,
@@ -12,6 +12,83 @@ import {
 } from '../lib/router.js';
 
 import { renderNavIconSvg, renderBrandLogoSvg, renderGatewayHeroSvg } from '../lib/icons.js';
+
+export const ROUTE_TOPIC_MAP = {
+  overview: ['overview', 'clients'],
+  'overview/connections': ['connections'],
+  'overview/resources': ['overview'],
+  'clients/list': ['clients'],
+  'clients/policy': ['clients', 'clients_policy'],
+  'traffic/qos': ['qos'],
+  'traffic/apps': ['apps'],
+  'traffic/history': ['history'],
+  'wan/pon': ['pon'],
+  'wan/multiwan': ['multiwan'],
+  'wan/interfaces': ['interfaces'],
+  'wan/iptv': ['iptv'],
+  'wireless/radios': ['radios'],
+  'wireless/mesh': ['mesh', 'clients'],
+  'wireless/roaming': ['roaming'],
+  'wireless/fttr': ['fttr'],
+  'security/proxy': ['proxy', 'app_store'],
+  'security/vpn': ['wireguard', 'vpn'],
+  'security/firewall': ['firewall'],
+  'security/nat': ['nat'],
+  'security/access': ['access'],
+  'services/dhcp': ['dhcp'],
+  'services/dns': ['dns'],
+  'services/lan': ['lan'],
+  'services/access': ['portal'],
+  'services/ddns': ['ddns', 'upnp'],
+  'services/storage': ['storage'],
+  'services/tools': ['tools'],
+  'system/ota': ['sys_general'],
+  'system/extensions': ['app_store'],
+  'system/services': ['sys_services'],
+  'system/logs': ['logs'],
+  'system/backup': ['sys_backup'],
+  'lab/hwdiag': ['hwdiag', 'overview'],
+  'lab/blackbox': [],
+};
+
+export function topicsForRoute(route) {
+  const domain = String(route?.domain || 'overview').trim() || 'overview';
+  const sub = String(route?.subRoute || '').trim();
+  const rawKey = sub && sub !== domain ? `${domain}/${sub}` : domain;
+  if (rawKey === 'system/setup') return [];
+  if (rawKey === 'system/processes') return ['processes'];
+  if (rawKey === 'services/access-pppoe' || rawKey === 'services/pppoe') return ['pppoe'];
+  if (rawKey === 'services/portal') return ['portal'];
+  if (Object.hasOwn(ROUTE_TOPIC_MAP, rawKey)) return [...ROUTE_TOPIC_MAP[rawKey]];
+  const item = resolveSidebarSubItem(domain, sub);
+  if (item && Object.hasOwn(ROUTE_TOPIC_MAP, item.route)) return [...ROUTE_TOPIC_MAP[item.route]];
+  return ['overview'];
+}
+
+const DELTA_PRIME_MAP = {
+  'iptv.delta': '/api/wan/iptv',
+  'radios.delta': '/api/wireless/radios',
+  'roaming.delta': '/api/wireless/roaming',
+  'proxy.delta': '/api/security/ipsec-gw',
+  'wireguard.delta': '/api/security/wireguard',
+  'vpn.delta': '/api/security/vpn',
+  'firewall.delta': '/api/security/firewall',
+  'nat.delta': '/api/security/nat',
+  'access.delta': '/api/security/sessions',
+  'dhcp.delta': '/api/services/dhcp',
+  'dns.delta': '/api/services/dns',
+  'lan.delta': '/api/services/lan',
+  'portal.delta': '/api/security/portal',
+  'pppoe.delta': '/api/security/pppoe-server',
+  'ddns.delta': '/api/services/ddns',
+  'upnp.delta': '/api/services/upnp',
+  'storage.delta': '/api/services/storage',
+  'tools.delta': '/api/services/tools',
+  'sys_general.delta': '/api/system/general',
+  'app_store.delta': '/api/system/app-config?app=all',
+  'sys_services.delta': '/api/system/services',
+  'sys_backup.delta': '/api/system/backup',
+};
 
 const SETUP_DONE_KEY = 'ferro_setup_done';
 const OTA_SNOOZE_KEY = 'ferro_ota_snooze';
@@ -44,10 +121,14 @@ function extractBoardIdentity(state) {
   return { board_id: boardId || 'unknown', compatible, model, capabilities: cap };
 }
 
-export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) {
+export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, onLogout }) {
   let lastRenderRouteKey = '';
   let renderSeq = 0;
   let shellMounted = false;
+  let viewDirty = false;
+  let routeViewState = Object.create(null);
+  let silentRefreshInFlight = false;
+  let sseTopicUnsub = null;
   let txTickTimer = null;
   let txExpireRetryTimer = null;
   let txExpireRetries = 0;
@@ -115,6 +196,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
   let loginSubEl, loginModelEl, loginArt;
   let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null;
   let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
+  let tbLiveBtn = null, tbLiveDot = null, tbLiveText = null;
   let txCountdownEl = null;
 
   function syncLoginBoard(st) {
@@ -321,7 +403,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
 
   function buildCtx() {
     const st = store.getState();
-    return { api, store, board: extractBoardIdentity(st) };
+    return { api, store, sse, viewState: routeViewState, board: extractBoardIdentity(st) };
   }
 
   function renderLoginScreen() {
@@ -466,6 +548,19 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     topbarHost = h('header', { class: 'wb-topbar' });
     bannerHost = h('div', null);
     viewHost = h('main', { class: 'view-host' });
+    const markViewDirty = (ev) => {
+      const t = ev?.target;
+      if (!t) return;
+      const tag = String(t.tagName || '').toUpperCase();
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+      const type = String(t.type || '').toLowerCase();
+      const cls = String(t.className || '');
+      if (type === 'search' || cls.includes('filter-input')) return;
+      viewDirty = true;
+    };
+    viewHost.addEventListener?.('input', markViewDirty);
+    viewHost.addEventListener?.('change', markViewDirty);
+    viewHost.addEventListener?.('submit', () => { viewDirty = false; });
     const mainCol = h('div', { class: 'wb-main-col' }, topbarHost, bannerHost, viewHost);
     veilHost = h('div', null);
     drawerHost = h('div', null);
@@ -501,7 +596,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.1';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.2';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -530,7 +625,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '5.0.1')
+      h('span', { class: 'sb-ver' }, '5.0.2')
     );
 
     const groups = [
@@ -608,7 +703,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.1');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.2');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -674,6 +769,26 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
         if (tbUptimeEl.style.display !== 'none') tbUptimeEl.style.display = 'none';
       }
     }
+    if (tbLiveBtn && tbLiveDot && tbLiveText) {
+      const isRep = st.viewMode === 'replay';
+      const isPaused = Boolean(st.livePaused);
+      const sseSt = st.sseStatus || 'closed';
+      const isLive = !isRep && !isPaused && sseSt === 'connected';
+      const isConn = !isRep && !isPaused && (sseSt === 'connecting' || sseSt === 'reconnecting');
+      const nextBtnCls = `live-refresh-pill tb-live-pill${isLive ? ' is-live' : isConn ? ' is-warn' : ''}`;
+      const nextDotCls = `status-dot${isLive ? ' is-ok' : isConn ? ' is-warn' : ''}`;
+      const nextTxt = isRep ? '回放只读' : isPaused ? '已暂停' : isLive ? '实时' : isConn ? '连接中' : '实时';
+      if (tbLiveBtn.className !== nextBtnCls) tbLiveBtn.className = nextBtnCls;
+      if (tbLiveDot.className !== nextDotCls) tbLiveDot.className = nextDotCls;
+      if (tbLiveText.textContent !== nextTxt) tbLiveText.textContent = nextTxt;
+      tbLiveBtn.disabled = isRep;
+      tbLiveBtn.setAttribute('aria-pressed', isLive ? 'true' : 'false');
+      tbLiveBtn.title = isRep
+        ? '回放只读态已暂停实时推送'
+        : isPaused
+          ? '实时推送已暂停，点击立即恢复（暂停期间路由器零采样）'
+          : '当前页面已开启按需 SSE 实时推送，点击暂停';
+    }
   }
 
   function renderTopbar() {
@@ -705,11 +820,32 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     topbarHost.appendChild(tbStatusEl);
     topbarHost.appendChild(tbSepEl);
     topbarHost.appendChild(tbUptimeEl);
+
+    tbLiveDot = h('span', { class: 'status-dot' });
+    tbLiveText = h('span', null, '实时');
+    tbLiveBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'live-refresh-pill tb-live-pill',
+        'aria-label': '切换当前页面实时推送',
+        onClick: () => {
+          const cur = store.getState();
+          if (cur.viewMode === 'replay') return;
+          const nextPaused = !cur.livePaused;
+          if (typeof sse?.setPaused === 'function') sse.setPaused(nextPaused);
+          else store.setState({ livePaused: nextPaused });
+        },
+      },
+      tbLiveDot,
+      tbLiveText
+    );
     patchTopbarLive(st);
 
     const tools = h(
       'div',
       { class: 'tb-tools' },
+      sse ? tbLiveBtn : null,
       isPasswordEmpty()
         ? h(
             'button',
@@ -1149,19 +1285,84 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     const st = store.getState();
     const key = `${st.route.domain}/${st.route.subRoute}`;
     if (!force && key === lastRenderRouteKey) return;
+    const routeChanged = key !== lastRenderRouteKey;
     lastRenderRouteKey = key;
+    if (routeChanged) {
+      routeViewState = Object.create(null);
+    }
+    viewDirty = false;
+    sse?.setTopics?.(topicsForRoute(st.route));
     const seq = ++renderSeq;
     for (const ch of viewHost.children || []) ch?._cleanup?.();
     clear(viewHost);
     viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载…'));
     const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
-    if (seq !== renderSeq) return;
+    if (seq !== renderSeq) {
+      node?._cleanup?.();
+      return;
+    }
     clear(viewHost);
     if (node) {
       viewHost.setAttribute('data-enter', '');
       viewHost.appendChild(node);
       setTimeout(() => { if (seq === renderSeq) viewHost.removeAttribute('data-enter'); }, 620);
     }
+  }
+
+  async function silentRefreshActiveView() {
+    if (shellDestroyed || !shellMounted || !viewHost || silentRefreshInFlight) return;
+    const st = store.getState();
+    const activeNode = viewHost.firstChild;
+    if (!activeNode || activeNode._handlesSse === true) return;
+    if (st.livePaused || viewDirty || Boolean(activeNode._sseBusy?.()) || isUserBusyIn(viewHost, buildCtx())) return;
+
+    const seq = renderSeq;
+    const routeKey = lastRenderRouteKey;
+    silentRefreshInFlight = true;
+    try {
+      const renderFn = () => renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
+      const nextNode = typeof api?.withSilentReuse === 'function'
+        ? await api.withSilentReuse(renderFn)
+        : await renderFn();
+      if (
+        shellDestroyed
+        || seq !== renderSeq
+        || routeKey !== lastRenderRouteKey
+        || viewDirty
+        || store.getState().livePaused
+        || Boolean(viewHost.firstChild?._sseBusy?.())
+        || isUserBusyIn(viewHost, buildCtx())
+      ) {
+        nextNode?._cleanup?.();
+        return;
+      }
+      if (!nextNode) return;
+      preserveUiState(viewHost, () => {
+        for (const ch of viewHost.children || []) ch?._cleanup?.();
+        clear(viewHost);
+        viewHost.appendChild(nextNode);
+      });
+    } catch (_) {
+      // Silent background SSE sync never disrupts the visible screen.
+    } finally {
+      silentRefreshInFlight = false;
+    }
+  }
+
+  if (typeof sse?.onTopic === 'function') {
+    sseTopicUnsub = sse.onTopic('*', (eventName, payload) => {
+      if (shellDestroyed || !shellMounted || !payload || typeof payload !== 'object') return;
+      const url = DELTA_PRIME_MAP[eventName];
+      if (!url) return;
+      const topicName = eventName.slice(0, -6);
+      const activeTopics = typeof sse.getTopics === 'function' ? sse.getTopics() : topicsForRoute(store.getState().route);
+      if (!Array.isArray(activeTopics) || !activeTopics.includes(topicName)) return;
+      api?.primeCache?.(url, payload, 6000);
+      if (eventName === 'sys_general.delta' && lastRenderRouteKey.startsWith('system/')) {
+        // Also keep system/ota & system/backup secondary general fetch cached cleanly.
+      }
+      silentRefreshActiveView();
+    });
   }
 
   function onKeyDown(ev) {
@@ -1224,7 +1425,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     }
     if (wasUnmounted || changed.some((k) => ['route', 'theme', 'mobileNavOpen', 'auth', 'viewMode'].includes(k))) {
       renderTopbar();
-    } else if (changed.includes('overview')) {
+    } else if (changed.some((k) => k === 'overview' || k === 'sseStatus' || k === 'livePaused')) {
       patchTopbarLive(st);
     }
     if (wasUnmounted || changed.some((k) => ['txStatus', 'viewMode', 'replayFrame'].includes(k))) renderBanners();
@@ -1260,6 +1461,7 @@ export function mountAppShell({ rootEl, store, api, onLoginSuccess, onLogout }) 
     destroy: () => {
       shellDestroyed = true;
       if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
+      if (sseTopicUnsub) { sseTopicUnsub(); sseTopicUnsub = null; }
       unsub();
       if (viewHost) for (const ch of viewHost.children || []) ch?._cleanup?.();
       clearTxTimer();

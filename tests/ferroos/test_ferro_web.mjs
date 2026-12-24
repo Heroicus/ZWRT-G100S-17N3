@@ -17,7 +17,7 @@ import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-w
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
 import { createApiClient, ApiError } from '../../package/zte/ferro-web/src/lib/api.js';
 import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
-import { NAV_DOMAINS, getAllCanonicalRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
+import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
@@ -38,7 +38,7 @@ import {
   evaluateMloPoll,
   renderRadiosTab,
 } from '../../package/zte/ferro-web/src/views/wireless/radios.js';
-import { mountAppShell } from '../../package/zte/ferro-web/src/shell/app-shell.js';
+import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/zte/ferro-web/src/shell/app-shell.js';
 import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
 import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
 import { renderMeshTab } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
@@ -1363,4 +1363,259 @@ test('app-shell tx expiry uses single non-overlapping retry chain on pending+1s,
     ft.restore();
     dom.restore();
   }
+});
+
+test('topicsForRoute covers all 9 domains / 35 SIDEBAR_SUBMENUS routes and deep-link aliases with valid canonical topics', () => {
+  const domainKeys = Object.keys(SIDEBAR_SUBMENUS);
+  assert.equal(domainKeys.length, 9);
+  assert.deepEqual(domainKeys, NAV_DOMAINS.map((d) => d.key));
+
+  const sidebarRoutes = domainKeys.flatMap((d) => SIDEBAR_SUBMENUS[d].map((item) => item.route));
+  assert.equal(sidebarRoutes.length, 35, `expected 35 SIDEBAR_SUBMENUS routes, got ${sidebarRoutes.length}`);
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 35);
+
+  const sseRust = fs.readFileSync(path.join(REPO_ROOT, 'package/zte/zte-rs/crates/ferro-apid/src/sse.rs'), 'utf8');
+  const allTopicsBlock = sseRust.match(/pub const ALL_TOPICS:[\s\S]*?=\s*&\[([\s\S]*?)\];/);
+  assert.ok(allTopicsBlock, 'ALL_TOPICS table must exist in ferro-apid/src/sse.rs');
+  const backendTopics = [...allTopicsBlock[1].matchAll(/\(TOPIC_[A-Z0-9_]+,\s*"([a-z0-9_]+)"\)/g)].map((m) => m[1]);
+  assert.equal(backendTopics.length, 38, `expected 38 canonical backend SSE topics, got ${backendTopics.length}`);
+  const canonicalTopicSet = new Set(backendTopics);
+
+  const sse = createSseClient({ store: createStore() });
+  const sseEventSet = new Set(sse.canonicalEvents);
+  assert.ok(sseEventSet.has('stream.hello'), 'sse.js must listen for stream.hello');
+  for (const topic of canonicalTopicSet) {
+    assert.ok(sseEventSet.has(`${topic}.delta`), `sse.js missing canonical delta listener for ${topic}.delta`);
+  }
+
+  for (const route of sidebarRoutes) {
+    assert.equal(Object.hasOwn(ROUTE_TOPIC_MAP, route), true, `ROUTE_TOPIC_MAP missing sidebar route: ${route}`);
+    const topics = topicsForRoute(parseHash(`#${route}`));
+    assert.deepEqual(topics, ROUTE_TOPIC_MAP[route], `topicsForRoute mismatch for ${route}`);
+    assert.notEqual(topics, ROUTE_TOPIC_MAP[route], `topicsForRoute must return a copy for ${route}`);
+    if (route === 'lab/blackbox') {
+      assert.deepEqual(topics, []);
+    } else {
+      assert.ok(topics.length > 0, `expected non-empty topics for ${route}`);
+    }
+    for (const t of topics) {
+      assert.ok(canonicalTopicSet.has(t), `invalid topic "${t}" returned for ${route}`);
+      assert.ok(sseEventSet.has(`${t}.delta`), `unregistered delta event "${t}.delta" for ${route}`);
+    }
+  }
+
+  // Deep-link aliases & explicit zero-topic routes
+  assert.deepEqual(topicsForRoute(parseHash('#system/processes')), ['processes']);
+  assert.deepEqual(topicsForRoute(parseHash('#services/access-pppoe')), ['pppoe']);
+  assert.deepEqual(topicsForRoute({ domain: 'services', subRoute: 'pppoe' }), ['pppoe']);
+  assert.deepEqual(topicsForRoute({ domain: 'services', subRoute: 'portal' }), ['portal']);
+  assert.deepEqual(topicsForRoute(parseHash('#system/setup')), []);
+  assert.deepEqual(topicsForRoute(parseHash('#lab/blackbox')), []);
+  assert.deepEqual(topicsForRoute(parseHash('#overview/timemachine')), []);
+  assert.deepEqual(topicsForRoute(parseHash('#security/pppoe')), ['pppoe']);
+  assert.deepEqual(topicsForRoute(parseHash('#security/portal')), ['portal']);
+  assert.deepEqual(topicsForRoute(parseHash('#wan/ipv6')), ['interfaces']);
+  assert.deepEqual(topicsForRoute(parseHash('#wireless/wifi7')), ['radios']);
+  assert.deepEqual(topicsForRoute(parseHash('#system/cron')), ['sys_services']);
+
+  // Every canonical route in route-registry must also resolve only to valid canonical topics
+  for (const r of getAllCanonicalRoutes()) {
+    const topics = topicsForRoute(parseHash(`#${r.route}`));
+    for (const t of topics) {
+      assert.ok(canonicalTopicSet.has(t), `canonical route ${r.route} resolved invalid topic "${t}"`);
+    }
+  }
+});
+
+test('SSE client handles stream.hello, dynamic setTopics deduplication, setPaused toggle, and onTopic/wildcard dispatch', async () => {
+  const store = createStore();
+  const posts = [];
+  const api = {
+    post: async (url, body, opts) => {
+      posts.push({ url, body, opts });
+      return { ok: true };
+    },
+  };
+
+  let capturedUrl = '';
+  let capturedOpts = null;
+  const listeners = new Map();
+  class FakeES {
+    constructor(url, opts) {
+      capturedUrl = url;
+      capturedOpts = opts;
+      this.readyState = 1;
+    }
+    addEventListener(name, fn) { listeners.set(name, fn); }
+    close() { this.readyState = 2; }
+  }
+
+  const sse = createSseClient({ store, api, EventSourceImpl: FakeES });
+  try {
+    assert.equal(sse.connect(['pon']), true);
+    assert.equal(capturedUrl, '/api/stream?topics=pon');
+    assert.equal(capturedUrl.includes('token='), false);
+    assert.equal(capturedOpts?.withCredentials, true);
+    assert.equal(posts.length, 0);
+
+    // stream.hello establishes stream_id without redundant POST when server topics match desired topics
+    listeners.get('stream.hello')({
+      lastEventId: '1',
+      data: JSON.stringify({ stream_id: 7, topics: ['pon'] }),
+    });
+    assert.equal(sse.getStreamId(), 7);
+    assert.equal(posts.length, 0);
+
+    // Dynamic setTopics sends POST /api/stream/topics and deduplicates identical sets
+    await sse.setTopics(['mesh', 'clients']);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, '/api/stream/topics');
+    assert.deepEqual(posts[0].body, { stream_id: 7, topics: ['mesh', 'clients'], refresh: false });
+    assert.equal(posts[0].opts?.keepCache, true);
+    assert.equal(posts[0].opts?.allowInReplay, true);
+
+    await sse.setTopics(['mesh', 'clients']);
+    assert.equal(posts.length, 1, 'identical setTopics call must be deduplicated');
+
+    // Pause updates store.livePaused and sends empty topics list; resume restores topics with refresh: true
+    sse.setPaused(true);
+    await Promise.resolve();
+    assert.equal(store.getState().livePaused, true);
+    assert.equal(sse.isPaused(), true);
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts[1].body, { stream_id: 7, topics: [], refresh: false });
+
+    sse.setPaused(true);
+    await Promise.resolve();
+    assert.equal(posts.length, 2, 'repeated setPaused(true) must be a no-op');
+
+    sse.setPaused(false);
+    await Promise.resolve();
+    assert.equal(store.getState().livePaused, false);
+    assert.equal(sse.isPaused(), false);
+    assert.equal(posts.length, 3);
+    assert.deepEqual(posts[2].body, { stream_id: 7, topics: ['mesh', 'clients'], refresh: true });
+
+    // Order-insensitive deduplication and explicit refresh override
+    await sse.setTopics(['clients', 'mesh']);
+    assert.equal(posts.length, 3, 'reordered identical topic set must be deduplicated');
+    await sse.setTopics(['mesh', 'clients'], { refresh: true });
+    assert.equal(posts.length, 4);
+    assert.deepEqual(posts[3].body, { stream_id: 7, topics: ['mesh', 'clients'], refresh: true });
+
+    // onTopic exact and '*' wildcard dispatch + unsubscribe
+    const ponCalls = [];
+    const wildCalls = [];
+    const unsubPon = sse.onTopic('pon.delta', (payload, evName, seq) => {
+      ponCalls.push({ payload, evName, seq });
+    });
+    const unsubWild = sse.onTopic('*', (evName, payload, seq) => {
+      wildCalls.push({ evName, payload, seq });
+    });
+
+    listeners.get('pon.delta')({
+      lastEventId: '11',
+      data: JSON.stringify({ state: 'O5', rx_dbm: -19.2 }),
+    });
+    assert.deepEqual(ponCalls, [{ payload: { state: 'O5', rx_dbm: -19.2 }, evName: 'pon.delta', seq: 11 }]);
+    assert.deepEqual(wildCalls, [{ evName: 'pon.delta', payload: { state: 'O5', rx_dbm: -19.2 }, seq: 11 }]);
+    assert.equal(store.getState().sseLastSeq, 11);
+
+    listeners.get('mesh.delta')({
+      lastEventId: '12',
+      data: JSON.stringify({ nodes: 2 }),
+    });
+    assert.equal(ponCalls.length, 1, 'exact listener must ignore unrelated delta events');
+    assert.equal(wildCalls.length, 2);
+    assert.deepEqual(wildCalls[1], { evName: 'mesh.delta', payload: { nodes: 2 }, seq: 12 });
+
+    unsubPon();
+    unsubWild();
+    listeners.get('pon.delta')({
+      lastEventId: '13',
+      data: JSON.stringify({ state: 'O5', rx_dbm: -18.8 }),
+    });
+    assert.equal(ponCalls.length, 1, 'unsubscribed exact listener must not fire');
+    assert.equal(wildCalls.length, 2, 'unsubscribed wildcard listener must not fire');
+  } finally {
+    sse.disconnect();
+  }
+});
+
+test('api client primeCache (consume-once), withSilentReuse, and POST cache invalidation vs keepCache', async () => {
+  const store = createStore();
+  let getCalls = 0;
+  let postCalls = 0;
+  let seq = 0;
+  const api = createApiClient({
+    store,
+    fetchImpl: async (url, init) => {
+      if (init.method === 'GET') getCalls += 1;
+      if (init.method === 'POST') postCalls += 1;
+      seq += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        text: async () => JSON.stringify({ url, method: init.method, seq, source: 'network' }),
+      };
+    },
+  });
+
+  // 1. primeCache serves primed payload with 0 fetch calls (consume-once)
+  const primedIptv = { enabled: true, vlan: 43, source: 'sse-primed' };
+  api.primeCache('/api/wan/iptv', primedIptv, 5000);
+  const firstGet = await api.get('/api/wan/iptv');
+  assert.deepEqual(firstGet, primedIptv);
+  assert.equal(getCalls, 0, 'primed GET must consume cache with 0 fetch calls');
+
+  const secondGet = await api.get('/api/wan/iptv');
+  assert.equal(getCalls, 1, 'second GET after consume-once prime must hit fetch');
+  assert.equal(secondGet.source, 'network');
+
+  // 2. withSilentReuse reuses recent GET responses without calling fetch and restores depth on error
+  const silentHit = await api.withSilentReuse(() => api.get('/api/wan/iptv'));
+  assert.deepEqual(silentHit, secondGet);
+  assert.equal(getCalls, 1, 'withSilentReuse must serve recent GET from cache');
+
+  await assert.rejects(
+    () => api.withSilentReuse(async () => { throw new Error('render-abort'); }),
+    /render-abort/
+  );
+  const afterErrorGet = await api.get('/api/wan/iptv');
+  assert.equal(getCalls, 2, 'GET outside withSilentReuse after error must hit fetch');
+
+  // 3. POST with { keepCache: true } preserves both recentGetCache and primedCache
+  const primedDns = { upstream: ['223.5.5.5'], source: 'sse-primed' };
+  api.primeCache('/api/services/dns', primedDns, 5000);
+  await api.post('/api/stream/topics', { stream_id: 7, topics: ['iptv'] }, { keepCache: true });
+  assert.equal(postCalls, 1);
+
+  const reusedAfterKeep = await api.withSilentReuse(() => api.get('/api/wan/iptv'));
+  assert.deepEqual(reusedAfterKeep, afterErrorGet);
+  assert.equal(getCalls, 2, 'POST with keepCache:true must keep recent GET cache');
+
+  const dnsPrimedHit = await api.get('/api/services/dns');
+  assert.deepEqual(dnsPrimedHit, primedDns);
+  assert.equal(getCalls, 2, 'POST with keepCache:true must keep primed cache');
+
+  // 4. Normal POST clears both recentGetCache and primedCache
+  api.primeCache('/api/services/dhcp', { leases: [], source: 'sse-primed' }, 5000);
+  await api.post('/api/wan/iptv', { enabled: false });
+  assert.equal(postCalls, 2);
+
+  const afterNormalPost = await api.withSilentReuse(() => api.get('/api/wan/iptv'));
+  assert.equal(getCalls, 3, 'normal POST must invalidate recent GET cache');
+  assert.equal(afterNormalPost.source, 'network');
+
+  const dhcpAfterPost = await api.get('/api/services/dhcp');
+  assert.equal(getCalls, 4, 'normal POST must invalidate primed cache');
+  assert.equal(dhcpAfterPost.source, 'network');
+
+  // 5. Explicit clearCache clears both caches
+  api.primeCache('/api/services/lan', { ip: '192.168.1.1', source: 'sse-primed' }, 5000);
+  api.clearCache();
+  const lanAfterClear = await api.withSilentReuse(() => api.get('/api/services/lan'));
+  assert.equal(getCalls, 5, 'clearCache must evict primed and recent caches');
+  assert.equal(lanAfterClear.source, 'network');
 });

@@ -5,7 +5,7 @@ import { createStore } from './lib/store.js';
 import { createApiClient } from './lib/api.js';
 import { createSseClient } from './lib/sse.js';
 import { parseHash } from './lib/router.js';
-import { mountAppShell } from './shell/app-shell.js';
+import { mountAppShell, topicsForRoute } from './shell/app-shell.js';
 
 async function bootstrap() {
   const rootEl = document.getElementById('app');
@@ -68,11 +68,12 @@ async function bootstrap() {
       txStatus: txRes.status === 'fulfilled' ? txRes.value : store.getState().txStatus,
       blackboxFrames: bbRes.status === 'fulfilled' && Array.isArray(bbRes.value?.frames) ? bbRes.value.frames : store.getState().blackboxFrames,
     });
-    sse.connect('snapshot,hud,overview,clients,tx,blackbox');
+    sse.connect(topicsForRoute(store.getState().route));
   }
 
   sse = createSseClient({
     store,
+    api,
     onResync: () => {
       refreshOverview();
       refreshTxStatus();

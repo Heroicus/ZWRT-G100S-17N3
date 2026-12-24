@@ -2,7 +2,7 @@
 // FerroOS 4.2 L7 App Policy Engine & Custom Protocol Library
 
 import {
-  h, clearEl, renderAlert, renderBadge, renderButton, renderCard,
+  h, clearEl, createAutoRefresh, preserveUiState, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderModalActions, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import { renderAppIconSvg } from '../../lib/icons.js';
@@ -198,7 +198,12 @@ function openCustomDrawer(ctx, { ex = null, readOnly, onDone }) {
 
 export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
   const host = h('div', { class: 'stack' });
-  let reqSeq = 0, prefill = opts.prefillApp || null;
+  let reqSeq = 0, busyOps = 0, prefill = opts.prefillApp || null;
+  const runBusy = async (fn) => {
+    busyOps += 1;
+    try { return await fn(); } finally { busyOps = Math.max(0, busyOps - 1); }
+  };
+  host._sseBusy = () => busyOps > 0;
 
   async function load() {
     const seq = ++reqSeq;
@@ -217,9 +222,9 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
         : h('span', { class: 'badge badge-warn' }, h('span', { class: 'status-dot is-warn' }), '未同步到内核');
 
     if (enabledN > 0 && !nftOn) {
-      const retry = renderButton('重试同步', 'btn-sm btn-primary', async () => {
+      const retry = renderButton('重试同步', 'btn-sm btn-primary', () => runBusy(async () => {
         if (await sendIkuai(ctx, { action: 'apply' }, 'L7 策略已同步至 nftables', retry)) await load();
-      }, { disabled: readOnly });
+      }), { disabled: readOnly });
       host.appendChild(h('div', { class: 'alert alert-warn' },
         h('div', { class: 'spread' },
           h('div', null, h('strong', { class: 'alert-title' }, `${enabledN} 条启用策略尚未激活到内核`), h('div', { class: 'alert-body' }, '点击重试同步重新下发 nftables 规则表。')),
@@ -252,7 +257,7 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
         },
         {
           key: 'enabled', label: '启用',
-          render: (r) => mkToggle(r.enabled !== false, readOnly, async (en) => {
+          render: (r) => mkToggle(r.enabled !== false, readOnly, (en) => runBusy(async () => {
             const ok = await sendIkuai(ctx, {
               action: 'save_app_policy', id: r.id, app_id: r.app_id, app_name: r.app_name || '',
               target_mac: r.target_mac || 'all', policy_action: r.action || 'limit',
@@ -260,13 +265,13 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
             }, en ? '策略已启用' : '策略已暂停');
             if (ok) await load();
             return ok;
-          }),
+          })),
         },
         {
           key: 'ops', label: '操作', align: 'right',
           render: (r) => h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px' } },
             renderButton('编辑', 'btn-sm', () => openPolicyDrawer(ctx, st, { ex: r, readOnly, onDone: load, onGoCustom: opts.onGoCustom }), { disabled: readOnly }),
-            renderButton('删除', 'btn-sm btn-danger', async () => { if (await sendIkuai(ctx, { action: 'delete_app_policy', id: r.id }, '已删除策略')) await load(); }, { disabled: readOnly })
+            renderButton('删除', 'btn-sm btn-danger', () => runBusy(async () => { if (await sendIkuai(ctx, { action: 'delete_app_policy', id: r.id }, '已删除策略')) await load(); }), { disabled: readOnly })
           ),
         },
       ], policies, '暂无 L7 应用管控策略，点击右上角「+ 新建策略」配置'),
@@ -278,6 +283,20 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
       openPolicyDrawer(ctx, st, { prefillApp: target, readOnly, onDone: load, onGoCustom: opts.onGoCustom });
     }
   }
+  createAutoRefresh({
+    root: host,
+    ctx,
+    event: 'clients_policy.delta',
+    onData: (payload) => {
+      if (payload && typeof payload === 'object') {
+        ctx.api?.primeCache?.('/api/traffic/ikuai', payload, 5000);
+        preserveUiState(host, () => (typeof ctx.api?.withSilentReuse === 'function' ? ctx.api.withSilentReuse(load) : load()));
+      }
+    },
+    intervalMs: 8000,
+    shouldPause: () => busyOps > 0,
+    onTick: load,
+  });
   await load();
   return host;
 }
@@ -359,5 +378,6 @@ export async function renderIkuaiAppsSection(ctx, _reload, readOnly = false) {
   const wrap = h('div', { class: 'stack' });
   wrap.appendChild(await renderIkuaiPoliciesTab(ctx, readOnly));
   wrap.appendChild(await renderIkuaiCustomTab(ctx, readOnly));
+  wrap._cleanup = () => { for (const ch of wrap.children || []) ch?._cleanup?.(); };
   return wrap;
 }

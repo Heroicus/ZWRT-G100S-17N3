@@ -2,7 +2,7 @@
 // FerroOS 4.2 Unified WAN Mode, Multi-WAN Dial, Load Balancing & Policy Routing Console
 
 import {
-  h, createAutoRefresh, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, createAutoRefresh, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderModalActions, renderPasswordToggle,
   renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
@@ -587,7 +587,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         tabBtns.set(id, b);
         return b;
       })),
-      h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, liveRef.el, renderButton('刷新', 'btn-sm', loadAll))));
+      h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, renderButton('刷新', 'btn-sm', loadAll))));
     wrap.appendChild(slot);
     drawSlot();
   }
@@ -614,7 +614,20 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
     }
   };
-  const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 8000, shouldPause: () => tab === 'balance', onTick: loadAll });
+  createAutoRefresh({
+    root: wrap,
+    ctx,
+    event: 'multiwan.delta',
+    onData: (d) => {
+      if (!d || typeof d !== 'object') return;
+      multi = d;
+      multiErr = null;
+      preserveUiState(wrap, draw);
+    },
+    intervalMs: 8000,
+    shouldPause: () => tab === 'balance' || redialing.size > 0,
+    onTick: loadAll,
+  });
 
   await loadAll();
   return wrap;

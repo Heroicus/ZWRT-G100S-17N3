@@ -286,7 +286,7 @@ async function renderDhcp(c, rel, vs) {
 // ============================================================================
 async function renderDns(c, rel) {
   const d = await c.api.get(API.dns);
-  let hosts = [...arr(d.hosts || d.custom_hosts || d.domains)], srvs = [...arr(d.servers)];
+  let hosts = [...arr(d.hosts || d.custom_hosts || d.domains)], srvs = [...arr(d.servers)], dnsDirty = false;
   const csI = num(d.cachesize ?? 1500, 0, 50000), nrC = chk(asB(d.noresolv)), rbC = chk(d.rebind_protection !== false);
   const newI = inp('', '223.5.5.5 或 1.1.1.1#53，回车添加', { style: { flex: '1', minWidth: '200px', maxWidth: '360px' } }), sH = rw();
 
@@ -296,7 +296,7 @@ async function renderDns(c, rel) {
     for (const s of srvs) {
       sH.appendChild(h('span', { class: 'badge badge-info mono' }, s, ' ', bt('×', () => {
         if (!gW(c)) return;
-        srvs = srvs.filter((x) => x !== s);
+        srvs = srvs.filter((x) => x !== s); dnsDirty = true;
         if (!srvs.length && nrC.checked) { nrC.checked = false; msg(c, '已自动取消忽略运营商 DNS'); }
         paintS();
       }, '', { disabled: isRep(c), 'data-mutates-hw': 'true', style: { border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', fontWeight: 700 } })));
@@ -309,7 +309,7 @@ async function renderDns(c, rel) {
     const x = tr(v); if (!x) return false;
     if (!isDns(x)) { msg(c, `上游 DNS「${x}」格式无效`, 'warn'); return false; }
     if (srvs.includes(x)) { newI.value = ''; return false; }
-    srvs = [...srvs, x]; newI.value = ''; paintS(); return true;
+    srvs = [...srvs, x]; dnsDirty = true; newI.value = ''; paintS(); return true;
   }
   on(newI, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addS(newI.value); } });
 
@@ -362,10 +362,12 @@ async function renderDns(c, rel) {
   }
   paintH();
 
-  return st(
+  const node = st(
     card('上游 DNS 与策略', bg(srvs.length ? 'info' : 'muted', srvs.length ? `${srvs.length} 上游` : '自动'), bt('刷新', rel), form),
     card('本地域名解析 (Hosts)', hB, aBtn(c, '+ 添加解析', () => openH(null), { cls: PRI }), hH)
   );
+  node._sseBusy = () => dnsDirty;
+  return node;
 }
 
 const isVirtPort = (p) => {
@@ -523,6 +525,7 @@ async function renderAccess(c, vs) {
   const tH = h('div'), bH = st(); let gen = 0;
   async function paint() {
     const cur = ++gen; clearEl(tH);
+    c.sse?.setTopics?.([vs.aTab === 'pppoe' ? 'pppoe' : 'portal']);
     tH.appendChild(tabs([{ id: 'portal', label: '访客认证 Portal' }, { id: 'pppoe', label: 'PPPoE 拨号服务器' }], vs.aTab, (id) => { if (vs.aTab !== id) { vs.aTab = id; paint(); } }));
     try {
       const n = vs.aTab === 'pppoe' ? await renderPppoeServerTab(c, paint) : await renderPortalTab(c, paint);
@@ -530,7 +533,9 @@ async function renderAccess(c, vs) {
     } catch (e) { if (cur === gen) { clearEl(bH); bH.appendChild(errC(vs.aTab === 'pppoe' ? 'PPPoE 拨号服务器' : '访客认证 Portal', e, paint)); } }
   }
   await paint();
-  return st(tH, bH);
+  const node = st(tH, bH);
+  node._sseBusy = () => Boolean(bH.firstChild?._sseBusy?.());
+  return node;
 }
 
 // ============================================================================
@@ -769,16 +774,17 @@ async function renderStorage(c, rel, vs) {
     );
   }
 
+  let upBusy = false, tOut = null;
   function buildTrans() {
     if (!fOk) return errC('文件传输', fV, rel);
-    const out = h('pre', { class: 'code-block', style: { display: 'none' } }), fI = h('input', { type: 'file', style: { display: 'none' }, disabled: rep }), upB = aBtn(c, '上传文件', () => fI.click(), { cls: PRI });
+    const out = tOut = h('pre', { class: 'code-block', style: { display: 'none' } }), fI = h('input', { type: 'file', style: { display: 'none' }, disabled: rep }), upB = aBtn(c, '上传文件', () => fI.click(), { cls: PRI });
     async function doUp(f) {
       if (!f || !gW(c)) return;
       const n = tr(f.name), sz = Number(f.size || 0);
       if (!n || n.startsWith('.') || /[\/\\]|\.\./.test(n) || sz <= 0 || sz > 16 * 1024 * 1024) return msg(c, '文件无效或超 16 MiB', 'warn');
-      upB.disabled = true; upB.textContent = '上传中…';
-      try { okMsg(c, await upBin(c, `${API.ft}?filename=${encodeURIComponent(n)}`, f, 60000), `已上传 ${n}`); await rel(); }
-      catch (e) { msg(c, eTxt(e), 'danger'); upB.disabled = isRep(c); upB.textContent = '上传文件'; }
+      upBusy = true; upB.disabled = true; upB.textContent = '上传中…';
+      try { okMsg(c, await upBin(c, `${API.ft}?filename=${encodeURIComponent(n)}`, f, 60000), `已上传 ${n}`); upBusy = false; await rel(); }
+      catch (e) { upBusy = false; msg(c, eTxt(e), 'danger'); upB.disabled = isRep(c); upB.textContent = '上传文件'; }
     }
     on(fI, 'change', () => { const f = fI.files?.[0]; fI.value = ''; doUp(f); });
     return card('文件传输 (/tmp/upload)', bg('muted', `${files.length} 个`), rw(fI, upB),
@@ -803,7 +809,9 @@ async function renderStorage(c, rel, vs) {
     clearEl(pH); pH.appendChild(vs.sTab === 'cifs' ? buildCifs() : vs.sTab === 'transfer' ? buildTrans() : buildLocal());
   }
   paint();
-  return st(tH, pH);
+  const node = st(tH, pH);
+  node._sseBusy = () => vs.sTab === 'transfer' && (upBusy || Boolean(tOut && tOut.style.display !== 'none'));
+  return node;
 }
 
 // ============================================================================
@@ -869,10 +877,12 @@ async function renderTools(c, rel) {
   const ctlT = (a, lb) => busy(c, () => post(c, `/api/system/services/ttyd/${a}`, {}, { ok: `ttyd 已${lb}`, to: LTO, rel }));
   const openWin = (u, opt) => typeof window !== 'undefined' && typeof window.open === 'function' ? window.open(u, '_blank', opt) : null;
 
+  let tBsy = false;
   async function openT(ev) {
     if (!tCfg) return msg(c, '未配置 ttyd', 'warn');
     if (tRun) { openWin(tUrl, 'noopener,noreferrer'); return; }
     if (!gW(c)) return;
+    tBsy = true;
     const b = ev?.currentTarget; if (b) { b.disabled = true; b.textContent = '启动中…'; }
     let pop = null; try { pop = openWin('about:blank'); } catch (_) {}
     let u = tUrl;
@@ -888,12 +898,12 @@ async function renderTools(c, rel) {
       }
       if (!rdy) throw new Error('ttyd 未就绪');
       if (pop) { try { pop.opener = null; } catch (_) {} pop.location.href = u; } else openWin(u, 'noopener,noreferrer');
-      msg(c, 'Web 终端已就绪', 'ok'); await rel();
-    } catch (e) { if (pop) { try { pop.close(); } catch (_) {} } msg(c, eTxt(e), 'danger'); if (b) { b.disabled = isRep(c); b.textContent = '启动并打开终端 ↗'; } }
+      msg(c, 'Web 终端已就绪', 'ok'); tBsy = false; await rel();
+    } catch (e) { tBsy = false; if (pop) { try { pop.close(); } catch (_) {} } msg(c, eTxt(e), 'danger'); if (b) { b.disabled = isRep(c); b.textContent = '启动并打开终端 ↗'; } }
   }
 
   const openB = bt(tRun ? '打开终端 ↗' : '启动并打开终端 ↗', openT, PRI, { disabled: !tCfg || (isRep(c) && !tRun), ...(tRun ? {} : { 'data-mutates-hw': 'true' }) });
-  return st(
+  const node = st(
     card('网络诊断与唤醒', null, null, h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); run(tS.value, tgI.value); } }, qH, gr(fi('工具', tS), el('div', 'field', tgL, tgI)), re(runB), outW)),
     card('Web 终端 (ttyd)', !tCfg ? bg('warn', '未配置') : onBg(tRun, '运行中', '按需休眠'), bt('刷新', rel),
       !tCfg ? al('warn', '未检测到 ttyd', '请安装或改用 SSH。') : null,
@@ -904,6 +914,8 @@ async function renderTools(c, rel) {
     ),
     recH
   );
+  node._sseBusy = () => runBsy || tBsy || outW.style.display !== 'none';
+  return node;
 }
 
 // ============================================================================
@@ -918,7 +930,10 @@ export async function renderView(c, sub) {
   else if (sub === 'terminal') act = 'tools';
   if (!SUBS.has(act)) act = 'dhcp';
 
-  const vs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, sTab: 'local' }, host = st();
+  const defVs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, sTab: 'local' };
+  const vs = c?.viewState ? (c.viewState.svc ||= defVs) : defVs;
+  const host = st(), root = st(host);
+  root._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
   let pG = 0;
   async function paint() {
     const g = ++pG;
@@ -929,5 +944,5 @@ export async function renderView(c, sub) {
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }
   }
   await paint();
-  return st(host);
+  return root;
 }

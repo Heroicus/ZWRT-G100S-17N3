@@ -45,6 +45,7 @@ export function createStore(initial = {}) {
     mobileNavOpen: false,
     sseStatus: 'closed', // 'closed' | 'connecting' | 'connected' | 'reconnecting'
     sseLastSeq: 0,
+    livePaused: false,
     health: null,
     capabilities: null,
     overview: null,

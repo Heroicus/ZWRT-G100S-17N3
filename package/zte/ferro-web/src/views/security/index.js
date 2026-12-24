@@ -350,7 +350,8 @@ function openSnatModal(ctx, ex, zones, reload) {
 }
 
 async function renderFirewallView(ctx) {
-  let subTab = 'rules';
+  const vs = ctx?.viewState || {};
+  let subTab = ['rules', 'zones', 'snat'].includes(vs.fwSubTab) ? vs.fwSubTab : 'rules';
   const { host, refresh } = createRevMount(async (reload) => {
     const rp = isReplay(ctx);
     const [fwRes, rRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}firewall`), ctx.api.get(`${SEC_API}rules`)]);
@@ -390,7 +391,7 @@ async function renderFirewallView(ctx) {
     const subHost = stk();
     const paintSub = () => {
       clearEl(subHost);
-      subHost.appendChild(renderTabs([{ id: 'rules', label: `通信规则 (${rules.length})` }, { id: 'zones', label: `网络区域 (${zones.length})` }, { id: 'snat', label: `SNAT 转换 (${snat.length})` }], subTab, (id) => { subTab = id; paintSub(); }));
+      subHost.appendChild(renderTabs([{ id: 'rules', label: `通信规则 (${rules.length})` }, { id: 'zones', label: `网络区域 (${zones.length})` }, { id: 'snat', label: `SNAT 转换 (${snat.length})` }], subTab, (id) => { subTab = vs.fwSubTab = id; paintSub(); }));
       if (subTab === 'rules') {
         subHost.appendChild(rOk ? renderCard(
           mkHead(headB('通信规则', enR ? 'ok' : 'muted', `${enR}/${rules.length} 启用`), sBtn('+ 新建规则', 'btn-sm btn-primary', () => openRuleModal(ctx, null, zones, reload), rp)),
@@ -783,11 +784,15 @@ async function renderDdnstoTab(ctx, reload) {
 }
 
 async function renderAccessView(ctx, init = 'account') {
-  let tab = ['account', 'ssh', 'ddnsto'].includes(init) ? init : 'account';
+  const vs = ctx?.viewState || {};
+  let tab = ['account', 'ssh', 'ddnsto'].includes(vs.accTab) ? vs.accTab : (['account', 'ssh', 'ddnsto'].includes(init) ? init : 'account');
+  vs.accTab = tab;
   const { host, refresh } = createRevMount(async (reload) => {
-    const tabs = renderTabs([{ id: 'account', label: '密码与会话' }, { id: 'ssh', label: 'SSH 与 HTTPS' }, { id: 'ddnsto', label: 'DDNSTO 远程' }], tab, (id) => { if (id !== tab) { tab = id; reload(); } });
+    ctx.sse?.setTopics?.(tab === 'account' ? ['access'] : []);
+    const tabs = renderTabs([{ id: 'account', label: '密码与会话' }, { id: 'ssh', label: 'SSH 与 HTTPS' }, { id: 'ddnsto', label: 'DDNSTO 远程' }], tab, (id) => { if (id !== tab) { tab = vs.accTab = id; reload(); } });
     return stk(tabs, tab === 'ssh' ? await renderSshTab(ctx, reload) : tab === 'ddnsto' ? await renderDdnstoTab(ctx, reload) : await renderAccountTab(ctx, reload));
   });
+  host._sseBusy = () => tab !== 'account';
   await refresh();
   return host;
 }

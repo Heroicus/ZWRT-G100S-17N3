@@ -208,6 +208,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
   const cntBdg = bdg('info', `${pkgs.length} 个`);
   const cardHost = h('div', null); const tblHost = h('div', null); const srcHost = h('div', null); const cmdHost = h('div', null);
+  let busyOps = 0;
 
   function showCmd(title, out, tone = 'info') {
     clr(cmdHost);
@@ -223,6 +224,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     if (locked) return;
     const orig = b.textContent;
     b.disabled = true; b.textContent = action === 'install' ? '安装中…' : '执行中…';
+    busyOps += 1;
     try {
       const r = await api.post('/api/system/packages', spec ? { action, package: spec, name: spec } : { action }, action === 'install' || action === 'update' ? T180 : T60);
       const out = r?.output || r?.stdout || r?.stderr || '';
@@ -238,6 +240,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     } catch (e) {
       const m = errS(e); showCmd('操作失败', m, 'danger'); store.toast(`失败：${m}`, 'danger');
       b.disabled = locked; b.textContent = orig;
+    } finally {
+      busyOps = Math.max(0, busyOps - 1);
     }
   }
 
@@ -247,11 +251,13 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const eB = h('div', null);
     const go = btn('确认卸载', 'btn-danger', async () => {
       clr(eB); go.disabled = true; go.textContent = '卸载中…';
+      busyOps += 1;
       try {
         const r = await api.post('/api/system/packages', { action: 'remove', package: rmName, name: rmName }, T60);
         if (r?.ok === false || (r?.exit_code != null && +r.exit_code !== 0)) throw new Error(r?.message || r?.error || r?.output || `退出码 ${r.exit_code}`);
         store.closeModal(); store.toast(`已卸载 ${pkg.zh_name || rmName}`, 'warn'); await reload();
       } catch (e) { eB.appendChild(alrt('danger', '卸载失败', errS(e))); go.disabled = false; go.textContent = '确认卸载'; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
     });
     store.openModal('确认卸载软件包', stk(12, alrt('warn', '卸载确认', `确定卸载「${pkg.zh_name || rmName}」(${rmName})？`), eB), mFoot(ctx, go));
   }
@@ -320,6 +326,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         clr(eB);
         const orig = b ? b.textContent : '';
         if (b) { b.disabled = true; b.textContent = '执行中…'; }
+        busyOps += 1;
         try {
           const r = await api.post('/api/system/app-config', { app: id, ...pl }, T60);
           if (r?.ok === false) throw new Error(r?.message || r?.error || '操作失败');
@@ -332,6 +339,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           const m = errS(e); eB.appendChild(alrt('danger', '执行失败', m)); store.toast(`失败：${m}`, 'danger');
           if (b) { b.disabled = locked; b.textContent = orig; }
           return false;
+        } finally {
+          busyOps = Math.max(0, busyOps - 1);
         }
       }
 
@@ -589,6 +598,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     if (locked) return;
     const orig = b.textContent;
     b.disabled = true; b.textContent = '安装中…';
+    busyOps += 1;
     try {
       const r = await api.post('/api/system/app-config', { app: 'mihomo', action: 'install_mihomo' }, T180);
       if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
@@ -597,6 +607,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     } catch (e) {
       const m = errS(e); showCmd('Mihomo 安装异常', m, 'danger'); store.toast(`安装失败：${m}`, 'danger');
       b.disabled = locked; b.textContent = orig;
+    } finally {
+      busyOps = Math.max(0, busyOps - 1);
     }
   }
 
@@ -702,6 +714,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const q = qIn.value.trim();
     if (!q || q.startsWith('-') || q.length > 96) { store.toast('请输入有效关键词', 'warn'); return; }
     sBtn.disabled = true; sBtn.textContent = '搜索中…'; clr(srcHost);
+    busyOps += 1;
     try {
       const r = await api.post('/api/system/packages', { action: 'search', query: q, keyword: q, package: q }, T60);
       const raw = Array.isArray(r?.results) ? r.results : Array.isArray(r?.packages) ? r.packages : [];
@@ -725,7 +738,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       } else pts.push(h('div', { class: 'empty-box' }, `未找到「${q}」`));
       srcHost.appendChild(stk(8, ...pts));
     } catch (e) { srcHost.appendChild(alrt('danger', '搜索失败', errS(e))); }
-    finally { sBtn.disabled = locked; sBtn.textContent = '搜索软件源'; }
+    finally { busyOps = Math.max(0, busyOps - 1); sBtn.disabled = locked; sBtn.textContent = '搜索软件源'; }
   });
 
   const updBtn = dBtn('刷新软件源', 'btn-sm', () => pkgOp(updBtn, 'update', '', '软件源索引已刷新'));
@@ -753,11 +766,13 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   paintGrid();
   if (stateRef.apkOpen || fKw) paintApk();
 
-  return stk(16,
+  const root = stk(16,
     renderCard(
       hd(row(8, h('h3', null, '应用商店'), bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instN}` : `已装 ${instN} · 运行中 ${runN}`)), updBtn),
       stk(12, locked ? alrt('info', '只读回放模式', '已锁定安装、配置与卸载。') : null,
         cfgErr ? alrt('warn', '运行态检测异常', stk(8, h('span', null, cfgErr), btn('重试', 'btn-sm', reload))) : null,
         row(8, qIn, sBtn), srcHost, cmdHost, catBar, cardHost)),
     apkDet);
+  root._sseBusy = () => busyOps > 0 || Boolean(srcHost.firstChild || srcHost.children?.length) || Boolean(cmdHost.firstChild || cmdHost.children?.length);
+  return root;
 }

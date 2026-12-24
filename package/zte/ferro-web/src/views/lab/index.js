@@ -11,6 +11,7 @@ import {
   fmtBytes,
   fmtHwOffloadRatio,
   ponInfo,
+  preserveUiState,
   renderAlert,
   renderBadge as rb,
   renderCard,
@@ -380,7 +381,47 @@ async function renderHwDiagTab(ctx) {
   }
 
   await load(false);
-  subRoute(ctx, box, 'hwdiag', (s, ch) => { if (ch.includes('overview') && s.overview && s.overview !== st.ov) { st.ov = s.overview; st.upd = nowS(); paint(); } });
+  let left = false;
+  let seen = box.isConnected === true;
+  let unsubDiag = null;
+  const stopSse = () => {
+    left = true;
+    if (unsubDiag) {
+      const f = unsubDiag;
+      unsubDiag = null;
+      f();
+    }
+  };
+  const unsubRoute = subRoute(ctx, box, 'hwdiag', (s, ch) => {
+    if (ch.includes('overview') && s.overview && s.overview !== st.ov) {
+      st.ov = s.overview;
+      if (st.errs.length) st.errs = st.errs.filter((e) => e.key !== 'ov');
+      st.upd = nowS();
+      preserveUiState(box, paint);
+    }
+  }, stopSse);
+  unsubDiag = ctx.sse?.onTopic?.('hwdiag.delta', (payload) => {
+    if (left) return;
+    if (box.isConnected === true) seen = true;
+    const cur = ctx.store?.getState?.();
+    const loggedOut = Boolean(cur?.auth?.checked && cur?.auth?.authenticated === false);
+    if ((seen && box.isConnected === false) || loggedOut) {
+      unsubRoute();
+      stopSse();
+      return;
+    }
+    if (cur?.viewMode === 'replay' || ctx.api?.isReplayMode?.() || cur?.livePaused) return;
+    if (payload && typeof payload === 'object') {
+      st.diag = payload;
+      if (st.errs.length) st.errs = st.errs.filter((e) => e.key !== 'diag');
+      st.upd = nowS();
+      preserveUiState(box, paint);
+    }
+  }) || null;
+  box._cleanup = () => {
+    unsubRoute();
+    stopSse();
+  };
   return box;
 }
 
@@ -747,7 +788,7 @@ async function renderBlackboxTab(ctx) {
   }
 
   await load(false, 'auto');
-  subRoute(ctx, box, 'blackbox', (st, ch) => {
+  const unsubRoute = subRoute(ctx, box, 'blackbox', (st, ch) => {
     if (ch.includes('viewMode') && st.viewMode === 'live' && (!bb.fol || bb.src === 'freeze')) {
       stop(); bb.fol = true;
       if (bb.src === 'freeze') { bb.src = 'ring'; bb.selSeq = null; load(false, 'ring'); return; }
@@ -765,12 +806,18 @@ async function renderBlackboxTab(ctx) {
       if (bb.fol) { bb.selSeq = nf.seq; paint(); }
     }
   }, cleanup);
+  box._cleanup = () => {
+    unsubRoute();
+    cleanup();
+  };
 
   return box;
 }
 
 export async function renderView(ctx, sub) {
   const host = D('stack');
+  host._handlesSse = true;
+  host._cleanup = () => { for (const ch of host.children || []) ch?._cleanup?.(); };
   try { host.appendChild(sub === 'blackbox' ? await renderBlackboxTab(ctx) : await renderHwDiagTab(ctx)); }
   catch (e) { host.appendChild(renderAlert('danger', '硬件诊断加载失败', errMsg(e))); }
   return host;

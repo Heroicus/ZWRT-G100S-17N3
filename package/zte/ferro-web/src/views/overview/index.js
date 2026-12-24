@@ -2,7 +2,7 @@
 // FerroOS 4.2 Overview — Zero-Rebuild In-Place Patching & Honest Telemetry
 
 import {
-  h, clearEl, createAutoRefresh, ponInfo, fmtBytes, fmtBitRate, fmtSpeedPair, fmtDuration,
+  h, clearEl, createAutoRefresh, preserveUiState, ponInfo, fmtBytes, fmtBitRate, fmtSpeedPair, fmtDuration,
   fmtHwOffloadRatio, renderAlert, renderBadge, renderCard, renderDataTable,
   renderSignalBars, renderTabs,
 } from '../../lib/ui-kit.js';
@@ -821,6 +821,12 @@ async function renderConnectionsSub(ctx, root) {
     ], list, rows.length ? '无匹配连接' : '暂无活跃连接'));
   }
 
+  function applyData(d) {
+    rows = (Array.isArray(d?.connections) ? d.connections : []).sort((a, b) => +(b.bytes || 0) - +(a.bytes || 0));
+    ok = d?.complete !== false;
+    err = '';
+    preserveUiState(host, paint);
+  }
   async function load(silent = false) {
     if (!silent) { refB.disabled = true; txt(refB, '刷新中…'); }
     err = '';
@@ -829,11 +835,11 @@ async function renderConnectionsSub(ctx, root) {
       rows = (Array.isArray(d?.connections) ? d.connections : []).sort((a, b) => +(b.bytes || 0) - +(a.bytes || 0));
       ok = d?.complete !== false;
     } catch (e) { if (!silent) { err = String(e?.message || e || '请求失败'); rows = []; } }
-    finally { if (!silent) { refB.disabled = false; txt(refB, '刷新'); } paint(); }
+    finally { if (!silent) { refB.disabled = false; txt(refB, '刷新'); } preserveUiState(host, paint); }
   }
-  const liveRef = createAutoRefresh({ root, ctx, intervalMs: 5000, onTick: () => load(true) });
+  createAutoRefresh({ root, ctx, event: 'connections.delta', onData: applyData, intervalMs: 5000, onTick: () => load(true) });
   paintTabs(); await load(false);
-  return renderCard(cardHead('活跃连接', bdg, el('div', 'row', liveRef.el, refB)), el('div', 'stack', el('div', 'spread', el('div', 'row', tabsH, sub), qIn), errH, host));
+  return renderCard(cardHead('活跃连接', bdg, refB), el('div', 'stack', el('div', 'spread', el('div', 'row', tabsH, sub), qIn), errH, host));
 }
 
 /* ── Sub-View: System Resources (Lean Declarative + Honest Telemetry) ── */
@@ -924,6 +930,7 @@ export async function renderView(ctx, subRoute) {
 
   const tab = subRoute === 'connections' ? 'connections' : subRoute === 'resources' ? 'resources' : 'overview';
   const wrap = el('div', 'stack');
+  wrap._handlesSse = true;
   if (tab === 'connections') { wrap.appendChild(await renderConnectionsSub(ctx, wrap)); return wrap; }
 
   let ov = ctx.store.getState().overview || null, err = '';

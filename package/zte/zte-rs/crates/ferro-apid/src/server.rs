@@ -66,8 +66,8 @@ use crate::domains_ops::{
     handle_task_cancel, handle_task_get, handle_tx_ledger, handle_upnp_get, handle_upnp_post,
 };
 use crate::http::{
-    extract_json_string, next_request_id, normalize_api_path, read_http_request, HttpRequest,
-    HttpResponse, ReadHttpError,
+    extract_json_bool, extract_json_string, extract_json_u64, next_request_id, normalize_api_path,
+    read_http_request, HttpRequest, HttpResponse, ReadHttpError,
 };
 use crate::infra::sys::write_file_atomic;
 use crate::receipt::EvidenceLevel;
@@ -77,8 +77,15 @@ use crate::snapshot::{
     DEFAULT_SNAPSHOT_TTL_MS,
 };
 use crate::sse::{
-    format_sse_frame, SseBus, SseCloseReason, SseRecv, DEFAULT_CLIENT_QUEUE_CAP,
-    DEFAULT_MAX_SSE_CLIENTS, DEFAULT_SSE_RETRY_MS, SSE_HEARTBEAT_WIRE,
+    format_sse_frame, format_topics_list, parse_topics_csv, parse_topics_json, SseBus,
+    SseCloseReason, SseRecv, TopicMask, DEFAULT_CLIENT_QUEUE_CAP, DEFAULT_MAX_SSE_CLIENTS,
+    DEFAULT_SSE_RETRY_MS, SSE_HEARTBEAT_WIRE, TOPIC_ACCESS, TOPIC_APPS, TOPIC_APP_STORE,
+    TOPIC_CLIENTS, TOPIC_CLIENTS_POLICY, TOPIC_CONNECTIONS, TOPIC_DDNS, TOPIC_DEFAULT_LEGACY,
+    TOPIC_DHCP, TOPIC_DMESG, TOPIC_DNS, TOPIC_FIREWALL, TOPIC_FTTR, TOPIC_HISTORY, TOPIC_HWDIAG,
+    TOPIC_INTERFACES, TOPIC_IPTV, TOPIC_LAN, TOPIC_LOGS, TOPIC_MESH, TOPIC_MULTIWAN, TOPIC_NAT,
+    TOPIC_OVERVIEW, TOPIC_PON, TOPIC_PORTAL, TOPIC_PPPOE, TOPIC_PROCESSES, TOPIC_PROXY, TOPIC_QOS,
+    TOPIC_RADIOS, TOPIC_ROAMING, TOPIC_STORAGE, TOPIC_SYS_BACKUP, TOPIC_SYS_GENERAL,
+    TOPIC_SYS_SERVICES, TOPIC_TOOLS, TOPIC_UPNP, TOPIC_VPN, TOPIC_WIREGUARD,
 };
 
 pub const DEFAULT_UNIX_SOCK_PATH: &str = "/run/ferro/apid.sock";
@@ -88,7 +95,7 @@ pub const DEFAULT_WWW_ROOT: &str = "/www";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 const OVERVIEW_SSE_INTERVAL_MS: u64 = 3_000;
-const CLIENTS_SSE_INTERVAL_MS: u64 = 6_000;
+const CLIENTS_SSE_INTERVAL_MS: u64 = 4_000;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Build the canonical `/api/overview` JSON payload shared identically by REST
@@ -407,6 +414,7 @@ pub struct ApidHandle {
     accept_thread: Option<JoinHandle<()>>,
     tcp_accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
+    sse_pub_thread: Option<JoinHandle<()>>,
     discovery_thread: Option<JoinHandle<()>>,
 }
 
@@ -498,6 +506,9 @@ impl ApidHandle {
             let _ = h.join();
         }
         if let Some(h) = self.sampler_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.sse_pub_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.discovery_thread.take() {
@@ -598,6 +609,13 @@ impl ApidServer {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || run_unattended_blackbox_loop(sampler_shared))?;
 
+        // 1a. On-demand route-scoped SSE topic publisher (0 viewers / 0 topics -> 0 wakeups, 0% CPU)
+        let sse_pub_shared = Arc::clone(&shared);
+        let sse_pub_thread = thread::Builder::new()
+            .name("ferro-sse-pub".to_string())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || run_on_demand_sse_publisher(sse_pub_shared))?;
+
         // 1b. Live-only low-priority LAN device discovery thread (mDNS / SSDP / NetBIOS, 120s cycle)
         let discovery_thread = if shared.cfg.sysroot.is_none() {
             let disc_shared = Arc::clone(&shared);
@@ -659,6 +677,7 @@ impl ApidServer {
             accept_thread: Some(accept_thread),
             tcp_accept_thread,
             sampler_thread: Some(sampler_thread),
+            sse_pub_thread: Some(sse_pub_thread),
             discovery_thread,
         })
     }
@@ -709,11 +728,6 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     }
 
     let (lock, cvar) = &shared.stop_signal;
-    let mut prev_viewers: usize = 0;
-    let mut last_overview_ms: u64 = 0;
-    let mut last_overview_hash: u64 = 0;
-    let mut last_clients_ms: u64 = 0;
-    let mut last_clients_hash: u64 = 0;
     let mut last_net_tx_id: Option<String> = None;
     let mut stopped = lock.lock().unwrap();
     while !*stopped && !shared.stop.load(Ordering::Acquire) {
@@ -760,11 +774,8 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             bb.record_raw(raw, active_viewers)
         };
         if active_viewers == 0 {
-            // Unattended 0-viewer invariant: strictly ZERO overview/clients sampling,
-            // ZERO SHM viewer heartbeat touch, ZERO SSE publish.
-            prev_viewers = 0;
-            last_overview_ms = 0;
-            last_clients_ms = 0;
+            // Unattended 0-viewer invariant: strictly ZERO SHM viewer heartbeat touch,
+            // ZERO SSE publish.
             last_net_tx_id = None;
         } else {
             let mut frame_json = JsonWriter::with_capacity(256);
@@ -787,39 +798,6 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                 w.end_obj();
                 w.into_string()
             });
-
-            if prev_viewers == 0 {
-                // Newly connected streams already received immediate bootstrap frames in
-                // `handle_sse_stream`; start periodic 3s/6s delta cadences from this tick.
-                last_overview_ms = now_ms;
-                last_clients_ms = now_ms;
-            }
-            prev_viewers = active_viewers;
-
-            if now_ms.saturating_sub(last_overview_ms) >= OVERVIEW_SSE_INTERVAL_MS {
-                let payload = build_overview_payload_json(&shared, sysroot, now_ms);
-                let h = hash_json_ignoring_volatile_ts(&payload);
-                if h != last_overview_hash {
-                    shared.sse.publish("overview.delta", payload);
-                    last_overview_hash = h;
-                }
-                last_overview_ms = now_ms;
-            }
-
-            if now_ms.saturating_sub(last_clients_ms) >= CLIENTS_SSE_INTERVAL_MS {
-                let payload = build_clients_list_json(
-                    sysroot,
-                    &shared.tx_state_dir,
-                    &shared.hw_slots,
-                    &board_caps,
-                );
-                let h = hash_json_ignoring_volatile_ts(&payload);
-                if h != last_clients_hash {
-                    shared.sse.publish("clients.delta", payload);
-                    last_clients_hash = h;
-                }
-                last_clients_ms = now_ms;
-            }
 
             if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
                 publish_tx_state_event(
@@ -855,6 +833,257 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         }
         let (guard, _) = cvar.wait_timeout(stopped, interval).unwrap();
         stopped = guard;
+    }
+}
+
+fn synthetic_get_req(path: &str, query: &str) -> HttpRequest {
+    HttpRequest {
+        method: "GET".to_string(),
+        target: if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        },
+        path: path.to_string(),
+        query: query.to_string(),
+        headers: std::collections::BTreeMap::new(),
+        body: Vec::new(),
+    }
+}
+
+fn response_ok_json(resp: HttpResponse) -> Option<String> {
+    if resp.status == 200 {
+        String::from_utf8(resp.body).ok()
+    } else {
+        None
+    }
+}
+
+struct SseTopicSpec {
+    bit: TopicMask,
+    event: &'static str,
+    interval_ms: u64,
+}
+
+const SSE_TOPIC_SPECS: &[SseTopicSpec] = &[
+    SseTopicSpec { bit: TOPIC_OVERVIEW, event: "overview.delta", interval_ms: OVERVIEW_SSE_INTERVAL_MS },
+    SseTopicSpec { bit: TOPIC_CLIENTS, event: "clients.delta", interval_ms: CLIENTS_SSE_INTERVAL_MS },
+    SseTopicSpec { bit: TOPIC_CONNECTIONS, event: "connections.delta", interval_ms: 3_000 },
+    SseTopicSpec { bit: TOPIC_PON, event: "pon.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_INTERFACES, event: "interfaces.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_MULTIWAN, event: "multiwan.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_IPTV, event: "iptv.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_RADIOS, event: "radios.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_ROAMING, event: "roaming.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_MESH, event: "mesh.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_FTTR, event: "fttr.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_QOS, event: "qos.delta", interval_ms: 3_000 },
+    SseTopicSpec { bit: TOPIC_APPS, event: "apps.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_HISTORY, event: "history.delta", interval_ms: 10_000 },
+    SseTopicSpec { bit: TOPIC_PROXY, event: "proxy.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_WIREGUARD, event: "wireguard.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_VPN, event: "vpn.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_FIREWALL, event: "firewall.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_NAT, event: "nat.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_ACCESS, event: "access.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_DHCP, event: "dhcp.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_DNS, event: "dns.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_LAN, event: "lan.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_PORTAL, event: "portal.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_PPPOE, event: "pppoe.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_DDNS, event: "ddns.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_UPNP, event: "upnp.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_STORAGE, event: "storage.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_TOOLS, event: "tools.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_SYS_GENERAL, event: "sys_general.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_APP_STORE, event: "app_store.delta", interval_ms: 5_000 },
+    SseTopicSpec { bit: TOPIC_SYS_SERVICES, event: "sys_services.delta", interval_ms: 4_000 },
+    SseTopicSpec { bit: TOPIC_LOGS, event: "logs.delta", interval_ms: 2_000 },
+    SseTopicSpec { bit: TOPIC_DMESG, event: "dmesg.delta", interval_ms: 3_000 },
+    SseTopicSpec { bit: TOPIC_PROCESSES, event: "processes.delta", interval_ms: 3_000 },
+    SseTopicSpec { bit: TOPIC_SYS_BACKUP, event: "sys_backup.delta", interval_ms: 6_000 },
+    SseTopicSpec { bit: TOPIC_HWDIAG, event: "hwdiag.delta", interval_ms: 3_000 },
+    SseTopicSpec { bit: TOPIC_CLIENTS_POLICY, event: "clients_policy.delta", interval_ms: 5_000 },
+];
+
+fn sample_topic_payload(
+    bit: TopicMask,
+    shared: &Arc<SharedState>,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    now_ms: u64,
+) -> Option<String> {
+    match bit {
+        TOPIC_OVERVIEW => Some(build_overview_payload_json(shared, sysroot, now_ms)),
+        TOPIC_CLIENTS => Some(build_clients_list_json(
+            sysroot,
+            &shared.tx_state_dir,
+            &shared.hw_slots,
+            board,
+        )),
+        TOPIC_CONNECTIONS => {
+            let req = synthetic_get_req("/api/overview/connections", "limit=200");
+            response_ok_json(handle_overview_connections(&req, sysroot, board))
+        }
+        TOPIC_PON => response_ok_json(handle_wan_pon_get(sysroot, &shared.tx_state_dir, board)),
+        TOPIC_INTERFACES => response_ok_json(handle_wan_interfaces_get(sysroot, board)),
+        TOPIC_MULTIWAN => response_ok_json(handle_wan_multiwan(sysroot, board)),
+        TOPIC_IPTV => response_ok_json(handle_wan_iptv_get(sysroot, &shared.tx_state_dir, board)),
+        TOPIC_RADIOS => response_ok_json(handle_wireless_radios_get(sysroot, board)),
+        TOPIC_ROAMING => response_ok_json(handle_wireless_roaming_get(sysroot, board)),
+        TOPIC_MESH => response_ok_json(handle_wireless_mesh_get(sysroot, board)),
+        TOPIC_FTTR => response_ok_json(handle_fttr_status(sysroot, board)),
+        TOPIC_QOS => response_ok_json(handle_traffic_qos_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_APPS => response_ok_json(handle_traffic_apps_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_HISTORY => {
+            let req = synthetic_get_req("/api/traffic/history", "range=24h");
+            response_ok_json(crate::traffic_stats::handle_traffic_history_get(
+                &req, sysroot, board,
+            ))
+        }
+        TOPIC_PROXY => response_ok_json(crate::ipsec_gw::handle_security_ipsec_gw_get(sysroot, board)),
+        TOPIC_WIREGUARD => response_ok_json(crate::wireguard::handle_security_wireguard_get(sysroot, board)),
+        TOPIC_VPN => response_ok_json(handle_security_ipsec_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_FIREWALL => {
+            let (_, gen, _) = read_tx_health(sysroot);
+            response_ok_json(handle_security_firewall_get(sysroot, gen, board))
+        }
+        TOPIC_NAT => response_ok_json(handle_security_nat_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_ACCESS => response_ok_json(handle_security_sessions_get(
+            &shared.auth,
+            realtime_sec(),
+            None,
+            board,
+        )),
+        TOPIC_DHCP => response_ok_json(handle_services_dhcp_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_DNS => response_ok_json(handle_services_dns_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_LAN => response_ok_json(handle_services_lan(sysroot, board)),
+        TOPIC_PORTAL => response_ok_json(crate::gateway_opt::handle_portal_admin_get(sysroot, board)),
+        TOPIC_PPPOE => response_ok_json(crate::gateway_opt::handle_pppoe_server_get(sysroot, board)),
+        TOPIC_DDNS => response_ok_json(handle_services_ddns_get(sysroot, board)),
+        TOPIC_UPNP => response_ok_json(handle_upnp_get(sysroot, &shared.tx_state_dir, board)),
+        TOPIC_STORAGE => response_ok_json(crate::storage_ksmbd::handle_services_storage_get(
+            sysroot, board,
+        )),
+        TOPIC_TOOLS => response_ok_json(handle_services_tools_get(
+            sysroot,
+            &shared.tx_state_dir,
+            board,
+        )),
+        TOPIC_SYS_GENERAL => response_ok_json(handle_system_general_get(sysroot, board)),
+        TOPIC_APP_STORE => {
+            let req = synthetic_get_req("/api/system/app-config", "app=all");
+            response_ok_json(crate::app_store::handle_app_config_get(&req, sysroot, board))
+        }
+        TOPIC_SYS_SERVICES => response_ok_json(handle_system_services_get(sysroot, board)),
+        TOPIC_LOGS => response_ok_json(handle_system_logs(sysroot, false, board)),
+        TOPIC_DMESG => response_ok_json(handle_system_logs(sysroot, true, board)),
+        TOPIC_PROCESSES => response_ok_json(handle_system_processes(sysroot, board)),
+        TOPIC_SYS_BACKUP => response_ok_json(handle_system_backup_status(sysroot, board)),
+        TOPIC_HWDIAG => response_ok_json(handle_lab_hwdiag(
+            sysroot,
+            &shared.hw_slots,
+            &shared.snapshots,
+            board,
+        )),
+        TOPIC_CLIENTS_POLICY => response_ok_json(crate::ikuai_ctrl::handle_ikuai_get(sysroot, board)),
+        _ => None,
+    }
+}
+
+/// On-demand route-scoped SSE topic publisher:
+/// - Sleeps indefinitely with 0 wakeups and 0% CPU when `active_topics_mask == 0`.
+/// - Samples ONLY topics currently subscribed by at least one live viewer.
+/// - Deduplicates every topic via FNV-1a content hash so unchanged payloads emit 0 bytes.
+fn run_on_demand_sse_publisher(shared: Arc<SharedState>) {
+    let board_caps = BoardCapabilities::detect(shared.cfg.sysroot.as_deref());
+    let mut topic_gen: u64 = 0;
+    let mut prev_mask: TopicMask = 0;
+    let mut last_ms = [0u64; 38];
+    let mut last_hash = [0u64; 38];
+    let mut next_wait = Duration::from_millis(1000);
+
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let (active_mask, force_mask, is_shutdown) =
+            shared.sse.wait_for_topic_wakeup(&mut topic_gen, next_wait);
+        if is_shutdown || shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let now_ms = monotonic_ms();
+        let sysroot = shared.snapshots.sysroot();
+        let mut min_remaining_ms = u64::MAX;
+
+        for (i, spec) in SSE_TOPIC_SPECS.iter().enumerate() {
+            let is_active = (active_mask & spec.bit) != 0;
+            let was_active = (prev_mask & spec.bit) != 0;
+            if !is_active {
+                if was_active {
+                    last_ms[i] = 0;
+                    last_hash[i] = 0;
+                }
+                continue;
+            }
+            let forced = (force_mask & spec.bit) != 0;
+            if !was_active && !forced {
+                // Newly opened view already performed its initial REST GET (or bootstrap push);
+                // start periodic cadence cleanly from now instead of double-sampling at t=0.
+                last_ms[i] = now_ms;
+                last_hash[i] = 0;
+                min_remaining_ms = min_remaining_ms.min(spec.interval_ms);
+                continue;
+            }
+            let elapsed = now_ms.saturating_sub(last_ms[i]);
+            if forced || elapsed >= spec.interval_ms {
+                if let Some(payload) =
+                    sample_topic_payload(spec.bit, &shared, sysroot, &board_caps, now_ms)
+                {
+                    let h = hash_json_ignoring_volatile_ts(&payload);
+                    if forced || h != last_hash[i] {
+                        shared.sse.publish(spec.event, payload);
+                        last_hash[i] = h;
+                    }
+                }
+                last_ms[i] = monotonic_ms();
+                min_remaining_ms = min_remaining_ms.min(spec.interval_ms);
+            } else {
+                min_remaining_ms = min_remaining_ms.min(spec.interval_ms.saturating_sub(elapsed));
+            }
+        }
+
+        prev_mask = active_mask;
+        next_wait = if active_mask == 0 || min_remaining_ms == u64::MAX {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(min_remaining_ms.clamp(200, 10_000))
+        };
     }
 }
 
@@ -1748,7 +1977,16 @@ fn handle_sse_stream(
         .header("last-event-id")
         .and_then(|v| v.trim().parse::<u64>().ok());
 
-    let sub = match shared.sse.subscribe(session_id, last_event_id) {
+    let topics_param = req.query_param("topics");
+    let topics_mask = match topics_param {
+        Some(raw) => parse_topics_csv(raw),
+        None => TOPIC_DEFAULT_LEGACY,
+    };
+
+    let sub = match shared
+        .sse
+        .subscribe_with_topics(session_id, last_event_id, topics_mask)
+    {
         Ok(s) => s,
         Err(_) => {
             let _ = HttpResponse::error_json_reason(
@@ -1779,22 +2017,42 @@ fn handle_sse_stream(
         return;
     }
 
-    // Immediate zero-fork bootstrap push for fresh EventSource sessions (skip on Last-Event-ID
-    // resume so replayed missed events are delivered first without delay).
-    if last_event_id.is_none() {
+    if topics_param.is_some() {
+        let mut hw = JsonWriter::with_capacity(128);
+        hw.begin_obj();
+        hw.kv_u64("stream_id", sub.sub_id());
+        hw.key("topics");
+        hw.begin_arr();
+        for name in format_topics_list(topics_mask) {
+            hw.val_str(name);
+        }
+        hw.end_arr();
+        hw.end_obj();
+        let hello = format!("event: stream.hello\ndata: {}\n\n", hw.into_string());
+        if stream.write_all(hello.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+    }
+
+    // Immediate zero-fork bootstrap push ONLY for subscribed topics on fresh EventSource sessions.
+    if last_event_id.is_none() && (topics_mask & (TOPIC_OVERVIEW | TOPIC_CLIENTS)) != 0 {
         let sysroot = shared.snapshots.sysroot();
         let board = BoardCapabilities::detect(sysroot);
         let head_id = shared.sse.next_event_id().saturating_sub(1);
-        let ov_payload = build_overview_payload_json(shared, sysroot, monotonic_ms());
-        let ov_frame = format_bootstrap_sse_frame("overview.delta", &ov_payload, head_id);
-        if stream.write_all(ov_frame.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
+        if (topics_mask & TOPIC_OVERVIEW) != 0 {
+            let ov_payload = build_overview_payload_json(shared, sysroot, monotonic_ms());
+            let ov_frame = format_bootstrap_sse_frame("overview.delta", &ov_payload, head_id);
+            if stream.write_all(ov_frame.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
         }
-        let cl_payload =
-            build_clients_list_json(sysroot, &shared.tx_state_dir, &shared.hw_slots, &board);
-        let cl_frame = format_bootstrap_sse_frame("clients.delta", &cl_payload, head_id);
-        if stream.write_all(cl_frame.as_bytes()).is_err() || stream.flush().is_err() {
-            return;
+        if (topics_mask & TOPIC_CLIENTS) != 0 {
+            let cl_payload =
+                build_clients_list_json(sysroot, &shared.tx_state_dir, &shared.hw_slots, &board);
+            let cl_frame = format_bootstrap_sse_frame("clients.delta", &cl_payload, head_id);
+            if stream.write_all(cl_frame.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
         }
     }
 
@@ -1994,7 +2252,7 @@ fn dispatch_rest(
                 req.header("sec-fetch-site"),
                 allow_proxy_host,
                 req.header(CSRF_HEADER_NAME),
-                if req.path == "/api/auth/logout" {
+                if req.path == "/api/auth/logout" || req.path == "/api/stream/topics" {
                     None
                 } else {
                     req.header("x-ferro-view-mode")
@@ -2033,6 +2291,33 @@ fn dispatch_rest(
         w.kv_u64("disconnected_sse", disconnected_sse as u64);
         w.end_obj();
         return HttpResponse::json(200, w.into_string()).with_header("Set-Cookie", clear);
+    }
+
+    // 5c. Dynamic per-stream SSE topic switching (0 reconnects, 0 viewers = 0 CPU)
+    if req.method == "POST" && req.path == "/api/stream/topics" {
+        let body_str = std::str::from_utf8(&req.body).unwrap_or("");
+        let topics_mask = parse_topics_json(body_str).unwrap_or(0);
+        let stream_id = extract_json_u64(body_str, "stream_id");
+        let refresh = extract_json_bool(body_str, "refresh").unwrap_or(false);
+        let sess_id = session_opt
+            .as_ref()
+            .map(|s| s.session_id.as_str())
+            .unwrap_or("anonymous");
+        let updated = shared
+            .sse
+            .update_session_topics(sess_id, stream_id, topics_mask, refresh);
+        let mut w = JsonWriter::with_capacity(256);
+        w.begin_obj();
+        w.kv_bool("ok", true);
+        w.kv_u64("updated", updated as u64);
+        w.key("topics");
+        w.begin_arr();
+        for name in format_topics_list(topics_mask) {
+            w.val_str(name);
+        }
+        w.end_arr();
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
     }
 
     // 5b. Set / change admin password (requires valid session + Origin + CSRF + non-replay)
@@ -3653,6 +3938,127 @@ mod tests {
         );
         assert!(header_val(&hhtml, "ETag").is_some());
 
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_demand_sse_topics_switch_dynamically_and_isolate_streams() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-apid-topics-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sys = dir.join("sysroot");
+        let _ = fs::create_dir_all(sys.join("proc"));
+        let _ = fs::write(sys.join("proc/meminfo"), "MemTotal: 409600 kB\nMemAvailable: 204800 kB\n");
+        let mut cfg = ApidConfig::default();
+        cfg.socket_path = dir.join("apid.sock");
+        cfg.tx_state_dir = Some(dir.join("tx"));
+        cfg.ready_marker_path = Some(dir.join("ready"));
+        cfg.sysroot = Some(sys);
+        cfg.auth = AuthConfig::for_test_only("root", "secret123");
+        cfg.sse_heartbeat_ms = 120;
+
+        let handle = ApidServer::start(cfg).expect("start server");
+        let sock = handle.socket_path().to_path_buf();
+
+        let uds_call = |raw: &str| -> String {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        let login_body = r#"{"username":"root","password":"secret123"}"#;
+        let login_resp = uds_call(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        let cookie = login_resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let csrf = extract_json_string(&login_resp, "csrf_token").unwrap();
+
+        // Connect SSE with explicit `?topics=logs` -> must get `stream.hello` with stream_id,
+        // must NOT get `overview.delta` or `clients.delta`!
+        let mut sse = UnixStream::connect(&sock).unwrap();
+        sse.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+        sse.write_all(
+            format!(
+                "GET /api/stream?topics=logs HTTP/1.1\r\nHost: 192.168.10.1\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let mut collected = String::new();
+        for _ in 0..4 {
+            match sse.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if collected.contains("event: stream.hello") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(collected.contains("event: stream.hello"), "got: {collected}");
+        assert!(!collected.contains("event: overview.delta"), "unexpected overview bootstrap");
+        assert!(!collected.contains("event: clients.delta"), "unexpected clients bootstrap");
+        let stream_id = extract_json_u64(&collected, "stream_id").expect("stream_id in stream.hello");
+        assert_eq!(handle.shared.sse.active_topics_mask(), TOPIC_LOGS);
+
+        // Switch topic dynamically to `["processes"]` with `refresh: true` -> receives `processes.delta`
+        let switch_body = format!(r#"{{"stream_id":{stream_id},"topics":["processes"],"refresh":true}}"#);
+        let sw_resp = uds_call(&format!(
+            "POST /api/stream/topics HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            switch_body.len(),
+            switch_body
+        ));
+        assert!(sw_resp.contains("\"ok\":true") && sw_resp.contains("\"updated\":1"), "{sw_resp}");
+        assert_eq!(handle.shared.sse.active_topics_mask(), TOPIC_PROCESSES);
+
+        let mut after_switch = String::new();
+        for _ in 0..8 {
+            match sse.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    after_switch.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if after_switch.contains("event: processes.delta") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(after_switch.contains("event: processes.delta"), "got: {after_switch}");
+
+        // Clear topics (`[]`) even with replay header -> active_topics_mask drops to 0 (0% CPU!)
+        let clear_body = format!(r#"{{"stream_id":{stream_id},"topics":[]}}"#);
+        let clr_resp = uds_call(&format!(
+            "POST /api/stream/topics HTTP/1.1\r\nHost: 192.168.10.1\r\nOrigin: https://192.168.10.1\r\nX-Forwarded-Proto: https\r\nCookie: {cookie}\r\nX-Ferro-CSRF: {csrf}\r\nX-Ferro-View-Mode: replay\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            clear_body.len(),
+            clear_body
+        ));
+        assert!(clr_resp.contains("\"ok\":true") && clr_resp.contains("\"updated\":1"), "{clr_resp}");
+        assert_eq!(handle.shared.sse.active_topics_mask(), 0);
+
+        drop(sse);
         handle.stop();
         let _ = fs::remove_dir_all(&dir);
     }

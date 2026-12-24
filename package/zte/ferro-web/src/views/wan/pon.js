@@ -210,7 +210,14 @@ export async function renderPonTab(ctx) {
     curFttr = f;
     renderHero(p, f);
   }
-  const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 6000, onTick: refreshHeroOnly });
+  createAutoRefresh({
+    root: wrap,
+    ctx,
+    event: 'pon.delta',
+    onData: (p) => { if (p && typeof p === 'object') { curPon = p; renderHero(p, curFttr); } },
+    intervalMs: 6000,
+    onTick: refreshHeroOnly,
+  });
 
   function renderHero(pon, fttr) {
     clearEl(heroHost);
@@ -262,7 +269,7 @@ export async function renderPonTab(ctx) {
       : null;
 
     heroHost.appendChild(renderCard(
-      mkHead('光模块与 PON', renderBadge(st.tone, st.label), h('div', { class: 'row', style: { gap: '8px' } }, liveRef.el, refB)),
+      mkHead('光模块与 PON', renderBadge(st.tone, st.label), refB),
       h('div', { class: 'stack', style: { gap: '16px' } },
         renderGauge(ddm.rx_dbm),
         h('div', { class: 'grid-4', style: { gap: '10px' } },

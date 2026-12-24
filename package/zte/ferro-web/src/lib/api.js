@@ -44,6 +44,31 @@ export function hasForbiddenQueryToken(url) {
 
 export function createApiClient({ store, fetchImpl = null, onUnauthorized = null } = {}) {
   let csrfToken = '';
+  const primedCache = new Map();
+  const recentGetCache = new Map();
+  let silentReuseDepth = 0;
+
+  function primeCache(url, data, ttlMs = 5000) {
+    const key = String(url || '');
+    if (!key) return;
+    const now = Date.now();
+    primedCache.set(key, { data, exp: now + Math.max(500, Number(ttlMs || 5000)) });
+    recentGetCache.set(key, { data, ts: now });
+  }
+
+  function clearCache() {
+    primedCache.clear();
+    recentGetCache.clear();
+  }
+
+  async function withSilentReuse(fn) {
+    silentReuseDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      silentReuseDepth = Math.max(0, silentReuseDepth - 1);
+    }
+  }
 
   function getFetch() {
     if (fetchImpl) return fetchImpl;
@@ -84,6 +109,26 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     }
 
     const mutating = MUTATING_METHODS.has(upper);
+    if (mutating && !opts.keepCache) {
+      clearCache();
+    }
+    if (upper === 'GET' && !opts.raw && !opts.noCache) {
+      const now = Date.now();
+      const hit = primedCache.get(url);
+      if (hit) {
+        primedCache.delete(url);
+        if (hit.exp >= now) {
+          recentGetCache.set(url, { data: hit.data, ts: now });
+          return hit.data;
+        }
+      }
+      if (silentReuseDepth > 0) {
+        const recent = recentGetCache.get(url);
+        if (recent && now - recent.ts <= 60000) {
+          return recent.data;
+        }
+      }
+    }
     const replay = isReplayMode();
     if (mutating && replay && !opts.allowInReplay) {
       throw new ApiError(
@@ -192,6 +237,14 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
       setCsrf(parsed.csrf_token);
     }
 
+    if (upper === 'GET' && !opts.raw && !opts.noCache && parsed !== null) {
+      recentGetCache.set(url, { data: parsed, ts: Date.now() });
+      if (recentGetCache.size > 48) {
+        const firstKey = recentGetCache.keys().next().value;
+        if (firstKey !== undefined) recentGetCache.delete(firstKey);
+      }
+    }
+
     return parsed;
   }
 
@@ -205,6 +258,9 @@ export function createApiClient({ store, fetchImpl = null, onUnauthorized = null
     getCsrf,
     setCsrf,
     isReplayMode,
+    primeCache,
+    clearCache,
+    withSilentReuse,
     async authStatus() {
       return request('GET', '/api/auth/status', undefined, { skipAuthRedirect: true });
     },

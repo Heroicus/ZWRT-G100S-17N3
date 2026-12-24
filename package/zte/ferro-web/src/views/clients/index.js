@@ -6,6 +6,7 @@ import {
   clearEl,
   copyText,
   createAutoRefresh,
+  preserveUiState,
   fmtBitRate,
   fmtBytes,
   fmtDuration,
@@ -636,6 +637,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
 
 export async function renderView(ctx, subRoute) {
   const isPol = subRoute === 'policy', wrap = el('div', 'stack'), repFn = () => isRep(ctx);
+  wrap._handlesSse = true;
   const s = {
     raw: [], counts: {}, clients: [], lastByMac: new Map(),
     limits: [], limitsUsed: 0, limitsMax: 32, limitsOff: 0, limitsProg: 0,
@@ -826,9 +828,9 @@ export async function renderView(ctx, subRoute) {
     const sIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '搜索名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
     const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { style: { width: '124px', height: '34px' }, onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     const refBtn = B('刷新', 'btn-sm', async () => { refBtn.disabled = true; try { await reload(); } finally { refBtn.disabled = false; } });
-    const liveRef = createAutoRefresh({ root: wrap, ctx, intervalMs: 5000, onTick: reload });
+    createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload });
 
-    [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, liveRef.el, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
+    [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
     const openIns = (c, tab = 'info') => { drawer = openClientDrawer(ctx, s, c.mac, tab, reload, () => { drawer = null; }); };
 
     const paintTbl = () => {
@@ -903,6 +905,25 @@ export async function renderView(ctx, subRoute) {
     };
   }
 
+  if (isPol) {
+    createAutoRefresh({
+      root: wrap,
+      ctx,
+      event: 'clients_policy.delta',
+      onData: (ik) => {
+        if (!ik || typeof ik !== 'object') return;
+        s.ikuaiReady = true;
+        s.connLimits = arr(ik.conn_limits);
+        s.schedules = arr(ik.schedules);
+        s.kmodReady = Boolean(ik.connlimit_kmod_ready);
+        s.nftActive = Boolean(ik.nft_active);
+        rebuild();
+        preserveUiState(wrap, paint);
+      },
+      intervalMs: 8000,
+      onTick: reload,
+    });
+  }
   await reload();
   if (typeof window !== 'undefined' && ctx.store?.subscribe) {
     let conn = Boolean(wrap.isConnected);
@@ -915,7 +936,7 @@ export async function renderView(ctx, subRoute) {
       else return;
       if (out || (Array.isArray(ch) && ch.includes('route') && left)) return unsub();
       if (!Array.isArray(ch)) return;
-      if (ch.includes('clients') && Array.isArray(st.clients)) { s.raw = st.clients; s.counts = {}; rebuild(); paint(); drawer?.refreshH(); }
+      if (ch.includes('clients') && Array.isArray(st.clients)) { s.raw = st.clients; s.counts = {}; rebuild(); preserveUiState(wrap, paint); drawer?.refreshH(); }
       else if (ch.includes('viewMode')) { paint(); drawer?.refreshMode(); }
     });
   }

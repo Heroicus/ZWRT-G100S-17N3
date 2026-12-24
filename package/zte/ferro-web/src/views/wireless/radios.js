@@ -680,69 +680,89 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
   );
 }
 
-function buildSpectrumDetails(ctx, { openByDefault, isReplay, onApply }) {
+function buildSpectrumDetails(ctx, { openByDefault, isReplay, onApply, vs = null, onBusyChange = null }) {
   const body = h('div', { class: 'details-body' }, h('div', { class: 'hint' }, '展开查看 2.4G / 5G 实时底噪与信道占用率。'));
   let loaded = false;
+
+  function paint(spec) {
+    const rows = Array.isArray(spec?.channels) ? spec.channels : [];
+    clearEl(body);
+    if (spec?.telemetry_state === 'unsupported' && rows.every((r) => r.noise_dbm == null && r.busy_pct == null)) {
+      body.appendChild(renderAlert('info', '当前驱动未上报底噪或占用率', '仍展示各频段实测信道与频宽。'));
+    }
+    if (!rows.length) {
+      body.appendChild(h('div', { class: 'empty-box' }, '暂未读取到频谱信道数据。'));
+      loaded = true;
+      return;
+    }
+    const grid = h('div', { class: 'rf-dual-grid' });
+    for (const r of rows) {
+      const is5g = String(r.band || '').toLowerCase() === '5g';
+      const busy = r.busy_pct != null && !Number.isNaN(Number(r.busy_pct)) ? Number(r.busy_pct) : null;
+      const barCol = busy == null ? 'var(--muted)' : busy < 35 ? 'var(--green-dot)' : busy < 65 ? 'var(--amber-dot)' : 'var(--red-dot)';
+      const bwTxt = r.active_width_mhz ? `${r.active_width_mhz} MHz` : r.width_mhz ? `${r.width_mhz} MHz` : r.htmode || '--';
+      const curCh = String(r.channel || '');
+      const is160 = Number(r.active_width_mhz || widthOf(r.htmode)) >= 160;
+      const recCh = is5g ? (is160 ? '36' : curCh === '149' && busy >= 50 ? '36' : '149') : curCh === '6' && busy >= 50 ? '11' : '6';
+
+      grid.appendChild(
+        h(
+          'div',
+          { class: 'rf-band-col' },
+          h('div', { class: 'rf-band-head' }, h('strong', null, is5g ? '5 GHz 频谱' : '2.4 GHz 频谱'), renderBadge(is5g ? 'info' : 'ok', `信道 ${curCh || '--'} · ${bwTxt}`)),
+          h('div', { class: 'spread', style: { fontSize: '12.5px' } }, h('span', { class: 'hint' }, '环境底噪'), h('strong', { class: 'mono' }, r.noise_dbm != null ? `${r.noise_dbm} dBm` : '未上报')),
+          h(
+            'div',
+            { class: 'stack', style: { gap: '4px' } },
+            h('div', { class: 'spread', style: { fontSize: '12.5px' } }, h('span', { class: 'hint' }, '信道占用率'), h('strong', { class: 'mono' }, busy != null ? `${busy}%` : '未上报')),
+            h('div', { style: { height: '7px', borderRadius: '99px', background: 'var(--line)', overflow: 'hidden' } }, h('div', { style: { height: '100%', width: `${busy != null ? Math.min(100, Math.max(4, busy)) : 0}%`, background: barCol, borderRadius: '99px' } }))
+          ),
+          onApply
+            ? h('div', { class: 'spread' }, h('span', { class: 'hint' }, `安全固定推荐：信道 ${recCh}`), h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay, onClick: () => onApply(is5g ? '5g' : '2g', recCh) }, `采用信道 ${recCh}`))
+            : null
+        )
+      );
+    }
+    body.appendChild(grid);
+    body.appendChild(h('div', { class: 'spread' }, h('span', { class: 'hint' }, '固定信道推荐永不选用 Auto，规避单芯扫描冲突。'), h('button', { type: 'button', class: 'btn btn-sm', onClick: load }, '重新采样')));
+    loaded = true;
+  }
 
   async function load() {
     clearEl(body);
     body.appendChild(h('div', { class: 'hint' }, '正在读取频谱遥测…'));
+    onBusyChange?.(true);
     try {
       const spec = await ctx.api.get('/api/wireless/spectrum');
-      const rows = Array.isArray(spec?.channels) ? spec.channels : [];
-      clearEl(body);
-      if (spec?.telemetry_state === 'unsupported' && rows.every((r) => r.noise_dbm == null && r.busy_pct == null)) {
-        body.appendChild(renderAlert('info', '当前驱动未上报底噪或占用率', '仍展示各频段实测信道与频宽。'));
-      }
-      if (!rows.length) {
-        body.appendChild(h('div', { class: 'empty-box' }, '暂未读取到频谱信道数据。'));
-        return;
-      }
-      const grid = h('div', { class: 'rf-dual-grid' });
-      for (const r of rows) {
-        const is5g = String(r.band || '').toLowerCase() === '5g';
-        const busy = r.busy_pct != null && !Number.isNaN(Number(r.busy_pct)) ? Number(r.busy_pct) : null;
-        const barCol = busy == null ? 'var(--muted)' : busy < 35 ? 'var(--green-dot)' : busy < 65 ? 'var(--amber-dot)' : 'var(--red-dot)';
-        const bwTxt = r.active_width_mhz ? `${r.active_width_mhz} MHz` : r.width_mhz ? `${r.width_mhz} MHz` : r.htmode || '--';
-        const curCh = String(r.channel || '');
-        const is160 = Number(r.active_width_mhz || widthOf(r.htmode)) >= 160;
-        const recCh = is5g ? (is160 ? '36' : curCh === '149' && busy >= 50 ? '36' : '149') : curCh === '6' && busy >= 50 ? '11' : '6';
-
-        grid.appendChild(
-          h(
-            'div',
-            { class: 'rf-band-col' },
-            h('div', { class: 'rf-band-head' }, h('strong', null, is5g ? '5 GHz 频谱' : '2.4 GHz 频谱'), renderBadge(is5g ? 'info' : 'ok', `信道 ${curCh || '--'} · ${bwTxt}`)),
-            h('div', { class: 'spread', style: { fontSize: '12.5px' } }, h('span', { class: 'hint' }, '环境底噪'), h('strong', { class: 'mono' }, r.noise_dbm != null ? `${r.noise_dbm} dBm` : '未上报')),
-            h(
-              'div',
-              { class: 'stack', style: { gap: '4px' } },
-              h('div', { class: 'spread', style: { fontSize: '12.5px' } }, h('span', { class: 'hint' }, '信道占用率'), h('strong', { class: 'mono' }, busy != null ? `${busy}%` : '未上报')),
-              h('div', { style: { height: '7px', borderRadius: '99px', background: 'var(--line)', overflow: 'hidden' } }, h('div', { style: { height: '100%', width: `${busy != null ? Math.min(100, Math.max(4, busy)) : 0}%`, background: barCol, borderRadius: '99px' } }))
-            ),
-            onApply
-              ? h('div', { class: 'spread' }, h('span', { class: 'hint' }, `安全固定推荐：信道 ${recCh}`), h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay, onClick: () => onApply(is5g ? '5g' : '2g', recCh) }, `采用信道 ${recCh}`))
-              : null
-          )
-        );
-      }
-      body.appendChild(grid);
-      body.appendChild(h('div', { class: 'spread' }, h('span', { class: 'hint' }, '固定信道推荐永不选用 Auto，规避单芯扫描冲突。'), h('button', { type: 'button', class: 'btn btn-sm', onClick: load }, '重新采样')));
-      loaded = true;
+      if (vs) vs.spectrumData = spec;
+      paint(spec);
     } catch (e) {
       clearEl(body);
       body.appendChild(renderAlert('danger', '读取频谱失败', h('div', { class: 'spread' }, h('span', null, String(e?.message || e)), h('button', { type: 'button', class: 'btn btn-sm', onClick: load }, '重试'))));
+    } finally {
+      onBusyChange?.(false);
     }
   }
 
+  const openInit = Boolean(openByDefault || vs?.spectrumOpen);
+  if (openByDefault && vs) vs.spectrumOpen = true;
   const det = h(
     'details',
-    { class: 'details-card', open: openByDefault ? true : undefined },
+    { class: 'details-card', open: openInit ? true : undefined },
     h('summary', null, row(8, h('span', null, '信道频谱扫描与推荐'), renderBadge('muted', '实时底噪 / 占用率'))),
     body
   );
-  det.addEventListener('toggle', () => { if (det.open && !loaded) load(); });
-  if (openByDefault) load();
+  det.addEventListener('toggle', () => {
+    if (vs) vs.spectrumOpen = Boolean(det.open);
+    if (det.open && !loaded) {
+      if (vs?.spectrumData) paint(vs.spectrumData);
+      else load();
+    }
+  });
+  if (openInit) {
+    if (vs?.spectrumData) paint(vs.spectrumData);
+    else load();
+  }
   return det;
 }
 
@@ -750,6 +770,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack' });
   wrap.appendChild(host);
+  const vs = ctx?.viewState ? (ctx.viewState.radios ||= {}) : null;
 
   const MLO_POLL_DEFAULT_MS = 40_000;
   const MLO_POLL_MAX_MS = 260_000;
@@ -762,10 +783,25 @@ export async function renderRadiosTab(ctx, opts = {}) {
   let pollStoppedOnTimeout = false;
   let transientErr = '';
   let timedOutBanner = '';
+  let submitting = 0;
+  let loading = false;
+  let spectrumLoading = false;
+  let localDirty = false;
   const bannerHost = h('div', null);
   const stopPoll = () => { pollSeq += 1; pollingActive = false; if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } };
   const stopAllTimers = () => { stopPoll(); if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; } };
   wrap._cleanup = stopAllTimers;
+  wrap._sseBusy = () => (
+    pollingActive
+    || Boolean(pollTimer)
+    || Boolean(refreshTimer)
+    || Boolean(timedOutBanner)
+    || Boolean(transientErr)
+    || submitting > 0
+    || loading
+    || spectrumLoading
+    || localDirty
+  );
 
   const setBanner = (node) => {
     clearEl(bannerHost);
@@ -878,22 +914,25 @@ export async function renderRadiosTab(ctx, opts = {}) {
   }
 
   async function loadAndRender() {
-    stopPoll();
-    if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
-    clearEl(host);
-    const [radioRes, ssidRes, roamRes] = await Promise.allSettled([
-      ctx.api.get('/api/wireless/radios'),
-      ctx.api.get('/api/wireless/ssids'),
-      ctx.api.get('/api/wireless/roaming'),
-    ]);
+    loading = true;
+    localDirty = false;
+    try {
+      stopPoll();
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      clearEl(host);
+      const [radioRes, ssidRes, roamRes] = await Promise.allSettled([
+        ctx.api.get('/api/wireless/radios'),
+        ctx.api.get('/api/wireless/ssids'),
+        ctx.api.get('/api/wireless/roaming'),
+      ]);
 
-    if (radioRes.status === 'rejected') {
-      const err = radioRes.reason;
-      host.appendChild(renderAlert('danger', '无法读取无线射频状态', h('div', { class: 'spread' }, h('span', null, String(err?.message || err)), h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '重试'))));
-      return;
-    }
+      if (radioRes.status === 'rejected') {
+        const err = radioRes.reason;
+        host.appendChild(renderAlert('danger', '无法读取无线射频状态', h('div', { class: 'spread' }, h('span', null, String(err?.message || err)), h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '重试'))));
+        return;
+      }
 
-    const data = radioRes.value || {};
+      const data = radioRes.value || {};
     const ssidFailed = ssidRes.status === 'rejected';
     const ssidsData = ssidRes.status === 'fulfilled' ? ssidRes.value || { ssids: [] } : { ssids: [] };
     const roamData = roamRes.status === 'fulfilled' ? roamRes.value || {} : {};
@@ -934,6 +973,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       mruChk.addEventListener('change', async () => {
         const next = mruChk.checked;
         mruChk.disabled = true;
+        submitting += 1;
         try {
           const r = await ctx.api.post('/api/wireless/radios', { action: 'set_mru', enabled: next, mru: next }, { timeoutMs: 60000 });
           if (r?.ok === false) throw new Error(r?.message || r?.error || '切换失败');
@@ -943,6 +983,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
           mruChk.checked = !next;
           mruChk.disabled = isReplay || !mruState.supported;
           ctx.store.toast(`切换 MRU 失败：${e?.message || e}`, 'danger');
+        } finally {
+          submitting = Math.max(0, submitting - 1);
         }
       });
       return renderSwitchRow(row(8, h('span', null, '5 GHz 宽频抗干扰 (MRU 打孔)'), renderBadge(mruState.tone, mruState.badgeText)), mruState.reason, mruChk);
@@ -1022,6 +1064,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       chHooks['2g'] = (ch) => {
         const r = fix2gCh(ch, ctrySel.value);
         setOpts(ch2Sel, ch2gOpts(ctrySel.value), r.value);
+        localDirty = true;
         h2.textContent = `已采用推荐固定信道 ${r.value}，请保存生效。`;
         h2.style.color = 'var(--blue)';
         ctx.store.toast(`2.4 GHz 已填入推荐信道 ${r.value}`, 'info');
@@ -1029,6 +1072,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
       chHooks['5g'] = (ch) => {
         const r = fix5gCh(ch, ht5Sel.value, ctrySel.value);
         setOpts(ch5Sel, ch5gOpts(ht5Sel.value, ctrySel.value), r.value);
+        localDirty = true;
         h5.textContent = `已采用推荐固定信道 ${r.value}，请保存生效。`;
         h5.style.color = 'var(--blue)';
         ctx.store.toast(`5 GHz 已填入推荐信道 ${r.value}`, 'info');
@@ -1100,16 +1144,20 @@ export async function renderRadiosTab(ctx, opts = {}) {
             const bcChanged = Boolean(primaryMlo) && Boolean(primaryMlo.disabled) !== !bcSw.checked;
             saveBtn.disabled = true;
             saveBtn.textContent = '正在原子下发并重启双频…';
+            submitting += 1;
             try {
               const res = await ctx.api.post('/api/wireless/radios', payload, { timeoutMs: 60000 });
               if (res?.ok === false) throw new Error(res?.message || res?.error || '保存被拒绝');
               transientErr = '';
+              localDirty = false;
               ctx.store.toast(bcChanged && !bcSw.checked ? '已关闭 MLO 广播，正在刷新状态…' : 'MLO 设置已保存，正在刷新状态…', 'ok', 4000);
               scheduleSimpleRefresh(1500);
             } catch (e) {
               ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
               saveBtn.disabled = mloEditDisabled;
               saveBtn.textContent = '保存并应用全部 MLO 设置';
+            } finally {
+              submitting = Math.max(0, submitting - 1);
             }
           },
         },
@@ -1283,6 +1331,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
         chHooks[bandKey] = (ch) => {
           const r = is5g ? fix5gCh(ch, htSel.value, ctrySel.value) : fix2gCh(ch, ctrySel.value);
           setOpts(chSel, is5g ? ch5gOpts(htSel.value, ctrySel.value) : ch2gOpts(ctrySel.value), r.value);
+          localDirty = true;
           hEl.textContent = `已采用推荐信道 ${r.value}，请保存生效。`;
           hEl.style.color = 'var(--blue)';
           ctx.store.toast(`${title} 已填入推荐信道 ${r.value}`, 'info');
@@ -1310,6 +1359,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
               const safeCh = is5g ? fix5gCh(chSel.value, htSel.value, ctrySel.value).value : fix2gCh(chSel.value, ctrySel.value).value;
               saveB.disabled = true;
               saveB.textContent = '保存中…';
+              submitting += 1;
               let ssidSaved = false;
               try {
                 if (!ssidFailed && ssid) {
@@ -1353,6 +1403,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
                 if (rr?.ok === false) throw new Error(rr?.message || rr?.error || '射频保存失败');
                 ctx.store.toast(`${title} 已保存，正在刷新状态…`, 'ok', 4000);
                 transientErr = '';
+                localDirty = false;
                 scheduleSimpleRefresh(1500);
               } catch (e) {
                 if (ssidSaved) {
@@ -1361,6 +1412,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
                 ctx.store.toast(`保存失败：${e?.message || e}`, 'danger');
                 saveB.disabled = isReplay || !radio;
                 saveB.textContent = `保存 ${is5g ? '5G' : '2.4G'} 设置`;
+              } finally {
+                submitting = Math.max(0, submitting - 1);
               }
             },
           },
@@ -1433,6 +1486,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
         openByDefault: Boolean(opts.openSpectrum),
         isReplay,
         onApply: (k, ch) => chHooks[k]?.(ch),
+        vs,
+        onBusyChange: (b) => { spectrumLoading = Boolean(b); },
       })
     );
     opts.openSpectrum = false;
@@ -1449,6 +1504,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
       }
     } else {
       pendingRetryCount = 0;
+    }
+    } finally {
+      loading = false;
     }
   }
 
