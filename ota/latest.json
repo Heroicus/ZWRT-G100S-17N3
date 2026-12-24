@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-24T07:34:36Z",
+  "generated_at": "2026-12-24T08:41:19Z",
   "channels": {
     "stable": {
-      "version": "5.0.3",
-      "published_at": "2026-12-24T07:34:36Z",
-      "notes": "FerroOS v5.0.3：移除顶栏手动实时开关按钮实现全自动无感按需 SSE、常规与更新页改为纯原地局部刷新绝不冲掉检查更新结果或调频选择、全量加固各设置页预设按钮与写操作防打断守卫。",
+      "version": "5.0.4",
+      "published_at": "2026-12-24T08:41:19Z",
+      "notes": "FerroOS v5.0.4：根治 v4.6.3–v5.0.3 保留配置升级/备份恢复静默掉配置 P0 并通过 --ignore-zeros 无损拯救现网直接升级 + uci-defaults/keep.d 加固；Wi-Fi 7 MLO 一键智能调配并无损还原；根治国内双栈宽带 wan_6_4 DS-Lite 3 秒无限重连死循环。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-5.0.3-256M-ota-bridge.bin",
+          "filename": "FerroOS-G100-17N3-5.0.4-256M-ota-bridge.bin",
           "size": 31949121,
-          "sha256": "8435fa7844107da5701934039fb0c0ab4a2ab649456fb49548b55558fed46663",
+          "sha256": "009a380693f31859390134ac6b2fc316591a55f8e43aef8a43d5b51ded5b0f18",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.3/FerroOS-G100-17N3-5.0.3-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.4/FerroOS-G100-17N3-5.0.4-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-5.0.3.bin",
+          "filename": "FerroOS-G100-17N6-5.0.4.bin",
           "size": 31949425,
-          "sha256": "4e8cd5b9951478d344c4ae79e19b797a388dc864ceab59afd2b7e96efe5c87e2",
+          "sha256": "438c7d7f1b6031a7820f8d020cef7f71d2da827bdf5883002c9bbf30c4fe5a3f",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.3/FerroOS-G100-17N6-5.0.3.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.4/FerroOS-G100-17N6-5.0.4.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-5.0.3.bin",
+          "filename": "FerroOS-G100-17N3-5.0.4.bin",
           "size": 31949467,
-          "sha256": "f1898fa270f7c704f3b70fb093a2bb59581ef0376ee27ef3cc99d8dd13bdf4a6",
+          "sha256": "37748a7dd4b3f87c0c5ba3953655f7a85ef106adcbb0c408db7b4c377069360f",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.3/FerroOS-G100-17N3-5.0.3.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.4/FerroOS-G100-17N3-5.0.4.bin"
         }
       },
-      "build_id": "edeb9ef7724e09b6073b003396e56c1f4a39697e",
-      "release_sequence": 503,
-      "expires_at": 1813649676
+      "build_id": "dbf61dc4b0064e6b292c0771041730209a6746c4",
+      "release_sequence": 504,
+      "expires_at": 1813653679
     },
     "beta": null
   }
