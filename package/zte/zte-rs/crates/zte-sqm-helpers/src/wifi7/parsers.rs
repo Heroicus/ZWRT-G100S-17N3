@@ -16,8 +16,7 @@ pub const CONFIRM_DISABLE_80211R: &str = "disable_80211r";
 pub const CONFIRM_SELECT_SOURCE_BAND: &str = "select_source_band";
 pub const CONFIRM_UPGRADE_WPA3: &str = "upgrade_wpa3";
 
-pub const COPYABLE_OPTIONS: [&str; 12] = [
-    "ocv",
+pub const COPYABLE_OPTIONS: [&str; 13] = [
     "ieee80211k",
     "bss_transition",
     "hidden",
@@ -29,6 +28,8 @@ pub const COPYABLE_OPTIONS: [&str; 12] = [
     "dtim_period",
     "uapsd",
     "uapsd_advertisement_enabled",
+    "macfilter",
+    "maclist",
 ];
 
 pub const FT_OPTIONS: [&str; 11] = [
@@ -71,7 +72,6 @@ pub fn is_allowed_ap_option(opt: &str) -> bool {
             | "mlo"
             | "ieee80211w"
             | "ieee80211r"
-            | "ocv"
             | "ieee80211k"
             | "ieee80211v"
             | "bss_transition"
@@ -84,6 +84,8 @@ pub fn is_allowed_ap_option(opt: &str) -> bool {
             | "dtim_period"
             | "uapsd"
             | "uapsd_advertisement_enabled"
+            | "macfilter"
+            | "maclist"
             | "gcmp256"
             | "sae_ext_key"
             | "sae_pwe"
@@ -114,16 +116,14 @@ pub fn classify_ap_option(opt: &str) -> ApOptionClass {
         return ApOptionClass::Ft;
     }
     match opt {
-        "wds" => ApOptionClass::Incompatible("热点启用了 WDS，无法无损合并为 MLO"),
+        "ocv" => ApOptionClass::Incompatible("OCV 不适用于 MLD，开启 MLO 时将自动清理"),
+        "wds" => ApOptionClass::Incompatible("热点启用了 WDS，开启 MLO 时将自动清理"),
         "multi_ap"
         | "multi_ap_backhaul_ssid"
         | "multi_ap_backhaul_key"
         | "multi_ap_profile"
         | "multi_ap_vlanid" => {
-            ApOptionClass::Incompatible("热点启用了 Multi-AP/回程设置，无法无损合并为 MLO")
-        }
-        "macfilter" | "maclist" => {
-            ApOptionClass::Incompatible("热点含 MAC 访问控制（ACL）策略，无法无损合并为 MLO")
+            ApOptionClass::Incompatible("热点启用了 Multi-AP/回程设置，开启 MLO 时将自动清理")
         }
         "vlan_file"
         | "vlan_bridge"
@@ -131,10 +131,10 @@ pub fn classify_ap_option(opt: &str) -> ApOptionClass {
         | "dynamic_vlan"
         | "vlan_naming"
         | "per_sta_vif" => {
-            ApOptionClass::Incompatible("热点含 VLAN 或单站隔离策略，无法无损合并为 MLO")
+            ApOptionClass::Incompatible("热点含 VLAN 或单站隔离策略，开启 MLO 时将自动清理")
         }
         _ => ApOptionClass::Incompatible(
-            "热点含访问控制、VLAN 或其他无法安全合并的设置，请保留原配置",
+            "热点含附加或自定义选项，开启 MLO 时将保留原快照并在关闭时完整恢复",
         ),
     }
 }
@@ -155,7 +155,16 @@ pub fn is_supported_encryption(enc: &str) -> bool {
 pub fn is_wpa2_upgradeable_encryption(enc: &str) -> bool {
     matches!(
         enc,
-        "psk2" | "psk2+ccmp" | "psk2+aes" | "psk-mixed" | "psk-mixed+ccmp"
+        "psk2"
+            | "psk2+ccmp"
+            | "psk2+aes"
+            | "psk2+tkip+ccmp"
+            | "psk2+tkip+aes"
+            | "psk-mixed"
+            | "psk-mixed+ccmp"
+            | "psk-mixed+aes"
+            | "psk-mixed+tkip+ccmp"
+            | "psk-mixed+tkip+aes"
     )
 }
 
@@ -165,6 +174,37 @@ pub fn is_open_encryption(enc: &str) -> bool {
 
 pub fn is_supported_htmode(ht: &str) -> bool {
     matches!(ht, "EHT20" | "EHT40" | "EHT80" | "EHT160" | "EHT320")
+}
+
+/// Upgrade a non-EHT (or missing) radio `htmode` to an equivalent-width EHT mode for Wi-Fi 7 MLO.
+/// Returns `None` when the radio is already configured with a valid `EHT*` mode.
+pub fn upgrade_htmode_to_eht(band: &str, raw_htmode: Option<&str>) -> Option<String> {
+    let raw = raw_htmode.unwrap_or("").trim();
+    if is_supported_htmode(raw) {
+        return None;
+    }
+    let bl = band.trim().to_ascii_lowercase();
+    let is_2g = bl == "2g" || bl == "2.4g" || bl.contains("2.4");
+    let up = raw.to_ascii_uppercase();
+    let base = up.trim_end_matches(['+', '-']);
+    let target = if is_2g {
+        if base.ends_with("20") && !base.ends_with("320") {
+            "EHT20"
+        } else {
+            "EHT40"
+        }
+    } else if base.ends_with("320") || base.ends_with("160") || base.contains("80+80") || base.contains("80P80") {
+        "EHT160"
+    } else if base.ends_with("20") {
+        "EHT20"
+    } else if base.ends_with("40") {
+        "EHT40"
+    } else if base.ends_with("80") {
+        "EHT80"
+    } else {
+        "EHT160"
+    };
+    Some(target.to_string())
 }
 
 pub fn normalize_uci_bool(v: &str) -> Option<bool> {
@@ -278,6 +318,36 @@ pub fn resolve_and_validate_radio_channel(
     }
 
     Ok(ch.to_string())
+}
+
+/// Smart MLO channel resolver: preserves valid explicit channels, and automatically pins
+/// `"auto"`/`""`/`"0"` or bandwidth/country-conflicting channels (e.g. 5G ch 149 + EHT160,
+/// ch 165 + EHT80, out-of-range channel for country) to a legal non-DFS channel
+/// (`2g` -> `"6"`, `5g 160M` -> `"36"`, `5g <=80M` -> `"149"`).
+/// Returns `(resolved_channel, needs_pin)`.
+pub fn resolve_safe_mlo_channel(
+    band: &str,
+    htmode: &str,
+    country: &str,
+    raw_channel: &str,
+) -> (String, bool) {
+    let t = raw_channel.trim();
+    let is_auto = t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0";
+    if let Ok(ch) = resolve_and_validate_radio_channel(band, htmode, country, raw_channel) {
+        let needs_pin = is_auto || ch != t;
+        return (ch, needs_pin);
+    }
+    let bl = band.trim().to_ascii_lowercase();
+    let is_2g = bl == "2g" || bl == "2.4g" || bl.contains("2.4");
+    let is_160 = htmode.trim().to_ascii_uppercase().ends_with("160");
+    let fallback = if is_2g {
+        "6"
+    } else if is_160 {
+        "36"
+    } else {
+        "149"
+    };
+    (fallback.to_string(), true)
 }
 
 /// Optional structured stdin options for `zte-wifi7 set-mlo 0|1`.
@@ -845,17 +915,19 @@ mod tests {
 
     #[test]
     fn test_lowlat_ap_options_allowed_and_validated() {
-        for opt in ["dtim_period", "uapsd", "uapsd_advertisement_enabled"] {
+        for opt in ["dtim_period", "uapsd", "uapsd_advertisement_enabled", "macfilter", "maclist"] {
             assert!(is_allowed_ap_option(opt), "{opt} must be allowed");
             assert!(COPYABLE_OPTIONS.contains(&opt), "{opt} must be copyable");
         }
-        assert!(!is_allowed_ap_option("macfilter"));
+        assert!(!COPYABLE_OPTIONS.contains(&"ocv"));
         assert!(!is_allowed_ap_option("vlan_file"));
         assert_eq!(classify_ap_option("zmesh_managed"), ApOptionClass::Metadata);
         assert_eq!(classify_ap_option("mobility_domain"), ApOptionClass::Ft);
+        assert!(matches!(classify_ap_option("ocv"), ApOptionClass::Incompatible(m) if m.contains("OCV")));
         assert!(matches!(classify_ap_option("wds"), ApOptionClass::Incompatible(m) if m.contains("WDS")));
         assert!(matches!(classify_ap_option("multi_ap"), ApOptionClass::Incompatible(m) if m.contains("Multi-AP")));
-        assert!(matches!(classify_ap_option("macfilter"), ApOptionClass::Incompatible(m) if m.contains("ACL")));
+        assert_eq!(classify_ap_option("macfilter"), ApOptionClass::Allowed);
+        assert_eq!(classify_ap_option("maclist"), ApOptionClass::Allowed);
         assert!(matches!(classify_ap_option("vlan_file"), ApOptionClass::Incompatible(m) if m.contains("VLAN")));
 
         assert_eq!(parse_dtim_period("1"), Some(1));
@@ -907,6 +979,28 @@ mod tests {
         assert!(resolve_and_validate_radio_channel("5g", "EHT160", "CN", "149").is_err());
         assert!(resolve_and_validate_radio_channel("5g", "EHT80", "CN", "165").is_err());
         assert!(resolve_and_validate_radio_channel("2g", "EHT20", "US", "13").is_err());
+
+        // Smart safe MLO channel resolver auto-pins conflicting/auto channels instead of erroring.
+        assert_eq!(resolve_safe_mlo_channel("2g", "EHT40", "CN", "auto"), ("6".to_string(), true));
+        assert_eq!(resolve_safe_mlo_channel("2g", "EHT20", "CN", "1"), ("1".to_string(), false));
+        assert_eq!(resolve_safe_mlo_channel("2g", "EHT20", "US", "13"), ("6".to_string(), true));
+        assert_eq!(resolve_safe_mlo_channel("5g", "EHT160", "CN", "149"), ("36".to_string(), true));
+        assert_eq!(resolve_safe_mlo_channel("5g", "EHT80", "CN", "165"), ("149".to_string(), true));
+        assert_eq!(resolve_safe_mlo_channel("5g", "EHT160", "CN", "36"), ("36".to_string(), false));
+        assert_eq!(resolve_safe_mlo_channel("5g", "EHT80", "CN", "bad"), ("149".to_string(), true));
+
+        // Smart htmode auto-upgrade helper.
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("EHT20")), None);
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("HT20")), Some("EHT20".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("HE40")), Some("EHT40".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("HT40+")), Some("EHT40".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", None), Some("EHT40".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("5g", Some("EHT160")), None);
+        assert_eq!(upgrade_htmode_to_eht("5g", Some("VHT20")), Some("EHT20".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("5g", Some("HE40")), Some("EHT40".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("5g", Some("VHT80")), Some("EHT80".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("5g", Some("HE160")), Some("EHT160".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("5g", None), Some("EHT160".to_string()));
     }
 
     #[test]

@@ -12,6 +12,92 @@
 	init_proto "$@"
 }
 
+dslite_backoff_file() {
+	local safe_cfg
+	safe_cfg="$(printf '%s' "$1" | tr -cd 'a-zA-Z0-9_.-')"
+	printf '%s/dslite-dns-backoff-%s\n' "${DSLITE_BACKOFF_DIR:-/tmp}" "${safe_cfg:-default}"
+}
+
+dslite_dns_backoff_reset() {
+	rm -f "$(dslite_backoff_file "$1")"
+}
+
+dslite_dns_backoff() {
+	local cfg="$1"
+	local peer="$2"
+	local bfile prev_fails prev_peer fails=1 delay
+
+	bfile="$(dslite_backoff_file "$cfg")"
+	if [ -r "$bfile" ]; then
+		read -r prev_fails prev_peer < "$bfile" 2>/dev/null || true
+		case "$prev_fails" in
+			''|*[!0-9]*) prev_fails=0 ;;
+		esac
+		if [ "$prev_peer" = "$peer" ]; then
+			fails=$((prev_fails + 1))
+		fi
+	fi
+	printf '%s %s\n' "$fails" "$peer" > "$bfile" 2>/dev/null || true
+
+	case "$fails" in
+		1) delay="${DSLITE_BACKOFF_1:-15}" ;;
+		2) delay="${DSLITE_BACKOFF_2:-30}" ;;
+		3) delay="${DSLITE_BACKOFF_3:-60}" ;;
+		4) delay="${DSLITE_BACKOFF_4:-120}" ;;
+		*) delay="${DSLITE_BACKOFF_MAX:-300}" ;;
+	esac
+
+	proto_notify_error "$cfg" "AFTR_DNS_FAIL"
+	[ "$delay" -gt 0 ] 2>/dev/null && sleep "$delay"
+}
+
+dslite_has_native_ipv4() {
+	local tunlink="$1"
+	local tundev="" parent_iface="" parent_ip4=""
+
+	if ip -4 route show default 2>/dev/null | awk '
+		{
+			dev = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dev" && i + 1 <= NF) {
+					dev = $(i + 1)
+					break
+				}
+			}
+			if (dev != "" && dev !~ /^(ds|map|464)-/) {
+				found = 1
+				exit 0
+			}
+		}
+		END { exit !found }
+	'; then
+		return 0
+	fi
+
+	if [ -n "$tunlink" ]; then
+		if network_get_device tundev "$tunlink" 2>/dev/null && [ -n "$tundev" ]; then
+			case "$tundev" in
+				ds-*|map-*|464-*) ;;
+				*)
+					if ip -4 -o addr show dev "$tundev" scope global 2>/dev/null | grep -q 'inet '; then
+						return 0
+					fi
+					;;
+			esac
+		fi
+		case "$tunlink" in
+			*_6)
+				parent_iface="${tunlink%_6}"
+				if [ -n "$parent_iface" ] && network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
+					return 0
+				fi
+				;;
+		esac
+	fi
+
+	return 1
+}
+
 tnl_setup() {
 	local cfg="$1"
 	local iface="$2"
@@ -21,8 +107,8 @@ tnl_setup() {
 	local link="$tnl_type-$cfg"
 	local remoteip6
 
-	local mtu ttl peeraddr ip6addr tunlink zone weakif encaplimit
-	json_get_vars mtu ttl peeraddr ip6addr tunlink zone weakif encaplimit
+	local mtu ttl peeraddr ip6addr tunlink zone weakif encaplimit auto_dslite
+	json_get_vars mtu ttl peeraddr ip6addr tunlink zone weakif encaplimit auto_dslite
 
 	[ -z "$peeraddr" ] && {
 		proto_notify_error "$cfg" "MISSING_ADDRESS"
@@ -30,17 +116,27 @@ tnl_setup() {
 		return
 	}
 
+	# Race-condition guard: if this DS-Lite interface was auto-derived by dhcpv6.script
+	# and native IPv4 came up right after, yield cleanly instead of competing or looping.
+	if [ "$tnl_type" = "ds" ] && [ "${auto_dslite:-0}" = "1" ] && dslite_has_native_ipv4 "$tunlink"; then
+		dslite_dns_backoff_reset "$cfg"
+		proto_notify_error "$cfg" "NATIVE_IPV4_PRESENT"
+		proto_block_restart "$cfg"
+		return
+	fi
+
 	( proto_add_host_dependency "$cfg" "::" "$tunlink" )
 
 	remoteip6=$(resolveip -6 "$peeraddr")
 	if [ -z "$remoteip6" ]; then
-		sleep 3
+		sleep "${DSLITE_RETRY_DELAY:-3}"
 		remoteip6=$(resolveip -6 "$peeraddr")
 		if [ -z "$remoteip6" ]; then
-			proto_notify_error "$cfg" "AFTR_DNS_FAIL"
+			dslite_dns_backoff "$cfg" "$peeraddr"
 			return
 		fi
 	fi
+	dslite_dns_backoff_reset "$cfg"
 
 	for ip6 in $remoteip6; do
 		peeraddr=$ip6
@@ -108,6 +204,7 @@ init_config() {
 	proto_config_add_string "encaplimit"
 	proto_config_add_string "zone"
 	proto_config_add_string "weakif"
+	proto_config_add_boolean "auto_dslite"
 }
 
 proto_ipip6_init_config() {

@@ -109,12 +109,6 @@ pub(super) fn merged_creds_digest(ssid: &str, key: &str) -> String {
     sha256_hex(payload.as_bytes())
 }
 
-pub(super) fn push_confirmation(list: &mut Vec<String>, code: &'static str) {
-    if !list.iter().any(|item| item == code) {
-        list.push(code.to_string());
-    }
-}
-
 pub(super) fn canonical_uci_ref(doc: &UciDoc, target_idx: usize) -> String {
     let sec = &doc.sections[target_idx];
     if let Some(ref name) = sec.name {
@@ -173,6 +167,7 @@ pub struct PreflightPlan {
     pub low_ap_idx: Option<usize>,
     pub source_ap_idx: Option<usize>,
     pub copy_opts: Vec<(String, String)>,
+    pub copy_lists: Vec<(String, Vec<String>)>,
     pub opts: ApplyOptions,
     pub stale_backup_present: bool,
     pub preserved_ap_indices: Vec<usize>,
@@ -184,6 +179,13 @@ pub struct PreflightPlan {
     pub pin_low_channel: Option<String>,
     pub pin_high_channel: Option<String>,
     pub pin_high_bg_radar_zero: bool,
+    pub enable_low_radio: bool,
+    pub enable_high_radio: bool,
+    pub low_ap_disabled: bool,
+    pub source_ap_disabled: bool,
+    pub upgrade_low_htmode: Option<String>,
+    pub upgrade_high_htmode: Option<String>,
+    pub auto_disabled_11r: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +205,11 @@ pub struct Wifi7Context {
     pub before_aps: Vec<(String, u8)>,
     pub expect_2: Option<ExpectedAp>,
     pub expect_5: Option<ExpectedAp>,
+    pub(super) expect_2_live: bool,
+    pub(super) expect_5_live: bool,
     pub preserved_aps: Vec<ExpectedAp>,
+    pub(super) rollback_preserved_aps: Vec<ExpectedAp>,
+    pub(super) use_rollback_preserved: bool,
     pub aps_bytes: Vec<u8>,
     pub original_bytes: Vec<u8>,
     pub candidate_bytes: Vec<u8>,
@@ -233,7 +239,11 @@ impl Wifi7Context {
             before_aps: Vec::new(),
             expect_2: None,
             expect_5: None,
+            expect_2_live: true,
+            expect_5_live: true,
             preserved_aps: Vec::new(),
+            rollback_preserved_aps: Vec::new(),
+            use_rollback_preserved: false,
             aps_bytes: Vec::new(),
             original_bytes: Vec::new(),
             candidate_bytes: Vec::new(),

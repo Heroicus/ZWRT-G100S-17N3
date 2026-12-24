@@ -12,21 +12,20 @@ use crate::common::{
 };
 use crate::uci_compat::{uci_quote, UciDoc, UciEntry, UciOrderedSection, UciValue};
 use crate::wifi7::parsers::{
-    allocate_addresses_from_seed, classify_ap_option, delete_uci_global_option, extract_macs_into,
+    allocate_addresses_from_seed, delete_uci_global_option, extract_macs_into,
     format_sha256_manifest, has_control_bytes, is_excluded_primary_name, is_ft_option,
-    is_open_encryption, is_supported_encryption, is_supported_htmode, is_uci_bool_enabled,
+    is_open_encryption, is_supported_encryption, is_uci_bool_enabled,
     is_wpa2_upgradeable_encryption, normalize_uci_bool, parse_dtim_period, parse_valid_seed_mac,
-    resolve_and_validate_radio_channel, set_uci_global_option, ApOptionClass, ApplyOptions,
-    CONFIRM_DISABLE_80211R, CONFIRM_SELECT_SOURCE_BAND, CONFIRM_UPGRADE_WPA3, COPYABLE_OPTIONS,
-    IFNAME, LEGACY_OWNER, OWNER, SECTION,
+    resolve_safe_mlo_channel, set_uci_global_option, upgrade_htmode_to_eht, ApplyOptions,
+    COPYABLE_OPTIONS, IFNAME, LEGACY_OWNER, OWNER, SECTION,
 };
 
 use super::atomic_io::{has_staged_uci, quarantine_backup_dir};
-use super::probe::{extract_ap_uapsd, is_single_line_option, iw_dev_info_ok, ubus_has_mld_set};
+use super::probe::{is_single_line_option, iw_dev_info_ok, ubus_has_mld_set};
 use super::state::{
-    canonical_uci_ref, merged_creds_digest, push_confirmation, MloState, PreflightPlan,
-    SideFileEdit, Wifi7Context, BACKUP_DIR, BACKUP_FILES, CFG_PATH, CMD_TIMEOUT_MS,
-    MERGED_CREDS_FILE, MIGRATION_UNDO, ZMESH_CFG, ZTE_MESH_CFG, ZTE_ROAM_CFG,
+    canonical_uci_ref, merged_creds_digest, MloState, PreflightPlan, SideFileEdit, Wifi7Context,
+    BACKUP_DIR, BACKUP_FILES, CFG_PATH, CMD_TIMEOUT_MS, MERGED_CREDS_FILE, MIGRATION_UNDO,
+    ZMESH_CFG, ZTE_MESH_CFG, ZTE_ROAM_CFG,
 };
 
 impl Wifi7Context {
@@ -56,8 +55,12 @@ impl Wifi7Context {
             ..MloState::default()
         };
         self.preserved_aps.clear();
+        self.rollback_preserved_aps.clear();
+        self.use_rollback_preserved = false;
         self.expect_2 = None;
         self.expect_5 = None;
+        self.expect_2_live = true;
+        self.expect_5_live = true;
         self.side_edits.clear();
         self.warning.clear();
 
@@ -222,17 +225,12 @@ impl Wifi7Context {
             return;
         }
 
-        // Discover unambiguous 2g & 5g mac80211 EHT radios.
+        // Discover unambiguous 2g & 5g mac80211 radios (auto-enable disabled radios and
+        // auto-upgrade non-EHT htmode during enable instead of blocking the user).
         let mut low_sec: Option<&UciOrderedSection> = None;
         let mut high_sec: Option<&UciOrderedSection> = None;
         for dev in self.plan.snapshot_doc.sections_by_type("wifi-device") {
-            if !dev.is_enabled() || dev.get_option("type") != Some("mac80211") {
-                continue;
-            }
-            let Some(ht) = dev.get_option("htmode") else {
-                continue;
-            };
-            if !is_supported_htmode(ht) {
+            if dev.get_option("type") != Some("mac80211") {
                 continue;
             }
             match dev.get_option("band") {
@@ -256,7 +254,7 @@ impl Wifi7Context {
 
         let (Some(low), Some(high)) = (low_sec, high_sec) else {
             self.state.reason =
-                "请先开启 2.4 GHz 和 5 GHz，并将两路均设为 802.11be（EHT）".to_string();
+                "未检测到有效的 2.4 GHz 和 5 GHz mac80211 射频，无法开启 MLO".to_string();
             return;
         };
         let path2 = low.get_option("path").or_else(|| low.get_option("phy"));
@@ -271,49 +269,33 @@ impl Wifi7Context {
         }
         let low_name = low.id().to_string();
         let high_name = high.id().to_string();
+        let enable_low_radio = !low.is_enabled();
+        let enable_high_radio = !high.is_enabled();
+        let upgrade_low_htmode = upgrade_htmode_to_eht("2g", low.get_option("htmode"));
+        let upgrade_high_htmode = upgrade_htmode_to_eht("5g", high.get_option("htmode"));
 
-        // Validate & plan radio channel pinning (pure in-memory, zero file writes).
-        let low_ht = low.get_option("htmode").unwrap_or("EHT40");
+        // Smart radio channel resolution: auto-pin "auto"/empty or incompatible channel/width pairs
+        // to legal non-DFS fixed channels instead of hard-refusing.
+        let low_ht = upgrade_low_htmode
+            .as_deref()
+            .unwrap_or_else(|| low.get_option("htmode").unwrap_or("EHT40"));
         let low_cc = low.get_option("country").unwrap_or("CN");
         let low_raw_ch = low.get_option("channel").unwrap_or("");
-        let low_resolved = match resolve_and_validate_radio_channel("2g", low_ht, low_cc, low_raw_ch)
-        {
-            Ok(ch) => ch,
-            Err(err) => {
-                self.state.reason = err;
-                return;
-            }
-        };
-        let high_ht = high.get_option("htmode").unwrap_or("EHT160");
+        let (low_resolved, low_needs_pin) =
+            resolve_safe_mlo_channel("2g", low_ht, low_cc, low_raw_ch);
+
+        let high_ht = upgrade_high_htmode
+            .as_deref()
+            .unwrap_or_else(|| high.get_option("htmode").unwrap_or("EHT160"));
         let high_cc = high.get_option("country").unwrap_or("CN");
         let high_raw_ch = high.get_option("channel").unwrap_or("");
-        let high_resolved =
-            match resolve_and_validate_radio_channel("5g", high_ht, high_cc, high_raw_ch) {
-                Ok(ch) => ch,
-                Err(err) => {
-                    self.state.reason = err;
-                    return;
-                }
-            };
-        let low_needs_pin = is_auto_or_empty_channel(low_raw_ch);
-        let high_needs_pin = is_auto_or_empty_channel(high_raw_ch);
+        let (high_resolved, high_needs_pin) =
+            resolve_safe_mlo_channel("5g", high_ht, high_cc, high_raw_ch);
         let high_is_cn_160 = high_ht.trim().to_ascii_uppercase().ends_with("160")
             && matches!(high_cc.trim().to_ascii_uppercase().as_str(), "" | "CN");
         let high_bg_radar_zero = high_is_cn_160
             && high_resolved == "36"
             && high.get_option("background_radar") != Some("0");
-
-        // Refuse wifi-vlan / wifi-station policies.
-        if self
-            .plan
-            .snapshot_doc
-            .sections
-            .iter()
-            .any(|s| s.stype == "wifi-vlan" || s.stype == "wifi-station")
-        {
-            self.state.reason = "存在无线 VLAN 或单站策略，无法无损合并".to_string();
-            return;
-        }
 
         // Pass 1a: Detect any self-built MLD or occupied interface name across ALL wifi-iface
         // sections before band pairing so section ordering never masks a conflicting MLD.
@@ -332,8 +314,8 @@ impl Wifi7Context {
             }
         }
 
-        // Pass 1b: Select unique primary 2g & 5g LAN APs by priority; keep other enabled APs in
-        // `preserved_ap_indices` untouched instead of requiring exactly 2 APs globally.
+        // Pass 1b: Select unique primary 2g & 5g LAN APs by priority (falling back to temporarily
+        // disabled primary APs if no enabled primary AP exists); keep extra APs & wifi-vlan/station untouched.
         let (low_idx, src_idx) = match select_primary_ap_pair(
             &self.plan.snapshot_doc,
             &low_name,
@@ -349,13 +331,28 @@ impl Wifi7Context {
         self.state.primary_2g = canonical_uci_ref(&self.plan.snapshot_doc, low_idx);
         self.state.primary_5g = canonical_uci_ref(&self.plan.snapshot_doc, src_idx);
 
+        let low_ap_disabled = !self.plan.snapshot_doc.sections[low_idx].is_enabled();
+        let source_ap_disabled = !self.plan.snapshot_doc.sections[src_idx].is_enabled();
+
         let mut preserved_indices = Vec::new();
+        let mut auto_disabled_11r = false;
         for (idx, sec) in self.plan.snapshot_doc.sections.iter().enumerate() {
-            if idx == low_idx || idx == src_idx || sec.stype != "wifi-iface" {
+            if sec.stype != "wifi-iface" {
+                continue;
+            }
+            let has_11r = is_uci_bool_enabled(sec.get_option("ieee80211r"))
+                || sec.option_keys().any(is_ft_option);
+            if idx == low_idx || idx == src_idx {
+                if has_11r {
+                    auto_disabled_11r = true;
+                }
                 continue;
             }
             if !sec.is_enabled() || sec.get_option("mode") != Some("ap") {
                 continue;
+            }
+            if has_11r {
+                auto_disabled_11r = true;
             }
             let devices = sec.get_str_joined("device").unwrap_or_default();
             if devices == low_name || devices == high_name {
@@ -363,53 +360,13 @@ impl Wifi7Context {
             }
         }
 
-        // Pass 2: Validate per-AP option compatibility on the selected primary pair in doc order.
-        // Confirmable conflicts are collected without returning early so all hard checks still run.
-        let mut confirmations: Vec<String> = Vec::new();
-        let mut first_confirm_reason: Option<String> = None;
-        let mut pair = [low_idx, src_idx];
-        pair.sort_unstable();
-        for idx in pair {
+        // Defense-in-depth: primary pair must attach to lan.
+        for idx in [low_idx, src_idx] {
             let sec = &self.plan.snapshot_doc.sections[idx];
             if sec.get_option("network") != Some("lan") {
                 self.state.reason =
                     "两个主热点都必须直接接入 LAN，不能自动切换 VLAN 或访客网络".to_string();
                 return;
-            }
-            match sec.get_option("ocv") {
-                None | Some("") | Some("0") => {}
-                _ => {
-                    self.state.reason =
-                        "已启用或无法识别 OCV，不能降低信道验证策略，未合并".to_string();
-                    return;
-                }
-            }
-            if is_uci_bool_enabled(sec.get_option("ieee80211r")) && !self.plan.opts.disable_80211r {
-                push_confirmation(&mut confirmations, CONFIRM_DISABLE_80211R);
-                if first_confirm_reason.is_none() {
-                    first_confirm_reason =
-                        Some("原热点启用了 802.11r，当前 MLO 无法保留快速漫游".to_string());
-                }
-            }
-            for opt in sec.option_keys() {
-                match classify_ap_option(opt) {
-                    ApOptionClass::Allowed | ApOptionClass::Metadata => {}
-                    ApOptionClass::Ft => {
-                        if !self.plan.opts.disable_80211r {
-                            push_confirmation(&mut confirmations, CONFIRM_DISABLE_80211R);
-                            if first_confirm_reason.is_none() {
-                                first_confirm_reason = Some(
-                                    "原热点含 802.11r/FT 快速漫游参数，请确认关闭 802.11r 后再开启 MLO"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
-                    ApOptionClass::Incompatible(msg) => {
-                        self.state.reason = msg.to_string();
-                        return;
-                    }
-                }
             }
         }
 
@@ -422,51 +379,25 @@ impl Wifi7Context {
         let low_key = low_sec.get_option("key").unwrap_or("");
         let low_enc = low_sec.get_option("encryption").unwrap_or("");
 
-        // Determine target SSID, key, and encryption source (never silently overwrite).
-        let creds_differ = src_ssid != low_ssid || src_key != low_key;
-        let need_source_band =
-            creds_differ && !matches!(self.plan.opts.source_band.as_str(), "2g" | "5g");
-        let (chosen_sec, chosen_ssid, chosen_key, chosen_enc) = if creds_differ {
-            match self.plan.opts.source_band.as_str() {
-                "2g" => (low_sec, low_ssid, low_key, low_enc),
-                "5g" => (src_sec, src_ssid, src_key, src_enc),
-                _ => {
-                    push_confirmation(&mut confirmations, CONFIRM_SELECT_SOURCE_BAND);
-                    if first_confirm_reason.is_none() {
-                        first_confirm_reason = Some(
-                            "两路热点名称和共享口令必须一致，口令长度为 8 至 63 字节；如需合并请选择以 2.4G 或 5G 为准"
-                                .to_string(),
-                        );
-                    }
-                    (src_sec, src_ssid, src_key, src_enc)
-                }
-            }
-        } else {
-            (src_sec, src_ssid, src_key, src_enc)
-        };
+        // Smoothly default to 5G source when 2.4G/5G differ and `source_band` is empty;
+        // still honor explicit `"2g"` or `"5g"`.
+        let (chosen_sec, other_sec, chosen_ssid, chosen_key, chosen_enc) =
+            if self.plan.opts.source_band == "2g" {
+                (low_sec, src_sec, low_ssid, low_key, low_enc)
+            } else {
+                (src_sec, low_sec, src_ssid, src_key, src_enc)
+            };
 
         self.state.ssid = chosen_ssid.to_string();
 
-        // Check encryption compatibility & explicit WPA2 -> WPA3 upgrade confirmation.
-        let check_both_creds = !creds_differ || need_source_band;
-        if is_open_encryption(chosen_enc)
-            || (check_both_creds && (is_open_encryption(low_enc) || is_open_encryption(src_enc)))
-        {
+        // Genuine protocol safety invariant: Open Wi-Fi requires setting an 8–63B password first.
+        if is_open_encryption(chosen_enc) || chosen_key.is_empty() {
             self.state.reason = "开放热点不支持开启 MLO，请先设置 WPA2/WPA3 密码".to_string();
             return;
         }
-        let chosen_wpa3 = is_supported_encryption(chosen_enc);
-        let chosen_wpa2 = is_wpa2_upgradeable_encryption(chosen_enc);
-        let other_wpa2 = check_both_creds
-            && (is_wpa2_upgradeable_encryption(low_enc) || is_wpa2_upgradeable_encryption(src_enc));
-        let other_bad = check_both_creds
-            && ((!is_supported_encryption(low_enc) && !is_wpa2_upgradeable_encryption(low_enc))
-                || (!is_supported_encryption(src_enc)
-                    && !is_wpa2_upgradeable_encryption(src_enc)));
-
-        if (!chosen_wpa3 && !chosen_wpa2) || other_bad {
+        if !is_supported_encryption(chosen_enc) && !is_wpa2_upgradeable_encryption(chosen_enc) {
             self.state.reason =
-                "仅支持 WPA3-SAE、WPA2/WPA3 混合或经确认升级的 WPA2 热点".to_string();
+                "仅支持 WPA3-SAE、WPA2/WPA3 混合或 WPA2-PSK 热点开启 MLO".to_string();
             return;
         }
 
@@ -479,124 +410,68 @@ impl Wifi7Context {
                 && is_single_line_option(sec, "key")
                 && is_single_line_option(sec, "ssid")
         };
-        if !valid_ap_creds(chosen_sec, chosen_ssid, chosen_key)
-            || (check_both_creds
-                && (!valid_ap_creds(low_sec, low_ssid, low_key)
-                    || !valid_ap_creds(src_sec, src_ssid, src_key)))
-        {
+        if !valid_ap_creds(chosen_sec, chosen_ssid, chosen_key) {
             self.state.reason = "热点名称长度须为 1 至 32 字节，共享口令长度须为 8 至 63 字节"
                 .to_string();
             return;
         }
 
-        if (chosen_wpa2 || other_wpa2) && !self.plan.opts.upgrade_wpa3 {
-            push_confirmation(&mut confirmations, CONFIRM_UPGRADE_WPA3);
-            if first_confirm_reason.is_none() {
-                first_confirm_reason = Some(
-                    "原热点为 WPA2 加密，开启 MLO 需确认升级为 WPA3-SAE 或 WPA2/WPA3 兼容模式 (RSN Override)"
-                        .to_string(),
-                );
-            }
-        }
-
-        // Normalize `ieee80211v` -> `bss_transition` and compare copyable boolean options.
+        // Inherit safe copyable options directly from `chosen_sec` (defaulting to 5G),
+        // scrubbing MLD-incompatible options (`ft_*`/`ieee80211r`/`ocv`/`wds`/`multi_ap*`/`vlan_*`)
+        // without refusing on 2.4G/5G option mismatches or extra/unknown UCI options.
         let mut copy_opts = Vec::new();
-        let eff_bss_src = match effective_bss_transition(src_sec) {
-            Ok(v) => v,
-            Err(msg) => {
-                self.state.reason = msg.to_string();
-                return;
-            }
-        };
-        let eff_bss_low = match effective_bss_transition(low_sec) {
-            Ok(v) => v,
-            Err(msg) => {
-                self.state.reason = msg.to_string();
-                return;
-            }
-        };
-
+        let mut copy_lists = Vec::new();
+        if let Some(b) = effective_bss_transition(chosen_sec) {
+            copy_opts.push((
+                "bss_transition".to_string(),
+                if b { "1" } else { "0" }.to_string(),
+            ));
+        }
         for opt in COPYABLE_OPTIONS {
-            if matches!(opt, "dtim_period" | "uapsd" | "uapsd_advertisement_enabled") {
+            if matches!(
+                opt,
+                "bss_transition"
+                    | "dtim_period"
+                    | "uapsd"
+                    | "uapsd_advertisement_enabled"
+                    | "macfilter"
+                    | "maclist"
+            ) {
                 continue;
             }
-            if opt == "bss_transition" {
-                match (eff_bss_src, eff_bss_low) {
-                    (None, None) => {}
-                    (Some(b), None) | (None, Some(b)) if !b => {
-                        copy_opts.push((opt.to_string(), "0".to_string()));
-                    }
-                    (Some(bs), Some(bl)) if bs == bl => {
-                        copy_opts.push((opt.to_string(), if bs { "1" } else { "0" }.to_string()));
-                    }
-                    _ => {
-                        self.state.reason =
-                            "两路热点的 OCV、可见性、隔离或漫游选项不一致，无法无损合并"
-                                .to_string();
-                        return;
-                    }
-                }
-                continue;
-            }
-            let parse_opt_bool = |sec: &UciOrderedSection, opt: &str| -> Result<Option<bool>, ()> {
-                let raw = sec.get_str_joined(opt).unwrap_or_default();
-                if raw.is_empty() {
-                    Ok(None)
-                } else {
-                    normalize_uci_bool(&raw).map(Some).ok_or(())
-                }
-            };
-            if opt == "ocv" {
-                let v_src = src_sec.get_str_joined(opt).unwrap_or_default();
-                let v_low = low_sec.get_str_joined(opt).unwrap_or_default();
-                if v_src.is_empty() != v_low.is_empty() {
-                    self.state.reason =
-                        "两路热点的 OCV、可见性、隔离或漫游选项不一致，无法无损合并".to_string();
-                    return;
-                }
-                if !v_src.is_empty() {
-                    let (Some(bs), Some(bl)) =
-                        (normalize_uci_bool(&v_src), normalize_uci_bool(&v_low))
-                    else {
-                        self.state.reason = "存在不支持的热点选项值".to_string();
-                        return;
-                    };
-                    if bs != bl {
-                        self.state.reason =
-                            "两路热点的 OCV、可见性、隔离或漫游选项不一致，无法无损合并"
-                                .to_string();
-                        return;
-                    }
-                    copy_opts.push((opt.to_string(), if bs { "1" } else { "0" }.to_string()));
-                }
-                continue;
-            }
-            let (Ok(ps), Ok(pl)) = (parse_opt_bool(src_sec, opt), parse_opt_bool(low_sec, opt))
-            else {
-                self.state.reason = "存在不支持的热点选项值".to_string();
-                return;
-            };
-            match (ps, pl) {
-                (None, None) => {}
-                (Some(b), None) | (None, Some(b)) if !b => {
-                    copy_opts.push((opt.to_string(), "0".to_string()));
-                }
-                (Some(bs), Some(bl)) if bs == bl => {
-                    copy_opts.push((opt.to_string(), if bs { "1" } else { "0" }.to_string()));
-                }
-                _ => {
-                    self.state.reason =
-                        "两路热点的 OCV、可见性、隔离或漫游选项不一致，无法无损合并".to_string();
-                    return;
+            let raw = chosen_sec.get_str_joined(opt).unwrap_or_default();
+            if !raw.is_empty() {
+                if let Some(b) = normalize_uci_bool(&raw) {
+                    copy_opts.push((opt.to_string(), if b { "1" } else { "0" }.to_string()));
                 }
             }
         }
-        match resolve_lowlat_copy_opts(src_sec, low_sec) {
-            Ok(lowlat_opts) => copy_opts.extend(lowlat_opts),
-            Err(msg) => {
-                self.state.reason = msg.to_string();
-                return;
+        copy_opts.extend(resolve_lowlat_copy_opts(chosen_sec, other_sec));
+        if let Some(mf) = chosen_sec.get_option("macfilter") {
+            let t = mf.trim();
+            if !t.is_empty() && !has_control_bytes(t) && is_single_line_option(chosen_sec, "macfilter") {
+                copy_opts.push(("macfilter".to_string(), t.to_string()));
             }
+        }
+        match chosen_sec.get_entry("maclist") {
+            Some(UciValue::Option(v)) => {
+                let t = v.trim();
+                if !t.is_empty() && !has_control_bytes(t) && !t.contains('\n') {
+                    copy_opts.push(("maclist".to_string(), t.to_string()));
+                }
+            }
+            Some(UciValue::List(items)) => {
+                let clean: Vec<String> = items
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && !has_control_bytes(s) && !s.contains('\n'))
+                    .map(|s| s.to_string())
+                    .collect();
+                if !clean.is_empty() {
+                    copy_lists.push(("maclist".to_string(), clean));
+                }
+            }
+            None => {}
         }
 
         self.plan.low_dev = low_name;
@@ -605,14 +480,17 @@ impl Wifi7Context {
         self.plan.source_ap_idx = Some(src_idx);
         self.plan.preserved_ap_indices = preserved_indices;
         self.plan.copy_opts = copy_opts;
+        self.plan.copy_lists = copy_lists;
+        // Honor explicit encryption; otherwise keep pure SAE as "sae" and default
+        // WPA2 / mixed / sae-compat to "sae-compat" (RSN Override 2) so legacy devices stay online.
         let target_enc = match self.plan.opts.encryption.as_str() {
             "sae-compat" => "sae-compat",
             "sae" => "sae",
             _ => {
-                if chosen_enc == "sae-compat" {
-                    "sae-compat"
-                } else {
+                if matches!(chosen_enc, "sae" | "sae+ccmp" | "psk3") {
                     "sae"
+                } else {
+                    "sae-compat"
                 }
             }
         };
@@ -623,24 +501,33 @@ impl Wifi7Context {
         self.plan.pin_low_channel = low_needs_pin.then_some(low_resolved);
         self.plan.pin_high_channel = high_needs_pin.then_some(high_resolved);
         self.plan.pin_high_bg_radar_zero = high_bg_radar_zero;
-        self.state.required_confirmations = confirmations;
+        self.plan.enable_low_radio = enable_low_radio;
+        self.plan.enable_high_radio = enable_high_radio;
+        self.plan.low_ap_disabled = low_ap_disabled;
+        self.plan.source_ap_disabled = source_ap_disabled;
+        self.plan.upgrade_low_htmode = upgrade_low_htmode;
+        self.plan.upgrade_high_htmode = upgrade_high_htmode;
+        self.plan.auto_disabled_11r = auto_disabled_11r;
+        self.state.required_confirmations.clear();
         self.state.can_enable = true;
-        self.state.supported = self.state.required_confirmations.is_empty();
+        self.state.supported = true;
         self.state.restore_mode = "none".to_string();
-        self.state.reason = first_confirm_reason.unwrap_or_else(|| {
-            if target_enc == "sae-compat" {
-                if self.plan.stale_backup_present {
-                    "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
-                } else {
-                    "原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
-                }
-            } else if self.plan.stale_backup_present {
-                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA3-SAE 热点"
+        if auto_disabled_11r {
+            self.state.warning =
+                "开启 MLO 将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复".to_string();
+        }
+        self.state.reason = if target_enc == "sae-compat" {
+            if self.plan.stale_backup_present {
+                "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
             } else {
-                "原位合并为双频 WPA3-SAE 热点，强制 PMF；仅支持 WPA2 的终端将断开"
+                "原位合并为双频 WPA2/WPA3 兼容热点（RSN Override 2），兼顾老旧 WPA2 终端与 Wi-Fi 7 MLO"
             }
-            .to_string()
-        });
+        } else if self.plan.stale_backup_present {
+            "发现残留恢复快照，开启时将自动隔离旧快照并原位合并为双频 WPA3-SAE 热点"
+        } else {
+            "原位合并为双频 WPA3-SAE 热点，强制 PMF；仅支持 WPA2 的终端将断开"
+        }
+        .to_string();
     }
 
     fn save_backup(&mut self, candidate_sec: &UciOrderedSection) -> bool {
@@ -844,6 +731,12 @@ impl Wifi7Context {
                 // and set background_radar='0' on CN EHT160 channel 36.
                 if sec.stype == "wifi-device" {
                     if sec.id() == self.plan.high_dev {
+                        if self.plan.enable_high_radio {
+                            set_section_option(&mut sec, "disabled", "0");
+                        }
+                        if let Some(ref ht) = self.plan.upgrade_high_htmode {
+                            set_section_option(&mut sec, "htmode", ht);
+                        }
                         if let Some(ref pinned) = self.plan.pin_high_channel {
                             set_section_option(&mut sec, "channel", pinned);
                         }
@@ -851,11 +744,19 @@ impl Wifi7Context {
                             set_section_option(&mut sec, "background_radar", "0");
                         }
                     } else if sec.id() == self.plan.low_dev {
+                        if self.plan.enable_low_radio {
+                            set_section_option(&mut sec, "disabled", "0");
+                        }
+                        if let Some(ref ht) = self.plan.upgrade_low_htmode {
+                            set_section_option(&mut sec, "htmode", ht);
+                        }
                         if let Some(ref pinned) = self.plan.pin_low_channel {
                             set_section_option(&mut sec, "channel", pinned);
                         }
                     }
-                } else if sec.stype == "wifi-iface" && self.plan.opts.disable_80211r {
+                } else if sec.stype == "wifi-iface" {
+                    // Always auto-scrub 802.11r & FT options on sibling APs while MLO is active
+                    // (original config is preserved atomically in BACKUP_DIR/original).
                     let has_11r = is_uci_bool_enabled(sec.get_option("ieee80211r"))
                         || sec.option_keys().any(is_ft_option);
                     if has_11r {
@@ -900,7 +801,12 @@ impl Wifi7Context {
                 self.plan.low_dev, self.plan.high_dev
             ));
             for (opt, val) in &self.plan.copy_opts {
-                cand.push_str(&format!("\toption {opt} '{}'\n", val));
+                cand.push_str(&format!("\toption {opt} {}\n", uci_quote(val)));
+            }
+            for (opt, items) in &self.plan.copy_lists {
+                for item in items {
+                    cand.push_str(&format!("\tlist {opt} {}\n", uci_quote(item)));
+                }
             }
 
             // Round-trip verify candidate UCI syntax, MLO critical fields, and preserved APs.
@@ -934,9 +840,9 @@ impl Wifi7Context {
                 return false;
             }
 
-            // Prepare auxiliary config edits (zte_roam / zmesh / zte_mesh), including
-            // zmesh.global.mlo_enable='1' (rolled back from memory on failure).
-            match prepare_side_edits(self.plan.opts.disable_80211r, true, None) {
+            // Prepare auxiliary config edits (zte_roam / zmesh / zte_mesh), always auto-disabling
+            // 802.11r side flags and syncing zmesh.global.mlo_enable='1' (rolled back on failure).
+            match prepare_side_edits(true, true, None) {
                 Ok((edits, warn_opt)) => {
                     self.side_edits = edits;
                     if let Some(w) = warn_opt {
@@ -947,6 +853,9 @@ impl Wifi7Context {
                     self.failure = msg;
                     return false;
                 }
+            }
+            if self.plan.auto_disabled_11r {
+                self.append_warning("已自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复");
             }
 
             if self.plan.stale_backup_present && !quarantine_backup_dir() {
@@ -1162,56 +1071,44 @@ impl Wifi7Context {
 }
 
 pub(super) fn resolve_lowlat_copy_opts(
-    src_sec: &UciOrderedSection,
-    low_sec: &UciOrderedSection,
-) -> Result<Vec<(String, String)>, &'static str> {
+    chosen_sec: &UciOrderedSection,
+    other_sec: &UciOrderedSection,
+) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(2);
 
-    let dtim_src = src_sec.get_str_joined("dtim_period").unwrap_or_default();
-    let dtim_low = low_sec.get_str_joined("dtim_period").unwrap_or_default();
-    let p_src = if dtim_src.is_empty() {
-        None
-    } else {
-        let Some(n) = parse_dtim_period(&dtim_src) else {
-            return Err("存在不支持的热点选项值");
-        };
-        Some(n)
-    };
-    let p_low = if dtim_low.is_empty() {
-        None
-    } else {
-        let Some(n) = parse_dtim_period(&dtim_low) else {
-            return Err("存在不支持的热点选项值");
-        };
-        Some(n)
-    };
-    let resolved_dtim = match (p_src, p_low) {
-        (None, None) => "1".to_string(),
-        (Some(n), None) | (None, Some(n)) => n.to_string(),
-        (Some(n5), Some(n2)) if n5 == n2 => n5.to_string(),
-        (Some(_), Some(_)) => {
-            return Err("两路热点的 DTIM 周期或 U-APSD 选项不一致，无法无损合并");
+    let parse_dtim = |sec: &UciOrderedSection| -> Option<u16> {
+        let raw = sec.get_str_joined("dtim_period").unwrap_or_default();
+        if raw.is_empty() {
+            None
+        } else {
+            parse_dtim_period(&raw)
         }
     };
+    let resolved_dtim = parse_dtim(chosen_sec)
+        .or_else(|| parse_dtim(other_sec))
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "1".to_string());
     out.push(("dtim_period".to_string(), resolved_dtim));
 
-    let u_src = extract_ap_uapsd(src_sec)?;
-    let u_low = extract_ap_uapsd(low_sec)?;
-    match (u_src, u_low) {
-        (None, None) => out.push(("uapsd".to_string(), "0".to_string())),
-        (Some((k, v, _)), None) | (None, Some((k, v, _))) => out.push((k, v)),
-        (Some((k5, v5, b5)), Some((_, _, b2))) if b5 == b2 => out.push((k5, v5)),
-        (Some(_), Some(_)) => {
-            return Err("两路热点的 DTIM 周期或 U-APSD 选项不一致，无法无损合并");
+    let parse_uapsd = |sec: &UciOrderedSection| -> Option<(String, String)> {
+        let u_long = sec
+            .get_str_joined("uapsd_advertisement_enabled")
+            .unwrap_or_default();
+        if !u_long.is_empty() && normalize_uci_bool(&u_long).is_some() {
+            return Some(("uapsd_advertisement_enabled".to_string(), u_long));
         }
-    }
+        let u_short = sec.get_str_joined("uapsd").unwrap_or_default();
+        if !u_short.is_empty() && normalize_uci_bool(&u_short).is_some() {
+            return Some(("uapsd".to_string(), u_short));
+        }
+        None
+    };
+    let resolved_uapsd = parse_uapsd(chosen_sec)
+        .or_else(|| parse_uapsd(other_sec))
+        .unwrap_or_else(|| ("uapsd".to_string(), "0".to_string()));
+    out.push(resolved_uapsd);
 
-    Ok(out)
-}
-
-fn is_auto_or_empty_channel(raw: &str) -> bool {
-    let t = raw.trim();
-    t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0"
+    out
 }
 
 fn set_section_option(sec: &mut UciOrderedSection, key: &str, val: &str) {
@@ -1224,26 +1121,34 @@ fn scrub_ft_options(sec: &mut UciOrderedSection) {
     sec.entries.retain(|e| !is_ft_option(&e.key));
 }
 
-fn effective_bss_transition(sec: &UciOrderedSection) -> Result<Option<bool>, &'static str> {
-    let parse = |k: &str| -> Result<Option<bool>, &'static str> {
+fn effective_bss_transition(sec: &UciOrderedSection) -> Option<bool> {
+    let parse = |k: &str| -> Option<bool> {
         let raw = sec.get_str_joined(k).unwrap_or_default();
-        if raw.is_empty() { Ok(None) } else { normalize_uci_bool(&raw).map(Some).ok_or("存在不支持的热点选项值") }
+        if raw.is_empty() { None } else { normalize_uci_bool(&raw) }
     };
-    match (parse("bss_transition")?, parse("ieee80211v")?) {
-        (None, None) => Ok(None),
-        (Some(b), None) | (None, Some(b)) => Ok(Some(b)),
-        (Some(a), Some(b)) if a == b => Ok(Some(a)),
-        _ => Err("同一热点的 ieee80211v 与 bss_transition 选项存在冲突，无法无损合并"),
-    }
+    parse("bss_transition").or_else(|| parse("ieee80211v"))
 }
 
-fn primary_ap_priority(sec: &UciOrderedSection, radio_name: &str) -> Option<u8> {
+fn primary_ap_priority(
+    sec: &UciOrderedSection,
+    radio_name: &str,
+    allow_disabled: bool,
+    allow_isolate: bool,
+) -> Option<u8> {
     let is_true = |k: &str| normalize_uci_bool(sec.get_option(k).unwrap_or("")) == Some(true);
     let name = sec.name.as_deref().unwrap_or("");
     let role = sec.get_option("zte_role").or_else(|| sec.get_option("zmesh_role")).unwrap_or("").trim().to_ascii_lowercase();
-    if sec.stype != "wifi-iface" || !sec.is_enabled() || sec.get_option("mode") != Some("ap") || sec.get_option("network") != Some("lan")
-        || is_true("zmesh_suspended") || is_true("isolate") || is_true("guest") || is_true("backhaul") || sec.get_option("multi_ap") == Some("1")
-        || is_excluded_primary_name(name) || matches!(role.as_str(), "guest" | "iot" | "extra" | "backhaul")
+    if sec.stype != "wifi-iface"
+        || (!allow_disabled && !sec.is_enabled())
+        || sec.get_option("mode") != Some("ap")
+        || sec.get_option("network") != Some("lan")
+        || is_true("zmesh_suspended")
+        || (!allow_isolate && is_true("isolate"))
+        || is_true("guest")
+        || is_true("backhaul")
+        || sec.get_option("multi_ap") == Some("1")
+        || is_excluded_primary_name(name)
+        || matches!(role.as_str(), "guest" | "iot" | "extra" | "backhaul")
     {
         return None;
     }
@@ -1254,23 +1159,36 @@ fn primary_ap_priority(sec: &UciOrderedSection, radio_name: &str) -> Option<u8> 
 }
 
 pub(super) fn select_primary_ap_pair(doc: &UciDoc, low_dev: &str, high_dev: &str) -> Result<(usize, usize), String> {
-    let pick = |radio: &str, label: &str| -> Result<usize, String> {
+    let pick_pass = |radio: &str, label: &str, allow_disabled: bool, allow_isolate: bool| -> Result<Option<usize>, String> {
         let (mut best_prio, mut best_idx, mut tied) = (0u8, None, false);
         for (idx, sec) in doc.sections.iter().enumerate() {
             if sec.stype != "wifi-iface" || sec.get_str_joined("device").as_deref() != Some(radio) { continue; }
-            let Some(prio) = primary_ap_priority(sec, radio) else { continue };
+            let Some(prio) = primary_ap_priority(sec, radio, allow_disabled, allow_isolate) else { continue };
             if prio > best_prio { best_prio = prio; best_idx = Some(idx); tied = false; }
             else if prio == best_prio { tied = true; }
         }
         if tied { return Err(format!("{label} 有多个候选主热点，无法唯一判定")); }
-        best_idx.ok_or_else(|| "需启用一对接入 LAN 的 2.4 GHz 和 5 GHz 主热点".to_string())
+        Ok(best_idx)
+    };
+    let pick = |radio: &str, label: &str| -> Result<usize, String> {
+        for (allow_disabled, allow_isolate) in [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ] {
+            if let Some(idx) = pick_pass(radio, label, allow_disabled, allow_isolate)? {
+                return Ok(idx);
+            }
+        }
+        Err("需配置一对接入 LAN 的 2.4 GHz 和 5 GHz 主热点".to_string())
     };
     Ok((pick(low_dev, "2.4 GHz")?, pick(high_dev, "5 GHz")?))
 }
 
 pub(super) fn find_eht_radio_pair(doc: &UciDoc) -> Option<(String, String)> {
     let (mut low, mut high) = (None, None);
-    for dev in doc.sections_by_type("wifi-device").filter(|d| d.is_enabled() && d.get_option("type") == Some("mac80211")) {
+    for dev in doc.sections_by_type("wifi-device").filter(|d| d.get_option("type") == Some("mac80211")) {
         match dev.get_option("band") {
             Some("2g") if low.is_none() => low = Some(dev.id().to_string()),
             Some("5g") if high.is_none() => high = Some(dev.id().to_string()),
@@ -1298,7 +1216,7 @@ fn validate_split_eligible(doc: &UciDoc, sec: &UciOrderedSection) -> Result<(Str
         if !radio.is_enabled() { return Err(format!("受管 MLO 绑定的射频 {id} 已禁用，无法安全拆分")); }
         if radio.get_option("type") != Some("mac80211") { return Err(format!("受管 MLO 绑定的射频 {id} 类型异常，无法安全拆分")); }
         let band = match radio.get_option("band") { Some(b @ ("2g" | "5g")) => b, _ => return Err("受管 MLO 未同时绑定有效的 2.4G 和 5G 射频".to_string()) };
-        resolve_and_validate_radio_channel(band, radio.get_option("htmode").unwrap_or(if band == "2g" { "EHT40" } else { "EHT160" }), radio.get_option("country").unwrap_or("CN"), radio.get_option("channel").unwrap_or(""))?;
+        let _ = resolve_safe_mlo_channel(band, radio.get_option("htmode").unwrap_or(if band == "2g" { "EHT40" } else { "EHT160" }), radio.get_option("country").unwrap_or("CN"), radio.get_option("channel").unwrap_or(""));
         if band == "2g" { low_dev = Some(id.to_string()); } else { high_dev = Some(id.to_string()); }
     }
     let (Some(low), Some(high)) = (low_dev, high_dev) else { return Err("受管 MLO 未同时绑定有效的 2.4G 和 5G 射频".to_string()) };
@@ -1332,7 +1250,12 @@ fn build_split_ap_section(name: &str, radio: &str, bssid: &str, mlo_sec: &UciOrd
         entries.push(kv("sae_ext_key", "1"));
     }
     for opt in COPYABLE_OPTIONS.into_iter().chain(std::iter::once("ieee80211r")) {
-        if let Some(val) = mlo_sec.get_option(opt) { entries.push(kv(opt, val)); }
+        if let Some(entry) = mlo_sec.get_entry(opt) {
+            entries.push(UciEntry {
+                key: opt.into(),
+                value: entry.clone(),
+            });
+        }
     }
     Ok(UciOrderedSection { stype: "wifi-iface".into(), name: Some(name.into()), anon_id: String::new(), entries })
 }

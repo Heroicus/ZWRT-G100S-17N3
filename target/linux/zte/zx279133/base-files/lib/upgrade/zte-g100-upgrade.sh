@@ -124,7 +124,30 @@ g100_preflight() {
 	fi
 	if [ -n "$UPGRADE_BACKUP" ]; then
 		[ "$UPGRADE_BACKUP" = /tmp/sysupgrade.tgz ] && [ -s "$UPGRADE_BACKUP" ] &&
-			gunzip -t "$UPGRADE_BACKUP" && tar tzf "$UPGRADE_BACKUP" >/dev/null || return 1
+			gunzip -t "$UPGRADE_BACKUP" || return 1
+		if ! tar tzf "$UPGRADE_BACKUP" >"$work/backup.list" 2>"$work/backup.err"; then
+			rm -f "$work/backup.list" "$work/backup.err"
+			return 1
+		fi
+		if grep -qi 'lone zero block' "$work/backup.err"; then
+			v "配置备份归档检测到孤立零块（可能截断用户配置），已中止升级。"
+			rm -f "$work/backup.list" "$work/backup.err"
+			return 1
+		fi
+		if ! awk '
+			{ sub(/^\.\//, ""); sub(/^\//, "") }
+			$0 == "" || $0 ~ /\/$/ { next }
+			$0 == "etc/uci-defaults/10_disable_services" { next }
+			$0 == "etc/backup/installed_packages.txt" { next }
+			$0 == "etc/backup/user_world_packages.txt" { next }
+			{ found = 1; exit 0 }
+			END { exit !found }
+		' "$work/backup.list"; then
+			v "配置备份归档缺少有效配置文件（空归档或已被截断），已中止升级。"
+			rm -f "$work/backup.list" "$work/backup.err"
+			return 1
+		fi
+		rm -f "$work/backup.list" "$work/backup.err"
 		backup_size="$(wc -c <"$UPGRADE_BACKUP")" || return 1
 	fi
 	ubidev="$(zte_find_ubi "$umtd")"

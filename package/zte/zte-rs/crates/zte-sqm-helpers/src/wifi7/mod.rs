@@ -238,7 +238,9 @@ fn load_op_state(state_dir: &std::path::Path, ctx: &mut Wifi7Context, lock_held:
     } else {
         0
     };
-    ctx.state.warning = op.warning;
+    if !op.warning.is_empty() {
+        ctx.state.warning = op.warning;
+    }
     ctx.state.last_error = if ctx.state.op_phase == "failed" {
         ctx.state.op_result.clone()
     } else {

@@ -813,10 +813,19 @@ test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, dis
   }
 });
 
-test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only modes, confirmations and snapshot restore', async () => {
+test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only modes, 1-click enable and snapshot restore', async () => {
   const emptyMlo = resolveMlo({}, []);
   assert.equal(emptyMlo.canEnable, false);
   assert.equal(emptyMlo.managed, false);
+
+  const readyOff = resolveMlo({ managed: false, configured: false, active: false, pending: false, can_enable: true }, []);
+  assert.equal(readyOff.canEnable, true);
+  assert.equal(readyOff.tone, 'muted');
+  assert.equal(readyOff.badgeText, '独立分频模式');
+
+  const readyOffWithPriorErr = resolveMlo({ managed: false, configured: false, active: false, pending: false, can_enable: true, last_error: '上次 DFS 超时' }, []);
+  assert.equal(readyOffWithPriorErr.canEnable, true);
+  assert.equal(readyOffWithPriorErr.badgeText, '独立分频模式');
 
   const thirdParty = resolveMlo({ managed: false, configured: true, active: true, can_enable: false, can_disable: false, reason: '非本系统管理' }, [{ device: 'radio0,radio1', mld: 'custom0' }]);
   assert.equal(thirdParty.thirdParty, true);
@@ -845,7 +854,8 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
 
   const dom = installMiniDom();
   try {
-    // 1. Enable modal with required_confirmations + dynamic sae/sae-compat copy
+    // 1a. Streamlined 1-click enable: no mandatory WPA3 checkbox block, defaults to sae-compat & 5g source,
+    // sends disable_80211r: true + upgrade_wpa3: true automatically, shows calm 1-line 802.11r hint
     const store = createStore();
     const posts = [];
     const ctxOff = {
@@ -862,36 +872,95 @@ test('MLO state, reversed radios, third-party readonly, sae/sae-compat, EHT-only
                 mlo: {
                   managed: false, configured: false, active: false, pending: false,
                   can_enable: true, can_disable: false,
-                  required_confirmations: ['disable_80211r', 'select_source_band', 'upgrade_wpa3'],
+                  required_confirmations: [],
                   last_error: 'DFS 启动失败已回滚',
                 },
               },
             }
-          : url === '/api/wireless/ssids' ? { ssids } : {}),
+          : url === '/api/wireless/ssids'
+            ? { ssids }
+            : url === '/api/wireless/roaming'
+              ? { ieee80211r: true }
+              : {}),
         post: async (url, body) => { posts.push({ url, body }); return { ok: true, pending: false }; },
       },
     };
     const offView = await renderRadiosTab(ctxOff);
-    assert.ok(dom.collectText(offView).includes('DFS 启动失败已回滚'));
-    await dom.findAll(offView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 MLO'))[0].click();
+    const offTxt = dom.collectText(offView);
+    assert.ok(offTxt.includes('独立分频模式'));
+    assert.ok(offTxt.includes('DFS 启动失败已回滚'));
+    const openBtn = dom.findAll(offView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 Wi-Fi 7 MLO'))[0];
+    assert.equal(openBtn.disabled, false);
+    await openBtn.click();
     const modal = store.getState().modal;
-    assert.ok(dom.collectText(modal.content).includes('WPA3-SAE'));
+    const modalTxt = dom.collectText(modal.content);
+    assert.ok(modalTxt.includes('开启后将自动调优双频射频与信道，合并为单一 Wi-Fi 7 MLO 入口，关闭时可无损恢复原配置'));
+    assert.ok(modalTxt.includes('将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复'));
+    assert.equal(dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox').length, 0, 'must not have any mandatory checkbox gate');
     const encPick = dom.findAll(modal.content, (n) => n.tagName === 'SELECT')[0];
-    encPick.value = 'sae-compat';
-    await encPick.dispatch('change');
-    assert.ok(dom.collectText(modal.content).includes('RSN Override 2'));
-    const okBtn = dom.findAll(modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 MLO'))[0];
+    assert.equal(encPick.value, 'sae-compat', 'WPA2/mixed setup must default to sae-compat');
+    assert.ok(modalTxt.includes('RSN Override 2'));
+    assert.ok(modalTxt.includes('纯 WPA3-SAE'));
+    const r5g = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '5g')[0];
+    assert.equal(r5g.checked, true, '5G source radio must be pre-selected');
+    const okBtn = dom.findAll(modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0];
     await okBtn.click();
-    assert.equal(posts.length, 0, 'must require upgrade checkbox');
-    const r2g = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '2g')[0];
-    r2g.checked = true; await r2g.dispatch('change');
-    const wpaCb = dom.findAll(modal.content, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
-    wpaCb.checked = true; await wpaCb.dispatch('change');
-    await okBtn.click();
+    assert.equal(posts.length, 1, 'must enable MLO in 1 click without checkbox gate');
     assert.deepEqual(posts[0].body, {
       action: 'set_mlo', mlo: true, enabled: true,
-      disable_80211r: true, source_band: '2g', upgrade_wpa3: true, encryption: 'sae-compat',
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae-compat', source_band: '5g',
     });
+
+    // Switching to 2.4G source and pure sae is respected
+    posts.length = 0;
+    await openBtn.click();
+    const modal2 = store.getState().modal;
+    const encPick2 = dom.findAll(modal2.content, (n) => n.tagName === 'SELECT')[0];
+    encPick2.value = 'sae';
+    await encPick2.dispatch('change');
+    const r2g = dom.findAll(modal2.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band' && n.attrs?.value === '2g')[0];
+    r2g.checked = true; await r2g.dispatch('change');
+    await dom.findAll(modal2.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0].click();
+    assert.deepEqual(posts[0].body, {
+      action: 'set_mlo', mlo: true, enabled: true,
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae', source_band: '2g',
+    });
+
+    // 1b. Pure WPA3-SAE identical dual-band setup defaults to sae and hides source picker & 802.11r hint
+    const storeSae = createStore();
+    const postsSae = [];
+    const pureSaeSsids = [
+      { uci_section: 'default_radio1', name: 'default_radio1', device: 'radio1', ssid: 'Home-WiFi', encryption: 'sae', has_key: true, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+      { uci_section: 'default_radio0', name: 'default_radio0', device: 'radio0', ssid: 'Home-WiFi', encryption: 'sae', has_key: true, disabled: false, ap_enabled: true, role: 'primary', is_primary: true },
+    ];
+    const saeView = await renderRadiosTab({
+      store: storeSae,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/radios'
+          ? {
+              radios: [
+                { name: 'radio0', band: '5g', channel: '36', htmode: 'EHT160', ap_enabled: true },
+                { name: 'radio1', band: '2g', channel: '6', htmode: 'EHT40', ap_enabled: true },
+              ],
+              wifi7_live: { mlo: { managed: false, configured: false, active: false, pending: false, can_enable: true, required_confirmations: [] } },
+            }
+          : url === '/api/wireless/ssids' ? { ssids: pureSaeSsids } : { ieee80211r: false }),
+        post: async (url, body) => { postsSae.push({ url, body }); return { ok: true, pending: false }; },
+      },
+    });
+    await dom.findAll(saeView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开启 Wi-Fi 7 MLO'))[0].click();
+    const saeModal = storeSae.getState().modal;
+    assert.equal(dom.findAll(saeModal.content, (n) => n.tagName === 'SELECT')[0].value, 'sae');
+    assert.equal(dom.findAll(saeModal.content, (n) => n.tagName === 'INPUT' && n.attrs?.name === 'mlo-source-band').length, 0);
+    assert.equal(dom.collectText(saeModal.content).includes('802.11r'), false);
+    await dom.findAll(saeModal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认开启 MLO'))[0].click();
+    assert.deepEqual(postsSae[0].body, {
+      action: 'set_mlo', mlo: true, enabled: true,
+      disable_80211r: true, upgrade_wpa3: true, encryption: 'sae',
+    });
+    saeView._cleanup();
+    offView._cleanup();
 
     // 2. Managed MLO unified card: EHT-only htmodes, sae-compat preselected, blank-password save, third-party MLD readonly, disable snapshot restore
     posts.length = 0;
@@ -1659,7 +1728,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.3',
+            current_version: '5.0.4',
             boot_confirmed: true,
             phase: 'idle',
             update_available: false,
@@ -1670,7 +1739,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota?check=1') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.3',
+            current_version: '5.0.4',
             boot_confirmed: true,
             phase: 'idle',
             checked_at: 1700000100,
@@ -1710,7 +1779,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
 
     const bannerBefore = dom.findAll(host, (n) => String(n.className).includes('alert-ok'))[0];
     assert.ok(bannerBefore, 'check-update result banner must render');
-    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.3'));
+    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.4'));
 
     // Fire sys_general.delta and verify surgical in-place update without DOM rebuild
     listeners.get('sys_general.delta')({
@@ -1744,6 +1813,150 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
     await ft.flushMicrotasks(24);
   } finally {
     globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('system/ota defaults keep_config=true in error/idle states even when stale keep_config=false, and inherits keep_config only in ready state', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ boot_id: 'boot-test-1' }) });
+  const baseGeneral = {
+    hostname: 'FerroOS-G100',
+    timezone: 'CST-8',
+    zonename: 'Asia/Shanghai',
+    uptime_sec: 1200,
+    loadavg: '0.10 0.10 0.10',
+    mem_total_kib: 524288,
+    mem_available_kib: 262144,
+  };
+  const findKeepCheckbox = (root) => {
+    const lbl = dom.findAll(root, (n) => n.tagName === 'LABEL' && dom.collectText(n).includes('保留当前配置'))[0];
+    assert.ok(lbl, 'expected 保留当前配置 label');
+    const cb = dom.findAll(lbl, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[0];
+    assert.ok(cb, 'expected 保留当前配置 checkbox');
+    return cb;
+  };
+  try {
+    // 1. Error state with stale keep_config: false must still default keep checkbox to true and submit keep_config: true
+    const errStore = createStore();
+    const errPosts = [];
+    const errHost = await renderSystemView({
+      store: errStore,
+      board: { board_id: 'g100s-17n3', model: 'G100S-17N3' },
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/system/ota'
+          ? {
+              board_id: 'g100s-17n3',
+              current_version: '5.0.3',
+              latest_version: '5.0.4',
+              boot_confirmed: true,
+              phase: 'error',
+              state_error: '上次下载超时',
+              update_available: true,
+              keep_config: false,
+            }
+          : baseGeneral),
+        post: async (url, body) => {
+          errPosts.push({ url, body });
+          return { ok: true, phase: 'downloading', keep_config: body.keep_config };
+        },
+        del: async () => ({ ok: true }),
+      },
+    }, 'ota');
+    const errCb = findKeepCheckbox(errHost);
+    assert.equal(errCb.checked, true, 'error phase must default 保留当前配置 to checked even if ota.keep_config === false');
+    await dom.findAll(errHost, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即升级'))[0].click();
+    await dom.findAll(errStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('开始下载并升级'))[0].click();
+    await ft.flushMicrotasks(24);
+    assert.deepEqual(errPosts[0], { url: '/api/system/ota/apply', body: { action: 'download', keep_config: true } });
+    errHost._cleanup?.();
+
+    // 2. Idle state with stale keep_config: false also defaults keep checkbox to true
+    const idleHost = await renderSystemView({
+      store: createStore(),
+      board: { board_id: 'g100s-17n3', model: 'G100S-17N3' },
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/system/ota'
+          ? {
+              board_id: 'g100s-17n3',
+              current_version: '5.0.3',
+              latest_version: '5.0.4',
+              boot_confirmed: true,
+              phase: 'idle',
+              update_available: true,
+              keep_config: false,
+            }
+          : baseGeneral),
+        post: async () => ({ ok: true }),
+        del: async () => ({ ok: true }),
+      },
+    }, 'ota');
+    assert.equal(findKeepCheckbox(idleHost).checked, true, 'idle phase must default 保留当前配置 to checked');
+    idleHost._cleanup?.();
+
+    // 3. Ready state inherits ota.keep_config === false and submits keep_config: false on apply
+    const readyFalseStore = createStore();
+    const readyFalsePosts = [];
+    const readyFalseHost = await renderSystemView({
+      store: readyFalseStore,
+      board: { board_id: 'g100s-17n3', model: 'G100S-17N3' },
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/system/ota'
+          ? {
+              board_id: 'g100s-17n3',
+              current_version: '5.0.3',
+              state_version: '5.0.4',
+              boot_confirmed: true,
+              phase: 'ready',
+              ready_to_flash: true,
+              keep_config: false,
+            }
+          : baseGeneral),
+        post: async (url, body) => {
+          readyFalsePosts.push({ url, body });
+          return { ok: true };
+        },
+        del: async () => ({ ok: true }),
+      },
+    }, 'ota');
+    assert.equal(findKeepCheckbox(readyFalseHost).checked, false, 'ready phase must inherit ota.keep_config === false');
+    await dom.findAll(readyFalseHost, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即刷写并重启'))[0].click();
+    await dom.findAll(readyFalseStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认立即刷写'))[0].click();
+    await ft.flushMicrotasks(24);
+    assert.deepEqual(readyFalsePosts[0], { url: '/api/system/ota/apply', body: { action: 'apply', keep_config: false } });
+    readyFalseHost._cleanup?.();
+
+    // 4. Ready state with keep_config: true inherits checked === true
+    const readyTrueHost = await renderSystemView({
+      store: createStore(),
+      board: { board_id: 'g100s-17n3', model: 'G100S-17N3' },
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/system/ota'
+          ? {
+              board_id: 'g100s-17n3',
+              current_version: '5.0.3',
+              state_version: '5.0.4',
+              boot_confirmed: true,
+              phase: 'ready',
+              ready_to_flash: true,
+              keep_config: true,
+            }
+          : baseGeneral),
+        post: async () => ({ ok: true }),
+        del: async () => ({ ok: true }),
+      },
+    }, 'ota');
+    assert.equal(findKeepCheckbox(readyTrueHost).checked, true, 'ready phase must inherit ota.keep_config === true');
+    readyTrueHost._cleanup?.();
+  } finally {
+    globalThis.fetch = prevFetch;
     ft.restore();
     dom.restore();
   }

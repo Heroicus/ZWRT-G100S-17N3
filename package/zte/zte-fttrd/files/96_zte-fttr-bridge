@@ -1,22 +1,34 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 
-[ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr ] || \
-[ -e /proc/device-tree/soc/ethernet@19000000/zte,companion-fttr ] || exit 0
-[ "$(uci -q get zte_fttr.global.auto_bridge)" = "0" ] && exit 0
+UCI_BIN="${UCI_BIN:-uci}"
 
-if uci show network 2>/dev/null | grep -qE "\.ports=.*'fttr0'|'fttr0'"; then
-	exit 0
+if [ -n "${FTTR_DT_NODE:-}" ]; then
+	[ -e "$FTTR_DT_NODE" ] || exit 0
+else
+	[ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr ] || \
+	[ -e /proc/device-tree/soc/ethernet@19000000/zte,companion-fttr ] || exit 0
 fi
 
-idx=0
-while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
-	if [ "$(uci -q get "network.@device[$idx].name")" = "br-lan" ]; then
-		uci add_list "network.@device[$idx].ports=fttr0"
-		uci commit network
-		break
+[ "$("$UCI_BIN" -q get system.@system[0].zte_fttr_bridge_init 2>/dev/null || true)" = "1" ] && exit 0
+
+if [ "$("$UCI_BIN" -q get zte_fttr.global.auto_bridge 2>/dev/null || true)" != "0" ]; then
+	if ! "$UCI_BIN" show network 2>/dev/null | grep -qE "\.ports=.*'fttr0'|'fttr0'"; then
+		idx=0
+		while "$UCI_BIN" -q get "network.@device[$idx]" >/dev/null 2>&1; do
+			if [ "$("$UCI_BIN" -q get "network.@device[$idx].name")" = "br-lan" ]; then
+				"$UCI_BIN" add_list "network.@device[$idx].ports=fttr0"
+				"$UCI_BIN" commit network
+				break
+			fi
+			idx=$((idx + 1))
+		done
 	fi
-	idx=$((idx + 1))
-done
+fi
+
+if "$UCI_BIN" -q get system.@system[0] >/dev/null 2>&1; then
+	"$UCI_BIN" -q set system.@system[0].zte_fttr_bridge_init='1'
+	"$UCI_BIN" -q commit system 2>/dev/null || true
+fi
 
 exit 0

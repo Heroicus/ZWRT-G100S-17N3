@@ -127,10 +127,19 @@ impl Wifi7Context {
         let (Some(e2), Some(e5)) = (&self.expect_2, &self.expect_5) else {
             return false;
         };
-        let mut expected = Vec::with_capacity(2 + self.preserved_aps.len());
-        expected.push(e2.clone());
-        expected.push(e5.clone());
-        expected.extend(self.preserved_aps.iter().cloned());
+        let preserved = if self.use_rollback_preserved {
+            &self.rollback_preserved_aps
+        } else {
+            &self.preserved_aps
+        };
+        let mut expected = Vec::with_capacity(2 + preserved.len());
+        if self.expect_2_live {
+            expected.push(e2.clone());
+        }
+        if self.expect_5_live {
+            expected.push(e5.clone());
+        }
+        expected.extend(preserved.iter().cloned());
         match_expected_aps_ready(after_aps, &expected)
     }
 

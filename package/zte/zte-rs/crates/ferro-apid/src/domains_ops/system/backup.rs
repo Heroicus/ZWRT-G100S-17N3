@@ -30,6 +30,21 @@ pub(super) fn has_gzip_magic(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
+pub(super) fn is_gnu_tar_bin(tar_bin: &str) -> bool {
+    matches!(
+        crate::live_hw::run_cmd_capture_timeout(tar_bin, &["--version"], 3_000),
+        Ok((0, stdout, _)) if stdout.contains("GNU tar")
+    )
+}
+
+pub(super) fn tar_list_args(restore_str: &str, gnu_tar: bool) -> Vec<&str> {
+    if gnu_tar {
+        vec!["--ignore-zeros", "-tvzf", restore_str]
+    } else {
+        vec!["-tvzf", restore_str]
+    }
+}
+
 fn is_unsafe_tar_path(path: &str) -> bool {
     path.is_empty()
         || path.starts_with('/')
@@ -374,12 +389,12 @@ pub(super) fn backup_restore_impl(
         );
     };
 
-    // Inspect archive with `tar -tvzf` (LD_PRELOAD stripped) to verify integrity & block traversal/links/devices.
-    let tar_list = match crate::live_hw::run_cmd_capture_timeout(
-        "tar",
-        &["-tvzf", restore_str],
-        15_000,
-    ) {
+    // Inspect archive with `tar -tvzf` (LD_PRELOAD stripped) to verify integrity & block
+    // traversal/links/devices. On GNU tar, pass `--ignore-zeros` so historical FerroOS
+    // 4.6.3-5.0.3 backups containing a lone zero block before `/etc/config/*` still list
+    // and validate all members instead of stopping early at synthetic metadata.
+    let list_args = tar_list_args(restore_str, is_gnu_tar_bin("tar"));
+    let tar_list = match crate::live_hw::run_cmd_capture_timeout("tar", &list_args, 15_000) {
         Ok((0, stdout, _)) => stdout,
         Ok((code, _, stderr)) => {
             let _ = fs::remove_file(&restore_path);
@@ -517,6 +532,39 @@ mod tests {
         assert_eq!(resp_ok.status, 200);
         assert_eq!(resp_ok.body, vec![0x1f, 0x8b, 0x08, 0x00]);
         assert!(!dir.join(BACKUP_ARCHIVE_TMP_NAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_list_args_enables_ignore_zeros_only_for_gnu_tar() {
+        assert_eq!(
+            tar_list_args("/tmp/ferro-restore.tar.gz", true),
+            vec!["--ignore-zeros", "-tvzf", "/tmp/ferro-restore.tar.gz"]
+        );
+        assert_eq!(
+            tar_list_args("/tmp/ferro-restore.tar.gz", false),
+            vec!["-tvzf", "/tmp/ferro-restore.tar.gz"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("fa4_tar_probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gnu_stub = dir.join("gnu-tar");
+        fs::write(&gnu_stub, "#!/bin/sh\necho 'tar (GNU tar) 1.35'\n").unwrap();
+        fs::set_permissions(&gnu_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_gnu_tar_bin(gnu_stub.to_str().unwrap()));
+
+        let busybox_stub = dir.join("bb-tar");
+        fs::write(&busybox_stub, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&busybox_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_gnu_tar_bin(busybox_stub.to_str().unwrap()));
+
+        let bsd_stub = dir.join("bsd-tar");
+        fs::write(&bsd_stub, "#!/bin/sh\necho 'bsdtar 3.5.3 - libarchive 3.7.4'\n").unwrap();
+        fs::set_permissions(&bsd_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_gnu_tar_bin(bsd_stub.to_str().unwrap()));
 
         let _ = fs::remove_dir_all(&dir);
     }

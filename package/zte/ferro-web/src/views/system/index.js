@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.3 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 5.0.4 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -651,7 +651,8 @@ async function otaTab(ctx, reload) {
   const memA = ota.mem_available_bytes || (g.mem_available_kib ? g.mem_available_kib * 1024 : 0);
   const locked = isRo(ctx);
   const nandRo = g.heyang_nand_read_only_guard;
-  let st = { ...ota }; let keep = ota.keep_config !== false; let keepLocked = false; let autoAp = false;
+  const defaultKeepFor = (s) => (s?.phase === 'ready' ? s.keep_config !== false : true);
+  let st = { ...ota }; let keep = defaultKeepFor(ota); let keepLocked = false; let autoAp = false;
   let pollTm = null; let stopRb = null; let hero = null;
   const bn = h('div', { style: { display: 'none' } });
   const stopP = () => { if (pollTm) { clearInterval(pollTm); pollTm = null; } };
@@ -667,6 +668,7 @@ async function otaTab(ctx, reload) {
       ctx.store.toast('已启动在线刷写，请勿断电', 'warn');
     } catch (e) {
       st = { ...st, phase: 'error', state_error: errS(e) };
+      keep = true;
       paintOta(st, '');
       ctx.store.toast(`刷写失败：${errS(e)}`, 'danger');
     }
@@ -693,6 +695,10 @@ async function otaTab(ctx, reload) {
         if (!bn.isConnected) return stopP();
         st = { ...st, ...(r || {}) };
         if (st.phase === 'ready' && st.ready_to_flash && autoAp) return execApply();
+        if (!busyP(st.phase) && st.phase !== 'flashing') {
+          autoAp = false; keepLocked = false;
+          keep = defaultKeepFor(st);
+        }
         paintOta(st, '');
         if (!busyP(st.phase)) stopP();
       } catch (_) {}
@@ -710,7 +716,7 @@ async function otaTab(ctx, reload) {
         paintOta(st, '');
         if (st.phase === 'ready' && st.ready_to_flash) await execApply(); else startPoll();
       } catch (e) {
-        autoAp = false; keepLocked = false; st = { ...st, phase: 'error', state_error: errS(e) }; paintOta(st, '');
+        autoAp = false; keepLocked = false; keep = true; st = { ...st, phase: 'error', state_error: errS(e) }; paintOta(st, '');
         ctx.store.toast(`启动下载失败：${errS(e)}`, 'danger');
       }
     });
@@ -726,7 +732,7 @@ async function otaTab(ctx, reload) {
     try {
       const r = await ctx.api.post('/api/system/ota/apply', { action: 'cancel' }, T15);
       st = { ...st, ...(r || {}) };
-      if ((st.phase || 'idle') === 'idle') keepLocked = false;
+      if ((st.phase || 'idle') === 'idle') { keepLocked = false; keep = true; }
       paintOta(st, '');
       ctx.store.toast(st.phase === 'idle' ? '已取消升级' : `当前状态：${st.phase}`, st.phase === 'idle' ? 'info' : 'warn');
     } catch (e) { ctx.store.toast(`取消失败：${errS(e)}`, 'danger'); }
@@ -796,6 +802,7 @@ async function otaTab(ctx, reload) {
     try {
       const r = await ctx.api.get('/api/system/ota?check=1', { timeoutMs: 25000 });
       st = { ...st, ...(r || {}) };
+      keep = defaultKeepFor(st);
       paintOta(st, clock());
       if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('ferro:ota-updated', { detail: st }));
       const hasE = Boolean(st.check_error || st.error);

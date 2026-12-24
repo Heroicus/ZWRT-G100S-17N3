@@ -4,6 +4,54 @@
 . /lib/functions/network.sh
 . /lib/netifd/netifd-proto.sh
 
+has_native_ipv4() {
+	local device="$1"
+	local parent_iface=""
+	local parent_ip4=""
+
+	# 1. Existing non-tunnel IPv4 default route (ignore ds-*/map-*/464-* transition tunnels).
+	if ip -4 route show default 2>/dev/null | awk '
+		{
+			dev = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dev" && i + 1 <= NF) {
+					dev = $(i + 1)
+					break
+				}
+			}
+			if (dev != "" && dev !~ /^(ds|map|464)-/) {
+				found = 1
+				exit 0
+			}
+		}
+		END { exit !found }
+	'; then
+		return 0
+	fi
+
+	# 2. Underlying L3 WAN device (e.g. pppoe-wan) already has a global IPv4 address.
+	case "$device" in
+		""|ds-*|map-*|464-*) ;;
+		*)
+			if ip -4 -o addr show dev "$device" scope global 2>/dev/null | grep -q 'inet '; then
+				return 0
+			fi
+			;;
+	esac
+
+	# 3. Logical parent interface (e.g. wan for wan_6) already reports native IPv4.
+	case "$INTERFACE" in
+		*_6)
+			parent_iface="${INTERFACE%_6}"
+			if [ -n "$parent_iface" ] && network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
+				return 0
+			fi
+			;;
+	esac
+
+	return 1
+}
+
 setup_interface () {
 	local device="$1"
 	local iaid
@@ -190,21 +238,29 @@ setup_interface () {
 		[ -n "$IFACE_MAP_DELEGATE" ] && json_add_boolean delegate "$IFACE_MAP_DELEGATE"
 		json_close_object
 		ubus call network add_dynamic "$(json_dump)"
-	elif [ -n "$AFTR" ] && [ "$IFACE_DSLITE" != 0 ] && [ -f /lib/netifd/proto/dslite.sh ]; then
-		[ -z "$IFACE_DSLITE" -o "$IFACE_DSLITE" = 1 ] && IFACE_DSLITE=${INTERFACE}_4
-		json_init
-		json_add_string name "$IFACE_DSLITE"
-		json_add_string ifname "@$INTERFACE"
-		json_add_string proto "dslite"
-		json_add_string peeraddr "$AFTR"
-		json_add_string tunlink "$INTERFACE"
-		[ -n "$ZONE_DSLITE" ] || ZONE_DSLITE=$ZONE
-		[ -n "$ZONE_DSLITE" ] && json_add_string zone "$ZONE_DSLITE"
-		[ -n "$MTU_DSLITE" ] && json_add_string mtu "$MTU_DSLITE"
-		[ -n "$ENCAPLIMIT_DSLITE" ] && json_add_string encaplimit "$ENCAPLIMIT_DSLITE"
-		[ -n "$IFACE_DSLITE_DELEGATE" ] && json_add_boolean delegate "$IFACE_DSLITE_DELEGATE"
-		json_close_object
-		ubus call network add_dynamic "$(json_dump)"
+	elif [ -n "$AFTR" ] && [ "$IFACE_DSLITE" != 0 ] && [ -f "${DSLITE_PROTO:-/lib/netifd/proto/dslite.sh}" ]; then
+		if [ -z "$IFACE_DSLITE" ] && has_native_ipv4 "$device"; then
+			: # Native IPv4 already active on dual-stack WAN; skip auto DS-Lite unless explicitly enabled.
+		else
+			local dslite_iface="$IFACE_DSLITE"
+			local auto_dslite=0
+			[ -z "$dslite_iface" ] && auto_dslite=1
+			[ -z "$dslite_iface" -o "$dslite_iface" = 1 ] && dslite_iface=${INTERFACE}_4
+			json_init
+			json_add_string name "$dslite_iface"
+			json_add_string ifname "@$INTERFACE"
+			json_add_string proto "dslite"
+			json_add_string peeraddr "$AFTR"
+			json_add_string tunlink "$INTERFACE"
+			[ "$auto_dslite" = 1 ] && json_add_boolean auto_dslite 1
+			[ -n "$ZONE_DSLITE" ] || ZONE_DSLITE=$ZONE
+			[ -n "$ZONE_DSLITE" ] && json_add_string zone "$ZONE_DSLITE"
+			[ -n "$MTU_DSLITE" ] && json_add_string mtu "$MTU_DSLITE"
+			[ -n "$ENCAPLIMIT_DSLITE" ] && json_add_string encaplimit "$ENCAPLIMIT_DSLITE"
+			[ -n "$IFACE_DSLITE_DELEGATE" ] && json_add_boolean delegate "$IFACE_DSLITE_DELEGATE"
+			json_close_object
+			ubus call network add_dynamic "$(json_dump)"
+		fi
 	elif [ "$IFACE_464XLAT" != 0 ] && [ -f /lib/netifd/proto/464xlat.sh ]; then
 		[ -z "$IFACE_464XLAT" -o "$IFACE_464XLAT" = 1 ] && IFACE_464XLAT=${INTERFACE}_4
 		json_init

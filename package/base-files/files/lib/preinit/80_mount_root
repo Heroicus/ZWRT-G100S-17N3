@@ -63,9 +63,10 @@ restore_config_archive() {
 			;;
 	esac
 
-	# Keep original mtimes. BusyBox tar must not receive GNU-only options.
+	# Keep original mtimes and survive lone zero blocks emitted by older tar.sh
+	# (e.g. FerroOS 4.6.3-5.0.3). BusyBox tar must not receive GNU-only options.
 	case "$(tar --version 2>/dev/null)" in
-		*"GNU tar"*) set -- --warning=no-timestamp "-$1" "$archive" ;;
+		*"GNU tar"*) set -- --ignore-zeros --warning=no-timestamp "-$1" "$archive" ;;
 	esac
 
 	# Keep real diagnostics private and independent of console backpressure.

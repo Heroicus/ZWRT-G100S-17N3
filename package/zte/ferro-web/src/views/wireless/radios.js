@@ -61,8 +61,8 @@ const ENC_OPTIONS = [
   ['none', '开放无密码（不加密）'],
 ];
 const MLO_ENC_OPTIONS = [
-  ['sae', 'WPA3-SAE（纯 Wi-Fi 7 · 推荐）'],
-  ['sae-compat', 'WPA2 / WPA3 兼容模式（RSN Override · 兼顾老设备）'],
+  ['sae-compat', 'WPA2/WPA3 兼容模式 (RSN Override 2，推荐)'],
+  ['sae', '纯 WPA3-SAE'],
 ];
 const ENC_SHORT = {
   sae: 'WPA3-SAE',
@@ -286,8 +286,8 @@ export function resolveMlo(mlo, mloIfaces = []) {
         : [lastError ? 'danger' : 'warn', `待就绪 (${links}/${max})`])
       : thirdParty ? ['warn', '非受管 MLD']
         : !hasStatus ? ['muted', '状态未获取']
-          : lastError ? ['danger', '切换失败']
-            : (canEnable || requiredConfirmations.length > 0) ? ['muted', '独立分频模式']
+          : (canEnable || requiredConfirmations.length > 0) ? ['muted', '独立分频模式']
+            : lastError ? ['danger', '切换失败']
               : ['warn', '暂不可开启'];
 
   return {
@@ -537,15 +537,10 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
   const alertHost = h('div', null);
   const extraHost = h('div', { class: 'stack', style: { gap: '10px' } });
   const reqSet = new Set(Array.isArray(mloState?.requiredConfirmations) ? mloState.requiredConfirmations : []);
-  const hasStructuredReqs = Boolean(mloState?.hasRequiredConfirmationsField || reqSet.size > 0);
-  const enc2 = String(primary2g?.encryption || '').toLowerCase();
-  const enc5 = String(primary5g?.encryption || '').toLowerCase();
-  const isWpa2Only = (e) => e === 'psk' || e === 'psk2' || e === 'psk-mixed';
-  let needDisable11r = nextVal && (reqSet.has('disable_80211r') || (!hasStructuredReqs && Boolean(has11r)));
-  let needWpa3Upgrade = nextVal && (
-    reqSet.has('upgrade_wpa3') ||
-    (!hasStructuredReqs && (isWpa2Only(enc2) || isWpa2Only(enc5) || /WPA2.*WPA3|upgrade_wpa3|升级.*WPA3/i.test(mloState?.reason || '')))
-  );
+  const enc2 = String(primary2g?.encryption || '').trim().toLowerCase();
+  const enc5 = String(primary5g?.encryption || '').trim().toLowerCase();
+  const bothPureSae = Boolean(primary2g && primary5g && enc2 === 'sae' && enc5 === 'sae');
+  const show11rHint = nextVal && (Boolean(has11r) || reqSet.has('disable_80211r'));
   const credsDiffer = Boolean(
     primary2g && primary5g && (
       (primary2g.ssid && primary5g.ssid && primary2g.ssid !== primary5g.ssid) ||
@@ -553,25 +548,19 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
     )
   );
   let showSourceBand = nextVal && (
+    credsDiffer ||
     reqSet.has('select_source_band') ||
-    (!hasStructuredReqs && (credsDiffer || /source_band|名称.*不同|密码.*不同|不一致/i.test(mloState?.reason || '')))
+    /source_band|名称.*不同|密码.*不同|不一致/i.test(mloState?.reason || '')
   );
   let sourceBand = '5g';
-  let upgradeWpa3 = false;
-  let mloEncryption = enc5 === 'sae-compat' || enc2 === 'sae-compat' ? 'sae-compat' : '';
+  let mloEncryption = bothPureSae ? 'sae' : 'sae-compat';
   let keepCurrentCreds = true;
   const canRestoreSnapshot = Boolean(mloState?.snapshotAvailable);
 
-  const isCompatSelected = () => mloEncryption === 'sae-compat';
   const drawAlert = () => {
     clearEl(alertHost);
-    const encDesc = isCompatSelected()
-      ? 'WPA2/WPA3 兼容模式（RSN Override 2），兼顾老旧 WPA2 设备与 Wi-Fi 7 MLO'
-      : '纯 WPA3-SAE（强制 PMF）';
     const node = nextVal
-      ? needDisable11r
-        ? renderAlert('warn', '已开启 802.11r 快速漫游，与 MLO 冲突', `确认后将仅在候选配置中关闭 802.11r 并开启 MLO（${encDesc}）。`)
-        : renderAlert('info', '开启 Wi-Fi 7 MLO 双频融合', `2.4G 与 5G 将合并为单一融合入口，当前模式：${encDesc}；如涉及 DFS 信道检测，可能需要 60–240 秒。`)
+      ? renderAlert('info', '开启 Wi-Fi 7 MLO 双频融合', '开启后将自动调优双频射频与信道，合并为单一 Wi-Fi 7 MLO 入口，关闭时可无损恢复原配置。')
       : renderAlert('warn', '关闭 Wi-Fi 7 MLO', '关闭后恢复独立 2.4G / 5G 热点，终端将短暂重连。');
     alertHost.appendChild(node);
   };
@@ -583,25 +572,22 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
       extraHost.appendChild(renderAlert('warn', 'MLO 状态提醒', mloState.warning));
     }
     if (nextVal) {
-      if (needDisable11r) {
-        extraHost.appendChild(renderAlert('warn', '将自动关闭 802.11r 快速漫游', '802.11r 与 Wi-Fi 7 MLO 互斥；确认后将在候选配置中自动关闭 802.11r 并传 disable_80211r: true。'));
-      }
+      const encPick = buildSel(MLO_ENC_OPTIONS, mloEncryption, false);
+      encPick.addEventListener('change', () => { mloEncryption = encPick.value; });
+      extraHost.appendChild(fld('加密模式', encPick));
       if (showSourceBand) {
         const mkBandOpt = (val, title, subTxt) => {
           const r = h('input', { type: 'radio', name: 'mlo-source-band', value: val, checked: sourceBand === val, onChange: () => { sourceBand = val; } });
-          return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '10px 12px', cursor: 'pointer' } }, r, h('div', null, h('div', { style: { fontWeight: '600', fontSize: '13.5px' } }, title), h('div', { class: 'hint mono' }, subTxt)));
+          return h('label', { class: 'soft-panel row', style: { gap: '8px', padding: '8px 12px', cursor: 'pointer', flex: '1 1 0', minWidth: '160px' } }, r, h('div', null, h('div', { style: { fontWeight: '600', fontSize: '13px' } }, title), h('div', { class: 'hint mono' }, subTxt)));
         };
         extraHost.appendChild(h('div', { class: 'stack', style: { gap: '6px' } },
-          h('strong', { style: { fontSize: '13px' } }, '检测到 2.4G / 5G 热点配置不同，请选择合并主源：'),
-          mkBandOpt('5g', '以 5G 热点为主合并（推荐）', primary5g?.ssid || '5 GHz 主热点'),
-          mkBandOpt('2g', '以 2.4G 热点为主合并', primary2g?.ssid || '2.4 GHz 主热点')));
+          h('div', { class: 'hint', style: { fontWeight: '600' } }, '2.4G 与 5G 名称或密码不同，合并时采用：'),
+          h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
+            mkBandOpt('5g', '5 GHz 主热点（推荐）', primary5g?.ssid || '5 GHz 主热点'),
+            mkBandOpt('2g', '2.4 GHz 主热点', primary2g?.ssid || '2.4 GHz 主热点'))));
       }
-      const encPick = buildSel(MLO_ENC_OPTIONS, mloEncryption || 'sae', false);
-      encPick.addEventListener('change', () => { mloEncryption = encPick.value; drawAlert(); });
-      extraHost.appendChild(fld('MLO 加密模式（支持纯 WPA3 或 RSN Override 兼容老设备）', encPick));
-      if (needWpa3Upgrade) {
-        const cb = h('input', { type: 'checkbox', checked: upgradeWpa3, onChange: () => { upgradeWpa3 = cb.checked; } });
-        extraHost.appendChild(renderSwitchRow('确认升级加密以开启 MLO', '当前存在 WPA2-only 主热点，开启 Wi-Fi 7 MLO 须升级为 WPA3-SAE 或 WPA2/WPA3 兼容模式 (RSN Override)。', cb));
+      if (show11rHint) {
+        extraHost.appendChild(h('div', { class: 'hint' }, '将自动临时关闭 802.11r 快速漫游，关闭 MLO 后自动恢复。'));
       }
     } else if (canRestoreSnapshot) {
       const mkRestoreOpt = (val, title, desc) => {
@@ -621,26 +607,19 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
   };
   drawExtras();
 
-  const label = nextVal ? (needDisable11r ? '关闭 802.11r 并开启 MLO' : '确认开启 MLO') : '确认关闭 MLO';
+  const label = nextVal ? '确认开启 MLO' : '确认关闭 MLO';
   const okB = h('button', { type: 'button', class: `btn ${nextVal ? 'btn-primary' : 'btn-danger'}` }, label);
   okB.addEventListener('click', async () => {
     clearEl(errHost);
-    if (nextVal && needWpa3Upgrade && !upgradeWpa3) {
-      errHost.appendChild(renderAlert('warn', isCompatSelected() ? '需要确认升级加密模式' : '需要确认升级 WPA3-SAE',
-        isCompatSelected()
-          ? '请先勾选「确认升级加密以开启 MLO」（WPA2/WPA3 兼容模式 · RSN Override 2）再开启 MLO。'
-          : '请先勾选「确认升级加密至 WPA3-SAE」再开启 MLO。'));
-      return;
-    }
     okB.disabled = true;
     okB.textContent = '正在下发…';
     try {
       const body = { action: 'set_mlo', mlo: nextVal, enabled: nextVal };
       if (nextVal) {
-        if (needDisable11r) body.disable_80211r = true;
+        body.disable_80211r = true;
+        body.upgrade_wpa3 = true;
+        body.encryption = mloEncryption;
         if (showSourceBand) body.source_band = sourceBand;
-        if (needWpa3Upgrade) body.upgrade_wpa3 = true;
-        if (mloEncryption) body.encryption = mloEncryption;
       } else if (canRestoreSnapshot) {
         body.keep_current_creds = Boolean(keepCurrentCreds);
       } else if (mloState?.restoreMode === 'split') {
@@ -662,11 +641,10 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
     } catch (e) {
       const msg = String(e?.message || e || '切换失败');
       const reqs = Array.isArray(e?.details?.required_confirmations) ? e.details.required_confirmations : [];
-      let changed = false;
-      if (nextVal && !needDisable11r && reqs.includes('disable_80211r')) { needDisable11r = true; changed = true; }
-      if (nextVal && !showSourceBand && (reqs.includes('select_source_band') || /source_band|名称.*不同|密码.*不同|不一致/i.test(msg))) { showSourceBand = true; changed = true; }
-      if (nextVal && !needWpa3Upgrade && (reqs.includes('upgrade_wpa3') || /upgrade_wpa3|WPA2.*WPA3|升级.*WPA3/i.test(msg))) { needWpa3Upgrade = true; changed = true; }
-      if (changed) drawExtras();
+      if (nextVal && !showSourceBand && (reqs.includes('select_source_band') || /source_band|名称.*不同|密码.*不同|不一致/i.test(msg))) {
+        showSourceBand = true;
+        drawExtras();
+      }
       errHost.appendChild(renderAlert('danger', e?.status === 409 ? '切换被拒绝 (409)' : '切换 MLO 失败', msg));
       okB.disabled = false;
       okB.textContent = label;
@@ -674,7 +652,7 @@ function openMloModal(ctx, { nextVal, has11r, mlo, mloState, primary2g, primary5
   });
 
   ctx.store.openModal(
-    nextVal ? (needDisable11r ? '自动关闭 802.11r 并开启 MLO' : '开启 Wi-Fi 7 MLO 双频融合') : '关闭 Wi-Fi 7 MLO 双频融合',
+    nextVal ? '开启 Wi-Fi 7 MLO 双频融合' : '关闭 Wi-Fi 7 MLO 双频融合',
     h('div', { class: 'stack', style: { gap: '12px' } }, errHost, alertHost, extraHost, mlo?.ssid ? h('div', { class: 'hint mono' }, `融合网络：${mlo.ssid}`) : null),
     row(8, h('button', { type: 'button', class: 'btn', onClick: () => ctx.store.closeModal() }, '取消'), okB)
   );
@@ -948,8 +926,9 @@ export async function renderRadiosTab(ctx, opts = {}) {
     const mloIfaces = ssids.filter((s) => bandOf(s, radioMap) === 'mlo');
     const mloState = resolveMlo(mlo, mloIfaces);
     const mruState = resolveMru(data.mru_live || ssidsData.mru_live);
-    const has11r = mloState.requiredConfirmations.includes('disable_80211r') ||
-      (!mloState.hasRequiredConfirmationsField && (Boolean(roamData.ieee80211r) || /802\.11r|快速漫游/i.test(mloState.reason)));
+    const has11r = Boolean(roamData.ieee80211r)
+      || mloState.requiredConfirmations.includes('disable_80211r')
+      || /802\.11r|快速漫游/i.test(mloState.reason);
     const chHooks = {};
 
     if (timedOutBanner) {
@@ -1243,11 +1222,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
       const canOpenEnableModal = mloState.canEnable || mloState.requiredConfirmations.length > 0;
       const enDisabled = isReplay || mloState.pending || !canOpenEnableModal;
-      const enBtnLabel = mloState.pending
-        ? '正在切换中…'
-        : has11r && canOpenEnableModal
-          ? '开启 MLO (确认关 802.11r)'
-          : '开启 Wi-Fi 7 MLO';
+      const enBtnLabel = mloState.pending ? '正在切换中…' : '开启 Wi-Fi 7 MLO';
       const enMloBtn = h(
         'button',
         {
@@ -1279,10 +1254,8 @@ export async function renderRadiosTab(ctx, opts = {}) {
           ? '当前检测到非本系统管理的 MLD 配置，已锁定自动开启以防覆写。'
           : canOpenEnableModal
             ? (has11r
-                ? '已开启 802.11r 快速漫游（与 MLO 互斥），点击右上角确认将关闭 802.11r 并开启 MLO。'
-                : mloState.requiredConfirmations.length > 0
-                  ? '存在需要确认的兼容项，点击右上角按钮在弹窗中完成确认并开启 MLO。'
-                  : '开启后 2.4G 与 5G 合并为单一 Wi-Fi 7 MLO 入口。')
+                ? '开启后将自动调优双频并合并为单一 Wi-Fi 7 MLO 入口（将自动临时关闭 802.11r，关闭 MLO 后自动恢复）。'
+                : '开启后将自动调优双频射频与信道，合并为单一 Wi-Fi 7 MLO 入口，关闭时可无损恢复原配置。')
             : (mloState.reason || '当前未满足 MLO 开启条件，暂不可开启。');
 
       host.appendChild(

@@ -61,9 +61,12 @@ tar_print_member() {
 	printf '%s%06o\0 %s' "$header1" $checksum "$header2" | tr '\1' '\0'
 	__tar_print_padding 183
 
-	# print content data, padded to multiple of 512 byte
+	# print content data, padded to multiple of 512 byte (zero padding when already aligned)
+	local pad_len=$(( (512 - (size % 512)) % 512 ))
 	printf "%s" "$content"
-	__tar_print_padding $((512 - (size % 512)))
+	if [ "$pad_len" -gt 0 ]; then
+		__tar_print_padding "$pad_len"
+	fi
 }
 
 tar_print_trailer() {

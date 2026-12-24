@@ -147,7 +147,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
     // 1. Both unset -> defaults dtim_period='1', uapsd='0'
     let (src, low) = parse_pair("", "");
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
             ("uapsd".to_string(), "0".to_string()),
@@ -157,7 +157,7 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
     // 2. 5G AP has dtim_period='1', uapsd='0' while 2.4G AP unset -> allowed and preserved
     let (src, low) = parse_pair("", "\toption dtim_period '1'\n\toption uapsd '0'\n");
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
             ("uapsd".to_string(), "0".to_string()),
@@ -170,17 +170,17 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
         "\toption dtim_period '3'\n\toption uapsd '1'\n",
     );
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "3".to_string()),
             ("uapsd".to_string(), "1".to_string()),
         ]
     );
 
-    // 3b. Explicit user custom values on 2.4G AP only (5G AP left unset to stay compatible) -> preserved
+    // 3b. Explicit user custom values on 2.4G AP only (5G AP unset) -> inherited cleanly
     let (src, low) = parse_pair("\toption dtim_period '3'\n\toption uapsd '1'\n", "");
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "3".to_string()),
             ("uapsd".to_string(), "1".to_string()),
@@ -193,46 +193,73 @@ fn test_resolve_lowlat_copy_opts_defaults_and_user_overrides() {
         "\toption dtim_period '4'\n\toption uapsd_advertisement_enabled '1'\n",
     );
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "4".to_string()),
             ("uapsd_advertisement_enabled".to_string(), "1".to_string()),
         ]
     );
 
-    // 5. Semantically equivalent alias across bands -> allowed
+    // 5. Semantically equivalent alias across bands -> inherits chosen (5G)
     let (src, low) = parse_pair(
         "\toption uapsd_advertisement_enabled 'off'\n",
         "\toption uapsd '0'\n",
     );
     assert_eq!(
-        resolve_lowlat_copy_opts(&src, &low).unwrap(),
+        resolve_lowlat_copy_opts(&src, &low),
         vec![
             ("dtim_period".to_string(), "1".to_string()),
             ("uapsd".to_string(), "0".to_string()),
         ]
     );
 
-    // 6. Conflicting explicit values across bands or within one AP -> rejected
+    // 6. Differing explicit values across bands -> never refuse, inherit chosen source AP (5G)
     let (src, low) = parse_pair("\toption dtim_period '3'\n", "\toption dtim_period '1'\n");
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+    assert_eq!(
+        resolve_lowlat_copy_opts(&src, &low),
+        vec![
+            ("dtim_period".to_string(), "1".to_string()),
+            ("uapsd".to_string(), "0".to_string()),
+        ]
+    );
 
     let (src, low) = parse_pair("\toption uapsd '1'\n", "\toption uapsd '0'\n");
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+    assert_eq!(
+        resolve_lowlat_copy_opts(&src, &low),
+        vec![
+            ("dtim_period".to_string(), "1".to_string()),
+            ("uapsd".to_string(), "0".to_string()),
+        ]
+    );
 
+    // Within one AP, canonical uapsd_advertisement_enabled wins cleanly without refusing
     let (src, low) = parse_pair(
         "",
         "\toption uapsd '0'\n\toption uapsd_advertisement_enabled '1'\n",
     );
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+    assert_eq!(
+        resolve_lowlat_copy_opts(&src, &low),
+        vec![
+            ("dtim_period".to_string(), "1".to_string()),
+            ("uapsd_advertisement_enabled".to_string(), "1".to_string()),
+        ]
+    );
 
-    // 7. Invalid values rejected
-    let (src, low) = parse_pair("", "\toption dtim_period '0'\n");
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
-    let (src, low) = parse_pair("", "\toption dtim_period '256'\n");
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
-    let (src, low) = parse_pair("", "\toption uapsd '2'\n");
-    assert!(resolve_lowlat_copy_opts(&src, &low).is_err());
+    // 7. Invalid values fall back cleanly to safe lowlat defaults instead of hard-blocking
+    for extra in [
+        "\toption dtim_period '0'\n",
+        "\toption dtim_period '256'\n",
+        "\toption uapsd '2'\n",
+    ] {
+        let (src, low) = parse_pair("", extra);
+        assert_eq!(
+            resolve_lowlat_copy_opts(&src, &low),
+            vec![
+                ("dtim_period".to_string(), "1".to_string()),
+                ("uapsd".to_string(), "0".to_string()),
+            ]
+        );
+    }
 }
 
 fn migration_files() -> Vec<Vec<u8>> {
@@ -309,8 +336,8 @@ echo "ssid[0]=Edited"
     let ap5 = split.section_by_name("default_radio1").unwrap();
     assert_eq!(ap2.get_option("ssid"), Some("Edited"));
     assert_eq!(ap5.get_option("ssid"), Some("Edited"));
-    assert_eq!(ap2.get_option("encryption"), Some("sae"));
-    assert_eq!(ap2.get_option("ieee80211w"), Some("2"));
+    assert_eq!(ap2.get_option("encryption"), Some("sae-compat"));
+    assert_eq!(ap2.get_option("ieee80211w"), Some("0"));
     assert_ne!(ap2.get_option("macaddr"), ap5.get_option("macaddr"));
     assert_eq!(split.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
     assert_eq!(split.section_by_name("uplink").unwrap().get_option("mode"), Some("sta"));
@@ -398,8 +425,8 @@ fn disable_requires_intact_snapshot_and_managed_identity() {
         assert_ne!(ap2.get_option("macaddr"), Some(mld_mac.as_str()));
         assert_ne!(ap5.get_option("macaddr"), Some(mld_mac.as_str()));
         assert_ne!(ap2.get_option("macaddr"), ap5.get_option("macaddr"));
-        assert_eq!(ap2.get_option("encryption"), Some("sae"));
-        assert_eq!(ap2.get_option("ieee80211w"), Some("2"));
+        assert_eq!(ap2.get_option("encryption"), Some("sae-compat"));
+        assert_eq!(ap2.get_option("ieee80211w"), Some("0"));
         assert!(ap2.get_entry("mlo").is_none() && ap2.get_entry("zte_owner").is_none() && ap2.get_entry("ifname").is_none() && ap2.get_entry("radio_macaddr").is_none());
         assert!(split_doc.section_by_name("guest").is_some());
 
@@ -1180,9 +1207,14 @@ config wifi-iface 'zmesh_ap_radio1'
         "disabled default_radio0/1 with ieee80211r=1 must not block MLO: {}",
         ctx_ok.state.reason
     );
+    assert!(
+        ctx_ok.state.warning.is_empty(),
+        "disabled unused AP with 11r must not emit warning: {}",
+        ctx_ok.state.warning
+    );
 
     // 2. Real-device 6-section layout: zmesh_ext1_radio0/1 are excluded as Extra and preserved;
-    //    zmesh_ap_radio0/1 are uniquely selected as primary, so preflight reports the 802.11r conflict.
+    //    zmesh_ap_radio0/1 are uniquely selected as primary and 802.11r is auto-handled (no confirmation lock!).
     let cfg_multi_ap_with_11r = format!(
         "{}\n\
 config wifi-iface 'zmesh_ext1_radio0'
@@ -1212,16 +1244,17 @@ config wifi-iface 'zmesh_ext1_radio1'
     let mut ctx_extra = Wifi7Context::new();
     ctx_extra.prepare();
     assert!(ctx_extra.state.can_enable);
-    assert!(!ctx_extra.state.supported);
-    assert_eq!(ctx_extra.state.required_confirmations, vec!["disable_80211r"]);
+    assert!(ctx_extra.state.supported);
+    assert!(ctx_extra.state.required_confirmations.is_empty());
     assert_eq!(ctx_extra.state.primary_2g, "zmesh_ap_radio0");
     assert_eq!(ctx_extra.state.primary_5g, "zmesh_ap_radio1");
-    assert_eq!(
-        ctx_extra.state.reason,
-        "原热点启用了 802.11r，当前 MLO 无法保留快速漫游"
+    assert!(
+        ctx_extra.state.warning.contains("802.11r"),
+        "expected 802.11r auto-disable warning: {}",
+        ctx_extra.state.warning
     );
 
-    // 2b. Two equal-priority eligible LAN APs on 2.4G MUST report ambiguity before 11r check.
+    // 2b. Two equal-priority eligible LAN APs on 2.4G MUST still report structural ambiguity.
     let cfg_ambig = "\
 config wifi-device 'radio0'
 \toption type 'mac80211'
@@ -1274,7 +1307,7 @@ config wifi-iface 'default_radio1'
         "2.4 GHz 有多个候选主热点，无法唯一判定"
     );
 
-    // 3. Single active AP per band with ieee80211r='1' on zmesh_ap_radio0 MUST report 802.11r conflict.
+    // 3. Single active AP per band with ieee80211r='1' auto-scrubs 802.11r without confirmation deadlock.
     let cfg_single_pair_11r = cfg_disabled_11r.replace(
         "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '0'",
         "config wifi-iface 'zmesh_ap_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'FerroHome'\n\toption key '12345678'\n\toption encryption 'sae-mixed'\n\toption ocv '0'\n\toption ieee80211r '1'",
@@ -1282,10 +1315,12 @@ config wifi-iface 'default_radio1'
     env.write("etc/config/wireless", &cfg_single_pair_11r, false);
     let mut ctx_11r = Wifi7Context::new();
     ctx_11r.prepare();
-    assert!(!ctx_11r.state.supported);
-    assert_eq!(
-        ctx_11r.state.reason,
-        "原热点启用了 802.11r，当前 MLO 无法保留快速漫游"
+    assert!(ctx_11r.state.supported && ctx_11r.state.can_enable);
+    assert!(ctx_11r.state.required_confirmations.is_empty());
+    assert!(
+        ctx_11r.state.warning.contains("802.11r"),
+        "expected 802.11r warning: {}",
+        ctx_11r.state.warning
     );
 }
 
@@ -1606,4 +1641,325 @@ config zmesh 'global'
     assert_eq!(gr.get_option("passphrase_5g"), Some("oldpass5g"));
     assert_eq!(gr.get_option("key"), Some("oldpass2g"));
     assert_eq!(gr.get_option("key_5g"), Some("oldpass5g"));
+}
+
+#[test]
+fn smart_auto_enable_disabled_radio_non_eht_htmode_and_incompatible_channel() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("zte-wifi7-smart-radio.");
+    env.install_mock_bins();
+    let cfg = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '2g'
+\toption radio '0'
+\toption country 'US'
+\toption htmode 'HT20'
+\toption channel '13'
+\toption disabled '1'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '5g'
+\toption radio '1'
+\toption country 'CN'
+\toption htmode 'HE160'
+\toption channel '149'
+\toption disabled '0'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Home2G'
+\toption key 'pass2g1234'
+\toption encryption 'psk2'
+\toption disabled '1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption macaddr '02:00:00:00:00:4d'
+\toption ssid 'Home5G'
+\toption key 'pass5g5678'
+\toption encryption 'psk2'
+\toption disabled '0'
+";
+    env.write("etc/config/wireless", cfg, false);
+
+    let mut ctx = Wifi7Context::new();
+    ctx.prepare();
+    assert!(ctx.state.supported && ctx.state.can_enable, "{}", ctx.state.reason);
+    assert!(ctx.state.required_confirmations.is_empty());
+    assert!(ctx.plan.enable_low_radio);
+    assert!(!ctx.plan.enable_high_radio);
+    assert!(ctx.plan.low_ap_disabled);
+    assert!(!ctx.plan.source_ap_disabled);
+    assert_eq!(ctx.plan.upgrade_low_htmode.as_deref(), Some("EHT20"));
+    assert_eq!(ctx.plan.upgrade_high_htmode.as_deref(), Some("EHT160"));
+    assert_eq!(ctx.plan.pin_low_channel.as_deref(), Some("6"));
+    assert_eq!(ctx.plan.pin_high_channel.as_deref(), Some("36"));
+    assert!(ctx.plan.pin_high_bg_radar_zero);
+    assert_eq!(ctx.state.ssid, "Home5G");
+    assert_eq!(ctx.state.encryption, "sae-compat");
+
+    // Live run_apply(1, 0) succeeds even though radio0/default_radio0 were originally disabled
+    // (only ap1 is running before enable; zte-mld0 brings both links up after reload).
+    let root_s = env.root.display().to_string();
+    env.write(
+        "iw",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if [ \"$#\" = 1 ] && [ \"$1\" = dev ]; then\n\
+               [ -e \"$R/live\" ] && exit 0\n\
+               echo 'Interface ap1\n type AP\n channel 149 (5745 MHz)'\n\
+               exit 0\n\
+             fi\n\
+             [ \"$*\" = \"dev zte-mld0 info\" ] && [ -e \"$R/live\" ] || exit 1\n\
+             echo 'Interface zte-mld0\n type AP\n MLD with links:\n  - link ID  0\n    channel 6 (2437 MHz)\n  - link ID  1\n    channel 36 (5180 MHz)'\n"
+        ),
+        true,
+    );
+    env.write(
+        "hostapd_cli",
+        "#!/bin/sh\nif [ \"$1 $2 $3 $5\" = \"-i zte-mld0 -l status\" ]; then echo state=ENABLED; exit 0; fi\ncase \"$2\" in ap1) echo state=ENABLED; echo freq=5745; echo bss[0]=ap1; echo bssid[0]=02:00:00:00:00:4d; echo ssid[0]=Home5G;; *) exit 1;; esac\n",
+        true,
+    );
+    env.write(
+        "wifi",
+        &format!(
+            "#!/bin/sh\nR=\"{root_s}\"\n\
+             if [ -e \"$R/fail\" ]; then rm -f \"$R/fail\"; exit 1; fi\n\
+             if grep -q 'zte_wifi7_mlo' \"$R/etc/config/wireless\"; then touch \"$R/live\"; else rm -f \"$R/live\"; fi\n\
+             exit 0\n"
+        ),
+        true,
+    );
+
+    // 1. Failed enable rolls back atomically to exact original bytes (radio0 disabled, HE160/ch 149).
+    env.write("fail", "", false);
+    ctx.prepare_for_write();
+    ctx.run_apply(1, 0);
+    assert_eq!(ctx.state.op_phase, "failed");
+    assert!(ctx.failure.contains("已恢复原配置"), "{}", ctx.failure);
+    assert_eq!(fs::read_to_string(resolve_path(CFG_PATH)).unwrap(), cfg);
+    assert!(!resolve_path(BACKUP_DIR).exists());
+
+    // 2. Successful enable applies disabled='0', EHT20/EHT160, safe ch 6/36, background_radar='0', sae-compat.
+    ctx.prepare_for_write();
+    ctx.run_apply(1, 0);
+    assert_eq!(ctx.state.op_phase, "succeeded", "{}", ctx.failure);
+    let enabled_doc = UciDoc::load_file(&resolve_path(CFG_PATH)).unwrap();
+    let r0 = enabled_doc.section_by_name("radio0").unwrap();
+    let r1 = enabled_doc.section_by_name("radio1").unwrap();
+    let mlo = enabled_doc.section_by_name(SECTION).unwrap();
+    assert_eq!((r0.get_option("disabled"), r0.get_option("htmode"), r0.get_option("channel")), (Some("0"), Some("EHT20"), Some("6")));
+    assert_eq!((r1.get_option("disabled"), r1.get_option("htmode"), r1.get_option("channel"), r1.get_option("background_radar")), (Some("0"), Some("EHT160"), Some("36"), Some("0")));
+    assert_eq!((mlo.get_option("ssid"), mlo.get_option("key"), mlo.get_option("encryption"), mlo.get_option("ieee80211w")), (Some("Home5G"), Some("pass5g5678"), Some("sae-compat"), Some("0")));
+
+    // 3. Disabling with keep_current_creds=false restores exact pre-MLO config byte-for-byte!
+    ctx.prepare_for_write_with_options(&ApplyOptions {
+        keep_current_creds: false,
+        ..ApplyOptions::default()
+    });
+    ctx.run_apply(0, 1);
+    assert_eq!(ctx.state.op_phase, "succeeded", "{}", ctx.failure);
+    assert_eq!(fs::read_to_string(resolve_path(CFG_PATH)).unwrap(), cfg);
+}
+
+#[test]
+fn smart_inherits_copyable_acl_scrubs_incompatible_and_keeps_vlan_station_sections() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("zte-wifi7-smart-opts.");
+    env.install_mock_bins();
+    let cfg = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '2g'
+\toption radio '0'
+\toption htmode 'HE40'
+\toption channel '6'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption path 'test/phy'
+\toption band '5g'
+\toption radio '1'
+\toption htmode 'VHT80'
+\toption channel '165'
+
+config wifi-vlan 'vlan10'
+\toption iface 'default_radio0'
+\toption name 'vlan10'
+\toption vid '10'
+
+config wifi-station 'sta1'
+\toption iface 'default_radio1'
+\toption mac 'aa:bb:cc:dd:ee:ff'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption network 'lan'
+\toption ssid 'Diff2G'
+\toption key 'key2g_1234'
+\toption encryption 'psk-mixed'
+\toption hidden '1'
+\toption isolate '0'
+\toption dtim_period '3'
+\toption uapsd '1'
+\toption bss_transition '0'
+\toption ocv '1'
+\toption wds '1'
+\toption maxassoc '64'
+\toption disassoc_low_ack '0'
+\toption custom_luci_flag 'yes'
+\toption disabled '0'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption network 'lan'
+\toption macaddr '02:00:00:00:00:4d'
+\toption ssid 'Main5G'
+\toption key 'key5g_5678'
+\toption encryption 'sae'
+\toption hidden '0'
+\toption isolate '1'
+\toption ieee80211k '1'
+\toption ieee80211v '1'
+\toption wnm_sleep_mode '1'
+\toption rrm_neighbor_report '1'
+\toption rrm_beacon_report '1'
+\toption multicast_to_unicast '1'
+\toption dtim_period '2'
+\toption uapsd '0'
+\toption macfilter 'allow'
+\tlist maclist 'aa:bb:cc:dd:ee:01'
+\tlist maclist 'aa:bb:cc:dd:ee:02'
+\toption ocv '1'
+\toption wds '1'
+\toption multi_ap '2'
+\toption multi_ap_profile '2'
+\toption vlan_file '/etc/hostapd.vlan'
+\toption wpa_group_rekey '3600'
+\toption ieee80211r '1'
+\toption mobility_domain '1234'
+\toption disabled '0'
+";
+    env.write("etc/config/wireless", cfg, false);
+
+    let mut ctx = Wifi7Context::new();
+    ctx.prepare();
+    assert!(ctx.state.supported && ctx.state.can_enable, "{}", ctx.state.reason);
+    assert!(ctx.state.required_confirmations.is_empty());
+    assert!(ctx.state.warning.contains("802.11r"), "{}", ctx.state.warning);
+    // Pure SAE 5G AP defaults to "sae" when opts.encryption is empty.
+    assert_eq!(ctx.state.encryption, "sae");
+    assert_eq!(ctx.plan.upgrade_low_htmode.as_deref(), Some("EHT40"));
+    assert_eq!(ctx.plan.upgrade_high_htmode.as_deref(), Some("EHT80"));
+    assert_eq!(ctx.plan.pin_high_channel.as_deref(), Some("149"));
+
+    ctx.original_bytes = ctx.plan.snapshot_bytes.clone();
+    assert!(ctx.make_candidate(1), "{}", ctx.failure);
+    let cand = UciDoc::parse_strict(std::str::from_utf8(&ctx.candidate_bytes).unwrap()).unwrap();
+    // wifi-vlan and wifi-station remain untouched!
+    assert!(cand.section_by_name("vlan10").is_some());
+    assert!(cand.section_by_name("sta1").is_some());
+
+    let mlo = cand.section_by_name(SECTION).unwrap();
+    assert_eq!(mlo.get_option("ssid"), Some("Main5G"));
+    assert_eq!(mlo.get_option("key"), Some("key5g_5678"));
+    assert_eq!(mlo.get_option("encryption"), Some("sae"));
+    assert_eq!(mlo.get_option("ieee80211w"), Some("2"));
+    assert_eq!(mlo.get_option("ieee80211r"), Some("0"));
+    // Inherited directly from chosen_sec (5G) despite 2.4G having different values!
+    assert_eq!(mlo.get_option("hidden"), Some("0"));
+    assert_eq!(mlo.get_option("isolate"), Some("1"));
+    assert_eq!(mlo.get_option("ieee80211k"), Some("1"));
+    assert_eq!(mlo.get_option("bss_transition"), Some("1"));
+    assert_eq!(mlo.get_option("wnm_sleep_mode"), Some("1"));
+    assert_eq!(mlo.get_option("rrm_neighbor_report"), Some("1"));
+    assert_eq!(mlo.get_option("rrm_beacon_report"), Some("1"));
+    assert_eq!(mlo.get_option("multicast_to_unicast"), Some("1"));
+    assert_eq!(mlo.get_option("dtim_period"), Some("2"));
+    assert_eq!(mlo.get_option("uapsd"), Some("0"));
+    assert_eq!(mlo.get_option("macfilter"), Some("allow"));
+    assert_eq!(
+        mlo.get_str_joined("maclist").as_deref(),
+        Some("aa:bb:cc:dd:ee:01 aa:bb:cc:dd:ee:02")
+    );
+    // Truly MLD-incompatible & unknown extra options are scrubbed!
+    for scrubbed in [
+        "ieee80211v",
+        "mobility_domain",
+        "ocv",
+        "wds",
+        "multi_ap",
+        "multi_ap_profile",
+        "vlan_file",
+        "wpa_group_rekey",
+        "maxassoc",
+        "custom_luci_flag",
+    ] {
+        assert!(mlo.get_entry(scrubbed).is_none(), "{scrubbed} should be scrubbed");
+    }
+
+    // Explicit source_band="2g" respects 2G creds (psk-mixed -> sae-compat) & 2G copyable opts!
+    let _ = fs::remove_dir_all(resolve_path(BACKUP_DIR));
+    let mut ctx_2g = Wifi7Context::new();
+    ctx_2g.prepare_with_options(&ApplyOptions {
+        source_band: "2g".to_string(),
+        ..ApplyOptions::default()
+    });
+    assert!(ctx_2g.state.supported && ctx_2g.state.can_enable);
+    assert_eq!(ctx_2g.state.ssid, "Diff2G");
+    assert_eq!(ctx_2g.state.encryption, "sae-compat");
+    ctx_2g.original_bytes = ctx_2g.plan.snapshot_bytes.clone();
+    assert!(ctx_2g.make_candidate(1), "{}", ctx_2g.failure);
+    let cand2 = UciDoc::parse_strict(std::str::from_utf8(&ctx_2g.candidate_bytes).unwrap()).unwrap();
+    let mlo2 = cand2.section_by_name(SECTION).unwrap();
+    assert_eq!((mlo2.get_option("ssid"), mlo2.get_option("hidden"), mlo2.get_option("dtim_period"), mlo2.get_option("uapsd")), (Some("Diff2G"), Some("1"), Some("3"), Some("1")));
+}
+
+#[test]
+fn genuine_safety_invariants_still_block_open_bad_creds_and_hardware_mismatch() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = TestEnvGuard::new("zte-wifi7-invariants.");
+    env.install_mock_bins();
+
+    // 1. Open Wi-Fi (none / empty key) must still refuse.
+    let open_cfg = make_wireless_cfg("", "")
+        .replace("option encryption 'sae-mixed'", "option encryption 'none'")
+        .replace("option key '12345678'\n", "");
+    env.write("etc/config/wireless", &open_cfg, false);
+    let mut ctx = Wifi7Context::new();
+    ctx.prepare();
+    assert!(!ctx.state.can_enable && !ctx.state.supported);
+    assert!(ctx.state.reason.contains("开放"), "{}", ctx.state.reason);
+
+    // 2. Short password (<8B) must still refuse.
+    let short_key = make_wireless_cfg("", "").replace("option key '12345678'", "option key '1234'");
+    env.write("etc/config/wireless", &short_key, false);
+    ctx.prepare();
+    assert!(!ctx.state.can_enable && !ctx.state.supported);
+
+    // 3. Separate wiphy paths must still refuse.
+    let diff_phy = make_wireless_cfg("", "").replacen("option path 'test/phy'", "option path 'other/phy'", 1);
+    env.write("etc/config/wireless", &diff_phy, false);
+    ctx.prepare();
+    assert!(!ctx.state.can_enable && !ctx.state.supported);
+
+    // 4. Third-party MLD must still refuse.
+    let third_party = format!(
+        "{}\nconfig wifi-iface 'user_mld'\n\tlist device 'radio0'\n\tlist device 'radio1'\n\toption mode 'ap'\n\toption mlo '1'\n",
+        make_wireless_cfg("", "")
+    );
+    env.write("etc/config/wireless", &third_party, false);
+    ctx.prepare();
+    assert!(!ctx.state.can_enable && !ctx.state.supported);
 }

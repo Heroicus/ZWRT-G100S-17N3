@@ -514,8 +514,8 @@ fn test_wifi7_mlo_enable_disable_merge_and_rollback() {
     let doc = UciDoc::parse_strict(&enabled_cfg).unwrap();
     let sec = doc.section_by_name("zte_wifi7_mlo").unwrap();
     assert_eq!(sec.get_option("zte_owner"), Some("zte-wifi7-v2"));
-    assert_eq!(sec.get_option("encryption"), Some("sae"));
-    assert_eq!(sec.get_option("ieee80211w"), Some("2"));
+    assert_eq!(sec.get_option("encryption"), Some("sae-compat"));
+    assert_eq!(sec.get_option("ieee80211w"), Some("0"));
     assert_eq!(sec.get_option("ieee80211r"), Some("0"));
     assert_eq!(sec.get_option("gcmp256"), Some("1"));
     assert_eq!(sec.get_option("sae_ext_key"), Some("1"));
@@ -683,17 +683,28 @@ fn test_wifi7_rejection_matrix_and_legacy_v1() {
     let cfg_path = fx.path("etc/config/wireless");
     let backup_dir = fx.path("etc/config/.zte-wifi7-original");
 
-    // 1. OCV enabled or mismatched blocks enable with "OCV" reason.
-    for blocked in [
+    // 1. OCV enabled/mismatched/missing is auto-scrubbed instead of hard-blocking enable,
+    //    while genuine Open Wi-Fi still refuses.
+    for ocv_cfg in [
         base_cfg.replacen("ocv '0'", "ocv '1'", 1),
         base_cfg.replace("ocv '0'", "ocv '2'"),
         base_cfg.replacen("option ocv '0'\n", "", 1),
     ] {
-        fs::write(&cfg_path, &blocked).unwrap();
+        fs::write(&cfg_path, &ocv_cfg).unwrap();
         let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
         ctx.prepare();
-        assert!(!ctx.state.supported);
-        assert!(ctx.state.reason.contains("OCV"), "reason: {}", ctx.state.reason);
+        assert!(ctx.state.supported && ctx.state.can_enable, "reason: {}", ctx.state.reason);
+        assert!(ctx.state.required_confirmations.is_empty());
+    }
+    let open_cfg = base_cfg
+        .replace("option encryption 'sae-mixed'", "option encryption 'none'")
+        .replace("option key 'fixture'\\''$home\\test!#&'\n", "");
+    fs::write(&cfg_path, &open_cfg).unwrap();
+    {
+        let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
+        ctx.prepare();
+        assert!(!ctx.state.supported && !ctx.state.can_enable);
+        assert!(ctx.state.reason.contains("开放"), "reason: {}", ctx.state.reason);
     }
 
     // 2. Staged UCI file blocks enable.
@@ -807,31 +818,27 @@ fn test_wifi7_11r_cleanup_side_configs_and_rollback() {
     fx.write("etc/config/zmesh", zmesh_orig, false);
     fx.write("etc/config/zte_mesh", ztemesh_orig, false);
 
-    // 1. Without disable_80211r: rejected with ZERO byte changes across ALL 4 UCI files.
+    // 1. Failed reload with default options (auto-disabling 802.11r without confirmation gate):
+    //    rolls back wireless AND all 3 side configs byte-for-byte.
+    fx.write("fail", "", false);
     assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
     assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
     assert_eq!(fs::read_to_string(fx.path("etc/config/zte_roam")).unwrap(), roam_orig);
     assert_eq!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap(), zmesh_orig);
     assert_eq!(fs::read_to_string(fx.path("etc/config/zte_mesh")).unwrap(), ztemesh_orig);
 
-    let opts = ApplyOptions {
-        disable_80211r: true,
-        ..ApplyOptions::default()
-    };
-
-    // 2. Failed reload WITH disable_80211r: rolls back wireless AND all 3 side configs byte-for-byte.
-    fx.write("fail", "", false);
-    assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts), 0);
-    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
-    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_roam")).unwrap(), roam_orig);
-    assert_eq!(fs::read_to_string(fx.path("etc/config/zmesh")).unwrap(), zmesh_orig);
-    assert_eq!(fs::read_to_string(fx.path("etc/config/zte_mesh")).unwrap(), ztemesh_orig);
-
-    // 3. Confirmed enable succeeds, migrates ieee80211v -> bss_transition, cleans FT & side configs,
-    //    preserves zmesh_orig_* metadata on other APs, and syncs mlo_enable=1.
+    // 2. Default enable (without requiring disable_80211r: true) auto-scrubs 802.11r/FT,
+    //    migrates ieee80211v -> bss_transition, cleans side configs, preserves zmesh_orig_* metadata,
+    //    syncs mlo_enable=1, and surfaces the 802.11r auto-disable warning.
+    let opts = ApplyOptions::default();
     assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts), 0);
     let err = read_op_field(&fx, "op_result");
-    assert_eq!(err.trim(), "", "confirmed 11r enable failed: {err}");
+    assert_eq!(err.trim(), "", "auto 11r enable failed: {err}");
+    assert!(
+        read_op_field(&fx, "warning").contains("802.11r"),
+        "expected 802.11r warning: {}",
+        read_op_field(&fx, "warning")
+    );
     let mlo_doc = UciDoc::load_file(&fx.path("etc/config/wireless")).unwrap();
     let mlo = mlo_doc.section_by_name("zte_wifi7_mlo").unwrap();
     assert_eq!(mlo.get_option("ieee80211r"), Some("0"));
@@ -953,40 +960,30 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     fx.write("sync", "#!/bin/sh\nexit 0\n", true);
     fx.write("sleep", "#!/bin/sh\nexit 0\n", true);
 
-    // 1. Default options expose confirmable conflicts (can_enable=true, supported=false);
-    //    unconfirmed set-mlo 1 is still refused without touching wireless.
+    // 1. Default options auto-select 5G + auto-upgrade WPA2 to sae-compat with ZERO confirmation deadlocks.
     let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
     ctx.prepare();
     assert!(ctx.state.can_enable);
-    assert!(!ctx.state.supported);
-    assert_eq!(
-        ctx.state.required_confirmations,
-        vec!["select_source_band", "upgrade_wpa3"]
-    );
+    assert!(ctx.state.supported);
+    assert!(ctx.state.required_confirmations.is_empty());
     assert_eq!(ctx.state.primary_2g, "zmesh_ap_radio0");
     assert_eq!(ctx.state.primary_5g, "zmesh_ap_radio1");
-    assert_eq!(run_with_mode(&svec(&["set-mlo", "1"]), ApplyMode::Sync), 0);
-    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg);
+    assert_eq!(ctx.state.ssid, "Home5G");
+    assert_eq!(ctx.state.encryption, "sae-compat");
 
-    // 2. source_band="5g" alone still requires upgrade_wpa3 confirmation.
-    let opts_no_wpa3 = ApplyOptions {
-        source_band: "5g".to_string(),
-        upgrade_wpa3: false,
+    // 2. Explicit source_band="2g" and encryption="sae" are still honored in preflight.
+    ctx.prepare_with_options(&ApplyOptions {
+        source_band: "2g".to_string(),
+        encryption: "sae".to_string(),
         ..ApplyOptions::default()
-    };
-    ctx.prepare_with_options(&opts_no_wpa3);
-    assert!(ctx.state.can_enable);
-    assert!(!ctx.state.supported);
-    assert_eq!(ctx.state.required_confirmations, vec!["upgrade_wpa3"]);
-    assert!(ctx.state.reason.contains("WPA3"), "{}", ctx.state.reason);
+    });
+    assert!(ctx.state.can_enable && ctx.state.supported);
+    assert_eq!(ctx.state.ssid, "Home2G");
+    assert_eq!(ctx.state.encryption, "sae");
 
-    // 3. source_band="5g" + upgrade_wpa3=true enables MLO, pins CN EHT160 ch=36 + background_radar=0,
-    //    normalizes hidden false==0, AND preserves Guest2G untouched (even as netifd renames phy0-ap1 -> phy0-ap0!).
-    let opts_ok = ApplyOptions {
-        source_band: "5g".to_string(),
-        upgrade_wpa3: true,
-        ..ApplyOptions::default()
-    };
+    // 3. Default 1-click enable merges using 5G creds, upgrades WPA2 -> sae-compat (ieee80211w=0),
+    //    pins CN EHT160 ch=36 + background_radar=0, normalizes hidden, AND preserves Guest2G untouched!
+    let opts_ok = ApplyOptions::default();
     assert_eq!(run_with_options(&svec(&["set-mlo", "1"]), ApplyMode::Sync, &opts_ok), 0);
     let err = read_op_field(&fx, "op_result");
     assert_eq!(err.trim(), "", "mixed enable failed: {err}");
@@ -994,8 +991,8 @@ fn test_wifi7_diff_ssid_wpa2_upgrade_and_preserved_guest_ap() {
     let mlo = doc.section_by_name("zte_wifi7_mlo").unwrap();
     assert_eq!(mlo.get_option("ssid"), Some("Home5G"));
     assert_eq!(mlo.get_option("key"), Some("pass5g5678"));
-    assert_eq!(mlo.get_option("encryption"), Some("sae"));
-    assert_eq!(mlo.get_option("ieee80211w"), Some("2"));
+    assert_eq!(mlo.get_option("encryption"), Some("sae-compat"));
+    assert_eq!(mlo.get_option("ieee80211w"), Some("0"));
     assert_eq!(doc.section_by_name("radio1").unwrap().get_option("channel"), Some("36"));
     assert_eq!(doc.section_by_name("radio1").unwrap().get_option("background_radar"), Some("0"));
     let guest = doc.section_by_name("zmesh_guest_radio0").unwrap();
@@ -1119,9 +1116,11 @@ fn test_wifi7_fork_mode_process_level() {
     );
     let exe = env::current_exe().expect("current_exe");
 
-    // 1. Rejection in Fork mode returns ok:false synchronously with zero UCI modifications.
-    let cfg_11r = base_cfg.replace("option ieee80211r '0'", "option ieee80211r '1'");
-    fx.write("etc/config/wireless", &cfg_11r, false);
+    // 1. Genuine rejection (open Wi-Fi) in Fork mode returns ok:false synchronously with zero UCI modifications.
+    let cfg_open = base_cfg
+        .replace("option encryption 'sae-mixed'", "option encryption 'none'")
+        .replace("option key 'fixture'\\''$home\\test!#&'\n", "");
+    fx.write("etc/config/wireless", &cfg_open, false);
     let out_rej = Command::new(&exe)
         .args(["--exact", "test_wifi7_fork_mode_process_level"])
         .env("ZTE_WIFI7_FORK_SUBPROC", "1")
@@ -1139,8 +1138,8 @@ fn test_wifi7_fork_mode_process_level() {
         .find(|l| l.starts_with("{\"ok\":"))
         .expect(&format!("missing JSON in {rej_stdout}"));
     assert!(rej_json.contains("\"ok\":false"), "{rej_json}");
-    assert!(rej_json.contains("802.11r"), "{rej_json}");
-    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_11r);
+    assert!(rej_json.contains("开放"), "{rej_json}");
+    assert_eq!(fs::read_to_string(fx.path("etc/config/wireless")).unwrap(), cfg_open);
 
     // 2. Accepted enable in Fork mode: parent returns pending:true + operation_id immediately,
     //    detached child holds flock and completes enable + zmesh.global.mlo_enable='1'.
@@ -1332,7 +1331,7 @@ fn test_wifi7_audit2_regressions() {
     assert!(anon_st.contains("\"primary_2g\":\"@wifi-iface[0]\""), "{anon_st}");
     assert!(anon_st.contains("\"primary_5g\":\"@wifi-iface[1]\""), "{anon_st}");
 
-    // 2. P0-01: Same SSID + different password still yields select_source_band with can_enable=true.
+    // 2. Same SSID + different password defaults smoothly to 5G with zero confirmation deadlocks.
     let diff_key_cfg = base_cfg.replacen(
         "option key 'fixture'\\''$home\\test!#&'",
         "option key 'different_key_9'",
@@ -1342,8 +1341,9 @@ fn test_wifi7_audit2_regressions() {
     let mut ctx = zte_sqm_helpers::wifi7::engine::Wifi7Context::new();
     ctx.prepare();
     assert!(ctx.state.can_enable);
-    assert!(!ctx.state.supported);
-    assert_eq!(ctx.state.required_confirmations, vec!["select_source_band"]);
+    assert!(ctx.state.supported);
+    assert!(ctx.state.required_confirmations.is_empty());
+    assert_eq!(ctx.plan.target_key, "fixture'$home\\test!#&");
 
     // 3. P1-05: Deleting or tampering merged_creds invalidates snapshot -> snapshot_available=false, split mode.
     fx.write("etc/config/wireless", &base_cfg, false);

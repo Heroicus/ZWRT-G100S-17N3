@@ -193,7 +193,7 @@ build_list_of_backup_overlay_files() {
 		local conffiles=$1.conffiles
 		local keepfiles=$1.keepfiles
 
-		list_conffiles | cut -f2 -d ' ' | sort -u > "$conffiles"
+		list_conffiles | awk 'NF {print $1}' | sort -u > "$conffiles"
 
 		# backup files from /etc/sysupgrade.conf and /lib/upgrade/keep.d, but
 		# ignore those aready controlled by opkg conffiles
@@ -269,6 +269,7 @@ include /lib/upgrade
 create_backup_archive() {
 	local conf_tar="$1"
 	local disabled
+	local user_world_pkgs
 	local err
 
 	[ "$(rootfs_type)" = "tmpfs" ] && {
@@ -325,7 +326,7 @@ create_backup_archive() {
 					}
 				' /rom/lib/apk/db/installed /lib/apk/db/installed)" || ret=1
 				if [ $ret -eq 0 ] && [ -f "/etc/apk/world" ]; then
-					tar_print_member "/etc/backup/user_world_packages.txt" "$(awk '
+					user_world_pkgs="$(awk '
 						FNR == NR {
 							if ($0 ~ /^P:/ && length($0) > 2) rom[substr($0, 3)] = 1
 							next
@@ -336,6 +337,9 @@ create_backup_archive() {
 							if ($0 != "" && !($0 in rom) && !seen[$0]++) print $0
 						}
 					' /rom/lib/apk/db/installed /etc/apk/world)" || ret=1
+					if [ $ret -eq 0 ] && [ -n "$user_world_pkgs" ]; then
+						tar_print_member "/etc/backup/user_world_packages.txt" "$user_world_pkgs" || ret=1
+					fi
 				fi
 			elif [ -d "/lib/apk/packages" ]; then
 				tar_print_member "$INSTALLED_PACKAGES" "$(find /lib/apk/packages -name "*.list" \( \
@@ -393,7 +397,14 @@ if [ -n "$CONF_RESTORE" ]; then
 	if [ "$(type -t platform_restore_backup)" == 'platform_restore_backup' ]; then
 		platform_restore_backup "$TAR_V"
 	else
-		tar -C / -x${TAR_V}zf "$CONF_RESTORE"
+		case "$(tar --version 2>/dev/null)" in
+			*"GNU tar"*)
+				tar --ignore-zeros -C / -x${TAR_V}zf "$CONF_RESTORE"
+				;;
+			*)
+				tar -C / -x${TAR_V}zf "$CONF_RESTORE"
+				;;
+		esac
 	fi
 	exit $?
 fi

@@ -75,7 +75,7 @@ impl Wifi7Context {
 
     /// Derive expected 2.4G/5G primary APs and preserved APs directly from the candidate
     /// UCI bytes to be installed (or rolled back to), never depending on `backup/aps`.
-    fn prepare_original_aps(&mut self, cfg_bytes: &[u8]) -> bool {
+    fn prepare_original_aps(&mut self, cfg_bytes: &[u8], target: u8) -> bool {
         let Ok(cfg_str) = std::str::from_utf8(cfg_bytes) else {
             return false;
         };
@@ -147,7 +147,13 @@ impl Wifi7Context {
             return false;
         }
 
+        let radio_enabled = |sec: &crate::uci_compat::UciOrderedSection| {
+            sec.get_option("device")
+                .and_then(|d| doc.section_by_id(d))
+                .is_some_and(|r| r.is_enabled())
+        };
         let mut preserved = Vec::new();
+        let mut rollback_preserved = Vec::new();
         for sec in doc.sections_by_type("wifi-iface") {
             let sid = sec.id();
             if sid == id2 || sid == id5 || sid == SECTION {
@@ -157,13 +163,29 @@ impl Wifi7Context {
                 continue;
             }
             if let Some(exp) = expected_ap_from_section(&doc, sec) {
-                preserved.push(exp);
+                let rad_on = radio_enabled(sec);
+                let dev = sec.get_option("device").unwrap_or("");
+                if target == 1 {
+                    if rad_on || dev == self.plan.low_dev || dev == self.plan.high_dev {
+                        preserved.push(exp.clone());
+                    }
+                    if rad_on {
+                        rollback_preserved.push(exp);
+                    }
+                } else if rad_on {
+                    preserved.push(exp.clone());
+                    rollback_preserved.push(exp);
+                }
             }
         }
 
         self.expect_2 = Some(exp2);
         self.expect_5 = Some(exp5);
+        self.expect_2_live = sec2.is_enabled() && radio_enabled(sec2);
+        self.expect_5_live = sec5.is_enabled() && radio_enabled(sec5);
         self.preserved_aps = preserved;
+        self.rollback_preserved_aps = rollback_preserved;
+        self.use_rollback_preserved = target == 1;
         true
     }
 
@@ -185,7 +207,12 @@ impl Wifi7Context {
         self.original_bytes = self.plan.snapshot_bytes.clone();
         self.before_aps = current_existing_aps();
 
-        if target == 1 {
+        let any_primary_originally_disabled = self.plan.enable_low_radio
+            || self.plan.enable_high_radio
+            || self.plan.low_ap_disabled
+            || self.plan.source_ap_disabled;
+
+        if target == 1 && !any_primary_originally_disabled {
             let expected_pre = match expected_pre_enable_aps(
                 &self.plan.snapshot_doc,
                 self.plan.low_ap_idx,
@@ -220,7 +247,7 @@ impl Wifi7Context {
         } else {
             self.original_bytes.clone()
         };
-        if !self.prepare_original_aps(&check_bytes) {
+        if !self.prepare_original_aps(&check_bytes, target) {
             self.failure = "预期双频热点配置与射频不匹配，未应用变更".to_string();
             self.finish(previous);
             return;

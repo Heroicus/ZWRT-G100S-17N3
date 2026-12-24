@@ -1,4 +1,5 @@
 """Execute the actual upgrade shell against files, never MTDs or host services."""
+import gzip
 import hashlib
 import io
 import json
@@ -282,12 +283,12 @@ class Upgrade(unittest.TestCase):
         self.pub.write_bytes(pub_bytes)
         raw_17n3 = self.d / "raw-17n3.bin"
         raw_17n3.write_bytes(fixtures["image"]("zte,g100s-17n3"))
-        unified = self.d / "FerroOS-G100-17N3-5.0.3.bin"
-        bridge = self.d / "FerroOS-G100-17N3-5.0.3-256M-ota-bridge.bin"
-        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.3", "a" * 40, 503)
+        unified = self.d / "FerroOS-G100-17N3-5.0.4.bin"
+        bridge = self.d / "FerroOS-G100-17N3-5.0.4-256M-ota-bridge.bin"
+        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.4", "a" * 40, 504)
         u_desc = ota["verify_image"](unified, pub_bytes)
         b_desc = ota["repack_256m_ota_bridge"](
-            unified, bridge, pub_bytes, secret, "pynacl", "5.0.3", "a" * 40, 503
+            unified, bridge, pub_bytes, secret, "pynacl", "5.0.4", "a" * 40, 504
         )
         self.assertEqual(b_desc["board"], "zte,g100p-17n3-256m")
         self.assertEqual(b_desc["compat_version"], "1.0")
@@ -489,6 +490,50 @@ g100_stage_auth
         events = self.invoke('platform_do_upgrade() { UPGRADE_STOP_ON_ERROR=1; return 23; }\n' + stage + '\nevent reboot', expected=23)
         self.assertEqual(events, [])
         self.assertEqual(self.invoke('platform_do_upgrade() { return 23; }\n' + stage + '\nevent reboot'), ["reboot"])
+
+    def test_preflight_rejects_lone_zero_block_and_metadata_only_backup(self):
+        self.make(keep=True)
+        # 1. Legacy lone-zero-block backup (user_world_packages.txt size=0 + 512B zero + etc/config/network)
+        b1 = io.BytesIO()
+        with tarfile.open(fileobj=b1, mode="w") as tf:
+            ti = tarfile.TarInfo("etc/backup/user_world_packages.txt")
+            ti.size = 0
+            tf.addfile(ti, io.BytesIO(b""))
+        b2 = io.BytesIO()
+        with tarfile.open(fileobj=b2, mode="w") as tf:
+            ti = tarfile.TarInfo("etc/config/network")
+            data = b"config interface 'lan'\n"
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        (self.d / "tmp/sysupgrade.tgz").write_bytes(
+            gzip.compress(b1.getvalue()[:512] + (b"\x00" * 512) + b2.getvalue())
+        )
+        self.assertEqual(self.invoke('platform_do_upgrade "$IMG"', online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
+
+        # 2. Metadata-only backup with zero real config files must be rejected before erasing UBI
+        with tarfile.open(self.d / "tmp/sysupgrade.tgz", "w:gz") as out:
+            for meta_name in (
+                "etc/uci-defaults/10_disable_services",
+                "etc/backup/installed_packages.txt",
+                "etc/backup/user_world_packages.txt",
+            ):
+                ti = tarfile.TarInfo(meta_name)
+                ti.size = 4
+                out.addfile(ti, io.BytesIO(b"ok\n\n"))
+        self.assertEqual(self.invoke('platform_do_upgrade "$IMG"', online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
+
+        # 3. GNU tar stderr warning "A lone zero block" must reject even if a config entry appears
+        self.make(keep=True)
+        shim = (
+            'tar() { '
+            'if [ "$1" = tzf ]; then echo "etc/config/network"; echo "tar: A lone zero block at 2" >&2; return 0; fi; '
+            'command tar "$@"; '
+            '}; platform_do_upgrade "$IMG"'
+        )
+        self.assertEqual(self.invoke(shim, online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
 
 if __name__ == "__main__":
     unittest.main()

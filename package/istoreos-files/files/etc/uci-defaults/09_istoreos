@@ -68,20 +68,24 @@ EOF
     fi
 fi
 
-WWAN_PROTO=`uci -q get network.wwan.proto`
-if [ "none" = "$WWAN_PROTO" ]; then
-    uci -q batch <<-EOF >/dev/null
-        set network.wwan.proto='dhcp'
-        commit network
+if [ "$FRESH_INSTALL" = "1" ]; then
+    WWAN_PROTO=`uci -q get network.wwan.proto`
+    if [ "none" = "$WWAN_PROTO" ]; then
+        uci -q batch <<-EOF >/dev/null
+            set network.wwan.proto='dhcp'
+            commit network
 EOF
-fi
+    fi
 
-if [ -n "$WWAN_PROTO" ]; then
-    [ -n "$WAN_ZONE" ] || WAN_ZONE=`uci show firewall | grep -E '^firewall\.@zone\[[0-9]+\]\.name='"'wan'" | head -n1 | head -c -12`
-    uci -q batch <<-EOF >/dev/null
-        add_list ${WAN_ZONE}.network='wwan'
-        commit firewall
+    if [ -n "$WWAN_PROTO" ]; then
+        [ -n "$WAN_ZONE" ] || WAN_ZONE=`uci show firewall | grep -E '^firewall\.@zone\[[0-9]+\]\.name='"'wan'" | head -n1 | head -c -12`
+        if [ -n "$WAN_ZONE" ]; then
+            uci -q batch <<-EOF >/dev/null
+                add_list ${WAN_ZONE}.network='wwan'
+                commit firewall
 EOF
+        fi
+    fi
 fi
 
 if ! is_zte_g100_router && ! grep -qFw router "${ZWRT_DT_FW:-/proc/device-tree/chosen/default-firewall}" 2>/dev/null; then
@@ -133,10 +137,12 @@ EOF
 fi
 
 if [ -f /etc/config/argon ]; then
-    uci -q batch <<-EOF >/dev/null
-        set argon.@global[0].mode=light
-        commit argon
+    if [ "$FRESH_INSTALL" = "1" ] || [ -z "$(uci -q get argon.@global[0].mode)" ]; then
+        uci -q batch <<-EOF >/dev/null
+            set argon.@global[0].mode=light
+            commit argon
 EOF
+    fi
 fi
 
 exit 0

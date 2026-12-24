@@ -1,10 +1,27 @@
 #!/bin/sh
 
-uci -q batch <<-EOF >/dev/null
-    delete upnpd.config.use_stun
-    set upnpd.config.stun_host='stun.sipgate.net'
-    set upnpd.config.force_forwarding='1'
-    commit upnpd
+UCI_BIN="${UCI_BIN:-uci}"
+
+_upnp_init="$("$UCI_BIN" -q get system.@system[0].istoreos_upnp_force_init 2>/dev/null || true)"
+if [ "$_upnp_init" != "1" ]; then
+    if "$UCI_BIN" -q get upnpd.config >/dev/null 2>&1; then
+        _upnp_use_stun="$("$UCI_BIN" -q get upnpd.config.use_stun 2>/dev/null || true)"
+        _upnp_stun_host="$("$UCI_BIN" -q get upnpd.config.stun_host 2>/dev/null || true)"
+        _upnp_force="$("$UCI_BIN" -q get upnpd.config.force_forwarding 2>/dev/null || true)"
+        if [ "$_upnp_use_stun" != "1" ] && [ "$_upnp_force" != "0" ] && \
+           { [ -z "$_upnp_stun_host" ] || [ "$_upnp_stun_host" = "stun.miwifi.com" ] || [ "$_upnp_stun_host" = "stun.sipgate.net" ]; }; then
+            "$UCI_BIN" -q batch <<-EOF >/dev/null
+                delete upnpd.config.use_stun
+                set upnpd.config.stun_host='stun.sipgate.net'
+                set upnpd.config.force_forwarding='1'
+                commit upnpd
 EOF
+        fi
+    fi
+    if "$UCI_BIN" -q get system.@system[0] >/dev/null 2>&1; then
+        "$UCI_BIN" -q set system.@system[0].istoreos_upnp_force_init='1'
+        "$UCI_BIN" -q commit system 2>/dev/null || true
+    fi
+fi
 
 exit 0
