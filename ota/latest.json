@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-24T09:44:17Z",
+  "generated_at": "2026-12-24T14:11:44Z",
   "channels": {
     "stable": {
-      "version": "5.0.5",
-      "published_at": "2026-12-24T09:44:17Z",
-      "notes": "FerroOS v5.0.5：Mihomo/Lucky 裸二进制实机升级离线直保（不影响 Web 8 MiB 备份限制）、旧版 v5.0.4→v5.0.5 异步非阻塞兜底拉回、keep.d/ferroos 全量覆盖 Mihomo/Nikki/Sing-box/Xray/FRPC/Tailscale/ZeroTier/Aria2/Lucky/DDNSTO 配置与凭据目录、restore-user-packages 装回 APK 后自动触发 ferro-apid 拉起代理与 NPU 加速、前端未装内核态完整保留展示历史配置/订阅与一键恢复入口。",
+      "version": "5.0.6",
+      "published_at": "2026-12-24T14:11:44Z",
+      "notes": "FerroOS v5.0.6：修复 Wi-Fi 7 MLO 模式下非 HE 2.4G 单链路终端无法进入 NPU 硬件卸载与 5G 逐链路功率读数偏差、消除 MLO 重载报错与 zte-diag 误判；解决 Mihomo 国内直连死锁并新增 Web 本地离线上传恢复与 Geo 数据库离线直保；Tailscale 默认关闭 accept-dns、TPROXY 订阅自动补齐关键字段；修复离线无线终端误显示为有线网口问题。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-5.0.5-256M-ota-bridge.bin",
-          "size": 31959361,
-          "sha256": "b7c1ff6831911700aa51e7b9f2e8b1f7fde25aedeafefd289832575573da23cd",
+          "filename": "FerroOS-G100-17N3-5.0.6-256M-ota-bridge.bin",
+          "size": 31969601,
+          "sha256": "9ca79ee66da54a4428bee840c98fc162e6b3d5dad4c9730b067f4716b1157700",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.5/FerroOS-G100-17N3-5.0.5-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.6/FerroOS-G100-17N3-5.0.6-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-5.0.5.bin",
-          "size": 31959665,
-          "sha256": "b93af10c720851aa47652ac3fe148cf9262501957b37fa17abcab0ccf7cf0b4f",
+          "filename": "FerroOS-G100-17N6-5.0.6.bin",
+          "size": 31969905,
+          "sha256": "091bbee1d4d26e06b56e1846ed2b6bd963c61822beebc4e47f2c372b1bb5f4fd",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.5/FerroOS-G100-17N6-5.0.5.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.6/FerroOS-G100-17N6-5.0.6.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-5.0.5.bin",
-          "size": 31959707,
-          "sha256": "f50d83bf21bfbb69c3d52b6d488b98f58d3e838de7d23ed4e118babb9699b0d8",
+          "filename": "FerroOS-G100-17N3-5.0.6.bin",
+          "size": 31969947,
+          "sha256": "2b98a4974c972e10b0174a24c8269bad77156c48511ccb665e69a0ae4ae7ae1e",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.5/FerroOS-G100-17N3-5.0.5.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.6/FerroOS-G100-17N3-5.0.6.bin"
         }
       },
-      "build_id": "c782daf92a93a961f675a484b75c29ccb0c0dc0a",
-      "release_sequence": 505,
-      "expires_at": 1813657457
+      "build_id": "08118705cc691c556ffa4bef1a86694673727a43",
+      "release_sequence": 506,
+      "expires_at": 1813673504
     },
     "beta": null
   }
