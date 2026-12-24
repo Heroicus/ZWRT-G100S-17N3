@@ -381,7 +381,7 @@ fi
 
 # Update only the published G100 package URL. Preserve custom and disabled feeds.
 feed=/etc/apk/repositories.d/g100s-kmods.list
-url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.8/packages.adb
+url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.9/packages.adb
 # Local kernels have a different package ABI and a private test key.
 # Keep a previously configured release URL for rollback, but do not use
 # its r1 packages with a test kernel. Never edit other feeds or symlinks.

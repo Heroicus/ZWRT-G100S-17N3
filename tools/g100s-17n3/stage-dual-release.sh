@@ -110,8 +110,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-5.0.8
-n=FerroOS-G100-17N6-5.0.8
+s=FerroOS-G100-17N3-5.0.9
+n=FerroOS-G100-17N6-5.0.9
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -166,7 +166,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "5.0.8":
+    if read("etc/zwrt_version").strip() != "5.0.9":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -177,8 +177,8 @@ for board in sys.argv[5:]:
     if "/ferro/" not in root_idx or "location.replace" not in root_idx:
         sys.exit(f"Missing / -> /ferro/ redirect in www/index.html in {board}")
     ferro_idx = read("www/ferro/index.html")
-    if "FerroOS 5.0.8" not in ferro_idx or "./main.js" not in ferro_idx:
-        sys.exit(f"Missing FerroOS 5.0.8 cockpit index in {board}")
+    if "FerroOS 5.0.9" not in ferro_idx or "./main.js" not in ferro_idx:
+        sys.exit(f"Missing FerroOS 5.0.9 cockpit index in {board}")
     for forbidden_path in (" squashfs-root/www/cgi-bin/luci", " squashfs-root/www/luci-static", " squashfs-root/usr/lib/lua"):
         if forbidden_path in listing:
             sys.exit(f"Forbidden legacy LuCI path {forbidden_path.strip()} in {board}")
@@ -191,8 +191,8 @@ for board in sys.argv[5:]:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
     defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.8/packages.adb" not in defaults:
-        sys.exit(f"Missing v5.0.8 feed in {board}")
+    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.9/packages.adb" not in defaults:
+        sys.exit(f"Missing v5.0.9 feed in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")

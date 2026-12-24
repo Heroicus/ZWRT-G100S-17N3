@@ -1,4 +1,4 @@
-import{renderForgeCheckSvg,renderNavIconSvg}from'./icons.js?v=95a1a0b8';import{h,clearEl}from'./dom.js?v=95a1a0b8';export{h,clearEl};export function renderField(label,control,hint){return h('div',{class:'field'},h('label',null,label),control,hint?h('small',{class:'hint'},hint):null);}
+import{renderForgeCheckSvg,renderNavIconSvg}from'./icons.js?v=5ed77a2f';import{h,clearEl}from'./dom.js?v=5ed77a2f';export{h,clearEl};export function renderField(label,control,hint){return h('div',{class:'field'},h('label',null,label),control,hint?h('small',{class:'hint'},hint):null);}
 export function renderSelect(options,current,attrs,extraLabel){const value=String(current??'');const sel=h('select',{class:'select',...attrs});for(const[key,label]of options){sel.appendChild(h('option',{value:String(key),selected:String(key)===value},label));}
 if(value&&extraLabel&&!options.some(([key])=>String(key)===value)){sel.appendChild(h('option',{value,selected:true},extraLabel(value)));}
 if(current!=null)sel.value=value;return sel}

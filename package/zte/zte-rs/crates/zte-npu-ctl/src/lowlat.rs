@@ -13,6 +13,8 @@
 //! - Safe post-reload MLO single-link (`links=1`) watchdog invoking `/usr/sbin/zte-wifi7 heal`
 //!   only outside DFS CAC and within strict cooldown bounds.
 
+mod ttlm;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 #[cfg(target_os = "linux")]
@@ -2158,10 +2160,6 @@ pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
     );
 }
 
-fn is_mlo_configured_in_wireless(text: &str) -> bool {
-    text.contains("config wifi-iface 'zte_wifi7_mlo'") && text.contains("option mlo '1'")
-}
-
 fn read_mlo_live_links() -> Option<u32> {
     let out = Command::new("iw")
         .args(["dev", "zte-mld0", "info"])
@@ -2367,8 +2365,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
     let mut has_mac_policy = sqm_has_mac_policy(&sqm_text);
     let mut mode = parse_aql_mode_from_uci(&sqm_text);
-    let mut wireless_text = fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default();
-    let mut mlo_configured = is_mlo_configured_in_wireless(&wireless_text);
+    let wireless = || ttlm::config(&fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default());
+    let (mut mlo_configured, mut smart_on) = wireless();
+    smart_on &= allow_kernel_netlink;
     let mut fsm = AdaptiveAqlFsm::new(mode);
 
     let (mut cpu_ok, mut irq_ok) = apply_isolation(paths, &ops);
@@ -2406,6 +2405,8 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
     }
 
+    let mut smart = ttlm::Controller::default();
+    smart.configure(smart_on);
     let mut mlo_heals = 0u32;
     let mut mlo_degraded_sec = 0u32;
     let mut mlo_cooldown_sec = 0u32;
@@ -2456,7 +2457,8 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             ct_sock.is_some(),
         );
 
-        let mut pfds = [libc_ffi::pollfd::default(); 4];
+        let timeout_ms = smart.timeout(timeout_ms);
+        let mut pfds = [libc_ffi::pollfd::default(); 5];
         let mut nfds: usize = 0;
         let mut sig_idx: Option<usize> = None;
         let mut ct_idx: Option<usize> = None;
@@ -2500,6 +2502,12 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             nfds += 1;
         }
 
+        let smart_idx = smart.fd().map(|fd| {
+            let idx = nfds;
+            pfds[idx] = libc_ffi::pollfd { fd, events: libc_ffi::POLLIN, revents: 0 };
+            nfds += 1;
+            idx
+        });
         let _rc = unsafe {
             let ptr = if nfds == 0 {
                 std::ptr::null_mut()
@@ -2607,14 +2615,17 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             }
         }
 
-        if ino_changes.wireless_changed || reloaded {
-            wireless_text = fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default();
-            mlo_configured = is_mlo_configured_in_wireless(&wireless_text);
+        if ino_changes.wireless_changed || reloaded || (inotify.is_none() && pin_tick >= PIN_SWEEP_INTERVAL_SEC) {
+            (mlo_configured, smart_on) = wireless();
+            smart_on &= allow_kernel_netlink;
+            smart.configure(smart_on);
             if !mlo_configured {
                 mlo_degraded_sec = 0;
                 mlo_tick_sec = 0;
             }
         }
+
+        smart.tick(smart_idx.is_some_and(|idx| pfds[idx].revents != 0));
 
         // Refresh sqm-npu config on inotify, SIGHUP, or periodic pin sweep when inotify is unavailable.
         let need_sqm_check =
@@ -2783,6 +2794,9 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         {
             mlo_tick_sec = mlo_tick_sec.saturating_add(dt_sec);
             if mlo_tick_sec >= MLO_CHECK_INTERVAL_SEC {
+                if smart_on {
+                    smart.configure(true); // recover a replaced hostapd socket without an idle timer
+                }
                 let check_dt = mlo_tick_sec;
                 mlo_tick_sec = 0;
                 let now = now_unix_sec();
@@ -2826,6 +2840,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
     }
 
+    smart.configure(false);
     // Clean shutdown: restore defaults and mark stopped.
     let _ = fs::write(&paths.stopped_path, "");
     restore_defaults(paths, &ops);

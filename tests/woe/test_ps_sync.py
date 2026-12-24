@@ -164,6 +164,7 @@ struct mt7996_sta {
     struct mt7996_sta_link deflink;
     struct mt7996_sta_link *link[4];
     u8 deflink_id, seclink_id, woe_setup_id;
+    u16 ttlm_mask;
     u16 woe_setup_wcid;
     int mlo_ps_lock;
 };

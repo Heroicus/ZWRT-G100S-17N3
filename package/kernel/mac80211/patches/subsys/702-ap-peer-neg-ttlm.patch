@@ -1,0 +1,161 @@
+Subject: [PATCH] wifi: apply single-peer negotiated TTLM on AP MLD and opt in to link stats
+
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -4937,6 +4937,7 @@
+  * @del_link_station: Remove a link of a station.
+  *
+  * @set_hw_timestamp: Enable/disable HW timestamping of TM/FTM frames.
++ * @set_sta_ttlm: Apply a negotiated AP peer mapping, NULL for default.
+  * @set_ttlm: set the TID to link mapping.
+  * @set_epcs: Enable/Disable EPCS for station mode.
+  * @get_radio_mask: get bitmask of radios in use.
+@@ -5316,6 +5317,8 @@
+ 				    struct link_station_del_parameters *params);
+ 	int	(*set_hw_timestamp)(struct wiphy *wiphy, struct net_device *dev,
+ 				    struct cfg80211_set_hw_timestamp *hwts);
++	int	(*set_sta_ttlm)(struct wiphy *wiphy, struct net_device *dev,
++				const u8 *peer, const struct cfg80211_ttlm_params *map);
+ 	int	(*set_ttlm)(struct wiphy *wiphy, struct net_device *dev,
+ 			    struct cfg80211_ttlm_params *params);
+ 	u32	(*get_radio_mask)(struct wiphy *wiphy, struct net_device *dev);
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4524,6 +4524,7 @@
+  *	flow offloading for flows originating from the vif.
+  *	Note that the driver must not assume that the vif driver_data is valid
+  *	at this point, since the callback can be called during netdev teardown.
++ * @set_sta_ttlm: Program the AP peer mapping after protected negotiation.
+  * @can_neg_ttlm: for managed interface, requests the driver to determine
+  *	if the requested TID-To-Link mapping can be accepted or not.
+  *	If it's not accepted the driver may suggest a preferred mapping and
+@@ -4927,6 +4928,9 @@
+ 			    struct net_device *dev,
+ 			    enum tc_setup_type type,
+ 			    void *type_data);
++	int (*set_sta_ttlm)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			    struct ieee80211_sta *sta,
++			    const struct ieee80211_neg_ttlm *map);
+ 	enum ieee80211_neg_ttlm_res
+ 	(*can_neg_ttlm)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			struct ieee80211_neg_ttlm *ttlm);
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -5551,6 +5551,42 @@
+ 		return -EIO;
+ 
+ 	return local->ops->set_hw_timestamp(&local->hw, &sdata->vif, hwts);
++}
++
++static int
++ieee80211_set_sta_ttlm(struct wiphy *wiphy, struct net_device *dev,
++		       const u8 *peer, const struct cfg80211_ttlm_params *map)
++{
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
++	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_neg_ttlm ttlm = { .valid = !!map };
++	struct sta_info *sta;
++	u16 links;
++	int i;
++
++	lockdep_assert_wiphy(wiphy);
++	if (!local->ops->set_sta_ttlm || !check_sdata_in_driver(sdata) ||
++	    !ieee80211_vif_is_mld(&sdata->vif))
++		return -EOPNOTSUPP;
++
++	sta = sta_info_get_bss(sdata, peer);
++	if (!sta || !sta->uploaded || !sta->sta.mlo ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++		return -ENOLINK;
++
++	links = sta->sta.valid_links & sdata->vif.active_links;
++	if (!links || (map && (links != sta->sta.valid_links || hweight16(links) != 2)))
++		return -ENOLINK;
++	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++) {
++		u16 mask = map ? map->dlink[i] : links;
++
++		if (map && (!is_power_of_2(mask) || !(mask & links) ||
++			    mask != map->ulink[i] || mask != map->dlink[0]))
++			return -EINVAL;
++		ttlm.downlink[i] = ttlm.uplink[i] = mask;
++	}
++
++	return local->ops->set_sta_ttlm(&local->hw, &sdata->vif, &sta->sta, &ttlm);
+ }
+ 
+ static int
+@@ -5695,6 +5731,7 @@
+ 	.mod_link_station = ieee80211_mod_link_station,
+ 	.del_link_station = ieee80211_del_link_station,
+ 	.set_hw_timestamp = ieee80211_set_hw_timestamp,
++	.set_sta_ttlm = ieee80211_set_sta_ttlm,
+ 	.set_ttlm = ieee80211_set_ttlm,
+ 	.get_radio_mask = ieee80211_get_radio_mask,
+ 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -8099,7 +8099,9 @@
+ 		return err;
+ 	}
+ 
+-	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	/* Leave room for per-TID statistics in two nested station records. */
++	msg = nlmsg_new(info->attrs[NL80211_ATTR_MLO_SUPPORT] && sinfo.valid_links ?
++			16384 : NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+ 	if (!msg) {
+ 		cfg80211_sinfo_release_content(&sinfo);
+ 		return -ENOMEM;
+@@ -8110,7 +8112,8 @@
+ 
+ 	if (nl80211_send_station(msg, NL80211_CMD_NEW_STATION,
+ 				 info->snd_portid, info->snd_seq, 0,
+-				 rdev, dev, mac_addr, &sinfo, false) < 0) {
++				 rdev, dev, mac_addr, &sinfo,
++				 !!info->attrs[NL80211_ATTR_MLO_SUPPORT]) < 0) {
+ 		nlmsg_free(msg);
+ 		return -ENOBUFS;
+ 	}
+@@ -18122,12 +18125,27 @@
+ 	struct net_device *dev = info->user_ptr[1];
+ 	struct wireless_dev *wdev = dev->ieee80211_ptr;
+ 
+-	if (wdev->iftype != NL80211_IFTYPE_STATION &&
+-	    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT)
+-		return -EOPNOTSUPP;
+-
+-	if (!wdev->connected)
+-		return -ENOLINK;
++	struct nlattr *peer = info->attrs[NL80211_ATTR_MAC];
++
++	/* Reuse SET_TID_TO_LINK_MAPPING; never interpret an AP command
++	 * as negotiation on a managed interface. Both masks absent = reset.
++	 */
++	if (wdev->iftype == NL80211_IFTYPE_AP) {
++		if (!rdev->ops->set_sta_ttlm)
++			return -EOPNOTSUPP;
++		if (!peer || nla_len(peer) != ETH_ALEN)
++			return -EINVAL;
++		if (!info->attrs[NL80211_ATTR_MLO_TTLM_DLINK] &&
++		    !info->attrs[NL80211_ATTR_MLO_TTLM_ULINK])
++			return rdev->ops->set_sta_ttlm(&rdev->wiphy, dev,
++						       nla_data(peer), NULL);
++	} else {
++		if (peer || (wdev->iftype != NL80211_IFTYPE_STATION &&
++			     wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
++			return -EOPNOTSUPP;
++		if (!wdev->connected)
++			return -ENOLINK;
++	}
+ 
+ 	if (!info->attrs[NL80211_ATTR_MLO_TTLM_DLINK] ||
+ 	    !info->attrs[NL80211_ATTR_MLO_TTLM_ULINK])
+@@ -18140,6 +18158,9 @@
+ 		   info->attrs[NL80211_ATTR_MLO_TTLM_ULINK],
+ 		   sizeof(params.ulink));
+ 
++	if (peer)
++		return rdev->ops->set_sta_ttlm(&rdev->wiphy, dev,
++					       nla_data(peer), &params);
+ 	return rdev_set_ttlm(rdev, dev, &params);
+ }
+ 

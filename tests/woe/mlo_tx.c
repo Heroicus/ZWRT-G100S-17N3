@@ -82,6 +82,8 @@ static unsigned long cmpxchg(unsigned long *p, unsigned long old, unsigned long 
 #define IEEE80211_SEQ_TO_SN(sn) ((sn)>>4)
 #define IEEE80211_MIN_ACTION_SIZE 25
 #define WLAN_CATEGORY_BACK 3
+#define WLAN_CATEGORY_PROTECTED_EHT 37
+#define WLAN_PROTECTED_EHT_ACTION_TTLM_TEARDOWN 2
 #define WLAN_ACTION_ADDBA_REQ 0
 #define BSS_CHANGED_BEACON BIT(0)
 #define BSS_CHANGED_BEACON_ENABLED BIT(1)
@@ -108,7 +110,10 @@ static unsigned long cmpxchg(unsigned long *p, unsigned long old, unsigned long 
 #define IEEE80211_SKB_CB(s) (&(s)->cb)
 struct ieee80211_hdr { u16 frame_control,duration; u8 addr1[6],addr2[6],addr3[6]; u16 seq_ctrl; u8 addr4[6]; };
 struct ieee80211_bar { u16 start_seq_num; };
-struct ieee80211_mgmt { struct { struct { u8 category; struct { struct { u8 action_code; } addba_req; } u; } action; } u; };
+struct ieee80211_mgmt {
+    u8 header[24];
+    struct { struct { u8 category; union { struct { u8 action_code; } addba_req, ttlm_req; } u; } action; } u;
+};
 #define IEEE80211_KEY_FLAG_PAIRWISE BIT(0)
 struct ieee80211_key_conf { int keyidx,flags,link_id; };
 struct ieee80211_bss_conf { u8 addr[6],link_id; bool csa_active; };
@@ -147,7 +152,7 @@ struct mt7996_sta_link {
 };
 struct mt7996_sta {
     struct mt7996_sta_link deflink,*link[3]; u8 deflink_id,seclink_id,woe_setup_id;
-    u16 woe_setup_wcid; u32 woe_link_gen; struct mt7996_vif *vif;
+    u16 ttlm_mask,woe_setup_wcid; u32 woe_link_gen; struct mt7996_vif *vif;
 };
 struct mt76_phy { struct mt76_vif_link *roc_link; };
 struct mt76_vif_link {
@@ -333,6 +338,14 @@ static void check(int target, bool apply, bool fl)
 int main(void)
 {
     init(1);
+    for (int action=0;action<=3;action++) {
+        frame(false,1,7);
+        ((struct ieee80211_hdr *)packet.data)->frame_control=0xd0;
+        packet.data[24]=WLAN_CATEGORY_PROTECTED_EHT;
+        packet.data[25]=action;
+        mt7996_mac_write_txwi(&chip,desc.dw,&packet,&hi->wcid,&key,1,MT_TXQ_BE,0,1);
+        assert((FIELD_GET(MT_TXD0_Q_IDX,desc.dw[0])==MT_LMAC_ALTX0)==(action<=2));
+    }
     struct ieee80211_hw hw={&phy[1]};
     struct ieee80211_tx_control control={&sta};
     struct link_station_info info={0};
@@ -376,6 +389,9 @@ int main(void)
     frame(true,0,0); packet.cb.control.hw_key=NULL; check(5,false,false);
     lo->wcid.flags=0; frame(true,0,7); check(5,true,true); /* both awake */
     hi->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(6,true,true);
+    owner.ttlm_mask=BIT(1); /* WM mapped all TIDs to 5G; never pin to awake 2G. */
+    frame(true,0,7); check(5,false,false);
+    owner.ttlm_mask=0;
     lo->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(5,false,false); /* TIM */
     hi->wcid.flags=0;
 #define EXCLUDE(field,value) do { __typeof__(field) orig=(field); (field)=(value); \
