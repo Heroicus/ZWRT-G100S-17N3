@@ -53,8 +53,12 @@ export async function renderRoamingTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const host = h('div', { class: 'stack' });
   wrap.appendChild(host);
+  let localDirty = false;
+  let busyOps = 0;
+  wrap._sseBusy = () => localDirty || busyOps > 0;
 
   async function loadAndRender() {
+    localDirty = false;
     clearEl(host);
     const [roamRes, radioRes] = await Promise.allSettled([
       ctx.api.get('/api/wireless/roaming'),
@@ -176,6 +180,7 @@ export async function renderRoamingTab(ctx) {
             rssi5gRange.value = String(preset.rssi5g);
             rssi2gIn.value = String(preset.rssi2g);
             rssi2gRange.value = String(preset.rssi2g);
+            localDirty = true;
             syncPresetState();
           },
         },
@@ -186,7 +191,7 @@ export async function renderRoamingTab(ctx) {
     }
 
     const enLabel = h('span', null, enabledInit ? '已开启' : '未开启');
-    enChk.addEventListener('change', () => { enLabel.textContent = enChk.checked ? '已开启' : '未开启'; });
+    enChk.addEventListener('change', () => { localDirty = true; enLabel.textContent = enChk.checked ? '已开启' : '未开启'; });
     syncPresetState();
 
     const activeProtos = [kInit ? '802.11k' : null, vInit ? '802.11v' : null, rInit ? '802.11r' : null].filter(Boolean);
@@ -200,6 +205,8 @@ export async function renderRoamingTab(ctx) {
       'form',
       {
         class: 'stack',
+        onInput: () => { localDirty = true; },
+        onChange: () => { localDirty = true; },
         onSubmit: async (ev) => {
           ev.preventDefault();
           const n5 = Number(rssi5gIn.value);
@@ -229,15 +236,19 @@ export async function renderRoamingTab(ctx) {
 
           saveBtn.disabled = true;
           saveBtn.textContent = '应用中…';
+          busyOps += 1;
           try {
             const res = await ctx.api.post('/api/wireless/roaming', body, { timeoutMs: 60000 });
             if (res?.ok === false) throw new Error(res?.message || res?.error || '后端未确认保存');
+            localDirty = false;
             ctx.store.toast('无缝漫游策略已保存并生效', 'ok');
             await loadAndRender();
           } catch (err) {
             ctx.store.toast(`保存失败：${err?.message || err}`, 'danger');
             saveBtn.disabled = isReplay;
             saveBtn.textContent = '保存漫游设置';
+          } finally {
+            busyOps = Math.max(0, busyOps - 1);
           }
         },
       },

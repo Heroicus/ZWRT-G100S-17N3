@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.2 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
+// FerroOS 5.0.3 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import {
@@ -196,7 +196,6 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let loginSubEl, loginModelEl, loginArt;
   let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null;
   let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
-  let tbLiveBtn = null, tbLiveDot = null, tbLiveText = null;
   let txCountdownEl = null;
 
   function syncLoginBoard(st) {
@@ -596,7 +595,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.2';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.3';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -625,7 +624,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '5.0.2')
+      h('span', { class: 'sb-ver' }, '5.0.3')
     );
 
     const groups = [
@@ -703,7 +702,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.2');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.3');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -769,26 +768,6 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         if (tbUptimeEl.style.display !== 'none') tbUptimeEl.style.display = 'none';
       }
     }
-    if (tbLiveBtn && tbLiveDot && tbLiveText) {
-      const isRep = st.viewMode === 'replay';
-      const isPaused = Boolean(st.livePaused);
-      const sseSt = st.sseStatus || 'closed';
-      const isLive = !isRep && !isPaused && sseSt === 'connected';
-      const isConn = !isRep && !isPaused && (sseSt === 'connecting' || sseSt === 'reconnecting');
-      const nextBtnCls = `live-refresh-pill tb-live-pill${isLive ? ' is-live' : isConn ? ' is-warn' : ''}`;
-      const nextDotCls = `status-dot${isLive ? ' is-ok' : isConn ? ' is-warn' : ''}`;
-      const nextTxt = isRep ? '回放只读' : isPaused ? '已暂停' : isLive ? '实时' : isConn ? '连接中' : '实时';
-      if (tbLiveBtn.className !== nextBtnCls) tbLiveBtn.className = nextBtnCls;
-      if (tbLiveDot.className !== nextDotCls) tbLiveDot.className = nextDotCls;
-      if (tbLiveText.textContent !== nextTxt) tbLiveText.textContent = nextTxt;
-      tbLiveBtn.disabled = isRep;
-      tbLiveBtn.setAttribute('aria-pressed', isLive ? 'true' : 'false');
-      tbLiveBtn.title = isRep
-        ? '回放只读态已暂停实时推送'
-        : isPaused
-          ? '实时推送已暂停，点击立即恢复（暂停期间路由器零采样）'
-          : '当前页面已开启按需 SSE 实时推送，点击暂停';
-    }
   }
 
   function renderTopbar() {
@@ -820,32 +799,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     topbarHost.appendChild(tbStatusEl);
     topbarHost.appendChild(tbSepEl);
     topbarHost.appendChild(tbUptimeEl);
-
-    tbLiveDot = h('span', { class: 'status-dot' });
-    tbLiveText = h('span', null, '实时');
-    tbLiveBtn = h(
-      'button',
-      {
-        type: 'button',
-        class: 'live-refresh-pill tb-live-pill',
-        'aria-label': '切换当前页面实时推送',
-        onClick: () => {
-          const cur = store.getState();
-          if (cur.viewMode === 'replay') return;
-          const nextPaused = !cur.livePaused;
-          if (typeof sse?.setPaused === 'function') sse.setPaused(nextPaused);
-          else store.setState({ livePaused: nextPaused });
-        },
-      },
-      tbLiveDot,
-      tbLiveText
-    );
     patchTopbarLive(st);
 
     const tools = h(
       'div',
       { class: 'tb-tools' },
-      sse ? tbLiveBtn : null,
       isPasswordEmpty()
         ? h(
             'button',
@@ -1425,7 +1383,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     if (wasUnmounted || changed.some((k) => ['route', 'theme', 'mobileNavOpen', 'auth', 'viewMode'].includes(k))) {
       renderTopbar();
-    } else if (changed.some((k) => k === 'overview' || k === 'sseStatus' || k === 'livePaused')) {
+    } else if (changed.includes('overview')) {
       patchTopbarLive(st);
     }
     if (wasUnmounted || changed.some((k) => ['txStatus', 'viewMode', 'replayFrame'].includes(k))) renderBanners();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.2 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 5.0.3 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -441,14 +441,43 @@ function cpuCard(ctx, g, genErr, reload) {
   }, { disabled: dis });
 
   const temp = g.soc_temp_millic != null ? `${(+g.soc_temp_millic / 1000).toFixed(1)} °C` : '--';
-  return C(
-    hd(row(8, h('h3', null, '处理器调频'), B(curG === 'performance' ? 'ok' : 'info', `${curK > 0 ? fMhz(curK) : '--'} · ${fGov(curG)}`)), apBtn),
+  const liveBdg = B(curG === 'performance' ? 'ok' : 'info', `${curK > 0 ? fMhz(curK) : '--'} · ${fGov(curG)}`);
+  const tempDd = h('dd', MN, `${temp} · ${g.loadavg || '--'}`);
+  const el = C(
+    hd(row(8, h('h3', null, '处理器调频'), liveBdg), apBtn),
     stk(12,
       errBox, seg,
       h('div', { class: 'form-grid' }, fld('最小频率', mnS), fld(`最大频率（上限 ${fMhz(safeMax)}）`, mxS)),
-      kv([['SoC 温度 / 负载', `${temp} · ${g.loadavg || '--'}`, MN], ['OPP 安全上限', fMhz(safeMax), MN]])
+      h('dl', { class: 'kv-list' },
+        h('dt', null, 'SoC 温度 / 负载'), tempDd,
+        h('dt', null, 'OPP 安全上限'), h('dd', MN, fMhz(safeMax))
+      )
     )
   );
+  let lastKhz = curK;
+  let lastGov = curG;
+  let lastTemp = g.soc_temp_millic;
+  let lastLoad = g.loadavg || '';
+  function patchLive(nextG) {
+    if (!nextG || typeof nextG !== 'object') return;
+    if ('cpufreq' in nextG || 'cpu_cur_mhz' in nextG) {
+      const ncf = nextG.cpufreq && typeof nextG.cpufreq === 'object' ? nextG.cpufreq : {};
+      const nk = Number(ncf.cur_freq_khz || 0) || (nextG.cpu_cur_mhz != null ? +nextG.cpu_cur_mhz * 1000 : 0);
+      const ng = String(ncf.governor || ncf.saved_governor || '').trim().toLowerCase();
+      if (nk > 0 || ncf.cur_freq_khz != null || nextG.cpu_cur_mhz != null) lastKhz = nk;
+      if (ng || ncf.governor != null || ncf.saved_governor != null) lastGov = ng;
+      liveBdg.className = `badge badge-${lastGov === 'performance' ? 'ok' : 'info'}`;
+      liveBdg.textContent = `${lastKhz > 0 ? fMhz(lastKhz) : '--'} · ${fGov(lastGov)}`;
+    }
+    if ('soc_temp_millic' in nextG) lastTemp = nextG.soc_temp_millic;
+    if ('loadavg' in nextG) lastLoad = nextG.loadavg || '';
+    if ('soc_temp_millic' in nextG || 'loadavg' in nextG) {
+      const nt = lastTemp != null ? `${(+lastTemp / 1000).toFixed(1)} °C` : '--';
+      tempDd.textContent = `${nt} · ${lastLoad || '--'}`;
+    }
+  }
+  el._patchLive = patchLive;
+  return { el, patchLive };
 }
 
 function localFlashSec(ctx, ota, g) {
@@ -598,6 +627,7 @@ function localFlashSec(ctx, ota, g) {
     ['固件回退', ota.supports_automatic_slot_rollback ? '独立救援分区自动回退' : '单系统无自动固件回退（含预检防砖保护）'],
   ])), false);
   wrap._uploadBusy = () => ph !== 'idle';
+  wrap._cleanup = () => { if (stopP) { stopP(); stopP = null; } };
   return wrap;
 }
 
@@ -758,8 +788,10 @@ async function otaTab(ctx, reload) {
     bn.style.display = items.length ? 'block' : 'none';
   }
 
+  let chkBusy = false;
   const chkBtn = mkB('检查更新', 'btn-primary', async () => {
-    if (locked) return;
+    if (locked || chkBusy) return;
+    chkBusy = true;
     chkBtn.disabled = true; chkBtn.textContent = '检查中…';
     try {
       const r = await ctx.api.get('/api/system/ota?check=1', { timeoutMs: 25000 });
@@ -772,10 +804,16 @@ async function otaTab(ctx, reload) {
     } catch (e) {
       clr(bn); bn.appendChild(A('danger', '检查更新失败', errS(e))); bn.style.display = 'block';
       ctx.store.toast(`检查失败：${errS(e)}`, 'danger');
-    } finally { chkBtn.disabled = locked; chkBtn.textContent = '检查更新'; }
+    } finally { chkBusy = false; chkBtn.disabled = locked; chkBtn.textContent = '检查更新'; }
   }, { disabled: locked });
 
-  const meta = [g.hostname, g.zonename, g.uptime_sec != null ? `已运行 ${fmtDuration(g.uptime_sec)}` : '', memA > 0 && memT > 0 ? `内存 ${fmtBytes(memA)}/${fmtBytes(memT)}` : ''].filter(Boolean).join(' · ');
+  let liveHost = g.hostname;
+  let liveZone = g.zonename;
+  let liveUp = g.uptime_sec;
+  let liveMemT = memT;
+  let liveMemA = memA;
+  const fmtMeta = () => [liveHost, liveZone, liveUp != null ? `已运行 ${fmtDuration(liveUp)}` : '', liveMemA > 0 && liveMemT > 0 ? `内存 ${fmtBytes(liveMemA)}/${fmtBytes(liveMemT)}` : ''].filter(Boolean).join(' · ');
+  const metaEl = h('div', { style: { fontSize: '13px', color: 'var(--ink-2)' } }, fmtMeta());
   hero = C(null, stk(14,
     oErr ? errRetry('读取升级状态失败', oErr, reload) : null,
     h('div', { class: 'spread', style: { gap: '16px', alignItems: 'center' } },
@@ -784,7 +822,7 @@ async function otaTab(ctx, reload) {
         stk(4,
           row(8, h('h2', { class: 'section-title' }, ota.board_label || ota.board_id || ctx.board?.model || 'FerroOS 路由器'), B('info', ver),
             h('span', { class: 'row hint', style: { gap: '5px', fontSize: '12px' } }, dot(ota.boot_confirmed ? 'ok' : 'warn'), ota.boot_confirmed ? '引导已确认' : '引导待确认')),
-          h('div', { style: { fontSize: '13px', color: 'var(--ink-2)' } }, meta)
+          metaEl
         )
       ),
       chkBtn
@@ -793,10 +831,27 @@ async function otaTab(ctx, reload) {
   ));
   if (st.update_available || (st.phase && st.phase !== 'idle')) { paintOta(st, ''); if (busyP(st.phase)) startPoll(); }
 
+  const cpuLive = cpuCard(ctx, g, gErr, reload);
   const flashSec = localFlashSec(ctx, ota, g);
-  const wrap = stk(16, hero, h('div', { class: 'grid-2' }, genCard(ctx, g, gErr, ota, reload), cpuCard(ctx, g, gErr, reload)), flashSec);
-  wrap._sseBusy = () => busyP(st.phase) || st.phase === 'flashing' || Boolean(flashSec._uploadBusy?.());
-  wrap._cleanup = () => { stopP(); if (stopRb) stopRb(); };
+  const wrap = stk(16, hero, h('div', { class: 'grid-2' }, genCard(ctx, g, gErr, ota, reload), cpuLive.el), flashSec);
+  wrap._handlesSse = true;
+  let unsubGen = ctx.sse?.onTopic?.('sys_general.delta', (nextG) => {
+    if (!nextG || typeof nextG !== 'object' || !wrap.isConnected || isRo(ctx) || ctx.store?.getState?.()?.livePaused) return;
+    if (nextG.hostname) liveHost = nextG.hostname;
+    if (nextG.zonename) liveZone = nextG.zonename;
+    if (nextG.uptime_sec != null) liveUp = nextG.uptime_sec;
+    if (nextG.mem_total_kib != null && +nextG.mem_total_kib > 0) liveMemT = +nextG.mem_total_kib * 1024;
+    if (nextG.mem_available_kib != null && +nextG.mem_available_kib > 0) liveMemA = +nextG.mem_available_kib * 1024;
+    metaEl.textContent = fmtMeta();
+    cpuLive.patchLive(nextG);
+  });
+  wrap._sseBusy = () => chkBusy || busyP(st.phase) || st.phase === 'flashing' || Boolean(flashSec._uploadBusy?.());
+  wrap._cleanup = () => {
+    if (unsubGen) { const fn = unsubGen; unsubGen = null; fn(); }
+    stopP();
+    if (stopRb) { stopRb(); stopRb = null; }
+    flashSec._cleanup?.();
+  };
   return wrap;
 }
 
@@ -822,9 +877,10 @@ async function svcPanel(ctx, reload, stateRef) {
   const byN = new Map(list.map((s) => [s.name, s]));
   const plugs = PLUGS.filter(([id]) => byN.has(id));
   const fMb = (kb) => (+kb > 0 ? `${(+kb / 1024).toFixed(1)} MB` : '0 MB');
-  let pOn = 0; let pRss = 0;
+  let pOn = 0; let pRss = 0; let busyOps = 0;
 
   async function togglePlug(id, lbl, want, chk) {
+    busyOps += 1;
     chk.disabled = true;
     try {
       const r = await ctx.api.post(`/api/system/services/${encodeURIComponent(id)}/${want ? 'on' : 'off'}`, {}, T30);
@@ -836,7 +892,7 @@ async function svcPanel(ctx, reload, stateRef) {
         await reload();
       }
     } catch (e) { chk.checked = !want; ctx.store.toast(`${lbl} 失败：${errS(e)}`, 'danger'); }
-    finally { chk.disabled = locked; }
+    finally { busyOps = Math.max(0, busyOps - 1); chk.disabled = locked; }
   }
 
   const pRows = plugs.map(([id, lbl]) => {
@@ -867,6 +923,7 @@ async function svcPanel(ctx, reload, stateRef) {
 
   async function act(b, name, op, lbl, tone = 'ok') {
     const orig = b.textContent;
+    busyOps += 1;
     b.disabled = true; b.textContent = '执行中…';
     try {
       const r = await ctx.api.post(`/api/system/services/${encodeURIComponent(name)}/${op}`, {}, T30);
@@ -875,6 +932,7 @@ async function svcPanel(ctx, reload, stateRef) {
         b.disabled = locked; b.textContent = orig;
       } else { ctx.store.toast(`${lbl} ${name}`, tone); await reload(); }
     } catch (e) { ctx.store.toast(`失败：${errS(e)}`, 'danger'); b.disabled = locked; b.textContent = orig; }
+    finally { busyOps = Math.max(0, busyOps - 1); }
   }
 
   let sTm = null;
@@ -923,11 +981,13 @@ async function svcPanel(ctx, reload, stateRef) {
   sIn.value = kw;
   paintTbl();
 
-  return stk(16,
+  const node = stk(16,
     plugs.length ? C(hd(h('h3', null, '常用可选功能'), B(pOn ? 'ok' : 'muted', `已开 ${pOn}/${plugs.length} · ${fMb(pRss)}`)), stk(10, hint('按需启停并同步自启，关闭释放内存。'), h('div', { class: 'form-grid' }, ...pRows))) : null,
     C(hd(row(8, h('h3', null, '后台服务 (init.d)'), cBdg), mkB('刷新', 'btn-sm', reload)),
       stk(12, h('div', { class: 'spread', style: ST_WRAP }, mkPills([['all', `全部 (${list.length})`], ...(hasRun ? [['running', `运行中 (${runN})`]] : []), ['core', `核心 (${coreN})`], ['normal', `常规 (${list.length - coreN})`]], scope, (id) => { scope = id; stateRef.serviceScope = id; paintTbl(); }), sIn), tHost))
   );
+  node._sseBusy = () => busyOps > 0;
+  return node;
 }
 
 async function cronPanel(ctx, reload) {
@@ -995,15 +1055,19 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
   let tab = initTab === 'cron' ? 'cron' : 'services';
   stateRef.svcTab = tab;
   const root = stk(16); const body = stk(16);
-  root._sseBusy = () => tab === 'cron';
+  let loadingOps = 0;
+  root._sseBusy = () => tab === 'cron' || loadingOps > 0 || Boolean(body.firstChild?._sseBusy?.());
   const tabs = mkTabs([['services', '系统服务'], ['cron', '计划任务与定时重启']], tab, '服务与计划', (id) => paint(id));
 
   async function paint(t) {
     tab = t; stateRef.svcTab = t; tabs.sync(tab);
     ctx.sse?.setTopics?.(tab === 'cron' ? [] : ['sys_services']);
-    clr(body); body.appendChild(h('div', { class: 'empty-box' }, '加载中…'));
-    const node = tab === 'cron' ? await cronPanel(ctx, () => paint('cron')) : await svcPanel(ctx, () => paint('services'), stateRef);
-    clr(body); body.appendChild(node);
+    loadingOps += 1;
+    try {
+      clr(body); body.appendChild(h('div', { class: 'empty-box' }, '加载中…'));
+      const node = tab === 'cron' ? await cronPanel(ctx, () => paint('cron')) : await svcPanel(ctx, () => paint('services'), stateRef);
+      clr(body); body.appendChild(node);
+    } finally { loadingOps = Math.max(0, loadingOps - 1); }
   }
 
   root.appendChild(tabs.el);
@@ -1170,10 +1234,14 @@ function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', res
   const host = stk(12); const eHost = h('div', null);
   const fIn = h('input', { type: 'file', accept: '.tar.gz,.tgz,application/gzip,application/x-gzip', style: { display: 'none' } });
   let card = null;
+  let busyOps = 0;
+  let probing = false;
+  let stopProbe = null;
 
   const dlBtn = mkB('下载完整配置包', 'btn-sm btn-primary', async () => {
     clr(eHost);
     if (typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') { h('a', { href: archiveUrl, download: `ferroos-backup-${nowStamp()}.tar.gz` }).click(); return; }
+    busyOps += 1;
     dlBtn.disabled = true; dlBtn.textContent = '打包中…';
     try {
       const res = await fetchTimed(archiveUrl, { method: 'GET' }, 60000);
@@ -1189,7 +1257,7 @@ function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', res
     } catch (e) {
       const m = errS(e);
       eHost.appendChild(A('danger', '生成备份失败', m)); ctx.store.toast(`下载失败：${m}`, 'danger');
-    } finally { dlBtn.disabled = false; dlBtn.textContent = '下载完整配置包'; }
+    } finally { busyOps = Math.max(0, busyOps - 1); dlBtn.disabled = false; dlBtn.textContent = '下载完整配置包'; }
   });
 
   function confirmRestore(file) {
@@ -1200,14 +1268,17 @@ function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', res
     if (sz <= 0 || sz > 8388608) { eHost.appendChild(A('warn', '文件大小异常', sz <= 0 ? '文件为空。' : `超过 8 MiB 上限 (${fmtBytes(sz)})。`)); return; }
     const mE = h('div', null);
     const go = mkB('确认恢复并重启', 'btn-danger', async () => {
-      clr(mE); go.disabled = true; go.textContent = '恢复中…';
+      clr(mE); busyOps += 1; go.disabled = true; go.textContent = '恢复中…';
       try {
         const prevBootId = await readBootId();
         await uploadBin(ctx, restoreUrl, file, { ct: 'application/gzip' });
+        probing = true;
         ctx.store.closeModal();
         ctx.store.toast('配置已恢复，设备重启中…', 'warn');
-        mountProbe(ctx, host, () => card, { waitSec: 60, prevBootId, title: '正在应用备份并重启，请勿断电！', detail: `已恢复 ${name} (${fmtBytes(sz)})，约 60 秒恢复。`, onBadge: setB });
+        if (stopProbe) stopProbe();
+        stopProbe = mountProbe(ctx, host, () => card, { waitSec: 60, prevBootId, title: '正在应用备份并重启，请勿断电！', detail: `已恢复 ${name} (${fmtBytes(sz)})，约 60 秒恢复。`, onBadge: setB });
       } catch (e) { mE.appendChild(A('danger', '恢复失败', errS(e))); go.disabled = false; go.textContent = '确认恢复并重启'; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
     });
     ctx.store.openModal('确认恢复系统配置', stk(12,
       A('danger', '将覆盖全部系统配置并重启', '含 /etc/config、SSH、IPsec 与 DDNSTO 配置。'), mE,
@@ -1227,6 +1298,8 @@ function archiveCard(ctx, nandRo, archiveUrl = '/api/system/backup/archive', res
     mkB('上传 .tar.gz 恢复', 'btn-sm', () => { if (!rDis) fIn.click(); }, { disabled: rDis })
   ));
   card = C(hd(h('h3', null, '系统配置备份与恢复（OpenWrt 原生 .tar.gz）'), bdg), stk(12, fIn, host));
+  card._busy = () => busyOps > 0 || probing;
+  card._cleanup = () => { if (stopProbe) { stopProbe(); stopProbe = null; } };
   return card;
 }
 
@@ -1282,18 +1355,24 @@ function maintCard(ctx, nandRo) {
   const locked = isRo(ctx);
   const host = stk(12);
   let card = null;
+  let busyOps = 0;
+  let probing = false;
+  let stopProbe = null;
 
   const openRb = () => {
     if (locked) return;
     const go = mkB('确认立即重启', 'btn-danger', async () => {
-      go.disabled = true; go.textContent = '下发中…';
+      busyOps += 1; go.disabled = true; go.textContent = '下发中…';
       try {
         const prevBootId = await readBootId();
         await ctx.api.post('/api/system/reboot', { confirm: true }, T15);
+        probing = true;
         ctx.store.closeModal();
         ctx.store.toast('设备正在安全重启…', 'warn');
-        mountProbe(ctx, host, () => card, { waitSec: 60, prevBootId, title: '正在重启路由器，请勿断电', detail: '已保存配置不丢失，约 60 秒后自动恢复。' });
+        if (stopProbe) stopProbe();
+        stopProbe = mountProbe(ctx, host, () => card, { waitSec: 60, prevBootId, title: '正在重启路由器，请勿断电', detail: '已保存配置不丢失，约 60 秒后自动恢复。' });
       } catch (e) { ctx.store.toast(`重启失败：${errS(e)}`, 'danger'); go.disabled = false; go.textContent = '确认立即重启'; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
     });
     ctx.store.openModal('确认安全重启', A('warn', '连接将短暂中断', '重启约 60 秒，配置不会丢失。'), mFoot(ctx, go));
   };
@@ -1306,14 +1385,17 @@ function maintCard(ctx, nandRo) {
     const go = mkB('确认恢复出厂', 'btn-danger', async () => {
       clr(eH);
       if (ph.value.trim() !== 'RESET') { eH.appendChild(A('warn', '确认词错误', '请输入大写 RESET。')); return; }
-      go.disabled = true; go.textContent = '重置中…';
+      busyOps += 1; go.disabled = true; go.textContent = '重置中…';
       try {
         const prevBootId = await readBootId();
         await ctx.api.post('/api/system/factory-reset', { confirm_phrase: 'FACTORY-RESET' }, T15);
+        probing = true;
         ctx.store.closeModal();
         ctx.store.toast('已受理出厂重置，即将重启…', 'warn');
-        mountProbe(ctx, host, () => card, { waitSec: 75, prevBootId, title: '正在恢复出厂设置并重启，请勿断电', detail: '全部用户配置将清空并恢复默认 IP 与无线。' });
+        if (stopProbe) stopProbe();
+        stopProbe = mountProbe(ctx, host, () => card, { waitSec: 75, prevBootId, title: '正在恢复出厂设置并重启，请勿断电', detail: '全部用户配置将清空并恢复默认 IP 与无线。' });
       } catch (e) { eH.appendChild(A('danger', '重置失败', errS(e))); go.disabled = false; go.textContent = '确认恢复出厂'; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
     }, { disabled: true });
     ph.addEventListener('input', () => { clr(eH); go.disabled = ph.value.trim() !== 'RESET'; });
     ctx.store.openModal('恢复出厂设置', stk(14, A('danger', '不可逆操作', '清除全部用户配置、宽带账号与无线密码并重启。'), eH, fld('输入大写 RESET 解锁', ph)), mFoot(ctx, go));
@@ -1328,6 +1410,8 @@ function maintCard(ctx, nandRo) {
     mkB('恢复出厂设置', 'btn-sm btn-danger', openReset, { disabled: locked || nandRo })
   ));
   card = C(hd(h('h3', null, '系统维护'), B('muted', '电源与重置')), host);
+  card._busy = () => busyOps > 0 || probing;
+  card._cleanup = () => { if (stopProbe) { stopProbe(); stopProbe = null; } };
   return card;
 }
 
@@ -1337,24 +1421,30 @@ function netTxLedgerCard(ctx, led, lE, reload) {
   const phase = String(led?.current_phase || (pend ? 'pending_confirm' : 'idle'));
   const sha = String(led?.live_config_sha256 || '').trim();
   const pkgs = +(led?.package_count || 0);
+  let busyOps = 0;
   const acts = [];
   if (pend && !locked) {
-    acts.push(mkB('确认保留改动', 'btn-sm btn-primary', async () => {
+    const cfBtn = mkB('确认保留改动', 'btn-sm btn-primary', async () => {
+      busyOps += 1; cfBtn.disabled = true;
       try {
         await ctx.api.post('/api/tx/confirm', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
         ctx.store.toast('网络改动已确认生效', 'ok');
         await ctx.store.refreshTxStatus();
         await reload();
-      } catch (e) { ctx.store.toast(`确认失败：${errS(e)}`, 'danger'); }
-    }));
-    acts.push(mkB('立即回滚', 'btn-sm btn-danger', async () => {
+      } catch (e) { ctx.store.toast(`确认失败：${errS(e)}`, 'danger'); cfBtn.disabled = false; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
+    });
+    const rbBtn = mkB('立即回滚', 'btn-sm btn-danger', async () => {
+      busyOps += 1; rbBtn.disabled = true;
       try {
         await ctx.api.post('/api/tx/rollback', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
         ctx.store.toast('已受理回滚并恢复原配置', 'warn');
         await ctx.store.refreshTxStatus();
         await reload();
-      } catch (e) { ctx.store.toast(`回滚失败：${errS(e)}`, 'danger'); }
-    }));
+      } catch (e) { ctx.store.toast(`回滚失败：${errS(e)}`, 'danger'); rbBtn.disabled = false; }
+      finally { busyOps = Math.max(0, busyOps - 1); }
+    });
+    acts.push(cfBtn, rbBtn);
   }
   const body = stk(12,
     lE ? A('warn', '读取网络事务状态失败', lE) : null,
@@ -1366,9 +1456,11 @@ function netTxLedgerCard(ctx, led, lE, reload) {
       S('原生 UCI 包', `${pkgs} 个`, '/etc/config/*', 'info'),
       S('配置摘要', sha ? sha.slice(0, 12) : '--', '原生 UCI SHA-256', 'neutral')
     ),
-    acts.length ? row(...acts) : null
+    acts.length ? row(8, ...acts) : null
   );
-  return C(hd(h('h3', null, '网络事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), body);
+  const card = C(hd(h('h3', null, '网络事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), body);
+  card._busy = () => busyOps > 0;
+  return card;
 }
 
 async function backupTab(ctx, reload, { showLedger = false } = {}) {
@@ -1383,13 +1475,13 @@ async function backupTab(ctx, reload, { showLedger = false } = {}) {
   const archiveUrl = typeof bk?.archive_endpoint === 'string' && bk.archive_endpoint.startsWith('/api/') ? bk.archive_endpoint : '/api/system/backup/archive';
   const restoreUrl = typeof bk?.restore_endpoint === 'string' && bk.restore_endpoint.startsWith('/api/') ? bk.restore_endpoint : '/api/system/backup/restore';
 
-  return stk(
-    16,
-    showLedger ? netTxLedgerCard(ctx, led, lE, reload) : null,
-    archiveCard(ctx, nandRo, archiveUrl, restoreUrl),
-    uciSummaryCard(ctx, bk, bE, reload),
-    maintCard(ctx, nandRo)
-  );
+  const ledger = showLedger ? netTxLedgerCard(ctx, led, lE, reload) : null;
+  const archive = archiveCard(ctx, nandRo, archiveUrl, restoreUrl);
+  const maint = maintCard(ctx, nandRo);
+  const wrap = stk(16, ledger, archive, uciSummaryCard(ctx, bk, bE, reload), maint);
+  wrap._sseBusy = () => Boolean(ledger?._busy?.() || archive._busy?.() || maint._busy?.());
+  wrap._cleanup = () => { archive._cleanup?.(); maint._cleanup?.(); };
+  return wrap;
 }
 
 // ---------------------------------------------------------------------------

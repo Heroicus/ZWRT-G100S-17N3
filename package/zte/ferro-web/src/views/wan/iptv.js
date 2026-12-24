@@ -66,16 +66,21 @@ function genLaaMac() {
 export async function renderIptvTab(ctx) {
   const wrap = h('div', { class: 'stack' });
   const dis = ctx.api.isReplayMode();
+  let localDirty = false;
+  let busyOps = 0;
+  wrap._sseBusy = () => localDirty || busyOps > 0;
 
   async function paint() {
     const [iptvRes, modeRes] = await Promise.allSettled([ctx.api.get('/api/wan/iptv'), ctx.api.get('/api/wan/mode')]);
     if (iptvRes.status === 'rejected') {
+      localDirty = false;
       clearEl(wrap);
       wrap.appendChild(renderErrorBox('无法读取 IPTV 专网配置', iptvRes.reason, paint));
       return;
     }
     const iptv = iptvRes.value || {};
     const wm = modeRes.status === 'fulfilled' ? modeRes.value : null;
+    localDirty = false;
     clearEl(wrap);
 
     const rawP = String(iptv.preset || iptv.mode || 'ipoe_bridge');
@@ -197,7 +202,7 @@ export async function renderIptvTab(ctx) {
       renderField('认证方式', authSel),
       boxNone, boxAscii, boxHex, boxAuth, boxPppoe, boxStatic,
       renderField('克隆机顶盒 MAC / 专用 MAC', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, laaIn,
-        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); }, { disabled: dis, style: { height: '38px' } })), 'IPoE BRAS 常绑定机顶盒 MAC，留空自动派生或避免主线冲突'));
+        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); localDirty = true; }, { disabled: dis, style: { height: '38px' } })), 'IPoE BRAS 常绑定机顶盒 MAC，留空自动派生或避免主线冲突'));
 
     // Advanced DHCP / VLAN options
     const hostnameIn = mkIn(iptv.hostname || '', '留空不发送', dis);
@@ -257,6 +262,7 @@ export async function renderIptvTab(ctx) {
             if (selPorts.has(p)) selPorts.delete(p);
             else if (selPorts.size + 1 >= usable) { ctx.store.toast('防锁死：至少保留 1 个 LAN 管理口', 'warn'); return; }
             else selPorts.add(p);
+            localDirty = true;
             drawPorts();
           },
         },
@@ -286,6 +292,7 @@ export async function renderIptvTab(ctx) {
             const c = avail.find((p) => p !== brPort && p !== 'lan1') || avail.find((p) => p !== brPort);
             if (c && avail.filter((p) => p !== brPort).length > 1) selPorts.add(c);
           }
+          localDirty = true;
           presetHint.textContent = `已填充「${sp.label}」（${sp.desc}），核对后请保存`;
           drawPorts(); syncPills(); syncDialUi();
         },
@@ -307,20 +314,26 @@ export async function renderIptvTab(ctx) {
       clearEl(errHost);
       renewBtn.disabled = true;
       renewBtn.textContent = '重拨中…';
+      busyOps += 1;
       try {
         const res = await ctx.api.post('/api/wan/iptv', { action: 'renew' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         if (res?.ok === false) throw new Error(res.message || res.error || '重新拨号失败');
+        localDirty = false;
         ctx.store.toast(res?.message || '已触发 IPTV 重新拨号', 'ok');
         await paint();
       } catch (err) {
         errHost.appendChild(renderErrorBox('重新拨号失败', err));
         renewBtn.disabled = dis;
         renewBtn.textContent = '重新拨号';
+      } finally {
+        busyOps = Math.max(0, busyOps - 1);
       }
     }, { disabled: dis }) : null;
 
     const form = h('form', {
       class: 'stack', style: { gap: '16px' },
+      onInput: () => { localDirty = true; },
+      onChange: () => { localDirty = true; },
       onSubmit: async (ev) => {
         ev.preventDefault(); clearEl(errHost);
         const enabled = Boolean(enChk.checked), mode = modeSel.value;
@@ -412,14 +425,18 @@ export async function renderIptvTab(ctx) {
         else if (pppoePass.input.value) payload.pppoe_password = pppoePass.input.value;
 
         saveBtn.disabled = true; saveBtn.textContent = '应用中…';
+        busyOps += 1;
         try {
           const res = await ctx.api.post('/api/wan/iptv', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
           if (res?.ok === false) throw new Error(res.message || res.error || '应用失败');
+          localDirty = false;
           ctx.store.toast(res?.message || (enabled ? 'IPTV 专网已保存并应用' : 'IPTV 专网已关闭'), 'ok');
           await paint();
         } catch (err) {
           errHost.appendChild(renderErrorBox('保存 IPTV 失败', err));
           saveBtn.disabled = dis; saveBtn.textContent = '保存并应用';
+        } finally {
+          busyOps = Math.max(0, busyOps - 1);
         }
       },
     },

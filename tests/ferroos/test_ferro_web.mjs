@@ -42,6 +42,7 @@ import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/zt
 import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
 import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
 import { renderMeshTab } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
+import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -1618,4 +1619,132 @@ test('api client primeCache (consume-once), withSilentReuse, and POST cache inva
   const lanAfterClear = await api.withSilentReuse(() => api.get('/api/services/lan'));
   assert.equal(getCalls, 5, 'clearCache must evict primed and recent caches');
   assert.equal(lanAfterClear.source, 'network');
+});
+
+test('system/ota patches sys_general.delta in-place preserving update banner and app-shell omits manual live pill', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+    });
+    store.bindHooks({
+      refreshTxStatus: async () => {},
+      navigate: () => {},
+      refreshOverview: async () => {},
+    });
+    const listeners = new Map();
+    let unsubCount = 0;
+    const sse = {
+      onTopic(ev, fn) {
+        listeners.set(ev, fn);
+        return () => {
+          unsubCount += 1;
+          if (listeners.get(ev) === fn) listeners.delete(ev);
+        };
+      },
+      setTopics: async () => {},
+    };
+    const api = {
+      isReplayMode: () => false,
+      get: async (url) => {
+        if (url === '/api/system/ota') {
+          return {
+            board_id: 'g100s-17n3',
+            current_version: '5.0.3',
+            boot_confirmed: true,
+            phase: 'idle',
+            update_available: false,
+            mem_total_bytes: 512 * 1024 * 1024,
+            mem_available_bytes: 256 * 1024 * 1024,
+          };
+        }
+        if (url === '/api/system/ota?check=1') {
+          return {
+            board_id: 'g100s-17n3',
+            current_version: '5.0.3',
+            boot_confirmed: true,
+            phase: 'idle',
+            checked_at: 1700000100,
+            update_available: false,
+            check_message: '当前固件已是最新稳定版',
+          };
+        }
+        if (url === '/api/system/general') {
+          return {
+            hostname: 'FerroOS-G100',
+            timezone: 'CST-8',
+            zonename: 'Asia/Shanghai',
+            uptime_sec: 3660,
+            loadavg: '0.12 0.10 0.08',
+            mem_total_kib: 524288,
+            mem_available_kib: 262144,
+            soc_temp_millic: 48200,
+            cpufreq: { cur_freq_khz: 900000, governor: 'schedutil', available_freqs_khz: [500000, 900000, 1200000] },
+          };
+        }
+        return {};
+      },
+      post: async () => ({ ok: true }),
+      del: async () => ({ ok: true }),
+      authStatus: async () => ({ password_empty: false }),
+    };
+
+    const host = await renderSystemView({ api, store, sse, board: { board_id: 'g100s-17n3', model: 'G100S-17N3' } }, 'ota');
+    assert.equal(host._handlesSse, true, 'system/ota host must declare _handlesSse === true');
+    assert.equal(typeof listeners.get('sys_general.delta'), 'function', 'system/ota must register sys_general.delta via ctx.sse.onTopic');
+
+    const wrapBefore = host.firstChild;
+    wrapBefore.isConnected = true;
+    const chkBtn = dom.findAll(host, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('检查更新'))[0];
+    assert.ok(chkBtn, '检查更新 button must exist');
+    await chkBtn.click();
+
+    const bannerBefore = dom.findAll(host, (n) => String(n.className).includes('alert-ok'))[0];
+    assert.ok(bannerBefore, 'check-update result banner must render');
+    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.3'));
+
+    // Fire sys_general.delta and verify surgical in-place update without DOM rebuild
+    listeners.get('sys_general.delta')({
+      uptime_sec: 7265,
+      soc_temp_millic: 61500,
+      loadavg: '0.42 0.38 0.30',
+      cpufreq: { cur_freq_khz: 1200000, governor: 'performance' },
+    });
+
+    assert.equal(host.firstChild, wrapBefore, 'sys_general.delta must not rebuild system/ota DOM');
+    assert.equal(dom.findAll(host, (n) => n === bannerBefore).length, 1, 'check-update result banner node must be preserved');
+    const updatedTxt = dom.collectText(host);
+    assert.ok(updatedTxt.includes('已运行 2 小时 1 分'), `expected updated runtime in Hero, got: ${updatedTxt}`);
+    assert.ok(updatedTxt.includes('61.5 °C'), `expected updated SoC temp, got: ${updatedTxt}`);
+    assert.ok(updatedTxt.includes('1200 MHz'), `expected updated CPU freq, got: ${updatedTxt}`);
+    assert.ok(updatedTxt.includes('当前固件已是最新稳定版'), 'check-update banner text must remain intact');
+
+    host._cleanup?.();
+    assert.equal(unsubCount, 1, 'system/ota cleanup must unsubscribe sys_general.delta');
+
+    // Verify mountAppShell topbar renders ZERO manual live-refresh toggle pill
+    const shellRoot = document.createElement('div');
+    const shell = mountAppShell({ rootEl: shellRoot, store, api, sse });
+    await ft.flushMicrotasks(24);
+    const manualPills = dom.findAll(shellRoot, (n) => {
+      const cls = String(n.className || '');
+      return cls.includes('tb-live-pill') || cls.includes('live-refresh-pill');
+    });
+    assert.equal(manualPills.length, 0, 'topbar must render zero tb-live-pill / live-refresh-pill manual toggle buttons');
+    shell.destroy();
+    await ft.flushMicrotasks(24);
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
 });

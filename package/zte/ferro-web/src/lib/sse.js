@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.2 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
+// FerroOS 5.0.3 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
 // Cookie-only auth (zero URL query tokens), dynamic per-route topic switching via
 // POST /api/stream/topics so unopened pages consume strictly 0% router CPU,
 // automatic visibility throttling, pause/resume sync, and immediate auth.revoked disconnect.
