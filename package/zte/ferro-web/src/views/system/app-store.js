@@ -182,6 +182,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       protected_core: Boolean(base?.protected_core || pkgInfo?.protected_core || isCore({ name })),
       hasModal, routeTarget, isCliTool, isLuciPkg, initService, configFiles, binPaths,
       hasGenericModal: !hasModal && !routeTarget && !isLuciPkg && Boolean(initService || configFiles.length || webuiPort > 0),
+      hasSavedConfig: Boolean(rt?.has_saved_config || rt?.has_sub_url || +(rt?.config_bytes || 0) > 0),
       webuiPort, webuiPath,
       summary: String(rt?.summary || (rt?.running && rt?.mode ? `模式: ${rt.mode}` : '')),
     });
@@ -483,6 +484,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         });
         setFoot(logBtn, unBtn, stopB(), svB);
       } else if (PROXIES.has(id)) {
+        const inst = d.installed !== false;
         const enSw = chk(cfg.enabled ?? run, locked);
         const mS = sel([['tproxy', 'TPROXY 透明代理'], ['tun', 'TUN 虚拟网卡'], ['mixed', 'Mixed 混合']], String(cfg.mode || d.mode || 'tproxy').toLowerCase(), { disabled: locked });
         const rawW = +(d.webui_port ?? cfg.webui_port ?? 0);
@@ -493,15 +495,31 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const area = h('textarea', { class: 'textarea mono', rows: '10', disabled: locked, placeholder: id === 'mihomo' ? 'YAML 配置…' : 'JSON 配置…' });
         const origCfg = String(d.config_content ?? d.config_text ?? cfg.config_content ?? '');
         area.value = origCfg;
-        const webUrl = rawW > 0 ? safeWeb(rawW, d.webui_path || '/ui') : '';
+        const webUrl = inst && rawW > 0 ? safeWeb(rawW, d.webui_path || '/ui') : '';
         const tpNote = alrt('info', `TPROXY 防环契约 · self_mark ${mark}`, `透明代理将接管 br-lan 至 :${tpIn.value}，出站须设置路由标记 ${mark} 防回环。`);
         const syncTp = () => { tpNote.style.display = mS.value === 'tproxy' ? 'block' : 'none'; };
         mS.addEventListener('change', syncTp); syncTp();
 
+        const recBtn = !inst
+          ? (() => {
+            const rb = dBtn('一键恢复内核', 'btn-sm btn-primary', async () => {
+              if (id === 'mihomo') {
+                await installMihomoApp(rb);
+                await load();
+              } else {
+                await pkgOp(rb, 'install', it.install_pkgs.join(','), `已恢复 ${it.zh_name}`);
+                await load();
+              }
+            });
+            return rb;
+          })()
+          : null;
+
         body.appendChild(stk(10,
-          hd(row(8, dot(run ? 'ok' : ''), bdg(run ? 'ok' : 'muted', run ? '运行中' : '已停止'), d.config_path ? h('span', { class: 'hint mono' }, `${d.config_path}${+(d.config_bytes || 0) > 0 ? ` (${fmtBytes(d.config_bytes)})` : ''}`) : null),
-            row(6, btn('前往全局代理', 'btn-sm', () => { store.closeModal(); store.navigate('security/proxy'); }), run && webUrl ? btn('打开面板', 'btn-sm', () => openTab(webUrl)) : null)),
-          svcRow(true), swRow('开机启用此核心', '与全局代理页面同步', enSw),
+          !inst ? alrt('warn', '内核程序未安装，历史配置已安全保留', '配置文件与订阅信息已完整保留，点击「一键恢复内核」即可无损恢复，不会覆盖已有配置。') : null,
+          hd(row(8, dot(!inst ? 'warn' : run ? 'ok' : ''), bdg(!inst ? 'warn' : run ? 'ok' : 'muted', !inst ? '待恢复内核' : run ? '运行中' : '已停止'), d.config_path ? h('span', { class: 'hint mono' }, `${d.config_path}${+(d.config_bytes || 0) > 0 ? ` (${fmtBytes(d.config_bytes)})` : ''}`) : null),
+            row(6, recBtn, btn('前往全局代理', 'btn-sm', () => { store.closeModal(); store.navigate('security/proxy'); }), run && webUrl ? btn('打开面板', 'btn-sm', () => openTab(webUrl)) : null)),
+          inst ? svcRow(true) : null, swRow('开机启用此核心', '与全局代理页面同步', enSw),
           fg(fld('运行模式', mS), fld('TPROXY 端口', tpIn, `默认 ${defTp} · mark ${mark}`), fld('面板端口', wIn, '0 为关闭')),
           tpNote, fld(`配置 (${id === 'mihomo' ? 'YAML' : 'JSON'})`, area), lB));
         const svP = (restart, b) => {
@@ -513,7 +531,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           act(pl, `${it.zh_name} 已保存${restart ? '并重启' : ''}`, b);
         };
         const sOnly = dBtn('仅保存', 'btn-sm', () => svP(false, sOnly));
-        const sRun = dBtn('保存并重启', 'btn-primary', () => svP(true, sRun));
+        const sRun = inst ? dBtn('保存并重启', 'btn-primary', () => svP(true, sRun)) : null;
         setFoot(logBtn, unBtn, sOnly, sRun);
       } else if (isGen) {
         const port = +(d.webui_port || it.webuiPort || 0);
@@ -613,8 +631,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   }
 
   function cardItem(it) {
-    const stDot = it.running ? 'ok' : it.installed ? 'info' : it.partial ? 'warn' : '';
-    const stTxt = it.running ? '运行中' : it.installed ? '已安装' : it.partial ? '缺组件' : '未安装';
+    const stDot = it.running ? 'ok' : it.installed ? 'info' : (it.partial || it.hasSavedConfig) ? 'warn' : '';
+    const stTxt = it.running ? '运行中' : it.installed ? '已安装' : it.partial ? '缺组件' : it.hasSavedConfig ? '待恢复' : '未安装';
     const sum = it.installed && it.isLuciPkg
       ? 'FerroOS 无 LuCI 界面，请安装底层核心包'
       : it.installed && !it.hasModal && !it.hasGenericModal && !it.routeTarget && it.binPaths.length > 0
@@ -628,8 +646,12 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       fR = fb;
     } else if (!it.installed) {
       if (it.appId === 'mihomo') {
-        fL = btn('手动指引', 'btn-sm btn-ghost', () => openGuide(it));
-        const ib = dBtn('一键安装', 'btn-sm btn-primary', () => installMihomoApp(ib));
+        fL = it.hasSavedConfig ? btn('查看配置', 'btn-sm', () => openModal(it)) : btn('手动指引', 'btn-sm btn-ghost', () => openGuide(it));
+        const ib = dBtn(it.hasSavedConfig ? '一键恢复内核' : '一键安装', 'btn-sm btn-primary', () => installMihomoApp(ib));
+        fR = ib;
+      } else if (it.hasSavedConfig && PROXIES.has(it.appId)) {
+        fL = btn('查看配置', 'btn-sm', () => openModal(it));
+        const ib = dBtn('一键恢复', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已恢复 ${it.zh_name}`));
         fR = ib;
       } else {
         fL = bdg('muted', cLbl);

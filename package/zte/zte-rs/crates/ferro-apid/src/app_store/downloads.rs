@@ -4,12 +4,14 @@
 use std::fs;
 use std::path::Path;
 
+use zte_sys::json::JsonWriter;
+
 use crate::http::HttpResponse;
 
 use super::shared::{
     first_existing_path, has_control_chars, is_truthy, lock_store, resolve_path, run_clean_status,
-    spawn_detached_logged, stop_by_pidfile_or_proc, write_atomic_0600, AppDetailReply, JVal,
-    UciDoc,
+    run_clean_status_timeout, scan_proc_for_names, spawn_detached_logged, stop_by_pidfile_or_proc,
+    write_atomic_0600, AppDetailReply, JVal, JsonParser, UciDoc,
 };
 
 // ===========================================================================
@@ -271,6 +273,51 @@ pub(super) fn handle_aria2_post(
     })
 }
 
+pub(super) fn load_lucky_enabled(sysroot: Option<&Path>) -> bool {
+    let raw = fs::read_to_string(resolve_path(sysroot, "/etc/ferro/app-lucky.json")).unwrap_or_default();
+    JsonParser::parse(&raw)
+        .and_then(|r| r.get("enabled").and_then(|v| v.as_bool_flex()))
+        .unwrap_or(false)
+}
+
+fn save_lucky_meta(sysroot: Option<&Path>, enabled: bool) -> Result<(), String> {
+    let mut w = JsonWriter::with_capacity(64);
+    w.begin_obj();
+    w.kv_bool("enabled", enabled);
+    w.end_obj();
+    write_atomic_0600(
+        &resolve_path(sysroot, "/etc/ferro/app-lucky.json"),
+        &w.into_string(),
+    )
+}
+
+/// Restore user-enabled Lucky reverse-proxy daemon on boot or after package restore.
+pub(super) fn restore_lucky_on_boot(sysroot: Option<&Path>) {
+    if sysroot.is_some() || !load_lucky_enabled(None) {
+        return;
+    }
+    let Some(bin) = first_existing_path(None, &["/usr/bin/lucky", "/usr/sbin/lucky"]) else {
+        return;
+    };
+    if scan_proc_for_names(Path::new("/proc"), &["lucky"]).is_some() {
+        return;
+    }
+    if Path::new("/etc/init.d/lucky").exists() {
+        let _ = run_clean_status_timeout("/etc/init.d/lucky", &["enable"], 5_000);
+        let _ = run_clean_status_timeout("/etc/init.d/lucky", &["start"], 8_000);
+        if scan_proc_for_names(Path::new("/proc"), &["lucky"]).is_some() {
+            return;
+        }
+    }
+    let _ = fs::create_dir_all("/etc/lucky");
+    let _ = spawn_detached_logged(
+        &bin,
+        &["-cd", "/etc/lucky"],
+        "/tmp/ferro-proxy-lucky.log",
+        "/var/run/ferro-lucky.pid",
+    );
+}
+
 pub(super) fn handle_lucky_post(
     action: &str,
     sysroot: Option<&Path>,
@@ -284,10 +331,15 @@ pub(super) fn handle_lucky_post(
             req_id,
         ));
     }
+    let want_enabled = action != "stop";
     let applied_live = if sysroot.is_none() {
         let init_exists = Path::new("/etc/init.d/lucky").exists();
         let bin_opt = first_existing_path(None, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
         if action == "stop" {
+            {
+                let _guard = lock_store();
+                let _ = save_lucky_meta(None, false);
+            }
             if init_exists {
                 let _ = run_clean_status("/etc/init.d/lucky", &["stop"]);
                 let _ = run_clean_status("/etc/init.d/lucky", &["disable"]);
@@ -302,6 +354,10 @@ pub(super) fn handle_lucky_post(
                     req_id,
                 ));
             };
+            {
+                let _guard = lock_store();
+                let _ = save_lucky_meta(None, true);
+            }
             if init_exists {
                 let _ = run_clean_status("/etc/init.d/lucky", &["enable"]);
                 if let Err(e) = run_clean_status("/etc/init.d/lucky", &[action]) {
@@ -322,6 +378,8 @@ pub(super) fn handle_lucky_post(
         }
         true
     } else {
+        let _guard = lock_store();
+        let _ = save_lucky_meta(sysroot, want_enabled);
         false
     };
 

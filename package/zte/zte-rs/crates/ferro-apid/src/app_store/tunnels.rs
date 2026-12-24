@@ -26,6 +26,7 @@ const MAX_ZEROTIER_NETS: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct TailscalePref {
+    pub(super) enabled: Option<bool>,
     pub(super) hostname: String,
     pub(super) advertise_routes: String,
     pub(super) advertise_exit_node: bool,
@@ -174,6 +175,7 @@ pub(super) fn load_tailscale_pref(sysroot: Option<&Path>) -> TailscalePref {
         return TailscalePref::default();
     };
     TailscalePref {
+        enabled: root.get("enabled").and_then(|v| v.as_bool_flex()),
         hostname: root
             .get("hostname")
             .and_then(|v| v.as_str())
@@ -202,6 +204,9 @@ pub(super) fn load_tailscale_pref(sysroot: Option<&Path>) -> TailscalePref {
 fn save_tailscale_pref(sysroot: Option<&Path>, pref: &TailscalePref) -> Result<(), String> {
     let mut w = JsonWriter::with_capacity(256);
     w.begin_obj();
+    if let Some(en) = pref.enabled {
+        w.kv_bool("enabled", en);
+    }
     w.kv_str("hostname", &pref.hostname);
     w.kv_str("advertise_routes", &pref.advertise_routes);
     w.kv_bool("advertise_exit_node", pref.advertise_exit_node);
@@ -638,6 +643,38 @@ fn save_frpc_meta(sysroot: Option<&Path>, enabled: bool) -> Result<(), String> {
     )
 }
 
+/// Restore user-enabled FRPC client on boot or after `restore-user-packages` reinstalls `frpc`.
+pub(super) fn restore_frpc_on_boot(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    let cfg = load_frpc_config(None);
+    if !cfg.enabled || cfg.server_addr.is_empty() {
+        return;
+    }
+    let Some(bin) = first_existing_path(None, &["/usr/bin/frpc", "/usr/sbin/frpc"]) else {
+        return;
+    };
+    if super::shared::scan_proc_for_names(Path::new("/proc"), &["frpc"]).is_some() {
+        return;
+    }
+    if Path::new("/etc/init.d/frpc").exists() {
+        let _ = run_clean_status_timeout("/etc/init.d/frpc", &["enable"], 5_000);
+        let _ = run_clean_status_timeout("/etc/init.d/frpc", &["start"], 8_000);
+        if super::shared::scan_proc_for_names(Path::new("/proc"), &["frpc"]).is_some() {
+            return;
+        }
+    }
+    if Path::new("/etc/frp/frpc.toml").exists() {
+        let _ = spawn_detached_logged(
+            &bin,
+            &["-c", "/etc/frp/frpc.toml"],
+            "/tmp/ferro-proxy-frpc.log",
+            "/var/run/ferro-frpc.pid",
+        );
+    }
+}
+
 
 pub(super) fn handle_tailscale_post(
     root: &JVal,
@@ -653,6 +690,7 @@ pub(super) fn handle_tailscale_post(
         prev_has_auth_key = pref.has_auth_key;
 
         if matches!(action, "save" | "start" | "restart") {
+            pref.enabled = Some(true);
             if root.has_key("hostname") {
                 let h = root
                     .get("hostname")
@@ -727,7 +765,10 @@ pub(super) fn handle_tailscale_post(
                     auth_key_arg = Some(trimmed.to_string());
                 }
             }
+        } else if action == "stop" {
+            pref.enabled = Some(false);
         } else if action == "logout" {
+            pref.enabled = Some(false);
             pref.has_auth_key = false;
         }
 

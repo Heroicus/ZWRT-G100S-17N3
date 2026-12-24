@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +41,10 @@ const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/r
 const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
 const MIHOMO_INIT_SCRIPT: &str = "/etc/init.d/mihomo";
 const TPROXY_OWNER_FILE: &str = "/var/run/ferro-tproxy-owner";
+pub(super) const APP_RECONCILE_TRIGGER_PATH: &str = "/run/ferro/reconcile-apps.trigger";
+
+static MIHOMO_BOOT_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
+static RECONCILE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 // ===========================================================================
 // 5. Global Transparent Proxy Engines (`sing-box` / `xray-core` / `mihomo`)
@@ -952,7 +957,29 @@ fn fetch_checksum_text(direct_urls: &[String]) -> Option<String> {
 }
 
 fn install_mihomo_live(requested_tag: Option<&str>) -> Result<String, String> {
+    install_mihomo_live_inner(requested_tag, false)
+}
+
+fn install_mihomo_live_inner(
+    requested_tag: Option<&str>,
+    skip_if_present: bool,
+) -> Result<String, String> {
     let _ctl_guard = lock_proxy_ctl();
+    if skip_if_present {
+        let (_, bins, _, _, _) = proxy_engine_defaults("mihomo");
+        if let Some(bin) = first_existing_path(None, bins) {
+            ensure_mihomo_init_script();
+            let probed = run_capture_clean(&bin, &["-v"])
+                .and_then(|out| {
+                    out.lines()
+                        .next()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                })
+                .unwrap_or_else(|| "existing".to_string());
+            return Ok(probed);
+        }
+    }
     if let Some(avail) = crate::live_hw::fs_avail_bytes(Path::new("/tmp")) {
         if avail < MIN_TMP_FREE_BYTES_MIHOMO {
             return Err(format!(
@@ -1916,6 +1943,151 @@ fn collect_boot_restore_cores(sysroot: Option<&Path>) -> Vec<(&'static str, Prox
     out
 }
 
+/// Returns `true` when Mihomo's persisted metadata/config exists after an upgrade from an
+/// older release (e.g. v5.0.4) whose sysupgrade did not carry `/usr/bin/mihomo`, so a
+/// one-shot non-blocking boot recovery should pull the binary without touching saved configs.
+pub(super) fn needs_mihomo_boot_recovery(sysroot: Option<&Path>) -> bool {
+    let (cfg_path, bins, _, _, _) = proxy_engine_defaults("mihomo");
+    if first_existing_path(sysroot, bins).is_some() {
+        return false;
+    }
+    let meta_path = resolve_path(sysroot, "/etc/ferro/proxy-mihomo.json");
+    if !meta_path.exists() {
+        return false;
+    }
+    let meta = load_proxy_meta(sysroot, "mihomo");
+    let has_cfg = fs::read_to_string(resolve_path(sysroot, cfg_path))
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    meta.enabled || has_cfg
+}
+
+fn append_mihomo_recovery_log(line: &str) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/ferro-proxy-mihomo.log")
+    {
+        let _ = writeln!(f, "[ferro-boot-recover] {line}");
+    }
+}
+
+fn spawn_mihomo_boot_recovery() {
+    if MIHOMO_BOOT_RECOVERY_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("ferro-mihomo-recover".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let (_, bins, procs, _, _) = proxy_engine_defaults("mihomo");
+            append_mihomo_recovery_log(
+                "检测到已保留的 Mihomo 配置但缺少 /usr/bin/mihomo，正在等待网络就绪后自动拉回内核…",
+            );
+            for _ in 0..30 {
+                if first_existing_path(None, bins).is_some() {
+                    break;
+                }
+                if run_capture_clean("ip", &["route", "show", "default"])
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+
+            let mut installed_ok = first_existing_path(None, bins).is_some();
+            if !installed_ok {
+                for attempt in 1..=2 {
+                    if first_existing_path(None, bins).is_some() {
+                        installed_ok = true;
+                        break;
+                    }
+                    match install_mihomo_live_inner(None, true) {
+                        Ok(ver) => {
+                            append_mihomo_recovery_log(&format!(
+                                "Mihomo 内核已自动恢复至 /usr/bin/mihomo（{ver}），原有配置未覆盖"
+                            ));
+                            installed_ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            append_mihomo_recovery_log(&format!(
+                                "自动恢复 Mihomo 内核失败（第 {attempt}/2 次）：{e}"
+                            ));
+                            if attempt < 2 {
+                                thread::sleep(Duration::from_secs(20));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if installed_ok {
+                let meta = load_proxy_meta(None, "mihomo");
+                if meta.enabled
+                    && ensure_proxy_config_nonempty(None, "mihomo").is_ok()
+                    && scan_proc_for_names(Path::new("/proc"), procs).is_none()
+                {
+                    match control_proxy_engine_live("mihomo", "start", &meta) {
+                        Ok(_) => {
+                            append_mihomo_recovery_log("Mihomo 已按保留配置自动拉起运行");
+                        }
+                        Err(e) => {
+                            append_mihomo_recovery_log(&format!(
+                                "Mihomo 内核已恢复，但自动启动未完成（可在全局代理页面重试）：{e}"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                append_mihomo_recovery_log(
+                    "自动拉回未完成（已保留全部配置与订阅，请联网后在「安全与代理 → 全局代理」点击「一键恢复内核」）",
+                );
+            }
+        });
+}
+
+/// Signal `ferro-apid` to reconcile newly restored app packages (`sing-box`, `xray-core`,
+/// `mihomo`, `frpc`, `lucky`) once `restore-user-packages` or APK install finishes.
+pub(crate) fn write_reconcile_trigger(sysroot: Option<&Path>, reason: &str) {
+    let p = resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&p, format!("{reason}\n"));
+}
+
+/// Atomically consume `/run/ferro/reconcile-apps.trigger` (single `unlink`, O(1) on tmpfs).
+pub(super) fn take_reconcile_trigger(sysroot: Option<&Path>) -> bool {
+    let p = resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH);
+    fs::remove_file(&p).is_ok()
+}
+
+/// Consume the post-package-restore trigger if present and run `restore_on_boot` off-loop.
+pub(crate) fn spawn_reconcile_if_triggered(sysroot: Option<&Path>) -> bool {
+    if !take_reconcile_trigger(sysroot) {
+        return false;
+    }
+    if sysroot.is_some() {
+        return true;
+    }
+    if RECONCILE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let spawned = thread::Builder::new()
+        .name("ferro-app-reconcile".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            restore_on_boot(None);
+            RECONCILE_IN_FLIGHT.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RECONCILE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+    true
+}
+
 fn other_live_npu_owner(app: &str) -> Option<String> {
     let cur_owner = npu_tun::read_npu_tun_owner(None)?;
     if cur_owner != app
@@ -1997,6 +2169,11 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
             npu_tun::apply_proxy_sys_tuning(None);
             tproxy_restored = true;
         }
+    }
+    super::tunnels::restore_frpc_on_boot(None);
+    super::downloads::restore_lucky_on_boot(None);
+    if needs_mihomo_boot_recovery(None) {
+        spawn_mihomo_boot_recovery();
     }
 }
 
@@ -2267,7 +2444,29 @@ pub(super) fn handle_proxy_engine_post(
         }
         return match install_mihomo_live(requested_tag.as_deref()) {
             Ok(ver) => {
-                let msg = format!("Mihomo ({ver}) 已安装至 /usr/bin/mihomo");
+                let meta = load_proxy_meta(None, "mihomo");
+                let has_cfg = ensure_proxy_config_nonempty(None, "mihomo").is_ok();
+                let (_, _, procs, _, _) = proxy_engine_defaults("mihomo");
+                let msg = if meta.enabled
+                    && has_cfg
+                    && scan_proc_for_names(Path::new("/proc"), procs).is_none()
+                {
+                    match control_proxy_engine_live("mihomo", "start", &meta) {
+                        Ok(Some(note)) => format!(
+                            "Mihomo ({ver}) 已安装至 /usr/bin/mihomo，并已按保留配置自动启动（{note}）"
+                        ),
+                        Ok(None) => format!(
+                            "Mihomo ({ver}) 已安装至 /usr/bin/mihomo，并已按保留配置自动启动"
+                        ),
+                        Err(e) => format!(
+                            "Mihomo ({ver}) 已安装至 /usr/bin/mihomo（配置已保留，自动启动未完成：{e}）"
+                        ),
+                    }
+                } else if has_cfg || !meta.sub_url.is_empty() {
+                    format!("Mihomo ({ver}) 已安装至 /usr/bin/mihomo（已无损保留原有配置）")
+                } else {
+                    format!("Mihomo ({ver}) 已安装至 /usr/bin/mihomo")
+                };
                 Ok(AppDetailReply {
                     action: "install_mihomo".to_string(),
                     applied_live: true,
@@ -3018,6 +3217,51 @@ mod tests {
             "c3",
         );
         assert_eq!(save_tun.status, 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_boot_recovery_predicate_and_reconcile_trigger_consumption() {
+        let dir = super::super::shared::make_sysroot("mihomo_recover");
+
+        // Fresh router: no proxy-mihomo.json -> no boot recovery
+        assert!(!needs_mihomo_boot_recovery(Some(&dir)));
+
+        // Upgrade from v5.0.4: proxy-mihomo.json with enabled=true, binary missing -> needs recovery
+        let m_on = ProxyEngineMeta {
+            enabled: true,
+            mode: "tproxy".to_string(),
+            webui_port: 9090,
+            tproxy_port: 7893,
+            sub_url: "https://sub.example.com/clash?token=abc".to_string(),
+            sub_updated_at: 1770000000,
+            npu_offload: true,
+            fakeip4: None,
+            fakeip6: None,
+        };
+        save_proxy_meta(Some(&dir), "mihomo", &m_on).unwrap();
+        assert!(needs_mihomo_boot_recovery(Some(&dir)));
+
+        // Disabled meta without config.yaml -> no recovery
+        let m_off = ProxyEngineMeta { enabled: false, ..m_on.clone() };
+        save_proxy_meta(Some(&dir), "mihomo", &m_off).unwrap();
+        assert!(!needs_mihomo_boot_recovery(Some(&dir)));
+
+        // Disabled meta WITH non-empty config.yaml -> needs recovery (v5.0.4 upgrade with saved config)
+        fs::create_dir_all(dir.join("etc/mihomo")).unwrap();
+        fs::write(dir.join("etc/mihomo/config.yaml"), "mixed-port: 7890\n").unwrap();
+        assert!(needs_mihomo_boot_recovery(Some(&dir)));
+
+        // Binary preserved offline -> no network recovery needed!
+        fs::write(dir.join("usr/bin/mihomo"), b"elf").unwrap();
+        assert!(!needs_mihomo_boot_recovery(Some(&dir)));
+
+        // Reconcile trigger write + atomic single-shot consume
+        assert!(!take_reconcile_trigger(Some(&dir)));
+        write_reconcile_trigger(Some(&dir), "sing-box tailscale");
+        assert!(spawn_reconcile_if_triggered(Some(&dir)));
+        assert!(!take_reconcile_trigger(Some(&dir)));
 
         let _ = fs::remove_dir_all(&dir);
     }

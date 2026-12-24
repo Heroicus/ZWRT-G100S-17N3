@@ -266,8 +266,54 @@ fi
 
 include /lib/upgrade
 
+append_upgrade_preserved_binaries() {
+	local file="$1"
+	local p bin rc_link bin_kb tmp_free_kb
+
+	# Preserve generated/manual init scripts & enable links for bare-binary apps
+	# only during real firmware sysupgrade (never in `sysupgrade -b` Web backups).
+	for p in /etc/init.d/mihomo /etc/init.d/lucky; do
+		if [ -f "$p" ] || [ -L "$p" ]; then
+			if [ ! -e "/rom$p" ] || ! cmp -s "$p" "/rom$p" 2>/dev/null; then
+				echo "$p" >> "$file"
+			fi
+		fi
+	done
+	for rc_link in /etc/rc.d/S*mihomo /etc/rc.d/S*lucky; do
+		if [ -L "$rc_link" ] || [ -f "$rc_link" ]; then
+			[ -e "/rom$rc_link" ] || echo "$rc_link" >> "$file"
+		fi
+	done
+
+	# Preserve non-ROM bare binaries offline so post-upgrade boot works without
+	# external GitHub downloads (skipped in -b/-l so Web backup stays < 8 MiB).
+	for bin in /usr/bin/mihomo /usr/sbin/mihomo /usr/bin/lucky /usr/sbin/lucky; do
+		[ -f "$bin" ] && [ ! -L "$bin" ] || continue
+		if [ -f "/rom$bin" ] && cmp -s "$bin" "/rom$bin" 2>/dev/null; then
+			continue
+		fi
+		bin_kb="$(wc -c < "$bin" 2>/dev/null | awk '{print int(($1 + 1023) / 1024)}')"
+		case "$bin_kb" in ''|*[!0-9]*) continue ;; esac
+		[ "$bin_kb" -gt 0 ] && [ "$bin_kb" -le 65536 ] || continue
+		tmp_free_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+		case "$tmp_free_kb" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$tmp_free_kb" -lt $(( bin_kb / 2 + 16384 )) ]; then
+					v "Skipping offline binary preserve for $bin: low /tmp space (${tmp_free_kb} KiB)"
+					continue
+				fi
+				;;
+		esac
+		echo "$bin" >> "$file"
+	done
+
+	sort -u "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+}
+
 create_backup_archive() {
 	local conf_tar="$1"
+	local include_upgrade_bins="${2:-0}"
 	local disabled
 	local user_world_pkgs
 	local err
@@ -278,6 +324,7 @@ create_backup_archive() {
 		return 0
 	}
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
+	[ "$include_upgrade_bins" -eq 1 ] && append_upgrade_preserved_binaries "$CONFFILES"
 	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
 
 	[ "$conf_tar" != "-" ] || conf_tar=""
@@ -464,7 +511,7 @@ if [ -n "$CONF_IMAGE" ]; then
 	get_image "$CONF_IMAGE" "cat" > "$CONF_TAR"
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
-	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" || exit
+	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" 1 || exit
 	export SAVE_CONFIG=1
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"

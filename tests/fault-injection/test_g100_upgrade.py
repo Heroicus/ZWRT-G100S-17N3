@@ -283,12 +283,12 @@ class Upgrade(unittest.TestCase):
         self.pub.write_bytes(pub_bytes)
         raw_17n3 = self.d / "raw-17n3.bin"
         raw_17n3.write_bytes(fixtures["image"]("zte,g100s-17n3"))
-        unified = self.d / "FerroOS-G100-17N3-5.0.4.bin"
-        bridge = self.d / "FerroOS-G100-17N3-5.0.4-256M-ota-bridge.bin"
-        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.4", "a" * 40, 504)
+        unified = self.d / "FerroOS-G100-17N3-5.0.5.bin"
+        bridge = self.d / "FerroOS-G100-17N3-5.0.5-256M-ota-bridge.bin"
+        ota["sign_image"](raw_17n3, unified, pub_bytes, secret, "pynacl", "5.0.5", "a" * 40, 505)
         u_desc = ota["verify_image"](unified, pub_bytes)
         b_desc = ota["repack_256m_ota_bridge"](
-            unified, bridge, pub_bytes, secret, "pynacl", "5.0.4", "a" * 40, 504
+            unified, bridge, pub_bytes, secret, "pynacl", "5.0.5", "a" * 40, 505
         )
         self.assertEqual(b_desc["board"], "zte,g100p-17n3-256m")
         self.assertEqual(b_desc["compat_version"], "1.0")
@@ -533,6 +533,34 @@ g100_stage_auth
             '}; platform_do_upgrade "$IMG"'
         )
         self.assertEqual(self.invoke(shim, online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
+
+        # 4. Binary-only backup (e.g. usr/bin/mihomo + metadata, zero configs) must be rejected,
+        #    while binary + real config (etc/config/network) MUST pass preflight and flash cleanly.
+        with tarfile.open(self.d / "tmp/sysupgrade.tgz", "w:gz") as out:
+            for name, body in (
+                ("etc/backup/installed_packages.txt", b"base-files\trom\n"),
+                ("usr/bin/mihomo", b"\x7fELFmihomo"),
+            ):
+                ti = tarfile.TarInfo(name)
+                ti.size = len(body)
+                out.addfile(ti, io.BytesIO(body))
+        self.assertEqual(self.invoke('platform_do_upgrade "$IMG"', online=True, keep=True, expected=1), [])
+        self.assertFalse(self.marker.exists())
+
+        with tarfile.open(self.d / "tmp/sysupgrade.tgz", "w:gz") as out:
+            for name, body in (
+                ("etc/backup/installed_packages.txt", b"base-files\trom\n"),
+                ("etc/config/network", b"config interface 'lan'\n"),
+                ("etc/mihomo/config.yaml", b"mixed-port: 7890\n"),
+                ("etc/init.d/mihomo", b"#!/bin/sh /etc/rc.common\n"),
+                ("usr/bin/mihomo", b"\x7fELFmihomo"),
+            ):
+                ti = tarfile.TarInfo(name)
+                ti.size = len(body)
+                out.addfile(ti, io.BytesIO(body))
+        events = self.invoke('platform_do_upgrade "$IMG"', online=True, keep=True, expected=0)
+        self.assertEqual(events[-1], "dump")
         self.assertFalse(self.marker.exists())
 
 if __name__ == "__main__":

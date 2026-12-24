@@ -745,6 +745,9 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             cap_rev_u16 as u32,
         );
         if sysroot.is_none() {
+            // O(1) tmpfs unlink check to reconcile newly restored APK apps (e.g. sing-box/xray/frpc)
+            // immediately after `restore-user-packages` (START=99) completes.
+            let _ = crate::app_store::spawn_reconcile_if_triggered(None);
             // Strictly O(1), zero-fork, zero-SHM-viewer-touch live enrichment so the 17-min
             // unattended flight recorder captures real CPU/temp/mem/WAN/ZCAM fields.
             crate::live_hw::enrich_blackbox_raw_o1(&mut raw);

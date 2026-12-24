@@ -10,7 +10,9 @@ use zte_sys::json::JsonWriter;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::snapshot::BoardCapabilities;
 
-use super::downloads::{handle_aria2_post, handle_lucky_post, load_aria2_config};
+use super::downloads::{
+    handle_aria2_post, handle_lucky_post, load_aria2_config, load_lucky_enabled,
+};
 use super::generic;
 use super::npu_tun;
 use super::proxy::{
@@ -38,6 +40,7 @@ struct AppSummaryEntry {
     category: &'static str,
     installed: bool,
     running: bool,
+    enabled: bool,
     has_native_config: bool,
     webui_port: u16,
     webui_path: &'static str,
@@ -45,6 +48,8 @@ struct AppSummaryEntry {
     mode: String,
     summary: String,
     tproxy_port: u16,
+    has_saved_config: bool,
+    config_bytes: u64,
     has_sub_url: bool,
     sub_url_host: String,
     sub_url_preview: String,
@@ -63,6 +68,14 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         );
         let running = scan_proc_for_names(&proc_root, &["tailscaled"]).is_some();
         let live = probe_tailscale_live(sysroot, installed);
+        let ts_saved = any_path_exists(
+            sysroot,
+            &[
+                "/etc/tailscale/tailscaled.state",
+                "/var/lib/tailscale/tailscaled.state",
+                "/etc/ferro/app-tailscale.json",
+            ],
+        );
         list.push(AppSummaryEntry {
             id: "tailscale",
             zh_name: "Tailscale 异地组网",
@@ -74,7 +87,12 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             webui_path: "",
             route_hint: "",
             mode: String::new(),
-            summary: tailscale_summary(installed, running, &live),
+            summary: if !installed && ts_saved {
+                "未安装 · 已保留组网配置".to_string()
+            } else {
+                tailscale_summary(installed, running, &live)
+            },
+            has_saved_config: ts_saved,
             ..Default::default()
         });
     }
@@ -91,8 +109,22 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         );
         let running = scan_proc_for_names(&proc_root, &["zerotier-one"]).is_some();
         let cfg = load_zerotier_config(sysroot);
+        let zt_saved = !cfg.networks.is_empty()
+            || any_path_exists(
+                sysroot,
+                &[
+                    "/var/lib/zerotier-one/identity.secret",
+                    "/etc/zerotier/identity.secret",
+                ],
+            );
         let summary = if !installed {
-            "未安装".to_string()
+            if !cfg.networks.is_empty() {
+                format!("未安装 · 已保留 {} 个网络配置", cfg.networks.len())
+            } else if zt_saved {
+                "未安装 · 已保留节点身份".to_string()
+            } else {
+                "未安装".to_string()
+            }
         } else if running {
             format!("运行中 · 已配置 {} 个网络", cfg.networks.len())
         } else {
@@ -110,6 +142,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            has_saved_config: zt_saved,
             ..Default::default()
         });
     }
@@ -119,8 +152,13 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         let installed = any_path_exists(sysroot, &["/usr/bin/frpc", "/usr/sbin/frpc"]);
         let running = scan_proc_for_names(&proc_root, &["frpc"]).is_some();
         let cfg = load_frpc_config(sysroot);
+        let frp_saved = !cfg.server_addr.is_empty() || !cfg.proxies.is_empty();
         let summary = if !installed {
-            "未安装".to_string()
+            if !cfg.server_addr.is_empty() {
+                format!("未安装 · 已保留配置 ({}:{})", cfg.server_addr, cfg.server_port)
+            } else {
+                "未安装".to_string()
+            }
         } else if !cfg.server_addr.is_empty() {
             format!(
                 "{}:{} · {} 条映射",
@@ -145,6 +183,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             route_hint: "",
             mode: String::new(),
             summary,
+            has_saved_config: frp_saved,
             ..Default::default()
         });
     }
@@ -183,14 +222,27 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
         ("xray-core", "Xray-core 代理引擎"),
         ("mihomo", "Mihomo (Clash Meta) 代理核心"),
     ] {
-        let (_, bins, procs, _, _) = proxy_engine_defaults(id);
+        let (cfg_path, bins, procs, _, _) = proxy_engine_defaults(id);
         let installed = any_path_exists(sysroot, bins);
         let running = scan_proc_for_names(&proc_root, procs).is_some();
         let meta = load_proxy_meta(sysroot, id);
+        let cfg_raw = fs::read_to_string(resolve_path(sysroot, cfg_path)).unwrap_or_default();
+        let config_bytes = cfg_raw.len() as u64;
+        let has_config_file = !cfg_raw.trim().is_empty();
+        let has_sub_url = !meta.sub_url.is_empty();
+        let has_saved_config = has_config_file || has_sub_url;
         let webui_port = if installed { meta.webui_port } else { 0 };
         let webui_path = if webui_port > 0 { "/ui" } else { "" };
         let summary = if !installed {
-            "未安装".to_string()
+            if has_config_file && has_sub_url {
+                "内核未安装 · 已保留配置与订阅".to_string()
+            } else if has_sub_url {
+                "内核未安装 · 已保留订阅".to_string()
+            } else if has_config_file {
+                "内核未安装 · 已保留配置".to_string()
+            } else {
+                "未安装".to_string()
+            }
         } else if running {
             format!("运行中 · {} 模式", meta.mode.to_ascii_uppercase())
         } else {
@@ -202,6 +254,7 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             category: "proxy_sec",
             installed,
             running,
+            enabled: meta.enabled,
             has_native_config: true,
             webui_port,
             webui_path,
@@ -209,7 +262,9 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             mode: meta.mode,
             summary,
             tproxy_port: meta.tproxy_port,
-            has_sub_url: !meta.sub_url.is_empty(),
+            has_saved_config,
+            config_bytes,
+            has_sub_url,
             sub_url_host: extract_sub_url_host(&meta.sub_url),
             sub_url_preview: redact_sub_url(&meta.sub_url),
             sub_updated_at: meta.sub_updated_at,
@@ -220,8 +275,16 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
     {
         let installed = any_path_exists(sysroot, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
         let running = scan_proc_for_names(&proc_root, &["lucky"]).is_some();
+        let has_saved = any_path_exists(
+            sysroot,
+            &["/etc/lucky/lucky.conf", "/etc/ferro/app-lucky.json"],
+        );
         let summary = if !installed {
-            "未安装".to_string()
+            if has_saved {
+                "未安装 · 已保留配置".to_string()
+            } else {
+                "未安装".to_string()
+            }
         } else if running {
             format!("运行中 · WebUI :{DEFAULT_LUCKY_PORT}")
         } else {
@@ -233,12 +296,14 @@ fn collect_all_apps_summary(sysroot: Option<&Path>) -> Vec<AppSummaryEntry> {
             category: "mesh_remote",
             installed,
             running,
+            enabled: running || load_lucky_enabled(sysroot),
             has_native_config: true,
             webui_port: if installed { DEFAULT_LUCKY_PORT } else { 0 },
             webui_path: if installed { "/" } else { "" },
             route_hint: "",
             mode: String::new(),
             summary,
+            has_saved_config: has_saved,
             ..Default::default()
         });
     }
@@ -623,9 +688,20 @@ fn render_app_detail_json_ex(
                 "xray-core" => "Xray-core 代理引擎",
                 _ => "Mihomo (Clash Meta) 代理核心",
             };
+            let has_config_file = !cfg_content.trim().is_empty();
+            let has_sub_url = !meta.sub_url.is_empty();
+            let has_saved_config = has_config_file || has_sub_url;
             let webui_path = if meta.webui_port > 0 { "/ui" } else { "" };
             let summary = if !installed {
-                "未安装".to_string()
+                if has_config_file && has_sub_url {
+                    "内核未安装 · 已保留配置与订阅".to_string()
+                } else if has_sub_url {
+                    "内核未安装 · 已保留订阅".to_string()
+                } else if has_config_file {
+                    "内核未安装 · 已保留配置".to_string()
+                } else {
+                    "未安装".to_string()
+                }
             } else if pid.is_some() {
                 format!("运行中 · {} 模式", meta.mode.to_ascii_uppercase())
             } else {
@@ -643,7 +719,8 @@ fn render_app_detail_json_ex(
             w.kv_str("mode", &meta.mode);
             w.kv_u64("tproxy_port", meta.tproxy_port as u64);
             w.kv_str("self_mark", TPROXY_SELF_MARK);
-            w.kv_bool("has_sub_url", !meta.sub_url.is_empty());
+            w.kv_bool("has_saved_config", has_saved_config);
+            w.kv_bool("has_sub_url", has_sub_url);
             w.kv_str("sub_url_host", &extract_sub_url_host(&meta.sub_url));
             w.kv_str("sub_url_preview", &redact_sub_url(&meta.sub_url));
             w.kv_u64("sub_updated_at", meta.sub_updated_at);
@@ -670,9 +747,18 @@ fn render_app_detail_json_ex(
         "lucky" => {
             let installed = any_path_exists(sysroot, &["/usr/bin/lucky", "/usr/sbin/lucky"]);
             let pid = scan_proc_for_names(&proc_root, &["lucky"]);
+            let lucky_en = load_lucky_enabled(sysroot);
+            let has_saved = any_path_exists(
+                sysroot,
+                &["/etc/lucky/lucky.conf", "/etc/ferro/app-lucky.json"],
+            );
             let logs = collect_app_logs(sysroot, "lucky", &["lucky"], &[]);
             let summary = if !installed {
-                "未安装".to_string()
+                if has_saved {
+                    "未安装 · 已保留配置".to_string()
+                } else {
+                    "未安装".to_string()
+                }
             } else if pid.is_some() {
                 format!("运行中 · WebUI :{DEFAULT_LUCKY_PORT}")
             } else {
@@ -682,7 +768,8 @@ fn render_app_detail_json_ex(
             w.kv_bool("installed", installed);
             w.kv_bool("running", pid.is_some());
             w.kv_u64("pid", pid.unwrap_or(0) as u64);
-            w.kv_bool("enabled", pid.is_some());
+            w.kv_bool("enabled", pid.is_some() || lucky_en);
+            w.kv_bool("has_saved_config", has_saved);
             w.kv_u64("webui_port", DEFAULT_LUCKY_PORT as u64);
             w.kv_str("webui_path", "/");
             w.kv_str("route_hint", "");
@@ -824,12 +911,18 @@ pub fn handle_app_config_get(
             w.kv_str("mode", &a.mode);
             w.kv_str("summary", &a.summary);
             if PROXY_ENGINES.contains(&a.id) {
+                w.kv_bool("enabled", a.enabled);
+                w.kv_bool("has_saved_config", a.has_saved_config);
+                w.kv_u64("config_bytes", a.config_bytes);
                 w.kv_u64("tproxy_port", a.tproxy_port as u64);
                 w.kv_str("self_mark", TPROXY_SELF_MARK);
                 w.kv_bool("has_sub_url", a.has_sub_url);
                 w.kv_str("sub_url_host", &a.sub_url_host);
                 w.kv_str("sub_url_preview", &a.sub_url_preview);
                 w.kv_u64("sub_updated_at", a.sub_updated_at);
+            } else if a.id == "lucky" {
+                w.kv_bool("enabled", a.enabled);
+                w.kv_bool("has_saved_config", a.has_saved_config);
             }
             w.end_obj();
         }
@@ -1313,6 +1406,7 @@ mod tests {
 
         // 2. Tailscale: bounded --timeout<=8s args + AuthURL extraction + Relay parsing + clear_auth_key.
         let ts_pref = TailscalePref {
+            enabled: Some(true),
             hostname: "ferro-g100".to_string(),
             advertise_routes: "192.168.10.0/24".to_string(),
             advertise_exit_node: false,
@@ -1594,6 +1688,90 @@ mod tests {
         let clr_s = String::from_utf8_lossy(&clr.body);
         assert!(clr_s.contains("\"has_sub_url\":false"), "{clr_s}");
         assert!(clr_s.contains("\"sub_url_preview\":\"\""), "{clr_s}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstalled_proxy_and_apps_expose_preserved_config_and_sub_metadata() {
+        let dir = make_sysroot("uninst_saved");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // Mihomo binary intentionally ABSENT, but preserved config.yaml & proxy-mihomo.json exist!
+        fs::create_dir_all(dir.join("etc/mihomo")).unwrap();
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::write(
+            dir.join("etc/mihomo/config.yaml"),
+            "mixed-port: 7890\nmode: rule\nproxies: []\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/ferro/proxy-mihomo.json"),
+            r#"{"enabled":true,"mode":"tun","webui_port":9090,"tproxy_port":7893,"sub_url":"https://sub.keep.example/api?token=KeepSecret888","sub_updated_at":1770000123}"#,
+        )
+        .unwrap();
+
+        // Also simulate preserved Tailscale state, ZeroTier config, FRPC config, and Lucky enabled state while uninstalled.
+        fs::create_dir_all(dir.join("var/lib/tailscale")).unwrap();
+        fs::write(dir.join("var/lib/tailscale/tailscaled.state"), b"state").unwrap();
+        fs::create_dir_all(dir.join("etc/frp")).unwrap();
+        fs::write(dir.join("etc/frp/frpc.toml"), "serverAddr = \"frp.keep.example\"\nserverPort = 7000\n").unwrap();
+        fs::create_dir_all(dir.join("etc/lucky")).unwrap();
+        fs::write(dir.join("etc/lucky/lucky.conf"), "{}\n").unwrap();
+
+        let all_resp = handle_app_config_get(&make_get("app=all"), Some(&dir), &board);
+        assert_eq!(all_resp.status, 200);
+        let all_s = String::from_utf8_lossy(&all_resp.body);
+        assert!(all_s.contains("\"id\":\"mihomo\""), "{all_s}");
+        assert!(all_s.contains("\"installed\":false"), "{all_s}");
+        assert!(all_s.contains("\"has_saved_config\":true"), "{all_s}");
+        assert!(all_s.contains("\"has_sub_url\":true"), "{all_s}");
+        assert!(all_s.contains("\"sub_url_preview\":\"https://sub.keep.example/***\""), "{all_s}");
+        assert!(all_s.contains("\"sub_updated_at\":1770000123"), "{all_s}");
+        assert!(all_s.contains("内核未安装 · 已保留配置与订阅"), "{all_s}");
+        assert!(all_s.contains("未安装 · 已保留组网配置"), "{all_s}");
+        assert!(all_s.contains("frp.keep.example:7000"), "{all_s}");
+        assert!(!all_s.contains("KeepSecret888"), "secret leaked in app=all: {all_s}");
+
+        let det_resp = handle_app_config_get(&make_get("app=mihomo"), Some(&dir), &board);
+        assert_eq!(det_resp.status, 200);
+        let det_s = String::from_utf8_lossy(&det_resp.body);
+        assert!(det_s.contains("\"installed\":false"), "{det_s}");
+        assert!(det_s.contains("\"has_saved_config\":true"), "{det_s}");
+        assert!(det_s.contains("\"has_sub_url\":true"), "{det_s}");
+        assert!(det_s.contains("mixed-port: 7890"), "{det_s}");
+        assert!(det_s.contains("\"sub_url_preview\":\"https://sub.keep.example/***\""), "{det_s}");
+        assert!(!det_s.contains("KeepSecret888"), "secret leaked in detail: {det_s}");
+
+        // Lucky POST start/stop persists enabled flag in /etc/ferro/app-lucky.json.
+        let lk_start = handle_app_config_post(
+            &make_post(r#"{"app":"lucky","action":"start"}"#),
+            Some(&dir),
+            &board,
+            "lk1",
+        );
+        assert_eq!(lk_start.status, 200);
+        assert!(String::from_utf8_lossy(&lk_start.body).contains("\"enabled\":true"));
+        assert!(load_lucky_enabled(Some(&dir)));
+
+        let lk_stop = handle_app_config_post(
+            &make_post(r#"{"app":"lucky","action":"stop"}"#),
+            Some(&dir),
+            &board,
+            "lk2",
+        );
+        assert_eq!(lk_stop.status, 200);
+        assert!(!load_lucky_enabled(Some(&dir)));
+
+        // Tailscale POST stop persists enabled:false so restore-user-packages respects disabled state.
+        let ts_stop = handle_app_config_post(
+            &make_post(r#"{"app":"tailscale","action":"stop"}"#),
+            Some(&dir),
+            &board,
+            "ts_stop",
+        );
+        assert_eq!(ts_stop.status, 200);
+        assert_eq!(load_tailscale_pref(Some(&dir)).enabled, Some(false));
 
         let _ = fs::remove_dir_all(&dir);
     }

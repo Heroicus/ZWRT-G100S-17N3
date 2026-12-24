@@ -1259,6 +1259,18 @@ pub fn handle_system_packages_post(
                 (0, format!("OK: offline sysroot installed {pkg_joined}"), false)
             };
 
+            if exit_code == 0
+                && sysroot.is_none()
+                && pkg_list.iter().any(|p| {
+                    matches!(
+                        p.as_str(),
+                        "sing-box" | "xray-core" | "xray" | "mihomo" | "frpc" | "lucky"
+                    )
+                })
+            {
+                crate::app_store::write_reconcile_trigger(None, &pkg_joined);
+            }
+
             let mut w = JsonWriter::with_capacity(output.len() + 256);
             w.begin_obj();
             w.kv_bool("ok", exit_code == 0);

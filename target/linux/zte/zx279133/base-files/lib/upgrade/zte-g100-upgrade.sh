@@ -140,6 +140,7 @@ g100_preflight() {
 			$0 == "etc/uci-defaults/10_disable_services" { next }
 			$0 == "etc/backup/installed_packages.txt" { next }
 			$0 == "etc/backup/user_world_packages.txt" { next }
+			$0 ~ /^usr\/s?bin\// { next }
 			{ found = 1; exit 0 }
 			END { exit !found }
 		' "$work/backup.list"; then

@@ -360,7 +360,9 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
     try {
       const d = await ctx.api.get(`${APP_API}?app=${encodeURIComponent(c.id)}`);
       const cfg = d?.config && typeof d.config === 'object' ? d.config : d || {};
-      const run = Boolean(d?.running);
+      const inst = d?.installed !== false;
+      const run = inst && Boolean(d?.running);
+      const hasSaved = Boolean(d?.has_saved_config || d?.has_sub_url || Number(d?.config_bytes || 0) > 0);
       const mark = String(d?.self_mark || '0xff');
       const hasSub = Boolean(d?.has_sub_url);
       const subPrev = String(d?.sub_url_preview || d?.sub_url_host || '');
@@ -444,17 +446,29 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
 
       const cfgP = d?.config_path || c.cfg;
       const webH = run && c.wu && Number(d?.webui_port || 0) > 0 ? uiUrl(d.webui_port, d.webui_path || '/ui') : '';
-      const ctls = !run
-        ? [sBtn('启动核心', 'btn-sm btn-primary', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'start' }, '启动', true, b)); }, rp)]
-        : [sBtn('重启', 'btn-sm', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'restart' }, '重启', true, b)); }, rp), sBtn('停止', 'btn-sm btn-danger', (e) => applyCore({ action: 'stop' }, '停止', false, e?.currentTarget), rp)];
+      const recoverReload = async () => { await reload(); await paint(); };
+      const ctls = !inst
+        ? [(() => {
+          const b = sBtn('一键恢复内核', 'btn-sm btn-primary', () => {
+            const op = () => (c.off ? installPkg(ctx, c.id, b, c.t, recoverReload) : installMihomo(ctx, b, recoverReload));
+            return track ? track(op) : op();
+          }, rp);
+          return b;
+        })()]
+        : (!run
+          ? [sBtn('启动核心', 'btn-sm btn-primary', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'start' }, '启动', true, b)); }, rp)]
+          : [sBtn('重启', 'btn-sm', (e) => { const b = e?.currentTarget; guardIpsec(() => applyCore({ action: 'restart' }, '重启', true, b)); }, rp), sBtn('停止', 'btn-sm btn-danger', (e) => applyCore({ action: 'stop' }, '停止', false, e?.currentTarget), rp)]);
       if (webH) ctls.push(extA(webH, '打开面板'));
 
       const s1 = sBtn('保存配置', '', () => doSave(false, s1), rp);
-      const s2 = sBtn('保存并应用', 'btn-primary', () => doSave(true, s2), rp);
+      const s2 = inst ? sBtn('保存并应用', 'btn-primary', () => doSave(true, s2), rp) : null;
+      const stTone = !inst ? (hasSaved ? 'warn' : 'muted') : run ? 'ok' : 'muted';
+      const stLabel = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? (d?.pid ? `运行中 · PID ${d.pid}` : '运行中') : '已停止';
       clearEl(body);
       body.appendChild(stk(
         errHost,
-        h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, renderBadge(run ? 'ok' : 'muted', rowBox(5, statusDot(run ? 'ok' : 'muted'), run ? (d?.pid ? `运行中 · PID ${d.pid}` : '运行中') : '已停止')), muted(cfgP, true)), rowBox(6, ...ctls)),
+        !inst ? renderAlert('warn', '内核程序未安装，历史配置已安全保留', '您的配置文件与订阅链接均已完整保留，点击「一键恢复内核」即可安装核心并按原配置无损恢复。') : null,
+        h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, renderBadge(stTone, rowBox(5, statusDot(stTone), stLabel)), muted(cfgP, true)), rowBox(6, ...ctls)),
         subBox, enSw.row,
         fgrid(mkField('代理模式', modeS), c.wu ? mkField('WebUI 端口', wuIn, null, '0 关闭') : null),
         tpField, mkField(`配置 (${cfgP})`, area, szB),
@@ -471,6 +485,10 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
   const rp = isReplay(ctx);
   const map = new Map((apps || []).map((a) => [a.id, a]));
   const running = PROXY_CORES.find((c) => { const a = map.get(c.id); return a?.installed && a?.running; });
+  const savedUninst = PROXY_CORES.find((c) => {
+    const a = map.get(c.id);
+    return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
+  });
   const guide = h('div', { class: 'row', style: { ...SOFT_BOX, gap: '8px', flexWrap: 'wrap' } }, renderBadge('info', '① 一键安装内核'), muted('→'), renderBadge('info', '② 粘贴机场订阅链接 / 配置文件'), muted('→'), renderBadge('ok', '③ 选择模式并开启透明代理'));
   const wrap = (fn) => (track ? track(fn) : fn());
 
@@ -478,20 +496,31 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
     const a = map.get(c.id) || {};
     const inst = Boolean(a.installed);
     const run = inst && Boolean(a.running);
+    const hasSaved = Boolean(a.has_saved_config || a.has_sub_url || Number(a.config_bytes || 0) > 0);
+    const cfgBytes = Number(a.config_bytes || 0);
     const mode = String(a.mode || 'tproxy').toLowerCase();
     const wp = Number(a.webui_port || 0);
     const href = run && c.wu && wp > 0 ? uiUrl(wp, a.webui_path || '/ui') : '';
     const acts = !inst
-      ? (c.off ? [(() => { const b = sBtn('一键安装', 'btn-sm btn-primary', () => wrap(() => installPkg(ctx, c.id, b, c.t, reload)), rp); return b; })()]
-        : [(() => { const b = sBtn('一键安装 Mihomo', 'btn-sm btn-primary', () => wrap(() => installMihomo(ctx, b, reload)), rp); return b; })(), mkBtn('手动上传', 'btn-sm btn-ghost', () => openMihomoModal(ctx))])
+      ? (c.off
+        ? [(() => { const b = sBtn(hasSaved ? '一键恢复内核' : '一键安装', 'btn-sm btn-primary', () => wrap(() => installPkg(ctx, c.id, b, c.t, reload)), rp); return b; })(),
+          hasSaved ? mkBtn('查看配置', 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)) : null].filter(Boolean)
+        : [(() => { const b = sBtn(hasSaved ? '一键恢复内核' : '一键安装 Mihomo', 'btn-sm btn-primary', () => wrap(() => installMihomo(ctx, b, reload)), rp); return b; })(),
+          hasSaved ? mkBtn('查看配置', 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)) : null,
+          mkBtn('手动上传', 'btn-sm btn-ghost', () => openMihomoModal(ctx))].filter(Boolean))
       : [c.rec ? mkBtn('导入订阅', 'btn-sm btn-primary', () => openProxyDrawer(ctx, c, reload, ipsecOn, true, track)) : null, mkBtn('配置与启停', run && !c.rec ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)), href ? extA(href, '打开面板', 'btn btn-sm btn-ghost') : null].filter(Boolean);
     const meta = [mode.toUpperCase(), mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : '', mode === 'tproxy' ? `self_mark ${a.self_mark || '0xff'}` : '', c.wu && wp > 0 ? `UI :${wp}` : ''].filter(Boolean).join(' · ');
-    const subInfo = inst && a.has_sub_url ? `订阅：${a.sub_url_preview || a.sub_url_host}${a.sub_updated_at ? ` · ${fmtTs(a.sub_updated_at)}` : ''}` : '';
-    return h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '10px', justifyContent: 'space-between', borderColor: run ? 'var(--mint-border)' : c.rec ? 'var(--blue-line)' : 'var(--line)' } },
+    const savedInfo = !inst && hasSaved
+      ? `已保留${cfgBytes > 0 ? `配置 (${fmtBytes(cfgBytes)})` : ''}${cfgBytes > 0 && a.has_sub_url ? '与' : ''}${a.has_sub_url ? '订阅' : ''} · ${meta}`
+      : '';
+    const subInfo = a.has_sub_url ? `订阅：${a.sub_url_preview || a.sub_url_host}${a.sub_updated_at ? ` · ${fmtTs(a.sub_updated_at)}` : ''}` : '';
+    const bTone = !inst ? (hasSaved ? 'warn' : 'muted') : run ? 'ok' : 'info';
+    const bText = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? '运行中' : '已安装';
+    return h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '10px', justifyContent: 'space-between', borderColor: run ? 'var(--mint-border)' : (!inst && hasSaved) ? 'var(--amber-border, var(--blue-line))' : c.rec ? 'var(--blue-line)' : 'var(--line)' } },
       h('div', { class: 'stack', style: { gap: '6px' } },
-        spread(rowBox(6, h('strong', { style: { fontSize: '15px' } }, c.t), c.rec ? renderBadge('info', '推荐') : null), renderBadge(!inst ? 'muted' : run ? 'ok' : 'info', !inst ? '未安装' : run ? '运行中' : '已安装')),
+        spread(rowBox(6, h('strong', { style: { fontSize: '15px' } }, c.t), c.rec ? renderBadge('info', '推荐') : null, !inst && hasSaved ? renderBadge('ok', '已保留配置') : null), renderBadge(bTone, bText)),
         muted(c.sub),
-        h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--sub)' } }, inst ? meta : c.cfg),
+        h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--sub)' } }, inst ? meta : (savedInfo || c.cfg)),
         subInfo ? h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--green)' } }, subInfo) : null
       ),
       rowBox(8, ...acts)
@@ -499,8 +528,13 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
   });
 
   return renderCard(
-    mkHead(headB('机场订阅代理内核', running ? 'ok' : 'muted', running ? `${running.t} 运行中` : '未启用')),
-    stk(guide, ipsecOn ? renderAlert('warn', '硬件 IPsec 运行中', '与透明代理互斥，建议先切回方案一关闭 IPsec。') : null, h('div', { style: ENGINE_GRID }, ...cards))
+    mkHead(headB('机场订阅代理内核', running ? 'ok' : savedUninst ? 'warn' : 'muted', running ? `${running.t} 运行中` : savedUninst ? `${savedUninst.t} 已保留配置 · 待恢复` : '未启用')),
+    stk(
+      guide,
+      savedUninst ? renderAlert('warn', `已保留 ${savedUninst.t} 配置与订阅`, '系统升级后已完整保留原有配置文件与订阅信息，点击「一键恢复内核」即可无损恢复运行，也可先点击「查看配置」核对。') : null,
+      ipsecOn ? renderAlert('warn', '硬件 IPsec 运行中', '与透明代理互斥，建议先切回方案一关闭 IPsec。') : null,
+      h('div', { style: ENGINE_GRID }, ...cards)
+    )
   );
 }
 
@@ -517,13 +551,17 @@ export async function renderGlobalProxyView(ctx) {
     const ipsecUp = Boolean(gw.installed) && ipsecEn && Boolean(gw.tunnel_up);
     const hwOn = ipsecUp && Boolean(gw.hw_enabled) && Number(gw.hw_packets || 0) > 0;
     const anyRun = PROXY_CORES.find((c) => { const a = apps.find((x) => x.id === c.id); return a?.installed && a?.running; });
+    const anySavedProxy = PROXY_CORES.find((c) => {
+      const a = apps.find((x) => x.id === c.id);
+      return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
+    });
     const activeProxy = apps.find((a) => PROXY_CORES.some((c) => c.id === a.id) && a.installed && a.running && ['tproxy', 'tun', 'mixed'].includes(String(a.mode || 'tproxy').toLowerCase()));
-    if (tab === null) tab = vs.proxyTab = ipsecEn ? 'ipsec' : anyRun ? 'proxy' : 'ipsec';
+    if (tab === null) tab = vs.proxyTab = ipsecEn ? 'ipsec' : (anyRun || anySavedProxy) ? 'proxy' : 'ipsec';
 
     const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('机场订阅代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
     const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬解'] : ipsecUp ? ['ok', '运行中'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
-    const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : ['muted', '未启用'];
+    const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `已保留配置 · ${anySavedProxy.t}`] : ['muted', '未启用'];
 
     const panel = h('div');
     const btns = [];

@@ -43,6 +43,8 @@ import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/mul
 import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
 import { renderMeshTab } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
 import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
+import { renderGlobalProxyView } from '../../package/zte/ferro-web/src/views/security/gateway.js';
+import { renderAppStoreTab } from '../../package/zte/ferro-web/src/views/system/app-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -1728,7 +1730,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.4',
+            current_version: '5.0.5',
             boot_confirmed: true,
             phase: 'idle',
             update_available: false,
@@ -1739,7 +1741,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
         if (url === '/api/system/ota?check=1') {
           return {
             board_id: 'g100s-17n3',
-            current_version: '5.0.4',
+            current_version: '5.0.5',
             boot_confirmed: true,
             phase: 'idle',
             checked_at: 1700000100,
@@ -1779,7 +1781,7 @@ test('system/ota patches sys_general.delta in-place preserving update banner and
 
     const bannerBefore = dom.findAll(host, (n) => String(n.className).includes('alert-ok'))[0];
     assert.ok(bannerBefore, 'check-update result banner must render');
-    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.4'));
+    assert.ok(dom.collectText(bannerBefore).includes('已是最新版本 5.0.5'));
 
     // Fire sys_general.delta and verify surgical in-place update without DOM rebuild
     listeners.get('sys_general.delta')({
@@ -1852,7 +1854,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              latest_version: '5.0.4',
+              latest_version: '5.0.5',
               boot_confirmed: true,
               phase: 'error',
               state_error: '上次下载超时',
@@ -1885,7 +1887,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              latest_version: '5.0.4',
+              latest_version: '5.0.5',
               boot_confirmed: true,
               phase: 'idle',
               update_available: true,
@@ -1911,7 +1913,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              state_version: '5.0.4',
+              state_version: '5.0.5',
               boot_confirmed: true,
               phase: 'ready',
               ready_to_flash: true,
@@ -1942,7 +1944,7 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
           ? {
               board_id: 'g100s-17n3',
               current_version: '5.0.3',
-              state_version: '5.0.4',
+              state_version: '5.0.5',
               boot_confirmed: true,
               phase: 'ready',
               ready_to_flash: true,
@@ -1958,6 +1960,140 @@ test('system/ota defaults keep_config=true in error/idle states even when stale 
   } finally {
     globalThis.fetch = prevFetch;
     ft.restore();
+    dom.restore();
+  }
+});
+
+test('global proxy and app-store preserve & expose saved Mihomo config/subscription when binary is missing', async () => {
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const posts = [];
+    const savedApps = [
+      {
+        id: 'mihomo',
+        zh_name: 'Mihomo (Clash Meta) 代理核心',
+        category: 'proxy_sec',
+        installed: false,
+        running: false,
+        enabled: true,
+        has_native_config: true,
+        webui_port: 0,
+        webui_path: '',
+        route_hint: '#security/proxy',
+        mode: 'tun',
+        summary: '内核未安装 · 已保留配置与订阅',
+        tproxy_port: 7893,
+        self_mark: '0xff',
+        has_saved_config: true,
+        config_bytes: 2048,
+        has_sub_url: true,
+        sub_url_host: 'sub.airport.example',
+        sub_url_preview: 'https://sub.airport.example/***',
+        sub_updated_at: 1770000123,
+      },
+      {
+        id: 'sing-box',
+        zh_name: 'Sing-box 透明代理核心',
+        category: 'proxy_sec',
+        installed: false,
+        running: false,
+        enabled: false,
+        has_native_config: true,
+        webui_port: 0,
+        webui_path: '',
+        route_hint: '#security/proxy',
+        mode: 'tproxy',
+        summary: '未安装',
+        tproxy_port: 7895,
+        self_mark: '0xff',
+        has_saved_config: false,
+        config_bytes: 0,
+        has_sub_url: false,
+        sub_url_host: '',
+        sub_url_preview: '',
+        sub_updated_at: 0,
+      },
+    ];
+    const api = {
+      isReplayMode: () => false,
+      get: async (url) => {
+        if (url === '/api/security/ipsec-gw') {
+          return { installed: true, enabled: false, tunnel_up: false, route_mode: 'split' };
+        }
+        if (url === '/api/system/app-config?app=all') {
+          return { ok: true, apps: savedApps };
+        }
+        if (url === '/api/system/app-config?app=mihomo') {
+          return {
+            ok: true,
+            app: 'mihomo',
+            installed: false,
+            running: false,
+            enabled: true,
+            mode: 'tun',
+            webui_port: 9090,
+            tproxy_port: 7893,
+            self_mark: '0xff',
+            has_saved_config: true,
+            has_sub_url: true,
+            sub_url_host: 'sub.airport.example',
+            sub_url_preview: 'https://sub.airport.example/***',
+            sub_updated_at: 1770000123,
+            config_path: '/etc/mihomo/config.yaml',
+            config_content: 'mixed-port: 7890\nmode: rule\n',
+            config_bytes: 28,
+            logs: [],
+          };
+        }
+        if (url === '/api/system/packages') {
+          return { ok: true, packages: [], catalog: [] };
+        }
+        return {};
+      },
+      post: async (url, body) => {
+        posts.push({ url, body });
+        return { ok: true, version: 'v1.19.15', message: 'Mihomo 已安装' };
+      },
+    };
+    const ctx = { api, store, viewState: {}, board: { board_id: 'g100s-17n3' } };
+
+    // 1. Global Proxy view auto-selects proxy tab, displays preserved config & subscription preview,
+    //    offers 查看配置 + 一键恢复内核 (never hides subscription when !installed).
+    const host = await renderGlobalProxyView(ctx);
+    const txt = dom.collectText(host);
+    assert.equal(ctx.viewState.proxyTab, 'proxy', 'must auto-focus proxy tab when preserved config exists');
+    assert.ok(txt.includes('已保留配置'), `must show preserved config indicator: ${txt}`);
+    assert.ok(txt.includes('https://sub.airport.example/***'), `must show subscription preview even when !installed: ${txt}`);
+    assert.ok(txt.includes('一键恢复内核'), `must show prominent kernel recovery CTA: ${txt}`);
+    assert.ok(txt.includes('查看配置'), `must keep view-config entrypoint when !installed: ${txt}`);
+
+    // Clicking 查看配置 opens drawer showing saved YAML content + 一键恢复内核 button
+    const viewBtn = dom.findAll(host, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '查看配置')[0];
+    assert.ok(viewBtn, '查看配置 button must exist');
+    await viewBtn.click();
+    const drawer = store.getState().drawer;
+    assert.ok(drawer && drawer.open && drawer.content, 'drawer must open for preserved uninstalled Mihomo');
+    const dText = dom.collectText(drawer.content);
+    assert.ok(dText.includes('历史配置已安全保留'), `drawer must explain preserved config: ${dText}`);
+    assert.ok(dText.includes('一键恢复内核'), `drawer must offer recovery button: ${dText}`);
+    const textarea = dom.findAll(drawer.content, (n) => n.tagName === 'TEXTAREA')[0];
+    assert.ok(textarea && textarea.value.includes('mixed-port: 7890'), 'drawer textarea must contain preserved YAML');
+    store.closeDrawer();
+
+    // 2. App Store tab also surfaces 待恢复, 查看配置, and 一键恢复内核 for uninstalled Mihomo with saved config
+    const storeNode = await renderAppStoreTab(
+      ctx,
+      async () => {},
+      {},
+      { mkPills: (opts) => document.createElement('div') },
+    );
+    const sTxt = dom.collectText(storeNode);
+    assert.ok(sTxt.includes('待恢复'), `app-store must show 待恢复 status: ${sTxt}`);
+    assert.ok(sTxt.includes('内核未安装 · 已保留配置与订阅'), `app-store must show preserved summary: ${sTxt}`);
+    assert.ok(sTxt.includes('查看配置'), `app-store must provide 查看配置: ${sTxt}`);
+    assert.ok(sTxt.includes('一键恢复内核'), `app-store must provide 一键恢复内核: ${sTxt}`);
+  } finally {
     dom.restore();
   }
 });

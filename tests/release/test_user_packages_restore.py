@@ -256,19 +256,221 @@ class UserPackageRestoreContract(unittest.TestCase):
             "/etc/ferro-setup.done",
             "/etc/apk/repositories.d/customfeeds.list",
             "/etc/zte/UX3326.ini",
-            "/etc/frp/",
+            "/etc/config/mihomo",
             "/etc/mihomo/config.yaml",
+            "/etc/mihomo/config.yml",
+            "/etc/mihomo/mixin.yaml",
+            "/etc/mihomo/profiles/",
+            "/etc/mihomo/providers/",
+            "/etc/mihomo/proxy-providers/",
+            "/etc/mihomo/rule-providers/",
+            "/etc/mihomo/ruleset/",
             "/etc/mihomo/rules/",
             "/etc/mihomo/certs/",
+            "/etc/mihomo/ui/",
+            "/etc/config/sing-box",
             "/etc/sing-box/config.json",
+            "/etc/sing-box/conf.d/",
+            "/etc/sing-box/providers/",
+            "/etc/sing-box/ruleset/",
+            "/etc/sing-box/rules/",
+            "/etc/sing-box/certs/",
+            "/etc/config/xray",
+            "/etc/config/xray-core",
             "/etc/xray/config.json",
+            "/etc/xray/conf.d/",
+            "/etc/xray/rules/",
+            "/etc/xray/certs/",
+            "/etc/config/frpc",
+            "/etc/frp/",
+            "/etc/config/tailscale",
+            "/etc/tailscale/",
+            "/var/lib/tailscale/",
+            "/etc/config/zerotier",
+            "/etc/zerotier/",
+            "/var/lib/zerotier-one/",
+            "/etc/config/aria2",
+            "/etc/aria2/",
+            "/etc/config/lucky",
+            "/etc/lucky/",
+            "/etc/config/ddnsto",
+            "/etc/smartdns/",
+            "/etc/adguardhome.yaml",
+            "/etc/adguardhome/AdGuardHome.yaml",
         ):
             self.assertIn(required, lines)
-        # Never keep whole proxy data dirs (avoid cache.db / *.mmdb / *.dat bloat) or globs
-        for forbidden in ("/etc/mihomo/", "/etc/sing-box/", "/etc/xray/"):
+        # Never keep whole proxy data dirs (avoid cache.db / *.mmdb / *.dat bloat),
+        # bare binaries (would blow up Web backup 8 MiB cap), or globs.
+        for forbidden in (
+            "/etc/mihomo/",
+            "/etc/sing-box/",
+            "/etc/xray/",
+            "/usr/bin/mihomo",
+            "/usr/sbin/mihomo",
+            "/usr/bin/lucky",
+        ):
             self.assertNotIn(forbidden, lines)
         for ln in lines:
             self.assertNotIn("*", ln, f"keep.d/ferroos must not use globs (breaks zte-overlay-rescue): {ln}")
+
+    def test_sysupgrade_preserves_bare_binaries_only_in_flash_mode_not_web_backup(self):
+        # Contract: real flash calls create_backup_archive "$CONF_TAR" 1;
+        # Web backup (-b) calls create_backup_archive "$CONF_BACKUP" (default 0).
+        self.assertIn('create_backup_archive "$CONF_TAR" 1', SYSUPGRADE)
+        self.assertIn('create_backup_archive "$CONF_BACKUP"\n', SYSUPGRADE)
+        fn_start = SYSUPGRADE.index("append_upgrade_preserved_binaries()")
+        fn_end = SYSUPGRADE.index("create_backup_archive()")
+        fn_src = SYSUPGRADE[fn_start:fn_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("usr/bin", "etc/init.d", "etc/rc.d", "rom/usr/bin", "tmp"):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            (root / "usr/bin/mihomo").write_bytes(b"\x7fELF" + b"M" * 4096)
+            (root / "etc/init.d/mihomo").write_text("#!/bin/sh\n")
+            os.symlink("../init.d/mihomo", root / "etc/rc.d/S99mihomo")
+            (root / "usr/bin/lucky").write_bytes(b"\x7fELF" + b"L" * 2048)
+            (root / "etc/init.d/lucky").write_text("#!/bin/sh\n")
+
+            conffiles = root / "conffiles"
+            conffiles.write_text("/etc/config/network\n")
+            # Redirect root paths to our temp root while keeping df -Pk /tmp functional
+            patched = fn_src
+            for prefix in ("/etc/init.d/", "/etc/rc.d/", "/usr/bin/", "/usr/sbin/", "/rom"):
+                patched = patched.replace(prefix, f"{root}{prefix}")
+            # 1. Normal headroom: mihomo, init.d/mihomo, S99mihomo, lucky, init.d/lucky all appended
+            subprocess.run(
+                ["sh", "-c", f'v() {{ :; }}\n{patched}\nappend_upgrade_preserved_binaries "{conffiles}"'],
+                check=True,
+            )
+            entries = conffiles.read_text().splitlines()
+            self.assertIn(f"{root}/usr/bin/mihomo", entries)
+            self.assertIn(f"{root}/etc/init.d/mihomo", entries)
+            self.assertIn(f"{root}/etc/rc.d/S99mihomo", entries)
+            self.assertIn(f"{root}/usr/bin/lucky", entries)
+            self.assertIn(f"{root}/etc/init.d/lucky", entries)
+
+            # 2. Low /tmp headroom: huge binaries skipped safely while init scripts & configs remain!
+            conffiles.write_text("/etc/config/network\n")
+            low_df = 'df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted\\ntmpfs 10000 9000 1024 90%% /tmp\\n"; }\n'
+            subprocess.run(
+                ["sh", "-c", f'v() {{ :; }}\n{low_df}{patched}\nappend_upgrade_preserved_binaries "{conffiles}"'],
+                check=True,
+            )
+            entries_low = conffiles.read_text().splitlines()
+            self.assertIn("/etc/config/network", entries_low)
+            self.assertIn(f"{root}/etc/init.d/mihomo", entries_low)
+            self.assertNotIn(f"{root}/usr/bin/mihomo", entries_low)
+            self.assertNotIn(f"{root}/usr/bin/lucky", entries_low)
+
+    def test_restore_user_packages_starts_enabled_services_and_signals_ferro_apid(self):
+        restore_script = BASE / "usr/sbin/restore-user-packages"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            etc_cfg = root / "etc/config"
+            init_d = root / "etc/init.d"
+            ferro_d = root / "etc/ferro"
+            ts_dir = root / "var/lib/tailscale"
+            flags_d = root / "flags"
+            for d in (bin_dir, etc_cfg, init_d, ferro_d, ts_dir, flags_d):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Stubs: ip, nslookup, apk, uci, logger
+            (bin_dir / "ip").write_text("#!/bin/sh\necho 'default via 192.168.1.1 dev wan'\n")
+            (bin_dir / "nslookup").write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / "logger").write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / "uci").write_text(UCI_SHIM, encoding="utf-8")
+            apk_log = root / "apk.log"
+            apk_db = root / "installed"
+            apk_db.write_text("P:base-files\n")
+            (bin_dir / "apk").write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{apk_log}"\n'
+                'if [ "$1" = "add" ]; then\n'
+                '  if [ "$2" = "broken-pkg" ]; then exit 1; fi\n'
+                f'  printf "P:%s\\n" "$2" >> "{apk_db}"\n'
+                'fi\nexit 0\n'
+            )
+            for tool in ("ip", "nslookup", "logger", "uci", "apk"):
+                (bin_dir / tool).chmod(0o755)
+
+            state = root / "uci.state"
+            _write_uci(state, {
+                "zerotier.@zerotier[0]": "zerotier",
+                "zerotier.@zerotier[0].enabled": "1",
+                "aria2.@aria2[0]": "aria2",
+                "aria2.@aria2[0].enabled": "0",
+                "ddnsto.@ddnsto[0]": "ddnsto",
+                "ddnsto.@ddnsto[0].enabled": "1",
+                "ddnsto.@ddnsto[0].token": "valid-token",
+            })
+            (etc_cfg / "zerotier").write_text("config zerotier 'sample_config'\n\toption enabled '1'\n")
+            (etc_cfg / "aria2").write_text("config aria2 'main'\n\toption enabled '0'\n")
+            (etc_cfg / "ddnsto").write_text("config ddnsto\n\toption enabled '1'\n\toption token 'valid-token'\n")
+            (ferro_d / "proxy-sing-box.json").write_text('{"enabled":true,"mode":"tproxy"}\n')
+            (ferro_d / "app-frpc.json").write_text('{"enabled":true}\n')
+            (ts_dir / "tailscaled.state").write_text("saved-tailscale-node-key\n")
+
+            init_log = root / "init.log"
+            init_log.write_text("")
+            for svc in ("zerotier", "aria2", "ddnsto", "tailscale", "sing-box", "frpc"):
+                _make_init_stub(init_d / svc, flags_d / svc, init_log, svc)
+
+            world = root / "user_world_packages.txt"
+            world.write_text("sing-box\nfrpc\nzerotier\naria2\nddnsto\ntailscale\n")
+            trigger = root / "run/ferro/reconcile-apps.trigger"
+            done = root / "done"
+            failed = root / "failed"
+            log_file = root / "restore.log"
+
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "UCI_STATE": str(state),
+                "UCI_BIN": str(bin_dir / "uci"),
+                "LIST": str(root / "no-list"),
+                "WORLD_LIST": str(world),
+                "DONE": str(done),
+                "FAILED": str(failed),
+                "LOG": str(log_file),
+                "APK_INSTALLED": str(apk_db),
+                "INIT_D": str(init_d),
+                "ETC_CONFIG": str(etc_cfg),
+                "FERRO_DIR": str(ferro_d),
+                "RECONCILE_TRIGGER": str(trigger),
+                "TAILSCALE_STATE_DIRS": str(ts_dir),
+                "UPDATE_RETRY_SLEEP": "0",
+                "ADD_RETRY_SLEEP": "0",
+                "RETRY_SLEEP": "0",
+            }
+            subprocess.run(["sh", str(restore_script)], env=env, check=True)
+            self.assertTrue(done.exists())
+            self.assertFalse(failed.exists())
+            actions = init_log.read_text().splitlines()
+            # Enabled services started; disabled aria2 stays stopped; ferro-managed sing-box & frpc deferred to trigger!
+            self.assertIn("zerotier:start", actions)
+            self.assertIn("ddnsto:start", actions)
+            self.assertIn("tailscale:start", actions)
+            self.assertNotIn("aria2:start", actions)
+            self.assertNotIn("sing-box:start", actions)
+            self.assertNotIn("frpc:start", actions)
+            self.assertTrue(trigger.exists())
+            self.assertIn("sing-box", trigger.read_text())
+            self.assertIn("frpc", trigger.read_text())
+
+            # Partial failure: succeeded packages still start & trigger ferro-apid, while .done is NOT written!
+            done.unlink()
+            trigger.unlink()
+            init_log.write_text("")
+            apk_db.write_text("P:base-files\n")
+            world.write_text("zerotier\nbroken-pkg\n")
+            proc = subprocess.run(["sh", str(restore_script)], env=env)
+            self.assertEqual(proc.returncode, 2)
+            self.assertFalse(done.exists())
+            self.assertTrue(failed.exists())
+            self.assertIn("broken-pkg", failed.read_text())
+            self.assertIn("zerotier:start", init_log.read_text().splitlines())
+            self.assertTrue(trigger.exists())
 
 
 class UciDefaultsPreservationTests(unittest.TestCase):
