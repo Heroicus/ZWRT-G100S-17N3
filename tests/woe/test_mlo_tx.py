@@ -28,19 +28,27 @@ def replay(tree, woe):
         'static void\nmt7996_mac_write_txwi_80211(',
         'void mt7996_mac_write_txwi(', 'static bool\nmt7996_tx_use_mgmt(',
         'static bool\nmt7996_mlo_link_usable(', 'static u8\nmt7996_mlo_tx_link_id(',
-        'static bool\nmt7996_mlo_pin_setup(', 'int mt7996_tx_prepare_skb(',
+        'static bool\nmt7996_mlo_pin_link(', 'static void\nmt7996_mlo_probe_rate(',
+        'static void\nmt7996_mlo_count_txs(', 'int mt7996_tx_prepare_skb(',
         'static void\nmt7996_txwi_free(', 'static void\nmt7996_count_tx_free(',
         'static void\nmt7996_v7_drop_pair(', 'static void\nmt7996_mac_tx_free('))
+    twt = body(mac, 'void mt7996_mac_add_twt_setup(')
+    assert twt.index('if (sta->mlo)') < twt.index('mt7996_mac_check_twt_req(')
+    txs = body(mac, 'static bool\nmt7996_mac_add_txs_skb(')
+    assert 'if (skb && !(txs & MT_TXS0_ACK_ERROR_MASK))' in txs
+    assert 'mt7996_mlo_count_txs(wcid, skb, &rate);' in txs
     functions += body(main, 'static void mt7996_tx(')
     functions += body(main, 'static void\nmt7996_link_sta_statistics(')
-    functions = body(woe, 'bool mt7996_zte_woe_tx_free_collect(') + functions
+    functions = (body(woe, 'static void mt7996_woe_release_tx_token(') +
+                 body(woe, 'static void mt7996_woe_abort_txwi(') +
+                 body(woe, 'bool mt7996_zte_woe_tx_free_collect(') + functions)
     return (Path(__file__).with_name('mlo_tx.c').read_text()
             .replace('/* DESCRIPTORS */', definitions)
             .replace('/* DRIVER */', functions))
 
 
 class MloTx(unittest.TestCase):
-    def test_awake_setup_txd_and_cross_link_free(self):
+    def test_both_setup_orders_txd_rate_and_cross_link_free(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             prepare(work)

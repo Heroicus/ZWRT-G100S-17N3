@@ -1,9 +1,11 @@
-Subject: [PATCH] mt7996: honor the awake MLO setup link on host unicast
+Subject: [PATCH] mt7996: honor the selected awake MLO member on host unicast
 
-Selecting a WCID alone leaves link choice to hardware. Request a fixed
-link and supply the TXD even without TXS, only for secured AP unicast
-with a live 5 GHz setup link and a sleeping 2 GHz partner. Keep both
-awake, both asleep, PS responses and explicit 802.11 links unchanged.
+Keep setup identity separate from per-packet radio selection. Supply
+a full TXD with FL for secured dual-band AP data even without a vport
+or status request. Leave rate control, MAT and BA ownership alone.
+Sample per-link data TXS and count acknowledged data separately from
+TX_FREE PAIR mismatches. Reject unsupported MLD iTWT as in openwrt/mt76
+074472e615; the firmware and default-link TWT state cannot represent it.
 
 Do not rewrite Ethernet addresses as 802.11 on direct TX, or feed
 unresolved cross-band RX to the setup link. Distinguish host TXP and
@@ -21,29 +23,35 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  };
  
  struct mt7996_sta_link {
-@@ -253,6 +254,8 @@
+@@ -253,6 +254,10 @@
  	struct mt7996_sta *sta;
  	atomic64_t woe_free;
  	atomic64_t host_free;
 +	/* Host FL requests vs. TX_FREE PAIR mismatches, not delivery. */
 +	atomic_t mlo_fl, host_cross, host_fl_cross, hw_cross_band;
++	unsigned long mlo_probe_at;
++	atomic_t data_txs, data_6m, data_eht;
  	/* Raw non-zero TX_FREE status headers, not per-MSDU losses. */
  	atomic_t free_stat[3];
  	atomic_t free_no_try;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1296,6 +1296,10 @@
+@@ -1296,6 +1296,14 @@
  	msta_link->sta = msta;
  	atomic64_set(&msta_link->woe_free, 0);
  	atomic64_set(&msta_link->host_free, 0);
 +	atomic_set(&msta_link->mlo_fl, 0);
++	msta_link->mlo_probe_at = jiffies;
++	atomic_set(&msta_link->data_txs, 0);
++	atomic_set(&msta_link->data_6m, 0);
++	atomic_set(&msta_link->data_eht, 0);
 +	atomic_set(&msta_link->host_cross, 0);
 +	atomic_set(&msta_link->host_fl_cross, 0);
 +	atomic_set(&msta_link->hw_cross_band, 0);
  	for (int i = 0; i < ARRAY_SIZE(msta_link->free_stat); i++)
  		atomic_set(&msta_link->free_stat[i], 0);
  	atomic_set(&msta_link->free_no_try, 0);
-@@ -1839,6 +1843,8 @@
+@@ -1839,9 +1847,17 @@
  	struct ieee80211_vif *vif = info->control.vif;
  	struct mt7996_vif *mvif = vif ? (void *)vif->drv_priv : NULL;
  	struct mt76_wcid *wcid = &dev->mt76.global_wcid;
@@ -52,30 +60,37 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  	u8 deflink_id = IEEE80211_LINK_UNSPECIFIED;
  	u8 link_id = u32_get_bits(info->control.flags,
  				  IEEE80211_TX_CTRL_MLO_LINK);
-@@ -1854,13 +1860,13 @@
++	bool mlo_qos = sta && sta->mlo && !mlo_8023 &&
++		       link_id == IEEE80211_LINK_UNSPECIFIED &&
++		       ieee80211_is_data_qos(hdr->frame_control) &&
++		       ieee80211_is_data_present(hdr->frame_control) &&
++		       !is_multicast_ether_addr(hdr->addr1) &&
++		       skb->protocol != cpu_to_be16(ETH_P_PAE);
+ 
+ 	rcu_read_lock();
+ 
+@@ -1854,13 +1870,13 @@
  	if (deflink_id >= IEEE80211_MLD_MAX_NUM_LINKS)
  		deflink_id = 0;
  
 -	/* Use primary link_id if the value from mac80211 is set to
 -	 * IEEE80211_LINK_UNSPECIFIED.
-+	/* 802.3 has no control link ID. Queue on the STA owner like TXQ;
-+	 * leave the Ethernet header intact for hardware encapsulation.
++	/* Queue implicit data on the TXQ owner. Keep the Ethernet or MLD
++	 * addresses for MAT: tx_prepare_skb may select a different link.
  	 */
 -	if (link_id == IEEE80211_LINK_UNSPECIFIED)
 +	if (mlo_8023 || link_id == IEEE80211_LINK_UNSPECIFIED)
  		link_id = deflink_id;
  
 -	if (vif && ieee80211_vif_is_mld(vif)) {
-+	if (!mlo_8023 && vif && ieee80211_vif_is_mld(vif)) {
++	if (!mlo_8023 && !mlo_qos && vif && ieee80211_vif_is_mld(vif)) {
  		struct ieee80211_bss_conf *link_conf;
  
  		if (msta) {
-@@ -2191,6 +2197,44 @@
- 	mutex_unlock(&dev->mt76.mutex);
- 
+@@ -2193,6 +2209,44 @@
  	return 0;
-+}
-+
+ }
+ 
 +/* mac80211's software last_rate need not exist on an offloaded
 + * member. Publish only that member's last actual TXS/ALL_STA rate.
 + */
@@ -112,10 +127,12 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
 +	}
 +out:
 +	rcu_read_unlock();
- }
- 
++}
++
  static void mt7996_sta_statistics(struct ieee80211_hw *hw,
-@@ -2897,6 +2941,7 @@
+ 				  struct ieee80211_vif *vif,
+ 				  struct ieee80211_sta *sta,
+@@ -2897,6 +2951,7 @@
  	.set_bitrate_mask = mt7996_set_bitrate_mask,
  	.set_coverage_class = mt7996_set_coverage_class,
  	.sta_statistics = mt7996_sta_statistics,
@@ -130,80 +147,113 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  
  		msta_link = mt7996_sta_link(msta, i);
 -		break;
--	}
--
--	return &msta_link->wcid;
 +		if (msta_link && msta_link->wcid.link_valid &&
 +		    msta_link->wcid.link_id == i && msta_link->wcid.phy_idx == band_idx &&
 +		    mt76_wcid_ptr(dev, msta_link->wcid.idx) == &msta_link->wcid)
 +			return &msta_link->wcid;
-+	}
-+
+ 	}
+ 
+-	return &msta_link->wcid;
 +	/* Never feed another band's PM bit to the setup WCID on teardown. */
 +	return NULL;
  }
  
  bool mt7996_mac_wtbl_update(struct mt7996_dev *dev, int idx, u32 mask)
-@@ -1387,6 +1391,45 @@
+@@ -1385,8 +1389,76 @@
+ 	(void)tid;
+ 	high_id = (sec->wcid.phy_idx > def->wcid.phy_idx) ? sec_id : def_id;
  	return high_id;
- }
- 
-+/* A TXP WLAN index identifies an MLD member, not a fixed air link.
-+ * Only pin normal AP data to the live, awake 5 GHz setup WCID while
-+ * its sole 2 GHz partner sleeps. Leave MAT enabled for MLD addresses.
-+ * Caller holds RCU; never pin an old selection after a link remap.
++}
++
++/* The association owns the TXQ, BA and PS accounting, not the air link.
++ * Validate both published members under RCU after get_tx_wcid(). Never
++ * apply FL to a sleeping member, or a stale choice after a remap.
 + */
 +static bool
-+mt7996_mlo_pin_setup(struct mt7996_dev *dev, struct ieee80211_vif *vif,
-+		     struct ieee80211_sta *sta, struct mt76_wcid *wcid, u8 id)
++mt7996_mlo_pin_link(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++		    struct ieee80211_sta *sta, struct mt76_wcid *wcid, u8 id)
 +{
 +	struct mt7996_sta *msta = (void *)sta->drv_priv;
-+	struct mt7996_sta_link *def = &msta->deflink, *sec;
-+	struct mt76_vif_link *mlink;
-+	u8 other = READ_ONCE(msta->seclink_id);
++	u8 def = READ_ONCE(msta->deflink_id), sec = READ_ONCE(msta->seclink_id);
++	struct mt7996_sta_link *target, *other;
++	u8 alt;
 +
 +	if (!is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
 +	    !vif || vif->type != NL80211_IFTYPE_AP || !ieee80211_vif_is_mld(vif) ||
-+	    msta->vif != (void *)vif->drv_priv || wcid != &def->wcid ||
-+	    wcid->phy_idx != MT_BAND1 || id >= IEEE80211_MLD_MAX_NUM_LINKS ||
-+	    other >= IEEE80211_MLD_MAX_NUM_LINKS || id == other ||
-+	    READ_ONCE(sta->valid_links) != (BIT(id) | BIT(other)) ||
-+	    id != READ_ONCE(msta->deflink_id) || id != READ_ONCE(msta->woe_setup_id) ||
-+	    wcid->idx != READ_ONCE(msta->woe_setup_wcid) ||
++	    msta->vif != (void *)vif->drv_priv ||
++	    def >= IEEE80211_MLD_MAX_NUM_LINKS || sec >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    def == sec || (id != def && id != sec) ||
++	    READ_ONCE(sta->valid_links) != (BIT(def) | BIT(sec)) ||
++	    def != READ_ONCE(msta->woe_setup_id) ||
++	    msta->deflink.wcid.idx != READ_ONCE(msta->woe_setup_wcid) ||
 +	    READ_ONCE(msta->woe_link_gen) != READ_ONCE(msta->vif->woe_link_gen) ||
-+	    !READ_ONCE(def->woe_vport) || !READ_ONCE(def->woe_mld_secure) ||
-+	    !READ_ONCE(def->woe_ptk_ready) || READ_ONCE(def->twt.flowid_mask) ||
-+	    mt7996_sta_link(msta, id) != def ||
-+	    !mt7996_mlo_link_usable(dev, vif, sta, def, id))
++	    mt7996_sta_link(msta, def) != &msta->deflink)
 +		return false;
 +
-+	mlink = rcu_dereference(msta->vif->mt76.link[id]);
-+	sec = mt7996_sta_link(msta, other);
-+	return mlink && !mlink->offchannel && mlink->band_idx == MT_BAND1 &&
-+	       mt7996_mlo_link_usable(dev, vif, sta, sec, other) &&
-+	       sec->wcid.phy_idx == MT_BAND0 && !READ_ONCE(sec->twt.flowid_mask) &&
-+	       READ_ONCE(sec->woe_mld_secure) && READ_ONCE(sec->woe_ptk_ready) &&
-+	       test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags) &&
-+	       !test_bit(MT_WCID_FLAG_PS, &wcid->flags);
++	alt = id == def ? sec : def;
++	target = mt7996_sta_link(msta, id);
++	other = mt7996_sta_link(msta, alt);
++	if (!mt7996_mlo_link_usable(dev, vif, sta, target, id) ||
++	    !mt7996_mlo_link_usable(dev, vif, sta, other, alt) ||
++	    wcid != &target->wcid || wcid->phy_idx > MT_BAND1 ||
++	    other->wcid.phy_idx != (wcid->phy_idx ^ 1))
++		return false;
++
++	for (int i = 0; i < 2; i++) {
++		struct mt7996_sta_link *l = i ? other : target;
++		u8 n = i ? alt : id;
++		struct mt76_vif_link *ml = rcu_dereference(msta->vif->mt76.link[n]);
++		struct ieee80211_bss_conf *conf = rcu_dereference(vif->link_conf[n]);
++		struct ieee80211_link_sta *peer = rcu_dereference(sta->link[n]);
++
++		if (!peer || peer->sta != sta || peer->link_id != n ||
++		    !conf || conf->csa_active || conf->link_id != n ||
++		    !ml || ml->offchannel || ml->band_idx != l->wcid.phy_idx ||
++		    l->sta != msta || l->wcid.def_wcid != &msta->deflink.wcid ||
++		    !READ_ONCE(l->woe_mld_secure) || !READ_ONCE(l->woe_ptk_ready) ||
++		    READ_ONCE(l->twt.flowid_mask))
++			return false;
++	}
++
++	return !test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
++	       (wcid->phy_idx == MT_BAND1 ||
++		test_bit(MT_WCID_FLAG_PS, &other->wcid.flags));
+ }
+ 
++/* Unbound members get GI-only ALL_STA updates. Sample real host data,
++ * not a management rate or a TX_FREE token. One request per link/250 ms.
++ */
++static void
++mt7996_mlo_probe_rate(struct mt7996_sta_link *link, struct ieee80211_tx_info *info)
++{
++	unsigned long next = READ_ONCE(link->mlo_probe_at), now = jiffies;
++
++	if (time_after_eq(now, next) &&
++	    cmpxchg(&link->mlo_probe_at, next, now + msecs_to_jiffies(250)) == next)
++		info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
 +}
 +
  int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
  			  struct ieee80211_sta *sta,
-@@ -1403,6 +1446,7 @@
+@@ -1403,6 +1475,8 @@
  	struct mt76_txwi_cache *t;
  	int id, i, pid, nbuf = tx_info->nbuf - 1;
  	bool is_8023 = info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP;
++	struct mt7996_sta_link *pinned = NULL;
 +	bool pin_link = false, apply_txd;
  	__le32 *ptr = (__le32 *)txwi_ptr;
  	u8 *txwi = (u8 *)txwi_ptr;
  	u8 link_id;
-@@ -1423,6 +1467,14 @@
+@@ -1423,6 +1497,17 @@
  		u8 tid = tx_info->skb->priority & IEEE80211_QOS_CTL_TID_MASK;
  
  		link_id = mt7996_mlo_tx_link_id(dev, vif, sta, msta, tid);
-+		pin_link = key && !key->keyidx && qid < MT_TXQ_PSD &&
++		pin_link = key && !key->keyidx && key->link_id < 0 &&
++			   (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++			   qid < MT_TXQ_PSD &&
 +			   !(info->flags & (IEEE80211_TX_CTL_INJECTED |
++					    IEEE80211_TX_CTL_USE_MINRATE |
 +					    IEEE80211_TX_CTL_TX_OFFCHAN |
 +					    IEEE80211_TX_CTL_NO_ACK)) &&
 +			   !(info->control.flags & (IEEE80211_TX_CTRL_PS_RESPONSE |
@@ -213,7 +263,7 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  	}
  
  	/* non-MLD frames are LINK_UNSPECIFIED; use the wcid's own link */
-@@ -1464,7 +1516,8 @@
+@@ -1464,7 +1549,8 @@
  	 * compatible with 802.11 EAPOL frame, we do the translation by
  	 * software
  	 */
@@ -223,30 +273,32 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  		struct ieee80211_hdr *hdr = (void *)tx_info->skb->data;
  		struct ieee80211_bss_conf *link_conf;
  		struct ieee80211_link_sta *link_sta;
-@@ -1496,13 +1549,20 @@
+@@ -1496,13 +1582,22 @@
  	}
  
  	wcid = mt7996_get_tx_wcid(wcid);
-+	if (pin_link)
-+		pin_link = mt7996_mlo_pin_setup(dev, vif, sta, wcid, link_id);
++	if (pin_link && mt7996_mlo_pin_link(dev, vif, sta, wcid, link_id)) {
++		pinned = container_of(wcid, struct mt7996_sta_link, wcid);
++		mt7996_mlo_probe_rate(pinned, info);
++	}
  
  	pid = mt76_tx_status_skb_add(mdev, wcid, tx_info->skb);
  	memset(txwi_ptr, 0, MT_TXD_SIZE);
 -	/* Transmit non qos data by 802.11 header and need to fill txd by host*/
 -	if (!is_8023 || pid >= MT_PACKET_ID_FIRST)
 +	/* FL also needs a host TXD for 802.3 without a status request. */
-+	apply_txd = !is_8023 || pid >= MT_PACKET_ID_FIRST || pin_link;
++	apply_txd = !is_8023 || pid >= MT_PACKET_ID_FIRST || pinned;
 +	if (apply_txd)
  		mt7996_mac_write_txwi(dev, txwi_ptr, tx_info->skb, wcid, key,
  				      pid, qid, 0, link_id);
-+	if (pin_link) {
++	if (pinned) {
 +		ptr[5] |= cpu_to_le32(MT_TXD5_FL);
-+		atomic_inc(&msta->deflink.mlo_fl);
++		atomic_inc(&pinned->mlo_fl);
 +	}
  
  	/* MT7996 and MT7992 require driver to provide the MAC TXP for AddBA
  	 * req
-@@ -1552,7 +1612,7 @@
+@@ -1552,7 +1647,7 @@
  
  		txp->fw.flags = cpu_to_le16(MT_CT_INFO_FROM_HOST);
  
@@ -255,7 +307,7 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  			txp->fw.flags |= cpu_to_le16(MT_CT_INFO_APPLY_TXD);
  
  		if (!key)
-@@ -1690,6 +1750,19 @@
+@@ -1690,6 +1785,19 @@
  	txwi = (__le32 *)mt76_get_txwi_ptr(mdev, t);
  	if (link_sta) {
  		wcid_idx = wcid->idx;
@@ -275,7 +327,7 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  		if (likely(t->skb->protocol != cpu_to_be16(ETH_P_PAE))) {
  			struct mt7996_sta *msta;
  
-@@ -1782,8 +1855,12 @@
+@@ -1782,8 +1890,12 @@
  			if (old && old != key)
  				continue;
  			atomic_inc(&slot->headers);
@@ -289,7 +341,7 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  			break;
  		}
  		if (i == ARRAY_SIZE(link->v7_drop)) {
-@@ -1926,7 +2003,7 @@
+@@ -1926,7 +2038,7 @@
  			 * Host tokens also mark the CPU TXD ring for DIDX sync.
  			 */
  			if (mt76_zte_woe_active(mdev) &&
@@ -298,6 +350,61 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  				hw_free++;
  				hw_total++;
  				continue;
+@@ -1967,6 +2079,32 @@
+ 	}
+ }
+ 
++/* Only successfully acknowledged MPDU reports with a matching host skb.
++ * TX_FREE does not establish delivery; exclude management and EAPOL.
++ */
++static void
++mt7996_mlo_count_txs(struct mt76_wcid *wcid, struct sk_buff *skb,
++		      const struct rate_info *rate)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct mt7996_sta_link *link;
++	struct ieee80211_hdr *hdr;
++
++	if (!sta || !sta->mlo || skb->protocol == cpu_to_be16(ETH_P_PAE))
++		return;
++	hdr = (void *)skb->data;
++	if (!(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
++	    !ieee80211_is_data_present(hdr->frame_control))
++		return;
++
++	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	atomic_inc(&link->data_txs);
++	if (rate->legacy == 60)
++		atomic_inc(&link->data_6m);
++	else if (rate->flags & RATE_INFO_FLAGS_EHT_MCS)
++		atomic_inc(&link->data_eht);
++}
++
+ static bool
+ mt7996_mac_add_txs_skb(struct mt7996_dev *dev, struct mt76_wcid *wcid,
+ 		       int pid, __le32 *txs_data)
+@@ -2110,6 +2248,8 @@
+ 		break;
+ 	}
+ 	wcid->rate = rate;
++	if (skb && !(txs & MT_TXS0_ACK_ERROR_MASK))
++		mt7996_mlo_count_txs(wcid, skb, &rate);
+ 
+ out:
+ 	if (skb)
+@@ -3808,6 +3948,12 @@
+ 	struct mt7996_twt_flow *flow;
+ 	u8 flowid, table_id, exp;
+ 
++	/* Firmware does not support iTWT agreements with MLD peers,
++	 * and driver TWT state is only tracked on the default link.
++	 */
++	if (sta->mlo)
++		goto out;
++
+ 	if (mt7996_mac_check_twt_req(twt))
+ 		goto out;
+ 
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
 @@ -1112,8 +1112,9 @@
@@ -333,28 +440,31 @@ per-link TX rate snapshots to cfg80211 without changing rate control.
  			}
 --- a/mt7996/debugfs.c
 +++ b/mt7996/debugfs.c
-@@ -1004,7 +1004,8 @@
+@@ -1004,7 +1004,9 @@
  			   "stat1=%u stat2=%u stat3=%u no_try=%u pm_stat=%u "
  			   "rx_pm=%u pm_age_ms=%u pm_changes=%u peer_mlo=%u valid_links=%u "
  			   "link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u "
 -			   "ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u\n",
 +			   "ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u "
-+			   "mlo_fl=%u host_cross=%u host_fl_cross=%u hw_cross_band=%u\n",
++			   "mlo_fl=%u host_cross=%u host_fl_cross=%u hw_cross_band=%u "
++			   "data_txs=%u data_6m=%u data_eht=%u\n",
  			   sta->addr, wcid->idx, wcid->phy_idx,
  			   (long long)atomic64_read(&link->woe_free),
  			   (long long)atomic64_read(&link->host_free),
-@@ -1020,7 +1021,9 @@
+@@ -1020,7 +1022,11 @@
  			   READ_ONCE(link->woe_ptk_ready), READ_ONCE(link->woe_vport),
  			   atomic_read(&link->woe_ps_sleep),
  			   atomic_read(&link->woe_ps_wake),
 -			   (unsigned int)test_bit(MT_WCID_FLAG_PS, &wcid->flags));
 +			   (unsigned int)test_bit(MT_WCID_FLAG_PS, &wcid->flags),
 +			   atomic_read(&link->mlo_fl), atomic_read(&link->host_cross),
-+			   atomic_read(&link->host_fl_cross), atomic_read(&link->hw_cross_band));
++			   atomic_read(&link->host_fl_cross), atomic_read(&link->hw_cross_band),
++			   atomic_read(&link->data_txs), atomic_read(&link->data_6m),
++			   atomic_read(&link->data_eht));
  	}
  	rcu_read_unlock();
  
-@@ -1054,10 +1057,11 @@
+@@ -1054,10 +1060,11 @@
  
  			if (!key)
  				continue;

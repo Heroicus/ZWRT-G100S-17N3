@@ -67,6 +67,13 @@ enum mt76_txq_id { MT_TXQ_BE=2, MT_TXQ_PSD=4 };
 #define IEEE80211_TX_CTL_NO_ACK BIT(3)
 #define IEEE80211_TX_CTL_INJECTED BIT(4)
 #define IEEE80211_TX_CTL_TX_OFFCHAN BIT(5)
+#define IEEE80211_TX_CTL_REQ_TX_STATUS BIT(6)
+#define RATE_INFO_FLAGS_EHT_MCS BIT(7)
+#define time_after_eq(a,b) ((long)((a)-(b))>=0)
+#define msecs_to_jiffies(n) (n)
+static unsigned long jiffies;
+static unsigned long cmpxchg(unsigned long *p, unsigned long old, unsigned long val)
+{ unsigned long prev=*p; if (prev==old) *p=val; return prev; }
 #define IEEE80211_FCTL_FTYPE 0x0c
 #define IEEE80211_FCTL_STYPE 0xf0
 #define IEEE80211_FTYPE_DATA 8
@@ -102,8 +109,9 @@ enum mt76_txq_id { MT_TXQ_BE=2, MT_TXQ_PSD=4 };
 struct ieee80211_hdr { u16 frame_control,duration; u8 addr1[6],addr2[6],addr3[6]; u16 seq_ctrl; u8 addr4[6]; };
 struct ieee80211_bar { u16 start_seq_num; };
 struct ieee80211_mgmt { struct { struct { u8 category; struct { struct { u8 action_code; } addba_req; } u; } action; } u; };
-struct ieee80211_key_conf { int keyidx; };
-struct ieee80211_bss_conf { u8 addr[6]; };
+#define IEEE80211_KEY_FLAG_PAIRWISE BIT(0)
+struct ieee80211_key_conf { int keyidx,flags,link_id; };
+struct ieee80211_bss_conf { u8 addr[6],link_id; bool csa_active; };
 struct ieee80211_vif { void *drv_priv; u8 type,addr[6]; u16 active_links; struct ieee80211_bss_conf *link_conf[3]; };
 struct ieee80211_link_sta { struct ieee80211_sta *sta; u8 addr[6],link_id; };
 struct ieee80211_sta { void *drv_priv; bool mlo,wme; u16 valid_links; u8 addr[6]; struct ieee80211_link_sta *link[3]; };
@@ -118,6 +126,7 @@ struct mt76_tx_info { struct sk_buff *skb; int nbuf; struct { u32 len,addr; bool
 struct rate_info { u16 legacy,flags; u8 mcs,nss; };
 struct link_station_info { struct rate_info txrate; uint64_t filled; };
 struct mt76_wcid {
+    struct sk_buff *pktid; int list;
     struct rate_info rate;
     u16 idx; u8 phy_idx,link_id,hw_key_idx2;
     bool sta,link_valid,sta_disabled,offchannel,amsdu;
@@ -132,6 +141,8 @@ struct mt7996_sta_link {
     struct { u8 flowid_mask; } twt;
     atomic_t free_stat[3],free_no_try,free_ps,host_free,woe_free;
     atomic_t host_cross,host_fl_cross,hw_cross_band,mlo_fl;
+    unsigned long mlo_probe_at;
+    atomic_t data_txs,data_6m,data_eht;
     struct mt7996_v7_drop v7_drop[8]; atomic_t v7_overflow,v7_overflow_no_try;
 };
 struct mt7996_sta {
@@ -174,7 +185,7 @@ static struct mt76_phy phy[2];
 static struct mt76_vif_link vl[2];
 static struct ieee80211_link_sta ls[2];
 static struct ieee80211_bss_conf bss[2];
-static struct ieee80211_key_conf key;
+static struct ieee80211_key_conf key={.flags=IEEE80211_KEY_FLAG_PAIRWISE,.link_id=-1};
 static struct sk_buff packet;
 static struct descriptor { u32 dw[32]; struct mt76_txwi_cache cache; } desc;
 static int bh, rcu, pid=1, submitted, completed, outstanding, issue=42;
@@ -207,14 +218,29 @@ static bool mt7993=true;
 #define mt76_token_consume(d,t) (assert(!outstanding),outstanding=issue>=0,issue)
 static struct mt76_txwi_cache *mt76_token_release(struct mt76_dev *d, u16 id, bool *wake)
 { assert(outstanding && id==42); outstanding=0; return &desc.cache; }
+struct mt76_tx_cb { u8 pktid; u16 wcid; };
+static struct mt76_tx_cb txcb;
+#define mt76_tx_skb_cb(s) (&txcb)
+#define MT_PACKET_ID_NO_SKB 1
+#define U16_MAX UINT16_MAX
+#define __mt76_wcid_ptr(d,i) ((i)<ARRAY_SIZE((d)->wcid) ? (d)->wcid[i] : NULL)
+#define mt76_connac_txp_skb_unmap(d,t) assert((t)==&desc.cache)
+#define idr_find(p,i) (assert(*(p)==NULL || (i)==9),*(p))
+#define idr_remove(p,i) (*(p)=NULL)
+#define idr_is_empty(p) (!*(p))
+#define list_del_init(p) (*(p)=0)
 static int mt76_tx_status_skb_add(struct mt76_dev *d, struct mt76_wcid *w, struct sk_buff *skb)
-{ skb->cb.control.flags=0; return pid; }
+{
+    skb->cb.control.flags=0;
+    txcb=(struct mt76_tx_cb){.pktid=pid,.wcid=w->idx};
+    return pid;
+}
 #define mt7996_txp_skb_unmap(d,t) assert((t)==&desc.cache)
 #define mt76_get_txwi_ptr(d,t) (desc.dw)
-#define mt7996_tx_check_aggr(l,w,s) assert((w)==&hi->wcid)
+#define mt7996_tx_check_aggr(l,w,s) assert((w)==&owner.deflink.wcid)
 #define __mt76_tx_complete_skb(d,i,s,list) do { assert(d); completed=(i); } while(0)
 #define mt76_put_txwi(d,t) assert(!(t)->skb)
-#define mt7996_zte_woe_check_tx_ba(d,w,t) assert((w)==&hi->wcid)
+#define mt7996_zte_woe_check_tx_ba(d,w,t) assert((w)==&owner.deflink.wcid)
 #define mt76_queue_tx_cleanup(...) ((void)0)
 #define WARN_ON_ONCE(x) (x)
 #define LIST_HEAD(n) struct list_head n={0}
@@ -230,22 +256,26 @@ static int mt76_tx_status_skb_add(struct mt76_dev *d, struct mt76_wcid *w, struc
 
 /* DRIVER */
 
-static void init(void)
+static void init(int setup)
 {
     static struct driver drv={offsetof(struct descriptor,cache)};
     chip.mt76.drv=&drv; chip.mt76.woe=&ctx; chip.mt76.token_size=1024;
-    owner.vif=&mvif; owner.deflink_id=owner.woe_setup_id=1; owner.woe_setup_wcid=5;
+    owner=(struct mt7996_sta){.vif=&mvif,.deflink_id=setup,.woe_setup_id=setup,
+        .seclink_id=1-setup,.woe_setup_wcid=5};
+    secondary=(struct mt7996_sta_link){0};
+    hi=setup ? &owner.deflink : &secondary;
+    lo=setup ? &secondary : &owner.deflink;
     for (int i=0;i<2;i++) {
         struct mt7996_sta_link *l=i ? hi : lo;
         owner.link[i]=l; l->sta=&owner; l->woe_ptk_ready=l->woe_mld_secure=true;
-        l->wcid=(struct mt76_wcid){.idx=6-i,.link_id=i,.phy_idx=i,.sta=true,
-            .link_valid=true,.peer=&sta,.def_wcid=&hi->wcid};
-        chip.mt76.wcid[6-i]=&l->wcid;
+        l->wcid=(struct mt76_wcid){.idx=i==setup ? 5 : 6,.link_id=i,.phy_idx=i,.sta=true,
+            .link_valid=true,.peer=&sta,.def_wcid=&owner.deflink.wcid};
+        chip.mt76.wcid[l->wcid.idx]=&l->wcid;
         mvif.mt76.link[i]=&vl[i]; vl[i]=(struct mt76_vif_link){.phy=&phy[i],.idx=i,.band_idx=i,.omac_idx=3+i};
         sta.link[i]=&ls[i]; ls[i].link_id=i; ls[i].sta=&sta; ls[i].addr[5]=12+i;
-        vif.link_conf[i]=&bss[i]; bss[i].addr[5]=22+i;
+        vif.link_conf[i]=&bss[i]; bss[i].link_id=i; bss[i].addr[5]=22+i;
     }
-    hi->woe_vport=21; lo->wcid.flags=BIT(MT_WCID_FLAG_PS);
+    hi->woe_vport=setup ? 21 : 0; lo->wcid.flags=BIT(MT_WCID_FLAG_PS);
 }
 
 static void frame(bool encap, int link, int tid)
@@ -266,9 +296,9 @@ static void submit(int target, bool apply, bool fl)
 {
     struct mt76_tx_info tx={.skb=&packet,.nbuf=2,.buf={{0},{.len=packet.len}}};
     struct mt76_connac_fw_txp *p=(void *)&desc.dw[8];
-    assert(!mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&hi->wcid,&sta,&tx));
+    assert(!mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&owner.deflink.wcid,&sta,&tx));
     assert(!tx.skb && outstanding && p->token==42 && p->rept_wds_wcid==target);
-    assert(p->bss_idx==6-target && desc.cache.ps_owner==5);
+    assert(p->bss_idx==chip.mt76.wcid[target]->phy_idx && desc.cache.ps_owner==5);
     assert(!!(p->flags & MT_CT_INFO_APPLY_TXD)==apply);
     assert(!!(desc.dw[5] & MT_TXD5_FL)==fl);
     if (apply) {
@@ -282,6 +312,8 @@ static void submit(int target, bool apply, bool fl)
         assert(!(desc.dw[6]&MT_TXD6_DIS_MAT));
         assert(desc.dw[3]&MT_TXD3_PROTECT_FRAME);
         assert(!(desc.dw[1]&MT_TXD1_FIXED_RATE));
+        assert(!(desc.dw[3]&MT_TXD3_BA_DISABLE));
+        assert(!(desc.dw[6]&(MT_TXD6_FIXED_BW|MT_TXD6_TX_RATE)));
     }
 }
 
@@ -300,7 +332,7 @@ static void check(int target, bool apply, bool fl)
 
 int main(void)
 {
-    init();
+    init(1);
     struct ieee80211_hw hw={&phy[1]};
     struct ieee80211_tx_control control={&sta};
     struct link_station_info info={0};
@@ -342,13 +374,13 @@ int main(void)
     frame(true,0,0); packet.cb.control.flags|=IEEE80211_TX_CTRL_PS_RESPONSE; check(5,false,false);
     frame(true,0,0); packet.cb.flags|=IEEE80211_TX_CTL_TX_OFFCHAN; check(5,false,false);
     frame(true,0,0); packet.cb.control.hw_key=NULL; check(5,false,false);
-    lo->wcid.flags=0; frame(true,0,7); check(5,false,false); /* both awake */
-    hi->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(6,false,false);
+    lo->wcid.flags=0; frame(true,0,7); check(5,true,true); /* both awake */
+    hi->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(6,true,true);
     lo->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(5,false,false); /* TIM */
     hi->wcid.flags=0;
 #define EXCLUDE(field,value) do { __typeof__(field) orig=(field); (field)=(value); \
     frame(true,0,5); check(5,false,false); (field)=orig; } while(0)
-    EXCLUDE(hi->woe_vport,0); EXCLUDE(lo->woe_ptk_ready,false);
+    EXCLUDE(vl[0].offchannel,true); EXCLUDE(lo->woe_ptk_ready,false);
     EXCLUDE(hi->woe_mld_secure,false); EXCLUDE(hi->twt.flowid_mask,1);
     EXCLUDE(lo->twt.flowid_mask,1); EXCLUDE(lo->wcid.sta_disabled,true);
     EXCLUDE(chip.mt76.wcid[6],NULL); EXCLUDE(owner.woe_setup_wcid,8);
@@ -357,12 +389,12 @@ int main(void)
     EXCLUDE(key.keyidx,1); EXCLUDE(mvif.woe_link_gen,1); EXCLUDE(vl[1].offchannel,true);
     sta.mlo=false; sta.valid_links=2; frame(false,15,1); check(5,true,false);
     sta.mlo=true; sta.valid_links=3;
-    assert(hi->mlo_fl==33 && !lo->mlo_fl);
+    assert(hi->mlo_fl==34 && lo->mlo_fl==1);
     frame(true,0,0);
     struct mt76_tx_info tx={.skb=&packet,.nbuf=2};
     issue=-ENOMEM;
-    assert(mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&hi->wcid,&sta,&tx)==-ENOMEM);
-    assert(!outstanding && !desc.cache.skb && hi->mlo_fl==33);
+    assert(mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&owner.deflink.wcid,&sta,&tx)==-ENOMEM);
+    assert(!outstanding && !desc.cache.skb && hi->mlo_fl==34);
     issue=42;
 
     /* Synthetic PAIR=6: distinguish a host TXP targeting 5, a 5G WOE
@@ -388,12 +420,94 @@ int main(void)
     assert(lo->v7_drop[2].no_try==13 && !lo->v7_drop[2].no_try_ps);
     assert(batch.count[0]==1 && lo->hw_cross_band==67 && lo->host_cross==333);
     /* A status header may cover multiple tokens; never split a mixed PAIR. */
-    frame(true,0,7); submit(5,false,false);
+    frame(true,0,7); packet.cb.control.flags|=IEEE80211_TX_CTRL_PS_RESPONSE; submit(5,false,false);
     u32 mixed[]={FIELD_PREP(MT_TXFREE0_MSDU_CNT,2), FIELD_PREP(MT_TXFREE1_VER,7),
         MT_TXFREE_INFO_PAIR|(6U<<12), MT_TXFREE_INFO_PAIR, 0x70000010, 42U|(1025U<<15)};
     mt7996_mac_tx_free(&chip,mixed,sizeof(mixed));
     assert(!outstanding && !bh && lo->v7_drop[3].key==((3<<7)|(3<<5)|16));
     assert(lo->v7_drop[3].headers==1 && lo->v7_drop[3].no_try==1);
     assert(lo->host_cross==334 && lo->host_fl_cross==333 && lo->hw_cross_band==67);
+
+
+    /* Same policy in both association orders, independent of vport and TID. */
+    for (int setup=0; setup<2; setup++) {
+        init(setup);
+        hi->woe_vport=0;
+        int h=hi->wcid.idx, l=lo->wcid.idx;
+        frame(false,15,5);
+        memcpy(saved,packet.data,sizeof(saved));
+        mt7996_tx(&hw,&control,&packet);
+        assert(submitted==5 && !memcmp(saved,packet.data,sizeof(saved)));
+        frame(false,0,5);
+        mt7996_tx(&hw,&control,&packet);
+        assert(submitted==l && ((struct ieee80211_hdr *)packet.data)->addr1[5]==ls[0].addr[5]);
+        for (int ps=0; ps<4; ps++) {
+            hi->wcid.flags=ps&2 ? BIT(MT_WCID_FLAG_PS) : 0;
+            lo->wcid.flags=ps&1 ? BIT(MT_WCID_FLAG_PS) : 0;
+            int target=ps==3 ? 5 : ps==2 ? l : h;
+            for (int tid=0; tid<16; tid++) {
+                frame(true,0,tid); check(target,ps!=3,ps!=3);
+                frame(false,15,tid); check(target,true,ps!=3);
+            }
+        }
+        assert(hi->mlo_fl==64 && lo->mlo_fl==32);
+        assert(!hi->host_cross && !lo->host_cross);
+        hi->wcid.flags=0;
+        jiffies+=249; frame(true,0,0); check(h,true,true);
+        assert(!(packet.cb.flags&IEEE80211_TX_CTL_REQ_TX_STATUS));
+        jiffies++; pid=9; frame(true,0,6); submit(h,true,true);
+        assert(packet.cb.flags&IEEE80211_TX_CTL_REQ_TX_STATUS);
+        release(l,42,0x30000010); pid=1;
+        assert(lo->host_cross==1 && lo->host_fl_cross==1);
+        frame(true,0,0); check(h,true,true);
+        assert(!(packet.cb.flags&IEEE80211_TX_CTL_REQ_TX_STATUS));
+        struct rate_info eht={.flags=RATE_INFO_FLAGS_EHT_MCS}, basic={.legacy=60};
+        mt7996_mlo_count_txs(&hi->wcid,&packet,&eht);
+        mt7996_mlo_count_txs(&lo->wcid,&packet,&basic);
+        frame(false,15,0); ((struct ieee80211_hdr *)packet.data)->frame_control=0xd0;
+        mt7996_mlo_count_txs(&hi->wcid,&packet,&basic);
+        frame(false,15,0); packet.protocol=cpu_to_be16(ETH_P_PAE);
+        mt7996_mlo_count_txs(&hi->wcid,&packet,&basic);
+        assert(hi->data_txs==1 && hi->data_eht==1 && !hi->data_6m);
+        assert(lo->data_txs==1 && !lo->data_eht && lo->data_6m==1);
+        frame(false,0,3); check(l,true,false);
+        frame(false,15,3); ((struct ieee80211_hdr *)packet.data)->frame_control=0xc8;
+        check(5,true,false);
+        frame(false,15,0); packet.protocol=cpu_to_be16(ETH_P_PAE); check(5,true,true);
+        frame(true,0,0); packet.data[0]=1; check(h,false,false);
+        frame(true,0,0); packet.cb.control.flags|=IEEE80211_TX_CTRL_PS_RESPONSE; check(h,false,false);
+        frame(true,0,0); packet.cb.control.flags|=IEEE80211_TX_CTRL_PORT_CTRL_PROTO; check(h,false,false);
+        frame(true,0,0); packet.cb.flags|=IEEE80211_TX_CTL_TX_OFFCHAN; check(h,false,false);
+        frame(true,0,0); packet.cb.flags|=IEEE80211_TX_CTL_USE_MINRATE; check(h,false,false);
+        frame(true,0,0); packet.cb.control.hw_key=NULL; check(h,false,false);
+#undef EXCLUDE
+#define EXCLUDE(field,value) do { __typeof__(field) orig=(field); (field)=(value); \
+    frame(true,0,5); check(h,false,false); (field)=orig; } while(0)
+        EXCLUDE(hi->woe_ptk_ready,false); EXCLUDE(lo->woe_ptk_ready,false);
+        EXCLUDE(hi->woe_mld_secure,false); EXCLUDE(lo->woe_mld_secure,false);
+        EXCLUDE(hi->twt.flowid_mask,1); EXCLUDE(lo->twt.flowid_mask,1);
+        EXCLUDE(vl[0].offchannel,true); EXCLUDE(vl[1].offchannel,true);
+        EXCLUDE(key.flags,0); EXCLUDE(key.link_id,0); EXCLUDE(sta.link[1],NULL);
+        EXCLUDE(bss[0].csa_active,true); EXCLUDE(bss[1].link_id,0);
+        EXCLUDE(vl[1].band_idx,0); EXCLUDE(owner.woe_setup_wcid,8);
+        EXCLUDE(mvif.woe_link_gen,1); EXCLUDE(key.keyidx,1);
+        EXCLUDE(vif.type,1); EXCLUDE(chip.mt76.woe,NULL); EXCLUDE(mt7993,false);
+        assert(hi->mlo_fl==67 && lo->mlo_fl==32);
+        frame(true,0,0); tx=(struct mt76_tx_info){.skb=&packet,.nbuf=2};
+        issue=-ENOMEM;
+        assert(mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&owner.deflink.wcid,&sta,&tx)==-ENOMEM);
+        assert(!outstanding && !desc.cache.skb && hi->mlo_fl==67);
+        issue=42;
+
+        /* Failure after PID allocation: same numeric PID on both WCIDs. */
+        struct sk_buff unrelated={0};
+        pid=9; frame(true,0,5); submit(h,true,true); pid=1;
+        hi->wcid.pktid=&packet; hi->wcid.list=1; lo->wcid.pktid=&unrelated;
+        tx.skb=NULL;
+        mt7996_woe_abort_txwi(&chip.mt76,&owner.deflink.wcid,desc.dw,&desc.cache,&tx);
+        assert(!outstanding && !rcu && !desc.cache.skb && tx.skb==&packet);
+        assert(!hi->wcid.pktid && !hi->wcid.list && lo->wcid.pktid==&unrelated);
+        assert(txcb.wcid==U16_MAX && txcb.pktid==MT_PACKET_ID_NO_SKB);
+    }
     return 0;
 }

@@ -28,16 +28,16 @@ class Contract(unittest.TestCase):
         expected_compiled = {'zte,g100s-17n3': '2.0', 'zte,g100p-17n6': '2.0'}
         ota = VERIFY['ota_signing']()
         self.assertEqual(ota['LAYOUTS'], expected_ota)
-        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '5.0.7')
-        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '5.0.7'), 'FerroOS-G100-17N3-5.0.7')
-        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '5.0.7'), 'FerroOS-G100-17N3-5.0.7.bin')
+        self.assertEqual(ota['DEFAULT_RELEASE_VERSION'], '5.0.8')
+        self.assertEqual(ota['asset_stem']('zte,g100s-17n3', '5.0.8'), 'FerroOS-G100-17N3-5.0.8')
+        self.assertEqual(ota['asset_filename']('zte,g100s-17n3', '5.0.8'), 'FerroOS-G100-17N3-5.0.8.bin')
         self.assertEqual(ota['asset_stem']('zte,g100p-17n6', '5.0.0'), 'FerroOS-G100-17N6-5.0')
-        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '5.0.7'), 'FerroOS-G100-17N3-5.0.7-256M-ota-bridge.bin')
+        self.assertEqual(ota['asset_filename']('zte,g100p-17n3-256m', '5.0.8'), 'FerroOS-G100-17N3-5.0.8-256M-ota-bridge.bin')
         self.assertEqual({k.replace('_', ','): v[0] for k, v in VERIFY['BOARDS'].items()}, expected_compiled)
         self.assertEqual(VERIFY['RELEASE_STEMS'], {
-            'zte_g100s-17n3': 'FerroOS-G100-17N3-5.0.7',
-            'zte_g100p-17n3-256m': 'FerroOS-G100-17N3-5.0.7-256M-ota-bridge',
-            'zte_g100p-17n6': 'FerroOS-G100-17N6-5.0.7',
+            'zte_g100s-17n3': 'FerroOS-G100-17N3-5.0.8',
+            'zte_g100p-17n3-256m': 'FerroOS-G100-17N3-5.0.8-256M-ota-bridge',
+            'zte_g100p-17n6': 'FerroOS-G100-17N6-5.0.8',
         })
         profiles = (ROOT / 'target/linux/zte/image/pon-onus.mk').read_text()
         stage = (TOOLS / 'stage-dual-release.sh').read_text()
@@ -74,7 +74,7 @@ class Contract(unittest.TestCase):
     def test_ota_build_and_sequence(self):
         etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
         self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])
-        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('5.0.7', 507))
+        self.assertEqual((VERIFY['VERSION'], VERIFY['SEQUENCE']), ('5.0.8', 508))
         build = 'cafe' * 10
         rom = {'etc/zwrt_sequence': (etc / 'zwrt_sequence').read_bytes(), 'etc/zwrt_build': build.encode()}
         check = VERIFY['check_ota_payload']
@@ -93,7 +93,7 @@ class Contract(unittest.TestCase):
                 b'Ed' + bytes(range(8)) + bytes(SigningKey.generate().verify_key)) + b'\n'
         public, wrong = key(), key()
         build = 'cafe' * 10
-        rom = {'etc/zwrt_sequence': b'507\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
+        rom = {'etc/zwrt_sequence': b'508\n', 'etc/zwrt_build': build.encode(), VERIFY['OTA_KEY']: public}
         check = VERIFY['check_ota_payload']
         self.assertEqual(check(rom.__getitem__, public, build), build)
         with self.assertRaisesRegex(ValueError, 'Wrong OTA public key'):
@@ -198,7 +198,7 @@ class Contract(unittest.TestCase):
                            'iptables-mod-ipopt', 'iptables-mod-filter'):
                 self.assertIn(f'CONFIG_PACKAGE_{compat}=m', text)
                 self.assertNotIn(f'CONFIG_PACKAGE_{compat}=y', text)
-            self.assertIn('CONFIG_VERSION_CODE="FerroOS-5.0.7"', text)
+            self.assertIn('CONFIG_VERSION_CODE="FerroOS-5.0.8"', text)
         base_files_mk = (ROOT / 'target/linux/zte/zx279133/base-files.mk').read_text()
         self.assertIn('Package/base-files/postinst', base_files_mk)
         self.assertIn('/targets\\/zte\\/zx279133\\//d', base_files_mk)

@@ -21,7 +21,7 @@ mt7996e only).
  void mt76_tx_worker(struct mt76_worker *w);
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -2875,6 +2875,7 @@
+@@ -2885,6 +2885,7 @@
  	struct mt7996_phy *phy;
  
  	ieee80211_wake_queues(hw);

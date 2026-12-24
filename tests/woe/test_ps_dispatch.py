@@ -73,7 +73,7 @@ struct sk_buff_head {struct sk_buff *head;spinlock_t lock;};
 #define skb_peek(q) ((q)->head)
 #define IEEE80211_SKB_CB(skb) (skb)
 #define codel_time_before_eq(a,b) ((int32_t)((a)-(b))<=0)
-struct mt76_wcid {u16 idx; bool link_valid, sta_disabled, offchannel; u8 hw_key_idx; unsigned long flags; u8 phy_idx; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid; struct sk_buff_head tx_pending,tx_offchannel;};
+struct mt76_wcid {u16 idx; bool link_valid, sta_disabled, offchannel; u8 hw_key_idx; unsigned long flags; u8 phy_idx,link_id; int non_aql_packets, host_inflight; u16 ps_inflight_limit; bool drain_throttled; struct mt76_wcid *def_wcid; struct sk_buff_head tx_pending,tx_offchannel;};
 static unsigned long jiffies;
 static bool zte_tcf_hold = true;
 static int readers, unthrottles;
@@ -185,7 +185,7 @@ struct mt7996_sta {
     struct mt7996_sta_link deflink;
     struct mt7996_sta_link *secondary;
     struct mt7996_vif *vif;
-    u8 deflink_id,woe_auth_bss,woe_auth_bssid[6];u32 woe_link_gen;
+    u8 deflink_id,seclink_id,woe_auth_bss,woe_auth_bssid[6];u32 woe_link_gen;
     bool woe_rekey_allowed,woe_rearm_tried,woe_mlo_pending;
     u8 woe_mlo_rearms,woe_setup_id;
     u16 woe_setup_wcid;
@@ -579,9 +579,15 @@ static struct mt7996_sta msta = {
     .vif=&mvif, .woe_link_gen=7,.woe_setup_wcid=7,
 };
 static struct mt7996_sta_link *link=&msta.deflink;
+static struct mt7996_sta_link partner={
+    .wcid={.idx=8,.link_id=1,.link_valid=true},.sta=&msta,
+    .woe_ptk_ready=true,.woe_mld_secure=true,
+};
 static struct mt7996_woe_band band={.parent=&ctx};
 static struct mt7996_woe_ps_peer *p=&ctx.ps.peers[1];
 static void bind_peer(void) {
+    msta.seclink_id=1; msta.secondary=&partner;
+    dev.mt76.wcid[8]=&partner.wcid;
     link->sta=&msta;
     link->woe_vport=17;
     dev.mt76.wcid[7]=&link->wcid;
@@ -610,6 +616,22 @@ int main(void) {
     bind_peer();
     assert(p->bound && p->mlo && p->applied && !p->wanted);
     assert(drain() && !target[17] && writes==1);
+    /* A sleeping secondary must trap D-16 without marking the setup WCID
+     * asleep. Repeated setup wakes cannot override the other member. */
+    partner.wcid.flags=BIT(MT_WCID_FLAG_PS);
+    notify(&partner,true,true); tick(0);
+    assert(target[17] && p->wanted && !link->wcid.flags && !stas[7].cap);
+    notify(link,false,true); assert(!drain() && target[17]);
+    partner.wcid.flags=0; notify(&partner,false,true); tick(0);
+    assert(ctx.ps.work.delay==40 && target[17]);
+    /* A member vanishing during the hold must not reopen D-16. */
+    dev.mt76.wcid[8]=NULL; tick(40); assert(target[17] && !p->pending);
+    notify(&partner,false,true); assert(!drain());
+    dev.mt76.wcid[8]=&partner.wcid; notify(&partner,false,true);
+    assert(drain() && !target[17]);
+    link->wcid.flags=BIT(MT_WCID_FLAG_PS);
+    notify(&partner,false,true); assert(drain() && target[17]);
+    link->wcid.flags=0; notify(link,false,true); assert(drain() && !target[17]);
     writes=0;
     notify(link,true,true); tick(0);
     assert(target[17] && writes==1 && !p->holding && !stas[7].hold && !stas[7].cap);
@@ -700,8 +722,8 @@ int main(void) {
     assert(!p->hold_zero && target[17]);
     old_queued[7]=0;
     struct sk_buff response_frame={0};
-    msta.secondary=&b; dev.mt76.wcid[9]=&b.wcid;
-    b.wcid.tx_pending.head=&response_frame;
+    dev.mt76.wcid[9]=&b.wcid;
+    partner.wcid.tx_pending.head=&response_frame;
     tick(10); assert(!p->host.started && !p->hold_zero && target[17]);
     response_frame.control.enqueue_time=(u32)(ktime_to_ns(ktime_get())>>CODEL_SHIFT);
     grace_busy=true; tick(10);
@@ -728,7 +750,7 @@ int main(void) {
      * setup-link wake, even though the old binding has been detached. */
     mock_hw=(struct mt7996_ps_hw_snap){.valid=true};
     memset(&dev.mt76.token,0,sizeof(dev.mt76.token));
-    b.wcid.tx_pending.head=NULL; msta.secondary=NULL;
+    partner.wcid.tx_pending.head=NULL;
     stas[7].depth=win[7].queued=0; win[7].air=false;
     link->wcid.host_inflight=link->wcid.non_aql_packets=0;
     link->wcid.flags=BIT(MT_WCID_FLAG_PS);

@@ -696,6 +696,25 @@ static void mt7996_ps_elapsed(ktime_t start, u32 *peak)
 		*peak = min_t(s64, us, U32_MAX);
 }
 
+/* D-16 has one setup WCID and no per-packet FL selector. If either
+ * member sleeps, send the MLD through IDM for host link selection.
+ * This is an egress gate, not a change to either member's PS bit.
+ * Caller holds RCU and ps->lock.
+ */
+static bool mt7996_mlo_partner_ready(struct mt7996_dev *dev,
+				      struct mt7996_sta *msta)
+{
+	u8 id = READ_ONCE(msta->seclink_id);
+	struct mt7996_sta_link *sec = mt7996_sta_link(msta, id);
+
+	return sec && sec != &msta->deflink && sec->sta == msta &&
+	       sec->wcid.link_valid && sec->wcid.link_id == id &&
+	       !sec->wcid.sta_disabled && !sec->wcid.offchannel &&
+	       mt76_wcid_ptr(dev, sec->wcid.idx) == &sec->wcid &&
+	       READ_ONCE(sec->woe_mld_secure) && READ_ONCE(sec->woe_ptk_ready) &&
+	       !test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
+}
+
 /* ps->io pins the binding, ps->lock pins the requested edge. Never
  * restore direct TX from a recycled WCID or a removed setup link. */
 static bool mt7996_ps_wake_ready(struct mt7996_woe_ps *ps,
@@ -726,7 +745,8 @@ static bool mt7996_ps_wake_ready(struct mt7996_woe_ps *ps,
 			msta->woe_setup_wcid == w->idx && msta->vif &&
 			READ_ONCE(msta->woe_link_gen) == READ_ONCE(msta->vif->woe_link_gen) &&
 			READ_ONCE(msta->deflink.woe_ptk_ready) &&
-			READ_ONCE(msta->deflink.woe_mld_secure);
+			READ_ONCE(msta->deflink.woe_mld_secure) &&
+			mt7996_mlo_partner_ready(ps->dev, msta);
 	}
 	rcu_read_unlock();
 	return ready;
@@ -1073,10 +1093,13 @@ static void mt7996_woe_ps_owner(struct mt7996_zte_woe_ctx *ctx,
 			peer->revoked = true;
 			wiphy_work_queue(mt76_hw(ps->dev)->wiphy, &ps->dev->woe_rekey_work);
 		}
-		if (peer->mlo)
+		if (peer->mlo) {
+			rcu_read_lock();
 			mt7996_woe_ps_request(ps, peer,
-				test_bit(MT_WCID_FLAG_PS, &link->wcid.flags));
-		else if (!READ_ONCE(link->twt.flowid_mask) &&
+				test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
+				!mt7996_mlo_partner_ready(ps->dev, link->sta));
+			rcu_read_unlock();
+		} else if (!READ_ONCE(link->twt.flowid_mask) &&
 		    (test_bit(MT_WCID_FLAG_PS, &link->wcid.flags) ||
 		     (READ_ONCE(link->woe_pm_fallback) &&
 		      READ_ONCE(link->rx_pm) == 2 &&
@@ -1122,11 +1145,25 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 	/* An event preceding bind is covered by the owner's PS snapshot;
 	 * an event following it must see the newly published vport.
 	 */
-	port = READ_ONCE(link->woe_vport);
 	if (!asleep && !ps->stopped && READ_ONCE(link->woe_retry) &&
 	    !time_after(link->woe_retry_due, jiffies) &&
 	    !test_bit(MT_WCID_FLAG_PS, &link->wcid.flags))
 		wiphy_work_queue(mt76_hw(dev)->wiphy, &dev->woe_rekey_work);
+	/* Both link callbacks run under RCU after updating the source bit.
+	 * Serialize the combined snapshot here, not under either link lock.
+	 */
+	if (link->sta && link != &link->sta->deflink) {
+		struct mt7996_sta *msta = link->sta;
+
+		if (mt7996_sta_link(msta, READ_ONCE(msta->seclink_id)) != link)
+			goto out;
+		link = &msta->deflink;
+		idx = link->wcid.idx;
+		if (idx >= MT7996_ZTE_WOE_WTBL_MAX || !link->wcid.link_valid)
+			goto out;
+		asleep = test_bit(MT_WCID_FLAG_PS, &link->wcid.flags);
+	}
+	port = READ_ONCE(link->woe_vport);
 	if (port < MT7996_PS_BASE || port >= MT7996_PS_END)
 		goto out;
 	peer = &ps->peers[port - MT7996_PS_BASE];
@@ -1137,6 +1174,8 @@ void mt7996_zte_woe_ps_event(struct mt7996_dev *dev,
 			ps->mcu++;
 		else
 			ps->rx++;
+		if (peer->mlo)
+			asleep |= !mt7996_mlo_partner_ready(dev, link->sta);
 		mt7996_woe_ps_request(ps, peer, asleep);
 	}
 out:
@@ -1480,8 +1519,9 @@ static void mt7996_woe_abort_txwi(struct mt76_dev *mdev,
 
 			rcu_read_lock();
 			spin_lock_bh(&mdev->status_lock);
-			if (!target && cb->wcid < ARRAY_SIZE(mdev->wcid))
-				target = rcu_dereference(mdev->wcid[cb->wcid]);
+			/* The TXQ owner need not own the selected link's PID. */
+			if (!target || target->idx != cb->wcid)
+				target = __mt76_wcid_ptr(mdev, cb->wcid);
 			if (target &&
 			    idr_find(&target->pktid, pktid) == t->skb) {
 				idr_remove(&target->pktid, pktid);
